@@ -128,7 +128,8 @@ mod egress_spawn;
 mod host_port_forward;
 mod mesh_ingress_pass;
 use disk_admission::{
-    admit_docker_disk, admit_root_disk, admit_state_disk, revalidate_persisted_cw_runtime_disk,
+    admit_docker_disk, admit_root_disk, admit_state_disk, clear_persisted_cw_runtime_moved_from,
+    resolve_hosted_cw_runtime_moved_from, revalidate_persisted_cw_runtime_disk,
 };
 #[cfg(test)]
 use disk_growth::{StoppedDiskGrowthPlan, plan_stopped_disk_growth};
@@ -340,7 +341,7 @@ impl CloudHypervisorRunner {
 
     async fn prepare_boot(
         &self,
-        request: CreateVmRequest,
+        mut request: CreateVmRequest,
         hosted: Option<codewire_vmm_guest_probe::hosted_control::HostedEgressMode>,
         hosted_workspace_init: Option<
             codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit,
@@ -375,6 +376,12 @@ impl CloudHypervisorRunner {
             cw_runtime_disk.as_ref(),
             is_hosted,
         )?;
+        request.cw_runtime_moved_from_generation = resolve_hosted_cw_runtime_moved_from(
+            is_hosted,
+            persisted.as_ref(),
+            &request,
+            cw_runtime_disk.as_ref(),
+        );
         let state_disk = admit_state_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
         let docker_disk = admit_docker_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
         let (root_disk_path, root_disk) =
@@ -688,6 +695,10 @@ impl CloudHypervisorRunner {
             root_generation: Some(prepared.request.root_generation.clone()),
             root_disk: Some(prepared.root_disk.clone()),
             cw_runtime_disk: prepared.cw_runtime_disk.clone(),
+            cw_runtime_moved_from_generation: prepared
+                .request
+                .cw_runtime_moved_from_generation
+                .clone(),
             api_socket: None,
             vsock_socket: None,
         };
@@ -812,6 +823,10 @@ impl CloudHypervisorRunner {
                 root_generation: Some(prepared.request.root_generation.clone()),
                 root_disk: Some(prepared.root_disk.clone()),
                 cw_runtime_disk: prepared.cw_runtime_disk.clone(),
+                cw_runtime_moved_from_generation: prepared
+                    .request
+                    .cw_runtime_moved_from_generation
+                    .clone(),
                 api_socket: Some(set_socket_private(&prepared.paths.api_socket)?),
                 vsock_socket: Some(set_socket_private(&prepared.paths.vsock_socket)?),
             };
@@ -1434,6 +1449,16 @@ impl RunningVm {
 
     pub(crate) fn progress_access_parts(&self) -> (&HybridVsockTarget, &str) {
         (&self.hybrid, self.token.as_str())
+    }
+
+    /// Clear any pending hosted `cw-runtime` move record once the guest has
+    /// booted and rebuilt `/state/codewire/cw-runtime` on the new catalog.
+    pub fn confirm_cw_runtime_moved(&self) -> Result<(), RunnerError> {
+        clear_persisted_cw_runtime_moved_from(
+            &self.paths.state_file,
+            self.request.vm_id,
+            self.request.generation,
+        )
     }
 
     /// Wait for an authenticated, allowlisted terminal guest boot stage. The
@@ -4780,6 +4805,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         }
@@ -5923,6 +5949,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
@@ -6011,6 +6038,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
@@ -6054,6 +6082,7 @@ mod tests {
             root_generation: Some(generation.clone()),
             root_disk: Some(admitted.clone()),
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
@@ -6189,6 +6218,7 @@ mod tests {
             root_generation: Some(previous_generation),
             root_disk: Some(previous_identity),
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };

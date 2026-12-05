@@ -368,6 +368,8 @@ use resize::{
     runtime_object_cpu_sharing, set_docker_data_size, set_workspace_resources,
     set_workspace_volume_request,
 };
+#[path = "client/gvisor_daemon_repin.rs"]
+mod gvisor_daemon_repin;
 #[path = "client/snapshots.rs"]
 mod snapshots;
 #[path = "client/standard_runtime_repin.rs"]
@@ -686,9 +688,31 @@ fn record_daemon_image_plan(outcome: &str) {
 }
 
 /// The re-pin one patch carries.
+#[derive(Debug, PartialEq, Eq)]
 struct DaemonImageRepin {
     from: String,
-    operations: [Value; 3],
+    operations: Vec<Value>,
+}
+
+fn record_daemon_image_kept(name: &str, reason: DaemonImageKept, support_image: &str) {
+    record_daemon_image_plan(reason.label());
+    match reason {
+        DaemonImageKept::NoDaemonSource | DaemonImageKept::UnlistedRepository => {
+            tracing::warn!(
+                sandbox = name,
+                reason = reason.label(),
+                support_image,
+                "Sandbox daemon image is not re-pinned"
+            );
+        }
+        DaemonImageKept::UnpinnedSupportImage | DaemonImageKept::ConfidentialRuntime => {
+            tracing::info!(
+                sandbox = name,
+                reason = reason.label(),
+                "Sandbox daemon image is not re-pinned"
+            );
+        }
+    }
 }
 
 /// The one helper behind every daemon re-pin: the resume writers and the
@@ -703,6 +727,25 @@ fn daemon_image_repin(
     support_image: &str,
 ) -> anyhow::Result<Option<DaemonImageRepin>> {
     let name = sandbox.metadata.name.as_deref().unwrap_or_default();
+    if gvisor_daemon_repin::is_gvisor_sandbox(&sandbox.data) {
+        let plan = gvisor_daemon_repin::plan(sandbox, support_image).inspect_err(|_| {
+            record_daemon_image_plan("malformed");
+        })?;
+        return Ok(match plan {
+            gvisor_daemon_repin::GvisorDaemonPlan::Current => {
+                record_daemon_image_plan("current");
+                None
+            }
+            gvisor_daemon_repin::GvisorDaemonPlan::Repin(repin) => {
+                record_daemon_image_plan("repin");
+                Some(repin)
+            }
+            gvisor_daemon_repin::GvisorDaemonPlan::Kept(reason) => {
+                record_daemon_image_kept(name, reason, support_image);
+                None
+            }
+        });
+    }
     let plan = plan_daemon_image(&sandbox.data, support_image).inspect_err(|_| {
         record_daemon_image_plan("malformed");
     })?;
@@ -713,24 +756,7 @@ fn daemon_image_repin(
         }
         DaemonImagePlan::Repin(entry) => entry,
         DaemonImagePlan::Kept(reason) => {
-            record_daemon_image_plan(reason.label());
-            match reason {
-                DaemonImageKept::NoDaemonSource | DaemonImageKept::UnlistedRepository => {
-                    tracing::warn!(
-                        sandbox = name,
-                        reason = reason.label(),
-                        support_image,
-                        "Sandbox daemon image is not re-pinned"
-                    );
-                }
-                DaemonImageKept::UnpinnedSupportImage | DaemonImageKept::ConfidentialRuntime => {
-                    tracing::info!(
-                        sandbox = name,
-                        reason = reason.label(),
-                        "Sandbox daemon image is not re-pinned"
-                    );
-                }
-            }
+            record_daemon_image_kept(name, reason, support_image);
             return Ok(None);
         }
     };
@@ -743,7 +769,7 @@ fn daemon_image_repin(
     } = entry;
     Ok(Some(DaemonImageRepin {
         from: from.to_owned(),
-        operations: [
+        operations: vec![
             serde_json::json!({"op":"test","path":format!("{path}/name"),"value":entry_name}),
             serde_json::json!({"op":"test","path":format!("{path}/{field}"),"value":from}),
             serde_json::json!({"op":"replace","path":format!("{path}/{field}"),"value":support_image}),
@@ -760,19 +786,31 @@ fn log_daemon_image_repin(
     repin: &DaemonImageRepin,
     support_image: &str,
 ) {
-    match plan_daemon_image(&updated.data, support_image) {
-        Ok(DaemonImagePlan::Current) => tracing::info!(
+    let converged = if gvisor_daemon_repin::is_gvisor_sandbox(&updated.data) {
+        matches!(
+            gvisor_daemon_repin::plan(updated, support_image),
+            Ok(gvisor_daemon_repin::GvisorDaemonPlan::Current)
+        )
+    } else {
+        matches!(
+            plan_daemon_image(&updated.data, support_image),
+            Ok(DaemonImagePlan::Current)
+        )
+    };
+    if converged {
+        tracing::info!(
             name,
             from = repin.from,
             to = support_image,
             "re-pinned Sandbox daemon image"
-        ),
-        _ => tracing::warn!(
+        );
+    } else {
+        tracing::warn!(
             name,
             from = repin.from,
             to = support_image,
             "admitted Sandbox daemon image re-pin did not return the support image"
-        ),
+        );
     }
 }
 

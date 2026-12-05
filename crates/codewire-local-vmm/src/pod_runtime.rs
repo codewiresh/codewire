@@ -1214,6 +1214,7 @@ async fn boot_and_wait(
         let _ = running.stop().await;
         return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
     }
+    running.confirm_cw_runtime_moved()?;
     mark_ready(&paths.run_directory)?;
     let host_tailnet_guard = host_tailnet.zip(bound_notify).map(|(runtime, notify)| {
         tailnet::HostTailnetGuard::spawn(

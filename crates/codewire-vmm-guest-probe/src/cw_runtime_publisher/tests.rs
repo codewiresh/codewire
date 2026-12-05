@@ -73,6 +73,7 @@ impl Fixture {
             &bootstrap_root,
             &launcher,
             None,
+            false,
             0,
         )
         .unwrap();
@@ -130,6 +131,7 @@ impl Fixture {
                 &self.bootstrap_root,
                 &self.launcher,
                 None,
+                false,
                 0,
             )
             .unwrap(),
@@ -505,7 +507,8 @@ fn scenario(name: &str) {
                     &fixture.bootstrap_root,
                     &fixture.launcher,
                     None,
-                    0
+                    false,
+                    0,
                 )
                 .is_err()
             );
@@ -825,6 +828,7 @@ fn scenario(name: &str) {
                     &fixture.bootstrap_root,
                     launcher,
                     moved_from,
+                    false,
                     0,
                 )
             };
@@ -965,6 +969,55 @@ fn scenario(name: &str) {
                 .unwrap(),
                 rebuilt
             );
+            // Hosted `standard` Pods rebuild the cache when the signed
+            // `pod-runtime` image moves to a newer catalog or launcher for the
+            // same environment, while still refusing a different environment.
+            let mut hosted_launcher_bytes = launcher_bytes.clone();
+            hosted_launcher_bytes.push(1);
+            let hosted_launcher = fixture.root.with_file_name("hosted-init-fixture");
+            write_new(&hosted_launcher, &hosted_launcher_bytes, 0o755).unwrap();
+            let wrong_env = RuntimeCache::initialize_at(
+                &fixture.root,
+                RuntimeBinding {
+                    environment_id: Uuid::new_v4(),
+                    generation: 3,
+                    bootstrap_catalog_sha256: earlier_sha256.clone(),
+                },
+                &fixture.bootstrap,
+                &fixture.bootstrap_root,
+                &hosted_launcher,
+                None,
+                true,
+                0,
+            );
+            assert!(
+                wrong_env
+                    .err()
+                    .expect("wrong environment must be refused even in hosted mode")
+                    .to_string()
+                    .contains("native runtime bootstrap identity changed")
+            );
+            let hosted_rebuilt = RuntimeCache::initialize_at(
+                &fixture.root,
+                RuntimeBinding {
+                    environment_id: environment,
+                    generation: 3,
+                    bootstrap_catalog_sha256: earlier_sha256.clone(),
+                },
+                &fixture.bootstrap,
+                &fixture.bootstrap_root,
+                &hosted_launcher,
+                None,
+                true,
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                hosted_rebuilt.selection().unwrap().bootstrap_catalog_sha256,
+                earlier_sha256
+            );
+            assert_eq!(fs::read(view.join("cw")).unwrap(), hosted_launcher_bytes);
+            drop(hosted_rebuilt);
         }
         _ => panic!("closed kernel fixture scenario refused"),
     }

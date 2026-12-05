@@ -1457,66 +1457,102 @@
       openDesktopFrom(replaceHome, { select: Boolean(replaceHome), focus: false });
       return true;
     }
-    async function fetchAgentInventory() {
+    async function fetchAgentInventory({ retryTransient = false } = {}) {
       if (!agentChatEnabled || !slug || !environment) return;
       const current = epoch;
+      agentRequestController?.abort();
       const controller = new AbortController();
       agentRequestController = controller;
-      const timeout = setTimeout(() => controller.abort(), 15000);
+      const retryDelays = retryTransient ? [0, 1000, 3000] : [0];
       try {
-        const response = await fetch(`/${encodeURIComponent(slug)}/${encodeURIComponent(environment)}/_fragments/agents`, {
-          credentials: "same-origin",
-          cache: "no-store",
-          headers: { Accept: "application/json" },
-          signal: controller.signal,
-        });
-        if (response.status === 401 || response.status === 403) {
-          if (current === epoch && !suspended) {
+        for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+          const delay = retryDelays[attempt];
+          if (delay > 0) {
+            const waited = await new Promise((resolve) => {
+              if (controller.signal.aborted) { resolve(false); return; }
+              const onAbort = () => { clearTimeout(waitTimer); resolve(false); };
+              const waitTimer = setTimeout(() => {
+                controller.signal.removeEventListener("abort", onAbort);
+                resolve(true);
+              }, delay);
+              controller.signal.addEventListener("abort", onAbort, { once: true });
+            });
+            if (!waited || current !== epoch || suspended || !runtimeReady()) return;
+          }
+          const attemptController = new AbortController();
+          const onParentAbort = () => attemptController.abort();
+          controller.signal.addEventListener("abort", onParentAbort, { once: true });
+          const timeout = setTimeout(() => attemptController.abort(), 15000);
+          let response = null;
+          let networkFailed = false;
+          try {
+            response = await fetch(`/${encodeURIComponent(slug)}/${encodeURIComponent(environment)}/_fragments/agents`, {
+              credentials: "same-origin",
+              cache: "no-store",
+              headers: { Accept: "application/json" },
+              signal: attemptController.signal,
+            });
+          } catch {
+            networkFailed = !controller.signal.aborted;
+          } finally {
+            clearTimeout(timeout);
+            controller.signal.removeEventListener("abort", onParentAbort);
+          }
+          if (controller.signal.aborted || current !== epoch || suspended) return;
+          if (!response) {
+            if (networkFailed && attempt + 1 < retryDelays.length) continue;
+            return;
+          }
+          if (response.status === 401 || response.status === 403) {
             account = null;
             agentInventory = [];
             agentInventoryLoaded = false;
             agentSupportById = new Map();
             refreshHomes();
+            return;
+          }
+          if (!response.ok) {
+            const transient = response.status >= 500 || response.status === 429;
+            if (transient && attempt + 1 < retryDelays.length) continue;
+            return;
+          }
+          const data = await response.json();
+          if (controller.signal.aborted || current !== epoch || suspended) return;
+          if (typeof data?.accountId === "string" && data.accountId) {
+            let previous;
+            try { previous = sessionStorage.getItem(`${storagePrefix}account`); } catch { /* Optional storage. */ }
+            if ((account && account !== data.accountId) || (previous && previous !== data.accountId)) {
+              clearReferences();
+              clearPresentations();
+            }
+            account = data.accountId;
+          }
+          if (Array.isArray(data?.supportedAgents)) {
+            const nextSupport = new Map();
+            for (const item of data.supportedAgents) {
+              if (typeof item?.agent === "string" && item.agent) {
+                nextSupport.set(item.agent, {
+                  steer: Boolean(item.steer),
+                  interrupt: Boolean(item.interrupt),
+                  attachments: item.attachments === true,
+                });
+              }
+            }
+            agentSupportById = nextSupport;
+            for (const tab of tabs.values()) {
+              if (tab.kind === "agent") tab.onInventoryRefreshed?.();
+            }
+          }
+          if (Array.isArray(data?.sessions)) {
+            agentInventory = data.sessions;
+            agentInventoryLoaded = true;
+            refreshHomes();
+            applyPendingOpen();
           }
           return;
         }
-        if (!response.ok || current !== epoch || suspended) return;
-        const data = await response.json();
-        if (current !== epoch || suspended) return;
-        if (typeof data?.accountId === "string" && data.accountId) {
-          let previous;
-          try { previous = sessionStorage.getItem(`${storagePrefix}account`); } catch { /* Optional storage. */ }
-          if ((account && account !== data.accountId) || (previous && previous !== data.accountId)) {
-            clearReferences();
-            clearPresentations();
-          }
-          account = data.accountId;
-        }
-        if (Array.isArray(data?.supportedAgents)) {
-          const nextSupport = new Map();
-          for (const item of data.supportedAgents) {
-            if (typeof item?.agent === "string" && item.agent) {
-              nextSupport.set(item.agent, {
-                steer: Boolean(item.steer),
-                interrupt: Boolean(item.interrupt),
-                attachments: item.attachments === true,
-              });
-            }
-          }
-          agentSupportById = nextSupport;
-          for (const tab of tabs.values()) {
-            if (tab.kind === "agent") tab.onInventoryRefreshed?.();
-          }
-        }
-        if (Array.isArray(data?.sessions)) {
-          agentInventory = data.sessions;
-          agentInventoryLoaded = true;
-          refreshHomes();
-          applyPendingOpen();
-        }
       } catch { /* Agents inventory is optional when older backends run. */ }
       finally {
-        clearTimeout(timeout);
         if (agentRequestController === controller) agentRequestController = null;
       }
     }
@@ -1898,8 +1934,14 @@
 
       tab.onInventoryRefreshed = () => {
         if (!note || note.hidden || note.dataset.hasAction !== "true") return;
-        if (agentSupportsAttachments(activeAttachmentAgent().id)) {
+        const targetAgent = activeAttachmentAgent();
+        if (agentSupportsAttachments(targetAgent.id)) {
           clearNote();
+          return;
+        }
+        const restartBtn = note.querySelector("[data-agent-restart-upgrade]");
+        if (restartBtn?.getAttribute("aria-busy") === "true") {
+          showAttachmentsUnsupportedNote(targetAgent);
         }
       };
 
@@ -2008,14 +2050,42 @@
         return true;
       }
 
+      function agentNeedsWorkspaceImageUpgrade(agentId) {
+        const support = agentSupportById.get(agentId);
+        if (!support || support.attachments === true) return false;
+        return Array.from(agentSupportById.values()).some((entry) => entry.attachments === true);
+      }
+
       function runtimeUpgradeMessage() {
         return "This Sandbox is running an older runtime and doesn’t support all features yet.";
       }
 
+      function attachmentsUnsupportedNote(agent) {
+        if (agentNeedsWorkspaceImageUpgrade(agent.id)) {
+          return {
+            text: `${agent.name} in this Sandbox’s workspace image doesn’t support image uploads yet. Switch agents or recreate this Sandbox to attach images with ${agent.name}.`,
+            options: null,
+          };
+        }
+        return {
+          text: runtimeUpgradeMessage(),
+          options: { action: "restart-upgrade" },
+        };
+      }
+
+      function showAttachmentsUnsupportedNote(agent) {
+        const { text, options } = attachmentsUnsupportedNote(agent);
+        showNote(text, "danger", options);
+      }
+
       async function stageAttachmentFile(file) {
+        if (agentChatEnabled && !agentInventoryLoaded && runtimeReady()) {
+          await fetchAgentInventory();
+          if (tab.disposed) return;
+        }
         const targetAgent = activeAttachmentAgent();
         if (!agentSupportsAttachments(targetAgent.id)) {
-          showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
+          showAttachmentsUnsupportedNote(targetAgent);
           return;
         }
         const type = String(file?.type || "").toLowerCase();
@@ -2075,7 +2145,7 @@
           if (!agentSupportsAttachments(postAgent.id)) {
             pendingAttachments = pendingAttachments.filter((item) => item.id !== entry.id);
             renderAttachments();
-            showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
+            showAttachmentsUnsupportedNote(postAgent);
             return;
           }
           const response = await fetch(`${basePrefix}/_actions/agents/attachments`, {
@@ -2096,7 +2166,7 @@
             renderAttachments();
             const reason = payload?.error || payload?.reason;
             if (reason === "agent-attachments-unsupported") {
-              showNote(runtimeUpgradeMessage(), "danger", { action: "restart-upgrade" });
+              showAttachmentsUnsupportedNote(activeAttachmentAgent());
               return;
             }
             const errorText = reason === "unsupported-image-type"
@@ -3356,11 +3426,7 @@
               restoreQueuedComposer();
               const reason = payload?.error || payload?.reason;
               if (reason === "agent-attachments-unsupported") {
-                showNote(
-                  runtimeUpgradeMessage(),
-                  "danger",
-                  { action: "restart-upgrade" },
-                );
+                showAttachmentsUnsupportedNote(activeAttachmentAgent());
               } else {
                 showNote("Could not queue that follow-up message. Try again.", "danger");
               }
@@ -3480,17 +3546,17 @@
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || !payload.sessionId || payload.phase === "rejected") {
               const reason = payload?.error || payload?.reason;
+              if (reason === "agent-attachments-unsupported") {
+                const { text, options } = attachmentsUnsupportedNote(agent);
+                rollbackOptimistic(text, options);
+                return;
+              }
               const errorText = reason === "unsupported-agent" || reason === "agent-not-configured"
                 ? `${agent.name} is not enabled in this Sandbox yet. Check that its credential is attached, switch to another agent, or open a Terminal tab.`
-                : reason === "agent-attachments-unsupported"
-                  ? runtimeUpgradeMessage()
                 : reason === "agent-chat-disabled"
                   ? "Agent chat is not enabled for this organization."
                   : "Could not start the agent session right now. Check Sandbox readiness and try again.";
-              const noteOptions = reason === "agent-attachments-unsupported"
-                ? { action: "restart-upgrade" }
-                : null;
-              rollbackOptimistic(errorText, noteOptions);
+              rollbackOptimistic(errorText, null);
               return;
             }
             tab.agentSession = {
@@ -3542,19 +3608,19 @@
             const payload = await response.json().catch(() => ({}));
             if (!response.ok || payload.phase === "rejected") {
               const reason = payload?.error || payload?.reason;
+              if (reason === "agent-attachments-unsupported") {
+                const { text, options } = attachmentsUnsupportedNote(activeAttachmentAgent());
+                rollbackOptimistic(text, options);
+                return;
+              }
               const errorText = reason === "session-limit"
                 ? "This Sandbox has reached its session limit. Close a session and try again."
-                : reason === "agent-attachments-unsupported"
-                  ? runtimeUpgradeMessage()
                 : reason === "agent-unavailable"
                   ? "The agent driver in this Sandbox is unavailable. Check Sandbox status and try again."
                   : reason === "not-authorized" || reason === "sign-in-required"
                     ? "Your session is not authorized for this Sandbox. Refresh the page and sign in again."
                     : "Could not send that message right now. Your prompt was kept — press Enter to retry.";
-              const noteOptions = reason === "agent-attachments-unsupported"
-                ? { action: "restart-upgrade" }
-                : null;
-              rollbackOptimistic(errorText, noteOptions);
+              rollbackOptimistic(errorText, null);
               return;
             }
             const serverMsgId = payload.messageId || requestId;
@@ -4293,6 +4359,13 @@
         }
       }
       updateControls();
+      if (!ready && wasReady) {
+        // Drop cached agent capabilities when the Sandbox stops or restarts so
+        // pre-restart `attachments: false` never survives across an upgrade.
+        agentRequestController?.abort();
+        agentInventoryLoaded = false;
+        agentSupportById = new Map();
+      }
       if (ready && !initialStatusReceived && pending) initialOwed = true;
       if (ready && !initialStatusReceived && !pending && !suspended && !document.hidden) {
         initialStatusReceived = true;
@@ -4300,7 +4373,7 @@
         // replacement. Explicit Refresh/Stop remain available during setup.
         void refresh();
       } else if (ready && !wasReady && initialStatusReceived) {
-        if (agentChatEnabled) void fetchAgentInventory();
+        if (agentChatEnabled) void fetchAgentInventory({ retryTransient: true });
         // The Sandbox may have restarted: re-list before re-attaching so ended
         // sessions become unavailable. Readiness itself never launches a
         // shell; a page still waiting to open its first tab re-lists,

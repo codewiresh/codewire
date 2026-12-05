@@ -3391,3 +3391,49 @@ async fn standard_resume_re_pins_stale_pod_runtime_image_and_preserves_vm_state(
         Some(&json!(IMAGE_DISK))
     );
 }
+
+/// Resuming a suspended `gvisor` Sandbox atomically re-pins both
+/// `egress-tunnel` and `codewire-daemon-init` to the deployment's current
+/// `SANDBOX_DAEMON_IMAGE` while preserving the workspace container image.
+#[tokio::test]
+async fn gvisor_resume_re_pins_stale_daemon_init_and_egress_tunnel_atomically() {
+    const WORKSPACE: &str = "registry.example.invalid/codewire/workspace@sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+    let mut before = fixture();
+    before.sandbox["spec"]["podTemplate"]["spec"] = json!({
+        "runtimeClassName": super::super::template::RUNTIME_CLASS_GVISOR,
+        "initContainers": [
+            { "name": super::super::template::GVISOR_EGRESS_TUNNEL_CONTAINER, "image": OLD_DAEMON_IMAGE },
+            { "name": super::super::template::DAEMON_INIT_CONTAINER, "image": OLD_DAEMON_IMAGE }
+        ],
+        "containers": [{
+            "name": "workspace",
+            "image": WORKSPACE
+        }]
+    });
+    let (sandboxes, state) = client(before);
+    pinned_resume(&sandboxes, &state, DAEMON_IMAGE)
+        .await
+        .unwrap();
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.sandbox["spec"]["operatingMode"], json!("Running"));
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/initContainers/0/image"),
+        Some(&json!(DAEMON_IMAGE))
+    );
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/initContainers/1/image"),
+        Some(&json!(DAEMON_IMAGE))
+    );
+    assert_eq!(
+        state
+            .sandbox
+            .pointer("/spec/podTemplate/spec/containers/0/image"),
+        Some(&json!(WORKSPACE))
+    );
+}

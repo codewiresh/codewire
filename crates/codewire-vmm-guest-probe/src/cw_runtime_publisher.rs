@@ -61,10 +61,38 @@ impl RuntimeCache {
             bootstrap_root,
             launcher,
             moved_from,
+            false,
             0,
         )
     }
 
+    /// Hosted `standard` Pod initialization: the signed `pod-runtime` container's
+    /// read-only `CWRUNTIM1` catalog and initramfs launcher are authoritative
+    /// for this environment's VM identity across `pod-runtime` upgrades.
+    pub fn initialize_hosted(
+        binding: RuntimeBinding,
+        bootstrap: &CwRuntimeCatalog,
+        bootstrap_root: &Path,
+        launcher: &Path,
+        moved_from: Option<&str>,
+    ) -> Result<Self> {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "runtime publisher must be guest root"
+        );
+        Self::initialize_at(
+            Path::new(LIVE_RUNTIME_CACHE),
+            binding,
+            bootstrap,
+            bootstrap_root,
+            launcher,
+            moved_from,
+            true,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn initialize_at(
         root: &Path,
         binding: RuntimeBinding,
@@ -72,6 +100,7 @@ impl RuntimeCache {
         bootstrap_root: &Path,
         launcher: &Path,
         moved_from: Option<&str>,
+        hosted: bool,
         uid: u32,
     ) -> Result<Self> {
         binding.validate().map_err(anyhow::Error::msg)?;
@@ -104,8 +133,12 @@ impl RuntimeCache {
         let selector = cache.view.join(SELECTOR);
         if exists_nofollow(&selector)? {
             let recorded = cache.recorded_selection()?;
-            if recorded.admit_binding(&cache.binding).is_err()
-                && moves_from(&recorded, &cache.binding, moved_from)
+            let binding_changed = recorded.admit_binding(&cache.binding).is_err();
+            let hosted_move = hosted
+                && recorded.validate().is_ok()
+                && recorded.environment_id == cache.binding.environment_id
+                && (binding_changed || cache.launcher_differs(launcher)?);
+            if (binding_changed && moves_from(&recorded, &cache.binding, moved_from)) || hosted_move
             {
                 eprintln!(
                     "codewire guest: environment {} moves its cw runtime from bootstrap {} to {}; rebuilding the runtime cache",
@@ -605,6 +638,16 @@ impl RuntimeCache {
             fs::remove_file(temp)?;
         }
         result
+    }
+
+    fn launcher_differs(&self, source: &Path) -> Result<bool> {
+        let launcher = self.view.join("cw");
+        if !exists_nofollow(&launcher)? {
+            return Ok(false);
+        }
+        let binary = read_sealed(source, self.uid, 0o755, CW_RUNTIME_MAX_BYTES)?;
+        let actual = read_sealed(&launcher, self.uid, 0o555, CW_RUNTIME_MAX_BYTES)?;
+        Ok(digest_bytes(&actual) != digest_bytes(&binary))
     }
 
     fn ensure_launcher(&self, source: &Path) -> Result<()> {

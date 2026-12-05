@@ -65,6 +65,10 @@ impl CloudHypervisorRunner {
             root_generation: Some(prepared.request.root_generation.clone()),
             root_disk: Some(prepared.root_disk.clone()),
             cw_runtime_disk: prepared.cw_runtime_disk.clone(),
+            cw_runtime_moved_from_generation: prepared
+                .request
+                .cw_runtime_moved_from_generation
+                .clone(),
             api_socket: None,
             vsock_socket: None,
         };

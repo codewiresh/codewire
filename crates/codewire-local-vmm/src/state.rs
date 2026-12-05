@@ -381,6 +381,11 @@ pub struct PersistedVmState {
     pub root_disk: Option<StateDiskIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cw_runtime_disk: Option<AdmittedCwRuntimeDisk>,
+    /// Prior `cw-runtime` catalog generation a hosted boot is moving away from,
+    /// kept until guest readiness confirms the cache rebuild so an early crash
+    /// still carries the move on retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cw_runtime_moved_from_generation: Option<String>,
     /// This generation booted with agent interception switched on (#3999).
     /// Absent in a record written before the switch existed: off.
     #[serde(default)]
@@ -467,6 +472,10 @@ impl PersistedVmState {
             .cw_runtime_disk
             .as_ref()
             .is_some_and(|disk| disk.validate_metadata().is_err())
+            || self
+                .cw_runtime_moved_from_generation
+                .as_deref()
+                .is_some_and(|generation| !valid_root_generation(generation))
         {
             return Err(StateError::InvalidPersistedState);
         }
@@ -1415,6 +1424,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         }

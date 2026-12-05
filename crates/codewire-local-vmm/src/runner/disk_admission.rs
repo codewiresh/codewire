@@ -39,6 +39,55 @@ pub(super) fn revalidate_persisted_cw_runtime_disk(
     revalidate_persisted_cw_runtime_attachment(cw_runtime_root, baked_cw_runtime_root, disk, hosted)
 }
 
+/// Derives `cw_runtime_moved_from_generation` for a hosted cold boot whose
+/// `pod-runtime` image moved to a new `cw-runtime` catalog, preserving an
+/// unfinished prior move across an early-boot crash until the guest confirms
+/// readiness.
+pub(super) fn resolve_hosted_cw_runtime_moved_from(
+    hosted: bool,
+    persisted: Option<&PersistedVmState>,
+    request: &CreateVmRequest,
+    next_catalog: Option<&AdmittedCwRuntimeDisk>,
+) -> Option<String> {
+    if request.cw_runtime_moved_from_generation.is_some() {
+        return request.cw_runtime_moved_from_generation.clone();
+    }
+    if !hosted || request.checkpoint.is_some() {
+        return None;
+    }
+    let next = next_catalog?;
+    let state = persisted?;
+    if let Some(prior) = state.cw_runtime_disk.as_ref()
+        && prior.generation != next.generation
+    {
+        return Some(prior.generation.clone());
+    }
+    state
+        .cw_runtime_moved_from_generation
+        .as_deref()
+        .filter(|pending| *pending != next.generation)
+        .map(str::to_owned)
+}
+
+/// Clears `cw_runtime_moved_from_generation` on `state_file` once a hosted VM
+/// reaches guest readiness, so steady-state restarts carry no stale move token.
+pub(super) fn clear_persisted_cw_runtime_moved_from(
+    state_file: &Path,
+    expected_vm_id: uuid::Uuid,
+    expected_generation: u64,
+) -> Result<(), RunnerError> {
+    let mut state = PersistedVmState::read(state_file)?;
+    if state.vm_id != expected_vm_id || state.generation != expected_generation {
+        return Err(RunnerError::State(StateError::InvalidPersistedState));
+    }
+    if state.cw_runtime_moved_from_generation.is_none() {
+        return Ok(());
+    }
+    state.cw_runtime_moved_from_generation = None;
+    state.write_atomic(state_file)?;
+    Ok(())
+}
+
 fn revalidate_persisted_cw_runtime_attachment(
     cw_runtime_root: &PrivateRoot,
     baked_cw_runtime_root: bool,
@@ -400,6 +449,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: Some(prior_catalog),
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
@@ -477,6 +527,7 @@ mod tests {
             root_generation: Some(root_generation.clone()),
             root_disk: Some(old_root),
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
@@ -526,5 +577,149 @@ mod tests {
             admit_state_disk(&paths, &request, Some(&wrong_inode), true),
             Err(RunnerError::State(StateError::StateDiskIdentityChanged(_)))
         ));
+    }
+
+    #[test]
+    fn hosted_cw_runtime_upgrade_derives_preserves_and_clears_moved_from_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&temp.path().join("engine")).unwrap();
+        let old_image = tempfile::tempdir().unwrap();
+        fs::set_permissions(old_image.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let new_image = tempfile::tempdir().unwrap();
+        fs::set_permissions(new_image.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let old_lock = fixture_cw_runtime_lock(&temp.path().join("old-src"));
+        let old_store =
+            CwRuntimeStore::create(&PrivateRoot::open(old_image.path()).unwrap()).unwrap();
+        let old_source = old_store.admit_source(&old_lock).unwrap().provenance;
+        let prior_catalog = old_store
+            .prepare_catalog(&old_source, &BTreeMap::new())
+            .unwrap();
+
+        let new_src = temp.path().join("new-src");
+        let new_lock = fixture_cw_runtime_lock(&new_src);
+        let mut lock_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&new_lock).unwrap()).unwrap();
+        lock_json["image_index_sha256"] = serde_json::json!("e".repeat(64));
+        let mut pack = fs::read(new_src.join("runtime.pack")).unwrap();
+        let prov_len = u64::from_le_bytes(pack[8..16].try_into().unwrap()) as usize;
+        let cw_len = u64::from_le_bytes(pack[16..24].try_into().unwrap()) as usize;
+        let mut prov: CwRuntimeProvenance =
+            serde_json::from_slice(&pack[24..24 + prov_len]).unwrap();
+        let mut cw = pack[24 + prov_len..24 + prov_len + cw_len].to_vec();
+        cw.push(0x90);
+        prov.image_index_sha256 = "e".repeat(64);
+        prov.payload.sha256 = sha_hex(&cw);
+        prov.payload.size = cw.len() as u64;
+        let prov_bytes = serde_json::to_vec(&prov).unwrap();
+        pack.clear();
+        pack.extend_from_slice(b"CWRPACK1");
+        pack.extend_from_slice(&(prov_bytes.len() as u64).to_le_bytes());
+        pack.extend_from_slice(&(cw.len() as u64).to_le_bytes());
+        pack.extend_from_slice(&prov_bytes);
+        pack.extend_from_slice(&cw);
+        let pack_path = new_src.join("runtime.pack");
+        fs::set_permissions(&pack_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&pack_path, &pack).unwrap();
+        fs::set_permissions(&pack_path, fs::Permissions::from_mode(0o400)).unwrap();
+        lock_json["pack"]["sha256"] = serde_json::json!(sha_hex(&pack));
+        lock_json["pack"]["size"] = serde_json::json!(pack.len() as u64);
+        fs::set_permissions(&new_lock, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&new_lock, serde_json::to_vec(&lock_json).unwrap()).unwrap();
+        fs::set_permissions(&new_lock, fs::Permissions::from_mode(0o400)).unwrap();
+        let new_store =
+            CwRuntimeStore::create(&PrivateRoot::open(new_image.path()).unwrap()).unwrap();
+        let new_source = new_store.admit_source(&new_lock).unwrap().provenance;
+        let next_catalog = new_store
+            .prepare_catalog(&new_source, &BTreeMap::new())
+            .unwrap();
+        assert_ne!(prior_catalog.generation, next_catalog.generation);
+
+        let vm_id = Uuid::new_v4();
+        let paths = VmPaths::create(&engine, vm_id).unwrap();
+        write_test_ext4(&paths.state_disk, Uuid::new_v4(), MINIMUM_STATE_DISK_BYTES);
+        let mut persisted = PersistedVmState {
+            intercept: false,
+            schema_version: PERSISTED_STATE_SCHEMA_VERSION,
+            vm_id,
+            generation: 1,
+            vsock_cid: 7,
+            daemon_vsock_port: 7_777,
+            phase: VmPhase::Starting,
+            process: ProcessIdentity::capture(std::process::id()).unwrap(),
+            state_disk: StateDiskIdentity::capture(&paths.state_disk).unwrap(),
+            docker_disk: None,
+            root_generation: None,
+            root_disk: None,
+            cw_runtime_disk: Some(prior_catalog.clone()),
+            cw_runtime_moved_from_generation: None,
+            api_socket: None,
+            vsock_socket: None,
+        };
+        let request = test_request(vm_id, "a".repeat(64), None);
+
+        // Hosted cold boot onto a newer pod-runtime catalog derives moved_from
+        // from the persisted prior catalog; local VMs do not.
+        assert_eq!(
+            resolve_hosted_cw_runtime_moved_from(
+                true,
+                Some(&persisted),
+                &request,
+                Some(&next_catalog)
+            ),
+            Some(prior_catalog.generation.clone())
+        );
+        assert_eq!(
+            resolve_hosted_cw_runtime_moved_from(
+                false,
+                Some(&persisted),
+                &request,
+                Some(&next_catalog)
+            ),
+            None
+        );
+
+        // Same-catalog steady-state boot carries no move token.
+        assert_eq!(
+            resolve_hosted_cw_runtime_moved_from(
+                true,
+                Some(&persisted),
+                &request,
+                Some(&prior_catalog)
+            ),
+            None
+        );
+
+        // If the upgrade boot crashed before guest readiness confirmed the move,
+        // state.json already records next_catalog alongside pending moved_from;
+        // retry keeps the original moved_from token until cleared.
+        persisted.generation = 2;
+        persisted.cw_runtime_disk = Some(next_catalog.clone());
+        persisted.cw_runtime_moved_from_generation = Some(prior_catalog.generation.clone());
+        persisted.write_atomic(&paths.state_file).unwrap();
+        assert_eq!(
+            resolve_hosted_cw_runtime_moved_from(
+                true,
+                Some(&persisted),
+                &request,
+                Some(&next_catalog)
+            ),
+            Some(prior_catalog.generation.clone())
+        );
+
+        // Clearing once guest readiness succeeds drops the move token.
+        clear_persisted_cw_runtime_moved_from(&paths.state_file, vm_id, 2).unwrap();
+        let cleared = PersistedVmState::read(&paths.state_file).unwrap();
+        assert_eq!(cleared.cw_runtime_moved_from_generation, None);
+        assert_eq!(
+            resolve_hosted_cw_runtime_moved_from(
+                true,
+                Some(&cleared),
+                &request,
+                Some(&next_catalog)
+            ),
+            None
+        );
     }
 }

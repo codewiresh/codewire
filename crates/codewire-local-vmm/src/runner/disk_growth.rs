@@ -378,6 +378,7 @@ mod tests {
             root_generation: None,
             root_disk: None,
             cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
             api_socket: None,
             vsock_socket: None,
         };
