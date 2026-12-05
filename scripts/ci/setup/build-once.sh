@@ -1033,13 +1033,37 @@ run_one_leg() {
     return 1
   fi
   # The leg's outputs go to the archive store now; the publish step uploads
-  # whatever this missed.
+  # whatever this missed. Upload up to BUILD_ONCE_MAX_CONCURRENT_UPLOADS
+  # (default 3, matching the archive store's ARCHIVE_MAX_UPLOADS=3 limit) at
+  # once so multi-output legs like archive (archive + archive_database +
+  # archive_services) do not serialize 25-30 s of uploads after the build ends
+  # (infra#1534).
   if [ -n "${ARCHIVE_STORE_URL:-}" ]; then
-    local file
+    local file max_uploads="${BUILD_ONCE_MAX_CONCURRENT_UPLOADS:-3}"
+    [[ "$max_uploads" =~ ^[1-9][0-9]*$ ]] || max_uploads=3
+    local -a upload_pids=()
     for file in "$out/$name".* "$out/${name}"_*.*; do
       [ -f "$file" ] || continue
-      upload_output "$file" ||
-        echo "::warning::build-once: ${file##*/} was not uploaded as its leg finished; the publish step uploads it"
+      while (( ${#upload_pids[@]} >= max_uploads )); do
+        wait -n || true
+        local -a still_running=()
+        local pid
+        for pid in "${upload_pids[@]}"; do
+          if kill -0 "$pid" 2>/dev/null; then
+            still_running+=("$pid")
+          fi
+        done
+        upload_pids=("${still_running[@]}")
+      done
+      (
+        upload_output "$file" ||
+          echo "::warning::build-once: ${file##*/} was not uploaded as its leg finished; the publish step uploads it"
+      ) &
+      upload_pids+=("$!")
+    done
+    local pid
+    for pid in "${upload_pids[@]}"; do
+      wait "$pid" || true
     done
   fi
 }
@@ -1281,32 +1305,72 @@ build() {
 # after another after every leg and check had ended, the uploads took 21 s of
 # pull request run 60663's build job (codewire#5311).
 upload_output() {
-  local file="$1" name digest bytes started
+  local file="$1" name digest bytes started attempt status code retry_sleep
   name="${file##*/}"
   name="${name%%.*}"
   [[ "$name" =~ ^[a-z0-9_]+$ ]] || die "invalid leg output name: ${file##*/}"
   digest="$(sha256sum "$file" | cut -d' ' -f1)"
   bytes="$(stat -c %s "$file")"
   started=$SECONDS
-  curl -fsS --retry 3 --retry-connrefused --connect-timeout 10 -o /dev/null \
-    -T "$file" "$ARCHIVE_STORE_URL/v1/archives/$digest" || return 1
-  echo "build-once: published $name $digest ($bytes bytes) in $((SECONDS - started)) s"
-  printf '%s %s %s\n' "${file##*/}" "$digest" "$bytes" >> "${file%/*}/.published"
+  retry_sleep="${BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS:-2}"
+  for attempt in 1 2 3 4; do
+    status=0
+    code="$(curl -sS -f --retry 3 --retry-connrefused --connect-timeout 10 \
+      -o /dev/null -w '%{http_code}' \
+      -T "$file" "$ARCHIVE_STORE_URL/v1/archives/$digest")" || status=$?
+    if [ "$status" -eq 0 ]; then
+      echo "build-once: published $name $digest ($bytes bytes) in $((SECONDS - started)) s"
+      (
+        flock -x 9
+        printf '%s %s %s\n' "${file##*/}" "$digest" "$bytes" >&9
+      ) 9>>"${file%/*}/.published"
+      return 0
+    fi
+    # The archive store limits concurrent uploads (ARCHIVE_MAX_UPLOADS) and
+    # returns HTTP 507 ("retry shortly") while another build holds a slot;
+    # curl's --retry does not retry 507.
+    if [ "$code" = 507 ] && [ "$attempt" -lt 4 ]; then
+      sleep "$((attempt * retry_sleep))"
+      continue
+    fi
+    return 1
+  done
+  return 1
 }
 
 publish() {
   # Every leg output in OUT, by its SHA-256, as the job output <leg>_sha256.
-  # Each output is hashed again here: one whose digest its leg already
+  # Each output is hashed again here (in parallel across files so ~2 GB of
+  # archives does not serialize on one core): one whose digest its leg already
   # recorded is reported without a second upload; any other, missing or
   # rewritten since, even at the same size, is uploaded (cw-security, #5329).
-  local out="$1" file name digest recorded
+  local out="$1" file name digest recorded hash_dir idx pid
+  local -a files=() names=() hash_pids=()
   : "${ARCHIVE_STORE_URL:?ARCHIVE_STORE_URL is required}"
   for file in "$out"/*; do
     [ -f "$file" ] || continue
     name="${file##*/}"
     name="${name%%.*}"
     [[ "$name" =~ ^[a-z0-9_]+$ ]] || die "invalid leg output name: ${file##*/}"
-    digest="$(sha256sum "$file" | cut -d' ' -f1)"
+    files+=("$file")
+    names+=("$name")
+  done
+  [ "${#files[@]}" -gt 0 ] || return 0
+  hash_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/build-once-hashes.XXXXXX")"
+  trap 'rm -rf -- "$hash_dir"' RETURN
+  for idx in "${!files[@]}"; do
+    (
+      sha256sum "${files[$idx]}" | cut -d' ' -f1 > "$hash_dir/$idx"
+    ) &
+    hash_pids+=("$!")
+  done
+  for pid in "${hash_pids[@]}"; do
+    wait "$pid" || die 'could not hash leg outputs'
+  done
+  for idx in "${!files[@]}"; do
+    file="${files[$idx]}"
+    name="${names[$idx]}"
+    digest="$(cat "$hash_dir/$idx")"
     recorded="$(awk -v f="${file##*/}" -v d="$digest" '$1 == f && $2 == d { print "yes"; exit }' \
       "$out/.published" 2>/dev/null || true)"
     if [ "$recorded" = yes ]; then

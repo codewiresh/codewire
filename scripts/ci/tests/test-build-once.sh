@@ -1071,6 +1071,109 @@ if ARCHIVE_STORE_URL="file://$work/store" "$SCRIPT" publish "$work/out" >/dev/nu
   fail 'publish accepted an invalid leg output name'
 fi
 
+# Parallel early uploads and HTTP 507 retry (infra#1534): when a leg produces
+# multiple outputs (such as archive + archive_database + archive_services),
+# run_one_leg uploads them concurrently up to BUILD_ONCE_MAX_CONCURRENT_UPLOADS
+# and upload_output retries the archive store's transient HTTP 507 response.
+rm -rf "$work/http-out" "$work/http-state"
+mkdir -p "$work/http-out" "$work/http-state/store"
+python3 - "$work/http-state" >"$work/http-state/port" 2>"$work/http-state/server.log" <<'PY' &
+import hashlib, http.server, os, pathlib, socketserver, sys, threading, time
+
+state = pathlib.Path(sys.argv[1])
+store = state / "store"
+lock = threading.Lock()
+active = 0
+peak = 0
+seen_507 = False
+attempts = 0
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        return
+
+    def do_PUT(self):
+        global active, peak, seen_507, attempts
+        digest = self.path.rsplit("/", 1)[-1]
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        with lock:
+            attempts += 1
+            if not seen_507:
+                seen_507 = True
+                reject = True
+            else:
+                reject = False
+                active += 1
+                if active > peak:
+                    peak = active
+        if reject:
+            self.send_response(507)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        try:
+            time.sleep(0.3)
+            assert hashlib.sha256(body).hexdigest() == digest
+            (store / digest).write_bytes(body)
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        finally:
+            with lock:
+                active -= 1
+                (state / "stats").write_text(f"peak={peak}\nattempts={attempts}\n")
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+server = Server(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+PY
+http_pid=$!
+for _ in $(seq 1 50); do
+  [ -s "$work/http-state/port" ] && break
+  sleep 0.05
+done
+http_port="$(cat "$work/http-state/port")"
+[ -n "$http_port" ] || fail 'parallel-upload test HTTP server did not start'
+# Use legs_build with the fake HTTP archive store so leg_archive emits multiple
+# slim outputs and run_one_leg uploads them concurrently.
+if ! BUILD_ONCE_MAX_CONCURRENT_UPLOADS=3 \
+     BUILD_ONCE_UPLOAD_507_SLEEP_SECONDS=0 \
+     ARCHIVE_STORE_URL="http://127.0.0.1:$http_port" \
+     LEGS_SELECTION='|valid:v3|rust|database|service_idp|complete|' \
+     LEGS_BESIDE=features \
+     legs_build ok; then
+  kill "$http_pid" 2>/dev/null || true
+  cat "$work/legs.log" >&2
+  fail 'parallel archive upload with 507 retry failed'
+fi
+kill "$http_pid" 2>/dev/null || true
+wait "$http_pid" 2>/dev/null || true
+peak="$(sed -n 's/^peak=//p' "$work/http-state/stats")"
+attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats")"
+[ -n "$peak" ] && (( peak >= 2 )) || {
+  cat "$work/http-state/stats" "$work/legs.log" >&2
+  fail 'multi-output archive leg did not upload outputs concurrently'
+}
+[ -n "$attempts" ] && (( attempts >= 8 )) || {
+  cat "$work/http-state/stats" "$work/legs.log" >&2
+  fail 'upload_output did not retry HTTP 507'
+}
+for name in archive archive_packages_1 archive_packages_2 archive_database archive_services; do
+  digest="$(sha256sum "$work/legs-out/$name.tar.zst" | cut -d' ' -f1)"
+  [ -f "$work/http-state/store/$digest" ] || fail "$name was not stored after parallel upload + 507 retry"
+  grep -q "^$name.tar.zst $digest " "$work/legs-out/.published" || fail "$name was not recorded in .published"
+done
+
 # The compiler cache canary (#5146) stays local (cw-security, #5231): a stray
 # remote setting in the job's environment reaches neither a leg's server nor
 # its compilers, each leg logs its hit rate, and a server that reports any
