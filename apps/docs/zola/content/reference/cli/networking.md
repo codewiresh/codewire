@@ -1,13 +1,13 @@
 ---
 title: Networking
 description: network, mesh, control and member, and the global --member option for driving an enrolled trusted host.
-updated: 2026-11-07
+updated: 2026-12-05
 weight: 6
 aliases: ["/cli/networking"]
 ---
 
 Codewire Mesh connects local VMs and trusted hosts; see
-[Networking and previews](@/networking/_index.md). Network commands work
+[Networking and previews](@/agents/mesh.md). Network commands work
 on one Mesh at a time:
 
 - `--cloud`: Codewire Cloud Mesh, the hosted Mesh of the platform you are

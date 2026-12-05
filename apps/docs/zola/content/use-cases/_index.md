@@ -1,10 +1,14 @@
 ---
 title: "Use cases"
-description: "Recipes from start to finish: development sandboxes, preview environments, coding agents, personal assistants, sandboxes and agentic collaboration."
+description: "End-to-end recipes for coding agents, preview environments, sandboxes, and agentic collaboration."
 weight: 10
 sort_by: weight
 ---
 
-Each page is one goal and a recipe that gets you there, with the output of a
-real run and links to the guides it uses.
+Each recipe shows one workflow from start to finish and calls out which Codewire pieces (**environment**, **image**, **workspace**, **preset**, **credentials**, and **profile**) it uses.
 
+{{ card_grid(
+  titles=["Coding agents", "Preview environments", "Sandboxes", "Agentic collaboration"],
+  hrefs=["/docs/use-cases/coding-agents", "/docs/use-cases/preview-environments", "/docs/use-cases/sandboxes", "/docs/use-cases/agentic-collaboration"],
+  descriptions=["One VM per agent, leads and workers, results you read later.", "A cloud sandbox per branch with an HTTPS preview URL and auto-expiry.", "Isolated VMs for untrusted code or reproducible project setups.", "Connect agents and services across VMs and machines on a private Mesh network."]
+) }}

@@ -1,11 +1,14 @@
 ---
 title: "Reference"
-description: The CLI, codewire.yaml keys, the Go SDK, environment statuses, the security model and OpenSSF posture, troubleshooting, frequently asked questions, and the documentation in forms agents read.
+description: CLI cheat sheet and command reference, codewire.yaml keys, troubleshooting, statuses and errors, security model, and SDKs.
 weight: 80
 sort_by: weight
 ---
 
+Look up exact commands, flags, `codewire.yaml` keys, status/error codes, and troubleshooting steps.
 
-Look things up here: every `cw` command and flag, every `codewire.yaml` key,
-what each environment status means, the security model and OpenSSF posture, and
-what to do when something fails.
+{{ card_grid(
+  titles=["CLI cheat sheet", "codewire.yaml keys", "Troubleshooting", "Statuses and errors", "Security model", "SDKs"],
+  hrefs=["/docs/reference/cli", "/docs/reference/codewire-yaml", "/docs/reference/troubleshooting", "/docs/reference/errors", "/docs/reference/security", "/docs/reference/sdks"],
+  descriptions=["Everyday cw commands on one page, plus full per-domain CLI references.", "Every key, type, and limit supported in codewire.yaml.", "Diagnose and recover cloud sandboxes and local VMs.", "Environment states and platform error codes with fixes.", "Isolation boundaries, credential handling, and cw report.", "Go SDK and machine-readable docs for agents."]
+) }}

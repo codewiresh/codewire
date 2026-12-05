@@ -1,110 +1,49 @@
 ---
 title: Sandboxes
-description: Run code you do not trust yet, a script, a dependency, a stranger's repository or an agent with full permissions, in a VM with a copy of your project and no credentials.
-updated: 2026-11-11
-weight: 5
-aliases: ["/use-cases/untrusted-code"]
+description: Run untrusted code or reproducible project environments in an isolated VM—with a copy, clone, or live mount of your workspace and optional credentials.
+updated: 2026-12-05
+weight: 3
+aliases: ["/use-cases/untrusted-code", "/use-cases/development-sandboxes", "/use-cases/local-first", "/use-cases/team-workspaces"]
 ---
 
-Run something you do not trust yet, such as an install script, a new
-dependency, a repository from a stranger, or an agent with full permissions,
-where it cannot touch your files or your keys. Give it a VM with a one-time
-copy of the project instead of a live mount, and remove the VM when you are
-done.
+Run an unfamiliar repo, install script, or full-permission agent in a disposable VM that cannot touch your host files or keys—or share one reproducible setup across a team with `codewire.yaml` or a preset.
 
-The output below is from a real run on Linux.
-
-## 1. Create a VM with a copy of the project
+{% aside(kind="note") %}
+**Pieces used:** **Environment** (`scratch`, local VM or hosted) · **Image** (`workspace` default) · **Workspace** (`--path-mode copy` or `clone` into `/workspace`) · **Profile / Credentials** (none by default) · **Preset** (optional for teams).
+{% end %}
 
 ```sh
-cw create --local --name scratch --path . --path-mode copy
+cw create --local --name scratch --path . --path-mode copy   # one-time copy, no credentials
+cw run --in scratch --no-tty -- ./untrusted-script.sh        # isolated kernel + Docker
+cw rm --local scratch                                        # deletes VM and its copy
 ```
 
-```text
-Create a local sandbox
-  Name         scratch
-  Config       flags only, no codewire.yaml found; default workspace image
-  Workspace    one-time copy of ~/my-app
-  Image        Codewire workspace (default)
-  Resources    2 vCPU · 4 GiB RAM · 20 GiB disk
-  Docker       on (8 GiB data disk)
-  Credentials  none
-  App secrets  none
-  Policy       open
-  Ports        none
-Create with these settings?
-› Create environment
-  Edit settings
-  Cancel
-```
+## Choose how your workspace enters the VM
 
-`--path-mode copy` copies the folder once, as it is now, uncommitted work
-included, into `/workspace` on the VM's own disk. Nothing the VM does reaches
-the original. Compare the default live mount, whose review warns that guest
-root can change and delete files in the mounted directory. That includes
-`.git`: Git hooks and settings written there run on your machine the next time
-you use git in that folder. For code you don't trust, use `--path-mode clone`
-or `copy`. Pulling a VM's commits brings no hooks or git config; copying a
-repository's `.git` directory out of a VM with `cw cp` does, so copy files or
-pull commits instead.
+| Mode | What goes into `/workspace` | Host files safe? |
+| --- | --- | --- |
+| `--path-mode clone` | Fresh Git clone of committed state only | Yes (safest) |
+| `--path-mode copy` | One-time copy of folder (including uncommitted edits) | Yes |
+| `--path-mode mount` *(default)* | Live read-write mount of your folder | **No**—guest root can edit/delete host files |
 
-`Credentials  none` means no provider credentials, SSH keys or application
-secrets are available inside. Add them only when the code has earned them.
+{% aside(kind="caution") %}
+With a live mount (`--path-mode mount`), untrusted code can modify `.git` hooks or config that `git` on your host runs later. Use `clone` or `copy` for untrusted code, and pull commits rather than copying `.git` out with `cw cp`.
+{% end %}
 
-## 2. Let it do its worst
+## Reproducible setups for a project or team
 
-```sh
-cw run --in scratch --name look --no-tty -- ls -A /workspace
-cw run --in scratch --name wipe --no-tty -- sh -c 'rm -rf /workspace/index.html && ls -A /workspace'
-```
+- **Per-repo (`codewire.yaml`):** check a [`codewire.yaml`](@/environments/codewire-yaml.md) into your repo with `image`, `install_command`, `ports`, and `workspace.vm_only` so everyone runs `cw create --local --name app` and gets the same environment.
+- **Org-wide ([Presets](@/environments/presets.md)):** save a shared hosted template (`cw preset create team-web --image workspace --ttl 2h`) so teammates create from `--preset team-web`.
 
-```text
-✓ Started session scratch/look · local VM
-index.html
-✓ Started session scratch/wipe · local VM
-```
+## What's isolated (and what isn't)
 
-The VM's copy is gone. Your folder is not:
-
-```sh
-ls
-```
-
-```text
-index.html
-node_modules
-target
-```
-
-The VM has its own kernel, so a process that escalates to root inside it is
-root in the VM, not on your machine. Docker inside the VM is the VM's own
-daemon; your machine's Docker is never mounted into it.
-
-## 3. Remove it
-
-```sh
-cw rm scratch
-```
-
-```text
-✓ Environment scratch removed
-  local VM · environment disk removed
-```
-
-## What it does not protect
-
-- **The network.** The VM can reach the internet, so code in it can download
-  more code or send out what it can read. It cannot read your files or keys,
-  because it does not have them.
-- **What you hand it.** A live mount (`--path .`), application secrets and a
-  credential profile are each a choice to share; the
-  [security model](@/reference/security.md) says exactly what each exposes.
-- **A trusted host session** (`--type host`) has no containment at all.
-
-To keep the code off your machine entirely, use a hosted sandbox: the same
-commands without `--local`.
+- **Kernel & Docker:** the VM has its own Linux kernel and its own Docker daemon—root inside the VM is never root on your machine.
+- **Credentials:** without `--profile`, no provider credentials, SSH keys, or application secrets exist in the VM.
+- **Network:** outbound internet is `open` by default. Add `--policy locked` (or a custom allowlist) to restrict network access; see [Egress policies](@/secrets/egress.md).
+- **Keep it off your machine entirely:** drop `--local` to run the same workflow in a hosted sandbox.
 
 ## Related
 
 - [Environments](@/environments/_index.md#where-it-runs)
+- [`codewire.yaml`](@/environments/codewire-yaml.md) and [Presets](@/environments/presets.md)
 - [Security model](@/reference/security.md)

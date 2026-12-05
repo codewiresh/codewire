@@ -1,161 +1,77 @@
 ---
 title: Credentials
-description: Connect Codex, add OpenAI and Anthropic keys, a Claude subscription token or sign-in, SSH keys and GitHub, then build the credential profile an environment uses.
-updated: 2026-11-30
+description: Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a credential profile.
+updated: 2026-12-05
 weight: 1
 aliases: ["/guides/credentials"]
 ---
 
-A provider credential is stored once, then selected through a credential
-profile. Its private material never enters an environment; see
-[Secrets and credentials](@/secrets/_index.md).
-
-Every credential command names its store: `--cloud` for the platform (used by
-hosted sandboxes, usable by local VMs) or `--local` for the protected store on
-your machine (the Secret Service on Linux, the Keychain on macOS; local VMs
-only). Put the flag before the subcommand. At a terminal, `cw` asks when you
-omit it; scripts and `--output json` must pass one. API keys and tokens are
-read from a hidden prompt or standard input, never from the command line.
-
-## Codex (ChatGPT sign-in)
-
-First turn on **Enable device code authorization for Codex** in ChatGPT's
-Security settings. Then:
+A **credential** is one provider key or sign-in stored outside your VM. A **profile** bundles credentials (one per provider slot) so you can attach them to any environment with `--profile`.
 
 ```sh
+# 1. Store credentials (choose --cloud or --local)
 cw credentials --cloud connect codex --name work-codex
-```
+cw credentials --cloud connect claude --name work-claude
+cw credentials --cloud generate ssh --name work-ssh
 
-`cw` shows a code and a URL, waits for you to approve in the browser, and
-stores the login. Repeat the command with the same name to reconnect (`--yes`
-skips the confirmation). Sign-ins are personal: an organization cannot hold
-one.
-
-## API keys
-
-```sh
-printf '%s' "$OPENAI_API_KEY" | cw credentials --cloud add openai --name work-openai
-printf '%s' "$ANTHROPIC_API_KEY" | cw credentials --cloud add anthropic --name work-anthropic
-cw credentials --cloud rotate work-openai        # replace the key; clears its expiry date unless --expires-at
-```
-
-## Claude subscription: sign-in or token
-
-A Claude Pro, Max, Team or Enterprise plan can serve Claude Code instead of an
-API key, in two forms, both connected with `connect` and both your Claude
-subscription: **Claude (sign-in)** shows your plan and usage; **Claude
-(token)** uses `claude setup-token`. Both work with `--local` and `--cloud`.
-
-**Token**: run `claude setup-token` on your own machine, then connect the
-printed token at once (from a hidden prompt, or piped to stdin):
-
-```sh
-claude setup-token
-cw credentials connect claude-token --name work-claude
-```
-
-Codewire records a one-year expiry and shows **Expires soon** in the last 30
-days. Managed and interactive turns work; Claude Code shows "Claude API"
-instead of your plan name and `/usage` is unavailable. Replace it by
-connecting it again, `cw credentials connect claude-token --name work-claude`,
-or with **Replace token** in the dashboard. `cw credentials add
-claude-subscription` still works for one release and prints the new command.
-
-**Sign-in**: `cw credentials connect claude --name claude-login` opens
-Claude's authorization page and asks you to paste the code Claude shows, the
-same with `--cloud` and `--local`. A
-sign-in carries your plan, so `/usage` and plan features work in the sandbox;
-the access token is delivered to the sandbox as Claude Code's own login file.
-See the [security model](@/reference/security.md).
-
-The dashboard offers the API key and the token under
-**Settings → Credentials → Add credential**.
-
-## SSH keys
-
-```sh
-cw credentials --cloud generate ssh --name work-ssh          # Ed25519; prints the public key
-cw credentials --cloud add ssh --name my-key --key-file ~/.ssh/id_ed25519
-```
-
-Inside an environment, `ssh`, `scp` and Git use `SSH_AUTH_SOCK`; the key never
-leaves the store, only signatures do. A GitHub repository clones over SSH
-when the profile has a key.
-
-## GitHub
-
-```sh
-cw credentials --cloud connect github --name work-github
-```
-
-This connects your GitHub account to the Codewire GitHub App and prints the
-installation link; install the App with **Only select repositories**. Your
-GitHub connection is included in every profile automatically. See
-[Git repositories](@/access/git.md).
-
-## Build a profile
-
-A profile has one identity per slot: `codex`, `openai`, `anthropic`, `ssh`.
-The first `set` creates it.
-
-```sh
+# 2. Bundle into a profile
 cw credentials --cloud --profile work set codex work-codex
 cw credentials --cloud --profile work set anthropic work-claude
 cw credentials --cloud --profile work set ssh work-ssh
-cw credentials --cloud --profile work get
-cw credentials --cloud profiles list
+
+# 3. Attach to an environment
+cw create --cloud --name app --profile work
+cw create --local --name app --path . --profile work
 ```
 
-Managed Codex uses the `codex` slot, or the `openai` slot without one; Claude
-Code uses the `anthropic` slot. Setting a slot again makes a new revision;
-environments keep the revision they selected.
+Every `cw credentials` command names its store before the subcommand: `--cloud` (platform store; works with cloud sandboxes and local VMs) or `--local` (Linux Secret Service / macOS Keychain; local VMs only). API keys and tokens are read from a hidden prompt or stdin, never CLI arguments.
 
-## Use it in an environment
+## Add or connect providers
+
+| Provider | Command (`--cloud` or `--local`) | Notes |
+| --- | --- | --- |
+| **Codex (ChatGPT sign-in)** | `cw credentials --cloud connect codex --name NAME` | Enable *Device code authorization for Codex* in ChatGPT Security settings first. Personal only. |
+| **Claude (sign-in)** | `cw credentials --cloud connect claude --name NAME` | Full Pro/Max/Team/Enterprise plan + `/usage` support. |
+| **Claude (setup token)** | `claude setup-token` then `cw credentials --cloud connect claude-token --name NAME` | 1-year token; no `/usage` display. |
+| **Antigravity (Google sign-in)** | `cw credentials --cloud connect antigravity --name NAME` | For managed and interactive `agy`. |
+| **OpenAI / Anthropic / Gemini API key** | `printf '%s' "$API_KEY" \| cw credentials --cloud add openai\|anthropic\|gemini --name NAME` | Rotate anytime with `cw credentials --cloud rotate NAME`. |
+| **SSH key** | `cw credentials --cloud generate ssh --name NAME` or `add ssh --name NAME --key-file PATH` | Exposed via `SSH_AUTH_SOCK`; private key never enters the VM. |
+| **GitHub** | `cw credentials --cloud connect github --name NAME` | Installs the Codewire GitHub App (**Only select repositories**); included in every profile automatically. |
+
+## Build and attach a profile
+
+A profile has one slot per provider: `codex`, `openai`, `anthropic`, `antigravity`, `gemini`, `ssh`. The first `set` creates the profile; updating a slot creates a new revision (existing environments keep the revision they selected).
 
 ```sh
-cw create --name app --image workspace --profile platform:work
-cw create --local --name app --path . --profile local:work
-cw update app --profile platform:work      # a confirmed restart; workspace data stays
+cw credentials --cloud --profile work get
+cw credentials --cloud profiles list
+cw credentials --cloud profiles default work      # change default cloud profile
+```
+
+Attach or change a profile on an environment:
+
+```sh
+cw create --profile work                          # uses matching store (--cloud or --local)
+cw create --local --profile platform:work         # explicit store qualifier when mixing
+cw create --no-profile                            # attach no credentials
+cw update app --profile work                      # restarts after confirmation; disk stays
 cw update app --clear-profile
 ```
 
-Your first cloud profile is your default: a cloud `cw create` that names no
-profile uses it, and `cw create --no-profile` uses none. Change it with
-`cw credentials --cloud profiles default NAME`. The default can't be deleted
-while it is the default; make another profile the default first.
+Your first cloud profile becomes your default for cloud creates unless you pass `--no-profile`. Managed Codex uses `codex` (falling back to `openai`), Claude Code uses `anthropic`, and `agy` uses `antigravity` (or `gemini`).
 
-In the dashboard, **Create Sandbox** has a credential profile picker, and a
-Sandbox's **Edit secrets and credentials** changes it later. The credentials
-page shows **Needs attention** when an identity needs reconnecting.
-
-A selected credential is used only for the requests that carry Codewire's
-placeholder for it. In a local VM, a request with your own key follows the
-network policy instead: untouched under `open`, refused under `locked` unless
-a rule allows the provider's host ([Egress policies](@/networking/egress.md)).
-
-## Inspect, revoke, delete
+## Inspect, revoke, and delete
 
 ```sh
-cw credentials --cloud list
+cw credentials --cloud list                       # metadata only
 cw credentials --cloud get work-codex
-cw credentials --cloud rename work-openai personal-openai
-cw credentials --cloud revoke work-openai     # stops Codewire's use at the next request
-cw credentials --cloud delete work-openai     # revokes it first if it's active
+cw credentials --cloud rename OLD NEW
+cw credentials --cloud revoke NAME                # stops use at next request
+cw credentials --cloud delete NAME                # revokes first if active
 ```
 
-Both ask first at a terminal; a script passes `--yes`. Revoking a Codex
-sign-in also asks OpenAI to revoke it, and `cw` says whether OpenAI confirmed.
-For a GitHub connection made through Codewire's GitHub App, Codewire asks
-GitHub to revoke its access token; GitHub keeps your authorization of Codewire
-until you revoke it in your GitHub settings. An API key keeps working at its provider
-until you revoke it in the provider's console. After each revoke or delete,
-`cw` says which of these applies.
-
-## Local VMs and the Secret Service
-
-A local VM uses `local:NAME` or `platform:NAME` profiles. The local store needs
-a running, unlocked Secret Service on Linux; on macOS it is the Keychain.
-`cw credentials --local connect codex`, `connect github` and `connect claude`
-run the same sign-ins as the platform from the `cw` process; Claude
-subscription tokens are still platform-only. When you create a local VM with a
-profile that has no SSH key, `cw` asks whether to add one.
+{% details(title="Revocation behavior and local Secret Service notes") %}
+- **Revoking:** for Codex sign-ins and GitHub App connections, Codewire also asks OpenAI/GitHub to revoke the token (remove the GitHub App authorization in GitHub settings to sever it completely). For API keys, also revoke them in your provider's console.
+- **Local store:** requires an unlocked Secret Service on Linux (GNOME Keyring / KWallet) or Keychain on macOS. Claude setup tokens are cloud-store only.
+- **Your own keys inside a local VM:** requests without Codewire's placeholder bypass the broker and follow the VM's [egress policy](@/secrets/egress.md).
+{% end %}

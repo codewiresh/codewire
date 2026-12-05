@@ -21,6 +21,11 @@ CANONICAL_ORIGIN = "https://codewire.sh"
 
 CARD_GRID = re.compile(r"\{\{\s*card_grid\((?P<args>.*?)\)\s*\}\}", re.DOTALL)
 ASIDE = re.compile(r'\{%\s*aside\(kind="(?P<kind>\w+)"\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}', re.DOTALL)
+DETAILS = re.compile(
+    r'\{%\s*details\(title="(?P<title>[^"]*)"(?:,\s*open=(?:true|false))?\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}',
+    re.DOTALL,
+)
+TABS = re.compile(r'\{%\s*tabs\(labels=(?P<labels>\[.*?\])\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}', re.DOTALL)
 FIGURE = re.compile(
     r'\{%\s*figure\(source="(?P<source>[\w-]+)",\s*alt="(?P<alt>[^"]*)"\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}',
     re.DOTALL,
@@ -93,6 +98,20 @@ def aside(match: re.Match[str]) -> str:
     return f"> **{match.group('kind').capitalize()}:** {text}"
 
 
+def details(match: re.Match[str]) -> str:
+    title = match.group("title").strip()
+    body = match.group("body").strip()
+    return f"### {title}\n\n{body}"
+
+
+def tabs(match: re.Match[str]) -> str:
+    labels = ast.literal_eval(match.group("labels"))
+    panels = [panel.strip() for panel in match.group("body").split("<!-- tab -->")]
+    if len(labels) != len(panels):
+        raise ValueError(f"tabs shortcode has {len(labels)} labels but {len(panels)} panels")
+    return "\n\n".join(f"#### {label}\n\n{panel}" for label, panel in zip(labels, panels, strict=True))
+
+
 def figure(match: re.Match[str]) -> str:
     # A drawing has no Markdown form: its text alternative and its caption
     # stand in for it.
@@ -111,6 +130,8 @@ def convert(body: str, canonical_by_source: dict[str, str], routes: set[str]) ->
     )
     body = CARD_GRID.sub(card_grid, body)
     body = ASIDE.sub(aside, body)
+    body = DETAILS.sub(details, body)
+    body = TABS.sub(tabs, body)
     body = FIGURE.sub(figure, body)
     body = re.sub(
         r"\{\{\s*security_posture\(\)\s*\}\}",

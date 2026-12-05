@@ -1,47 +1,47 @@
 ---
-title: Configuration
-description: Where cw keeps its files and which environment variables it reads.
-updated: 2026-11-14
+title: Config, flags & env vars
+description: Global CLI flags, placement rules, where cw stores its files, and every environment variable cw reads.
+updated: 2026-12-05
 weight: 9
-aliases: ["/cli/configuration"]
+aliases: ["/cli/configuration", "/reference/cli/conventions", "/cli/conventions", "/reference/cli/environment-variables", "/cli/environment-variables"]
 ---
 
-## Files
+## Global flags & conventions
 
-| Path | Contents |
+| Flag | Meaning |
 | --- | --- |
-| `~/.config/cw/config.json` | Platform server URL and default organization (`CW_CONFIG_DIR` changes the directory) |
-| `~/.config/cw/credentials.json` | Your platform sign-in |
-| `~/.codewire/config.toml` | The local Mesh service's endpoint and identity, the current `cw use` target in the form earlier releases read, the local credential store kind |
-| `~/.codewire/current-environment.toml` | The current environment `cw use` selected: its location, canonical ID, name and, for a cloud environment, organization |
-| `~/.codewire/network_selection.json` | The network new environments join, with its Mesh endpoint and organization (`cw network use`) |
-| `~/.codewire/native-v1/` | Local VM state, disks and logs |
-| `~/.codewire/credentials-v1/` | Local credential records (material is in the Secret Service or Keychain) |
-| `~/.cache/codewire/local-vmm-v1/` | The pinned local VM runtime |
-| `~/.local/share/codewire/cli/` | The managed `cw` version store; `~/.local/bin/cw` links into it |
-| `~/.ssh/config` | The managed `# ---- START CODEWIRE ----` block written by `cw setup ssh` |
-| `~/.config/rex/init.lua`, `~/.config/rex/plugins/codewire/` | The managed `-- >>> codewire >>>` block and the plugin it loads, written by `cw setup rex` (`REX_CONFIG` moves both) |
+| `--cloud`, `--local` | Target cloud or local placement/store (goes before or after the subcommand; never falls back) |
+| `-s, --server URL` | Override platform server URL for one invocation |
+| `--member NAME` | Run a session command against a pinned trusted Linux host (conflicts with `--server`) |
+| `--output json` | Machine-readable output; disables prompts, spinners, and colour |
 
-Session records and output live inside each environment; there is no
-host-side session database.
-
-```sh
-cw config inspect --output json
-```
+- **Names & defaults:** environments match by name or ID; `session-<uuid>` matches by ID only; session commands default to `cw use`.
+- **Secrets on stdin:** API keys and secrets are read from hidden prompts or stdin, never CLI arguments.
+- **Help:** `cw --help` (everyday commands), `cw help --all` (every command), `cw help COMMAND`.
 
 ## Environment variables
 
-Every variable `cw` reads is in
-[Environment variables](@/reference/cli/environment-variables.md).
+| Variable | Effect |
+| --- | --- |
+| `CODEWIRE_SERVER_URL` | Platform server URL (`--server` wins) |
+| `CODEWIRE_API_KEY` | Organization `cw_` API key instead of browser sign-in |
+| `CW_CONFIG_DIR` | Platform config directory (default `~/.config/cw`) |
+| `CW_MESH_DATA_DIR` | Local state directory (default `~/.codewire`; must be absolute) |
+| `CODEWIRE_MESH_URL`, `CODEWIRE_MESH_AUTH_TOKEN`, `CODEWIRE_MESH_NETWORK` | Explicit Mesh endpoint, bearer token, and default network |
+| `XDG_DATA_HOME`, `XDG_BIN_HOME`, `SHELL` | Managed CLI install paths and shell completion |
+| `NO_COLOR`, `CODEWIRE_REDUCED_MOTION`, `TERM=dumb`, `LC_ALL`/`LANG` | Output formatting and accessibility overrides |
+| `CW_DEBUG_TAILNET`, `CW_SSH_TRANSPORT`, `CW_DERP_ONLY`, `CW_TAILNET_*` | Hosted SSH/tailnet transport diagnostics (`auto`\|`tailnet`\|`websocket`) |
+| `CW_ENVIRONMENT`, `CW_SESSION_ID` | Exposed to managed conversations on trusted hosts |
 
-## Guided preset and policy creation
+## Files on disk
 
-At an interactive terminal, `cw preset create` asks for a missing slug and
-image. Optional settings are available through **Edit optional settings**;
-review the organization, image and resource defaults before creation.
-`cw --local policy create` asks for a missing name, offers `locked` or an
-existing policy as its base, and lets you enter allowed destinations. Targets
-without a port allow ports 22, 80 and 443. The review shows the base and added
-rules. Policies are stored on this computer; cloud policy storage is not yet
-available. Supplied arguments skip their questions. Noninteractive and JSON
-calls require explicit inputs and never open a menu.
+Run `cw config inspect --output json` to see resolved paths. Session records and logs live inside each environment, not on the host.
+
+| Path | Contents |
+| --- | --- |
+| `~/.config/cw/config.json`, `credentials.json` | Server URL, default org, and platform sign-in |
+| `~/.codewire/config.toml`, `current-environment.toml`, `network_selection.json` | Local Mesh config, `cw use` target, selected network |
+| `~/.codewire/native-v1/`, `credentials-v1/` | Local VM disks/logs and local credential metadata (secrets live in Keychain/Secret Service) |
+| `~/.cache/codewire/local-vmm-v1/` | Pinned local VM runtime |
+| `~/.local/share/codewire/cli/` | Managed `cw` version store (`~/.local/bin/cw` links here) |
+| `~/.ssh/config`, `~/.config/rex/` | Managed SSH and Rex plugin blocks (`cw setup ssh` / `cw setup rex`) |

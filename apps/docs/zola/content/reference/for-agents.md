@@ -1,7 +1,7 @@
 ---
 title: Documentation for agents
 description: Every page as Markdown, an index in llms.txt and the whole documentation in llms-full.txt, for agents and other tools that read text.
-updated: 2026-11-08
+updated: 2026-12-05
 weight: 9
 ---
 
@@ -44,5 +44,5 @@ cw help create             # one command, with every flag
 cw ls --output json        # machine output that never prompts
 ```
 
-See [Conventions](@/reference/cli/conventions.md) for JSON output and how secret
+See [Conventions](@/reference/cli/configuration.md) for JSON output and how secret
 values are read.

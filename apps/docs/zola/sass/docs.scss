@@ -889,6 +889,23 @@ html {
   font-family: var(--font-mono);
 }
 
+.docs-figure .fig-mono-sm {
+  fill: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.docs-figure .fig-return {
+  fill: none;
+  stroke: var(--fg-tertiary);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.docs-figure .fig-return-head {
+  fill: var(--fg-tertiary);
+}
+
 .docs-figure .fig-flow {
   fill: none;
   stroke: var(--accent);
@@ -1106,47 +1123,176 @@ html {
 }
 
 .docs-aside {
-  display: grid;
-  grid-template-columns: 5rem 1fr;
-  gap: 1rem;
-  margin: 1.25rem 0;
-  padding: 1rem;
-  border: 1px solid var(--info-border);
-  border-radius: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin: 1rem 0;
+  padding: 0.6875rem 0.9375rem;
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--info);
+  border-radius: 0.375rem;
   background: var(--info-muted);
+  color: var(--fg-secondary);
+  font-size: 0.875rem;
+  line-height: 1.55;
 }
 
-.docs-aside > strong {
+.docs-aside-label {
   color: var(--info);
-  font-size: 0.75rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+  line-height: 1.3;
 }
 
-.docs-aside > div > :first-child,
-.docs-aside > div > :last-child {
+.docs-aside-body > :first-child {
   margin-top: 0;
+}
+
+.docs-aside-body > :last-child {
   margin-bottom: 0;
 }
 
+.docs-aside-body p {
+  margin: 0.35rem 0;
+}
+
+.docs-aside-body code {
+  font-size: 0.8125rem;
+}
+
 .docs-aside--tip {
-  border-color: var(--success-border);
+  border-left-color: var(--success);
   background: var(--success-muted);
 }
 
-.docs-aside--tip > strong {
+.docs-aside--tip .docs-aside-label {
   color: var(--success);
 }
 
 .docs-aside--caution,
 .docs-aside--preview {
-  border-color: var(--warning-border);
+  border-left-color: var(--warning);
   background: var(--warning-muted);
 }
 
-.docs-aside--caution > strong,
-.docs-aside--preview > strong {
+.docs-aside--caution .docs-aside-label,
+.docs-aside--preview .docs-aside-label {
   color: var(--warning);
+}
+
+.docs-details {
+  margin: 1rem 0;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--bg-secondary);
+}
+
+.docs-details-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.6875rem 1rem;
+  color: var(--fg-primary);
+  font-size: 0.9375rem;
+  font-weight: 550;
+  line-height: 1.4;
+  cursor: pointer;
+  list-style: none;
+}
+
+.docs-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.docs-details-summary:hover {
+  color: var(--accent);
+}
+
+.docs-details-chevron {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  fill: none;
+  stroke: var(--fg-tertiary);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 140ms ease;
+}
+
+.docs-details[open] > .docs-details-summary .docs-details-chevron {
+  transform: rotate(90deg);
+}
+
+.docs-details-body {
+  padding: 0 1rem 0.9375rem;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--fg-secondary);
+  font-size: 0.9375rem;
+  line-height: 1.65;
+}
+
+.docs-details-body > :first-child {
+  margin-top: 0.75rem;
+}
+
+.docs-details-body > :last-child {
+  margin-bottom: 0;
+}
+
+.docs-tabs {
+  margin: 1rem 0 1.25rem;
+}
+
+.docs-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 0.875rem;
+}
+
+.docs-tab {
+  position: relative;
+  padding: 0.5rem 0.875rem;
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.docs-tab:hover {
+  color: var(--fg-primary);
+}
+
+.docs-tab[aria-selected="true"] {
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+
+.docs-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+.docs-tab-panel > :first-child {
+  margin-top: 0;
+}
+
+.docs-tab-panel > :last-child {
+  margin-bottom: 0;
 }
 
 .docs-card-grid {
@@ -1506,11 +1652,6 @@ html {
 
   .docs-card-grid {
     grid-template-columns: 1fr;
-  }
-
-  .docs-aside {
-    grid-template-columns: 1fr;
-    gap: 0.375rem;
   }
 
   .docs-footer {

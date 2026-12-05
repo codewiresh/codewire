@@ -1,8 +1,9 @@
 ---
-title: Errors
-description: The error codes the Codewire platform returns, what each one means, and what to do next.
-updated: 2026-12-02
+title: Statuses and errors
+description: Environment states reported by cw info and the dashboard, plus platform error codes and fixes.
+updated: 2026-12-05
 weight: 10
+aliases: ["/reference/environment-statuses"]
 ---
 
 When the platform refuses a request, `cw` says why in a sentence, with the
@@ -30,11 +31,11 @@ the message text, which can change.
 | `session_expired` | Your saved sign-in has expired | `cw login` |
 | `bearer_refused` | The token or API key sent with the request isn't accepted: it expired or was revoked | `cw login`, or use a current API key |
 | `forbidden` | Only organization owners and admins may do this | Ask an owner or admin |
-| `access_denied` | Only the environment's creator, or someone it is shared with, may do this | Ask the creator to share it; see [Members and sharing](@/organizations/members.md) |
+| `access_denied` | Only the environment's creator, or someone it is shared with, may do this | Ask the creator to share it; see [Members and sharing](@/organizations/_index.md) |
 | `insufficient_scope` | The sign-in lacks the API scope | `cw login` again |
 | `api_key_scope_violation` | An API key cannot do account-level or global operations | Use your own sign-in for this |
 | `user_token_not_allowed` | A user token can't make API keys or delete the account | Use `cw login` or the dashboard for this |
-| `api_key_permission_denied` | The API key lacks the permission the message names, or no key may do this | Make a key with that permission, or use your own sign-in |
+| `api_key_permission_denied` | The API key lacks the required permission, or no key may do this | Create a key with that `--permission`, or use your own sign-in |
 
 ## Not found
 
@@ -76,7 +77,20 @@ Stopped sandboxes do not count toward either limit. See
 | `organization_deleting` | The organization's deletion has started or failed, so the API opens no new stream into its Sandboxes, such as an exec or a log follow | Nothing reopens them; a failed deletion stays this way until it is retried to the end |
 | `organization_mutation_lease_conflict`, `organization_mutation_barrier_not_drained`, `organization_deletion_stale_generation` | Another change to the organization is still in flight | Wait, reload, and retry |
 
+## Environment statuses
+
+`cw info ENV` and `cw ls` report these states (`cw ls --state STATE` filters by state; `cw prune` removes stuck environments):
+
+| State | Meaning | What to do |
+| --- | --- | --- |
+| `pending`, `creating`, `starting`, `resizing` | Provisioning or transition in progress | Wait (`cw logs ENV --setup --follow` on cloud) |
+| `pending_build`, `building`, `pulling_snapshot` | Fetching or building image layers | Wait (`build_failed`: check setup logs and recreate) |
+| `running` | Ready for sessions, SSH, previews, and agents | — |
+| `stopping`, `stopped` | Compute released; disk kept (`stopped (credit)` = out of credit) | `cw start ENV` |
+| `archiving`, `archived`, `restoring` | Long-term storage states | `cw start ENV` restores archived environments |
+| `destroying`, `destroyed` | Deletion in progress or complete | Protected environments refuse deletion |
+| `error`, `unknown` | Last operation failed or state unreadable | Check `cw info ENV`, `cw daemon repair ENV`, or [Troubleshooting](@/reference/troubleshooting.md) |
+
 ## Related
 
-- [Troubleshooting hosted sandboxes](@/reference/troubleshooting-hosted.md)
-- [Troubleshooting](@/reference/troubleshooting.md) for local VMs
+- [Troubleshooting](@/reference/troubleshooting.md)

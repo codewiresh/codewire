@@ -1,24 +1,14 @@
 ---
 title: Access
-description: "Every way into an environment, for you and for your agents: terminal sessions, SSH and VS Code, Git, files, ports and the desktop."
+description: "Terminal sessions, SSH, VS Code, file copy, ports, Git repositories, and graphical desktops."
 weight: 30
 sort_by: weight
 ---
 
-An environment is reachable only through the ways in that Codewire provides,
-and each one works the same for a person at a terminal and for an agent or
-script. A hosted sandbox is reached over an encrypted tunnel from anywhere you
-are signed in; a local VM only from your own machine.
+Every environment is reached the same way whether you use a terminal, an editor, or a script. Cloud sandboxes connect over an encrypted tunnel from anywhere you are signed in; local VMs connect on your machine.
 
-| To | Use |
-| --- | --- |
-| run a shell, a command or a long job that survives disconnects | [Terminal sessions](@/access/sessions.md) |
-| use `ssh`, `scp`, `rsync` or VS Code Remote | [SSH and VS Code](@/access/ssh-and-vscode.md) |
-| clone or push private repositories without a key in the environment | [Git repositories](@/access/git.md) |
-| move files in or out | [Files](@/access/files.md) |
-| open a server running inside, from a browser or another machine | [Ports and preview URLs](@/access/ports.md) |
-| watch and control a graphical desktop, or let an agent drive one | [Desktop](@/access/desktop.md) |
-
-How the tunnel itself works is in [Networking](@/networking/_index.md). Other
-terminal and agent tools that reach environments are in
-[Integrations](@/integrations/_index.md).
+{{ card_grid(
+  titles=["Terminal sessions", "SSH, VS Code & files", "Ports and preview URLs", "Git repositories", "Desktop"],
+  hrefs=["/docs/access/sessions", "/docs/access/ssh-and-vscode", "/docs/access/ports", "/docs/access/git", "/docs/access/desktop"],
+  descriptions=["Durable shells and background commands that outlive your terminal.", "OpenSSH, scp, rsync, cw cp, port forwarding, and VS Code Remote-SSH.", "Publish HTTPS preview URLs (cloud) or 127.0.0.1 and *.cw.localhost (local).", "Clone and push private repos through the GitHub App or SSH agent socket.", "On-demand XFCE desktop with Chromium via cw desktop or the dashboard."]
+) }}

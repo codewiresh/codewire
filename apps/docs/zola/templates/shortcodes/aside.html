@@ -1,5 +1,5 @@
 {% set label = kind | capitalize %}
 <aside class="docs-aside docs-aside--{{ kind }}" role="note" aria-label="{{ label }}">
-  <strong>{{ label }}</strong>
-  <div>{{ body | markdown | safe }}</div>
+  <span class="docs-aside-label">{{ label }}</span>
+  <div class="docs-aside-body">{{ body | markdown | safe }}</div>
 </aside>

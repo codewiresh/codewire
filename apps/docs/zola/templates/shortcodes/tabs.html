@@ -1,0 +1,13 @@
+{% set panels = body | split(pat="<!-- tab -->") %}
+<div class="docs-tabs" data-docs-tabs>
+  <div class="docs-tablist" role="tablist">
+    {% for label in labels %}
+    <button class="docs-tab" type="button" role="tab" aria-selected="{% if loop.first %}true{% else %}false{% endif %}" tabindex="{% if loop.first %}0{% else %}-1{% endif %}" data-docs-tab-index="{{ loop.index0 }}" data-docs-tab-label="{{ label }}">{{ label }}</button>
+    {% endfor %}
+  </div>
+  {% for panel in panels %}
+  <div class="docs-tab-panel" role="tabpanel"{% if not loop.first %} hidden{% endif %} data-docs-tab-panel="{{ loop.index0 }}">
+    {{ panel | trim | markdown | safe }}
+  </div>
+  {% endfor %}
+</div>

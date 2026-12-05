@@ -20,12 +20,6 @@ source = "content/access/desktop.md"
 output = "access/desktop/index.html"
 
 [[routes]]
-canonical = "/docs/access/files"
-redirect_from = "/docs/access/files/"
-source = "content/access/files.md"
-output = "access/files/index.html"
-
-[[routes]]
 canonical = "/docs/access/git"
 redirect_from = "/docs/access/git/"
 source = "content/access/git.md"
@@ -56,28 +50,16 @@ source = "content/agents/_index.md"
 output = "agents/index.html"
 
 [[routes]]
-canonical = "/docs/agents/messages"
-redirect_from = "/docs/agents/messages/"
-source = "content/agents/messages.md"
-output = "agents/messages/index.html"
+canonical = "/docs/agents/mesh"
+redirect_from = "/docs/agents/mesh/"
+source = "content/agents/mesh.md"
+output = "agents/mesh/index.html"
 
 [[routes]]
 canonical = "/docs/agents/run"
 redirect_from = "/docs/agents/run/"
 source = "content/agents/run.md"
 output = "agents/run/index.html"
-
-[[routes]]
-canonical = "/docs/agents/skills"
-redirect_from = "/docs/agents/skills/"
-source = "content/agents/skills.md"
-output = "agents/skills/index.html"
-
-[[routes]]
-canonical = "/docs/agents/supported"
-redirect_from = "/docs/agents/supported/"
-source = "content/agents/supported.md"
-output = "agents/supported/index.html"
 
 [[routes]]
 canonical = "/docs/environments"
@@ -104,12 +86,6 @@ source = "content/environments/hosts.md"
 output = "environments/hosts/index.html"
 
 [[routes]]
-canonical = "/docs/environments/isolation-evidence"
-redirect_from = "/docs/environments/isolation-evidence/"
-source = "content/environments/isolation-evidence.md"
-output = "environments/isolation-evidence/index.html"
-
-[[routes]]
 canonical = "/docs/environments/lifecycle"
 redirect_from = "/docs/environments/lifecycle/"
 source = "content/environments/lifecycle.md"
@@ -126,18 +102,6 @@ canonical = "/docs/environments/resources"
 redirect_from = "/docs/environments/resources/"
 source = "content/environments/resources.md"
 output = "environments/resources/index.html"
-
-[[routes]]
-canonical = "/docs/environments/services"
-redirect_from = "/docs/environments/services/"
-source = "content/environments/services.md"
-output = "environments/services/index.html"
-
-[[routes]]
-canonical = "/docs/environments/workspace-image"
-redirect_from = "/docs/environments/workspace-image/"
-source = "content/environments/workspace-image.md"
-output = "environments/workspace-image/index.html"
 
 [[routes]]
 canonical = "/docs/install"
@@ -170,58 +134,16 @@ source = "content/integrations/rex.md"
 output = "integrations/rex/index.html"
 
 [[routes]]
-canonical = "/docs/networking"
-redirect_from = "/docs/networking/"
-source = "content/networking/_index.md"
-output = "networking/index.html"
-
-[[routes]]
-canonical = "/docs/networking/egress"
-redirect_from = "/docs/networking/egress/"
-source = "content/networking/egress.md"
-output = "networking/egress/index.html"
-
-[[routes]]
-canonical = "/docs/networking/environment-to-environment"
-redirect_from = "/docs/networking/environment-to-environment/"
-source = "content/networking/environment-to-environment.md"
-output = "networking/environment-to-environment/index.html"
-
-[[routes]]
-canonical = "/docs/networking/mesh"
-redirect_from = "/docs/networking/mesh/"
-source = "content/networking/mesh.md"
-output = "networking/mesh/index.html"
-
-[[routes]]
-canonical = "/docs/networking/your-own-machines"
-redirect_from = "/docs/networking/your-own-machines/"
-source = "content/networking/your-own-machines.md"
-output = "networking/your-own-machines/index.html"
-
-[[routes]]
 canonical = "/docs/organizations"
 redirect_from = "/docs/organizations/"
 source = "content/organizations/_index.md"
 output = "organizations/index.html"
 
 [[routes]]
-canonical = "/docs/organizations/account"
-redirect_from = "/docs/organizations/account/"
-source = "content/organizations/account.md"
-output = "organizations/account/index.html"
-
-[[routes]]
 canonical = "/docs/organizations/api-keys"
 redirect_from = "/docs/organizations/api-keys/"
 source = "content/organizations/api-keys.md"
 output = "organizations/api-keys/index.html"
-
-[[routes]]
-canonical = "/docs/organizations/members"
-redirect_from = "/docs/organizations/members/"
-source = "content/organizations/members.md"
-output = "organizations/members/index.html"
 
 [[routes]]
 canonical = "/docs/organizations/usage"
@@ -266,22 +188,10 @@ source = "content/reference/cli/configuration.md"
 output = "reference/cli/configuration/index.html"
 
 [[routes]]
-canonical = "/docs/reference/cli/conventions"
-redirect_from = "/docs/reference/cli/conventions/"
-source = "content/reference/cli/conventions.md"
-output = "reference/cli/conventions/index.html"
-
-[[routes]]
 canonical = "/docs/reference/cli/cw"
 redirect_from = "/docs/reference/cli/cw/"
 source = "content/reference/cli/cw.md"
 output = "reference/cli/cw/index.html"
-
-[[routes]]
-canonical = "/docs/reference/cli/environment-variables"
-redirect_from = "/docs/reference/cli/environment-variables/"
-source = "content/reference/cli/environment-variables.md"
-output = "reference/cli/environment-variables/index.html"
 
 [[routes]]
 canonical = "/docs/reference/cli/environments"
@@ -320,34 +230,16 @@ source = "content/reference/codewire-yaml.md"
 output = "reference/codewire-yaml/index.html"
 
 [[routes]]
-canonical = "/docs/reference/environment-statuses"
-redirect_from = "/docs/reference/environment-statuses/"
-source = "content/reference/environment-statuses.md"
-output = "reference/environment-statuses/index.html"
-
-[[routes]]
 canonical = "/docs/reference/errors"
 redirect_from = "/docs/reference/errors/"
 source = "content/reference/errors.md"
 output = "reference/errors/index.html"
 
 [[routes]]
-canonical = "/docs/reference/faq"
-redirect_from = "/docs/reference/faq/"
-source = "content/reference/faq.md"
-output = "reference/faq/index.html"
-
-[[routes]]
 canonical = "/docs/reference/for-agents"
 redirect_from = "/docs/reference/for-agents/"
 source = "content/reference/for-agents.md"
 output = "reference/for-agents/index.html"
-
-[[routes]]
-canonical = "/docs/reference/security"
-redirect_from = "/docs/reference/security/"
-source = "content/reference/security.md"
-output = "reference/security/index.html"
 
 [[routes]]
 canonical = "/docs/reference/openssf"
@@ -362,16 +254,16 @@ source = "content/reference/sdks.md"
 output = "reference/sdks/index.html"
 
 [[routes]]
+canonical = "/docs/reference/security"
+redirect_from = "/docs/reference/security/"
+source = "content/reference/security.md"
+output = "reference/security/index.html"
+
+[[routes]]
 canonical = "/docs/reference/troubleshooting"
 redirect_from = "/docs/reference/troubleshooting/"
 source = "content/reference/troubleshooting.md"
 output = "reference/troubleshooting/index.html"
-
-[[routes]]
-canonical = "/docs/reference/troubleshooting-hosted"
-redirect_from = "/docs/reference/troubleshooting-hosted/"
-source = "content/reference/troubleshooting-hosted.md"
-output = "reference/troubleshooting-hosted/index.html"
 
 [[routes]]
 canonical = "/docs/secrets"
@@ -386,10 +278,10 @@ source = "content/secrets/application-secrets.md"
 output = "secrets/application-secrets/index.html"
 
 [[routes]]
-canonical = "/docs/secrets/sandbox-identity"
-redirect_from = "/docs/secrets/sandbox-identity/"
-source = "content/secrets/sandbox-identity.md"
-output = "secrets/sandbox-identity/index.html"
+canonical = "/docs/secrets/credential-proxy"
+redirect_from = "/docs/secrets/credential-proxy/"
+source = "content/secrets/credential-proxy.md"
+output = "secrets/credential-proxy/index.html"
 
 [[routes]]
 canonical = "/docs/secrets/credentials"
@@ -398,10 +290,16 @@ source = "content/secrets/credentials.md"
 output = "secrets/credentials/index.html"
 
 [[routes]]
-canonical = "/docs/secrets/credential-proxy"
-redirect_from = "/docs/secrets/credential-proxy/"
-source = "content/secrets/credential-proxy.md"
-output = "secrets/credential-proxy/index.html"
+canonical = "/docs/secrets/egress"
+redirect_from = "/docs/secrets/egress/"
+source = "content/secrets/egress.md"
+output = "secrets/egress/index.html"
+
+[[routes]]
+canonical = "/docs/secrets/sandbox-identity"
+redirect_from = "/docs/secrets/sandbox-identity/"
+source = "content/secrets/sandbox-identity.md"
+output = "secrets/sandbox-identity/index.html"
 
 [[routes]]
 canonical = "/docs/update"
@@ -426,18 +324,6 @@ canonical = "/docs/use-cases/coding-agents"
 redirect_from = "/docs/use-cases/coding-agents/"
 source = "content/use-cases/coding-agents.md"
 output = "use-cases/coding-agents/index.html"
-
-[[routes]]
-canonical = "/docs/use-cases/development-sandboxes"
-redirect_from = "/docs/use-cases/development-sandboxes/"
-source = "content/use-cases/development-sandboxes.md"
-output = "use-cases/development-sandboxes/index.html"
-
-[[routes]]
-canonical = "/docs/use-cases/personal-assistants"
-redirect_from = "/docs/use-cases/personal-assistants/"
-source = "content/use-cases/personal-assistants.md"
-output = "use-cases/personal-assistants/index.html"
 
 [[routes]]
 canonical = "/docs/use-cases/preview-environments"

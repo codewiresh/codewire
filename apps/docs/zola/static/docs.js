@@ -123,6 +123,35 @@
     const name = groupName(group);
     if (name in folds && !group.querySelector("[aria-current=page]")) group.open = folds[name];
   });
+
+  // Keep the sidebar scroll position across page navigations, while ensuring
+  // the current page stays visible if reached via search or an in-page link.
+  const sidebar = document.getElementById("docs-sidebar");
+  const sidebarScrollKey = "codewire-docs-sidebar-scroll";
+  if (sidebar) {
+    const saveSidebarScroll = () => {
+      try {
+        window.sessionStorage.setItem(sidebarScrollKey, String(sidebar.scrollTop));
+      } catch (_error) {}
+    };
+    try {
+      const saved = window.sessionStorage.getItem(sidebarScrollKey);
+      if (saved !== null) {
+        const top = Number(saved);
+        if (Number.isFinite(top) && top >= 0) sidebar.scrollTop = top;
+      }
+    } catch (_error) {}
+    const activeLink = sidebar.querySelector("[aria-current='page']");
+    if (activeLink) {
+      const sidebarRect = sidebar.getBoundingClientRect();
+      const linkRect = activeLink.getBoundingClientRect();
+      if (linkRect.top < sidebarRect.top || linkRect.bottom > sidebarRect.bottom) {
+        activeLink.scrollIntoView({ block: "nearest", behavior: "auto" });
+      }
+    }
+    sidebar.addEventListener("scroll", saveSidebarScroll, { passive: true });
+    window.addEventListener("pagehide", saveSidebarScroll);
+  }
   let filtering = false;
   groups.forEach((group) => group.addEventListener("toggle", () => {
     if (filtering) return;
@@ -261,5 +290,43 @@
       group.open = query ? anyItem : initiallyOpen.get(group);
     });
     window.setTimeout(() => { filtering = false; });
+  });
+
+  // Tabbed variants (e.g. Local VM / Hosted sandbox) sync across a page by label.
+  const tabGroups = [...document.querySelectorAll("[data-docs-tabs]")];
+  const activateTab = (group, index) => {
+    const tabs = [...group.querySelectorAll("[data-docs-tab-index]")];
+    const panels = [...group.querySelectorAll("[data-docs-tab-panel]")];
+    tabs.forEach((tab, i) => {
+      const selected = i === index;
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      tab.tabIndex = selected ? 0 : -1;
+    });
+    panels.forEach((panel, i) => {
+      panel.hidden = i !== index;
+    });
+  };
+  tabGroups.forEach((group) => {
+    const tabs = [...group.querySelectorAll("[data-docs-tab-index]")];
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => {
+        const label = tab.dataset.docsTabLabel;
+        activateTab(group, index);
+        tabGroups.forEach((other) => {
+          if (other === group) return;
+          const match = [...other.querySelectorAll("[data-docs-tab-index]")].findIndex(
+            (candidate) => candidate.dataset.docsTabLabel === label
+          );
+          if (match >= 0) activateTab(other, match);
+        });
+      });
+      tab.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        const next = (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        tabs[next].click();
+        tabs[next].focus();
+      });
+    });
   });
 })();

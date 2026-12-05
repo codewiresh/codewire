@@ -1,7 +1,7 @@
 ---
 title: Git repositories
 description: Create environments from private GitHub repositories through the Codewire GitHub App or an SSH key, without a token in the environment.
-updated: 2026-11-20
+updated: 2026-12-05
 weight: 3
 aliases: ["/guides/private-repositories"]
 ---
@@ -80,4 +80,4 @@ project file. See [`codewire.yaml`](@/environments/codewire-yaml.md).
 
 Inside the VM, `git` and `gh` use the GitHub connection only when the VM's
 network policy allows both `github.com` and `api.github.com`. See
-[Egress policies](@/networking/egress.md).
+[Egress policies](@/secrets/egress.md).

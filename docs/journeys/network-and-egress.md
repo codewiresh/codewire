@@ -12,7 +12,7 @@ Program #3997 and its issues #3999 (local VMs), #4000 (hosted Sandboxes),
 The owner's rule of 2026-11-15 (#3013) is that the spec and the journey are
 written first and code follows; a review refuses code this file does not
 describe. What ships today is in `docs/dev/SECRETS-AND-CREDENTIALS.md` and in
-the user docs (`apps/docs/zola/content/networking/egress.md`).
+the user docs (`apps/docs/zola/content/secrets/egress.md`).
 
 **Agents use the real provider hosts.** Retiring the base-URL routes for
 agents (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and Codex's managed provider)
@@ -93,7 +93,7 @@ it again and record it in this file.
 
 Issue: #2537. Code: `crates/codewire-egress-policy`,
 `crates/codewire-egress-broker`. User docs:
-`apps/docs/zola/content/networking/egress.md`.
+`apps/docs/zola/content/secrets/egress.md`.
 
 - **Entry points:** `cw --local policy create | list | allow | rm | check |
   delete`; `cw create --local --policy REF`; `cw update ENV --policy REF`;

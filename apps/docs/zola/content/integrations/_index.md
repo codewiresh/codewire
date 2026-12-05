@@ -16,15 +16,15 @@ gives each new workspace its own local VM or cloud sandbox.
 
 | To | Use |
 | --- | --- |
-| run commands and attach to sessions from Rex's command palette | [Install the Rex plugin](@/integrations/rex.md#install-the-codewire-plugin) |
 | keep Rex sessions running inside an environment | [Run a Rex server in an environment](@/integrations/rex.md#run-a-rex-server-in-an-environment) |
+| run commands and attach to sessions from Rex's command palette | [Install the Rex plugin](@/integrations/rex.md#install-the-codewire-plugin) |
 | run Orca workspaces in environments, or connect Orca to one | [Install the Orca plugin](@/integrations/orca.md#install-the-codewire-plugin) |
 | open shells and agents in environments from herdr | [herdr](@/integrations/herdr.md) |
 
 ## Agents and libraries
 
 Run Claude Code, Codex, Cursor, Kimi, Pi, Gemini CLI, Amp, or any other terminal
-agent in a [persistent Codewire session](@/agents/supported.md). The environment
+agent in a [persistent Codewire session](@/agents/_index.md). The environment
 keeps running when you disconnect; install additional tools inside it as needed.
 
 [pi-durable](https://github.com/earendil-works/pi/tree/main/packages/durable)

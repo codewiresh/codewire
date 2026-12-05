@@ -4,7 +4,7 @@ This walk proves that Sandboxes and local VMs on one Mesh Network reach each
 other's published ports and nothing else does, and that the dashboard shows
 the same Mesh Networks, nodes and join state as `cw`. `SPEC.md` "Networking
 and egress" defines Mesh. The user docs are
-`apps/docs/zola/content/networking/mesh.md` and
+`apps/docs/zola/content/agents/mesh.md` and
 `apps/docs/zola/content/use-cases/agentic-collaboration.md`. The format is in
 [README.md](README.md).
 

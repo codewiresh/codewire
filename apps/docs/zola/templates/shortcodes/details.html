@@ -1,0 +1,7 @@
+<details class="docs-details"{% if open is defined and open %} open{% endif %}>
+  <summary class="docs-details-summary">
+    <span>{{ title }}</span>
+    <svg class="docs-details-chevron" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>
+  </summary>
+  <div class="docs-details-body">{{ body | markdown | safe }}</div>
+</details>

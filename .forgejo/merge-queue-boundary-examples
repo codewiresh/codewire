@@ -102,7 +102,7 @@ egress crates/codewire-derp/** crates/codewire-derp/Cargo.toml
 egress crates/codewire-udp-relay/** crates/codewire-udp-relay/Cargo.toml
 egress crates/codewire-tailnet/** crates/codewire-tailnet/Cargo.toml
 egress crates/codewire-kvm-device-plugin/** crates/codewire-kvm-device-plugin/Cargo.toml
-egress **/*egress* apps/docs/zola/content/networking/egress.md
+egress **/*egress* apps/docs/zola/content/secrets/egress.md
 egress **/*egress*/** crates/codewire-cli/src/hosted_egress/derp_roots.rs
 egress **/*polic* .gitea/workflows/policy-drift.yml
 egress **/*polic*/** crates/codewire-cli/src/commands/policy/platform.rs

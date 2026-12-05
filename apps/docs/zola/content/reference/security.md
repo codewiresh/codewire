@@ -1,9 +1,9 @@
 ---
 title: Security model
 description: What isolates an environment, where secrets and credentials live, and what each placement does not protect.
-updated: 2026-11-20
+updated: 2026-12-05
 weight: 4
-aliases: ["/security"]
+aliases: ["/security", "/environments/isolation-evidence"]
 ---
 
 This page describes the boundaries Codewire enforces and the ones it does not.
@@ -57,7 +57,7 @@ through the platform to the daemon.
 Preview URLs forward HTTPS requests to one application port. A private preview
 requires the viewer's Codewire sign-in; Codewire cookies and headers never
 reach the application, and the proxy strips the credential it authenticated
-with. See [Networking and previews](@/networking/_index.md).
+with. See [Networking and previews](@/agents/mesh.md).
 
 ## Application secrets and provider credentials
 
@@ -128,6 +128,10 @@ your account deletes your feedback; deleting an organization keeps the
 feedback without the organization. Only Codewire's platform admins can read
 feedback; it is never shown to other users. See
 [cw feedback](@/reference/cli/cw.md#cw-feedback).
+
+## Inspecting isolation evidence (`cw report`)
+
+Run `cw report ENV` (or `--output json`) on any cloud sandbox to inspect its runtime handler (`kata-clh` Kata Containers + Cloud Hypervisor), isolation tier (`standard`), pinned image digests, and explicit warnings about what is and is not attested. Local VMs and trusted hosts do not emit a report.
 
 ## What you still own
 

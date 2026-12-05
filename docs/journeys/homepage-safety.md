@@ -30,7 +30,7 @@ proved by [local-vm-credentials-smoke.md](local-vm-credentials-smoke.md) and
 
 - **Gotchas:** the hosts, the policy name `npm-only` and both credential
   strings are made up. The refusal line follows `cw policy check` in the
-  [egress policies](../../apps/docs/zola/content/networking/egress.md)
+  [egress policies](../../apps/docs/zola/content/secrets/egress.md)
   documentation; if that wording changes, this section changes with it. The
   caption identifies the local example and points readers to `cw info NAME`
   for a hosted sandbox’s policy and enforcement status.

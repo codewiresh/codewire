@@ -1,92 +1,48 @@
 ---
 title: Secrets and credentials
-description: Application secrets reach your processes; provider credentials never enter the environment. Profiles select which ones an environment uses.
+description: Provider credentials stay outside your VM behind a proxy; application secrets are env vars your app reads.
 weight: 50
 sort_by: weight
 aliases: ["/concepts/secrets-and-credentials"]
 ---
 
-Codewire keeps two kinds of sensitive value, and they go to different places.
+Codewire separates sensitive values into **two buckets**, depending on whether your VM should ever see the raw value:
 
-| You have | It is | Where it goes |
-| --- | --- | --- |
-| a value your application reads, such as `DATABASE_URL` | an [application secret](@/secrets/application-secrets.md) | into the environment's processes, as an environment variable |
-| a key or sign-in a tool uses to reach a provider: a model API key, your GitHub connection, an SSH key | a [provider credential](@/secrets/credentials.md) | nowhere near the environment: Codewire uses it on the environment's behalf |
-| infrastructure of yours that code in a cloud Sandbox must reach, such as a Kubernetes cluster | a [Sandbox identity token](@/secrets/sandbox-identity.md), not yet released | minted inside the Sandbox for 10 minutes at most; your system trusts your organization's issuer |
+- **[Provider credentials](@/secrets/credentials.md)** *(Anthropic, Codex/OpenAI, GitHub, SSH)* — **stay outside the VM.** Codewire gives the VM a placeholder (or SSH agent socket) and swaps in the real key at the proxy. Group credentials into a **profile** and attach it with `--profile work`.
+- **[Application secrets](@/secrets/application-secrets.md)** *(`DATABASE_URL`, app tokens)* — **env vars your app reads.** Plain secrets are injected into VM processes; pass `--host` to make one host-bound so it stays behind the proxy too.
 
-Storing either does nothing by itself. An environment gets only the secrets and
-the credential profile you select for it.
+Storing a secret or credential does nothing by itself—an environment only gets what you explicitly select (`--profile`, `--secrets`, `--user-secrets`, `--org-secrets`).
+
+{% figure(source="credential-proxy", alt="Inside the VM, agents, apps, and Git hold only cwp1_ placeholders, host-bound placeholders, or SSH_AUTH_SOCK, while plain application secrets like DATABASE_URL are readable by VM processes. Outside the VM, the Credential proxy reads real API keys, tokens, and SSH keys from the Protected store (platform store, Keychain, or keyring), which never cross into the VM. Outbound HTTPS requests to bound providers like api.anthropic.com, api.github.com, or api.stripe.com swap the placeholder for the real key and redact the real key from responses. Requests to any unbound host bypass the proxy without swapping, so a leaked placeholder grants nothing.") %}
+  Credentials and host-bound secrets stay outside the VM and are swapped in by the proxy only on bound HTTPS hosts. Plain application secrets are injected directly into VM processes.
+{% end %}
 
 ## Try it
 
 ```sh
-cw secrets --cloud --user set GREETING                  # type the value; it is never shown again
-cw credentials --cloud generate ssh --name my-key       # prints the public key for your Git host
-cw credentials --cloud --profile me set ssh my-key      # your first profile becomes your default
-cw create --name app --image workspace --user-secrets platform   # your secrets; your default profile
+# Store a provider credential and bundle it into a profile
+cw credentials --cloud generate ssh --name my-key
+cw credentials --cloud --profile work set ssh my-key
+
+# Store an application secret (read from hidden prompt or stdin)
+cw secrets --cloud --user set GREETING
+
+# Attach both to a new environment
+cw create --name app --image workspace --profile work --user-secrets platform
 cw exec --in app -- sh -c 'echo "$GREETING"'
 ```
 
-The last command prints the value you typed. Inside `app`, `git` and `ssh` sign
-with `my-key` through a socket, and the private key stays with Codewire. The
-[Quickstart](@/quickstart.md) runs the same steps with their output.
+## Cloud store vs local store
 
-## Application secrets
+Every `cw secrets` and `cw credentials` command targets either `--cloud` (Codewire platform) or `--local` (your machine's Keychain or Secret Service). Cloud sandboxes use cloud stores only; local VMs can use either. Codewire never copies values between them.
 
-A secret is a named value stored write-only: after you set it, lists show only
-its key and timestamps. Pick a scope when you store it, and select the scope
-when you create the environment:
+## Next
 
-| Scope | Store with | Select with |
-| --- | --- | --- |
-| Organization | `cw secrets --cloud --organization set KEY` (owners and admins) | `--org-secrets` |
-| Personal | `cw secrets --cloud --user set KEY`, or `--local --user` on your machine | `--user-secrets platform` or `local` |
-| Project, a named collection | `cw secrets --cloud --project NAME set KEY` | `--secrets NAME` |
-
-Every process the environment starts gets the selected values under their own
-names: setup commands, shells, `cw run` and `cw exec` commands and managed
-agents. Those processes and the environment's root can read them. See
-[Application secrets](@/secrets/application-secrets.md).
-
-## Provider credentials
-
-A credential is a named identity for a provider. Its private material stays in a
-protected store, on the platform or on your machine (the Secret Service on
-Linux, the Keychain on macOS). The environment gets a way to use it, never the
-material:
-
-| Provider | What the environment gets |
-| --- | --- |
-| Codex and OpenAI, Anthropic | a local HTTP route; Codewire adds the real key to each request and redacts it from responses |
-| GitHub | Git over HTTPS and `gh` through a route that adds the token |
-| SSH | an agent socket; Codewire signs, and only signatures cross |
-
-Your own Codex and Claude sign-ins are the exception: so that plan features
-work, their access tokens are written into the environment as those clients'
-login files. See the [security model](@/reference/security.md).
-
-An environment selects credentials through a **credential profile**: a named
-set of one identity per provider. Your first cloud profile is your default, and
-a cloud `cw create` that names no profile uses it. See
-[Credentials](@/secrets/credentials.md).
-
-## On the platform or on your machine
-
-Every `cw secrets` and `cw credentials` command names its store: `--cloud` for
-the platform, `--local` for the protected store on your machine. A hosted
-sandbox selects platform sources only; a local VM may select either. Codewire
-never copies values between the two.
-
-- [Credentials](@/secrets/credentials.md): add, connect and build a profile.
-- [Credential proxy](@/secrets/credential-proxy.md): placeholders, HTTPS swap
-  rules, response redaction, live rotation and limits.
-- [Application secrets](@/secrets/application-secrets.md): store and select
-  values.
-- [CLI: secrets and credentials](@/reference/cli/secrets-and-credentials.md).
+- [Credentials](@/secrets/credentials.md): connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH, and build profiles.
+- [Application secrets](@/secrets/application-secrets.md): store project, org, and personal env vars.
+- [Credential proxy](@/secrets/credential-proxy.md): how placeholders, host-bound secrets, and response redaction work.
+- [Sandbox identity tokens](@/secrets/sandbox-identity.md) *(preview, not yet released)*: short-lived OIDC tokens for your own infrastructure.
 
 ## FAQ
 
-**What does an agent see?** The environment's files, the application secrets
-you selected (by name), and a local route to the providers in its credential
-profile. Never the provider credentials themselves, apart from the sign-in
-tokens the [security model](@/reference/security.md) names.
+**What can an agent inside the VM actually see?** Your project files, any plain application secrets you selected, and placeholders/routes for the providers in its profile—not the raw provider keys (see the [security model](@/reference/security.md) for the two sign-in token exceptions when front-door interception is off).

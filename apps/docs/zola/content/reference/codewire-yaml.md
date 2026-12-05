@@ -1,7 +1,7 @@
 ---
 title: codewire.yaml keys
 description: Every key codewire.yaml accepts, with its type and limits.
-updated: 2026-11-28
+updated: 2026-12-05
 weight: 2
 ---
 
@@ -20,14 +20,14 @@ keys apply in `codewire.local.yaml` and in every file merged with repeated
 | `image` | string | `workspace` for the Codewire image, or any OCI reference |
 | `repositories` | list | `source`, optional `branch` or `revision`, `destination` under `/workspace` or `/workspace` itself, optional `known_hosts` lines for SSH sources other than `github.com`; up to 64; a destination may lie inside another repository's, which is cloned first |
 | `working_directory` | string | default `/workspace` |
-| `install_command`, `startup_script` | string | install runs once at setup; startup runs at every boot and must finish ([Services after a start](@/environments/services.md)) |
+| `install_command`, `startup_script` | string | install runs once at setup; startup runs at every boot and must finish ([Services after a start](@/environments/codewire-yaml.md)) |
 | `environment` | map | plain variables, up to 256; never secret values |
 | `secrets` | object | `organization: true`, `user: local|platform`, `project: NAME` |
 | `credentials` | object | `profile: NAME`, `local:NAME` or `platform:NAME` |
-| `network` | object | local VMs only: `policy: NAME`, the [network policy](@/networking/egress.md) to select at create: `open`, `locked` or a policy from `cw policy`; `--policy` overrides it. It names a policy and never holds rules |
+| `network` | object | local VMs only: `policy: NAME`, the [network policy](@/secrets/egress.md) to select at create: `open`, `locked` or a policy from `cw policy`; `--policy` overrides it. It names a policy and never holds rules |
 | `ports` | list | `port` with `label` and `access` for a preview; `host_port` and `guest_port` for a local VM port; on a local VM a `label` also serves the port at `https://{label}-{env}.cw.localhost` when the two form one DNS label |
 | `cpu`, `memory`, `disk` | quoted strings | `100m` to `256` CPUs; `128Mi` to `1Ti`; whole GiB from `1Gi` to `16384Gi` |
-| `skills` | list | `source: repository` with `path` (relative to `/workspace`), or `source: user` with `name` (from `~/.codewire/skills`); optional `agents` list to target specific agents (defaults to all supported agents). See [Agent skills](@/agents/skills.md) |
+| `skills` | list | `source: repository` with `path` (relative to `/workspace`), or `source: user` with `name` (from `~/.codewire/skills`); optional `agents` list to target specific agents (defaults to all supported agents). See [Agent skills](@/agents/_index.md) |
 | `mounts` | list | local VMs only: `source`, `destination`, `mode: copy|direct`, `read_only` (required for `direct`); a `direct` mount may be `/workspace` itself when it is the only workspace source |
 | `workspace.vm_only` | list | local VMs only: folders kept on the VM disk under a live mount; default `node_modules`, `target`, `.venv` |
 | `workspace.path_mode` | string | local VMs only: `mount`, `copy`, `clone` or `empty`, the default for `--path-mode`, which overrides it; with repositories, `mount` or `clone` |
