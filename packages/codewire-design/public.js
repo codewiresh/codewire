@@ -369,11 +369,14 @@ void main() {
         frag.appendChild(makeCursor(false));
         out.replaceChildren(frag);
       };
+      const pane = out.parentElement;
+      const keepBottom = () => { if (pane) pane.scrollTop = pane.scrollHeight; };
       const play = async () => {
         if (reduce) { renderFull(); return; }
         clearTimers();
         const id = ++runId;
         out.replaceChildren();
+        if (pane) pane.scrollTop = 0;
         const cursor = makeCursor(false);
         const promptSpan = document.createElement('span');
         promptSpan.className = 'p';
@@ -397,23 +400,28 @@ void main() {
             while (true) {
               const n = Math.min(step.text.length, Math.floor((performance.now() - t0) / charMs) + 1);
               cmdNode.textContent = step.text.slice(0, n);
+              keepBottom();
               if (n >= step.text.length) break;
               if (!(await wait(22, id))) return;
             }
             cursor.className = 'win-cur';
             if (!(await wait(step.pauseAfter || 240, id))) return;
             cursor.before(document.createTextNode('\n'));
+            keepBottom();
           } else {
             if (!(await wait(step.delay || 240, id))) return;
             const frag = document.createDocumentFragment();
             appendTokens(frag, step.tokens);
             frag.appendChild(document.createTextNode('\n'));
             cursor.before(frag);
+            keepBottom();
           }
         }
         const endPrompt = document.createElement('span'); endPrompt.className = 'p'; endPrompt.textContent = '$ ';
         cursor.before(endPrompt);
+        keepBottom();
         if (!(await wait(5200, id))) return;
+        while (!heroVis && id === runId) { if (!(await wait(200, id))) return; }
         if (id === runId) play();
       };
       new IntersectionObserver((es) => { heroVis = es[0].isIntersecting; }).observe(heroWin);
@@ -481,6 +489,8 @@ void main() {
         if (titleEl) titleEl.textContent = WB_TITLES[k] || 'Codewire';
         const tabsEl = $('#sdkTabs');
         if (tabsEl) tabsEl.hidden = k !== 'sdk';
+        const stageEl = $('.wb-stage', wbSec);
+        if (stageEl) stageEl.dataset.wbActive = k;
       };
 
       wbItems.forEach((item, idx) => {
