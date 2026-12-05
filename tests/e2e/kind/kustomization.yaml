@@ -340,6 +340,35 @@ patches:
       - op: replace
         path: /spec/variables/12/expression
         value: "['CODEWIRE_WORKSPACE_SHIM_ADDR', 'HOME', 'USER', 'CODEWIRE_WORKSPACE_BINDING_URL', 'CODEWIRE_POD_UID', 'CODEWIRE_WORKSPACE_POOL_REVISION', 'DOCKER_HOST', 'DOCKER_TLS_CERTDIR', 'CODEWIRE_DOCKER_DATA_IMAGE', 'CODEWIRE_DOCKER_DATA_ROOT', 'CODEWIRE_DOCKER_DATA_SIZE', 'CODEWIRE_DOCKER_MOUNT_MODE', 'CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS']"
+  - target:
+      group: admissionregistration.k8s.io
+      kind: ValidatingAdmissionPolicy
+      name: codewire-orchestration-direct-warm-pool
+    patch: |-
+      - op: test
+        path: /spec/variables/0/name
+        value: runtimeClasses
+      - op: replace
+        path: /spec/variables/0/expression
+        value: "['commodity', 'commodity-32g', 'runc', '']"
+      - op: test
+        path: /spec/variables/1/name
+        value: localImages
+      - op: replace
+        path: /spec/variables/1/expression
+        value: "['codewire-daemon:e2e']"
+      - op: test
+        path: /spec/variables/2/name
+        value: rootsConfigMaps
+      - op: replace
+        path: /spec/variables/2/expression
+        value: "['codewire-orchestration-internal-roots', 'codewire-coordinator-extra-roots']"
+      - op: test
+        path: /spec/variables/3/name
+        value: environment
+      - op: replace
+        path: /spec/variables/3/expression
+        value: "['CODEWIRE_WORKSPACE_SHIM_ADDR', 'HOME', 'USER', 'CODEWIRE_WORKSPACE_BINDING_URL', 'CODEWIRE_POD_UID', 'CODEWIRE_WORKSPACE_POOL_REVISION', 'DOCKER_HOST', 'DOCKER_TLS_CERTDIR', 'CODEWIRE_DOCKER_DATA_IMAGE', 'CODEWIRE_DOCKER_DATA_ROOT', 'CODEWIRE_DOCKER_DATA_SIZE', 'CODEWIRE_DOCKER_MOUNT_MODE', 'CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS']"
 
 # Namespace transforms do not rewrite DNS SANs inside custom resources.
 replacements:
@@ -532,6 +561,37 @@ transformers:
     target:
       kind: ServiceAccount|NetworkPolicy
       name: cw-image-cache
+  - |-
+    apiVersion: builtin
+    kind: PatchTransformer
+    metadata:
+      name: codewire-direct-warm-pool-dev-sandboxes
+    patch: |-
+      - op: replace
+        path: /metadata/namespace
+        value: dev-sandboxes
+      - op: replace
+        path: /spec/ingress/0/from/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: codewire-e2e
+      - op: replace
+        path: /spec/egress/2/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/2/to/0/podSelector/matchLabels/app.kubernetes.io~1name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/3/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: codewire-e2e
+      - op: replace
+        path: /spec/egress/4/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: codewire-e2e
+      - op: remove
+        path: /spec/egress/5
+    target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: cw-direct-warm-pool
   # Keep Kind's hosted-egress gateway stand-in and its read grant in
   # ingress-nginx, with orchestration's subject in codewire-e2e (#6387).
   - |-

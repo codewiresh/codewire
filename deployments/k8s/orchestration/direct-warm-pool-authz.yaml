@@ -1,0 +1,742 @@
+# Direct warm-Pod pools (#7060, private-docs designs/direct-warm-pod-pool.md).
+# When CODEWIRE_DIRECT_WARM_POOL is enabled, orchestration creates and
+# reconciles warm workspace Pods and their 1:1 workspace PVCs directly in the
+# sandbox namespace without going through agent-sandbox SandboxWarmPool /
+# SandboxClaim.
+#
+# These two fail-closed admission policies bound codewire-orchestration's
+# direct Pod and PVC write permissions with full warm-pool-template parity:
+# - codewire-orchestration-direct-warm-pool (pods CREATE/UPDATE):
+#   - enforces exact slot naming cw-dpool-<cpu>m-<mem>mi-<disk>gi-<h8>-<r8>,
+#     zero ownerReferences, required pool labels and 64-hex pool-revision
+#     annotation, and forbids isolation-tier / agent-sandbox warm-pool labels;
+#   - restricts UPDATE strictly to write-once addition of the three environment
+#     identity labels (environment-id, org-id, environment-operation-generation)
+#     on cw-dpool-* Pods with zero spec, annotation, finalizer, or existing
+#     label changes (denying UPDATE on all non-cw-dpool-* Pods);
+#   - on CREATE, enforces either unlabeled pool mode (new / new-subfolder) or
+#     all-three-identity-labeled Start-from-stopped mode (existing /
+#     existing-subfolder), digest-pinned images only (Kind e2e adds its
+#     side-loaded daemon image), exact 1:1 PVC volume tie
+#     (claimName == request.name + '-workspace'), codewire-sandbox without API
+#     token, memory-only 16Mi codewire-run, RuntimeClass allowlist (never
+#     confidential), no host namespaces/aliases/nodeName, mount-workspace
+#     script equality, and the full hosted-egress broker arm (including
+#     standard and gVisor shapes);
+# - codewire-orchestration-direct-warm-pool-pvc (persistentvolumeclaims CREATE):
+#   - enforces exact slot PVC naming <slot>-workspace, zero ownerReferences,
+#     required pool labels and no identity/tier/warm-pool labels;
+#   - forbids spec.dataSource, spec.dataSourceRef, spec.volumeName, and
+#     ReadWriteOncePod so orchestration can never clone or hijack another
+#     tenant's volume.
+#
+# scripts/checks/repo_policy/orchestration_security.py pins this file.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: codewire-orchestration-direct-warm-pool
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: orchestration
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: orchestration-service-account
+      expression: request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')
+  variables:
+    # Kind overlays replace this first variable with their diagnostic
+    # runtimes; keep it first.
+    - name: runtimeClasses
+      expression: "['commodity', 'commodity-32g']"
+    # The Kind e2e overlay replaces this second variable with its side-loaded
+    # daemon image; keep it second.
+    - name: localImages
+      expression: "[]"
+    # The public roots ConfigMaps a workspace mounts, each only as its ca.crt.
+    # The Kind e2e overlay replaces this third variable to add its
+    # coordinator's extra roots; keep it third.
+    - name: rootsConfigMaps
+      expression: "['codewire-orchestration-internal-roots']"
+    # The identity-free workspace and DinD variables; the Kind e2e overlay
+    # replaces this fourth variable to add CODEWIRE_CODEX_LOGIN_CHECK_PERIOD_SECONDS;
+    # keep it fourth.
+    - name: environment
+      expression: >-
+        ['CODEWIRE_WORKSPACE_SHIM_ADDR', 'HOME', 'USER', 'CODEWIRE_WORKSPACE_BINDING_URL', 'CODEWIRE_POD_UID',
+        'CODEWIRE_WORKSPACE_POOL_REVISION', 'DOCKER_HOST', 'DOCKER_TLS_CERTDIR', 'CODEWIRE_DOCKER_DATA_IMAGE',
+        'CODEWIRE_DOCKER_DATA_ROOT', 'CODEWIRE_DOCKER_DATA_SIZE', 'CODEWIRE_DOCKER_MOUNT_MODE']
+    - name: isCreate
+      expression: "request.operation == 'CREATE'"
+    - name: isUpdate
+      expression: "request.operation == 'UPDATE'"
+    - name: pod
+      expression: object.spec
+    - name: containers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : [])
+    - name: volumes
+      expression: "has(object.spec.volumes) ? object.spec.volumes : []"
+    - name: identity
+      expression: >-
+        ['codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']
+    - name: forbiddenLabels
+      expression: >-
+        ['codewire.sh/isolation-tier', 'agents.x-k8s.io/warm-pool-sandbox', 'agents.x-k8s.io/sandbox-uid']
+    - name: audiences
+      expression: "['codewire.internal.workspace-binding.v1', 'codewire.internal.credential-workspace.v1']"
+    - name: isStartMode
+      expression: >-
+        has(object.metadata.labels) && 'codewire.sh/environment-id' in object.metadata.labels
+    - name: mountWorkspaceScript
+      expression: |-
+        r'''set -u
+        # The three paths are overridable only for the script's own test; nothing
+        # renders them, and the pool policy admits no other variable.
+        dev="${CODEWIRE_MOUNT_WORKSPACE_DEVICE:-/dev/cwws}"
+        ws="${CODEWIRE_MOUNT_WORKSPACE_ROOT:-/mnt/ws}"
+        tmp="${CODEWIRE_MOUNT_WORKSPACE_TMP:-/mnt/tmp}"
+        volume="${1:-}"
+        began="$(date +%s%N)"
+        refuse() {
+          echo "codewire mount-workspace: $*" >&2
+          exit 1
+        }
+        subfolder=0
+        case "$volume" in
+          new|existing) ;;
+          new-subfolder|existing-subfolder) subfolder=1; volume="${volume%-subfolder}" ;;
+          *) refuse "the volume state must be new or existing, optionally with -subfolder, not '$volume'" ;;
+        esac
+        dd if="$dev" of=/dev/null bs=4096 count=1 2>/dev/null || refuse "the workspace device $dev cannot be read"
+        probe=0
+        blkid -p "$dev" >/dev/null 2>&1 || probe=$?
+        fstype=
+        [ "$probe" != 0 ] || fstype="$(blkid -p -s TYPE -o value "$dev" 2>/dev/null || true)"
+        ext4=0
+        if [ "$fstype" = ext4 ] || dumpe2fs -h "$dev" >/dev/null 2>&1; then ext4=1; fi
+        fresh=0
+        if [ "$ext4" = 0 ] && [ "$volume" = new ]; then
+          case "$probe" in
+            0|2|8) ;;
+            *) refuse "probing the workspace device failed (blkid exit $probe)" ;;
+          esac
+          [ "$probe" = 2 ] || wipefs -a -q "$dev" || refuse "clearing the new workspace volume's chance signature failed"
+          mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 "$dev" || refuse "formatting the new workspace volume failed"
+          fresh=1
+        elif [ "$ext4" = 0 ]; then
+          case "$probe" in
+            0) refuse "the workspace volume holds '${fstype:-an unknown signature}', not ext4" ;;
+            2) refuse "the existing workspace volume has no filesystem; it is not formatted" ;;
+            *) refuse "probing the workspace device failed (blkid exit $probe)" ;;
+          esac
+        fi
+        checked="$(date +%s%N)"
+        check=0
+        e2fsck -f -p "$dev" >/dev/null 2>&1 || check=$?
+        [ "$check" -le 1 ] || refuse "checking the workspace filesystem failed (e2fsck exit $check)"
+        check_ms=$((($(date +%s%N) - checked) / 1000000))
+        mount -t ext4 -o noatime "$dev" "$ws" || refuse "mounting the workspace filesystem failed"
+        resize2fs "$dev" >/dev/null 2>&1 || echo "codewire mount-workspace: the workspace filesystem did not grow; it keeps its previous size" >&2
+        [ "$fresh" = 0 ] || chown 1000:1000 "$ws" || refuse "the fresh workspace root could not be given to the workspace user"
+        [ ! -L "$ws/.codewire" ] || refuse "the workspace's .codewire is a symbolic link"
+        if [ ! -d "$ws/.codewire" ]; then
+          mkdir "$ws/.codewire" && chown 1000:1000 "$ws/.codewire" && chmod 0755 "$ws/.codewire" ||
+            refuse "the workspace's .codewire could not be created"
+        fi
+        rm -rf "$ws/.codewire/tmp" && mkdir "$ws/.codewire/tmp" && chmod 1777 "$ws/.codewire/tmp" ||
+          refuse "the workspace temporary directory could not be emptied"
+        mount --bind "$ws/.codewire/tmp" "$tmp" || refuse "binding the workspace temporary directory failed"
+        if [ "$subfolder" = 1 ]; then
+          # /workspace is the filesystem's workspace/ folder (#4026). No workspace
+          # process runs yet, so a folder checked here is the one bound.
+          dir="${CODEWIRE_MOUNT_WORKSPACE_DIR:-/mnt/wsdir}"
+          [ ! -L "$ws/workspace" ] || refuse "the workspace's workspace folder is a symbolic link"
+          if [ ! -d "$ws/workspace" ]; then
+            [ ! -e "$ws/workspace" ] || refuse "the workspace's workspace folder is not a directory"
+            mkdir "$ws/workspace" && chown 1000:1000 "$ws/workspace" && chmod 0755 "$ws/workspace" ||
+              refuse "the workspace's workspace folder could not be created"
+          fi
+          mount --bind "$ws/workspace" "$dir" || refuse "binding the workspace folder failed"
+        fi
+        if [ -n "${CODEWIRE_DOCKER_DATA_SIZE:-}" ]; then
+          (
+            CODEWIRE_DOCKER_DATA_IMAGE="$ws/.codewire/docker-data.ext4"
+        data_image="${CODEWIRE_DOCKER_DATA_IMAGE:-/workspace/.codewire/docker-data.ext4}"
+        data_size="${CODEWIRE_DOCKER_DATA_SIZE:-8G}"
+        mount_mode="${CODEWIRE_DOCKER_MOUNT_MODE:-loop}"
+        if [ "$mount_mode" = "loop" ]; then
+          codewire_dir="$(dirname "$data_image")"
+          mkdir -p "$codewire_dir"
+          chown 1000:1000 "$codewire_dir"
+          # Owner-writable only: the workspace daemon refuses a group- or
+          # world-writable ancestor of its platform session store.
+          chmod 0755 "$codewire_dir"
+          if [ ! -s "$data_image" ]; then
+            # A fresh sparse image reads as zeros, so mke2fs skips zeroing its
+            # inode tables and journal: a few MiB of writes at any size.
+            if ! { truncate -s "$data_size" "$data_image" &&
+              mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 "$data_image"; }; then
+              rm -f "$data_image"
+              echo "the Docker data image $data_image was not created; Docker does not start" >&2
+            fi
+          fi
+          if [ -s "$data_image" ]; then
+            # A grown workspace disk renders a larger data size: extend the image to
+            # it, never shrinking it, and grow its filesystem offline to fill the
+            # image. Growth keeps every byte, and a failed grow still starts Docker
+            # at its previous size (#3554).
+            data_gib="${data_size%G}"
+            case "$data_gib" in ''|*[!0-9]*) data_gib=0 ;; esac
+            if [ "$(stat -c %s "$data_image")" -lt "$((data_gib * 1073741824))" ]; then
+              truncate -s "$data_size" "$data_image" || true
+            fi
+            data_fs_bytes="$(dumpe2fs -h "$data_image" 2>/dev/null | awk -F: '$1 == "Block count" { count = $2 } $1 == "Block size" { size = $2 } END { printf "%.0f", count * size }')"
+            if [ "$(stat -c %s "$data_image")" -gt "${data_fs_bytes:-0}" ]; then
+              # resize2fs grows an unmounted filesystem only after a forced check;
+              # e2fsck exits 1 when it corrected something.
+              fsck_status=0
+              e2fsck -fy "$data_image" >/dev/null || fsck_status=$?
+              if [ "$fsck_status" -gt 1 ] || ! resize2fs "$data_image"; then
+                echo "the Docker data filesystem did not grow to $data_size; Docker keeps its previous size" >&2
+              fi
+            fi
+          fi
+        fi
+          ) || echo "codewire mount-workspace: preparing the Docker data image failed; Docker reports it" >&2
+        fi
+        echo "codewire mount-workspace: mounted the $volume workspace volume (formatted=$fresh e2fsck_ms=$check_ms total_ms=$((($(date +%s%N) - began) / 1000000)))"
+        '''
+    - name: switchOn
+      expression: >-
+        has(params.data) && 'CODEWIRE_HOSTED_EGRESS_ENABLED' in params.data &&
+        params.data['CODEWIRE_HOSTED_EGRESS_ENABLED'] == 'true'
+    - name: egressLabelled
+      expression: >-
+        has(object.metadata.labels) && 'codewire.sh/egress' in object.metadata.labels
+    - name: broker
+      expression: >-
+        variables.egressLabelled &&
+        object.metadata.labels['codewire.sh/egress'] == 'broker'
+    - name: keepsBrokerStart
+      expression: >-
+        variables.isCreate && variables.isStartMode && variables.broker &&
+        has(params.data) && 'CODEWIRE_HOSTED_EGRESS_FENCE_REVISION' in params.data &&
+        size(params.data['CODEWIRE_HOSTED_EGRESS_FENCE_REVISION']) > 0
+    - name: hostedEgress
+      expression: variables.switchOn || variables.keepsBrokerStart
+    - name: brokerEnvironment
+      expression: "['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_WORKSPACE_BINDING_ADDR', 'CODEWIRE_API_ADDR', 'CODEWIRE_MESH_ADDR', 'CODEWIRE_DERP_ADDR', 'CODEWIRE_CLUSTER_DNS_IP']"
+    - name: brokerAudiences
+      expression: "['codewire.internal.egress.v1']"
+    - name: brokerRequiredEnvironment
+      expression: "['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_WORKSPACE_BINDING_ADDR', 'CODEWIRE_API_ADDR', 'CODEWIRE_MESH_ADDR', 'CODEWIRE_DERP_ADDR', 'CODEWIRE_CLUSTER_DNS_IP']"
+    - name: vmRuntimeClasses
+      expression: "['commodity', 'commodity-32g']"
+    - name: daemonRepositories
+      expression: >-
+        has(params.data) && 'CODEWIRE_HOSTED_EGRESS_DAEMON_REPOSITORY' in params.data &&
+        params.data['CODEWIRE_HOSTED_EGRESS_DAEMON_REPOSITORY'].matches('^[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)+$') ?
+        [string(params.data['CODEWIRE_HOSTED_EGRESS_DAEMON_REPOSITORY'])] : []
+    - name: standardPod
+      expression: >-
+        has(variables.pod.runtimeClassName) && variables.pod.runtimeClassName == 'standard'
+    - name: gvisorPod
+      expression: >-
+        has(variables.pod.runtimeClassName) && variables.pod.runtimeClassName == 'gvisor'
+    - name: standardPoolEnvironment
+      expression: "['CODEWIRE_VM_VCPUS', 'CODEWIRE_VM_MEMORY_MIB', 'CODEWIRE_VM_STATE_DISK_MIB', 'CODEWIRE_VM_DOCKER_DISK_MIB', 'CODEWIRE_VM_STATE', 'CODEWIRE_VM_EGRESS_MODE', 'CODEWIRE_WORKSPACE_IMAGE', 'CODEWIRE_WORKSPACE_INIT', 'CODEWIRE_IMAGE_DISK_ID', 'CODEWIRE_IMAGE_DISK_BUILD_ID', 'CODEWIRE_POD_PLATFORM_PEERS', 'CODEWIRE_POD_UDP_PEERS', 'CODEWIRE_STANDARD_RUNTIME_IMAGE_DIGEST']"
+    - name: standardDiskReference
+      expression: >-
+        has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
+        params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
+        string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+  validations:
+    # Exact slot naming, zero ownerReferences, required pool labels, revision
+    # annotation, and forbidden labels apply to BOTH CREATE and UPDATE, so
+    # orchestration can never create or update any non-cw-dpool-* Pod.
+    - expression: >-
+        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        has(object.metadata.labels) &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
+        'app.kubernetes.io/managed-by' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == 'codewire' &&
+        'codewire.sh/type' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/type'] == 'workspace' &&
+        'codewire.sh/direct-warm-pool' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
+        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-') &&
+        !variables.forbiddenLabels.exists(k, k in object.metadata.labels) &&
+        has(object.metadata.annotations) &&
+        'codewire.sh/pool-revision' in object.metadata.annotations &&
+        object.metadata.annotations['codewire.sh/pool-revision'].matches('^[0-9a-f]{64}$') &&
+        !('io.katacontainers.config.hypervisor.kernel_params' in object.metadata.annotations)
+      message: direct warm-pool Pods keep exact cw-dpool- slot naming, zero ownerReferences, required pool labels and 64-hex pool-revision, and carry no confidential or agent-sandbox warm-pool metadata
+    # UPDATE is strictly restricted to write-once addition of the three
+    # environment identity labels on an unclaimed cw-dpool-* Pod, with zero
+    # spec, annotation, finalizer or existing label changes.
+    - expression: >-
+        !variables.isUpdate || (
+        has(oldObject.metadata.labels) && has(object.metadata.labels) &&
+        oldObject.metadata.labels.all(k, k in object.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k]) &&
+        object.metadata.labels.all(k, k in oldObject.metadata.labels || k in variables.identity) &&
+        !variables.identity.exists(k, k in oldObject.metadata.labels) &&
+        variables.identity.all(k, k in object.metadata.labels) &&
+        object.metadata.labels['codewire.sh/environment-id'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+        size(object.metadata.labels['codewire.sh/org-id']) > 0 &&
+        object.metadata.labels['codewire.sh/environment-operation-generation'].matches('^[0-9]+$') &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        object.spec == oldObject.spec)
+      message: direct warm-pool Pod UPDATE may only stamp the three environment identity labels once on an unclaimed slot without changing spec, annotations, finalizers or existing labels
+    # CREATE is either pool mode (no identity labels) or Start-from-stopped
+    # mode (all three identity labels valid).
+    - expression: >-
+        !variables.isCreate || (
+        !variables.identity.exists(k, k in object.metadata.labels) || (
+        variables.identity.all(k, k in object.metadata.labels) &&
+        object.metadata.labels['codewire.sh/environment-id'].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+        size(object.metadata.labels['codewire.sh/org-id']) > 0 &&
+        object.metadata.labels['codewire.sh/environment-operation-generation'].matches('^[0-9]+$')))
+      message: a created direct warm-pool Pod carries either no environment identity labels (pool mode) or all three valid identity labels (Start-from-stopped mode)
+    # Digest-pinned images only (Kind e2e adds its side-loaded daemon image).
+    - expression: >-
+        !variables.isCreate || (
+        variables.containers.all(c, c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ||
+        c.image in variables.localImages) &&
+        variables.volumes.all(v, !has(v.image) ||
+        (has(v.image.reference) && (v.image.reference.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ||
+        v.image.reference in variables.localImages))) &&
+        !has(variables.pod.ephemeralContainers))
+      message: a direct warm-pool Pod runs and mounts only digest-pinned images (Kind e2e adds its side-loaded daemon image)
+    # Identity-free environment allowlist + Pod UID fieldRef only.
+    - expression: >-
+        !variables.isCreate ||
+        variables.containers.all(c, !has(c.envFrom) &&
+        (!has(c.env) || c.env.all(e, e.name in variables.environment &&
+        dyn(e).all(k, k in ['name', 'value', 'valueFrom']) &&
+        (!has(e.valueFrom) || (e.name == 'CODEWIRE_POD_UID' &&
+        dyn(e.valueFrom).all(k, k == 'fieldRef') &&
+        dyn(e.valueFrom.fieldRef).all(k, k in ['fieldPath', 'apiVersion']) &&
+        e.valueFrom.fieldRef.fieldPath == 'metadata.uid' &&
+        (!has(e.valueFrom.fieldRef.apiVersion) || e.valueFrom.fieldRef.apiVersion == 'v1'))) ||
+        variables.hostedEgress && c.name == 'workspace' && e.name in variables.brokerEnvironment &&
+        dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
+        variables.gvisorPod && c.name == 'workspace' && e.name == 'CODEWIRE_EGRESS_SIDECAR' &&
+        dyn(e).all(k, k in ['name', 'value']) && has(e.value) && e.value == '1' ||
+        variables.gvisorPod && c.name == 'egress-tunnel' && e.name in ['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_CLUSTER_DNS_IP'] &&
+        dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
+        variables.standardPod && c.name == 'workspace' && e.name in variables.standardPoolEnvironment &&
+        dyn(e).all(k, k in ['name', 'value']) && has(e.value))))
+      message: a direct warm-pool Pod sets only the identity-free workspace and DinD variables (plus broker, gVisor sidecar, or standard VM literals when applicable), takes no envFrom and reads only its own Pod UID
+    # Immutable pool-revision and binding listener URL on workspace container.
+    - expression: >-
+        !variables.isCreate || (
+        variables.pod.containers.exists_one(c, c.name == 'workspace') &&
+        variables.pod.containers.all(c, c.name != 'workspace' ||
+        (has(c.env) && c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_BINDING_URL') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION' && has(e.value) &&
+        e.value == object.metadata.annotations['codewire.sh/pool-revision']))))
+      message: a direct warm-pool workspace binds through the workspace binding listener and carries its pool revision in its immutable Pod spec
+    # Memory-only 16Mi codewire-run volume.
+    - expression: >-
+        !variables.isCreate || (
+        size(variables.volumes.filter(v, v.name == 'codewire-run')) == 1 &&
+        variables.volumes.all(v, v.name != 'codewire-run' ||
+        dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
+        has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
+        has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '16Mi'))
+      message: the daemon's run directory codewire-run is exactly one emptyDir with medium Memory and sizeLimit 16Mi
+    # Plain mount paths and exact /codewire/run mount.
+    - expression: >-
+        !variables.isCreate || (
+        variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m,
+        !(m.name == 'codewire-run' || !m.mountPath.startsWith('/') ||
+        m.mountPath.matches('//|(^|/)[.][.]?(/|$)') ||
+        m.mountPath == '/codewire/run' || m.mountPath.startsWith('/codewire/run/')) ||
+        dyn(m).all(k, k in ['name', 'mountPath']) && m.name == 'codewire-run' && m.mountPath == '/codewire/run' ||
+        variables.gvisorPod && m.name == 'egress-trust' && m.mountPath == '/codewire/run/egress-trust' &&
+        (c.name == 'egress-tunnel' && dyn(m).all(k, k in ['name', 'mountPath']) ||
+        c.name == 'workspace' && dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) && has(m.readOnly) && m.readOnly))) &&
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, m.name == 'codewire-run' && m.mountPath == '/codewire/run')))
+      message: every mount at or under /codewire/run, every mount of codewire-run and every mount path that is not plain is exactly codewire-run at /codewire/run (plus egress-trust at /codewire/run/egress-trust on gvisor), and the workspace container mounts it there
+    # Volume allowlist and 1:1 workspace PVC binding (claimName == request.name + '-workspace').
+    - expression: >-
+        !variables.isCreate || (
+        size(variables.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
+        variables.volumes.all(v, dyn(v).all(k, k in ['name', 'image', 'emptyDir', 'configMap', 'projected', 'persistentVolumeClaim']) &&
+        (!has(v.configMap) || (has(v.configMap.name) && v.configMap.name in variables.rootsConfigMaps &&
+        dyn(v.configMap).all(k, k in ['name', 'items', 'defaultMode']) &&
+        has(v.configMap.items) && size(v.configMap.items) == 1 &&
+        dyn(v.configMap.items[0]).all(k, k in ['key', 'path']) &&
+        v.configMap.items[0].key == 'ca.crt' && v.configMap.items[0].path == 'ca.crt')) &&
+        (!has(v.projected) || (has(v.projected.sources) && v.projected.sources.all(s,
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.audiences ||
+        variables.hostedEgress && v.name == 'workspace-egress-identity' &&
+        dyn(s).all(k, k == 'serviceAccountToken') &&
+        has(s.serviceAccountToken.audience) && s.serviceAccountToken.audience in variables.brokerAudiences))) &&
+        (!has(v.persistentVolumeClaim) || (v.name == 'workspace' &&
+        dyn(v.persistentVolumeClaim).all(k, k in ['claimName', 'readOnly']) &&
+        (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly) &&
+        has(v.persistentVolumeClaim.claimName) &&
+        v.persistentVolumeClaim.claimName == request.name + '-workspace'))))
+      message: a direct warm-pool Pod mounts only images, emptyDirs, public roots ConfigMaps (ca.crt only), workspace-audience projected tokens (and egress token with hosted egress on), and its exact 1:1 workspace PVC (<pod>-workspace)
+    # Dedicated tokenless codewire-sandbox ServiceAccount.
+    - expression: >-
+        !variables.isCreate || (
+        has(variables.pod.serviceAccountName) &&
+        variables.pod.serviceAccountName == 'codewire-sandbox' &&
+        (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount == 'codewire-sandbox') &&
+        has(variables.pod.automountServiceAccountToken) &&
+        variables.pod.automountServiceAccountToken == false)
+      message: direct warm-pool Pods run as codewire-sandbox without a Kubernetes API token
+    # RuntimeClass allowlist; confidential is never pooled.
+    - expression: >-
+        !variables.isCreate || (
+        (!has(variables.pod.runtimeClassName) || variables.pod.runtimeClassName != 'confidential') &&
+        (variables.standardPod || variables.gvisorPod ||
+        (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses))
+      message: direct warm-pool Pods run under commodity, standard, or gvisor (Kind adds diagnostic runtimes), never confidential
+    # Standard Pod shape (pool mode = new, Start-from-stopped = existing).
+    - expression: >-
+        !variables.isCreate || !variables.standardPod || (
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        !has(variables.pod.initContainers) &&
+        size(variables.volumes.filter(v, has(v.image))) == 1 &&
+        size(variables.standardDiskReference) > 0 &&
+        variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) &&
+        dyn(v.image).all(k, k in ['reference', 'pullPolicy']) &&
+        has(v.image.reference) && v.image.reference == variables.standardDiskReference) &&
+        variables.pod.containers.all(c, has(c.volumeMounts) &&
+        c.volumeMounts.exists(m, m.name == 'image-disk') &&
+        c.volumeMounts.all(m, m.name != 'image-disk' ||
+        m.mountPath == '/image' && has(m.readOnly) && m.readOnly) &&
+        has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/kvm' in c.resources.limits && string(c.resources.limits['codewire.sh/kvm']) == '1' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_STATE') &&
+        c.env.exists(e, e.name == 'CODEWIRE_VM_STATE' && has(e.value) && e.value == (variables.isStartMode ? 'existing' : 'new')) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && has(e.value) && e.value in ['systemd', 'image'])))
+      message: a direct standard warm-pool Pod runs one workspace container with the deployment's digest-pinned workspace disk at /image, codewire.sh/kvm=1, VM state matching pool/start mode, and first process systemd or image
+    # CODEWIRE_IMAGE_SOURCE is never set on direct warm-pool Pods.
+    - expression: >-
+        !variables.isCreate ||
+        variables.containers.all(c, !has(c.env) || !c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE'))
+      message: CODEWIRE_IMAGE_SOURCE is never set on direct warm-pool Pods
+    # CODEWIRE_VM_EGRESS_MODE only on standard Pods.
+    - expression: >-
+        !variables.isCreate || (
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_VM_EGRESS_MODE' ||
+        c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
+        variables.standardPod && e.value in ['guest-carried', 'broker'])) &&
+        (!variables.standardPod || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE'))))
+      message: CODEWIRE_VM_EGRESS_MODE is set only on a standard direct warm-pool Pod's workspace container, once, to guest-carried or broker
+    # Host isolation: no host namespaces, shareProcessNamespace, hostPath, hostAliases or nodeName.
+    - expression: >-
+        !variables.isCreate || (
+        (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
+        (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
+        (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
+        (!has(variables.pod.shareProcessNamespace) || !variables.pod.shareProcessNamespace) &&
+        !has(variables.pod.hostAliases) && !has(variables.pod.nodeName) &&
+        variables.volumes.all(v, !has(v.hostPath)))
+      message: direct warm-pool Pods share no host or process namespace, mount no hostPath, carry no host alias and are never pinned to a node
+    # Only mount-workspace holds volumeDevices (workspace).
+    - expression: >-
+        !variables.isCreate || (
+        variables.pod.containers.all(c, !has(c.volumeDevices)) &&
+        (!has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, !has(c.volumeDevices) ||
+        (c.name == 'mount-workspace' && size(c.volumeDevices) == 1 &&
+        c.volumeDevices[0].name == 'workspace'))))
+      message: only the mount-workspace init container holds the workspace device
+    # Exact mount-workspace script and volume state mode (new* in pool mode, existing* in start mode).
+    - expression: >-
+        !variables.isCreate ||
+        !has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, c.name != 'mount-workspace' ||
+        (has(c.command) && size(c.command) == 5 && c.command[0] == 'sh' && c.command[1] == '-c' &&
+        c.command[2] == variables.mountWorkspaceScript && c.command[3] == 'mount-workspace' &&
+        c.command[4] in (variables.isStartMode ? ['existing', 'existing-subfolder'] : ['new', 'new-subfolder']) &&
+        !has(c.args) &&
+        variables.volumes.exists(v, v.name == 'codewire-bin' && has(v.image) &&
+        has(v.image.reference) && v.image.reference == c.image)))
+      message: mount-workspace runs exactly its rendered script, matching pool/start volume state, from the workspace daemon's support image
+    # Hosted egress broker label matches switch (or kept broker start).
+    - expression: >-
+        !variables.isCreate ||
+        (variables.hostedEgress ? variables.broker : !variables.egressLabelled)
+      message: with hosted egress on, every direct warm-pool Pod is broker-mode (codewire.sh/egress=broker); with it off, none carries the egress label except a broker Start-from-stopped
+    # Broker required environment variables.
+    - expression: >-
+        !variables.isCreate || !variables.hostedEgress ||
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        variables.brokerRequiredEnvironment.all(n, c.env.exists(e, e.name == n && has(e.value) && size(e.value) > 0)))
+      message: with hosted egress on, the workspace container sets all required broker addresses
+    # Broker resolver: 192.0.2.1 only.
+    - expression: >-
+        !variables.isCreate || !variables.hostedEgress || (
+        has(variables.pod.dnsPolicy) && variables.pod.dnsPolicy == 'None' &&
+        has(variables.pod.dnsConfig) && dyn(variables.pod.dnsConfig).all(k, k in ['nameservers', 'searches']) &&
+        has(variables.pod.dnsConfig.nameservers) && variables.pod.dnsConfig.nameservers == ['192.0.2.1'] &&
+        (!has(variables.pod.dnsConfig.searches) || size(variables.pod.dnsConfig.searches) == 0))
+      message: with hosted egress on, the netstack resolver 192.0.2.1 is a direct warm-pool Pod's only nameserver, with no search list or options
+    # Broker privilege boundaries.
+    - expression: >-
+        !variables.isCreate || !variables.hostedEgress || (
+        has(variables.pod.securityContext) &&
+        has(variables.pod.securityContext.runAsUser) && variables.pod.securityContext.runAsUser == 1000 &&
+        has(variables.pod.securityContext.runAsGroup) && variables.pod.securityContext.runAsGroup == 1000 &&
+        (!has(variables.pod.securityContext.supplementalGroups) || size(variables.pod.securityContext.supplementalGroups) == 0) &&
+        (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0) &&
+        variables.containers.all(c, !has(c.securityContext) ||
+        (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) ||
+        size(c.securityContext.capabilities.add) == 0 ||
+        variables.gvisorPod && c.name == 'egress-tunnel' &&
+        c.securityContext.capabilities.add == ['NET_ADMIN']) &&
+        (!has(c.securityContext.allowPrivilegeEscalation) || !c.securityContext.allowPrivilegeEscalation)) &&
+        (!has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, !has(c.securityContext) ||
+        !(has(c.securityContext.privileged) && c.securityContext.privileged ||
+        has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 0 ||
+        has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 0) ||
+        c.name == 'hosted-egress-tun' && !has(c.restartPolicy) ||
+        c.name == 'mount-workspace' && !has(c.restartPolicy) &&
+        variables.pod.initContainers.map(i, i.name).indexOf('mount-workspace') <
+        variables.pod.initContainers.map(i, i.name).indexOf('hosted-egress-tun') ||
+        variables.gvisorPod && c.name == 'egress-tunnel' &&
+        has(c.restartPolicy) && c.restartPolicy == 'Always' &&
+        !(has(c.securityContext.privileged) && c.securityContext.privileged) ||
+        variables.gvisorPod && c.name == 'codewire-daemon-init' && !has(c.restartPolicy) &&
+        !(has(c.securityContext.privileged) && c.securityContext.privileged))) &&
+        variables.pod.containers.all(c, !has(c.securityContext) ||
+        !(has(c.securityContext.privileged) && c.securityContext.privileged ||
+        has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 0 ||
+        has(c.securityContext.runAsGroup) && c.securityContext.runAsGroup == 0) ||
+        c.name == 'dind' && c.image.matches('^docker[.]io/library/docker:[0-9][0-9.]*-dind@sha256:[0-9a-f]{64}$')))
+      message: with hosted egress on, the Pod runs as 1000:1000 with no extra groups or sysctls; only hosted-egress-tun, mount-workspace (before TUN), gVisor egress-tunnel/codewire-daemon-init, and official dind run as root; no container adds unexpected capabilities or sets allowPrivilegeEscalation true
+    # Privileged TUN init (commodity VM broker mode).
+    - expression: >-
+        !variables.isCreate || (
+        variables.pod.containers.all(c, c.name != 'hosted-egress-tun') &&
+        (!has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, c.name != 'hosted-egress-tun' ||
+        (variables.hostedEgress &&
+        has(variables.pod.runtimeClassName) &&
+        variables.pod.runtimeClassName in variables.vmRuntimeClasses &&
+        has(c.command) && c.command == ['/usr/local/bin/cw', '__hosted-egress-tun', '--owner-uid', '1000'] &&
+        !has(c.args) && !has(c.env) && !has(c.envFrom) && !has(c.volumeDevices) &&
+        has(c.volumeMounts) && size(c.volumeMounts) == 1 &&
+        dyn(c.volumeMounts[0]).all(k, k in ['name', 'mountPath']) &&
+        c.volumeMounts[0].name == 'egress-devnet' && c.volumeMounts[0].mountPath == '/dev/net' &&
+        c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') &&
+        c.image.split('@')[0] in variables.daemonRepositories &&
+        variables.volumes.exists(v, v.name == 'codewire-bin' && has(v.image) &&
+        has(v.image.reference) && v.image.reference == c.image)))) &&
+        (!variables.hostedEgress || variables.standardPod || variables.gvisorPod || has(variables.pod.initContainers) &&
+        variables.pod.initContainers.exists(c, c.name == 'hosted-egress-tun')))
+      message: hosted-egress-tun runs only as an init container with hosted egress on under a VM runtime class with its exact command, daemon image, and /dev/net mount
+    # Memory-only egress-devnet volume for commodity broker mode.
+    - expression: >-
+        !variables.isCreate || (
+        variables.volumes.all(v, v.name != 'egress-devnet' ||
+        variables.hostedEgress && !variables.standardPod && !variables.gvisorPod && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
+        has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
+        has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') &&
+        variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-devnet' ||
+        (c.name == 'workspace' || c.name == 'hosted-egress-tun') &&
+        dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) &&
+        (!variables.hostedEgress || variables.standardPod || variables.gvisorPod || variables.volumes.exists(v, v.name == 'egress-devnet')))
+      message: egress-devnet is a 1Mi Memory emptyDir only on non-standard/non-gvisor broker Pods, mounted at /dev/net by hosted-egress-tun and workspace only
+    # gVisor egress-trust volume.
+    - expression: >-
+        !variables.isCreate || (
+        variables.volumes.all(v, v.name != 'egress-trust' ||
+        variables.hostedEgress && variables.gvisorPod &&
+        dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
+        has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
+        has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') &&
+        variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-trust' ||
+        variables.gvisorPod &&
+        (c.name == 'egress-tunnel' && dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/codewire/run/egress-trust' ||
+        c.name == 'workspace' && dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) &&
+        m.mountPath == '/codewire/run/egress-trust' && has(m.readOnly) && m.readOnly))) &&
+        (!variables.gvisorPod || variables.volumes.exists(v, v.name == 'egress-trust')))
+      message: egress-trust is a 1Mi Memory emptyDir only on gvisor broker Pods, mounted at /codewire/run/egress-trust rw by egress-tunnel and readOnly by workspace only
+    # gVisor Pod shape.
+    - expression: >-
+        !variables.isCreate || (
+        variables.pod.containers.all(c, c.name != 'egress-tunnel') &&
+        (!has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, c.name != 'egress-tunnel' || variables.gvisorPod)) &&
+        (!variables.gvisorPod ||
+        variables.hostedEgress &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        has(variables.pod.initContainers) &&
+        variables.pod.initContainers.exists_one(c, c.name == 'egress-tunnel') &&
+        variables.pod.initContainers.all(c, c.name in ['egress-tunnel', 'codewire-daemon-init']) &&
+        variables.pod.initContainers.all(c, c.name != 'egress-tunnel' ||
+        (has(c.restartPolicy) && c.restartPolicy == 'Always' &&
+        c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') &&
+        c.image.split('@')[0] in variables.daemonRepositories &&
+        has(c.command) && c.command == ['/usr/local/bin/cw', '__gvisor-egress-tunnel'] &&
+        !has(c.args) && !has(c.envFrom) && !has(c.volumeDevices) &&
+        has(c.env) && size(c.env) == 3 &&
+        c.env.all(e, e.name in ['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_CLUSTER_DNS_IP', 'CODEWIRE_POD_UID']) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_EGRESS_STREAM_ADDR' && has(e.value)) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_CLUSTER_DNS_IP' && has(e.value)) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_POD_UID' && has(e.valueFrom) && has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid') &&
+        has(c.securityContext) &&
+        !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
+        has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+        has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
+        has(c.securityContext.capabilities) &&
+        has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] &&
+        has(c.securityContext.capabilities.add) && c.securityContext.capabilities.add == ['NET_ADMIN'] &&
+        has(c.volumeMounts) && size(c.volumeMounts) == 2 &&
+        c.volumeMounts.exists(m, dyn(m).all(k, k in ['name', 'mountPath', 'readOnly']) &&
+        m.name == 'workspace-egress-identity' && m.mountPath == '/var/run/secrets/codewire/egress' && has(m.readOnly) && m.readOnly) &&
+        c.volumeMounts.exists(m, dyn(m).all(k, k in ['name', 'mountPath']) &&
+        m.name == 'egress-trust' && m.mountPath == '/codewire/run/egress-trust'))) &&
+        variables.pod.containers.all(c,
+        has(c.securityContext) &&
+        has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot &&
+        has(c.securityContext.runAsUser) && c.securityContext.runAsUser == 1000 &&
+        has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+        has(c.securityContext.capabilities) &&
+        has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] &&
+        (!has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+        (!has(c.resources) || !has(c.resources.limits) || !('codewire.sh/kvm' in c.resources.limits)) &&
+        has(c.volumeMounts) &&
+        !c.volumeMounts.exists(m, m.name == 'workspace-egress-identity') &&
+        c.volumeMounts.exists(m, m.name == 'egress-trust' && m.mountPath == '/codewire/run/egress-trust' && has(m.readOnly) && m.readOnly) &&
+        has(c.env) && c.env.exists(e, e.name == 'CODEWIRE_EGRESS_SIDECAR' && has(e.value) && e.value == '1'))))
+      message: a gvisor direct warm-pool Pod runs with hosted egress on, a single rootless drop-ALL workspace container without KVM or egress JWT, and a pinned CAP_NET_ADMIN-only egress-tunnel native sidecar
+    # gVisor codewire-daemon-init shape.
+    - expression: >-
+        !variables.isCreate || !variables.gvisorPod || (
+        variables.hostedEgress &&
+        (!has(variables.pod.initContainers) ||
+        variables.pod.initContainers.all(c, c.name != 'codewire-daemon-init' ||
+        (c.image.matches('^[^@ ]+@sha256:[0-9a-f]{64}$') &&
+        c.image.split('@')[0] in variables.daemonRepositories &&
+        variables.pod.initContainers.exists(e, e.name == 'egress-tunnel' && e.image == c.image) &&
+        !has(c.restartPolicy) && !has(c.args) && !has(c.env) && !has(c.envFrom) && !has(c.volumeDevices) &&
+        has(c.securityContext) &&
+        !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
+        has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+        (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add) || size(c.securityContext.capabilities.add) == 0) &&
+        has(c.volumeMounts) && size(c.volumeMounts) == 2 &&
+        c.volumeMounts.all(m, dyn(m).all(k, k in ['name', 'mountPath']) &&
+        (m.name == 'codewire-bin' && m.mountPath == '/codewire/bin' ||
+        m.name == 'codewire-run' && m.mountPath == '/codewire/run')) &&
+        c.volumeMounts.exists(m, m.name == 'codewire-bin') &&
+        c.volumeMounts.exists(m, m.name == 'codewire-run')))))
+      message: on a gvisor direct warm-pool Pod, codewire-daemon-init uses the same digest-pinned daemon image as egress-tunnel, adds no args/env/capabilities/escalation, and mounts only codewire-bin and codewire-run
+    # Broker fence revision annotation matches switch.
+    - expression: >-
+        !variables.isCreate || !variables.hostedEgress || !variables.broker || (
+        has(params.data) && 'CODEWIRE_HOSTED_EGRESS_FENCE_REVISION' in params.data &&
+        size(params.data['CODEWIRE_HOSTED_EGRESS_FENCE_REVISION']) > 0 &&
+        has(object.metadata.annotations) &&
+        'codewire.sh/egress-fence-revision' in object.metadata.annotations &&
+        object.metadata.annotations['codewire.sh/egress-fence-revision'] ==
+        params.data['CODEWIRE_HOSTED_EGRESS_FENCE_REVISION'])
+      message: with hosted egress on, a broker-mode direct warm-pool Pod carries the switch's codewire.sh/egress-fence-revision annotation
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: codewire-orchestration-direct-warm-pool
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: orchestration
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  policyName: codewire-orchestration-direct-warm-pool
+  validationActions: [Deny]
+  paramRef:
+    name: codewire-hosted-egress
+    namespace: prod
+    parameterNotFoundAction: Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: codewire-orchestration-direct-warm-pool-pvc
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: orchestration
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["persistentvolumeclaims"]
+  matchConditions:
+    - name: orchestration-service-account
+      expression: request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')
+  validations:
+    - expression: >-
+        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$') &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        has(object.metadata.labels) &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool']) &&
+        'app.kubernetes.io/managed-by' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == 'codewire' &&
+        'codewire.sh/direct-warm-pool' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
+        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-') &&
+        !['codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation', 'codewire.sh/isolation-tier', 'agents.x-k8s.io/warm-pool-sandbox', 'agents.x-k8s.io/sandbox-uid'].exists(k, k in object.metadata.labels)
+      message: direct warm-pool PVCs keep exact cw-dpool-<slot>-workspace naming, zero ownerReferences, required pool labels, and no identity, confidential or agent-sandbox warm-pool labels
+    - expression: >-
+        !has(object.spec.dataSource) &&
+        !has(object.spec.dataSourceRef) &&
+        !has(object.spec.volumeName) &&
+        !has(object.spec.selector) &&
+        (!has(object.spec.storageClassName) || size(object.spec.storageClassName) > 0) &&
+        has(object.spec.accessModes) &&
+        object.spec.accessModes == ['ReadWriteOnce'] &&
+        has(object.spec.resources) && has(object.spec.resources.requests) &&
+        'storage' in object.spec.resources.requests
+      message: direct warm-pool PVCs must be fresh ReadWriteOnce claims with no dataSource, dataSourceRef, selector, empty storageClassName or pre-bound volumeName
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: codewire-orchestration-direct-warm-pool-pvc
+  labels:
+    app.kubernetes.io/name: codewire
+    app.kubernetes.io/component: orchestration
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  policyName: codewire-orchestration-direct-warm-pool-pvc
+  validationActions: [Deny]

@@ -73,6 +73,7 @@ _SERVICES = {
     ("ConfigMap", "codewire-standard-runtime"),
     ("Deployment", "codewire-orchestration"),
     ("NetworkPolicy", "codewire-orchestration-workspace-binding"),
+    ("NetworkPolicy", "cw-direct-warm-pool"),
     ("NetworkPolicy", "cw-image-cache"),
     ("Role", "codewire-orchestration-image-cache"),
     ("Role", "codewire-orchestration-internal-roots"),
@@ -90,6 +91,8 @@ _SERVICES = {
     ("ServiceAccount", "codewire-orchestration"),
     ("ServiceAccount", "cw-image-cache"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-image-cache"),
+    ("ValidatingAdmissionPolicy", "codewire-orchestration-direct-warm-pool"),
+    ("ValidatingAdmissionPolicy", "codewire-orchestration-direct-warm-pool-pvc"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-warm-pool"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-warm-pool-member"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-warm-pool-template"),
@@ -97,6 +100,8 @@ _SERVICES = {
     ("ValidatingAdmissionPolicy", "codewire-orchestration-network-policy"),
     ("ValidatingAdmissionPolicy", "codewire-orchestration-sandbox-claim"),
     ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-image-cache"),
+    ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-direct-warm-pool"),
+    ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-direct-warm-pool-pvc"),
     ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-warm-pool"),
     ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-warm-pool-member"),
     ("ValidatingAdmissionPolicyBinding", "codewire-orchestration-warm-pool-template"),
@@ -843,6 +848,76 @@ class ChartEquivalence(unittest.TestCase):
                 "--set", "gateway.enabled=true",
                 "--set", "gateway.tlsSecret=codewire-tls",
             ))
+
+    def test_direct_warm_pool_network_policy_renders_broker_only_egress_when_hosted_egress_on(self) -> None:
+        docs = objects(helm(
+            "dev",
+            [SOURCE_VALUES],
+            SEPARATE + (
+                "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_ENABLED=true",
+                "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAMESPACE=envoy-gateway-system",
+                "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAME=codewire-public",
+                "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_OWNER_NAMESPACE=dev",
+                "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT=443",
+            ),
+        ))
+        np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-pool")
+        self.assertEqual(np["metadata"]["namespace"], "prod-sandboxes")
+        self.assertEqual(
+            np["spec"]["podSelector"]["matchExpressions"],
+            [{"key": "codewire.sh/direct-warm-pool", "operator": "Exists"}],
+        )
+        egress = np["spec"]["egress"]
+        # Broker mode must have zero ipBlock (world) and zero kube-system DNS rules.
+        for rule in egress:
+            for peer in rule.get("to", []):
+                self.assertNotIn("ipBlock", peer)
+                ns = (peer.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                self.assertNotEqual(ns, "kube-system")
+        self.assertEqual(len(egress), 5)
+        gw_rule = egress[3]
+        self.assertEqual(gw_rule["ports"], [{"protocol": "TCP", "port": 443}])
+        self.assertEqual(
+            gw_rule["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "envoy-gateway-system",
+        )
+        # Non-broker mode excludes codewire.sh/egress Pods so keepsBrokerStart Pods
+        # never inherit additive world egress or kube-system DNS.
+        non_broker_docs = objects(helm("dev", [SOURCE_VALUES], SEPARATE))
+        non_broker_np = next(
+            d for d in non_broker_docs
+            if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-pool"
+        )
+        self.assertEqual(
+            non_broker_np["spec"]["podSelector"]["matchExpressions"],
+            [
+                {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
+                {"key": "codewire.sh/egress", "operator": "DoesNotExist"},
+            ],
+        )
+        # Partial gateway config and invalid gateway ports fail closed.
+        with self.assertRaisesRegex(RuntimeError, "hostedEgress gateway peer requires all four"):
+            helm(
+                "dev",
+                [SOURCE_VALUES],
+                SEPARATE + (
+                    "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_ENABLED=true",
+                    "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAMESPACE=envoy-gateway-system",
+                ),
+            )
+        for bad_port in ("not-a-port", "0", "70000"):
+            with self.assertRaisesRegex(RuntimeError, "TCP port number between 1 and 65535"):
+                helm(
+                    "dev",
+                    [SOURCE_VALUES],
+                    SEPARATE + (
+                        "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_ENABLED=true",
+                        "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAMESPACE=envoy-gateway-system",
+                        "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAME=codewire-public",
+                        "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_OWNER_NAMESPACE=dev",
+                        "--set-string", f"hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT={bad_port}",
+                    ),
+                )
 
 
 if __name__ == "__main__":

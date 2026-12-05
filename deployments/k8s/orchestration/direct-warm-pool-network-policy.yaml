@@ -1,0 +1,108 @@
+# Static cluster-owned NetworkPolicy for direct warm-pool Pods (#7060).
+# Replaces the per-template NetworkPolicy the agent-sandbox controller creates
+# for SandboxTemplates: selects Pods carrying codewire.sh/direct-warm-pool,
+# admits ingress only from orchestration's identity on TCP 7777 and 2222, and
+# matches the warm-pool template egress allowlist. Orchestration cannot edit
+# or delete this policy (codewire-orchestration-network-policy VAP).
+#
+# When hosted egress is enabled (CODEWIRE_HOSTED_EGRESS_ENABLED=true), the
+# deployment's overlay or Helm chart replaces the egress rules with the
+# broker-only peers (no world ipBlock and no kube-system DNS) so additive
+# NetworkPolicies cannot bypass hosted egress lockdown.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-direct-warm-pool
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchExpressions:
+      - key: codewire.sh/direct-warm-pool
+        operator: Exists
+      - key: codewire.sh/egress
+        operator: DoesNotExist
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: codewire
+              app.kubernetes.io/component: orchestration
+      ports:
+        - protocol: TCP
+          port: 7777
+        - protocol: TCP
+          port: 2222
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: orchestration
+      ports:
+        - protocol: TCP
+          port: 8087
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: derp
+      ports:
+        - protocol: UDP
+          port: 3478
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prod
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: udp-relay
+      ports:
+        - protocol: UDP
+          port: 41641

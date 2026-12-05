@@ -62,11 +62,11 @@ CLUSTER_ROLE_RULES = (
 )
 # Every environment write, only in the shared Sandbox namespace.
 SANDBOX_ROLE_RULES = (
-    'rules: - apiGroups: - "" resources: - pods verbs: - get - list - delete '
+    'rules: - apiGroups: - "" resources: - pods verbs: - get - list - watch - create - patch - delete '
     '- apiGroups: - "" resources: - pods/resize verbs: - patch '
     '- apiGroups: - "" resources: - pods/log verbs: - get '
     '- apiGroups: - "" resources: - pods/exec - pods/portforward verbs: - create - get '
-    '- apiGroups: - "" resources: - persistentvolumeclaims verbs: - get - list - patch - delete '
+    '- apiGroups: - "" resources: - persistentvolumeclaims verbs: - get - list - create - patch - delete '
     '- apiGroups: - snapshot.storage.k8s.io resources: - volumesnapshots verbs: - get - create - delete '
     '- apiGroups: - "" resources: - services verbs: - get - list - create - update - delete '
     '- apiGroups: - networking.k8s.io resources: - networkpolicies verbs: - get - list - create - update - delete '
@@ -217,6 +217,9 @@ def assert_image_cache(resources: list[str], target: dict[str, str], label: str,
 WARM_POOL_POLICY = "codewire-orchestration-warm-pool"
 WARM_POOL_TEMPLATE_POLICY = "codewire-orchestration-warm-pool-template"
 WARM_POOL_MEMBER_POLICY = "codewire-orchestration-warm-pool-member"
+DIRECT_WARM_POOL_POLICY = "codewire-orchestration-direct-warm-pool"
+DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
+DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
 WARM_POOL_NAME_PATTERN = "^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$"
 WARM_POOL_DIGEST_PATTERN = "^[^@ ]+@sha256:[0-9a-f]{64}$"
 # The identity-free workspace and DinD variables, and the pool revision
@@ -2091,6 +2094,139 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 f"{', '.join(actual) if actual else 'empty'}"
             )
 
+    def assert_direct_warm_pool(resources: list[str], target: dict[str, str], label: str, output: list[str]) -> None:
+        pod_policy = exactly_one(resources, "ValidatingAdmissionPolicy", DIRECT_WARM_POOL_POLICY, label, output)
+        pod_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_POLICY, label, output)
+        pvc_policy = exactly_one(resources, "ValidatingAdmissionPolicy", DIRECT_WARM_POOL_PVC_POLICY, label, output)
+        pvc_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_PVC_POLICY, label, output)
+        netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
+        if pod_policy:
+            if metadata_field(pod_policy, "namespace") is not None:
+                output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} must remain cluster-scoped")
+            if "kustomize.toolkit.fluxcd.io/prune: disabled" not in top_level_block(pod_policy, "metadata"):
+                output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} must keep prune disabled")
+            normalized = compact(top_level_block(pod_policy, "spec")).replace("''", "'")
+            for fragment in [
+                "failurePolicy: Fail",
+                "matchPolicy: Equivalent",
+                "operations: - CREATE - UPDATE resources: - pods",
+                "request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')",
+                "paramKind: apiVersion: v1 kind: ConfigMap",
+                "^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$",
+                "!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0",
+                "object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-",
+                "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
+                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation'])",
+                "!variables.identity.exists(k, k in oldObject.metadata.labels)",
+                "object.spec == oldObject.spec",
+                "v.persistentVolumeClaim.claimName == request.name + '-workspace'",
+                "size(variables.volumes.filter(v, has(v.persistentVolumeClaim))) == 1",
+                "variables.pod.serviceAccountName == 'codewire-sandbox'",
+                "variables.pod.automountServiceAccountToken == false",
+                "variables.pod.runtimeClassName != 'confidential'",
+                "!variables.pod.hostNetwork",
+                "!variables.pod.hostPID",
+                "!variables.pod.hostIPC",
+                "!variables.pod.shareProcessNamespace",
+                "variables.volumes.all(v, !has(v.hostPath))",
+                "variables.hostedEgress && v.name == 'workspace-egress-identity'",
+                "!c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE')",
+                "v.emptyDir.medium == 'Memory'",
+                "string(v.emptyDir.sizeLimit) == '16Mi'",
+                "variables.pod.dnsConfig.nameservers == ['192.0.2.1']",
+                "c.command == ['/usr/local/bin/cw', '__hosted-egress-tun', '--owner-uid', '1000']",
+                "c.command == ['/usr/local/bin/cw', '__gvisor-egress-tunnel']",
+                "e.name == 'CODEWIRE_EGRESS_SIDECAR'",
+                "object.metadata.annotations['codewire.sh/egress-fence-revision'] == params.data['CODEWIRE_HOSTED_EGRESS_FENCE_REVISION']",
+            ]:
+                if fragment not in normalized:
+                    output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} missing {fragment}")
+            expected_classes = ["commodity", "commodity-32g", "runc", ""] if target["path"] in WARM_POOL_KIND_TARGETS else ["commodity", "commodity-32g"]
+            expected_classes_cel = "[" + ", ".join(f"'{c}'" for c in expected_classes) + "]"
+            found_classes = re.search(r"variables: - expression: '?(\[[^\]]*\])'? name: runtimeClasses ", normalized)
+            if not found_classes or found_classes.group(1) != expected_classes_cel:
+                output.append(
+                    f"{label}: {DIRECT_WARM_POOL_POLICY} runtimeClasses must be {expected_classes_cel}, first: "
+                    f"{found_classes.group(1) if found_classes else None}"
+                )
+            expected_local = WARM_POOL_LOCAL_IMAGES.get(target["path"], [])
+            expected_local_cel = "[" + ", ".join(f"'{img}'" for img in expected_local) + "]"
+            found_local = re.search(r"name: runtimeClasses - expression: '?(\[[^\]]*\])'? name: localImages ", normalized)
+            if not found_local or found_local.group(1) != expected_local_cel:
+                output.append(
+                    f"{label}: {DIRECT_WARM_POOL_POLICY} localImages must be {expected_local_cel}, second: "
+                    f"{found_local.group(1) if found_local else None}"
+                )
+        if pod_binding:
+            expected_binding = compact(
+                f"spec: paramRef: name: {HOSTED_EGRESS_CONFIGMAP} "
+                f"namespace: {target['subject_namespace']} parameterNotFoundAction: Deny "
+                f"policyName: {DIRECT_WARM_POOL_POLICY} validationActions: - Deny"
+            )
+            if (
+                metadata_field(pod_binding, "namespace") is not None
+                or "kustomize.toolkit.fluxcd.io/prune: disabled" not in top_level_block(pod_binding, "metadata")
+                or compact(top_level_block(pod_binding, "spec")) != expected_binding
+            ):
+                output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} binding must deny by identity reading {HOSTED_EGRESS_CONFIGMAP} with prune disabled")
+        if pvc_policy:
+            if metadata_field(pvc_policy, "namespace") is not None:
+                output.append(f"{label}: {DIRECT_WARM_POOL_PVC_POLICY} must remain cluster-scoped")
+            if "kustomize.toolkit.fluxcd.io/prune: disabled" not in top_level_block(pvc_policy, "metadata"):
+                output.append(f"{label}: {DIRECT_WARM_POOL_PVC_POLICY} must keep prune disabled")
+            normalized = compact(top_level_block(pvc_policy, "spec")).replace("''", "'")
+            for fragment in [
+                "failurePolicy: Fail",
+                "matchPolicy: Equivalent",
+                "operations: - CREATE resources: - persistentvolumeclaims",
+                "request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')",
+                "^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$",
+                "!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0",
+                "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool'])",
+                "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
+                "!has(object.spec.dataSource)",
+                "!has(object.spec.dataSourceRef)",
+                "!has(object.spec.volumeName)",
+                "!has(object.spec.selector)",
+                "size(object.spec.storageClassName) > 0",
+                "object.spec.accessModes == ['ReadWriteOnce']",
+            ]:
+                if fragment not in normalized:
+                    output.append(f"{label}: {DIRECT_WARM_POOL_PVC_POLICY} missing {fragment}")
+        if pvc_binding:
+            expected_pvc_binding = compact(
+                f"spec: policyName: {DIRECT_WARM_POOL_PVC_POLICY} validationActions: - Deny"
+            )
+            if (
+                metadata_field(pvc_binding, "namespace") is not None
+                or "kustomize.toolkit.fluxcd.io/prune: disabled" not in top_level_block(pvc_binding, "metadata")
+                or compact(top_level_block(pvc_binding, "spec")) != expected_pvc_binding
+            ):
+                output.append(f"{label}: {DIRECT_WARM_POOL_PVC_POLICY} binding must deny by identity with prune disabled")
+        if netpol:
+            spec = compact(top_level_block(netpol, "spec"))
+            expected_selector = (
+                "podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/egress operator: DoesNotExist"
+            )
+            expected_ingress = (
+                f"ingress: - from: - namespaceSelector: matchLabels: kubernetes.io/metadata.name: {target['subject_namespace']} "
+                "podSelector: matchLabels: app.kubernetes.io/component: orchestration app.kubernetes.io/name: codewire "
+                "ports: - port: 7777 protocol: TCP - port: 2222 protocol: TCP"
+            )
+            if (
+                metadata_field(netpol, "namespace") != target["role_namespace"]
+                or expected_selector not in spec
+                or "policyTypes: - Ingress - Egress" not in spec
+                or expected_ingress not in spec
+            ):
+                output.append(
+                    f"{label}: {DIRECT_WARM_POOL_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select codewire.sh/direct-warm-pool Exists, isolate Ingress+Egress, and admit only "
+                    f"{target['subject_namespace']} orchestration on TCP 7777/2222"
+                )
+
     def verify_resources(resources: list[str], target: dict[str, str], label: str) -> list[str]:
         output: list[str] = []
         assert_cluster_role(resources, label, output)
@@ -2101,6 +2237,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         assert_internal_roots(resources, target, label, output)
         assert_image_cache(resources, target, label, output)
         assert_warm_pool(resources, target, label, output)
+        assert_direct_warm_pool(resources, target, label, output)
         assert_workspace_binding_ingress(resources, target, label, output)
         output.extend(warm_bridge_manifest_violations(resources, label))
         if target["path"] != "deployments/k8s/orchestration":
@@ -2564,12 +2701,42 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             image_cache_rejected(f"cluster-wide EndpointSlice {name}", "ClusterRole", endpoints, after, orchestration)
         for before, after in [
             ("  - sandboxes\n  verbs:\n  - get", "  - sandboxes\n  verbs:\n  - create\n  - get"),
-            ("  - pods\n  verbs:\n  - get\n  - list\n  - delete", "  - pods\n  verbs:\n  - get\n  - list\n  - delete\n  - create"),
+            ("  - pods\n  verbs:\n  - get\n  - list\n  - watch\n  - create\n  - patch\n  - delete",
+             "  - pods\n  verbs:\n  - get\n  - list\n  - watch\n  - create\n  - patch\n  - update\n  - delete"),
+            ("  - persistentvolumeclaims\n  verbs:\n  - get\n  - list\n  - create\n  - patch\n  - delete",
+             "  - persistentvolumeclaims\n  verbs:\n  - get\n  - list\n  - create\n  - patch\n  - update\n  - delete"),
             ("  - networkpolicies\n  verbs:\n  - get", "  - networkpolicies\n  verbs:\n  - patch\n  - get"),
             # list for the lockdown check, never watch: it reads once per check (#4964).
             ("  - networkpolicies\n  verbs:\n  - get\n  - list", "  - networkpolicies\n  verbs:\n  - get\n  - list\n  - watch"),
         ]:
             image_cache_rejected(f"Sandbox Role {after}", "Role", before, after, SANDBOX_ROLE)
+        for missing in [DIRECT_WARM_POOL_POLICY, DIRECT_WARM_POOL_PVC_POLICY, DIRECT_WARM_POOL_NETWORK_POLICY]:
+            expect_rejected(f"missing {missing}", lambda resources, missing=missing: [
+                resource for resource in resources
+                if metadata_field(resource, "name") != missing
+            ])
+        for policy_name, before, after in [
+            (DIRECT_WARM_POOL_POLICY, "v.persistentVolumeClaim.claimName == request.name + '-workspace'", "true"),
+            (DIRECT_WARM_POOL_POLICY, "!variables.identity.exists(k, k in oldObject.metadata.labels)", "true"),
+            (DIRECT_WARM_POOL_POLICY, "object.spec == oldObject.spec", "true"),
+            (DIRECT_WARM_POOL_POLICY, "variables.pod.runtimeClassName != 'confidential'", "true"),
+            (DIRECT_WARM_POOL_POLICY, "variables.hostedEgress && v.name == 'workspace-egress-identity'", "variables.hostedEgress"),
+            (DIRECT_WARM_POOL_POLICY, "!variables.pod.shareProcessNamespace", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "!has(object.spec.dataSource)", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "!has(object.spec.dataSourceRef)", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "!has(object.spec.volumeName)", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "!has(object.spec.selector)", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "size(object.spec.storageClassName) > 0", "true"),
+            (DIRECT_WARM_POOL_PVC_POLICY, "object.spec.accessModes == ['ReadWriteOnce']", "true"),
+        ]:
+            image_cache_rejected(f"direct warm pool {before}", "ValidatingAdmissionPolicy", before, after, policy_name)
+        image_cache_rejected(
+            "direct warm pool non-broker NetworkPolicy selects broker Pods",
+            "NetworkPolicy",
+            "    - key: codewire.sh/egress\n      operator: DoesNotExist\n",
+            "",
+            DIRECT_WARM_POOL_NETWORK_POLICY,
+        )
         image_cache_rejected("Sandbox Role in orchestration's namespace", "Role",
                              "  name: codewire-orchestration-sandboxes\n  namespace: prod-sandboxes",
                              "  name: codewire-orchestration-sandboxes\n  namespace: prod", SANDBOX_ROLE)

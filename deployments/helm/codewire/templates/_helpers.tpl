@@ -145,6 +145,41 @@ refused too. Arguments: a dict with "labels", optionally "namespace", and
 {{- end }}
 
 {{/*
+A network policy peer that selects a named namespace by its immutable
+kubernetes.io/metadata.name label (for example kube-system DNS when hosted
+egress is off). Refuses an empty namespace. Arguments: a dict with "namespace"
+and "from".
+*/}}
+{{- define "codewire.namespacePeer" -}}
+{{- if not .namespace }}
+{{- fail (printf "%s is empty: the peer must name its namespace" .from) }}
+{{- end }}
+- namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: {{ .namespace }}
+{{- end }}
+
+{{/*
+Public-internet ipBlock peers excluding every private, loopback, link-local,
+carrier-grade NAT and unique-local range. Used only when hosted egress is off.
+*/}}
+{{- define "codewire.worldPeers" -}}
+- ipBlock:
+    cidr: 0.0.0.0/0
+    except:
+      - 10.0.0.0/8
+      - 100.64.0.0/10
+      - 127.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 169.254.0.0/16
+- ipBlock:
+    cidr: ::/0
+    except:
+      - fc00::/7
+{{- end }}
+
+{{/*
 A list of strings as a CEL list literal, for an admission policy's variable:
 ['a', 'b']. Arguments: the list.
 */}}

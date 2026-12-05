@@ -176,6 +176,17 @@ patches:
       - op: replace
         path: /spec/variables/0/expression
         value: "['commodity', 'commodity-32g', 'runc', '']"
+  - target:
+      group: admissionregistration.k8s.io
+      kind: ValidatingAdmissionPolicy
+      name: codewire-orchestration-direct-warm-pool
+    patch: |-
+      - op: test
+        path: /spec/variables/0/name
+        value: runtimeClasses
+      - op: replace
+        path: /spec/variables/0/expression
+        value: "['commodity', 'commodity-32g', 'runc', '']"
 
 # Namespace transforms do not rewrite DNS SANs inside custom resources.
 replacements:
@@ -327,3 +338,34 @@ transformers:
     target:
       kind: ServiceAccount|NetworkPolicy
       name: cw-image-cache
+  - |-
+    apiVersion: builtin
+    kind: PatchTransformer
+    metadata:
+      name: codewire-direct-warm-pool-dev-sandboxes
+    patch: |-
+      - op: replace
+        path: /metadata/namespace
+        value: dev-sandboxes
+      - op: replace
+        path: /spec/ingress/0/from/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+      - op: replace
+        path: /spec/egress/2/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/2/to/0/podSelector/matchLabels/app.kubernetes.io~1name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/3/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+      - op: replace
+        path: /spec/egress/4/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+      - op: remove
+        path: /spec/egress/5
+    target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: cw-direct-warm-pool

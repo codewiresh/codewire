@@ -1,0 +1,13 @@
+apiVersion: builtin
+kind: PatchTransformer
+metadata:
+  name: codewire-direct-warm-pool-prod-sandboxes
+patch: |-
+  - op: replace
+    path: /metadata/namespace
+    value: prod-sandboxes
+target:
+  group: networking.k8s.io
+  version: v1
+  kind: NetworkPolicy
+  name: cw-direct-warm-pool

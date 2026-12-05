@@ -100,10 +100,12 @@ metadata:
     app.kubernetes.io/name: codewire
     app.kubernetes.io/component: orchestration
 rules:
-  # Probe, readiness, warm-pool accounting and the consented restart.
+  # Probe, readiness, warm-pool accounting, direct warm-pool Pod lifecycle
+  # (gated by codewire-orchestration-direct-warm-pool VAP, #7060) and the
+  # consented restart.
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
   # Live CPU/memory changes use the dedicated resize subresource.
   - apiGroups: [""]
     resources: ["pods/resize"]
@@ -115,11 +117,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec", "pods/portforward"]
     verbs: ["create", "get"]
-  # Environment deletion proves and removes retained workspace storage; resize
-  # patches only the existing claim's requested capacity.
+  # Direct warm-pool workspace PVC creation (gated by
+  # codewire-orchestration-direct-warm-pool-pvc VAP, #7060), environment
+  # deletion proof/removal, and resize capacity patch.
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["get", "list", "patch", "delete"]
+    verbs: ["get", "list", "create", "patch", "delete"]
   # Hosted disk snapshots: a raw and a kept VolumeSnapshot per snapshot.
   - apiGroups: ["snapshot.storage.k8s.io"]
     resources: ["volumesnapshots"]
