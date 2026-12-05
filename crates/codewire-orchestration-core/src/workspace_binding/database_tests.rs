@@ -403,3 +403,148 @@ async fn db_identity_files_are_the_environments_own_organizations_by_file_name()
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_window() -> Result<()> {
+    use crate::sandbox::direct_pool::store::{
+        NewWarmPoolSlot, clear_daemon_parked, has_ready_parked_slot, insert_warming_slot,
+        lease_ready_slot_in_tx, promote_slot_ready, record_daemon_parked,
+    };
+
+    const REV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        let pool = &db.pool;
+
+        let std_uid = "10000000-0000-0000-0000-000000000001";
+        let gvisor_uid = "10000000-0000-0000-0000-000000000002";
+        let unparked_std_uid = "10000000-0000-0000-0000-000000000003";
+
+        for (uid, profile, name, pvc, pvc_uid) in [
+            (
+                std_uid,
+                "standard",
+                "cw-dpool-std-1",
+                "cw-dpool-std-1-workspace",
+                "20000000-0000-0000-0000-000000000001",
+            ),
+            (
+                gvisor_uid,
+                "gvisor",
+                "cw-dpool-gv-1",
+                "cw-dpool-gv-1-workspace",
+                "20000000-0000-0000-0000-000000000002",
+            ),
+            (
+                unparked_std_uid,
+                "standard",
+                "cw-dpool-std-unparked",
+                "cw-dpool-std-unparked-workspace",
+                "20000000-0000-0000-0000-000000000003",
+            ),
+        ] {
+            insert_warming_slot(
+                pool,
+                &NewWarmPoolSlot {
+                    pod_uid: uid,
+                    namespace: "dev-sandboxes",
+                    pod_name: name,
+                    pod_ip: "10.244.0.10",
+                    pool_name: "cw-pool-1000m-4096mi-120gi-test",
+                    pool_revision: REV,
+                    shape: "1000m-4096mi-120gi",
+                    runtime_profile: profile,
+                    workspace_pvc_name: pvc,
+                    workspace_pvc_uid: pvc_uid,
+                },
+            )
+            .await?;
+            ensure!(promote_slot_ready(pool, uid, "10.244.0.10").await?);
+        }
+
+        // Unparked standard slot (daemon_parked_at IS NULL) must NOT be claimable.
+        ensure!(
+            !has_ready_parked_slot(
+                pool,
+                "1000m-4096mi-120gi",
+                "standard",
+                "cw-pool-1000m-4096mi-120gi-test",
+                REV,
+            )
+            .await?
+        );
+
+        let std_parked = record_daemon_parked(pool, std_uid).await?;
+        let gv_parked = record_daemon_parked(pool, gvisor_uid).await?;
+        ensure!(std_parked.is_some() && gv_parked.is_some());
+
+        // Simulating BindWorkspace disconnect: standard keeps daemon_parked_at; gvisor clears it.
+        ensure!(!clear_daemon_parked(pool, std_uid, std_parked).await?);
+        ensure!(clear_daemon_parked(pool, gvisor_uid, gv_parked).await?);
+        ensure!(
+            !has_ready_parked_slot(
+                pool,
+                "1000m-4096mi-120gi",
+                "gvisor",
+                "cw-pool-1000m-4096mi-120gi-test",
+                REV,
+            )
+            .await?
+        );
+
+        // Age both slots past the 45-second non-standard heartbeat window.
+        sqlx::query(
+            "UPDATE warm_pool_slots
+                SET daemon_parked_at = now() - interval '10 minutes'
+              WHERE pod_uid IN ($1, $2)",
+        )
+        .bind(std_uid)
+        .bind(gvisor_uid)
+        .execute(pool)
+        .await?;
+
+        // Stale gvisor slot must NOT be claimable; paused standard slot MUST be claimable.
+        ensure!(
+            !has_ready_parked_slot(
+                pool,
+                "1000m-4096mi-120gi",
+                "gvisor",
+                "cw-pool-1000m-4096mi-120gi-test",
+                REV,
+            )
+            .await?
+        );
+        ensure!(
+            has_ready_parked_slot(
+                pool,
+                "1000m-4096mi-120gi",
+                "standard",
+                "cw-pool-1000m-4096mi-120gi-test",
+                REV,
+            )
+            .await?
+        );
+
+        let mut tx = pool.begin().await?;
+        let leased = lease_ready_slot_in_tx(
+            &mut tx,
+            "1000m-4096mi-120gi",
+            "standard",
+            "cw-pool-1000m-4096mi-120gi-test",
+            REV,
+            ENV,
+        )
+        .await?;
+        tx.commit().await?;
+        ensure!(
+            leased.as_ref().map(|s| s.pod_uid.as_str()) == Some(std_uid),
+            "paused standard slot must be leased"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

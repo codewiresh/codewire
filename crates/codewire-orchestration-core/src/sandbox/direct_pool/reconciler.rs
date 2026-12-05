@@ -28,7 +28,7 @@ use crate::runtime::kubernetes::warm_pools::{
     runtime_classes, selector_of, settle_budget,
 };
 use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPools};
-use crate::sandbox::template::TemplateOpts;
+use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, TemplateOpts};
 use crate::sandbox::warm_pool::shape_label;
 use crate::sandbox::{DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID};
 use crate::worker::create::SandboxWorkerCfg;
@@ -44,6 +44,11 @@ const MAX_TEARDOWNS_PER_PASS: usize = 16;
 
 /// A warming slot that never becomes Ready within this window is drained and replaced.
 const WARMING_STUCK_AGE: Duration = Duration::from_secs(5 * 60);
+
+/// A `ready` `standard` slot whose guest daemon never recorded `daemon_parked_at`
+/// within this window (e.g. paused while orchestration was unreachable, or left
+/// unparked across an upgrade) cannot be leased and is drained and replaced.
+const UNPARKED_READY_STUCK_AGE: Duration = Duration::from_secs(2 * 60);
 
 /// Unrecorded `cw-dpool-*` Pods/PVCs younger than this are skipped so in-flight
 /// creates or Start-from-stopped recreations are never raced.
@@ -252,6 +257,7 @@ pub async fn reconcile_once(
                         && !pod_terminally_failed(pod)
                         && !pod_node_unfit(pod, &nodes)
                         && !pod_older_than(pod, now, MEMBER_MAX_AGE)
+                        && !ready_standard_slot_unparked_stuck(slot, pod, now)
                 });
                 let pvc_present = live_pvcs.get(&slot.workspace_pvc_name).is_some_and(|pvc| {
                     pvc.metadata.uid.as_deref() == Some(slot.workspace_pvc_uid.as_str())
@@ -796,6 +802,12 @@ fn pod_older_than(pod: &Pod, now: Timestamp, max_age: Duration) -> bool {
     age >= max_age
 }
 
+fn ready_standard_slot_unparked_stuck(slot: &WarmPoolSlotRow, pod: &Pod, now: Timestamp) -> bool {
+    slot.runtime_profile == RUNTIME_PROFILE_STANDARD
+        && slot.daemon_parked_at.is_none()
+        && pod_older_than(pod, now, UNPARKED_READY_STUCK_AGE)
+}
+
 fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration) -> bool {
     let Some(created) = pvc.metadata.creation_timestamp.as_ref() else {
         return false;
@@ -805,4 +817,76 @@ fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration
     };
     let age: Duration = age;
     age >= max_age
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+
+    use super::*;
+
+    fn test_slot(
+        runtime_profile: &str,
+        daemon_parked_at: Option<chrono::DateTime<Utc>>,
+    ) -> WarmPoolSlotRow {
+        WarmPoolSlotRow {
+            pod_uid: "11111111-1111-1111-1111-111111111111".to_owned(),
+            namespace: "dev-sandboxes".to_owned(),
+            pod_name: "cw-dpool-test-aaaa1111".to_owned(),
+            pod_ip: "10.244.0.10".to_owned(),
+            pool_name: "cw-pool-test".to_owned(),
+            pool_revision: "a".repeat(64),
+            shape: "1000m-4096mi-120gi".to_owned(),
+            runtime_profile: runtime_profile.to_owned(),
+            workspace_pvc_name: "cw-dpool-test-aaaa1111-workspace".to_owned(),
+            workspace_pvc_uid: "22222222-2222-2222-2222-222222222222".to_owned(),
+            state: "ready".to_owned(),
+            daemon_parked_at,
+            leased_environment_id: None,
+        }
+    }
+
+    fn pod_with_created_at(created_at: Timestamp) -> Pod {
+        Pod {
+            metadata: ObjectMeta {
+                creation_timestamp: Some(Time(created_at)),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        }
+    }
+
+    #[test]
+    fn unparked_ready_stuck_drains_only_old_unparked_standard_slots() {
+        let now = Timestamp::from_second(1_765_000_600).unwrap();
+        let old_pod = pod_with_created_at(Timestamp::from_second(1_765_000_000).unwrap());
+        let fresh_pod = pod_with_created_at(Timestamp::from_second(1_765_000_570).unwrap());
+
+        assert!(ready_standard_slot_unparked_stuck(
+            &test_slot(RUNTIME_PROFILE_STANDARD, None),
+            &old_pod,
+            now
+        ));
+        assert!(!ready_standard_slot_unparked_stuck(
+            &test_slot(RUNTIME_PROFILE_STANDARD, None),
+            &fresh_pod,
+            now
+        ));
+        assert!(!ready_standard_slot_unparked_stuck(
+            &test_slot(RUNTIME_PROFILE_STANDARD, Some(Utc::now())),
+            &old_pod,
+            now
+        ));
+        assert!(!ready_standard_slot_unparked_stuck(
+            &test_slot("gvisor", None),
+            &old_pod,
+            now
+        ));
+        assert!(!ready_standard_slot_unparked_stuck(
+            &test_slot("runc", None),
+            &old_pod,
+            now
+        ));
+    }
 }

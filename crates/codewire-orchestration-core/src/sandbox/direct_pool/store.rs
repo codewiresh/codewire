@@ -142,8 +142,10 @@ pub async fn record_daemon_parked(
 }
 
 /// Clear `daemon_parked_at` if a parked `BindWorkspace` stream disconnects
-/// before the slot is leased. Ignored once the slot is terminal (`'leased'`/`'draining'`)
-/// or if a newer stream already refreshed `daemon_parked_at` past `parked_at`.
+/// before the slot is leased. Ignored once the slot is terminal (`'leased'`/`'draining'`),
+/// if a newer stream already refreshed `daemon_parked_at` past `parked_at`, or for
+/// `standard` slots whose guest daemon intentionally drops `BindWorkspace` after
+/// `WARM_IDLE_PAUSE_GRACE` to pause the VM at ~0% CPU until claimed (#5602).
 pub async fn clear_daemon_parked(
     pool: &PgPool,
     pod_uid: &str,
@@ -154,6 +156,7 @@ pub async fn clear_daemon_parked(
               SET daemon_parked_at = NULL, updated_at = now()
             WHERE pod_uid = $1
               AND state IN ('warming', 'ready')
+              AND runtime_profile <> 'standard'
               AND ($2::timestamptz IS NULL OR daemon_parked_at <= $2)"#,
     )
     .bind(pod_uid)
@@ -211,8 +214,14 @@ pub async fn list_reconciler_slots(
     Ok(rows)
 }
 
-/// Fast check whether at least one ready, recently parked slot exists for the
+/// Fast check whether at least one ready, claimable parked slot exists for the
 /// exact `(shape, runtime_profile, pool_name, pool_revision)`.
+///
+/// Non-`standard` profiles require a live `BindWorkspace` heartbeat within the
+/// last 45 seconds. `standard` warm-pool VMs intentionally drop `BindWorkspace`
+/// and pause after `WARM_IDLE_PAUSE_GRACE` (#5602), so once `daemon_parked_at`
+/// proves the guest booted and reached `BindWorkspace`, the slot stays
+/// claimable while `state = 'ready'` and is woken on port 7777 at lease time.
 pub async fn has_ready_parked_slot(
     pool: &PgPool,
     shape: &str,
@@ -229,7 +238,10 @@ pub async fn has_ready_parked_slot(
                   AND pool_name = $3
                   AND pool_revision = $4
                   AND state = 'ready'
-                  AND daemon_parked_at > now() - interval '45 seconds'
+                  AND (
+                      daemon_parked_at > now() - interval '45 seconds'
+                      OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
+                  )
            )"#,
     )
     .bind(shape)
@@ -262,7 +274,10 @@ pub async fn lease_ready_slot_in_tx(
               AND pool_name = $3
               AND pool_revision = $4
               AND state = 'ready'
-              AND daemon_parked_at > now() - interval '45 seconds'
+              AND (
+                  daemon_parked_at > now() - interval '45 seconds'
+                  OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
+              )
             ORDER BY daemon_parked_at DESC
             LIMIT 1
             FOR UPDATE SKIP LOCKED"#,

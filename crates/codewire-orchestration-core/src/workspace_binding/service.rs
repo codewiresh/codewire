@@ -1345,9 +1345,10 @@ impl WorkspaceBindingState {
 
 /// Clears `warm_pool_slots.daemon_parked_at` if a parked direct warm-Pod's
 /// `BindWorkspace` stream ends or disconnects before a create leases the slot.
-/// The underlying SQL update only affects non-terminal (`warming`/`ready`) rows
-/// whose `daemon_parked_at <= parked_at`, so neither a concurrent lease nor a
-/// faster reconnect is ever cleared.
+/// The underlying SQL update only affects non-terminal (`warming`/`ready`),
+/// non-`standard` rows whose `daemon_parked_at <= parked_at`, so neither a
+/// concurrent lease, a faster reconnect, nor an expected `standard` VM idle
+/// pause (#5602) is ever cleared.
 struct ParkedSlotGuard {
     store: Arc<dyn BindingStore>,
     pod_uid: String,

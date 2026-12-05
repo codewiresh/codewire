@@ -147,7 +147,7 @@ where
 /// Fires one detached, best-effort TCP connect to `pod_ip:7777` when `env` is
 /// a `standard` Sandbox whose binding write should wake a paused warm-pool
 /// member.
-pub(super) fn wake_bound_standard_pod(
+pub(crate) fn wake_bound_standard_pod(
     outcome: WriteOutcome,
     env: &EnvironmentRow,
     states: &[&str],

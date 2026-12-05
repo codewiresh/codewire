@@ -20,7 +20,7 @@ use super::super::start_timing::{
 use super::super::warm_pool::notify_direct_pool_refill;
 use super::super::workspace_binding::{
     BindingRecord, CapturedBootstrap, WriteOutcome, fast_bind::record_bind_log_in_tx,
-    pod_scope_capture, write_binding,
+    pod_scope_capture, wake_bound_standard_pod, write_binding,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, DaemonRead,
@@ -385,6 +385,9 @@ async fn commit_binding_and_prove(
     if let Some(notifications) = &ctx.binding_notifications {
         notifications.notify(&slot.pod_uid);
     }
+    // Wake a paused `standard` warm-pool VM on port 7777 so the guest daemon
+    // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
+    wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
     // Prove workspace SSH access directly on the bound Pod IP.
     let gateway_started = std::time::Instant::now();

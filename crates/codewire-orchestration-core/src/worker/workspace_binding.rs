@@ -1836,6 +1836,7 @@ pub(crate) use checks::{
     credential_scope, environment_scope_capture, images_match, member_still_observed,
     volume_matches,
 };
+pub(crate) use wake::wake_bound_standard_pod;
 #[cfg(test)]
 use wake::{EARLY_BIND_FAST_POLL, EARLY_BIND_FAST_WINDOW, EARLY_BIND_POLL, early_bind_poll};
 
