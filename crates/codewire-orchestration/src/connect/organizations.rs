@@ -470,6 +470,7 @@ fn proto_organization(organization: Organization) -> AppResult<ProtoOrganization
         created_by: organization.created_by,
         created_at: Some(proto_timestamp(&organization.created_at)?).into(),
         updated_at: Some(proto_timestamp(&organization.updated_at)?).into(),
+        agent_chat: organization.agent_chat,
         cloud_activation_pending: organization.cloud_activation_pending,
         ..Default::default()
     })

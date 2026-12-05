@@ -99,10 +99,16 @@ pub(crate) async fn create_organization(
         tracing::error!(error = %e, "organizations: create begin tx failed");
         AppError::InternalMsg("failed to begin transaction".into())
     })?;
+    #[derive(sqlx::FromRow)]
+    struct CreatedOrganizationFlags {
+        cloud_activation_pending: bool,
+        agent_chat: bool,
+    }
+
     // Inherit cloud activation from the creating account (or activate
     // immediately for global admins) so waiting accounts create waiting
     // organizations while already-activated accounts skip all waiting gates.
-    let cloud_activation_pending: bool = sqlx::query_scalar(
+    let flags: CreatedOrganizationFlags = sqlx::query_as(
         r#"INSERT INTO organizations (
                id, name, slug, created_by, created_at, updated_at, cloud_activated_at
            )
@@ -112,7 +118,7 @@ pub(crate) async fn create_organization(
                   FROM users
                  WHERE id = $4)
            )
-           RETURNING cloud_activated_at IS NULL"#,
+           RETURNING cloud_activated_at IS NULL AS cloud_activation_pending, agent_chat"#,
     )
     .bind(&org_id)
     .bind(name)
@@ -161,7 +167,8 @@ pub(crate) async fn create_organization(
             created_by: user_id.to_owned(),
             created_at: format_time(now),
             updated_at: format_time(now),
-            cloud_activation_pending,
+            agent_chat: flags.agent_chat,
+            cloud_activation_pending: flags.cloud_activation_pending,
         },
         signup_credit_nano_eur,
     ))

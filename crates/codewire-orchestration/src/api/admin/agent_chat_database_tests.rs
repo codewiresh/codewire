@@ -45,16 +45,35 @@ async fn db_agent_chat_set_audits_only_a_change() -> Result<()> {
         db.organization(ORGANIZATION).await?;
         let pool = &db.pool;
         ensure!(
-            !agent_chat(pool).await?,
-            "an organization starts with agent chat off"
+            agent_chat(pool).await?,
+            "an organization starts with agent chat enabled by default"
         );
 
         // Setting the value it already has changes and records nothing.
+        let previous = set_organization_agent_chat_core(pool, ADMIN, ORGANIZATION, true)
+            .await
+            .map_err(app_error)?;
+        ensure!(previous);
+        ensure!(audit_entries(pool).await?.is_empty());
+
+        // Admins can still explicitly disable agent chat for an organization.
         let previous = set_organization_agent_chat_core(pool, ADMIN, ORGANIZATION, false)
             .await
             .map_err(app_error)?;
-        ensure!(!previous);
-        ensure!(audit_entries(pool).await?.is_empty());
+        ensure!(previous);
+        ensure!(!agent_chat(pool).await?);
+        let entries = audit_entries(pool).await?;
+        ensure!(entries.len() == 1, "{entries:?}");
+        ensure!(entries[0].0 == ADMIN);
+        ensure!(entries[0].1["organization_id"] == ORGANIZATION);
+        ensure!(entries[0].1["previous"] == true, "{}", entries[0].1);
+        ensure!(entries[0].1["agent_chat"] == false, "{}", entries[0].1);
+
+        // The admin overview reflects the disabled state.
+        let overview = get_organization_overview_core(pool, ORGANIZATION)
+            .await
+            .map_err(app_error)?;
+        ensure!(!overview.agent_chat);
 
         let previous = set_organization_agent_chat_core(pool, ADMIN, ORGANIZATION, true)
             .await
@@ -62,24 +81,13 @@ async fn db_agent_chat_set_audits_only_a_change() -> Result<()> {
         ensure!(!previous);
         ensure!(agent_chat(pool).await?);
         let entries = audit_entries(pool).await?;
-        ensure!(entries.len() == 1, "{entries:?}");
-        ensure!(entries[0].0 == ADMIN);
-        ensure!(entries[0].1["organization_id"] == ORGANIZATION);
-        ensure!(entries[0].1["previous"] == false, "{}", entries[0].1);
-        ensure!(entries[0].1["agent_chat"] == true, "{}", entries[0].1);
-
-        // The admin overview shows it.
+        ensure!(entries.len() == 2, "{entries:?}");
+        ensure!(entries[1].1["previous"] == false, "{}", entries[1].1);
+        ensure!(entries[1].1["agent_chat"] == true, "{}", entries[1].1);
         let overview = get_organization_overview_core(pool, ORGANIZATION)
             .await
             .map_err(app_error)?;
         ensure!(overview.agent_chat);
-
-        let previous = set_organization_agent_chat_core(pool, ADMIN, ORGANIZATION, false)
-            .await
-            .map_err(app_error)?;
-        ensure!(previous);
-        ensure!(!agent_chat(pool).await?);
-        ensure!(audit_entries(pool).await?.len() == 2);
         Ok(())
     }
     .await;

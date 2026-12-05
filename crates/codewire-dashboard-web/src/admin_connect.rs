@@ -309,7 +309,8 @@ pub(crate) struct AdminOrganizationView {
     pub(crate) subscriptions: Vec<AdminSubscriptionRow>,
     /// New sandboxes reserve a CPU per vCPU instead of sharing (#3635).
     pub(crate) dedicated_cpu: bool,
-    /// Organization opted in to Agent chat tabs in the Sandbox view.
+    /// Agent chat tabs enabled in the Sandbox view (on by default; can be
+    /// disabled per organization by a global admin).
     pub(crate) agent_chat: bool,
     pub(crate) automations: bool,
     pub(crate) gvisor_environments: bool,

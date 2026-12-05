@@ -1252,6 +1252,7 @@ pub struct Organization {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    pub agent_chat: bool,
     pub cloud_activation_pending: bool,
 }
 

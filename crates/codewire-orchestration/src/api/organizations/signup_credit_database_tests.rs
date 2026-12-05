@@ -156,6 +156,10 @@ async fn db_an_api_key_cannot_create_an_organization_and_a_sign_in_can() {
     let created = create_organization_core(state, session, body(&signed_in))
         .await
         .unwrap();
+    assert!(
+        created.agent_chat,
+        "new organizations default agent_chat to true"
+    );
     assert!(slug_exists(&fixture.pool, &signed_in).await);
 
     sqlx::query("DELETE FROM organizations WHERE id = $1")

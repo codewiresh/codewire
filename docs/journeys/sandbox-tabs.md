@@ -124,7 +124,7 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
 
 ## `sandbox-tabs-agent-streaming`: Live managed agent SSE streaming, tool steps, Stop, and reattach
 
-- **Entry points:** Tab Home Page → **Agent** (when `organization.agent_chat` is enabled), and Tab Home Page → **Running in this Sandbox** for existing live managed agent sessions.
+- **Entry points:** Tab Home Page → **Agent** (enabled by default for all organizations; hidden when an admin disables `organization.agent_chat` in `/admin`), and Tab Home Page → **Running in this Sandbox** for existing live managed agent sessions.
 - **States to exercise:**
   - sending a prompt for Antigravity (`agy`), Claude Code, or Codex from an empty Agent tab (centered hero transitions to a docked bottom composer with a scrollable transcript above);
   - receiving live SSE events (`/_events/agents/{session_id}`) over `EnvironmentSessionService::AttachSession` with `turn_start`, `tool_start`, `tool_end`, `delta`, and `turn_end`;

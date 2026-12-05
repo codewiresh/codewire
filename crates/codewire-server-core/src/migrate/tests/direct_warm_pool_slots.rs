@@ -12,6 +12,19 @@ const PREV_FINGERPRINT_0091: &str =
 const REV_A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 const REV_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
+fn through(version: i64) -> sqlx::migrate::Migrator {
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= version)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+}
+
 async fn seed_org_and_envs(pool: &PgPool, env_ids: &[&str]) -> anyhow::Result<()> {
     sqlx::raw_sql(
         "INSERT INTO users (id, email) VALUES ('dpool-owner', 'dpool@example.test'); \
@@ -95,7 +108,8 @@ async fn direct_warm_pool_slots_constraints_trigger_and_rollback() -> anyhow::Re
             .max_connections(2)
             .connect(&db.url)
             .await?;
-        MIGRATOR.run(&pool).await?;
+        // Through 0092 only, so its rollback restores the exact 0091 schema.
+        through(92).run(&pool).await?;
         seed_org_and_envs(&pool, &["env-1", "env-2"]).await?;
 
         // Trigger function is private to the schema owner, never executable by PUBLIC.

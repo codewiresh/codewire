@@ -159,6 +159,7 @@ fn sample_records() -> Vec<Value> {
 
 async fn mock_agent_upstream(
     current_returns_full_records: bool,
+    agent_chat: bool,
 ) -> (TestServer, Arc<Mutex<Vec<String>>>) {
     let read_kinds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = read_kinds.clone();
@@ -187,7 +188,7 @@ async fn mock_agent_upstream(
                             id: ORG.into(),
                             name: "Synthetic Org".into(),
                             slug: "synthetic".into(),
-                            agent_chat: true,
+                            agent_chat,
                             ..Default::default()
                         })
                         .into(),
@@ -331,7 +332,7 @@ async fn get_agent_thread(upstream_origin: &str) -> Value {
 
 #[tokio::test]
 async fn agent_thread_read_returns_persisted_user_messages_and_attachments_from_status() {
-    let (upstream, read_kinds) = mock_agent_upstream(true).await;
+    let (upstream, read_kinds) = mock_agent_upstream(true, true).await;
     let body = get_agent_thread(&upstream.origin).await;
     assert_flat_thread_messages(&body);
     // Complete records from Current require no N+1 per-message RPCs.
@@ -340,7 +341,7 @@ async fn agent_thread_read_returns_persisted_user_messages_and_attachments_from_
 
 #[tokio::test]
 async fn agent_thread_read_unwraps_daemon_get_message_envelopes_when_status_returns_summaries() {
-    let (upstream, read_kinds) = mock_agent_upstream(false).await;
+    let (upstream, read_kinds) = mock_agent_upstream(false, true).await;
     let body = get_agent_thread(&upstream.origin).await;
     assert_flat_thread_messages(&body);
     let mut kinds = read_kinds.lock().unwrap().clone();
@@ -354,6 +355,29 @@ async fn agent_thread_read_unwraps_daemon_get_message_envelopes_when_status_retu
     ];
     expected.sort();
     assert_eq!(message_reads, expected);
+}
+
+#[tokio::test]
+async fn agent_thread_read_fails_closed_with_403_when_organization_disables_agent_chat() {
+    let (upstream, read_kinds) = mock_agent_upstream(true, false).await;
+    let dashboard = serve(crate::app(config(&upstream.origin))).await;
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+        .build()
+        .unwrap()
+        .get(format!(
+            "{}/synthetic/{ENV_ID}/_fragments/agents/{SESSION_ID}?driver_id={DRIVER_ID}&launch_generation=1",
+            dashboard.origin
+        ))
+        .headers(session_headers())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "agent-chat-disabled");
+    assert!(read_kinds.lock().unwrap().is_empty());
 }
 
 #[test]

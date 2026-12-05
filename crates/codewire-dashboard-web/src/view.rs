@@ -1109,7 +1109,8 @@ pub(crate) struct OrganizationRow {
     pub(crate) joined: String,
     /// The user is its only owner, so cannot leave it.
     pub(crate) only_owner: bool,
-    /// Organization opted in to Agent chat tabs in the Sandbox view.
+    /// Agent chat tabs enabled in the Sandbox view (on by default; can be
+    /// disabled per organization by a global admin).
     pub(crate) agent_chat: bool,
     /// Organization opted in to Automations (#6750).
     pub(crate) automations: bool,
