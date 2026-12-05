@@ -976,17 +976,28 @@ async fn main() -> anyhow::Result<()> {
         inline_worker: Some(ctx.clone()),
     };
 
-    if loops.iter().any(|name| name == "automations")
-        && let Some(leadership) = leadership
-    {
-        let automations_state = api_state.clone();
-        tokio::spawn(async move {
-            codewire_orchestration::api::automations::scheduler::automations_loop(
-                automations_state,
-                leadership,
-            )
-            .await;
-        });
+    if let Some(leadership) = leadership {
+        if loops.iter().any(|name| name == "abandoned-leases") {
+            let abandoned_pool = pool.clone();
+            let abandoned_leadership = leadership.clone();
+            tokio::spawn(async move {
+                codewire_orchestration::api::abandoned_leases::abandoned_leases_loop(
+                    abandoned_pool,
+                    abandoned_leadership,
+                )
+                .await;
+            });
+        }
+        if loops.iter().any(|name| name == "automations") {
+            let automations_state = api_state.clone();
+            tokio::spawn(async move {
+                codewire_orchestration::api::automations::scheduler::automations_loop(
+                    automations_state,
+                    leadership,
+                )
+                .await;
+            });
+        }
     }
 
     let sandbox_api_auth_enabled = codewire_server_core::sandbox_api_token::enabled_from_env();
@@ -1071,7 +1082,21 @@ async fn main() -> anyhow::Result<()> {
         );
     let internal_app = egress::mount(
         codewire_orchestration::audit_reports::mount(internal_app, &api_state),
-        &api_state,
+        egress::EgressMountContext {
+            broker_enabled: api_state.sandbox_cfg.hosted_egress.broker.is_some(),
+            runtime: api_state.runtime.clone(),
+            pool: api_state.pool.clone(),
+            pod_namespace: &api_state.sandbox_cfg.pod_namespace,
+            sandbox_namespace: &api_state.sandbox_cfg.sandbox_namespace,
+            network_policies: api_state.network_policy_flags.enabled,
+            credential_broker: api_state
+                .sandbox_cfg
+                .credential_runtime
+                .as_ref()
+                .map(|runtime| runtime.broker_https_origin()),
+            draining: api_state.drain.begun(),
+            kube: api_state.kube.clone(),
+        },
         &cfg.database_url,
         egress_settings,
         front_doors,

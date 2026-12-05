@@ -15,7 +15,7 @@ use sqlx::PgPool;
 
 use super::WorkerContext;
 use super::idle_stop::NO_OPEN_REQUEST;
-use crate::api::environment_daemon::{
+use crate::daemon_rpc::{
     DaemonActivity, DaemonSuspend, environment_daemon_activity_for_worker,
     environment_daemon_suspend_for_worker,
 };
@@ -208,7 +208,7 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                     return;
                 }
             }
-            let sleep_lock = match crate::api::environments::try_lock_environment_sleep(
+            let sleep_lock = match crate::sleep_lock::try_lock_environment_sleep(
                 &ctx.pool,
                 &candidate.id,
             )

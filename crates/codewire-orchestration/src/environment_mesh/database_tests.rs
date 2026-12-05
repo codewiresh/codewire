@@ -380,12 +380,18 @@ async fn db_issuing_is_bounded_and_reports_read_only_for_the_current_pod() -> Re
 
         // A report shows only while its Pod is the backend's Pod.
         let view = || async {
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(&format!(
-                "SELECT mesh_network_id, mesh_network_state, mesh_network_failure FROM \
-                 (SELECT {} FROM environments e {} WHERE e.id = $1) v",
-                crate::api::environments::ENV_SELECT_COLS,
-                crate::api::environments::ENV_SELECT_JOINS
-            ))
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT ma.network_id,
+                        CASE WHEN ma.environment_id IS NULL THEN NULL
+                             WHEN ma.status = 'pending' OR ma.status_pod_uid IS DISTINCT FROM b.pod_uid THEN 'pending'
+                             ELSE ma.status END,
+                        CASE WHEN ma.status = 'failed' AND ma.status_pod_uid IS NOT DISTINCT FROM b.pod_uid
+                             THEN ma.failure END
+                   FROM environments e
+                   LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
+                   LEFT JOIN environment_mesh_attachments ma ON ma.environment_id = e.id
+                  WHERE e.id = $1",
+            )
             .bind(ENV)
             .fetch_one(&db.pool)
             .await

@@ -844,6 +844,8 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py revocation-log-writers
   python3 scripts/checks/repo_checks.py sandbox-audit-writers --self-test
   python3 scripts/checks/repo_checks.py sandbox-audit-writers
+  python3 scripts/checks/repo_checks.py orchestration-layer-boundary --self-test
+  python3 scripts/checks/repo_checks.py orchestration-layer-boundary
   python3 scripts/checks/repo_checks.py bearer-refused-reason --self-test
   python3 scripts/checks/repo_checks.py bearer-refused-reason
   python3 scripts/checks/repo_checks.py user-token-deletes --self-test

@@ -318,7 +318,7 @@ pub(super) async fn record_bind_log_in_tx(
     .bind(&env.id)
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(&base_meta)
-    .bind(crate::api::log_notifications::ENVIRONMENT_LOGS_CHANNEL)
+    .bind(crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL)
     .bind(milestone_path.is_some())
     .fetch_optional(&mut **tx)
     .await?;

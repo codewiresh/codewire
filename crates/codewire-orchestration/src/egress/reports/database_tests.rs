@@ -1,7 +1,5 @@
 //! The hosted egress report store against PostgreSQL (#4000, P2b).
 
-use anyhow::Context as _;
-
 use super::*;
 use crate::test_database_support::TestDatabase;
 
@@ -481,28 +479,22 @@ async fn db_the_sweep_deletes_only_pods_that_are_gone() -> anyhow::Result<()> {
     db.finish(result).await
 }
 
-async fn status(
-    db: &TestDatabase,
-) -> anyhow::Result<crate::api::network_policies::EnforcementView> {
+async fn status(db: &TestDatabase) -> anyhow::Result<crate::network_policies::EnforcementView> {
     let row = sqlx::query(&format!(
         "SELECT {} FROM environments e {} WHERE e.id = $1",
-        crate::api::environments::ENV_SELECT_COLS,
-        crate::api::environments::ENV_SELECT_JOINS
+        crate::network_policies::environment_policy_cols!(),
+        crate::network_policies::environment_policy_joins!()
     ))
     .bind(ENV)
     .fetch_one(&db.pool)
     .await?;
-    let environment = crate::api::environments::scan_environment(&row)?;
-    Ok(environment
-        .network_policy
-        .context("the environment reports its policy")?
-        .enforcement)
+    Ok(crate::network_policies::environment_policy_from_row(&row)?.enforcement)
 }
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
-    use crate::api::network_policies::EnforcementView;
+    use crate::network_policies::EnforcementView;
     let db = TestDatabase::create().await?;
     let result = async {
         environment(&db).await?;
@@ -522,7 +514,7 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         )
         .bind(ENV)
         .bind(i32::try_from(
-            crate::api::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
+            crate::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
         )?)
         .execute(&db.pool)
         .await?;
@@ -575,7 +567,7 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         anyhow::ensure!(
             status(&db).await?
                 == EnforcementView::FailedClosed(
-                    crate::api::network_policies::FailedClosedReason::SelfCheckFailed
+                    crate::network_policies::FailedClosedReason::SelfCheckFailed
                 )
         );
 
@@ -600,7 +592,7 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         )
         .bind(POD)
         .bind(i32::try_from(
-            crate::api::network_policies::ENFORCEMENT_REPORT_STALE_MINUTES + 1,
+            crate::network_policies::ENFORCEMENT_REPORT_STALE_MINUTES + 1,
         )?)
         .execute(&db.pool)
         .await?;
@@ -618,7 +610,7 @@ async fn db_status_reads_what_the_current_pod_enforces() -> anyhow::Result<()> {
         )
         .bind(ENV)
         .bind(i32::try_from(
-            crate::api::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
+            crate::network_policies::INITIAL_BIND_ENFORCEMENT_GRACE_SECONDS + 1,
         )?)
         .execute(&db.pool)
         .await?;
@@ -671,7 +663,7 @@ fn every_lockdown_refusal() -> [LockdownRefusal; 6] {
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn db_a_lockdown_refusal_is_the_status_until_the_lockdown_passes_or_the_pod_moves()
 -> anyhow::Result<()> {
-    use crate::api::network_policies::{EnforcementView, FailedClosedReason};
+    use crate::network_policies::{EnforcementView, FailedClosedReason};
     let not_applied = EnforcementView::FailedClosed(FailedClosedReason::LockdownNotApplied);
     let db = TestDatabase::create().await?;
     let result = async {

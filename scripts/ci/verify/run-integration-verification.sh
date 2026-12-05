@@ -1648,7 +1648,7 @@ database_lane_orchestration_workers() {
   counted_suite "Sandbox audit log read matrix" sandbox-audit-read \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \
-      'audit::read_database_tests::' \
+      'api::audit_read_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "Sandbox audit log refusal subject bound" sandbox-audit-bound \
@@ -1763,6 +1763,12 @@ database_lane_orchestration_workers() {
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \
       'worker::loops::leader_database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
+  counted_suite "API environment projection and wakes matrix" api-base-projection \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::base_projection_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 }
 

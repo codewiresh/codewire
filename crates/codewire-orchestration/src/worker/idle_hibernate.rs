@@ -15,7 +15,7 @@ use sqlx::PgPool;
 
 use super::WorkerContext;
 use super::idle_stop::NO_OPEN_REQUEST;
-use crate::api::environment_daemon::{DaemonActivity, environment_daemon_activity_for_worker};
+use crate::daemon_rpc::{DaemonActivity, environment_daemon_activity_for_worker};
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 

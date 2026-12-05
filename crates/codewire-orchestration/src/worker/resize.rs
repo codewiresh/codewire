@@ -7,14 +7,14 @@ use tracing::Instrument as _;
 use super::WorkerContext;
 use super::activity_authority::ActivityAuthority;
 use super::env_data::{load_backend_row, load_environment, workspace_pvc_anchor};
-use crate::api::environment_daemon::{
+use crate::daemon_rpc::{
     list_environment_daemon_sessions_for_worker, stop_environment_daemon_session_for_worker,
 };
-use crate::api::environment_resize::{
+use crate::resize_metrics;
+use crate::resize_model::{
     EnvironmentResizeDisruptionPolicy, EnvironmentResizeExecutionMode, EnvironmentResizeOperation,
     EnvironmentResources, classify_execution_mode, scan_operation,
 };
-use crate::resize_metrics;
 use crate::runtime::{
     FailedLiveResize, Incarnation, Placement, PodResizeInfeasible, RuntimeDriver, VolumeGrowth,
 };

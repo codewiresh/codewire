@@ -5,7 +5,7 @@
 use super::*;
 
 /// Mirrors `evaluateQuota` — pure comparison, no DB.
-pub(super) fn evaluate_quota(
+pub fn evaluate_quota(
     quota: OrgQuota,
     usage: OrgEnvironmentUsage,
     env_type: &str,
@@ -84,7 +84,7 @@ pub(crate) fn quota_unavailable(org_id: &str, error: &sqlx::Error) -> AppError {
 /// card draws credit and its balance is zero or below (#3381, #4370). An
 /// organization on the Unlimited card is never refused. A card or balance that
 /// cannot be read refuses (fail closed); the request is safe to retry.
-pub(super) fn evaluate_credit(rate_card: &str, balance_nano_eur: i64) -> Result<(), AppError> {
+pub fn evaluate_credit(rate_card: &str, balance_nano_eur: i64) -> Result<(), AppError> {
     if rate_card == UNLIMITED_RATE_CARD || balance_nano_eur > 0 {
         return Ok(());
     }
@@ -95,7 +95,7 @@ pub(super) fn evaluate_credit(rate_card: &str, balance_nano_eur: i64) -> Result<
     ))
 }
 
-pub(crate) async fn check_credit_in(
+pub async fn check_credit_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
 ) -> Result<(), AppError> {
@@ -235,7 +235,7 @@ async fn load_org_plan_enforcement(
 /// (`max_vcpu`, `max_memory_gib`, `max_disk_gib`) on in-place and restart
 /// resizes (#6659). Unlimited rate-card organizations and non-cloud
 /// (local/host) runtimes are never restricted.
-pub(crate) async fn check_plan_vm_size_in(
+pub async fn check_plan_vm_size_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
     credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
@@ -301,7 +301,7 @@ pub(crate) async fn check_plan_in(
 /// Refuses anything that would use compute or storage in a suspended
 /// organization (#3297 item 4): a create, a start or a snapshot. A failed read
 /// refuses as the quota check does (#3256).
-pub(crate) async fn check_not_suspended_in(
+pub async fn check_not_suspended_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
 ) -> Result<(), AppError> {
@@ -325,7 +325,7 @@ pub(crate) async fn check_not_suspended_in(
 /// capacity activation (`organizations.cloud_activated_at IS NULL`,
 /// docs/journeys/onboarding.md). Local VMs and BYO hosts use no platform
 /// compute and are never blocked.
-pub(crate) async fn check_cloud_activated_in(
+pub async fn check_cloud_activated_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
     backend: crate::runtime::RuntimeBackend,
@@ -356,7 +356,7 @@ pub(crate) async fn check_cloud_activated_in(
 /// requests in one organization are counted one after another, and a
 /// refused or failed one leaves nothing behind. A failed usage count or
 /// balance read refuses the request (#3256).
-pub(crate) async fn check_quota_in(
+pub async fn check_quota_in(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
     request: QuotaRequest<'_>,
@@ -387,7 +387,7 @@ pub(crate) async fn check_quota_in(
 }
 
 /// One create's or start's demand on its organization's limits.
-pub(crate) struct QuotaRequest<'a> {
+pub struct QuotaRequest<'a> {
     pub credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
     pub quota: OrgQuota,
     pub env_type: &'a str,

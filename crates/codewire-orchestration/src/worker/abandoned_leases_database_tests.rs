@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use sqlx::PgPool;
 
 use super::*;
+use crate::lease_owner::INCARNATION_GRACE;
 use crate::lease_owner::WRITE_HEARTBEAT;
 use crate::test_database_support::TestDatabase;
 

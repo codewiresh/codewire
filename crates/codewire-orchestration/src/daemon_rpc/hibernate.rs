@@ -10,7 +10,7 @@ use crate::runtime::RuntimeDriver;
 
 /// What the daemon answered to a hibernate request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DaemonHibernate {
+pub enum DaemonHibernate {
     /// The daemon wiped its credential, closed platform connections, and
     /// armed `cw __pod-runtime` to hibernate the VM.
     Accepted,
@@ -24,7 +24,7 @@ pub(crate) enum DaemonHibernate {
 /// Worker-only: asks the daemon to hibernate, under the bound Pod's daemon
 /// credential. If the VM is currently suspended in its Pod, connecting to port
 /// `7777` wakes it first so the hibernate handoff runs uniformly.
-pub(crate) async fn environment_daemon_hibernate_for_worker(
+pub async fn environment_daemon_hibernate_for_worker(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,

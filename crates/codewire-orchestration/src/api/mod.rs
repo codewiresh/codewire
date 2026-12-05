@@ -4,12 +4,18 @@
 //! their shared domain implementations and the deliberately non-RPC browser
 //! terminal/SSH transports and scoped preview-browser authorization.
 
+pub mod abandoned_leases;
 pub(crate) mod account;
 pub mod admin;
 pub mod api_keys;
 pub mod assignments;
 pub mod assistant_channels;
+pub mod audit_read;
+#[cfg(test)]
+mod audit_read_database_tests;
 pub mod automations;
+#[cfg(test)]
+mod base_projection_database_tests;
 #[cfg(test)]
 mod browser_router_tests;
 pub mod create;
@@ -34,7 +40,7 @@ pub mod host_tunnels;
 pub mod hosts;
 pub mod identity;
 pub mod live;
-pub mod log_notifications;
+pub use crate::log_notifications;
 pub mod logs;
 pub mod network_policies;
 #[cfg(test)]

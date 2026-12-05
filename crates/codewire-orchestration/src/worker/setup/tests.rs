@@ -881,13 +881,12 @@ fn exited(code: i32) -> anyhow::Error {
 
 #[test]
 fn only_a_healthy_defaults_report_names_a_generation() {
-    let diagnostic = |name: &str, healthy, message: &str| {
-        crate::api::environment_daemon::EnvironmentDaemonDiagnostic {
+    let diagnostic =
+        |name: &str, healthy, message: &str| crate::daemon_rpc::EnvironmentDaemonDiagnostic {
             name: name.to_owned(),
             healthy,
             message: message.to_owned(),
-        }
-    };
+        };
     let written = codewire_daemon_proto::workspace_defaults_message(7);
     let name = codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC;
     assert_eq!(

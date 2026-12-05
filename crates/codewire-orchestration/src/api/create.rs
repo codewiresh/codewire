@@ -621,50 +621,7 @@ fn generate_short_id() -> String {
 
 // ── Preset helpers (environment_db.go) ──────────────────────────────────
 
-/// Mirrors `normalizeImageRef`. The short workspace names, the public
-/// mirror's and the configured workspace repository, and every canonical
-/// digest at either, resolve to the configured workspace image.
-pub(crate) fn normalize_image_ref(image_ref: &str) -> String {
-    let image_ref = image_ref.trim();
-    if matches!(
-        image_ref,
-        "workspace" | "codewiresh/workspace" | "ghcr.io/codewiresh/workspace"
-    ) || image_ref == crate::sandbox::runtime_images::configured().workspace_repository()
-        || crate::sandbox::is_canonical_workspace_runtime_image(image_ref)
-    {
-        crate::sandbox::canonical_workspace_runtime_image().to_string()
-    } else {
-        image_ref.to_string()
-    }
-}
-
-/// Mirrors `sanitizeImageName` ("python:3.12" → "python-3-12").
-pub(crate) fn sanitize_image_name(image_ref: &str) -> String {
-    let mut name = image_ref;
-    if let Some(i) = name.find('/')
-        && name[..i].contains('.')
-    {
-        name = &name[i + 1..];
-    }
-    let lowered = name.to_lowercase();
-    // Go: regexp [^a-z0-9]+ → "-", then trim dashes, cap at 50.
-    let mut out = String::with_capacity(lowered.len());
-    let mut last_dash = false;
-    for c in lowered.chars() {
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c);
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-    }
-    let mut out = out.trim_matches('-').to_string();
-    if out.len() > 50 {
-        out.truncate(50);
-    }
-    out
-}
+pub(crate) use crate::worker::create::{normalize_image_ref, sanitize_image_name};
 
 async fn get_preset(pool: &PgPool, preset_id: &str) -> anyhow::Result<Preset> {
     let row = sqlx::query_as::<_, PresetRow>(
@@ -1401,11 +1358,8 @@ pub(crate) async fn create_environment_core(
                 // #6790: a create a cached warm member can take is claimed and
                 // made ready here; anything else, or anything left, goes to the
                 // environment's workflow.
-                let inline =
-                    crate::worker::create::inline_warm::try_inline_warm_create(state, &env).await;
-                if let crate::worker::create::inline_warm::InlineWarmOutcome::Completed(updated) =
-                    inline
-                {
+                let inline = inline_warm::try_inline_warm_create(state, &env).await;
+                if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
                     return Ok(updated.map(|updated| *updated).unwrap_or(env));
                 }
                 if trigger_environment(state, &env.id, "create").await.is_err() {
@@ -1433,6 +1387,7 @@ pub(crate) async fn create_environment_core(
 }
 
 mod create_defaults;
+mod inline_warm;
 mod source_snapshot;
 mod timeouts;
 

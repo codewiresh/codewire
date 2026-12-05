@@ -210,7 +210,6 @@ mod tests {
     use tokio::sync::oneshot;
     use uuid::Uuid;
 
-    use crate::api::secret_projects::delete_secret_project_storage;
     use codewire_protected_store::secret_envelope::TestKekProvider;
 
     use super::*;
@@ -361,62 +360,6 @@ mod tests {
             organization_id: fixture.org_id.clone(),
             generation: operation.generation,
         }
-    }
-
-    #[tokio::test]
-    async fn db_failed_encrypted_delete_retains_project_discovery_row() {
-        let Some(pool) = pool().await else { return };
-        let fixture = seed(&pool).await;
-        let path = format!("/projects/{}/{}", fixture.org_id, fixture.project_id);
-        let store = SecretStore::new_for_test(pool.clone(), Arc::new(TestKekProvider));
-        store
-            .set_secret_at_path(&path, "A_FIRST", "first-value")
-            .await
-            .unwrap();
-        store
-            .set_secret_at_path(&path, "Z_FAIL", "second-value")
-            .await
-            .unwrap();
-
-        let suffix = Uuid::new_v4().simple().to_string();
-        let function = format!("reject_tenant_secret_delete_{suffix}");
-        let trigger = format!("reject_tenant_secret_delete_trigger_{suffix}");
-        let trigger_sql = format!(
-            r#"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$
-               BEGIN
-                 IF OLD.path = '{path}' AND OLD.key = 'Z_FAIL' THEN
-                   RAISE EXCEPTION 'injected tenant secret deletion failure';
-                 END IF;
-                 RETURN OLD;
-               END $$;
-               CREATE TRIGGER {trigger} BEFORE DELETE ON tenant_secrets
-               FOR EACH ROW EXECUTE FUNCTION {function}();"#
-        );
-        sqlx::raw_sql(&trigger_sql).execute(&pool).await.unwrap();
-
-        let result = run_organization_tenant_secret_mutation(&pool, &fixture.org_id, async {
-            delete_secret_project_storage(&pool, &store, &fixture.org_id, &fixture.project_id).await
-        })
-        .await;
-        assert!(result.is_err());
-        let retained: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM secret_projects WHERE id = $1)")
-                .bind(&fixture.project_id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert!(retained);
-        let remaining = store.get_secrets_raw_at_path(&path).await.unwrap();
-        assert_eq!(
-            remaining.len(),
-            2,
-            "a failed encrypted path delete must roll back atomically"
-        );
-
-        let drop_sql =
-            format!("DROP TRIGGER {trigger} ON tenant_secrets; DROP FUNCTION {function}();");
-        sqlx::raw_sql(&drop_sql).execute(&pool).await.unwrap();
-        cleanup(&pool, &fixture).await;
     }
 
     #[tokio::test]

@@ -8,10 +8,10 @@ mod actor;
 pub mod allowed_since;
 mod bound;
 mod event;
-pub mod read;
-mod store;
+pub mod store;
 
 pub use actor::actor;
+pub use bound::SUBJECT_BOUND;
 pub use event::{
     Actor, Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal,
     RefusalOverflow, RefusalSource, Role, Size, Surface, What,
@@ -25,8 +25,6 @@ pub use store::{
 mod bound_database_tests;
 #[cfg(test)]
 mod event_tests;
-#[cfg(test)]
-mod read_database_tests;
 #[cfg(test)]
 mod store_database_tests;
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
-use crate::api::environment_daemon::{DaemonHibernate, environment_daemon_hibernate_for_worker};
+use crate::daemon_rpc::{DaemonHibernate, environment_daemon_hibernate_for_worker};
 use crate::hibernate_records::{self, HibernateRecord, HibernatedRecord};
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;

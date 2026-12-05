@@ -1039,9 +1039,8 @@ impl WorkspaceBindingState {
         request: ReportTailscaleStatusRequest,
     ) -> Result<ReportTailscaleStatusResponse, BindError> {
         let bound = self.bound(headers, peer).await?;
-        let status =
-            crate::api::tailscale_connections::TailscaleRuntimeStatus::parse(&request.status)
-                .ok_or(BindError::InvalidArgument)?;
+        let status = crate::tailscale_connections::TailscaleRuntimeStatus::parse(&request.status)
+            .ok_or(BindError::InvalidArgument)?;
         if request.generation == 0 {
             return Err(BindError::InvalidArgument);
         }

@@ -8,8 +8,8 @@ use sqlx::PgPool;
 
 use super::*;
 
-use crate::api::environments::OrgQuota;
 use crate::lifecycle::{Action, NoCapacityRefusal, Snapshot, StartQuota};
+use crate::quota::OrgQuota;
 use crate::test_database_support::TestDatabase;
 
 const CREATOR: &str = "no-capacity-creator";

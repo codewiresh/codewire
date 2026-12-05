@@ -32,6 +32,7 @@ from repo_policy.public_api_semantics import check_public_api_semantics
 from repo_policy.dashboard_security import check_dashboard_security
 from repo_policy.design_dom_sinks import check_design_dom_sinks
 from repo_policy.mesh import check_mesh_surface_freeze
+from repo_policy.orchestration_layer_boundary import check_orchestration_layer_boundary
 from repo_policy.orchestration_security import check_orchestration_authz
 from repo_policy.os_splits import check_os_splits
 from repo_policy.permanent_raw import check_permanent_raw_surface
@@ -186,6 +187,9 @@ def main(argv: list[str] | None = None) -> int:
     sandbox_audit_parser = subparsers.add_parser("sandbox-audit-writers")
     sandbox_audit_parser.add_argument("--self-test", action="store_true")
     sandbox_audit_parser.set_defaults(func=check_sandbox_audit_writers)
+    orch_layer_parser = subparsers.add_parser("orchestration-layer-boundary")
+    orch_layer_parser.add_argument("--self-test", action="store_true")
+    orch_layer_parser.set_defaults(func=check_orchestration_layer_boundary)
     bearer_refused_parser = subparsers.add_parser("bearer-refused-reason")
     bearer_refused_parser.add_argument("--self-test", action="store_true")
     bearer_refused_parser.set_defaults(func=check_bearer_refused_reason)

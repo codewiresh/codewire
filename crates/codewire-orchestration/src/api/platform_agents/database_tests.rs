@@ -2244,8 +2244,8 @@ async fn lease_state(f: &Fixture, request: Uuid) -> Result<LeaseState> {
 
 const GONE_OWNER: i64 = 0x4523_0a6e;
 
-fn sweep(f: &Fixture) -> crate::worker::abandoned_leases::ManagedAgentLeases {
-    crate::worker::abandoned_leases::ManagedAgentLeases::new(
+fn sweep(f: &Fixture) -> crate::api::abandoned_leases::ManagedAgentLeases {
+    crate::api::abandoned_leases::ManagedAgentLeases::new(
         f.pool.clone(),
         crate::lease_owner::INCARNATION_GRACE,
     )

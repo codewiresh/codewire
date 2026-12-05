@@ -154,13 +154,7 @@ pub struct EnvironmentPort {
     pub created_at: String,
 }
 
-pub(crate) fn coded(status: StatusCode, code: &'static str, detail: &'static str) -> AppError {
-    AppError::Coded {
-        status,
-        code,
-        detail: Cow::Borrowed(detail),
-    }
-}
+pub(crate) use crate::errors::{coded, coded_owned};
 
 /// Mirrors `formatTime`: RFC3339 UTC at seconds precision.
 pub(crate) fn format_time(t: chrono::NaiveDateTime) -> String {
@@ -818,14 +812,6 @@ pub(crate) struct StartEnvironmentResult {
     pub(crate) outcome: StartOutcomeCore,
 }
 
-pub(crate) fn coded_owned(status: StatusCode, code: &'static str, detail: String) -> AppError {
-    AppError::Coded {
-        status,
-        code,
-        detail: Cow::Owned(detail),
-    }
-}
-
 /// Lifecycle trigger via Temporal SignalWithStart of the
 /// `environment/{id}` workflow. Temporal is the only orchestrator.
 pub(crate) async fn trigger_environment(
@@ -948,183 +934,17 @@ pub(crate) async fn require_org_member(
     Ok(())
 }
 
-// ── Quota (port of the environment_db.go quota helpers) ────────────────
+// ── Quota (re-exported from crate::quota) ──────────────────────────────
 
-/// Mirrors `api.OrgEnvironmentUsage`. COUNT/SUM come back as int8.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct OrgEnvironmentUsage {
-    pub(crate) active_total: i64,
-    pub(crate) active_sandbox: i64,
-    pub(crate) total_cpu: i64,
-    pub(crate) total_memory_mb: i64,
-}
-
-/// Mirrors `api.OrgQuota`.
-#[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct OrgQuota {
-    pub(crate) max_concurrent_environments: i32,
-    pub(crate) max_concurrent_sandbox: i32,
-    pub(crate) max_cpu_millicores: i32,
-    pub(crate) max_memory_mb: i32,
-}
-
-/// Mirrors `countActiveEnvironments` (active = consuming compute). A stopped
-/// environment whose start was admitted counts, since it is about to consume
-/// compute; otherwise concurrent starts could both pass the check (#3256).
-pub(crate) async fn count_active_environments<'e, E>(
-    executor: E,
-    org_id: &str,
-) -> Result<OrgEnvironmentUsage, sqlx::Error>
-where
-    E: sqlx::Executor<'e, Database = Postgres>,
-{
-    let (active_total, active_sandbox, total_cpu, total_memory_mb): (i64, i64, i64, i64) =
-        sqlx::query_as(
-            r#"SELECT
-                COUNT(*),
-                COUNT(*) FILTER (WHERE type = 'sandbox'),
-                COALESCE(SUM(cpu_millicores) FILTER (WHERE runtime_backend = 'kubernetes'), 0),
-                COALESCE(SUM(memory_mb) FILTER (WHERE runtime_backend = 'kubernetes'), 0)
-             FROM environments
-             WHERE org_id = $1
-               AND state NOT IN ('destroyed', 'destroying', 'error', 'archived')
-               AND NOT (state = 'stopped' AND desired_state IS DISTINCT FROM 'started')"#,
-        )
-        .bind(org_id)
-        .fetch_one(executor)
-        .await?;
-    Ok(OrgEnvironmentUsage {
-        active_total,
-        active_sandbox,
-        total_cpu,
-        total_memory_mb,
-    })
-}
-
-/// The limits an organization without its own quota gets when no
-/// `environment_quota_defaults` row can be read (0004 seeds these values).
-pub(crate) const FALLBACK_QUOTA_DEFAULTS: OrgQuota = OrgQuota {
-    max_concurrent_environments: 10,
-    max_concurrent_sandbox: 50,
-    max_cpu_millicores: 32_000,
-    max_memory_mb: 65_536,
+pub(crate) use crate::quota::{
+    FALLBACK_QUOTA_DEFAULTS, OrgQuota, QuotaRequest, admission_quota, check_credit_in,
+    check_not_suspended_in, check_plan_vm_size_in, check_quota_in, count_active_environments,
+    get_org_quota,
 };
-
-/// The administrator-set defaults for organizations without their own
-/// quota (#3583), or [`FALLBACK_QUOTA_DEFAULTS`] when no row is stored. A
-/// failed read is an error: admission refuses rather than guess (#3256).
-pub(crate) async fn quota_defaults(pool: &PgPool) -> Result<OrgQuota, sqlx::Error> {
-    Ok(sqlx::query_as::<_, (i32, i32, i32, i32)>(
-        r#"SELECT max_concurrent_environments, max_concurrent_sandbox,
-                  max_cpu_millicores, max_memory_mb
-           FROM environment_quota_defaults WHERE singleton"#,
-    )
-    .fetch_optional(pool)
-    .await?
-    .map_or(FALLBACK_QUOTA_DEFAULTS, |(envs, sandbox, cpu, mem)| {
-        OrgQuota {
-            max_concurrent_environments: envs,
-            max_concurrent_sandbox: sandbox,
-            max_cpu_millicores: cpu,
-            max_memory_mb: mem,
-        }
-    }))
-}
-
-/// The rate card with no charge and no quota (#3381).
-pub(crate) const UNLIMITED_RATE_CARD: &str = "unlimited";
-
-/// No limit of any kind: what an organization on the Unlimited card gets.
-pub(crate) const NO_QUOTA: OrgQuota = OrgQuota {
-    max_concurrent_environments: -1,
-    max_concurrent_sandbox: -1,
-    max_cpu_millicores: -1,
-    max_memory_mb: -1,
-};
-
-/// An organization's limits (#3381): none on the Unlimited rate card;
-/// otherwise its own quota (#3597), else the administrator defaults (#3583).
-/// A failed read of the card, the organization's quota or the defaults is an
-/// error, never looser limits: admission turns it into the retryable
-/// `quota_unavailable` refusal (#3256).
-#[derive(Debug, sqlx::FromRow)]
-struct OrgQuotaRow {
-    rate_card: String,
-    max_concurrent_environments: Option<i32>,
-    max_concurrent_sandbox: Option<i32>,
-    max_cpu_millicores: Option<i32>,
-    max_memory_mb: Option<i32>,
-    plan_key: Option<String>,
-    plan_max_concurrent_sandboxes: Option<i32>,
-}
-
-pub(crate) async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx::Error> {
-    match sqlx::query_as::<_, OrgQuotaRow>(
-        r#"SELECT o.rate_card,
-                  q.max_concurrent_environments,
-                  q.max_concurrent_sandbox,
-                  q.max_cpu_millicores,
-                  q.max_memory_mb,
-                  d.plan_key,
-                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes
-           FROM organizations o
-           LEFT JOIN environment_quotas q ON q.org_id = o.id
-           LEFT JOIN org_subscriptions os
-             ON os.org_id = o.id
-            AND os.status IN ('active', 'trialing', 'past_due')
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
-           WHERE o.id = $1"#,
-    )
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await?
-    {
-        Some(row) if row.rate_card == UNLIMITED_RATE_CARD => Ok(NO_QUOTA),
-        Some(OrgQuotaRow {
-            max_concurrent_environments: Some(envs),
-            max_concurrent_sandbox: Some(sandbox),
-            max_cpu_millicores: Some(cpu),
-            max_memory_mb: Some(mem),
-            ..
-        }) => Ok(OrgQuota {
-            max_concurrent_environments: envs,
-            max_concurrent_sandbox: sandbox,
-            max_cpu_millicores: cpu,
-            max_memory_mb: mem,
-        }),
-        Some(OrgQuotaRow {
-            plan_key: Some(plan_key),
-            plan_max_concurrent_sandboxes,
-            ..
-        }) => {
-            let defaults = quota_defaults(pool).await?;
-            let concurrent = plan_max_concurrent_sandboxes.unwrap_or(-1);
-            if plan_key == "max" {
-                Ok(NO_QUOTA)
-            } else {
-                Ok(OrgQuota {
-                    max_concurrent_environments: concurrent,
-                    max_concurrent_sandbox: concurrent,
-                    ..defaults
-                })
-            }
-        }
-        _ => quota_defaults(pool).await,
-    }
-}
-
-/// The limits a create, start or resize is admitted against, or the
-/// retryable `quota_unavailable` refusal when they cannot be read (#3256).
-pub(crate) async fn admission_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, AppError> {
-    get_org_quota(pool, org_id).await.map_err(|error| {
-        tracing::warn!(org_id, %error, "quota check: failed to read the organization's limits");
-        coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "quota_unavailable",
-            "the environment quota could not be checked; retry in a moment",
-        )
-    })
-}
+#[cfg(test)]
+pub(crate) use crate::quota::{NO_QUOTA, OrgEnvironmentUsage, UNLIMITED_RATE_CARD, admission};
+#[cfg(test)]
+use crate::quota::{evaluate_credit, evaluate_quota};
 
 /// Mirrors `billing.ResolveEffectiveOrgEnvironmentPlan` (the plan-name
 /// slice; the Stripe subscription id is irrelevant for quotas).
@@ -1526,7 +1346,6 @@ pub(crate) async fn extend_environment_ttl_core(
     .await
 }
 
-mod admission;
 mod idle_hibernate;
 mod idle_suspend;
 mod start;
@@ -1545,15 +1364,7 @@ pub(crate) use idle_suspend::{
 };
 
 pub(crate) use start::start_environment_core;
-pub(crate) use suspend::{
-    resume_environment_core, suspend_environment_core, try_lock_environment_sleep,
-};
-
-pub(crate) use admission::{
-    QuotaRequest, check_credit_in, check_not_suspended_in, check_plan_vm_size_in, check_quota_in,
-};
-#[cfg(test)]
-use admission::{evaluate_credit, evaluate_quota};
+pub(crate) use suspend::{resume_environment_core, suspend_environment_core};
 /// An idle stop the platform accepts: 0 (off), or five minutes to seven days.
 pub(crate) fn validate_idle_stop_seconds(seconds: i32) -> AppResult<()> {
     codewire_project::validate_idle_stop_seconds(seconds).map_err(|error| AppError::Validation {

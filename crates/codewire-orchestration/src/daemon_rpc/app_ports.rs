@@ -6,7 +6,7 @@ use super::*;
 /// which serves exactly these on its tailnet address (#2460). Called after a
 /// change commits; best effort: a failed push is logged, and the daemon's
 /// next access renewal restates the set.
-pub(crate) async fn push_environment_app_ports(
+pub async fn push_environment_app_ports(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
@@ -62,11 +62,7 @@ pub(crate) async fn push_environment_app_ports(
     }
 }
 
-pub(super) async fn send_app_ports(
-    channel: Channel,
-    token: &str,
-    ports: Vec<i32>,
-) -> AppResult<()> {
+pub async fn send_app_ports(channel: Channel, token: &str, ports: Vec<i32>) -> AppResult<()> {
     v1::daemon_service_client::DaemonServiceClient::new(channel)
         .set_app_ports(authorize(v1::SetAppPortsRequest { ports }, token)?)
         .await
@@ -86,7 +82,7 @@ pub(super) async fn send_app_ports(
 /// example after a live Tailscale connect, re-auth, or disconnect). Best
 /// effort: failures are logged and the next periodic access renewal picks up
 /// the change.
-pub(crate) async fn push_environment_access_refresh(
+pub async fn push_environment_access_refresh(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,

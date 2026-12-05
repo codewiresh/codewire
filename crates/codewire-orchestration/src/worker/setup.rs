@@ -2061,7 +2061,7 @@ impl SetupOps for WorkerSetupOps<'_> {
                 "post-boot: auto-registered ports"
             );
             // The bound daemon serves these on its tailnet address (#2460).
-            crate::api::environment_daemon::push_environment_app_ports(
+            crate::daemon_rpc::push_environment_app_ports(
                 &self.ctx.pool,
                 self.ctx.runtime.as_deref(),
                 &self.ctx.sandbox_cfg.session_secret,
@@ -2224,7 +2224,7 @@ async fn daemon_readiness(
 /// The binding generation the daemon says it wrote the defaults for: only a
 /// healthy report counts, so a failed write leaves them to setup's exec.
 fn reported_defaults_generation(
-    diagnostics: &[crate::api::environment_daemon::EnvironmentDaemonDiagnostic],
+    diagnostics: &[crate::daemon_rpc::EnvironmentDaemonDiagnostic],
 ) -> Option<i64> {
     diagnostics
         .iter()
@@ -2268,7 +2268,7 @@ pub(super) async fn read_daemon_readiness(
         }
         let status = tokio::time::timeout(
             remaining,
-            crate::api::environment_daemon::environment_daemon_status_for_worker_at_pod_ip(
+            crate::daemon_rpc::environment_daemon_status_for_worker_at_pod_ip(
                 &pool,
                 runtime.as_deref(),
                 &session_secret,
@@ -2281,7 +2281,7 @@ pub(super) async fn read_daemon_readiness(
         match status {
             Ok(Ok(status)) => {
                 return Some(DaemonReadiness {
-                    state: crate::api::environment_daemon::daemon_state_token(status.state),
+                    state: crate::daemon_rpc::daemon_state_token(status.state),
                     defaults_generation: reported_defaults_generation(&status.diagnostics),
                     message: status.message,
                 });

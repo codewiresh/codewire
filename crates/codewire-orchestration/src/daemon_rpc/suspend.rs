@@ -10,7 +10,7 @@ use crate::runtime::RuntimeDriver;
 
 /// What the daemon answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DaemonSuspend {
+pub enum DaemonSuspend {
     /// It holds its platform connections and asks for the pause.
     Accepted,
     /// A suspend is already under way.
@@ -22,7 +22,7 @@ pub(crate) enum DaemonSuspend {
 
 /// Worker-only: asks the daemon to suspend, under the daemon credential the
 /// activity check uses.
-pub(crate) async fn environment_daemon_suspend_for_worker(
+pub async fn environment_daemon_suspend_for_worker(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
@@ -67,7 +67,7 @@ pub(crate) async fn environment_daemon_suspend_for_worker(
 /// Reaching an authenticated RPC also cancels an in-flight `ANSWER_LEAD` or
 /// breaks out of `wait_for_wake` on updated daemons so `ReportWake` runs at
 /// once instead of sitting for `QUIET_TICKS` (#7075).
-pub(crate) async fn environment_daemon_wake_for_worker(
+pub async fn environment_daemon_wake_for_worker(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,

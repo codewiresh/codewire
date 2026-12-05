@@ -51,8 +51,8 @@ const RECOVERY_JOURNAL_KINDS: [&str; 4] =
     ["transition", "checkpoint", "error", "reconcile_request"];
 
 /// Launches the requested loops. Returns the shared [`Leadership`] handle so
-/// callers that own [`crate::api::ApiState`] (such as the `automations` loop)
-/// can attach leader-gated loops after `ApiState` is constructed.
+/// callers that own API state (such as `abandoned-leases` and `automations`)
+/// can attach leader-gated loops after API state is constructed.
 pub fn start_loops(
     ctx: Arc<WorkerContext>,
     database_url: String,
@@ -135,15 +135,8 @@ pub fn start_loops(
                     super::credential_relay::credential_relay_loop(ctx, leadership).await;
                 });
             }
-            // #4518: settles environment runtime requests whose owner died,
-            // so their leases stop holding the environment.
-            "abandoned-leases" => {
-                let ctx = ctx.clone();
-                let leadership = leadership.clone();
-                tokio::spawn(async move {
-                    super::abandoned_leases::abandoned_leases_loop(ctx, leadership).await;
-                });
-            }
+            // #4518: driven in main.rs with API journals under the returned Leadership.
+            "abandoned-leases" => {}
             // #6189: the Sandbox audit log's partitions, flush and expiry.
             "audit-log" => {
                 let ctx = ctx.clone();

@@ -22,8 +22,9 @@ use std::collections::HashMap;
 
 use codewire_proto::codewire::v1::__buffa::oneof::audit_event::Detail;
 
+use crate::api::audit_read as read;
+use crate::api::audit_read::{EnvironmentRef, Query, StoredEvent};
 use crate::audit::allowed_since::{Selected, allowed_since};
-use crate::audit::read::{self, EnvironmentRef, Query, StoredEvent};
 use crate::audit::{
     Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal, Size, Surface, What,
 };

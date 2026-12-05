@@ -2,7 +2,7 @@
 //! slice 2, design §4.4).
 //!
 //! Each lifecycle activity of a host environment sends one operation to its
-//! host through the Postgres seam ([`crate::api::host_operations`]) and waits
+//! host through the Postgres seam ([`crate::host_operations`]) and waits
 //! for the host's result. The host's supervisor keeps every operation's result
 //! by its ID forever, so an ID is the same across Temporal's retries of one
 //! activity, and new for every command: [`operation_id`] derives it from the
@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use super::activity_authority::ActivityAuthority;
 use tokio::time::Instant;
 
-use crate::api::host_operations::{
+use crate::host_operations::{
     self, HostOperationError, HostOperationKind, HostOperationState, NewHostOperation,
 };
 use crate::lifecycle::{PgLifecycleStore, Service};

@@ -68,7 +68,7 @@ impl PolicyNames {
         let name = match named(reference) {
             Named::Name(name) => Some(name),
             Named::Stored(id) => {
-                crate::api::network_policies::stored_policy_name(connection, org_id, &id).await?
+                crate::network_policies::stored_policy_name(connection, org_id, &id).await?
             }
             Named::Unnamed => None,
         };

@@ -120,6 +120,19 @@ pub fn service_state(
     }))
 }
 
+/// Inputs from the service's configuration needed to mount `EgressService`.
+pub struct EgressMountContext<'a> {
+    pub broker_enabled: bool,
+    pub runtime: Option<Arc<dyn crate::runtime::RuntimeDriver>>,
+    pub pool: sqlx::PgPool,
+    pub pod_namespace: &'a str,
+    pub sandbox_namespace: &'a str,
+    pub network_policies: bool,
+    pub credential_broker: Option<String>,
+    pub draining: tokio_util::sync::CancellationToken,
+    pub kube: Option<kube::Client>,
+}
+
 /// The internal listener's router, with `EgressService` mounted whenever the
 /// deployment has the broker settings. Every method authenticates cw-egress by
 /// TokenReview of its own token, so the mount carries no layer;
@@ -127,7 +140,7 @@ pub fn service_state(
 /// startup re-apply of broker policies, has finished ([`reapply`]).
 pub fn mount(
     app: codewire_server_core::http::AppBuilder,
-    api: &crate::api::ApiState,
+    ctx: EgressMountContext<'_>,
     database_url: &str,
     settings: settings::EgressSettings,
     front_doors: Option<Arc<crate::front_door::FrontDoorEpochs>>,
@@ -135,36 +148,28 @@ pub fn mount(
     interception_notifications: Option<Arc<crate::workspace_binding::InterceptionNotifications>>,
 ) -> anyhow::Result<axum::Router> {
     let state = service_state(
-        api.sandbox_cfg
-            .hosted_egress
-            .broker
-            .is_some()
-            .then_some(settings),
-        api.runtime.clone(),
+        ctx.broker_enabled.then_some(settings),
+        ctx.runtime,
         database_url,
-        api.pool.clone(),
-        &api.sandbox_cfg.pod_namespace,
-        &api.sandbox_cfg.sandbox_namespace,
+        ctx.pool,
+        ctx.pod_namespace,
+        ctx.sandbox_namespace,
         ServiceInputs {
             front_doors,
-            network_policies: api.network_policy_flags.enabled,
-            credential_broker: api
-                .sandbox_cfg
-                .credential_runtime
-                .as_ref()
-                .map(|runtime| runtime.broker_https_origin()),
+            network_policies: ctx.network_policies,
+            credential_broker: ctx.credential_broker,
         },
     )?;
     Ok(match state {
         Some(state) => {
             let state = Arc::new(service::EgressServiceState {
                 reapplied,
-                draining: api.drain.begun(),
+                draining: ctx.draining,
                 interception_notifications,
                 ..state
             });
             spawn_report_sweep(state.pool.clone());
-            if let Some(kube) = api.kube.clone() {
+            if let Some(kube) = ctx.kube {
                 interception_trust::spawn_sweep(
                     state.pool.clone(),
                     kube::Api::namespaced(kube.clone(), &state.sandbox_namespace),

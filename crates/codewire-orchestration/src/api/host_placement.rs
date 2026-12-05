@@ -53,11 +53,7 @@ pub(crate) struct HostRequest<'a> {
 /// Why an environment on a host can't select a platform network policy, at
 /// create or after.
 pub(crate) fn network_policy_unsupported() -> codewire_server_core::AppError {
-    coded(
-        StatusCode::BAD_REQUEST,
-        "host_network_policy_unsupported",
-        "environments on a host can't select a network policy yet; the host's own network applies",
-    )
+    crate::errors::host_network_policy_unsupported()
 }
 
 /// What a host create can't have yet, named. Checked before any read.

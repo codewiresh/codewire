@@ -15,7 +15,7 @@ use prometheus::{
 };
 use sqlx::PgPool;
 
-use crate::api::environment_resize::EnvironmentResizeExecutionMode;
+use crate::resize_model::EnvironmentResizeExecutionMode;
 
 const ACTIVE_STATES: [&str; 3] = ["pending", "applying", "restarting"];
 const ACTIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);

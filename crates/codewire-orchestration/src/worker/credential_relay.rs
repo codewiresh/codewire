@@ -42,7 +42,7 @@ use zeroize::Zeroizing;
 use super::WorkerContext;
 use super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
 use super::loops::{LeaderPass, Leadership};
-use crate::api::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
+use crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
 
 mod budget;
 mod connection;
@@ -447,10 +447,7 @@ async fn relay_environment(
 fn daemon_target(config: &RelayConfig, target: &Target) -> anyhow::Result<DaemonTarget> {
     let environment = target.environment_id.to_string();
     Ok(DaemonTarget {
-        endpoint: crate::api::environment_daemon::cluster_daemon_endpoint(
-            &config.namespace,
-            &environment,
-        ),
+        endpoint: crate::daemon_rpc::cluster_daemon_endpoint(&config.namespace, &environment),
         credential: Zeroizing::new(daemon_credential_for(
             &config.session_secret,
             &environment,

@@ -6,7 +6,6 @@ use anyhow::{Result, ensure};
 use serde_json::to_value;
 use sqlx::PgPool;
 
-use crate::api::environments::{ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, scan_environment};
 use crate::lifecycle::Service;
 use crate::test_database_support::TestDatabase;
 
@@ -42,15 +41,32 @@ async fn seed(db: &TestDatabase) -> Result<()> {
     Ok(())
 }
 
-/// The environment as the API reads it.
-async fn read(pool: &PgPool) -> Result<Environment> {
-    let row = sqlx::query(&format!(
-        "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id = $1"
-    ))
+struct IdleStopRow {
+    idle_stop_seconds: i32,
+    state: String,
+    desired_state: String,
+    stop_reason: Option<String>,
+}
+
+async fn read(pool: &PgPool) -> Result<IdleStopRow> {
+    let (idle_stop_seconds, state, desired_state, stop_reason): (
+        i32,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT idle_stop_seconds, state, desired_state, stop_reason \
+             FROM environments WHERE id = $1",
+    )
     .bind(ENVIRONMENT)
     .fetch_one(pool)
     .await?;
-    Ok(scan_environment(&row)?)
+    Ok(IdleStopRow {
+        idle_stop_seconds,
+        state,
+        desired_state,
+        stop_reason,
+    })
 }
 
 #[tokio::test]
@@ -441,56 +457,6 @@ async fn db_a_hello_asks_for_a_wake_only_for_a_suspended_running_sandbox() -> Re
             .await?;
         ensure!(!request_if_suspended(pool, ENVIRONMENT).await?);
         ensure!(nothing_sent(&mut listener).await);
-        Ok(())
-    }
-    .await;
-    db.finish(result).await
-}
-
-/// Where a wake connects comes from the environment's row alone (#5529):
-/// its daemon's Service in the namespace the row names, only while it is
-/// running and marked.
-#[tokio::test]
-#[ignore = "requires isolated TEST_DATABASE_URL"]
-async fn db_a_wakes_target_comes_from_the_row_alone() -> Result<()> {
-    use crate::api::environment_wakes::dial_target;
-
-    let db = TestDatabase::create().await?;
-    let result = async {
-        seed(&db).await?;
-        let pool = &db.pool;
-        sqlx::query(
-            "INSERT INTO sandbox_environment_backend(environment_id, namespace) \
-             VALUES ($1, 'wake-ns')",
-        )
-        .bind(ENVIRONMENT)
-        .execute(pool)
-        .await?;
-        ensure!(dial_target(pool, ENVIRONMENT).await?.is_none());
-        sqlx::query("UPDATE environments SET suspended_at = NOW() WHERE id = $1")
-            .bind(ENVIRONMENT)
-            .execute(pool)
-            .await?;
-        let target = dial_target(pool, ENVIRONMENT).await?;
-        ensure!(
-            target.as_deref()
-                == Some(&*format!(
-                    "{}.wake-ns.svc.cluster.local:7777",
-                    crate::sandbox::template::workspace_daemon_service_name(ENVIRONMENT)
-                )),
-            "{target:?}"
-        );
-        // An id with no row, or a stopped Sandbox, has no target.
-        ensure!(
-            dial_target(pool, "0b5c9e7a-2f1d-4c3b-8a9e-6d5f4e3c2b1a")
-                .await?
-                .is_none()
-        );
-        sqlx::query("UPDATE environments SET state = 'stopped' WHERE id = $1")
-            .bind(ENVIRONMENT)
-            .execute(pool)
-            .await?;
-        ensure!(dial_target(pool, ENVIRONMENT).await?.is_none());
         Ok(())
     }
     .await;

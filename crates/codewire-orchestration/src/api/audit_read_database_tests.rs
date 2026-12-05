@@ -11,9 +11,9 @@ use codewire_server_core::AppError;
 use codewire_server_core::auth::AuthUser;
 use sqlx::PgPool;
 
-use super::read::{self, EnvironmentRef, Page, Query};
-use super::store::{self, Event};
-use super::*;
+use super::audit_read as read;
+use super::audit_read::{EnvironmentRef, Page, Query};
+use crate::audit::*;
 use crate::test_database_support::TestDatabase;
 
 const ORG: &str = "audit-read-org";
@@ -74,13 +74,13 @@ async fn seed(database: &TestDatabase) -> Result<()> {
     ))
     .execute(pool)
     .await?;
-    store::ensure_partitions(pool).await?;
+    crate::audit::store::ensure_partitions(pool).await?;
     Ok(())
 }
 
 async fn record(pool: &PgPool, event: &Event) -> Result<()> {
     let mut connection = pool.acquire().await?;
-    super::record(&mut connection, event).await?;
+    crate::audit::record(&mut connection, event).await?;
     Ok(())
 }
 
@@ -282,7 +282,7 @@ database_case!(
             &Event::once(ORG, ENV, Actor::Sandbox, hour, refusal("pypi.org")),
         )
         .await?;
-        store::flush(pool, crate::lease_owner::INCARNATION_GRACE).await?;
+        crate::audit::store::flush(pool, crate::lease_owner::INCARNATION_GRACE).await?;
 
         let mut grouped = query(EnvironmentRef::Id(ENV.into()));
         grouped.grouped = true;
@@ -374,12 +374,12 @@ database_case!(
             Some(1),
         )
         .await?;
-        let selected = super::allowed_since::Selected {
+        let selected = crate::audit::allowed_since::Selected {
             id: policy.id.clone(),
             name: "walk-docs".into(),
             current: 2,
         };
-        let allowed = super::allowed_since::allowed_since(
+        let allowed = crate::audit::allowed_since::allowed_since(
             pool,
             &selected,
             &[("crates", &crates), ("pypi", &pypi)],
@@ -529,6 +529,77 @@ database_case!(
                 == serde_json::json!({"policy": "walk-docs", "from_revision": 1, "to_revision": 2,
                                   "added": ["crates.io:443"], "removed": []}),
             "{detail}"
+        );
+    }
+);
+
+database_case!(
+    db_a_grouped_read_counts_the_overflows_subjects_as_left_out,
+    _database,
+    pool,
+    {
+        let at = Utc::now().duration_trunc(TimeDelta::hours(1))? - TimeDelta::minutes(50);
+        let bound = crate::audit::SUBJECT_BOUND;
+        let mut connection = pool.acquire().await?;
+        for n in 0..bound {
+            let event = Event::once(
+                ORG,
+                ENV,
+                Actor::Platform,
+                at,
+                What::Refused(Refusal {
+                    destination: Some(format!("host-{n}.example.com")),
+                    withheld: false,
+                    address: None,
+                    port: Some(443),
+                    protocol: Protocol::Tcp,
+                    reason: RefusalReason::NameNotAllowed,
+                    source: RefusalSource::Network,
+                    policy: Some("walk-docs".into()),
+                    revision: Some(1),
+                }),
+            );
+            crate::audit::record(&mut connection, &event).await?;
+        }
+        for destination in ["a.example.com", "b.example.com", "a.example.com"] {
+            let event = Event::once(
+                ORG,
+                ENV,
+                Actor::Platform,
+                at,
+                What::Refused(Refusal {
+                    destination: Some(destination.into()),
+                    withheld: false,
+                    address: None,
+                    port: Some(443),
+                    protocol: Protocol::Tcp,
+                    reason: RefusalReason::NameNotAllowed,
+                    source: RefusalSource::Network,
+                    policy: Some("walk-docs".into()),
+                    revision: Some(1),
+                }),
+            );
+            crate::audit::record(&mut connection, &event).await?;
+        }
+        drop(connection);
+        let reader = user(OWNER);
+        let grouped = Query {
+            org_id: ORG.into(),
+            environment: EnvironmentRef::Id(ENV.into()),
+            kinds: vec![Kind::Refused],
+            since: None,
+            until: None,
+            limit: 0,
+            cursor: None,
+            grouped: true,
+        };
+        let environment = read::authorize(pool, &reader, &grouped).await?;
+        let answer = read::read(pool, &reader, &grouped, environment).await?;
+        ensure!(
+            answer.events.len() == bound && answer.left_out == 2,
+            "{} listed, {} left out",
+            answer.events.len(),
+            answer.left_out
         );
     }
 );

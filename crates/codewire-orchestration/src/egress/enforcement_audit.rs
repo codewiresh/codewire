@@ -65,12 +65,10 @@ pub(super) async fn record_change(
         let what = match what {
             Some(what) => what,
             None => {
-                let view = crate::api::network_policies::environment_policy_in(
-                    &mut savepoint,
-                    &environment_id,
-                )
-                .await
-                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+                let view =
+                    crate::network_policies::environment_policy_in(&mut savepoint, &environment_id)
+                        .await
+                        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
                 What::Policy(Policy::Enforcing {
                     policy: view.name,
                     revision: now

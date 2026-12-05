@@ -9,7 +9,7 @@ use crate::runtime::RuntimeDriver;
 
 /// What the daemon answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DaemonActivity {
+pub enum DaemonActivity {
     /// Unix seconds of the last minute it saw in use, if any since it started.
     LastActive(Option<i64>),
     /// A daemon older than `GetActivity`. It cannot say, so its Sandbox
@@ -20,7 +20,7 @@ pub(crate) enum DaemonActivity {
 /// Worker-only: when the Sandbox was last in use as its daemon saw it. Read
 /// by the idle check, which it can only hold off; it changes nothing. With
 /// `include_guest_cpu`, a busy minute of the whole guest counts too.
-pub(crate) async fn environment_daemon_activity_for_worker(
+pub async fn environment_daemon_activity_for_worker(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,

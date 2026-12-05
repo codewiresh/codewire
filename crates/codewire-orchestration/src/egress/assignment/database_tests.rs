@@ -5,7 +5,7 @@ use codewire_egress_policy::{BuiltinPolicy, PolicyDigest};
 use codewire_server_core::auth::AuthUser;
 
 use super::*;
-use crate::api::network_policies::{
+use crate::network_policies::{
     RuleInput, Selector, create_policy, select_for_environment, update_policy,
 };
 use crate::test_database_support::TestDatabase;

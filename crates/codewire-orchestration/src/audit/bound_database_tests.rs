@@ -11,7 +11,6 @@ use codewire_egress_policy::lease::RefusalReason;
 use sqlx::PgPool;
 
 use super::bound::SUBJECT_BOUND;
-use super::read::{self, EnvironmentRef, Query};
 use super::store::{self, Event};
 use super::*;
 use crate::lease_owner::INCARNATION_GRACE;
@@ -182,57 +181,6 @@ database_case!(
                 && past[0].hashes == i32::try_from(bound)?
                 && past[0].count == i64::try_from(bound + 2)?,
             "{past:?}"
-        );
-    }
-);
-
-/// The read's owner, who owns every fixture organization.
-const OWNER: &str = "fixture-admin";
-
-database_case!(
-    db_a_grouped_read_counts_the_overflows_subjects_as_left_out,
-    pool,
-    {
-        sqlx::raw_sql(&format!(
-            "INSERT INTO environment_presets (id, org_id, name, slug, project_spec) \
-         VALUES ('bound-preset', '{ORG}', 'P', 'p', \
-           '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb); \
-         INSERT INTO environments (id, org_id, created_by, preset_id, name, type, state, \
-           desired_state, project_spec) \
-         VALUES ('{ENV}', '{ORG}', '{OWNER}', 'bound-preset', 'walk-bound', 'sandbox', \
-           'running', 'started', \
-           '{{\"schema_version\":1,\"working_directory\":\"/workspace\"}}'::jsonb);"
-        ))
-        .execute(pool)
-        .await?;
-        let at = last_hour()?;
-        fill(pool, at).await?;
-        for destination in ["a.example.com", "b.example.com", "a.example.com"] {
-            refuse(pool, destination, at, 1).await?;
-        }
-        let reader = codewire_server_core::auth::AuthUser {
-            user_id: OWNER.into(),
-            org_id: None,
-            is_admin: false,
-            via_api_key: false,
-        };
-        let grouped = Query {
-            org_id: ORG.into(),
-            environment: EnvironmentRef::Id(ENV.into()),
-            kinds: vec![Kind::Refused],
-            since: None,
-            until: None,
-            limit: 0,
-            cursor: None,
-            grouped: true,
-        };
-        let environment = read::authorize(pool, &reader, &grouped).await?;
-        let answer = read::read(pool, &reader, &grouped, environment).await?;
-        ensure!(
-            answer.events.len() == SUBJECT_BOUND && answer.left_out == 2,
-            "{} listed, {} left out",
-            answer.events.len(),
-            answer.left_out
         );
     }
 );

@@ -320,11 +320,11 @@ pub struct SandboxApiSubject {
     pub operation_generation: i64,
 }
 
-pub use crate::api::tailscale_connections::{TailscaleStatusReport, WorkspaceTailscaleTarget};
 pub use crate::environment_mesh::{
     Attachment as MeshAttachment, AttachmentReport as MeshAttachmentReport,
     IssueOutcome as MeshIssueOutcome,
 };
+pub use crate::tailscale_connections::{TailscaleStatusReport, WorkspaceTailscaleTarget};
 
 fn mesh_store_unavailable(error: sqlx::Error) -> BindingStoreUnavailable {
     tracing::warn!(error = %error, "workspace Mesh attachment store failed");
@@ -728,7 +728,7 @@ impl BindingStore for PgBindingStore {
         &self,
         environment_id: &str,
     ) -> Result<Option<WorkspaceTailscaleTarget>, BindingStoreUnavailable> {
-        crate::api::tailscale_connections::workspace_tailscale_target(&self.pool, environment_id)
+        crate::tailscale_connections::workspace_tailscale_target(&self.pool, environment_id)
             .await
             .map_err(|error| {
                 tracing::warn!(error = %error, "workspace tailscale target lookup failed");
@@ -742,7 +742,7 @@ impl BindingStore for PgBindingStore {
         pod_uid: &str,
         report: &TailscaleStatusReport,
     ) -> Result<bool, BindingStoreUnavailable> {
-        crate::api::tailscale_connections::report_tailscale_status(
+        crate::tailscale_connections::report_tailscale_status(
             &self.pool,
             environment_id,
             pod_uid,

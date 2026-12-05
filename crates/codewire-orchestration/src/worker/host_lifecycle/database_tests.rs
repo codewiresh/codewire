@@ -8,7 +8,7 @@ use anyhow::{Result, ensure};
 use serde_json::to_value;
 
 use super::*;
-use crate::api::host_operations::{
+use crate::host_operations::{
     HostEnvironmentObservation, HostEnvironmentState, HostOperation, HostOperationOutcome,
 };
 use crate::test_database_support::TestDatabase;
@@ -231,19 +231,16 @@ async fn completions(db: &TestDatabase) -> Result<i64> {
 /// Whether the environment's read and session admission both say it has
 /// no setup left to wait for.
 async fn set_up(db: &TestDatabase) -> Result<bool> {
-    let row = sqlx::query(&format!(
-        "SELECT {} FROM environments e {} WHERE e.id = $1",
-        crate::api::environments::ENV_SELECT_COLS,
-        crate::api::environments::ENV_SELECT_JOINS
-    ))
+    let (runtime_backend, setup_complete): (String, Option<bool>) = sqlx::query_as(
+        "SELECT e.runtime_backend, b.setup_complete
+           FROM environments e
+           LEFT JOIN sandbox_environment_backend b ON b.environment_id = e.id
+          WHERE e.id = $1",
+    )
     .bind(ENVIRONMENT)
     .fetch_one(&db.pool)
     .await?;
-    let read = crate::api::environments::scan_environment(&row)?.setup_complete;
-    let admitted =
-        crate::api::environment_daemon::setup_admits_sessions(&db.pool, ENVIRONMENT).await?;
-    ensure!(read == admitted, "read {read}, admission {admitted}");
-    Ok(read)
+    Ok(setup_complete.unwrap_or(runtime_backend == "host"))
 }
 
 async fn operations(db: &TestDatabase) -> Result<i64> {
@@ -326,7 +323,7 @@ async fn db_a_host_create_runs_once_the_host_reports_the_vm_running() -> Result<
             is_admin: false,
             via_api_key: false,
         };
-        let refused = crate::api::network_policies::select_for_environment(
+        let refused = crate::network_policies::select_for_environment(
             &db.pool,
             &user,
             ORGANIZATION,

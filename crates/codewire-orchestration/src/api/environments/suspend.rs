@@ -1,12 +1,8 @@
 //! Manual suspend and resume of a `standard` Sandbox (#5529,
 //! `docs/dev/IDLE-STOP.md`, "Manual suspend and resume").
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
-use sha2::{Digest as _, Sha256};
-use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
 use super::*;
@@ -14,6 +10,9 @@ use crate::api::environment_daemon::{
     DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
 };
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+#[cfg(test)]
+use crate::sleep_lock::EnvironmentSleepLocks;
+use crate::sleep_lock::lock_environment_sleep;
 
 const WAKE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WAKE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,113 +32,6 @@ const OLD_DAEMON_WAKE_GRACE: Duration = Duration::from_millis(1_200);
 // prior suspend task finishes clearing its active flag after `report_wake`.
 const SUSPEND_BUSY_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
 const SUSPEND_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-const SLEEP_LOCK_TIMEOUT_MS: u64 = 10_000;
-
-/// Per-environment in-process sleep mutex registry so concurrent requests on
-/// the same replica serialize in memory without occupying extra DB connections.
-#[derive(Default)]
-pub(crate) struct EnvironmentSleepLocks {
-    locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
-}
-
-impl EnvironmentSleepLocks {
-    pub(crate) async fn lock(&self, environment_id: &str) -> OwnedMutexGuard<()> {
-        let mutex = {
-            let mut map = self
-                .locks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = map.get(environment_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let created = Arc::new(tokio::sync::Mutex::new(()));
-                map.insert(environment_id.to_owned(), Arc::downgrade(&created));
-                created
-            }
-        };
-        mutex.lock_owned().await
-    }
-
-    pub(crate) fn try_lock(&self, environment_id: &str) -> Option<OwnedMutexGuard<()>> {
-        let mutex = {
-            let mut map = self
-                .locks
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = map.get(environment_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let created = Arc::new(tokio::sync::Mutex::new(()));
-                map.insert(environment_id.to_owned(), Arc::downgrade(&created));
-                created
-            }
-        };
-        mutex.try_lock_owned().ok()
-    }
-}
-
-static SLEEP_LOCKS: LazyLock<EnvironmentSleepLocks> = LazyLock::new(EnvironmentSleepLocks::default);
-
-fn sleep_lock_key(environment_id: &str) -> i64 {
-    let digest = Sha256::digest(format!("codewire_env_sleep:{environment_id}"));
-    let bytes: [u8; 8] = digest[..8].try_into().expect("sha256 is 32 bytes");
-    i64::from_le_bytes(bytes)
-}
-
-/// Serializes manual suspend/resume and idle-suspend per environment both
-/// within a replica and across replicas without locking the `environments` row
-/// (so `ReportWake` can always commit `suspended_at = NULL` immediately).
-pub(crate) struct EnvironmentSleepGuard {
-    _local: OwnedMutexGuard<()>,
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
-}
-
-impl EnvironmentSleepGuard {
-    pub(crate) async fn release(self) {
-        let _ = self.tx.rollback().await;
-    }
-}
-
-pub(crate) async fn lock_environment_sleep(
-    pool: &PgPool,
-    environment_id: &str,
-) -> AppResult<EnvironmentSleepGuard> {
-    let local = SLEEP_LOCKS.lock(environment_id).await;
-    let mut tx = pool.begin().await?;
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = '{SLEEP_LOCK_TIMEOUT_MS}ms'"
-    ))
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock($1)")
-        .bind(sleep_lock_key(environment_id))
-        .execute(&mut *tx)
-        .await?;
-    Ok(EnvironmentSleepGuard { _local: local, tx })
-}
-
-/// Non-blocking variant for background `idle_suspend`: skips an environment
-/// while manual Suspend/Resume holds its sleep lock.
-pub(crate) async fn try_lock_environment_sleep(
-    pool: &PgPool,
-    environment_id: &str,
-) -> Result<Option<EnvironmentSleepGuard>, sqlx::Error> {
-    let Some(local) = SLEEP_LOCKS.try_lock(environment_id) else {
-        return Ok(None);
-    };
-    let mut tx = pool.begin().await?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(sleep_lock_key(environment_id))
-        .fetch_one(&mut *tx)
-        .await?;
-    if !acquired {
-        let _ = tx.rollback().await;
-        return Ok(None);
-    }
-    Ok(Some(EnvironmentSleepGuard { _local: local, tx }))
-}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct SuspendTarget {

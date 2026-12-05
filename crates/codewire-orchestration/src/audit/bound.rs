@@ -24,7 +24,7 @@ use super::store::{AuditError, Event};
 
 /// The most subjects that fold for one Sandbox, kind and hour, and the most
 /// overflowed subjects the overflow row counts exactly.
-pub(super) const SUBJECT_BOUND: usize = 1_000;
+pub const SUBJECT_BOUND: usize = 1_000;
 
 /// The overflow row's `detail`: what the read returns, and the subjects
 /// counted so far.

@@ -7,7 +7,7 @@
 
 use sqlx::PgPool;
 
-use crate::api::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
+use crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
 use crate::worker::activity_authority::ActivityAuthority;
 
 /// Mirrors `environmentlifecycle.Snapshot`.
@@ -208,7 +208,7 @@ pub trait LifecycleStore {
 /// read before the admission transaction, and the environment's own shape.
 pub(crate) struct StartQuota<'a> {
     pub(crate) credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
-    pub(crate) quota: crate::api::environments::OrgQuota,
+    pub(crate) quota: crate::quota::OrgQuota,
     pub(crate) env_type: &'a str,
     pub(crate) cpu_millicores: i32,
     pub(crate) memory_mb: i32,
@@ -272,10 +272,10 @@ impl Service<PgLifecycleStore> {
         .bind(org_id)
         .fetch_one(&mut *tx)
         .await?;
-        crate::api::environments::check_quota_in(
+        crate::quota::check_quota_in(
             &mut tx,
             org_id,
-            crate::api::environments::QuotaRequest {
+            crate::quota::QuotaRequest {
                 credit_enforcement: quota.credit_enforcement,
                 quota: quota.quota,
                 env_type: quota.env_type,

@@ -9,8 +9,52 @@
 
 use sqlx::PgPool;
 
-use crate::api::create::{normalize_image_ref, sanitize_image_name};
 use crate::worker::env_data::EnvironmentRow;
+
+/// Mirrors `normalizeImageRef`. The short workspace names, the public
+/// mirror's and the configured workspace repository, and every canonical
+/// digest at either, resolve to the configured workspace image.
+pub fn normalize_image_ref(image_ref: &str) -> String {
+    let image_ref = image_ref.trim();
+    if matches!(
+        image_ref,
+        "workspace" | "codewiresh/workspace" | "ghcr.io/codewiresh/workspace"
+    ) || image_ref == crate::sandbox::runtime_images::configured().workspace_repository()
+        || crate::sandbox::is_canonical_workspace_runtime_image(image_ref)
+    {
+        crate::sandbox::canonical_workspace_runtime_image().to_string()
+    } else {
+        image_ref.to_string()
+    }
+}
+
+/// Mirrors `sanitizeImageName` ("python:3.12" → "python-3-12").
+pub fn sanitize_image_name(image_ref: &str) -> String {
+    let mut name = image_ref;
+    if let Some(i) = name.find('/')
+        && name[..i].contains('.')
+    {
+        name = &name[i + 1..];
+    }
+    let lowered = name.to_lowercase();
+    // Go: regexp [^a-z0-9]+ → "-", then trim dashes, cap at 50.
+    let mut out = String::with_capacity(lowered.len());
+    let mut last_dash = false;
+    for c in lowered.chars() {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let mut out = out.trim_matches('-').to_string();
+    if out.len() > 50 {
+        out.truncate(50);
+    }
+    out
+}
 
 /// Mirrors `loadSandboxTemplateConfig`.
 pub(crate) async fn load_sandbox_template_config(

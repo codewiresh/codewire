@@ -9,9 +9,9 @@ use serde_json::to_value;
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 
-use crate::api::environments::OrgQuota;
-use crate::api::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
 use crate::lifecycle::{PgLifecycleStore, Service, StartQuota, StopReason};
+use crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
+use crate::quota::OrgQuota;
 use crate::test_database_support::TestDatabase;
 
 const CREATOR: &str = "stop-reason-creator";

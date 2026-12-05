@@ -49,7 +49,7 @@ use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, Start
 
 pub(super) mod front_door_hosts;
 pub(crate) mod inline_warm;
-mod pool_route;
+pub(crate) mod pool_route;
 mod readiness;
 pub(crate) use readiness::ReadinessWaitFailed;
 use readiness::readiness_wait;
@@ -62,7 +62,10 @@ mod rendering_intent;
 pub use rendering_intent::environment_rendering_intent;
 mod start_failure_text;
 mod template_config;
-pub(crate) use template_config::{image_template_config, load_environment_template_config};
+pub(crate) use template_config::{
+    image_template_config, load_environment_template_config, normalize_image_ref,
+    sanitize_image_name,
+};
 mod warm_bridge;
 mod warm_finish;
 

@@ -17,7 +17,7 @@ use futures::StreamExt as _;
 use sqlx::PgPool;
 
 use super::WorkerContext;
-use crate::api::environment_daemon::{DaemonActivity, environment_daemon_activity_for_worker};
+use crate::daemon_rpc::{DaemonActivity, environment_daemon_activity_for_worker};
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::sandbox::template::{
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,

@@ -10,8 +10,8 @@ use codewire_server_core::rate_limit;
 use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 
-use super::event::Kind;
 use crate::api::environments::{coded, require_environment_access, take_user_rate_limit};
+use crate::audit::Kind;
 
 /// The range a read covers when it names none.
 pub const DEFAULT_RANGE: TimeDelta = TimeDelta::days(7);
