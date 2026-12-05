@@ -10,7 +10,8 @@ use codewire_daemon_proto::{
 };
 
 use crate::config::{
-    Config, CredentialBridgeTransport, DAEMON_AUTH_TOKEN_ENV, MANAGED_CREDENTIAL_CLIENTS_ENV,
+    Config, CredentialBridgeTransport, DAEMON_AUTH_TOKEN_ENV, HOME_ROOT_ENV,
+    MANAGED_CREDENTIAL_CLIENTS_ENV,
 };
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -301,7 +302,7 @@ fn command_override_names(extra: &[String], term: &str) -> BTreeSet<String> {
     let mut names: BTreeSet<_> = extra
         .iter()
         .filter_map(|entry| entry.split_once('='))
-        .filter(|(name, _)| !is_internal_environment_name(name))
+        .filter(|(name, _)| !is_non_overridable_environment_name(name))
         .map(|(name, _)| name.to_owned())
         .collect();
     if !term.is_empty() {
@@ -322,7 +323,7 @@ fn build_process_env_from(
     let mut session_override = HashMap::<String, bool>::new();
     for entry in &persisted {
         if let Some((key, _)) = entry.split_once('=') {
-            if is_internal_environment_name(key) {
+            if is_non_overridable_environment_name(key) {
                 continue;
             }
             override_keys.insert(key.into(), true);
@@ -334,7 +335,7 @@ fn build_process_env_from(
     }
     for entry in extra {
         if let Some((key, _)) = entry.split_once('=') {
-            if is_internal_environment_name(key) {
+            if is_non_overridable_environment_name(key) {
                 continue;
             }
             override_keys.insert(key.into(), true);
@@ -386,7 +387,7 @@ fn build_process_env_from(
     }
     for entry in persisted {
         if let Some((key, _)) = entry.split_once('=')
-            && (is_internal_environment_name(key) || session_override.contains_key(key))
+            && (is_non_overridable_environment_name(key) || session_override.contains_key(key))
         {
             continue;
         }
@@ -398,7 +399,7 @@ fn build_process_env_from(
             .filter(|entry| {
                 entry
                     .split_once('=')
-                    .is_none_or(|(key, _)| !is_internal_environment_name(key))
+                    .is_none_or(|(key, _)| !is_non_overridable_environment_name(key))
             })
             .cloned(),
     );
@@ -434,7 +435,7 @@ pub fn load_persisted_environment(config: &Config) -> Vec<String> {
 
     values
         .into_iter()
-        .filter(|(key, _)| !is_internal_environment_name(key))
+        .filter(|(key, _)| !is_non_overridable_environment_name(key))
         .map(|(key, value)| format!("{key}={value}"))
         .collect()
 }
@@ -443,6 +444,14 @@ pub fn load_persisted_environment(config: &Config) -> Vec<String> {
 /// Every other variable of the daemon's own environment is child-visible.
 pub fn is_internal_environment_name(name: &str) -> bool {
     matches!(name, DAEMON_AUTH_TOKEN_ENV | MANAGED_CREDENTIAL_CLIENTS_ENV)
+}
+
+/// Daemon configuration that persisted defaults or per-command `extra` env
+/// entries may never override: internal secrets (stripped everywhere) plus
+/// `CODEWIRE_HOME_ROOT` (child-visible from the daemon's own environment, but
+/// never spoofable by a project or command request).
+fn is_non_overridable_environment_name(name: &str) -> bool {
+    is_internal_environment_name(name) || name == HOME_ROOT_ENV
 }
 
 pub fn default_shell() -> String {
@@ -1615,6 +1624,40 @@ mod tests {
         ] {
             assert!(!rendered.contains(marker));
         }
+    }
+
+    #[test]
+    fn build_process_env_preserves_inherited_home_root_and_rejects_overrides() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().to_path_buf();
+        fs::create_dir_all(home.join(".codewire")).expect("env dir");
+        fs::write(
+            home.join(".codewire/environment.json"),
+            br#"{"CODEWIRE_HOME_ROOT":"/tmp/persisted-spoof","PERSISTED":"ok"}"#,
+        )
+        .expect("environment file");
+
+        let config = test_config(home);
+        let persisted = load_persisted_environment(&config);
+        let env = build_process_env_from(
+            &config,
+            persisted,
+            &[
+                "CODEWIRE_HOME_ROOT=/tmp/request-spoof".into(),
+                "REQUEST=ok".into(),
+            ],
+            "",
+            [(HOME_ROOT_ENV.into(), "/home/user".into())],
+            "/bin/sh",
+        );
+        let values = env_map(&env);
+
+        assert_eq!(
+            values.get(HOME_ROOT_ENV).map(String::as_str),
+            Some("/home/user")
+        );
+        assert_eq!(values.get("PERSISTED").map(String::as_str), Some("ok"));
+        assert_eq!(values.get("REQUEST").map(String::as_str), Some("ok"));
     }
 
     #[test]

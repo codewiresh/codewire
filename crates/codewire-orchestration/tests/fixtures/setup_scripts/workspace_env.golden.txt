@@ -1,6 +1,11 @@
 set -eu
 umask 077
-cw_env_dir='/home/codewire/.codewire'
+cw_home="${CODEWIRE_HOME_ROOT:-/home/codewire}"
+case "$cw_home" in
+  /*) case "$cw_home" in */../*|*/..) cw_home='/home/codewire' ;; esac ;;
+  *) cw_home='/home/codewire' ;;
+esac
+cw_env_dir="$cw_home/.codewire"
 /bin/mkdir -p -- "$cw_env_dir"
 cw_env_file=$(/usr/bin/mktemp "$cw_env_dir/.environment.XXXXXXXX")
 trap '/bin/rm -f -- "$cw_env_file"' EXIT HUP INT TERM

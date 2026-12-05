@@ -21,14 +21,9 @@ impl WorkerSetupOps<'_> {
                 .as_ref()
                 .map(|(email, name)| (email.as_str(), name.as_str())),
         );
+        let exec_env = configure_environment_exec_env(&self.env.project_spec.environment);
         let result = self
-            .workspace_exec(
-                namespace,
-                &self.env.id,
-                &cmd,
-                "",
-                &self.env.project_spec.environment,
-            )
+            .workspace_exec(namespace, &self.env.id, &cmd, "", &exec_env)
             .await;
         match configure_environment_outcome(result, identity.is_some())? {
             GitIdentityOutcome::Unresolved => {}
@@ -153,6 +148,17 @@ fn log_git_identity_configured(environment_id: &str) {
 /// Row shape for the git-identity lookup: (git_name, git_email, name, email).
 type GitIdentityRow = (Option<String>, Option<String>, Option<String>, String);
 
+/// Project overrides forwarded to the configure-environment exec, excluding
+/// `CODEWIRE_HOME_ROOT` so a project can never redirect where the defaults file
+/// is written (including on `commodity` Pods whose exec bypasses the daemon).
+fn configure_environment_exec_env(
+    project_env: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = project_env.clone();
+    env.remove(codewire_daemon::HOME_ROOT_ENV);
+    env
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -202,5 +208,24 @@ mod tests {
         assert_eq!(fields, BTreeSet::from(["environment_id", "message"]));
         assert_eq!(line["fields"]["environment_id"], "env-6006");
         assert_eq!(line["fields"]["message"], "git-identity: configured");
+    }
+
+    #[test]
+    fn configure_environment_exec_env_strips_daemon_home_root_override() {
+        let project_env = std::collections::BTreeMap::from([
+            ("HOME".to_owned(), "/tmp/project-home".to_owned()),
+            (
+                codewire_daemon::HOME_ROOT_ENV.to_owned(),
+                "/tmp/spoof-home".to_owned(),
+            ),
+            ("FOO".to_owned(), "bar".to_owned()),
+        ]);
+        let filtered = super::configure_environment_exec_env(&project_env);
+        assert!(!filtered.contains_key(codewire_daemon::HOME_ROOT_ENV));
+        assert_eq!(
+            filtered.get("HOME").map(String::as_str),
+            Some("/tmp/project-home")
+        );
+        assert_eq!(filtered.get("FOO").map(String::as_str), Some("bar"));
     }
 }

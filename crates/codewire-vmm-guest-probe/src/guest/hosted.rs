@@ -883,9 +883,11 @@ fn kernel_command_line() -> Result<String> {
 }
 
 /// Inside the container: a hosted workspace's plan runs the hosted daemon in
-/// place of the image's own command, with the settings' environment added.
-/// Any other workspace's plan is unchanged.
-fn container_plan(mut plan: WorkspacePlan) -> Result<WorkspacePlan> {
+/// place of the image's own command, with the settings' environment added and
+/// `CODEWIRE_HOME_ROOT` pinned to the guest-validated workspace home so images
+/// with a non-`/home/codewire` uid-1000 home (such as `ubuntu:24.04` or `node`)
+/// match the mounted persistent home. Any other workspace's plan is unchanged.
+fn container_plan(plan: WorkspacePlan) -> Result<WorkspacePlan> {
     let bytes = match fs::read(CONTAINER_ENVIRONMENT_PATH) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(plan),
@@ -893,22 +895,34 @@ fn container_plan(mut plan: WorkspacePlan) -> Result<WorkspacePlan> {
     };
     let environment: BTreeMap<String, String> =
         serde_json::from_slice(&bytes).context("decode the hosted daemon's environment")?;
+    Ok(apply_hosted_container_plan(plan, &environment))
+}
+
+fn apply_hosted_container_plan(
+    mut plan: WorkspacePlan,
+    environment: &BTreeMap<String, String>,
+) -> WorkspacePlan {
+    let home_root = codewire_daemon::HOME_ROOT_ENV;
     plan.environment.retain(|entry| {
         entry
             .split_once('=')
-            .is_none_or(|(name, _)| !environment.contains_key(name))
+            .is_none_or(|(name, _)| !environment.contains_key(name) && name != home_root)
     });
     plan.environment.extend(
         environment
             .iter()
             .map(|(name, value)| format!("{name}={value}")),
     );
+    if !environment.contains_key(home_root) {
+        plan.environment
+            .push(format!("{home_root}={}", plan.identity.home));
+    }
     plan.workload_args = vec![
         crate::cw_runtime_live::LIVE_RUNTIME_LAUNCHER.to_owned(),
         "__hosted-daemon".to_owned(),
     ];
     plan.workload_cwd = "/".to_owned();
-    Ok(plan)
+    plan
 }
 
 /// After the container starts: the hosted daemon's own readiness marker, and
@@ -1464,5 +1478,67 @@ mod tests {
             .unwrap();
 
         assert!(state.admit_thaw().is_err());
+    }
+
+    #[test]
+    fn hosted_container_plan_pins_daemon_home_root_to_workspace_identity_home() {
+        let plan = WorkspacePlan {
+            schema_version: 1,
+            root_generation: "0".repeat(64),
+            project_sha256: "0".repeat(64),
+            installation_plan_sha256: None,
+            identity: WorkspaceIdentity {
+                username: "user".to_owned(),
+                home: "/home/user".to_owned(),
+                shell: "/bin/bash".to_owned(),
+                uid: 1000,
+                gid: 1000,
+                additional_gids: Vec::new(),
+            },
+            environment: vec![
+                "HOME=/home/user".to_owned(),
+                format!("{}=/etc/untrusted", codewire_daemon::HOME_ROOT_ENV),
+                "PATH=/usr/bin:/bin".to_owned(),
+            ],
+            explicit_environment_keys: Vec::new(),
+            workload_args: vec!["/bin/bash".to_owned()],
+            workload_cwd: "/home/user".to_owned(),
+            session_cwd: "/home/user".to_owned(),
+            install_command: String::new(),
+            startup_script: String::new(),
+            skills_selected: false,
+        };
+        let host_env = BTreeMap::from([(
+            "CODEWIRE_WORKSPACE_SHIM_ADDR".to_owned(),
+            "127.0.0.1:17777".to_owned(),
+        )]);
+
+        let workload = apply_hosted_container_plan(plan.clone(), &host_env);
+        let home_roots: Vec<_> = workload
+            .environment
+            .iter()
+            .filter(|entry| entry.starts_with(&format!("{}=", codewire_daemon::HOME_ROOT_ENV)))
+            .collect();
+        assert_eq!(
+            home_roots,
+            vec![&format!("{}=/home/user", codewire_daemon::HOME_ROOT_ENV)]
+        );
+        assert_eq!(workload.workload_cwd, "/");
+        assert_eq!(workload.workload_args[1], "__hosted-daemon");
+
+        let explicit_host_env = BTreeMap::from([(
+            codewire_daemon::HOME_ROOT_ENV.to_owned(),
+            "/home/team".to_owned(),
+        )]);
+        let overridden = apply_hosted_container_plan(plan, &explicit_host_env);
+        let overridden_roots: Vec<_> = overridden
+            .environment
+            .iter()
+            .filter(|entry| entry.starts_with(&format!("{}=", codewire_daemon::HOME_ROOT_ENV)))
+            .collect();
+        assert_eq!(
+            overridden_roots,
+            vec![&format!("{}=/home/team", codewire_daemon::HOME_ROOT_ENV)]
+        );
     }
 }

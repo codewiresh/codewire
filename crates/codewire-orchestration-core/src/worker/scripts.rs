@@ -54,15 +54,24 @@ pub fn build_configure_environment_command(
     env_vars: &BTreeMap<String, String>,
     git_identity: Option<(&str, &str)>,
 ) -> Vec<String> {
-    configure_environment_command_at(env_vars, "/home/codewire/.codewire", git_identity)
+    configure_environment_command_for(env_vars, None, git_identity)
 }
 
+#[cfg(test)]
 fn configure_environment_command_at(
     env_vars: &BTreeMap<String, String>,
     directory: &str,
     git_identity: Option<(&str, &str)>,
 ) -> Vec<String> {
-    let defaults = workspace_env_script_at(env_vars, directory);
+    configure_environment_command_for(env_vars, Some(directory), git_identity)
+}
+
+fn configure_environment_command_for(
+    env_vars: &BTreeMap<String, String>,
+    fixed_directory: Option<&str>,
+    git_identity: Option<(&str, &str)>,
+) -> Vec<String> {
+    let defaults = workspace_env_script_for(env_vars, fixed_directory);
     let Some((email, name)) = git_identity else {
         return vec!["/bin/sh".to_string(), "-c".to_string(), defaults];
     };
@@ -132,21 +141,42 @@ fn user_setup_command_at(script: &str, socket: &str, wait: Duration) -> Vec<Stri
 }
 
 /// Publish ordinary defaults for the daemon, never resolved application values.
-/// The daemon home is fixed, independent of a projected or overridden HOME.
+/// The daemon home comes from `CODEWIRE_HOME_ROOT` (defaulting to
+/// `/home/codewire`), independent of a projected or overridden `HOME`.
 /// Shell startup files must not reapply defaults above a launch projection.
 pub fn build_workspace_env_script(env_vars: &BTreeMap<String, String>) -> String {
-    workspace_env_script_at(env_vars, "/home/codewire/.codewire")
+    workspace_env_script_for(env_vars, None)
 }
 
+#[cfg(test)]
 fn workspace_env_script_at(env_vars: &BTreeMap<String, String>, directory: &str) -> String {
+    workspace_env_script_for(env_vars, Some(directory))
+}
+
+fn workspace_env_script_for(
+    env_vars: &BTreeMap<String, String>,
+    fixed_directory: Option<&str>,
+) -> String {
     let environment_json = serde_json::to_string_pretty(env_vars).expect("string map serializes");
     let json_delimiter = unused_heredoc_delimiter("CW_ENVIRONMENT_JSON", &environment_json);
+    let env_dir_prelude = match fixed_directory {
+        None => concat!(
+            "cw_home=\"${CODEWIRE_HOME_ROOT:-/home/codewire}\"\n",
+            "case \"$cw_home\" in\n",
+            "  /*) case \"$cw_home\" in */../*|*/..) cw_home='/home/codewire' ;; esac ;;\n",
+            "  *) cw_home='/home/codewire' ;;\n",
+            "esac\n",
+            "cw_env_dir=\"$cw_home/.codewire\"\n",
+        )
+        .to_owned(),
+        Some(path) => format!("cw_env_dir={}\n", shell_quote(path)),
+    };
 
     format!(
         concat!(
             "set -eu\n",
             "umask 077\n",
-            "cw_env_dir={directory}\n",
+            "{env_dir_prelude}",
             "/bin/mkdir -p -- \"$cw_env_dir\"\n",
             "cw_env_file=$(/usr/bin/mktemp \"$cw_env_dir/.environment.XXXXXXXX\")\n",
             "trap '/bin/rm -f -- \"$cw_env_file\"' EXIT HUP INT TERM\n",
@@ -156,7 +186,7 @@ fn workspace_env_script_at(env_vars: &BTreeMap<String, String>, directory: &str)
             "/bin/mv -fT -- \"$cw_env_file\" \"$cw_env_dir/environment.json\"\n",
             "trap - EXIT HUP INT TERM\n",
         ),
-        directory = shell_quote(directory),
+        env_dir_prelude = env_dir_prelude,
         json_delimiter = json_delimiter,
         environment_json = environment_json,
     )
@@ -264,6 +294,32 @@ mod tests {
             assert!(!decoy.exists());
         }
         assert!(!build_workspace_env_script(&BTreeMap::new()).contains("$HOME"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")] // Executes the Linux workspace's absolute /bin utilities.
+    fn build_workspace_env_script_uses_daemon_home_root_and_ignores_home() {
+        let root = tempfile::tempdir().unwrap();
+        let ubuntu_home = root.path().join("ubuntu");
+        let decoy = root.path().join("workload-home");
+        let vars = BTreeMap::from([("KEY".into(), "value".into())]);
+        let script = build_workspace_env_script(&vars);
+
+        let status = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .env_clear()
+            .env("CODEWIRE_HOME_ROOT", &ubuntu_home)
+            .env("HOME", &decoy)
+            .env("PATH", "/nonexistent")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let path = ubuntu_home.join(".codewire/environment.json");
+        let actual: BTreeMap<String, String> =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(actual, vars);
+        assert!(!decoy.exists());
     }
 
     /// Run the Git identity command against a recording `git` that fails
