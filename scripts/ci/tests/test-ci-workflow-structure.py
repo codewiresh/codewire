@@ -87,7 +87,7 @@ TRUSTED_STEPS = {"select": ("scripts/ci/select/select-verification.sh", "scripts
                  "dispatch": ("scripts/ci/select/emit-verification-matrices.sh",)}
 # A metal guest bounds its Cargo jobs by its memory; a build runner sizes its own.
 METAL = {runners.MEDIUM, runners.HEAVY}
-BUILD = {runners.BUILD}
+BUILD = {runners.BUILD, runners.CHECKS}
 # Kind runs on the cloud Heavy label until it runs in a metal guest.
 CLOUD = {runners.KIND}
 LIGHT = {runners.UNTRUSTED_LIGHT, runners.TRUSTED_LIGHT, runners.LIGHT}

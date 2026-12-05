@@ -1067,10 +1067,11 @@ class MainPushDeferralContractTests(unittest.TestCase):
             "vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD": "trusted-build-label"}),
             "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD")
         checks_runner = self.workflow["jobs"]["rust-checks"]["runs-on"]
-        self.assertEqual(checks_runner, runners.BUILD)
+        self.assertEqual(checks_runner, runners.CHECKS)
         self.assertEqual(actions_value(checks_runner, self.context("pull_request") | {
-            "vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD": "trusted-build-label"}),
-            "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD")
+            "vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD": "trusted-build-label",
+            "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD": "build-label"}),
+            "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS")
 
     def test_only_a_scheduled_run_reads_its_baseline(self) -> None:
         steps = self.workflow["jobs"]["verification-selection"]["steps"]

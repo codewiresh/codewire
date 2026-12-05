@@ -1027,13 +1027,14 @@ jobs:
 
   rust-checks:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this untrusted job has no protected credential and uses only the warm build disk and its local disk sccache.
-    # On pull requests and merge-queue runs (2 untrusted xlarge build VMs), run
-    # clippy, feature-graph lints, local-vmm/desktop checks and Darwin
-    # cross-checks in parallel with Build test archives so downstream test jobs
-    # start as soon as the archives finish (infra#1534). Main pushes have one
-    # trusted build VM and run these checks inside Build test archives instead.
+    # On pull requests and merge-queue runs, run clippy, feature-graph lints,
+    # local-vmm/desktop checks and Darwin cross-checks on the parallel checks
+    # runner inside the xlarge build VMs (isolated /ci-cache, bounded jobserver)
+    # so Rust checks never contends with Build test archives for the build slot
+    # (infra#1534). Main pushes have one trusted build VM and run these checks
+    # inside Build test archives instead.
     name: Rust checks
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_BUILD') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD') }}
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_BUILD || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_BUILD') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_CHECKS') }}
     timeout-minutes: 45
     needs: [verification-selection]
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') && needs.verification-selection.outputs.rust_compile_expected == 'true' }}
