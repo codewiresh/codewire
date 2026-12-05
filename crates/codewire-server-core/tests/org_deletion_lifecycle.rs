@@ -2053,6 +2053,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "sandbox_running_sessions:cascade",
             "sandbox_ssh_host_keys:cascade",
             "sandbox_workspace_bindings:cascade",
+            // Deleting an environment clears its direct warm-pool slot link so
+            // the reconciler's orphan sweep can tear down the leased Pod/PVC
+            // without blocking organization deletion (0092, #7060).
+            "warm_pool_slots:set_null",
         ]
     );
     // An invitation's queued email goes with it, so deleting an org's

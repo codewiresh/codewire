@@ -62,6 +62,7 @@ mod tests {
     mod credit_ledger_outlives_organization;
     mod cw_runtime_resolution;
     mod default_access_profile;
+    mod direct_warm_pool_slots;
     mod egress_lockdown_refusal;
     mod environment_error_code;
     mod environment_idle_stop;
@@ -141,9 +142,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0091.
+    // (which equals the 41-migration history it replaced), 0002 to 0092.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "3b5ab3377084347da0634f4560470294ffe2d36c77fc200997d2fde7702e1209";
+        "c952dc0feb328566178e09b7b60b5b8288bccfe89f56e6e054ed365f00c15144";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -347,6 +348,8 @@ mod tests {
     const APPLIED_INTERCEPTION_CA_KEK_REWRAP_CHECKSUM: &str = "3f131d38c4696dc8304c89c1f592344199950fad09789f0a4005ffce7bb84acc2581bd2e67fb411106d91f3c7fda1a00";
     // SHA-384 of 0091_registry_credentials.sql (#5967).
     const APPLIED_REGISTRY_CREDENTIALS_CHECKSUM: &str = "ce8cf67fe958f9dd63ef7de728dbb1dc4b23cbb516ff440a5a7467f33de556b50f6533fa7c22f6222a47b6b582555411";
+    // SHA-384 of 0092_direct_warm_pool_slots.sql (#7060).
+    const APPLIED_DIRECT_WARM_POOL_SLOTS_CHECKSUM: &str = "45bd1b40b31f30b3a6c44cd2fcad304a752b99604ee478f779f6e9a4f9a5a314d96ee629e7f7fa5f7f1816eb6be8e86c";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1520,6 +1523,7 @@ mod tests {
             (89, APPLIED_ENVIRONMENT_INBOUND_CHANNELS_CHECKSUM),
             (90, APPLIED_INTERCEPTION_CA_KEK_REWRAP_CHECKSUM),
             (91, APPLIED_REGISTRY_CREDENTIALS_CHECKSUM),
+            (92, APPLIED_DIRECT_WARM_POOL_SLOTS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1550,8 +1554,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 91
-                    && first.iter().map(|migration| migration.0).eq(1..=91)
+                first.len() == 92
+                    && first.iter().map(|migration| migration.0).eq(1..=92)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(
