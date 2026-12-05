@@ -430,29 +430,38 @@ void main() {
     }
   }
 
-  /* ---------- local / cloud mini terminal switcher ---------- */
+  /* ---------- local / cloud mini terminal fade ---------- */
   {
-    const locBtn = $('#locBtn'), cldBtn = $('#cldBtn'), wherePre = $('#wherePre');
-    if (locBtn && cldBtn && wherePre) {
-      const setWhere = (isCloud) => {
-        locBtn.setAttribute('aria-pressed', String(!isCloud));
-        cldBtn.setAttribute('aria-pressed', String(isCloud));
-        const frag = document.createDocumentFragment();
-        appendTokens(frag, isCloud ? [
-          ['span', 'p', '$'], ' cw create --name my-app --image workspace\n',
-          ['span', 'ok', '✓'], ' Environment my-app created · cloud VM · 2 vCPU, 8 GiB RAM, 10 GiB disk\n',
-          ['span', 'p', '$'], ' cw run claude --in my-app\n',
-          ['span', 'ok', '✓'], ' Started Claude Code in ', ['span', 'acc', 'my-app/claude'], ' · cloud',
-        ] : [
-          ['span', 'p', '$'], ' cw create --local --name my-app --path .\n',
-          ['span', 'ok', '✓'], ' Environment my-app created · local VM · 2 vCPU, 4 GiB RAM, 20 GiB disk\n',
-          ['span', 'p', '$'], ' cw run claude --in my-app\n',
-          ['span', 'ok', '✓'], ' Started Claude Code in ', ['span', 'acc', 'my-app/claude'], ' · local VM',
-        ]);
-        wherePre.replaceChildren(frag);
+    const miniTerm = $('.mini-term[data-where]');
+    if (miniTerm && !reduce) {
+      const flag = $('.where-flag', miniTerm);
+      const locals = $$('.where-local', miniTerm);
+      const clouds = $$('.where-cloud', miniTerm);
+      let isCloud = false;
+      let visible = false;
+      let raf = 0;
+      let lastFlip = 0;
+      const sync = () => {
+        miniTerm.dataset.where = isCloud ? 'cloud' : 'local';
+        if (flag) flag.setAttribute('aria-hidden', String(isCloud));
+        for (const el of locals) el.setAttribute('aria-hidden', String(isCloud));
+        for (const el of clouds) el.setAttribute('aria-hidden', String(!isCloud));
       };
-      locBtn.addEventListener('click', () => setWhere(false));
-      cldBtn.addEventListener('click', () => setWhere(true));
+      const loop = (now) => {
+        if (!visible) { raf = 0; return; }
+        if (!lastFlip) lastFlip = now;
+        if (now - lastFlip >= 3000) {
+          lastFlip = now;
+          isCloud = !isCloud;
+          sync();
+        }
+        raf = requestAnimationFrame(loop);
+      };
+      new IntersectionObserver((es) => {
+        visible = es[0].isIntersecting;
+        if (visible && !raf) { lastFlip = 0; raf = requestAnimationFrame(loop); }
+        else if (!visible && raf) { cancelAnimationFrame(raf); raf = 0; }
+      }, { threshold: 0.25 }).observe(miniTerm);
     }
   }
 
@@ -498,8 +507,8 @@ void main() {
       wbDots.forEach((dot, idx) => {
         dot.addEventListener('click', () => setWorkbench(idx, true));
       });
-      wbSec.addEventListener('pointerenter', () => { wbHover = true; });
-      wbSec.addEventListener('pointerleave', () => { wbHover = false; wbLast = 0; });
+      wbSec.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') wbHover = true; });
+      wbSec.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { wbHover = false; wbLast = 0; } });
       new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.25 }).observe(wbSec);
 
       if (reduce) {

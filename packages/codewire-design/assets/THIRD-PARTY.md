@@ -18,7 +18,7 @@ These marks identify the compatible tools. They do not imply endorsement.
 ## Platform and cloud marks
 
 The homepage uses unmodified monochrome SVG paths for Linux (Tux), Apple,
-Windows, and Amazon Web Services from [Simple Icons](https://simpleicons.org/)
+Windows, Amazon Web Services, and GitHub from [Simple Icons](https://simpleicons.org/)
 (CC0 1.0 Universal), with `fill="currentColor"` so they follow the page theme.
 These marks belong to their respective owners and identify supported operating
 systems and cloud deployments without implying endorsement.
