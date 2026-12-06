@@ -122,4 +122,9 @@ fn a_github_placeholder_in_the_seed_intercepts_github() {
         projection.environment["GH_TOKEN"],
         placeholder("github").as_str()
     );
+    assert_eq!(
+        projection.environment["ANTHROPIC_AUTH_TOKEN"],
+        placeholder("api-key")
+            .with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
+    );
 }

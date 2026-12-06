@@ -862,9 +862,21 @@ fn an_intercepting_writer_writes_only_a_placeholder_access_token() {
     assert_eq!(fixture.json(), unrelated());
 
     let placeholder = placeholder_access();
+    let prefixed =
+        placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth);
     assert_eq!(
         writer
-            .apply(delivery(CREDENTIAL, 2, placeholder.as_str(), EXPIRES), T0)
+            .apply(delivery(CREDENTIAL, 2, &prefixed, EXPIRES), T0)
+            .unwrap(),
+        ClaudeLoginSync::Written
+    );
+    assert_eq!(fixture.json()[CLAUDE_LOGIN_KEY]["accessToken"], prefixed);
+
+    // One-release changeover accepts bare `cwp1_`, while the API-key prefix
+    // (`sk-ant-api03-`) is never written to the login file (#5159).
+    assert_eq!(
+        writer
+            .apply(delivery(CREDENTIAL, 3, placeholder.as_str(), EXPIRES), T0)
             .unwrap(),
         ClaudeLoginSync::Written
     );
@@ -872,6 +884,15 @@ fn an_intercepting_writer_writes_only_a_placeholder_access_token() {
         fixture.json()[CLAUDE_LOGIN_KEY]["accessToken"],
         placeholder.as_str()
     );
+    let api_key_prefixed =
+        placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::ApiKey);
+    assert_eq!(
+        writer
+            .apply(delivery(CREDENTIAL, 4, &api_key_prefixed, EXPIRES), T0)
+            .unwrap(),
+        ClaudeLoginSync::NotPlaceholder
+    );
+    assert_eq!(fixture.json(), unrelated());
 
     fixture.store(&json!({ "claudeAiOauth": users_login() }));
     assert_eq!(

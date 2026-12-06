@@ -61,7 +61,7 @@ where
         &self,
         request: ValidatedGuestRequest,
     ) -> Result<BrokerHttpResponse, BrokerRequestError> {
-        let presented = match Presented::of(&request.headers) {
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Anthropic) {
             Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
             Presented::Conflict => return Ok(credential_conflict_response()),
             Presented::Foreign => None,
@@ -863,7 +863,11 @@ pub(super) const CREDENTIAL_HEADERS: [HeaderName; 5] = [
 /// Which credential headers a route accepts as a swap carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SwapCarrier {
-    /// `authorization` and `x-api-key` (Anthropic, Codex, GitHub).
+    /// `authorization` and `x-api-key` for Anthropic (`api.anthropic.com`),
+    /// accepting `sk-ant-oat01-cwp1_…`, `sk-ant-api03-cwp1_…`, and the bare
+    /// `cwp1_…` form during the one-release changeover (#5159).
+    Anthropic,
+    /// `authorization` and `x-api-key` (Codex, GitHub, assistant channels).
     Standard,
     /// `x-goog-api-key` only (`generativelanguage.googleapis.com`).
     GeminiApiKey,
@@ -927,8 +931,17 @@ fn disallowed_placeholder_for(carrier: SwapCarrier, name: &HeaderName, value: &[
     match carrier {
         // Non-Gemini routes never accept `x-goog-api-key` as a swap trigger and
         // refuse a `cwp1_` placeholder placed there.
-        SwapCarrier::Standard => {
+        SwapCarrier::Anthropic => {
             name.as_str() == "x-goog-api-key" && contains_placeholder_tag(value)
+        }
+        SwapCarrier::Standard => {
+            (name.as_str() == "x-goog-api-key" && contains_placeholder_tag(value))
+                || std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|text| standard_swap_candidate(name, text))
+                    .is_some_and(|candidate| {
+                        CredentialPlaceholder::looks_like_anthropic_prefixed(&candidate)
+                    })
         }
         // On Gemini and Antigravity, any `cwp1_` placeholder in any disallowed
         // credential header (or non-admitted Authorization form, including
@@ -972,6 +985,31 @@ pub(super) fn query_has_google_credential_param(query: Option<&str>) -> bool {
     })
 }
 
+/// Extract the candidate token from an `authorization` or `x-api-key` header.
+fn standard_swap_candidate(name: &HeaderName, value: &str) -> Option<String> {
+    if *name == header::AUTHORIZATION {
+        match value.split_once(' ') {
+            None => Some(value.to_owned()),
+            // Exactly one space after the scheme, as RFC 9110 writes it; a
+            // value with more is not a swap shape and is forwarded untouched.
+            Some((scheme, rest)) => {
+                if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("token") {
+                    Some(rest.to_owned())
+                } else if scheme.eq_ignore_ascii_case("basic") {
+                    let decoded = String::from_utf8(STANDARD.decode(rest).ok()?).ok()?;
+                    Some(decoded.split_once(':')?.1.to_owned())
+                } else {
+                    None
+                }
+            }
+        }
+    } else if name.as_str() == "x-api-key" {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
 /// The placeholder `value` carries in one of the swap shapes admitted for
 /// `(carrier, name)`.
 fn swap_shape_for(
@@ -980,53 +1018,40 @@ fn swap_shape_for(
     value: &[u8],
 ) -> Option<CredentialPlaceholder> {
     let value = std::str::from_utf8(value).ok()?;
-    let candidate = match carrier {
+    match carrier {
+        SwapCarrier::Anthropic => {
+            let candidate = standard_swap_candidate(name, value)?;
+            CredentialPlaceholder::looks_like_anthropic(&candidate)
+                .then(|| CredentialPlaceholder::parse_anthropic(&candidate).ok())
+                .flatten()
+        }
         SwapCarrier::GeminiApiKey => {
-            if name.as_str() == "x-goog-api-key" {
-                value.to_owned()
-            } else {
+            if name.as_str() != "x-goog-api-key" {
                 return None;
             }
+            CredentialPlaceholder::looks_like(value)
+                .then(|| CredentialPlaceholder::parse(value).ok())
+                .flatten()
         }
         SwapCarrier::AntigravityBearer => {
             if *name == header::AUTHORIZATION
                 && let Some((scheme, rest)) = value.split_once(' ')
                 && scheme.eq_ignore_ascii_case("bearer")
             {
-                rest.to_owned()
+                CredentialPlaceholder::looks_like(rest)
+                    .then(|| CredentialPlaceholder::parse(rest).ok())
+                    .flatten()
             } else {
-                return None;
+                None
             }
         }
         SwapCarrier::Standard => {
-            if *name == header::AUTHORIZATION {
-                match value.split_once(' ') {
-                    None => value.to_owned(),
-                    // Exactly one space after the scheme, as RFC 9110 writes it; a
-                    // value with more is not a swap shape and is forwarded untouched.
-                    Some((scheme, rest)) => {
-                        if scheme.eq_ignore_ascii_case("bearer")
-                            || scheme.eq_ignore_ascii_case("token")
-                        {
-                            rest.to_owned()
-                        } else if scheme.eq_ignore_ascii_case("basic") {
-                            let decoded = String::from_utf8(STANDARD.decode(rest).ok()?).ok()?;
-                            decoded.split_once(':')?.1.to_owned()
-                        } else {
-                            return None;
-                        }
-                    }
-                }
-            } else if name.as_str() == "x-api-key" {
-                value.to_owned()
-            } else {
-                return None;
-            }
+            let candidate = standard_swap_candidate(name, value)?;
+            CredentialPlaceholder::looks_like(&candidate)
+                .then(|| CredentialPlaceholder::parse(&candidate).ok())
+                .flatten()
         }
-    };
-    CredentialPlaceholder::looks_like(&candidate)
-        .then(|| CredentialPlaceholder::parse(&candidate).ok())
-        .flatten()
+    }
 }
 
 /// A forwarded reply's body as it came, bounded at `max_bytes`. Nothing of

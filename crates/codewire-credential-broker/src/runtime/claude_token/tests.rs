@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use bytes::Bytes;
 use codewire_access::{CLAUDE_MANAGED_REFRESH_TOKEN_PREFIX, CapabilitySlot};
 use codewire_daemon_proto::codewire::bridge::v1;
@@ -307,7 +308,7 @@ fn assert_managed_answer(answer: &Value, scope: &str) -> String {
             "token_type"
         ]
     );
-    assert_eq!(answer["access_token"], OURS);
+    assert_eq!(answer["access_token"], format!("sk-ant-oat01-{OURS}"));
     assert_eq!(answer["expires_in"], 315_360_000);
     assert_eq!(answer["scope"], scope);
     assert_eq!(answer["token_type"], "Bearer");
@@ -571,8 +572,12 @@ async fn a_codewire_value_is_never_forwarded() {
         .iter()
         .map(|body| body.clone().into_bytes())
         .collect();
+    let oauth_ours = format!("sk-ant-oat01-{OURS}");
+    let api_key_ours = format!("sk-ant-api03-{OURS}");
     bodies.extend([
         refresh_with(OURS),
+        refresh_with(&oauth_ours),
+        refresh_with(&api_key_ours),
         refresh_with(&near_miss),
         refresh_with(codewire_access::CODEX_MANAGED_REFRESH_TOKEN),
         refresh_with(&format!("own-{OURS}")),
@@ -596,9 +601,15 @@ async fn a_codewire_value_is_never_forwarded() {
             String::from_utf8_lossy(body)
         );
     }
+    let basic_oauth =
+        base64::engine::general_purpose::STANDARD.encode(format!("user:{oauth_ours}"));
     for (name, value) in [
         ("authorization", format!("Bearer {OURS}")),
+        ("authorization", format!("Bearer {oauth_ours}")),
+        ("authorization", format!("Basic {basic_oauth}")),
         ("x-api-key", OURS.to_owned()),
+        ("x-api-key", api_key_ours.clone()),
+        ("x-anything", oauth_ours.clone()),
         ("x-anything", "codewire-managed-no-refresh-token".to_owned()),
     ] {
         let mut request = token_request(&refresh_with("own"));

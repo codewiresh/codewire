@@ -1456,7 +1456,7 @@ run_egress_interception_smoke() {
   log 'interception: the guest holds only its placeholder and trusts the boot authority'
   guest_interception_environment
   placeholder="$(sed -n 's/^token=//p' "$LAST_STDOUT")"
-  [[ "$placeholder" =~ ^cwp1_[A-Za-z0-9_-]{43}$ ]] ||
+  [[ "$placeholder" =~ ^sk-ant-oat01-cwp1_[A-Za-z0-9_-]{43}$ ]] ||
     die 'the guest does not hold a placeholder as its Anthropic token'
   { grep -Fxq 'authority=/run/codewire-host/egress-ca.pem' "$LAST_STDOUT" &&
     grep -Fxq 'authority-file=present' "$LAST_STDOUT"; } ||

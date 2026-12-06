@@ -3036,6 +3036,7 @@ if [ "$event_selected" = false ]; then
       images/workspace/agents/package.json|images/workspace/agents/package-lock.json|\
       crates/codewire-daemon/fixtures/agent-formats/*|\
       crates/codewire-access/tests/fixtures/claude-oauth-token/refresh-response.json|\
+      crates/codewire-access/tests/fixtures/claude-oauth-token/placeholder-shapes.json|\
       crates/codewire-access/tests/fixtures/codex-oauth-token/*|\
       scripts/ci/verify/workspace-agents.sh|scripts/ci/verify/claude-login-compat.py|\
       scripts/ci/verify/codex-login-compat.py)

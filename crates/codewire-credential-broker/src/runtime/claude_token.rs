@@ -222,12 +222,14 @@ struct ManagedAnswer<'a> {
 fn managed_answer(placeholder: &CredentialPlaceholder, scope: String) -> BrokerHttpResponse {
     let mut nonce = [0_u8; codewire_access::CLAUDE_MANAGED_REFRESH_NONCE_BYTES];
     rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let access_token =
+        placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth);
     let answer = ManagedAnswer {
         // Never rotated per answer: Claude Code 2.1.308 that is handed a
         // different access token on each refresh retries with backoff for
         // 90 s and more instead of failing fast (#3999, observed on
         // 2026-11-15). The binding placeholder is stable.
-        access_token: placeholder.as_str(),
+        access_token: &access_token,
         // A fresh marker each time: Claude Code remembers a refused refresh
         // token as dead for the life of its process.
         refresh_token: managed_claude_refresh_token(nonce),

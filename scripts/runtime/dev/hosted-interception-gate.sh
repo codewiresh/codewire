@@ -183,7 +183,7 @@ echo "ca_certs=$(grep -c "BEGIN CERTIFICATE" $d/ca.pem 2>/dev/null || echo 0)"
 echo "ca_der_sha256=$(openssl x509 -in $d/ca.pem -outform der 2>/dev/null | sha256sum | cut -d" " -f1)"
 echo "node_extra_ca_named=$([ "${NODE_EXTRA_CA_CERTS-}" = $d/ca.pem ] && echo 1 || echo 0)"
 k="${ANTHROPIC_AUTH_TOKEN-}"
-echo "key_is_placeholder=$(printf %s "$k" | grep -c "^cwp1_")"
+echo "key_is_placeholder=$(printf %s "$k" | grep -c "^sk-ant-oat01-cwp1_")"
 echo "key_is_canary=$(printf %s "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}${OPENAI_API_KEY-}" | grep -c CWCANARY)"
 echo "base_url_set=$([ -n "${ANTHROPIC_BASE_URL-}" ] && echo 1 || echo 0)"
 s=$(env -u SSL_CERT_DIR curl -s -o /dev/null --max-time 15 -w "%{http_code}" https://$h/v1/models 2>/dev/null)

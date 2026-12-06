@@ -86,8 +86,10 @@ pub use model::{
     SshPublicKeyMetadata, is_claude_subscription_token_shape,
 };
 pub use placeholder::{
-    ApplicationSecretKey, CREDENTIAL_PLACEHOLDER_LENGTH, CREDENTIAL_PLACEHOLDER_TAG,
-    CredentialPlaceholder, PLACEHOLDER_KEY_BYTES, PlaceholderKey, SecretPlaceholder, known_answer,
+    ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX, ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX,
+    AnthropicPlaceholderPrefix, ApplicationSecretKey, CREDENTIAL_PLACEHOLDER_LENGTH,
+    CREDENTIAL_PLACEHOLDER_TAG, CredentialPlaceholder, PLACEHOLDER_KEY_BYTES, PlaceholderKey,
+    SecretPlaceholder, known_answer,
 };
 pub use platform_boot_record::{PlatformBootBinding, PlatformBootRecord, PlatformBootSecret};
 pub use presets::{BINDING_PRESETS, BindingPreset, binding_preset, nearest_binding_preset};

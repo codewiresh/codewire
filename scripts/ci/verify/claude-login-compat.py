@@ -65,6 +65,7 @@ import time
 
 TOKEN_HOST = "platform.claude.com"
 API_HOST = "api.anthropic.com"
+OUTSIDE_HOST = "outside.codewire.invalid"
 TOKEN_PATH = "/v1/oauth/token"
 # Claude Code's OAuth client, as it names itself in a refresh.
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -112,7 +113,9 @@ VARIABLES = (
         ("GET", "/api/claude_code/policy_limits"), ("GET", "/api/claude_code/settings"),
         EVALUATION,
     )),
-    Place("ANTHROPIC_AUTH_TOKEN", "authorization", "Bearer ", (("POST", "/v1/messages"), EVALUATION)),
+    Place("ANTHROPIC_AUTH_TOKEN", "authorization", "Bearer ", (
+        ("POST", "/v1/messages"), EVALUATION, ("POST", "/api/event_logging/v2/batch"),
+    )),
     Place("ANTHROPIC_API_KEY", "x-api-key", "", (
         ("POST", "/v1/messages"), ("GET", "/api/claude_cli/bootstrap"),
         ("GET", "/api/claude_code/organizations/metrics_enabled"),
@@ -176,7 +179,7 @@ def certificates(directory):
         "[authority]\nbasicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign\n"
         "subjectKeyIdentifier = hash\n"
         "[provider]\nbasicConstraints = critical,CA:FALSE\n"
-        f"subjectAltName = DNS:{TOKEN_HOST},DNS:{API_HOST}\n")
+        f"subjectAltName = DNS:{TOKEN_HOST},DNS:{API_HOST},DNS:{OUTSIDE_HOST}\n")
     authority, authority_key = directory / "authority.pem", directory / "authority.key"
     provider, provider_key = directory / "provider.pem", directory / "provider.key"
     request = directory / "provider.csr"
@@ -207,6 +210,7 @@ class Case:
     name: str
     refresh: str  # "issue", "refuse" or "unavailable"
     api: str      # "answer" or "reject"
+    refuse_outside_route: bool = False
 
 
 @dataclasses.dataclass
@@ -238,6 +242,8 @@ class Provider:
         self.issued = []
         # Anything that must not happen, in words.
         self.strays = []
+        # Placeholder-bearing requests refused outside the route table.
+        self.refused_outside_route = 0
         self.began = time.monotonic()
 
     def stray(self, what):
@@ -249,9 +255,24 @@ class Provider:
         with self.lock:
             request.at = time.monotonic() - self.began
             self.requests.append(request)
+            if self.case.refuse_outside_route and request.host == OUTSIDE_HOST:
+                return self._outside_route(request)
             if request.host == TOKEN_HOST:
                 return self._refresh(request)
             return self._api(request)
+
+    def _outside_route(self, request):
+        carries = (
+            any("cwp1_" in value for value in request.headers.values())
+            or "cwp1_" in request.target
+            or b"cwp1_" in request.raw
+        )
+        if carries:
+            self.refused_outside_route += 1
+        return 403, "application/json", json.dumps({
+            "type": "error",
+            "error": {"type": "permission_error", "message": "route_not_served"},
+        }).encode()
 
     def _refresh(self, request):
         if request.method != "POST" or request.path != TOKEN_PATH:
@@ -294,17 +315,15 @@ class Provider:
 
 
 class PlaceholderShape:
-    """The shape of an environment's placeholder, as the fixture of the
-    token answer states it for `access_token`: what it begins with, and how
-    many base64url characters follow. A test beside the code that mints
-    placeholders holds that fixture to the code, so a made-up placeholder
-    here has the shape that ships."""
+    """The shape of one placement's placeholder, as the fixture states it:
+    what it begins with, and how many base64url characters follow. A test beside
+    the code that mints placeholders holds those fixtures to the code, so a
+    made-up placeholder here has the exact shape that ships (#5159)."""
 
-    def __init__(self, token_answer):
-        stated = token_answer.get("access_token") if isinstance(token_answer, dict) else None
+    def __init__(self, stated, label="placeholder"):
         shape = re.fullmatch(r"([^<>]+)<([0-9]+) base64url characters>", stated or "")
         if shape is None:
-            raise Failure("the token answer's fixture does not state the placeholder's shape "
+            raise Failure(f"the fixture does not state {label}'s shape "
                           "as a beginning and a number of base64url characters")
         self.begins, self.characters = shape.group(1), int(shape.group(2))
         # Unpadded base64url of whole bytes, as the real one is.
@@ -315,6 +334,33 @@ class PlaceholderShape:
     def make(self):
         """A made-up placeholder of this shape."""
         return self.begins + secrets.token_urlsafe(self.bytes)
+
+
+PLACEHOLDER_SHAPE_KEYS = (
+    "login_file",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+)
+
+
+class PlaceholderShapes:
+    """Per-placement placeholder shapes read from `placeholder-shapes.json`
+    and checked against `refresh-response.json` (#5159)."""
+
+    def __init__(self, token_answer, shapes_doc):
+        if not isinstance(shapes_doc, dict):
+            raise Failure("placeholder-shapes.json must be a JSON object")
+        stated_refresh = token_answer.get("access_token") if isinstance(token_answer, dict) else None
+        if stated_refresh != shapes_doc.get("login_file"):
+            raise Failure("refresh-response.json access_token does not match placeholder-shapes.json login_file")
+        self._shapes = {
+            key: PlaceholderShape(shapes_doc.get(key), label=key)
+            for key in PLACEHOLDER_SHAPE_KEYS
+        }
+
+    def for_place(self, key):
+        return self._shapes[key]
 
 
 def reply_stream(model):
@@ -352,7 +398,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_CONNECT(self):
         provider = self.server.provider
         host, _, port = self.path.rpartition(":")
-        if self.tunnel is not None or port != "443" or host not in (TOKEN_HOST, API_HOST):
+        allowed = (TOKEN_HOST, API_HOST, OUTSIDE_HOST) if provider.case.refuse_outside_route else (TOKEN_HOST, API_HOST)
+        if self.tunnel is not None or port != "443" or host not in allowed:
             provider.stray(f"a connection to {self.path}, which this test does not stand in for")
             self.send_error(502)
             self.close_connection = True
@@ -694,7 +741,7 @@ def read_login(login_file):
 
 
 def run_case(case, agent, recorded, placeholders, tls, authority, work):
-    before = starting_login(recorded, placeholders.make())
+    before = starting_login(recorded, placeholders.for_place("login_file").make())
     oauth = before["claudeAiOauth"]
     login_file = work / "home" / ".claude" / ".credentials.json"
     login_file.parent.mkdir(parents=True)
@@ -725,7 +772,7 @@ def run_variable(place, agent, placeholders, tls, authority, work):
     """The agent with no login file and the placeholder in the environment
     variable `place` names: it sends its request with it, in the header the
     place names, and asks the token host for nothing."""
-    access = placeholders.make()
+    access = placeholders.for_place(place.name).make()
     login_file = work / "home" / ".claude" / ".credentials.json"
     login_file.parent.mkdir(parents=True)
     (work / "project").mkdir()
@@ -746,7 +793,7 @@ def run_variable(place, agent, placeholders, tls, authority, work):
 def run_usage(agent, recorded, placeholders, tls, authority, work):
     """`/usage` with the login file: the agent asks the API host for the
     usage with the placeholder, asks no other host, and prints the answer."""
-    before = starting_login(recorded, placeholders.make())
+    before = starting_login(recorded, placeholders.for_place("login_file").make())
     oauth = before["claudeAiOauth"]
     login_file = work / "home" / ".claude" / ".credentials.json"
     login_file.parent.mkdir(parents=True)
@@ -769,6 +816,27 @@ def run_usage(agent, recorded, placeholders, tls, authority, work):
     return run.report(provider.case.name, wrong)
 
 
+def run_outside_route(agent, placeholders, tls, authority, work):
+    """A prefixed placeholder sent to a host outside the route table is
+    refused and counted before it leaves, and never served (#5159)."""
+    access = placeholders.for_place("ANTHROPIC_AUTH_TOKEN").make()
+    (work / "home" / ".claude").mkdir(parents=True)
+    (work / "project").mkdir()
+    case = Case("a placeholder outside the route table is refused", "issue", "answer",
+                refuse_outside_route=True)
+    run = Run(case, access, (), agent, tls, authority, work, {
+        "ANTHROPIC_AUTH_TOKEN": access,
+        "ANTHROPIC_BASE_URL": f"https://{OUTSIDE_HOST}",
+    })
+    provider = run.provider
+    wrong = [f"the agent made {what}" for what in provider.strays]
+    if provider.refused_outside_route == 0:
+        wrong.append(f"no placeholder-bearing request reached {OUTSIDE_HOST} to be refused")
+    if run.status in (0, None):
+        wrong.append(f"the agent ended with status {run.status} though every request outside the route table was refused")
+    return run.report(case.name, wrong)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--agent", required=True, type=Path, help="the installed claude command")
@@ -776,13 +844,19 @@ def main():
                         help="the recorded login file, claude-code.credentials.json")
     parser.add_argument("--token-answer", required=True, type=Path,
                         help="the token answer's fixture, claude-oauth-token/refresh-response.json, "
-                             "which states the placeholder's shape")
+                             "which states the login placeholder's shape")
+    parser.add_argument("--placeholder-shapes", required=True, type=Path,
+                        help="the per-placement placeholder shapes fixture, "
+                             "claude-oauth-token/placeholder-shapes.json")
     parser.add_argument("--work", required=True, type=Path, help="an existing directory to work in")
     arguments = parser.parse_args()
     try:
         isolate()
         recorded = json.loads(arguments.login.read_text())
-        placeholders = PlaceholderShape(json.loads(arguments.token_answer.read_text()))
+        placeholders = PlaceholderShapes(
+            json.loads(arguments.token_answer.read_text()),
+            json.loads(arguments.placeholder_shapes.read_text()),
+        )
         certificate_directory = arguments.work / "certificates"
         certificate_directory.mkdir()
         authority, tls = certificates(certificate_directory)
@@ -798,6 +872,9 @@ def main():
         usage_work = arguments.work / "usage"
         usage_work.mkdir()
         passed &= run_usage(arguments.agent, recorded, placeholders, tls, authority, usage_work)
+        outside_work = arguments.work / "outside-route"
+        outside_work.mkdir()
+        passed &= run_outside_route(arguments.agent, placeholders, tls, authority, outside_work)
     except Failure as failure:
         print(f"claude-login-compat: {failure}", file=sys.stderr)
         return 2

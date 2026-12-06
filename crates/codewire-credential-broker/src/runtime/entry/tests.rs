@@ -830,6 +830,108 @@ async fn this_environments_placeholder_is_swapped_for_the_leased_credential() {
     assert_eq!(recorded.leases(), 5);
 }
 
+/// Anthropic prefixed placeholders (`sk-ant-oat01-cwp1_…`,
+/// `sk-ant-api03-cwp1_…`) swap on every `api.anthropic.com` path including
+/// `POST /api/event_logging/v2/batch`, foreign prefixed values forward
+/// untouched, near-misses are foreign, and sending an Anthropic-prefixed
+/// placeholder on a non-Anthropic route (Codex, GitHub) fails closed (#5159).
+#[tokio::test]
+async fn prefixed_anthropic_placeholders_swap_on_served_paths_and_refuse_other_routes() {
+    let oauth_ours = format!("sk-ant-oat01-{OURS}");
+    let api_key_ours = format!("sk-ant-api03-{OURS}");
+    let oauth_theirs = format!("sk-ant-oat01-{THEIRS}");
+    let recorded = Recorded {
+        placeholder: Some(OURS),
+        ..Recorded::default()
+    };
+    let broker = recorded.broker();
+
+    // Served paths on api.anthropic.com (including /api/event_logging/v2/batch)
+    // swap both OAuth-prefixed and API-key-prefixed placeholders.
+    for (path, credential) in [
+        (
+            "/v1/messages",
+            ("authorization", format!("Bearer {oauth_ours}")),
+        ),
+        ("/v1/messages", ("x-api-key", api_key_ours.clone())),
+        (
+            "/api/event_logging/v2/batch",
+            ("authorization", format!("Bearer {oauth_ours}")),
+        ),
+        (
+            "/api/event_logging/v2/batch",
+            ("x-api-key", api_key_ours.clone()),
+        ),
+    ] {
+        let mut request = anthropic("api.anthropic.com", std::slice::from_ref(&credential));
+        request.path = path.into();
+        let (status, _, _) = collect(broker.execute_front_door(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{path} {credential:?}");
+        let outbound = recorded.outbound();
+        let sent = outbound.last().unwrap();
+        assert!(
+            sent.2.iter().all(|(_, value)| !value
+                .windows(b"cwp1_".len())
+                .any(|window| window == b"cwp1_")),
+            "the placeholder never leaves"
+        );
+        assert_eq!(header(sent, "x-api-key"), [crate::http_test_support::TOKEN]);
+    }
+    let leases_after_swaps = recorded.leases();
+    assert_eq!(leases_after_swaps, 4);
+
+    // Foreign prefixed placeholder is forwarded untouched (never swapped), and
+    // a near-miss with a trailing character costs no lease and forwards untouched.
+    for (credential, expected_extra_leases) in [
+        (("authorization", format!("Bearer {oauth_theirs}")), 0),
+        (("authorization", format!("Bearer {oauth_ours}x")), 0),
+    ] {
+        let (status, _, _) = collect(
+            broker
+                .execute_front_door(anthropic(
+                    "api.anthropic.com",
+                    std::slice::from_ref(&credential),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{credential:?}");
+        let outbound = recorded.outbound();
+        let sent = outbound.last().unwrap();
+        assert_eq!(header(sent, "authorization"), [credential.1.as_bytes()]);
+        assert!(header(sent, "x-api-key").is_empty());
+        assert_eq!(
+            recorded.leases(),
+            leases_after_swaps + expected_extra_leases
+        );
+    }
+
+    // An Anthropic-prefixed placeholder on a non-Anthropic route (Codex or
+    // GitHub) is refused before any lease and never forwarded.
+    let outbound_before = recorded.outbound().len();
+    let mut codex = cases()[0].request("chatgpt.com");
+    codex.headers.push(v1::CredentialHttpHeader {
+        name: "authorization".into(),
+        value: format!("Bearer {oauth_ours}").into_bytes(),
+    });
+    assert!(matches!(
+        broker.execute_front_door(codex).await,
+        Err(BrokerRequestError::InvalidRequest)
+    ));
+    let mut github = cases()[3].request("api.github.com");
+    github.headers.push(v1::CredentialHttpHeader {
+        name: "authorization".into(),
+        value: format!("Bearer {oauth_ours}").into_bytes(),
+    });
+    assert!(matches!(
+        broker.execute_front_door(github).await,
+        Err(BrokerRequestError::InvalidRequest)
+    ));
+    assert_eq!(recorded.outbound().len(), outbound_before);
+    assert_eq!(recorded.leases(), leases_after_swaps);
+}
+
 /// This environment's placeholder with a lease the authority denies sends
 /// nothing upstream and never forwards the placeholder.
 #[tokio::test]
@@ -2428,7 +2530,7 @@ async fn beside_the_front_door_the_claude_login_carries_the_placeholder() {
         )
         .unwrap();
     let login = &opened.login;
-    assert_eq!(login.access_token(), OURS);
+    assert_eq!(login.access_token(), format!("sk-ant-oat01-{OURS}"));
     assert_eq!(login.subscription_type(), Some("max"));
     assert_eq!(login.rate_limit_tier(), Some("default_claude_max_20x"));
     assert!(login.expires_at_unix_ms() > crate::runtime::current_unix_time_ms().unwrap());

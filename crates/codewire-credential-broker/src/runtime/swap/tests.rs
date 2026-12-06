@@ -287,3 +287,98 @@ fn gemini_query_placeholder_and_conflict_checks_decode_percent_escapes() {
         assert!(!query_has_google_credential_param(ok), "{ok:?}");
     }
 }
+
+/// Anthropic's swap carrier recognises `sk-ant-oat01-cwp1_…`,
+/// `sk-ant-api03-cwp1_…`, and the bare `cwp1_…` form (one-release changeover)
+/// by exact length and charset, never by starts-with, while non-Anthropic
+/// carriers refuse Anthropic-prefixed placeholders (#5159).
+#[test]
+fn anthropic_prefixed_placeholders_follow_exact_shape_and_route_scoping() {
+    let oauth = format!("sk-ant-oat01-{OURS}");
+    let api_key = format!("sk-ant-api03-{OURS}");
+    for prefixed in [&oauth, &api_key] {
+        let basic = STANDARD.encode(format!("user:{prefixed}"));
+        for (name, value) in [
+            ("authorization", prefixed.clone()),
+            ("authorization", format!("Bearer {prefixed}")),
+            ("authorization", format!("bearer {prefixed}")),
+            ("authorization", format!("Token {prefixed}")),
+            ("authorization", format!("Basic {basic}")),
+            ("x-api-key", prefixed.clone()),
+        ] {
+            assert_eq!(
+                placeholder(Presented::of_for(
+                    &headers(&[(name, value.clone())]),
+                    SwapCarrier::Anthropic,
+                ))
+                .as_deref(),
+                Some(OURS),
+                "{name}: {value}"
+            );
+        }
+        // Bare transition form also matches on Anthropic.
+        assert_eq!(
+            placeholder(Presented::of_for(
+                &headers(&[("authorization", format!("Bearer {OURS}"))]),
+                SwapCarrier::Anthropic,
+            ))
+            .as_deref(),
+            Some(OURS)
+        );
+        // Conflict beside another credential header.
+        assert!(matches!(
+            Presented::of_for(
+                &headers(&[
+                    ("authorization", format!("Bearer {prefixed}")),
+                    ("x-api-key", "sk-ant-users-own-key".to_owned()),
+                ]),
+                SwapCarrier::Anthropic,
+            ),
+            Presented::Conflict
+        ));
+        // Disallowed on x-goog-api-key even on Anthropic.
+        assert!(matches!(
+            Presented::of_for(
+                &headers(&[("x-goog-api-key", prefixed.clone())]),
+                SwapCarrier::Anthropic,
+            ),
+            Presented::DisallowedPlaceholder
+        ));
+        // Non-Anthropic carriers refuse Anthropic-prefixed placeholders.
+        for carrier in [
+            SwapCarrier::Standard,
+            SwapCarrier::GeminiApiKey,
+            SwapCarrier::AntigravityBearer,
+        ] {
+            for pairs in [
+                vec![("authorization", format!("Bearer {prefixed}"))],
+                vec![("authorization", format!("Basic {basic}"))],
+                vec![("x-api-key", prefixed.clone())],
+            ] {
+                assert!(
+                    matches!(
+                        Presented::of_for(&headers(&pairs), carrier),
+                        Presented::DisallowedPlaceholder
+                    ),
+                    "{carrier:?} {pairs:?}"
+                );
+            }
+        }
+    }
+    // Near-misses and real keys are foreign, never matched by starts-with.
+    for pairs in [
+        vec![("authorization", format!("Bearer {oauth}x"))],
+        vec![("x-api-key", format!("{api_key}x"))],
+        vec![("authorization", format!("Bearer sk-ant-ort01-{OURS}"))],
+        vec![("authorization", format!("Bearer sk-ant-oat01-{oauth}"))],
+        vec![("x-api-key", format!("sk-ant-api03-{}", "A".repeat(48)))],
+    ] {
+        assert!(
+            matches!(
+                Presented::of_for(&headers(&pairs), SwapCarrier::Anthropic),
+                Presented::Foreign
+            ),
+            "{pairs:?}"
+        );
+    }
+}

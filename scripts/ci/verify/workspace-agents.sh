@@ -133,12 +133,14 @@ PY
 readonly COMPAT="$ROOT/scripts/ci/verify/claude-login-compat.py"
 readonly LOGIN="$ROOT/crates/codewire-daemon/fixtures/agent-formats/claude-code.credentials.json"
 readonly TOKEN_ANSWER="$ROOT/crates/codewire-access/tests/fixtures/claude-oauth-token/refresh-response.json"
+readonly PLACEHOLDER_SHAPES="$ROOT/crates/codewire-access/tests/fixtures/claude-oauth-token/placeholder-shapes.json"
 readonly MOVED='the pinned Claude Code no longer does with its login file what Codewire expects: see crates/codewire-daemon/fixtures/agent-formats/README.md'
 mkdir "$work/claude-login"
 case "$LOOPBACK_ONLY" in
   namespace)
     unshare -rn python3 -I "$COMPAT" --agent "$work/node_modules/.bin/claude" \
-      --login "$LOGIN" --token-answer "$TOKEN_ANSWER" --work "$work/claude-login" || die "$MOVED"
+      --login "$LOGIN" --token-answer "$TOKEN_ANSWER" \
+      --placeholder-shapes "$PLACEHOLDER_SHAPES" --work "$work/claude-login" || die "$MOVED"
     ;;
   container)
     # Files are copied in: a bind mount would name a path on the daemon's
@@ -147,10 +149,12 @@ case "$LOOPBACK_ONLY" in
     cp "$COMPAT" "$work/claude-login/claude-login-compat.py"
     cp "$LOGIN" "$work/claude-login/login.json"
     cp "$TOKEN_ANSWER" "$work/claude-login/token-answer.json"
+    cp "$PLACEHOLDER_SHAPES" "$work/claude-login/placeholder-shapes.json"
     mkdir "$work/claude-login/work" "$work/claude-login/agents"
     login_container="$(docker create --network none --pids-limit 2048 --entrypoint python3 "$job_image" \
       -I /claude-login/claude-login-compat.py --agent /claude-login/agents/node_modules/.bin/claude \
       --login /claude-login/login.json --token-answer /claude-login/token-answer.json \
+      --placeholder-shapes /claude-login/placeholder-shapes.json \
       --work /claude-login/work)" ||
       die 'the container for the Claude Code login check could not be made'
     if ! docker cp -q "$work/claude-login" "$login_container":/claude-login ||

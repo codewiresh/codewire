@@ -248,6 +248,30 @@ fn sanitizing_drops_identifiers_urls_and_secret_shapes() {
     ] {
         assert!(clean.contains(kept), "{kept} missing from {clean}");
     }
+    let oauth_placeholder = format!("sk-ant-oat01-cwp1_{}A", "B".repeat(42));
+    let api_key_placeholder = format!("sk-ant-api03-cwp1_{}A", "C".repeat(42));
+    let custom_placeholder = format!("ft_cwp1_{}A", "D".repeat(42));
+    let placeholder_text = format!(
+        "upstream refused {oauth_placeholder} and {api_key_placeholder} and {custom_placeholder}"
+    );
+    let cleaned_placeholders = sanitize(&placeholder_text);
+    assert!(
+        !cleaned_placeholders.contains("cwp1_"),
+        "{cleaned_placeholders}"
+    );
+    assert!(
+        !cleaned_placeholders.contains("sk-ant-"),
+        "{cleaned_placeholders}"
+    );
+    assert!(
+        !cleaned_placeholders.contains("ft_"),
+        "{cleaned_placeholders}"
+    );
+    assert_eq!(
+        cleaned_placeholders,
+        "upstream refused [redacted] and [redacted] and [redacted]"
+    );
+
     assert!(!clean.contains('\n'));
     let long = sanitize(&"word ".repeat(1000));
     assert!(long.len() <= MAX_REASON_BYTES + '…'.len_utf8());

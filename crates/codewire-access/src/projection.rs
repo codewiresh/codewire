@@ -5,6 +5,7 @@ use thiserror::Error;
 mod bound_credentials;
 pub use bound_credentials::{BoundCredentialEnvEntry, BoundCredentialGitEntry};
 
+use crate::AnthropicPlaceholderPrefix;
 use crate::CredentialAuthKind;
 use crate::CredentialPlaceholder;
 
@@ -1116,8 +1117,12 @@ impl ManagedCredentialClientProjection {
             if self.environment.contains_key(name) {
                 match anthropic {
                     Some(placeholder) => {
-                        self.environment
-                            .insert(name.into(), placeholder.as_str().into());
+                        // Both bearer variables take the OAuth prefix so Claude
+                        // Code does not emit a second header on telemetry (#5159).
+                        self.environment.insert(
+                            name.into(),
+                            placeholder.with_anthropic_prefix(AnthropicPlaceholderPrefix::OAuth),
+                        );
                     }
                     None => {
                         self.environment.remove(name);

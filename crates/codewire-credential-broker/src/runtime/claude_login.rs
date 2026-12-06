@@ -79,7 +79,10 @@ where
             timing::claude_login_refused("scopes_outside_sign_in");
             return Err(BrokerRequestError::Denied);
         }
-        let access_token = match &placeholder {
+        let prefixed_placeholder = placeholder.as_ref().map(|placeholder| {
+            placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
+        });
+        let access_token = match &prefixed_placeholder {
             Some(placeholder) => placeholder.as_str(),
             None => credential.access_token(),
         };

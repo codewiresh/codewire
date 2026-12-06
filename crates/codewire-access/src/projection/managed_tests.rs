@@ -1371,12 +1371,13 @@ fn placeholder() -> CredentialPlaceholder {
 }
 
 /// Intercepted, each Anthropic form drops the managed base URL; the API-key
-/// and subscription-token forms carry the placeholder as their one bearer,
-/// and nothing projects `ANTHROPIC_API_KEY`, which would be a second
-/// credential header.
+/// and subscription-token forms carry the placeholder with its `sk-ant-oat01-`
+/// provider prefix as their one bearer (#5159), and nothing projects
+/// `ANTHROPIC_API_KEY`, which would be a second credential header.
 #[test]
 fn intercepted_anthropic_forms_carry_the_placeholder_and_no_managed_base() {
     let placeholder = placeholder();
+    let expected = placeholder.with_anthropic_prefix(AnthropicPlaceholderPrefix::OAuth);
     let api_key = clients(&["anthropic"]);
     let subscription = api_key.with_anthropic_subscription_token().unwrap();
     let sign_in = api_key.with_anthropic_sign_in().unwrap();
@@ -1401,7 +1402,9 @@ fn intercepted_anthropic_forms_carry_the_placeholder_and_no_managed_base() {
                 .collect();
             assert_eq!(bearers, bearer.into_iter().collect::<Vec<_>>());
             if let Some(name) = bearer {
-                assert_eq!(environment[name], placeholder.as_str());
+                assert_eq!(environment[name], expected);
+                assert!(environment[name].starts_with("sk-ant-oat01-cwp1_"));
+                assert_eq!(environment[name].len(), 61);
             }
         }
     }

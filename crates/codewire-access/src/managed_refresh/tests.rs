@@ -77,7 +77,11 @@ fn the_shared_token_endpoint_fixtures_keep_their_shape() {
         response["access_token"]
             .as_str()
             .unwrap()
-            .starts_with(crate::CREDENTIAL_PLACEHOLDER_TAG)
+            .starts_with(&format!(
+                "{}{}",
+                crate::ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX,
+                crate::CREDENTIAL_PLACEHOLDER_TAG
+            ))
     );
     assert!(
         response["refresh_token"]

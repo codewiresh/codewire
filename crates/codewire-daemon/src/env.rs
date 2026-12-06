@@ -553,7 +553,10 @@ mod tests {
             !on.iter()
                 .any(|entry| entry.starts_with("ANTHROPIC_BASE_URL="))
         );
-        assert!(on.contains(&format!("ANTHROPIC_AUTH_TOKEN={}", placeholder.as_str())));
+        assert!(on.contains(&format!(
+            "ANTHROPIC_AUTH_TOKEN={}",
+            placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
+        )));
         let others = |entries: &[String]| {
             entries
                 .iter()

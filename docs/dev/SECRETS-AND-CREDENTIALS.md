@@ -2827,10 +2827,21 @@ below).
 - **What the guest gets.** With interception on, the Anthropic projection
   carries no `ANTHROPIC_BASE_URL`, so Claude Code talks to the real
   `api.anthropic.com` through the front door. `ANTHROPIC_AUTH_TOKEN` (API key)
-  or `CLAUDE_CODE_OAUTH_TOKEN` (subscription token) carries the placeholder;
-  the sign-in form projects no variable. `ANTHROPIC_API_KEY` is never set,
-  because the swap rule refuses a placeholder sent beside a second credential
-  header. Without interception, the projection is exactly the one above.
+  or `CLAUDE_CODE_OAUTH_TOKEN` (subscription token) carries the placeholder
+  with its `sk-ant-oat01-` provider prefix (`sk-ant-oat01-cwp1_…`, 61
+  characters, #5159); the sign-in form projects no variable and carries
+  `sk-ant-oat01-cwp1_…` in its delivered login and refresh answers.
+  `ANTHROPIC_API_KEY` is never set by Codewire (its shape is
+  `sk-ant-api03-cwp1_…`), because the swap rule refuses a placeholder sent
+  beside a second credential header. The broker recognises Anthropic
+  placeholders by whole-value exact length and charset (`sk-ant-oat01-cwp1_…`
+  or `sk-ant-api03-cwp1_…`, plus bare `cwp1_…` for one release during the
+  changeover from earlier releases), never by "starts with". Because prefixed
+  placeholders carry Anthropic's real token prefix, secret scanners will flag
+  a committed placeholder, GitHub push protection may block a push containing
+  one, and partner scanning may report it to Anthropic; all are harmless,
+  since a placeholder works only through its environment's own front door.
+  Without interception, the projection is exactly the one above.
 - **What Git and `gh` get.** When a boot binds `github.com` and
   `api.github.com`, the GitHub projection sends nothing to the loopback
   ingress, so `git remote -v` prints an HTTPS remote as written. Git prints
@@ -4584,16 +4595,20 @@ admission and the bind accept a Pod, so a live Pod is always on it.
 - **Placeholders, in the local shape.** Each placement carries a
   per-environment placeholder derived as above, under a key the credential
   service holds for that environment (#5017), never stored. The Anthropic
-  forms carry the plain `cwp1_` value, as the local guest's do: an API key's
-  in `ANTHROPIC_AUTH_TOKEN`, a subscription token's in
-  `CLAUDE_CODE_OAUTH_TOKEN`, and a sign-in's in Claude Code's login file.
-  `ANTHROPIC_API_KEY` is never set, because the swap rule refuses a
-  placeholder sent beside a second credential header. Keeping each form's
-  provider prefix (`sk-ant-api03-cwp1_…`, `sk-ant-oat01-cwp1_…`) is #5159,
-  not built. Codex's login keeps its unsigned JWT shape, and GitHub its own
-  grammar (#5149). A placeholder is recognised by its whole value's length and
-  charset, never by a prefix, and one sent outside the route table is
-  refused, never forwarded.
+  placements carry their provider prefix before `cwp1_` (#5159), as the local
+  guest's do: `sk-ant-oat01-cwp1_…` in Claude Code's login file (and token
+  refresh answers), `CLAUDE_CODE_OAUTH_TOKEN`, and `ANTHROPIC_AUTH_TOKEN`, and
+  `sk-ant-api03-cwp1_…` only in `ANTHROPIC_API_KEY`. `ANTHROPIC_API_KEY` is
+  never set by Codewire, because the swap rule refuses a placeholder sent
+  beside a second credential header. Codex's login keeps its unsigned JWT
+  shape, and GitHub its own grammar (#5149). A placeholder is recognised by
+  its whole value's exact length and charset (with a one-release changeover
+  accepting bare `cwp1_…` from earlier releases), never by "starts with", and
+  one sent outside the route table is refused, never forwarded. Accepted
+  scanner costs: secret scanners will flag a committed prefixed placeholder,
+  GitHub push protection may block a push containing one, and partner scanning
+  may report it to Anthropic; all are harmless because the placeholder grants
+  nothing outside its environment's front door.
 - **What the Sandbox projects.** Exactly what a local guest's seed carries:
   the placeholder of the `anthropic` slot, which the API-key and
   subscription-token forms take as a variable. The sign-in form's and
@@ -4746,7 +4761,7 @@ per-client host selection for local and hosted (#5463), orchestration's egress
 service reading each binding's stored decision and asking for leaves through
 the Pod's relay epoch, the Anthropic placeholder in `cw exec` and every PTY as
 in a session (#6179), GitHub interception (#6237, #6245), Gemini and
-Antigravity (#6555), and host-bound secrets (#4003, #6794). Still open: the
+Antigravity (#6555), host-bound secrets (#4003, #6794), and the
 provider-prefix placeholder form (#5159). `cw-egress` keeps each front door's
 session open and reopens it (**The client** above). The journey is
 `agent-hosted` in `docs/journeys/network-and-egress.md`.

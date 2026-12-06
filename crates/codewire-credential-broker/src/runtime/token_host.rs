@@ -4,6 +4,8 @@
 //! user's own requests untouched, and both read a request body, find a
 //! Codewire value in a request and answer in RFC 6749's shape the same way.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use codewire_access::{
     ANTIGRAVITY_MANAGED_REFRESH_TOKEN, CODEX_MANAGED_REFRESH_TOKEN, CREDENTIAL_PLACEHOLDER_TAG,
@@ -235,11 +237,25 @@ pub(super) fn carries_codewire_value(
             Value::Null | Value::Bool(_) | Value::Number(_) => false,
         }
     }
+    fn marked_header(name: &http::HeaderName, value: &[u8]) -> bool {
+        if marked_encoded(value) {
+            return true;
+        }
+        if (*name == header::AUTHORIZATION || *name == header::PROXY_AUTHORIZATION)
+            && let Ok(text) = std::str::from_utf8(value)
+            && let Some((scheme, rest)) = text.split_once(' ')
+            && scheme.eq_ignore_ascii_case("basic")
+            && let Ok(decoded) = STANDARD.decode(rest)
+        {
+            return marked(&decoded);
+        }
+        false
+    }
     !matches!(Presented::of(&request.headers), Presented::Foreign)
         || request
             .headers
-            .values()
-            .any(|value| marked_encoded(value.as_bytes()))
+            .iter()
+            .any(|(name, value)| marked_header(name, value.as_bytes()))
         || marked_encoded(request.path.as_bytes())
         || request
             .query

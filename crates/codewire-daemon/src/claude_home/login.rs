@@ -250,7 +250,9 @@ impl ClaudeLoginWriter {
         }
         self.failing_since = None;
         if self.intercepting
-            && !codewire_access::CredentialPlaceholder::looks_like(login.access_token())
+            && !codewire_access::CredentialPlaceholder::looks_like_anthropic_oauth(
+                login.access_token(),
+            )
         {
             if let Some(config) = open_config(&self.home, false, self.owner)?
                 && remove(&config, |_| true)? == Removal::Removed

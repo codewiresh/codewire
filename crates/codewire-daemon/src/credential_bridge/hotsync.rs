@@ -642,9 +642,13 @@ mod tests {
         );
         let env1 = crate::env::build_process_env(&launch1, &[], "").unwrap();
         assert!(
-            env1.entries
-                .iter()
-                .any(|e| e == &format!("ANTHROPIC_AUTH_TOKEN={}", seed_anthropic.as_str())),
+            env1.entries.iter().any(|e| {
+                e == &format!(
+                    "ANTHROPIC_AUTH_TOKEN={}",
+                    seed_anthropic
+                        .with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
+                )
+            }),
             "local VM session must project ANTHROPIC_AUTH_TOKEN from boot-seed placeholder"
         );
         assert!(

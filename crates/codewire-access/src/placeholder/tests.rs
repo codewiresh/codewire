@@ -264,22 +264,120 @@ fn derivation_matches_a_known_answer() {
 }
 
 /// The Claude Code and Codex compatibility checks make their placeholders up
-/// in the shape these fixtures state for `access_token`
-/// (`scripts/ci/verify/claude-login-compat.py`,
+/// in the shape these fixtures state for `access_token` and per Anthropic
+/// placement (`scripts/ci/verify/claude-login-compat.py`,
 /// `scripts/ci/verify/codex-login-compat.py`), so the fixtures state the
-/// shape minted here.
+/// exact shapes minted here (#5159).
 #[test]
 fn the_token_answer_fixture_states_the_shape_minted_here() {
-    for fixture in [
-        include_str!("../../tests/fixtures/claude-oauth-token/refresh-response.json"),
-        include_str!("../../tests/fixtures/codex-oauth-token/refresh-response.json"),
-    ] {
-        let answer: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        assert_eq!(
-            answer["access_token"],
-            format!(
-                "{CREDENTIAL_PLACEHOLDER_TAG}<{PLACEHOLDER_ENCODED_BYTES} base64url characters>"
-            )
+    let bare =
+        format!("{CREDENTIAL_PLACEHOLDER_TAG}<{PLACEHOLDER_ENCODED_BYTES} base64url characters>");
+    let oauth = format!("{ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX}{bare}");
+    let api_key = format!("{ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX}{bare}");
+
+    let claude: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/claude-oauth-token/refresh-response.json"
+    ))
+    .unwrap();
+    assert_eq!(claude["access_token"], oauth);
+
+    let shapes: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/claude-oauth-token/placeholder-shapes.json"
+    ))
+    .unwrap();
+    assert_eq!(shapes["login_file"], oauth);
+    assert_eq!(shapes["CLAUDE_CODE_OAUTH_TOKEN"], oauth);
+    assert_eq!(shapes["ANTHROPIC_AUTH_TOKEN"], oauth);
+    assert_eq!(shapes["ANTHROPIC_API_KEY"], api_key);
+
+    let codex: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/codex-oauth-token/refresh-response.json"
+    ))
+    .unwrap();
+    assert_eq!(codex["access_token"], bare);
+}
+
+/// Anthropic placeholders keep their form's provider prefix (`sk-ant-oat01-`
+/// or `sk-ant-api03-`), recognised by exact length and charset, never by
+/// "starts with" (#5159). Bare `cwp1_` stays accepted during the one-release
+/// changeover.
+#[test]
+fn anthropic_prefixed_placeholders_require_exact_shape() {
+    let base = derived(7, "anthropic");
+    let raw = base.as_str();
+    let oauth = base.with_anthropic_prefix(AnthropicPlaceholderPrefix::OAuth);
+    let api_key = base.with_anthropic_prefix(AnthropicPlaceholderPrefix::ApiKey);
+
+    assert_eq!(oauth, format!("sk-ant-oat01-{raw}"));
+    assert_eq!(api_key, format!("sk-ant-api03-{raw}"));
+    assert_eq!(oauth.len(), 61);
+    assert_eq!(api_key.len(), 61);
+
+    for accepted in [&oauth, &api_key] {
+        assert!(CredentialPlaceholder::looks_like_anthropic(accepted));
+        assert!(CredentialPlaceholder::looks_like_anthropic_prefixed(
+            accepted
+        ));
+        assert!(
+            CredentialPlaceholder::parse_anthropic(accepted)
+                .unwrap()
+                .ct_eq(&base)
+        );
+        assert!(!CredentialPlaceholder::looks_like(accepted));
+    }
+    // One-release transition accepts bare `cwp1_`, while `looks_like_anthropic_prefixed` does not.
+    assert!(CredentialPlaceholder::looks_like_anthropic(raw));
+    assert!(!CredentialPlaceholder::looks_like_anthropic_prefixed(raw));
+    assert!(
+        CredentialPlaceholder::parse_anthropic(raw)
+            .unwrap()
+            .ct_eq(&base)
+    );
+
+    // Login-file check accepts OAuth prefix and bare transition, never API-key prefix.
+    assert!(CredentialPlaceholder::looks_like_anthropic_oauth(&oauth));
+    assert!(CredentialPlaceholder::looks_like_anthropic_oauth(raw));
+    assert!(!CredentialPlaceholder::looks_like_anthropic_oauth(&api_key));
+
+    let body = &raw[CREDENTIAL_PLACEHOLDER_TAG.len()..];
+    let refused = [
+        String::new(),
+        "sk-ant-oat01-".to_owned(),
+        "sk-ant-api03-".to_owned(),
+        format!("sk-ant-oat01-synthetic-real-token-{}", "A".repeat(43)),
+        format!("sk-ant-api03-synthetic-real-key-{}", "A".repeat(43)),
+        format!("sk-ant-ort01-{raw}"),
+        format!("sk-ant-api01-{raw}"),
+        format!("SK-ANT-OAT01-{raw}"),
+        format!("sk-ant-oat01-sk-ant-oat01-{raw}"),
+        format!("sk-ant-api03-sk-ant-oat01-{raw}"),
+        format!("{oauth}A"),
+        format!("{api_key}A"),
+        oauth[..oauth.len() - 1].to_owned(),
+        api_key[..api_key.len() - 1].to_owned(),
+        format!(" {oauth}"),
+        format!("{oauth}\n"),
+        format!("sk-ant-oat01-cwp1__{body}"),
+        replaced(&oauth, oauth.len() - 1, "B"),
+        replaced(&api_key, api_key.len() - 1, "_"),
+        replaced(&oauth, 20, "+"),
+    ];
+    for value in &refused {
+        assert!(
+            !CredentialPlaceholder::looks_like_anthropic(value),
+            "looks_like_anthropic accepted {value:?}"
+        );
+        assert!(
+            !CredentialPlaceholder::looks_like_anthropic_prefixed(value),
+            "looks_like_anthropic_prefixed accepted {value:?}"
+        );
+        assert!(
+            !CredentialPlaceholder::looks_like_anthropic_oauth(value),
+            "looks_like_anthropic_oauth accepted {value:?}"
+        );
+        assert!(
+            CredentialPlaceholder::parse_anthropic(value).is_err(),
+            "parse_anthropic accepted {value:?}"
         );
     }
 }

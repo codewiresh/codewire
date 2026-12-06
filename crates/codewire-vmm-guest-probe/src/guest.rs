@@ -6663,14 +6663,15 @@ mod tests {
     #[test]
     fn an_intercepted_workload_plan_holds_the_placeholder_and_no_base_url() {
         use codewire_access::{
-            CapabilitySlot, CredentialPlaceholder, EnvironmentId, Interception,
-            ManagedCredentialClients, PLACEHOLDER_KEY_BYTES, PlaceholderKey,
+            AnthropicPlaceholderPrefix, CapabilitySlot, CredentialPlaceholder, EnvironmentId,
+            Interception, ManagedCredentialClients, PLACEHOLDER_KEY_BYTES, PlaceholderKey,
         };
         let placeholder = CredentialPlaceholder::derive(
             &PlaceholderKey::from_slice(&[7; PLACEHOLDER_KEY_BYTES]).unwrap(),
             &EnvironmentId::parse("environment-a").unwrap(),
             &CapabilitySlot::parse("anthropic").unwrap(),
         );
+        let expected = placeholder.with_anthropic_prefix(AnthropicPlaceholderPrefix::OAuth);
         let interception = Interception::new(Some(placeholder.clone()));
         let mut image = test_workspace_plan();
         image
@@ -6697,7 +6698,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 named(&intercepted, variable).as_deref(),
-                Some(placeholder.as_str())
+                Some(expected.as_str())
             );
             for absent in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY"] {
                 assert_eq!(named(&intercepted, absent), None, "{variable}: {absent}");
@@ -6708,10 +6709,7 @@ mod tests {
                 .with_managed_credential_clients(clients)
                 .unwrap();
             assert!(named(&plain, "ANTHROPIC_BASE_URL").is_some());
-            assert_ne!(
-                named(&plain, variable).as_deref(),
-                Some(placeholder.as_str())
-            );
+            assert_ne!(named(&plain, variable).as_deref(), Some(expected.as_str()));
         }
     }
 

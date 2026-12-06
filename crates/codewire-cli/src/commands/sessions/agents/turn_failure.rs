@@ -231,6 +231,10 @@ fn bounded(text: &str) -> String {
 }
 
 fn is_secret(word: &str) -> bool {
+    // Any Codewire placeholder, bare or with a provider/user prefix, is redacted (#5159).
+    if word.contains(codewire_access::CREDENTIAL_PLACEHOLDER_TAG) {
+        return true;
+    }
     if SECRET_PREFIXES
         .iter()
         .any(|prefix| word.len() >= prefix.len() + 6 && word.starts_with(prefix))

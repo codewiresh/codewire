@@ -35,11 +35,19 @@ pub use secret::{ApplicationSecretKey, SecretPlaceholder};
 
 /// The wire form's leading tag.
 pub const CREDENTIAL_PLACEHOLDER_TAG: &str = "cwp1_";
+/// Provider prefix placed before [`CREDENTIAL_PLACEHOLDER_TAG`] for Anthropic
+/// bearer/OAuth placements: Claude Code's login file, `CLAUDE_CODE_OAUTH_TOKEN`
+/// and `ANTHROPIC_AUTH_TOKEN` (#5159).
+pub const ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX: &str = "sk-ant-oat01-";
+/// Provider prefix placed before [`CREDENTIAL_PLACEHOLDER_TAG`] for
+/// `ANTHROPIC_API_KEY` (#5159).
+pub const ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX: &str = "sk-ant-api03-";
 /// The derived value's length before encoding.
 const PLACEHOLDER_BYTES: usize = 32;
 /// The unpadded base64url length of [`PLACEHOLDER_BYTES`].
 const PLACEHOLDER_ENCODED_BYTES: usize = 43;
-/// The wire form's fixed length: the tag and 43 base64url characters.
+/// The canonical unprefixed wire form's fixed length: the tag and 43 base64url
+/// characters.
 pub const CREDENTIAL_PLACEHOLDER_LENGTH: usize =
     CREDENTIAL_PLACEHOLDER_TAG.len() + PLACEHOLDER_ENCODED_BYTES;
 /// The key's length.
@@ -104,6 +112,30 @@ impl PlaceholderKey {
 impl fmt::Debug for PlaceholderKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("PlaceholderKey([REDACTED])")
+    }
+}
+
+/// The provider prefix placed before `cwp1_` for an Anthropic placeholder
+/// (#5159).
+///
+/// The prefix follows where the placeholder is placed:
+/// - [`Self::OAuth`] (`sk-ant-oat01-`) in Claude Code's login file,
+///   `CLAUDE_CODE_OAUTH_TOKEN`, and `ANTHROPIC_AUTH_TOKEN`;
+/// - [`Self::ApiKey`] (`sk-ant-api03-`) only in `ANTHROPIC_API_KEY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnthropicPlaceholderPrefix {
+    /// `sk-ant-oat01-`
+    OAuth,
+    /// `sk-ant-api03-`
+    ApiKey,
+}
+
+impl AnthropicPlaceholderPrefix {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OAuth => ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX,
+            Self::ApiKey => ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX,
+        }
     }
 }
 
@@ -180,10 +212,57 @@ impl CredentialPlaceholder {
         &self.0
     }
 
+    /// This placeholder formatted with an Anthropic provider prefix
+    /// (`sk-ant-oat01-cwp1_…` or `sk-ant-api03-cwp1_…`, #5159).
+    pub fn with_anthropic_prefix(&self, prefix: AnthropicPlaceholderPrefix) -> String {
+        format!("{}{}", prefix.as_str(), self.0)
+    }
+
+    /// Parse an Anthropic placeholder by whole-value exact length and charset:
+    /// `sk-ant-oat01-` or `sk-ant-api03-` followed by the canonical `cwp1_`
+    /// wire form (#5159), or the bare `cwp1_` form during the one-release
+    /// changeover from releases that shipped bare `cwp1_` placeholders.
+    pub fn parse_anthropic(value: &str) -> Result<Self, AccessError> {
+        Self::parse(strip_anthropic_prefix(value))
+    }
+
+    /// Whether `value` has the exact shape [`Self::parse_anthropic`] accepts,
+    /// without decoding.
+    pub fn looks_like_anthropic(value: &str) -> bool {
+        Self::looks_like(strip_anthropic_prefix(value))
+    }
+
+    /// Whether `value` carries an Anthropic provider prefix (`sk-ant-oat01-`
+    /// or `sk-ant-api03-`) followed by the exact canonical `cwp1_` wire form.
+    pub fn looks_like_anthropic_prefixed(value: &str) -> bool {
+        value
+            .strip_prefix(ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX)
+            .or_else(|| value.strip_prefix(ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX))
+            .is_some_and(Self::looks_like)
+    }
+
+    /// Whether `value` has the exact shape of a Claude Code login-file
+    /// placeholder (`sk-ant-oat01-cwp1_…`, #5159), or the bare `cwp1_` form
+    /// during the one-release changeover. Never matches `sk-ant-api03-` or a
+    /// real Claude token.
+    pub fn looks_like_anthropic_oauth(value: &str) -> bool {
+        let rest = value
+            .strip_prefix(ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX)
+            .unwrap_or(value);
+        Self::looks_like(rest)
+    }
+
     /// Equality in time that does not depend on where two values differ.
     pub fn ct_eq(&self, other: &Self) -> bool {
         self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
     }
+}
+
+fn strip_anthropic_prefix(value: &str) -> &str {
+    value
+        .strip_prefix(ANTHROPIC_OAUTH_PLACEHOLDER_PREFIX)
+        .or_else(|| value.strip_prefix(ANTHROPIC_API_KEY_PLACEHOLDER_PREFIX))
+        .unwrap_or(value)
 }
 
 impl fmt::Debug for CredentialPlaceholder {
