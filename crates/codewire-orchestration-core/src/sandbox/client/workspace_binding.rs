@@ -341,6 +341,7 @@ pub(super) async fn replace_dynamic(
         obj.metadata.resource_version = existing.metadata.resource_version.clone();
         if is_service {
             preserve_service_allocated_fields(&mut obj, &existing);
+            preserve_direct_udp_service_port(&mut obj, &existing);
         }
         match api.replace(name, &PostParams::default(), &obj).await {
             Ok(_) => return Ok(()),
@@ -354,6 +355,53 @@ pub(super) async fn replace_dynamic(
         }
     }
     anyhow::bail!("update {name}: too many conflicts")
+}
+
+/// Preserves an existing direct-UDP LoadBalancer Service's allocated UDP port
+/// when a conflict update targets the same Cilium LB-IPAM VIP, so a retry or
+/// concurrent create with a different `WarmPoolCache` port never churns a live
+/// port out from under a bound workspace (#6925).
+fn preserve_direct_udp_service_port(obj: &mut DynamicObject, existing: &DynamicObject) {
+    let is_direct_udp = |service: &DynamicObject| {
+        service
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get("codewire.sh/runtime-network"))
+            .map(String::as_str)
+            == Some("direct-udp")
+    };
+    if !is_direct_udp(obj) || !is_direct_udp(existing) {
+        return;
+    }
+    let Some(existing_port) = direct_udp_service_port(existing) else {
+        return;
+    };
+    let Some(desired_ip) = obj
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get("lbipam.cilium.io/ips"))
+        .and_then(|raw| raw.split(',').map(str::trim).find(|ip| !ip.is_empty()))
+    else {
+        return;
+    };
+    if !direct_udp_service_ip_matches(existing, desired_ip) {
+        return;
+    }
+    if let Some(ports) = obj
+        .data
+        .pointer_mut("/spec/ports")
+        .and_then(Value::as_array_mut)
+        && let Some(port_entry) = ports.iter_mut().find(|port| {
+            port["protocol"].as_str() == Some("UDP")
+                && port["targetPort"].as_i64()
+                    == Some(i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT))
+        })
+        && let Some(port_obj) = port_entry.as_object_mut()
+    {
+        port_obj.insert("port".to_owned(), Value::from(existing_port));
+    }
 }
 
 impl SandboxClient {

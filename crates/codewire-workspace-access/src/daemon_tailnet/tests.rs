@@ -1587,35 +1587,20 @@ async fn refreshed_grant_direct_udp_endpoints_republish_on_live_tailnet() {
     assert!(published_rx.recv().await.unwrap().is_empty());
 
     let initial = grant("peer-token-0", 600, 1);
-    let now = SystemTime::now();
-    let now_seconds = i64::try_from(now.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
-    let updated = WorkspaceAccessGrant::validate(
-        &AccessFields {
-            peer_token: "peer-token-1",
-            peer_token_expires_at: now_seconds + 600,
-            operation_generation: 1,
-            coordinator_url: "https://coordinator.codewire.test",
-            direct_udp_endpoints: &["203.0.113.36:46464".to_owned()],
-            peer_relay_endpoints: &[],
-            app_ports: &[],
-            mesh: None,
-            identity_files: None,
-            tailscale: None,
-        },
-        now,
-    )
-    .unwrap();
-    let (grant_tx, grant_rx) = watch::channel(initial);
+    let updated = grant_with_direct_udp("peer-token-1", 600, 1, &["203.0.113.36:46464"]);
+    let plane = ScriptedRefreshPlane::new(vec![Ok(updated)]);
+    let grants = AccessGrants::new(plane, initial);
     let (stop_tx, stop_rx) = watch::channel(false);
     let sync = tokio::spawn(sync_direct_udp_endpoints(
         handle.clone(),
-        grant_rx,
+        Arc::clone(&grants),
         Vec::new(),
         true,
+        &[],
         stop_rx,
     ));
 
-    grant_tx.send_replace(updated);
+    grants.refresh().await.unwrap();
     let expected = vec![AddrPort("203.0.113.36:46464".parse().unwrap())];
     let seen = tokio::time::timeout(HANG_GUARD, published_rx.recv())
         .await
@@ -1628,4 +1613,276 @@ async fn refreshed_grant_direct_udp_endpoints_republish_on_live_tailnet() {
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(HANG_GUARD, sync).await;
     conn.close();
+}
+
+fn grant_with_direct_udp(
+    token: &str,
+    lifetime_seconds: i64,
+    generation: i64,
+    endpoints: &[&str],
+) -> WorkspaceAccessGrant {
+    let now = SystemTime::now();
+    let now_seconds = i64::try_from(now.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
+    let direct: Vec<String> = endpoints.iter().map(|ep| (*ep).to_owned()).collect();
+    WorkspaceAccessGrant::validate(
+        &AccessFields {
+            peer_token: token,
+            peer_token_expires_at: now_seconds + lifetime_seconds,
+            operation_generation: generation,
+            coordinator_url: "https://coordinator.codewire.test",
+            direct_udp_endpoints: &direct,
+            peer_relay_endpoints: &[],
+            app_ports: &[],
+            mesh: None,
+            identity_files: None,
+            tailscale: None,
+        },
+        now,
+    )
+    .unwrap()
+}
+
+struct ScriptedRefreshPlane {
+    responses:
+        StdMutex<std::collections::VecDeque<Result<WorkspaceAccessGrant, ControlPlaneError>>>,
+    refreshes: AtomicUsize,
+}
+
+impl ScriptedRefreshPlane {
+    fn new(responses: Vec<Result<WorkspaceAccessGrant, ControlPlaneError>>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: StdMutex::new(responses.into()),
+            refreshes: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl AccessControlPlane for ScriptedRefreshPlane {
+    async fn record_host_key(&self, _public_key_openssh: &str) -> Result<(), ControlPlaneError> {
+        Ok(())
+    }
+
+    async fn refresh_access(&self) -> Result<WorkspaceAccessGrant, ControlPlaneError> {
+        let count = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(grant(&format!("peer-token-extra-{count}"), 600, 1)))
+    }
+
+    async fn allocate_peer_relay(
+        &self,
+        _disco_keys: [String; 2],
+        _relay_generation: u32,
+    ) -> Result<PeerRelayAllocation, ControlPlaneError> {
+        Err(ControlPlaneError::Retryable)
+    }
+}
+
+struct LiveTailnetEndpointHarness {
+    conn: Conn,
+    handle: direct_udp::Handle,
+    published_rx: mpsc::UnboundedReceiver<Vec<codewire_tailnet::node::AddrPort>>,
+    _out_rx: mpsc::UnboundedReceiver<codewire_tailnet::conn::WgDatagram>,
+    _in_tx: mpsc::UnboundedSender<codewire_tailnet::conn::WgDatagram>,
+}
+
+async fn live_tailnet_endpoint_harness() -> LiveTailnetEndpointHarness {
+    use codewire_tailnet::conn::Transport;
+
+    let secret = StaticSecret::random_from_rng(OsRng);
+    let node_key = NodePublic::from_raw(PublicKey::from(&secret).to_bytes());
+    let disco = DiscoPrivate::generate(&mut OsRng);
+    let (to_transport, out_rx) = mpsc::unbounded_channel();
+    let (in_tx, from_transport) = mpsc::unbounded_channel();
+    let fallback = Transport {
+        to_transport,
+        from_transport,
+        peer_updates: None,
+        path_probe: None,
+        local_endpoint_updates: None,
+    };
+    let (transport, handle) = direct_udp::wrap_transport(
+        fallback,
+        direct_udp::Options::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Vec::new(),
+            node_key,
+            disco.clone(),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut options = Options::new(ENVIRONMENT);
+    options.private_key = Some(secret);
+    options.disco_private = Some(disco);
+    let conn = Conn::new(options, transport).unwrap();
+    let (published_tx, mut published_rx) = mpsc::unbounded_channel();
+    conn.set_node_callback(move |node| {
+        let _ = published_tx.send(node.endpoints.clone());
+    });
+    assert!(published_rx.recv().await.unwrap().is_empty());
+    LiveTailnetEndpointHarness {
+        conn,
+        handle,
+        published_rx,
+        _out_rx: out_rx,
+        _in_tx: in_tx,
+    }
+}
+
+#[tokio::test]
+async fn empty_initial_direct_udp_endpoints_refresh_within_bound_and_republish() {
+    use codewire_tailnet::node::AddrPort;
+
+    static FAST_RETRY: [Duration; 4] = [
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+    ];
+
+    let mut harness = live_tailnet_endpoint_harness().await;
+    let initial = grant("peer-token-0", 600, 1);
+    let plane = ScriptedRefreshPlane::new(vec![
+        Err(ControlPlaneError::Retryable),
+        Ok(grant("peer-token-1", 600, 1)),
+        Ok(grant_with_direct_udp(
+            "peer-token-2",
+            600,
+            1,
+            &["203.0.113.36:46464"],
+        )),
+    ]);
+    let grants = AccessGrants::new(Arc::clone(&plane) as Arc<dyn AccessControlPlane>, initial);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sync = tokio::spawn(sync_direct_udp_endpoints(
+        harness.handle.clone(),
+        grants,
+        Vec::new(),
+        true,
+        &FAST_RETRY,
+        stop_rx,
+    ));
+
+    let expected = vec![AddrPort("203.0.113.36:46464".parse().unwrap())];
+    let seen = tokio::time::timeout(Duration::from_secs(2), harness.published_rx.recv())
+        .await
+        .expect("empty initial endpoints must refresh early and publish without waiting 5m")
+        .expect("node callback open");
+    assert_eq!(seen, expected);
+    assert_eq!(harness.handle.advertised_endpoints(), expected);
+    assert_eq!(harness.conn.node().endpoints, expected);
+
+    // Once endpoints are populated, no further early refreshes occur.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(plane.refreshes.load(Ordering::SeqCst), 3);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(HANG_GUARD, sync).await;
+    harness.conn.close();
+}
+
+#[tokio::test]
+async fn empty_direct_udp_endpoints_refresh_stops_at_bound_when_unprovisioned() {
+    static FAST_RETRY: [Duration; 3] = [
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+    ];
+
+    let harness = live_tailnet_endpoint_harness().await;
+    let plane = ScriptedRefreshPlane::new(Vec::new());
+    let grants = AccessGrants::new(
+        Arc::clone(&plane) as Arc<dyn AccessControlPlane>,
+        grant("peer-token-0", 600, 1),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sync = tokio::spawn(sync_direct_udp_endpoints(
+        harness.handle.clone(),
+        grants,
+        Vec::new(),
+        true,
+        &FAST_RETRY,
+        stop_rx,
+    ));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        plane.refreshes.load(Ordering::SeqCst),
+        FAST_RETRY.len(),
+        "empty-endpoint refresh must stop after the bounded schedule"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(HANG_GUARD, sync).await;
+    harness.conn.close();
+}
+
+#[tokio::test]
+async fn empty_direct_udp_endpoints_refresh_stops_on_refusal() {
+    static FAST_RETRY: [Duration; 3] = [
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+        Duration::from_millis(5),
+    ];
+
+    let harness = live_tailnet_endpoint_harness().await;
+    let plane = ScriptedRefreshPlane::new(vec![Err(ControlPlaneError::Refused)]);
+    let grants = AccessGrants::new(
+        Arc::clone(&plane) as Arc<dyn AccessControlPlane>,
+        grant("peer-token-0", 600, 1),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sync = tokio::spawn(sync_direct_udp_endpoints(
+        harness.handle.clone(),
+        grants,
+        Vec::new(),
+        true,
+        &FAST_RETRY,
+        stop_rx,
+    ));
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        plane.refreshes.load(Ordering::SeqCst),
+        1,
+        "permanent refusal must stop empty-endpoint refresh immediately"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(HANG_GUARD, sync).await;
+    harness.conn.close();
+}
+
+#[tokio::test]
+async fn empty_direct_udp_endpoints_without_schedule_makes_zero_refreshes() {
+    let harness = live_tailnet_endpoint_harness().await;
+    let plane = ScriptedRefreshPlane::new(Vec::new());
+    let grants = AccessGrants::new(
+        Arc::clone(&plane) as Arc<dyn AccessControlPlane>,
+        grant("peer-token-0", 600, 1),
+    );
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let sync = tokio::spawn(sync_direct_udp_endpoints(
+        harness.handle.clone(),
+        grants,
+        Vec::new(),
+        true,
+        &[],
+        stop_rx,
+    ));
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        plane.refreshes.load(Ordering::SeqCst),
+        0,
+        "broker-only profiles without inherited UDP socket must not issue extra refreshes"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(HANG_GUARD, sync).await;
+    harness.conn.close();
 }

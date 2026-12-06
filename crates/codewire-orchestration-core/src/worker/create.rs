@@ -1524,36 +1524,18 @@ async fn run_environment_create(
                     }
                 };
                 let placement = Placement::new(&backend.namespace);
-                if create_retry_recovery_required(&env.state)
-                    && let Err(e) = replace_terminal_workspace_pod(
-                        ctx,
-                        &env,
-                        authority,
-                        env_id,
-                        &env.isolation_tier,
-                        runtime,
-                        &placement,
-                    )
-                    .await
-                {
-                    emit_authoritative_environment_log_for_states(
-                        authority,
-                        CREATE_MUTATION_STATES,
-                        "wait_for_ready",
-                        "failed",
-                        &format!("{e:#}"),
-                        duration_meta(started),
-                    )
-                    .await?;
-                    record_error(
-                        &svc,
-                        authority,
-                        env_id,
-                        &format!("replace terminal workspace Pod: {e:#}"),
-                    )
-                    .await?;
-                    return Err(e);
-                }
+                warm_bridge::prepare_wait_for_ready(
+                    ctx,
+                    &svc,
+                    &env,
+                    authority,
+                    env_id,
+                    runtime,
+                    &placement,
+                    started,
+                    fresh_warm_bind.is_some(),
+                )
+                .await?;
                 if let Err(e) = wait_with_early_bind(
                     ctx,
                     &env,
@@ -2994,37 +2976,9 @@ async fn ensure_access_stack_for_environment(
     authority: &ActivityAuthority,
     states: &[&str],
 ) -> anyhow::Result<()> {
-    let (image_ref, template_base) = load_environment_template_config(&ctx.pool, env).await?;
-    let intent = environment_rendering_intent(
-        &image_ref,
-        &template_base,
-        env,
-        authority.operation_generation(),
-    )?;
-    let runtime = ctx.require_runtime()?;
-    runtime.check_rendering(&intent)?;
-    runtime
-        .check_runtime_profile(&intent)
-        .map_err(|e| anyhow::anyhow!("runtime profile: {e}"))?;
-    let placement = Placement::new(namespace);
-    run_template_mutation(
-        authority,
-        &intent,
-        states,
-        runtime.ensure_access(&placement, &intent),
-    )
-    .await?;
-    authority
-        .run_while_authoritative_for_states(
-            states,
-            front_door_hosts::wait_access_ready(
-                ctx,
-                &placement,
-                env_id,
-                ready_timeout_for_environment(&ctx.sandbox_cfg, env),
-                &RecordedHostKeys(&ctx.pool),
-            ),
-        )
+    warm_bridge::ensure_access_objects_for_environment(ctx, env, namespace, authority, states)
+        .await?;
+    warm_bridge::wait_access_ready_for_environment(ctx, env, env_id, namespace, authority, states)
         .await
 }
 
@@ -3447,6 +3401,18 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
     .await?;
     guard.commit().await?;
 
+    // Ensure access objects (including `cw-udp-<env>`) exist before
+    // `wait_with_early_bind` or `bind_workspace_runtime` can wake
+    // `BindWorkspace` (#6925).
+    warm_bridge::ensure_access_objects_for_intent(
+        runtime,
+        &claim.placement,
+        &intent,
+        authority,
+        states,
+    )
+    .await?;
+
     // Design §10: Claim Ready with converged labels, then the binding, then
     // the gateway. An identity-free daemon listens only once bound and the
     // gateway reaches it only after that, so the gateway wait comes last.
@@ -3495,7 +3461,7 @@ pub(super) async fn reconcile_runtime_identity_for_pod(
     // Create's `access_ready` stage (A0a) is the CreateClaim wait, which the
     // early bind lets finish while Docker starts; here SSH access is
     // normally ready already.
-    ensure_access_stack_for_environment(
+    warm_bridge::wait_access_ready_for_environment(
         ctx,
         env,
         &env.id,

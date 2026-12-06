@@ -152,7 +152,7 @@ pub async fn try_direct_warm_create(
                 patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await
             }
         };
-        let access_fut = runtime.ensure_access_for_create(&placement, intent);
+        let access_fut = ensure_direct_slot_access(runtime, &placement, intent, leased.resumed);
         tokio::try_join!(patch_fut, access_fut)?;
         Ok(())
     })
@@ -177,6 +177,7 @@ struct LeasedDirectSlot {
     org_id: String,
     initial_bootstrap: CapturedBootstrap,
     already_stamped: bool,
+    resumed: bool,
 }
 
 async fn lease_or_resume_direct_slot(
@@ -237,6 +238,7 @@ async fn lease_or_resume_direct_slot(
             org_id: current_env.org_id,
             initial_bootstrap,
             already_stamped,
+            resumed: true,
         }));
     }
 
@@ -328,6 +330,7 @@ async fn lease_or_resume_direct_slot(
         org_id: current_env.org_id,
         initial_bootstrap,
         already_stamped: false,
+        resumed: false,
     }))
 }
 
@@ -623,7 +626,75 @@ async fn patch_direct_pod_identity(
     Ok(())
 }
 
+/// Ensures the access stack for a direct warm-Pod slot: freshly leased slots
+/// use the 1-RTT `ensure_access_for_create` cache path, while resumed slots
+/// use `ensure_access` so an already-created `cw-udp-<env>` Service keeps its
+/// allocated UDP port rather than pulling a different cached port (#6925).
+async fn ensure_direct_slot_access(
+    runtime: &dyn crate::runtime::RuntimeAccess,
+    placement: &Placement,
+    intent: &RenderingIntent,
+    resumed: bool,
+) -> anyhow::Result<()> {
+    if resumed {
+        runtime.ensure_access(placement, intent).await
+    } else {
+        runtime.ensure_access_for_create(placement, intent).await
+    }
+}
+
 /// Helper to detect authority loss when callers inspect direct warm-create errors.
 pub(crate) fn direct_create_authority_lost(error: &anyhow::Error) -> bool {
     is_authority_lost(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::fake::FakeRuntimeDriver;
+
+    #[tokio::test]
+    async fn resumed_direct_slot_uses_ensure_access_to_preserve_existing_direct_udp_port() {
+        use crate::runtime::{Isolation, RenderingIdentity, WorkspaceShape};
+
+        let runtime = FakeRuntimeDriver::default();
+        *runtime.ensure_access_ok.lock().unwrap() = true;
+        let placement = Placement::new("dev-sandboxes");
+        let intent = RenderingIntent {
+            image: "registry.example/workspace:v1".into(),
+            template_base: String::new(),
+            isolation: Isolation::Standard,
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            systemd_opted_in: false,
+            shape: WorkspaceShape {
+                cpu_millicores: 2000,
+                memory_mib: 4096,
+                disk_gib: 20,
+            },
+            identity: RenderingIdentity {
+                environment_id: "1d214e0a-9808-49f9-9a69-9615faf820f7".into(),
+                organization_id: "org-1".into(),
+                operation_generation: 1,
+                projection_selection_sha256: None,
+                earlier_projection_selection_sha256: Vec::new(),
+                managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+                source_snapshot_id: None,
+                confidential_storage_manifest_uri: String::new(),
+            },
+        };
+
+        ensure_direct_slot_access(&runtime, &placement, &intent, false)
+            .await
+            .unwrap();
+        ensure_direct_slot_access(&runtime, &placement, &intent, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *runtime.ensure_access_calls.lock().unwrap(),
+            vec!["ensure_access_for_create", "ensure_access"]
+        );
+    }
 }

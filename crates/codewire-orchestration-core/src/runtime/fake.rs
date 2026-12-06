@@ -88,6 +88,11 @@ pub struct FakeRuntimeDriver {
     pub reapplied: Mutex<Vec<String>>,
     /// Environments whose re-apply fails.
     pub reapply_fails: Mutex<Vec<String>>,
+    /// When true, `ensure_access` and `ensure_access_for_create` succeed and
+    /// record their method name in `ensure_access_calls`.
+    pub ensure_access_ok: Mutex<bool>,
+    /// Recorded calls to `ensure_access` / `ensure_access_for_create`, in order.
+    pub ensure_access_calls: Mutex<Vec<&'static str>>,
     /// Environments whose re-apply never answers.
     pub reapply_hangs: Mutex<Vec<String>>,
     /// What a read of a `standard` member's runtime log returns.
@@ -917,9 +922,33 @@ impl RuntimeAccess for FakeRuntimeDriver {
 
     async fn ensure_access(
         &self,
-        _placement: &Placement,
+        placement: &Placement,
         _intent: &RenderingIntent,
     ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.ensure_access_calls
+            .lock()
+            .unwrap()
+            .push("ensure_access");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn ensure_access_for_create(
+        &self,
+        placement: &Placement,
+        _intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.ensure_access_calls
+            .lock()
+            .unwrap()
+            .push("ensure_access_for_create");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 

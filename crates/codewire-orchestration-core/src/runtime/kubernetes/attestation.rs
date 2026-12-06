@@ -5,6 +5,7 @@
 //! decides.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, Pod, Service};
 use k8s_openapi::api::networking::v1::{NetworkPolicy, NetworkPolicySpec};
@@ -126,6 +127,10 @@ pub(super) async fn transport_zone(
         .map(str::to_owned))
 }
 
+/// Short delay before retrying a single transient Kubernetes API error when
+/// reading the environment's direct-UDP LoadBalancer Service (#6925).
+const DIRECT_UDP_SERVICE_GET_RETRY_DELAY: Duration = Duration::from_millis(50);
+
 /// The environment's direct-UDP endpoints: its own LoadBalancer Service's
 /// address and port. Empty when none is provisioned or it has no address.
 pub(super) async fn direct_udp_endpoints(
@@ -135,10 +140,27 @@ pub(super) async fn direct_udp_endpoints(
 ) -> Vec<String> {
     let services: Api<Service> = Api::namespaced(client.clone(), namespace);
     let name = crate::sandbox::template::direct_udp_service_name(environment_id);
-    let Ok(Some(service)) = services.get_opt(&name).await else {
-        return Vec::new();
-    };
-    direct_udp_endpoints_from_service(&service)
+    match services.get_opt(&name).await {
+        Ok(Some(service)) => direct_udp_endpoints_from_service(&service),
+        Ok(None) => Vec::new(),
+        Err(first_error) => {
+            tokio::time::sleep(DIRECT_UDP_SERVICE_GET_RETRY_DELAY).await;
+            match services.get_opt(&name).await {
+                Ok(Some(service)) => direct_udp_endpoints_from_service(&service),
+                Ok(None) => Vec::new(),
+                Err(second_error) => {
+                    tracing::warn!(
+                        service = %name,
+                        namespace,
+                        first_error = %first_error,
+                        error = %second_error,
+                        "failed to read direct-UDP LoadBalancer Service for access grant"
+                    );
+                    Vec::new()
+                }
+            }
+        }
+    }
 }
 
 /// Extracts the direct-UDP `ip:port` endpoint from a LoadBalancer Service.
@@ -307,5 +329,89 @@ mod tests {
         }))
         .expect("service");
         assert!(direct_udp_endpoints_from_service(&missing_ip).is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_udp_endpoints_retries_once_on_transient_k8s_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, Response, StatusCode};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let router = Router::new().fallback(move |_request: Request<Body>| {
+            let attempts = Arc::clone(&attempts_srv);
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = if attempt == 0 {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"kind": "Status", "status": "Failure", "reason": "ServiceUnavailable", "code": 503}),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "Service",
+                            "metadata": {
+                                "name": "cw-udp-env-1",
+                                "namespace": "dev-sandboxes",
+                                "annotations": {
+                                    "lbipam.cilium.io/ips": "203.0.113.36"
+                                }
+                            },
+                            "spec": {
+                                "type": "LoadBalancer",
+                                "ports": [{"name": "tailnet-udp", "protocol": "UDP", "port": 56260, "targetPort": 31000}]
+                            }
+                        }),
+                    )
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+        let client = kube::Client::new(router, "dev-sandboxes");
+        let endpoints = direct_udp_endpoints(&client, "dev-sandboxes", "env-1").await;
+        assert_eq!(endpoints, vec!["203.0.113.36:56260"]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn direct_udp_endpoints_does_not_retry_when_service_is_absent() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{Request, Response, StatusCode};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let router = Router::new().fallback(move |_request: Request<Body>| {
+            let attempts = Arc::clone(&attempts_srv);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404})
+                            .to_string(),
+                    ))
+                    .unwrap()
+            }
+        });
+        let client = kube::Client::new(router, "dev-sandboxes");
+        let endpoints = direct_udp_endpoints(&client, "dev-sandboxes", "env-absent").await;
+        assert!(endpoints.is_empty());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

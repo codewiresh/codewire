@@ -1208,6 +1208,198 @@ async fn ensure_access_stack_creates_first_and_updates_on_conflict() {
 }
 
 #[tokio::test]
+async fn ensure_access_stack_preserves_existing_direct_udp_port_on_conflict() {
+    let existing_service_name = crate::sandbox::template::direct_udp_service_name("env-test");
+    let existing_service_name_srv = existing_service_name.clone();
+    let updated_ports = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let updated_ports_srv = Arc::clone(&updated_ports);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let existing_service_name = existing_service_name_srv.clone();
+        let updated_ports = Arc::clone(&updated_ports_srv);
+        async move {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let body_bytes = to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let (status, body) = match method {
+                Method::POST => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let name = parsed["metadata"]["name"].as_str().unwrap_or("");
+                    if name == existing_service_name {
+                        (
+                            StatusCode::CONFLICT,
+                            json!({"kind": "Status", "status": "Failure", "reason": "AlreadyExists", "code": 409}),
+                        )
+                    } else {
+                        (StatusCode::CREATED, parsed)
+                    }
+                }
+                Method::GET if path.ends_with(&format!("/services/{existing_service_name}")) => (
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {
+                            "name": existing_service_name,
+                            "namespace": NS,
+                            "resourceVersion": "9",
+                            "labels": {
+                                "codewire.sh/runtime-network": "direct-udp"
+                            },
+                            "annotations": {
+                                "lbipam.cilium.io/ips": "203.0.113.36"
+                            }
+                        },
+                        "spec": {
+                            "type": "LoadBalancer",
+                            "clusterIP": "10.96.0.42",
+                            "ports": [{
+                                "name": "tailnet-udp",
+                                "protocol": "UDP",
+                                "port": 41700,
+                                "targetPort": i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT)
+                            }]
+                        }
+                    }),
+                ),
+                Method::PUT if path.ends_with(&format!("/services/{existing_service_name}")) => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    if let Some(port) = parsed.pointer("/spec/ports/0/port").and_then(Value::as_i64)
+                    {
+                        updated_ports.lock().unwrap().push(port);
+                    }
+                    (StatusCode::OK, parsed)
+                }
+                _ => (StatusCode::OK, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let template_opts = crate::sandbox::template::TemplateOpts {
+        environment_id: "env-test".into(),
+        organization_id: "org-test".into(),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.36".into(),
+        // Simulate a retry or concurrent create whose WarmPoolCache chose a different port.
+        direct_udp_lb_port: 52888,
+        direct_udp_lb_class: "io.cilium/l2-announcer".into(),
+        direct_udp_lb_sharing_key: "codewire-direct-udp".into(),
+        ..Default::default()
+    };
+
+    sandboxes.ensure_access_stack(&template_opts).await.unwrap();
+    assert_eq!(
+        *updated_ports.lock().unwrap(),
+        vec![41700],
+        "conflict update on an existing direct-UDP Service must keep its already-allocated port"
+    );
+}
+
+#[tokio::test]
+async fn ensure_access_stack_updates_direct_udp_port_when_lb_ip_changes() {
+    let existing_service_name = crate::sandbox::template::direct_udp_service_name("env-test");
+    let existing_service_name_srv = existing_service_name.clone();
+    let updated_ports = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let updated_ports_srv = Arc::clone(&updated_ports);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let existing_service_name = existing_service_name_srv.clone();
+        let updated_ports = Arc::clone(&updated_ports_srv);
+        async move {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let body_bytes = to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let (status, body) = match method {
+                Method::POST => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    if parsed["metadata"]["name"].as_str() == Some(existing_service_name.as_str()) {
+                        (
+                            StatusCode::CONFLICT,
+                            json!({"kind": "Status", "status": "Failure", "reason": "AlreadyExists", "code": 409}),
+                        )
+                    } else {
+                        (StatusCode::CREATED, parsed)
+                    }
+                }
+                Method::GET if path.ends_with(&format!("/services/{existing_service_name}")) => (
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "v1",
+                        "kind": "Service",
+                        "metadata": {
+                            "name": existing_service_name,
+                            "namespace": NS,
+                            "resourceVersion": "9",
+                            "labels": {
+                                "codewire.sh/runtime-network": "direct-udp"
+                            },
+                            "annotations": {
+                                "lbipam.cilium.io/ips": "203.0.113.36"
+                            }
+                        },
+                        "spec": {
+                            "type": "LoadBalancer",
+                            "clusterIP": "10.96.0.42",
+                            "ports": [{
+                                "name": "tailnet-udp",
+                                "protocol": "UDP",
+                                "port": 41700,
+                                "targetPort": i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT)
+                            }]
+                        }
+                    }),
+                ),
+                Method::PUT if path.ends_with(&format!("/services/{existing_service_name}")) => {
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
+                    if let Some(port) = parsed.pointer("/spec/ports/0/port").and_then(Value::as_i64)
+                    {
+                        updated_ports.lock().unwrap().push(port);
+                    }
+                    (StatusCode::OK, parsed)
+                }
+                _ => (StatusCode::OK, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let template_opts = crate::sandbox::template::TemplateOpts {
+        environment_id: "env-test".into(),
+        organization_id: "org-test".into(),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.99".into(),
+        direct_udp_lb_port: 52888,
+        direct_udp_lb_class: "io.cilium/l2-announcer".into(),
+        direct_udp_lb_sharing_key: "codewire-direct-udp".into(),
+        ..Default::default()
+    };
+
+    sandboxes.ensure_access_stack(&template_opts).await.unwrap();
+    assert_eq!(
+        *updated_ports.lock().unwrap(),
+        vec![52888],
+        "when the configured LoadBalancer IP changes, the newly rendered port must be applied"
+    );
+}
+
+#[tokio::test]
 async fn wait_for_claim_runtime_identity_reads_chain_in_one_parallel_rtt() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -80,6 +80,18 @@ const PEER_RELAY_CALLS_PER_SECOND: f64 = 0.5;
 const PEER_RELAY_CALL_BURST: u32 = 3;
 /// One admitted allocation; orchestration answers in tens of milliseconds.
 const PEER_RELAY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded retry schedule for refreshing a host-terminated tailnet's access
+/// grant when initial binding returned no `direct_udp_endpoints` (#6925).
+/// Stays inside orchestration's per-Pod 1 req/s (burst 5) binding limit and
+/// recovers within `cw doctor tailnet --direct-wait 20s` without polling
+/// forever when direct UDP is intentionally disabled.
+const DIRECT_UDP_EMPTY_REFRESH_BACKOFF: [Duration; 5] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 const LOG_COMPONENT: &str = "workspace daemon";
 
 /// The access grant the daemon holds. Only [`AccessGrants::refresh`]
@@ -999,12 +1011,18 @@ pub async fn run(
         config.reserved_ports.clone(),
         shutdown.clone(),
     )));
+    let empty_retry_delays: &'static [Duration] = if config.inherited_udp_socket.is_some() {
+        &DIRECT_UDP_EMPTY_REFRESH_BACKOFF
+    } else {
+        &[]
+    };
     let _direct_udp_endpoints = tailnet.direct_udp().map(|handle| {
         AbortOnDropHandle::new(tokio::spawn(sync_direct_udp_endpoints(
             handle,
-            grants.subscribe(),
+            Arc::clone(&grants),
             initial_direct_udp_endpoints,
             config.platform.is_some(),
+            empty_retry_delays,
             shutdown.clone(),
         )))
     });
@@ -1026,15 +1044,23 @@ pub async fn run(
 /// Propagates `direct_udp_endpoints` changes from renewed [`AccessGrants`]
 /// into the live direct-UDP transport so late-provisioned or updated
 /// LoadBalancer endpoints republish to the coordinator without reconnecting.
+///
+/// When `empty_retry_delays` is non-empty (host-terminated `standard` tailnet)
+/// and the active grant has no `direct_udp_endpoints`, refreshes on that
+/// bounded backoff until endpoints appear or the schedule completes, rather
+/// than waiting half a peer-token lifetime (~5 min) for the next renewal.
 async fn sync_direct_udp_endpoints(
     handle: direct_udp::Handle,
-    mut grants: watch::Receiver<WorkspaceAccessGrant>,
+    grants: Arc<AccessGrants>,
     mut last: Vec<String>,
     broker_literals_only: bool,
+    empty_retry_delays: &'static [Duration],
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut watch = grants.subscribe();
+    let mut next_empty_retry = 0usize;
     loop {
-        let next = grants.borrow_and_update().direct_udp_endpoints().to_vec();
+        let next = watch.borrow_and_update().direct_udp_endpoints().to_vec();
         if next != last {
             let resolved = if broker_literals_only {
                 literal_endpoints(&next).map_err(anyhow::Error::from)
@@ -1058,11 +1084,36 @@ async fn sync_direct_udp_endpoints(
                 }
             }
         }
+        let retry_delay = if last.is_empty() {
+            empty_retry_delays.get(next_empty_retry).copied()
+        } else {
+            None
+        };
         tokio::select! {
             _ = shutdown.changed() => return,
-            changed = grants.changed() => {
+            changed = watch.changed() => {
                 if changed.is_err() {
                     return;
+                }
+            }
+            () = async {
+                match retry_delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                next_empty_retry += 1;
+                match grants.refresh().await {
+                    Ok(()) => {}
+                    Err(ControlPlaneError::Refused) => {
+                        next_empty_retry = empty_retry_delays.len();
+                    }
+                    Err(ControlPlaneError::Retryable) => {
+                        tracing::debug!(
+                            attempt = next_empty_retry,
+                            "direct UDP empty-endpoint access refresh failed; will retry within bound"
+                        );
+                    }
                 }
             }
         }
