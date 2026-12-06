@@ -55,6 +55,7 @@ from repo_policy.bearer_refused_reason import check_bearer_refused_reason
 from repo_policy.user_token_deletes import check_user_token_deletes
 from repo_policy.key_method_classes import check_key_method_classes
 from repo_policy.image_patch_paths import check_image_patch_paths
+from repo_policy.image_vulnerability_exceptions import check_image_vulnerability_exceptions
 from repo_policy.workspace_image_pin import check_workspace_image_pin
 from repo_policy.workspace_lints import check_workspace_lints
 from repo_policy.source_classification import (
@@ -205,6 +206,9 @@ def main(argv: list[str] | None = None) -> int:
     image_patch_parser = subparsers.add_parser("image-patch-paths")
     image_patch_parser.add_argument("--self-test", action="store_true")
     image_patch_parser.set_defaults(func=check_image_patch_paths)
+    image_vuln_exceptions_parser = subparsers.add_parser("image-vulnerability-exceptions")
+    image_vuln_exceptions_parser.add_argument("--self-test", action="store_true")
+    image_vuln_exceptions_parser.set_defaults(func=check_image_vulnerability_exceptions)
     material_cache_parser = subparsers.add_parser("epoch-material-cache-owner")
     material_cache_parser.add_argument("--self-test", action="store_true")
     material_cache_parser.set_defaults(func=check_epoch_material_cache_owner)

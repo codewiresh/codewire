@@ -1643,9 +1643,10 @@ if [ "$event_selected" = false ]; then
         select_js_security
         recognized=true
         ;;
-      .supplychain/bun-baseline.json|.supplychain/source-policy.json)
+      .supplychain/bun-baseline.json|.supplychain/source-policy.json|.supplychain/image-vulnerability-exceptions.json)
         # The independent source-approval job verifies the registry baseline
-        # and source policy against the protected base. Repository CI keeps
+        # and source policy against the protected base, and repo_checks.py
+        # validates the image vulnerability exceptions file. Repository CI keeps
         # its static policy contract; these inputs cannot change a product
         # image or Kind topology by themselves.
         select_token policy
@@ -2842,6 +2843,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/copy-image-to-ghcr.sh|\
       scripts/ci/images/publish-image-to-harbor.sh|\
       scripts/ci/images/image-scan-login.sh|\
+      scripts/ci/images/image-os-scan-policy.py|\
       scripts/ci/images/scan-runtime-image-os.sh|\
       scripts/ci/deploy/dispatch-deploy-dev.sh|scripts/ci/deploy/dispatch-deploy-prod.sh|\
       scripts/ci/setup/fetch-forgejo-deploy-dev-token.sh|\

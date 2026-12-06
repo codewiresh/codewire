@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# scripts/ci/images/scan-runtime-image-os.sh with a stand-in supplychain: it
-# scans only an exact digest reference, only with the pinned scanner, with the
-# fixable-High policy and the database freshness checks. No network is used.
+# scripts/ci/images/scan-runtime-image-os.sh with stand-in supplychain and
+# grype binaries: proves exact-digest enforcement, pinned sealed scanner,
+# fixable-High policy, fresh DB checks, unfixed findings listing without
+# failing, unexpired OpenVEX exception acceptance, and expired/wrong-scope
+# exception rejection. No network is used.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SCAN="$ROOT/scripts/ci/images/scan-runtime-image-os.sh"
+POLICY_HELPER="$ROOT/scripts/ci/images/image-os-scan-policy.py"
 work="$(mktemp -d "${TMPDIR:-/tmp}/scan-runtime-image-os-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 fail() { echo "[test-scan-runtime-image-os] ERROR: $*" >&2; exit 1; }
+
+bash -n "$SCAN"
+python3 -I -B "$POLICY_HELPER" --self-test >/dev/null
 
 mkdir "$work/bin" "$work/temp"
 cat >"$work/bin/supplychain" <<'STUB'
@@ -17,17 +23,124 @@ cat >"$work/bin/supplychain" <<'STUB'
 if [[ "$1" == version ]]; then echo "supplychain ${STUB_VERSION:-${EXPECTED_SUPPLYCHAIN:-ee0abebcd79661e59b02a22688d929dffa4b9506}}"; exit 0; fi
 printf '%s\n' "$*" >"$STUB_CALL"
 env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=)' | sort >"$STUB_ENV"
+if [[ -n "${STUB_SBOM_SOURCE:-}" ]]; then
+  sbom=""
+  for ((i = 1; i <= $#; i++)); do
+    if [[ "${!i}" == "-sbom" ]]; then
+      next=$((i + 1))
+      sbom="${!next}"
+      break
+    fi
+  done
+  [[ -n "$sbom" ]] && cp "$STUB_SBOM_SOURCE" "$sbom"
+fi
 exit "${STUB_EXIT:-0}"
 STUB
 chmod +x "$work/bin/supplychain"
+
+# Stand-in grype implementing isolated-config verification, DB env assertions,
+# JSON report emission, and OpenVEX suppression for CVE-2025-15467 on
+# pkg:deb/debian/openssl.
+cat >"$work/bin/grype" <<'GRYPE'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg="" vex="" mode="gate"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config) cfg="$2"; shift 2 ;;
+    --vex) vex="$2"; shift 2 ;;
+    -o) mode="$2"; shift 2 ;;
+    --only-fixed|--fail-on|high|sbom:*)
+      [[ "$1" == "--fail-on" ]] && shift 2 || shift
+      ;;
+    *) shift ;;
+  esac
+done
+[[ -f "$cfg" && "$(<"$cfg")" == "ignore: []" ]] || { echo "missing isolated grype config" >&2; exit 14; }
+[[ "${GRYPE_DB_VALIDATE_BY_HASH_ON_START:-}" == "true" && "${GRYPE_DB_VALIDATE_AGE:-}" == "true" && "${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-}" == "120h" ]] || {
+  echo "missing grype DB freshness env" >&2
+  exit 15
+}
+[[ -z "${GRYPE_INJECTED_OVERRIDE:-}" ]] || { echo "caller GRYPE_* env leaked" >&2; exit 16; }
+
+suppressed=false
+if [[ -n "$vex" ]]; then
+  if python3 - "$vex" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc.get("@context") == "https://openvex.dev/ns/v0.2.0"
+for st in doc.get("statements", []):
+    if st.get("vulnerability", {}).get("name") == "CVE-2025-15467" and st.get("status") == "not_affected":
+        if any(p.get("@id") == "pkg:deb/debian/openssl" for p in st.get("products", [])):
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+  then
+    suppressed=true
+  fi
+fi
+
+has_fixable="${STUB_HAS_FIXABLE:-1}"
+if [[ "$mode" == "json" ]]; then
+  python3 - "$has_fixable" "$suppressed" <<'PY'
+import json, sys
+has_fixable = sys.argv[1] == "1"
+suppressed = sys.argv[2] == "true"
+fixable = {
+    "vulnerability": {
+        "id": "CVE-2025-15467",
+        "severity": "Critical",
+        "fix": {"state": "fixed", "versions": ["3.0.18-1~deb12u2"]},
+    },
+    "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+}
+unfixed = {
+    "vulnerability": {
+        "id": "CVE-2026-107496",
+        "severity": "High",
+        "fix": {"state": "not-fixed", "versions": []},
+    },
+    "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+}
+matches = [unfixed]
+ignored = []
+if has_fixable:
+    if suppressed:
+        ignored.append(fixable)
+    else:
+        matches.insert(0, fixable)
+print(json.dumps({
+    "descriptor": {"db": {"status": {"built": "2026-12-06T06:20:04Z"}}},
+    "matches": matches,
+    "ignoredMatches": ignored,
+}))
+PY
+  exit 0
+fi
+
+# Gate mode (--only-fixed --fail-on high --vex ...) must also require update check.
+[[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" ]] || {
+  echo "gate re-check missing update-check env" >&2
+  exit 17
+}
+if [[ "$has_fixable" == "1" && "$suppressed" != "true" ]]; then
+  exit 2
+fi
+exit 0
+GRYPE
+chmod +x "$work/bin/grype"
+
 pinned="$(sed -nE 's/^readonly EXPECTED_SUPPLYCHAIN=([0-9a-f]{40})$/\1/p' "$SCAN")"
 [[ -n "$pinned" ]] || fail "the scanner pin is not one full commit"
 digest="registry.example.com/codewire/dashboard@sha256:$(printf '%064d' 1)"
+egress_digest="registry.example.com/codewire/egress@sha256:$(printf '%064d' 2)"
+
 scan() {
   PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" STUB_CALL="$work/call" STUB_ENV="$work/env" \
     env ${version:+STUB_VERSION="$version"} "$SCAN" "$@"
 }
 
+# 1. Baseline stubbed call (no SBOM written): exact CLI, pinned scanner, DB freshness.
 scan dashboard "$digest" >/dev/null
 [[ "$(<"$work/call")" == "image -only-fixed -fail-on high -sbom $work/temp/os-scan-dashboard.spdx.json $digest" ]] ||
   fail "the scan call is not the fixable-High scan of the digest: $(<"$work/call")"
@@ -45,4 +158,108 @@ if scan 'Dash board' "$digest" >/dev/null 2>&1; then fail "a malformed name was 
 if version="$(printf '%040d' 0)" scan dashboard "$digest" >/dev/null 2>&1; then fail "another scanner version was used"; fi
 [[ ! -e "$work/call" ]] || fail "a refused call still ran the scanner"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, fixable-High policy and fresh database'
+# Synthetic SPDX SBOM carrying openssl 3.0.17-1~deb12u2.
+cat >"$work/sample.spdx.json" <<'SBOM'
+{
+  "spdxVersion": "SPDX-2.3",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "packages": [
+    {
+      "name": "openssl",
+      "versionInfo": "3.0.17-1~deb12u2",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:deb/debian/openssl@3.0.17-1~deb12u2?arch=amd64&distro=debian-12"
+        }
+      ]
+    }
+  ]
+}
+SBOM
+
+# 2. Unfixed findings only: scan PASSES, lists unfixed findings in JSON + step summary.
+summary="$work/summary.md"
+: >"$summary"
+GRYPE_INJECTED_OVERRIDE=bad STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 STUB_EXIT=0 \
+  GITHUB_STEP_SUMMARY="$summary" IMAGE_SCAN_TODAY=2026-12-06 \
+  scan egress "$egress_digest" >"$work/unfixed.out" 2>"$work/unfixed.err" ||
+  fail "an image with only unfixed findings failed: $(<"$work/unfixed.err")"
+python3 - "$work/temp/os-scan-egress-findings.json" "$egress_digest" <<'PY' || fail "unfixed findings JSON mismatch"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["family"] == "egress" and data["image"] == sys.argv[2]
+assert data["fixable_high_or_critical"] == []
+assert len(data["unfixed"]) == 1
+assert data["unfixed"][0]["vulnerability"] == "CVE-2026-107496"
+assert data["unfixed"][0]["package"] == "openssl"
+assert data["unfixed"][0]["installed_version"] == "3.0.17-1~deb12u2"
+assert data["unfixed"][0]["severity"] == "High"
+PY
+grep -Fq 'CVE-2026-107496' "$summary" || fail "unfixed finding was not written to GITHUB_STEP_SUMMARY"
+
+# 3. Fixable Critical finding with no exception: FAILS and names image, package, fixed version.
+if STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=1 STUB_EXIT=3 \
+    IMAGE_SCAN_TODAY=2026-12-06 \
+    scan egress "$egress_digest" >"$work/fixable.out" 2>"$work/fixable.err"; then
+  fail "a fixable Critical finding passed without an exception"
+fi
+grep -Fq "$egress_digest" "$work/fixable.err" &&
+  grep -Fq 'openssl' "$work/fixable.err" &&
+  grep -Fq '3.0.18-1~deb12u2' "$work/fixable.err" ||
+  fail "failure output did not name image, package, and fixed version: $(<"$work/fixable.err")"
+
+# 4. Same image with an unexpired exception for egress/openssl: PASSES via OpenVEX.
+cat >"$work/exc-active.json" <<'JSON'
+{
+  "schema_version": 1,
+  "exceptions": [
+    {
+      "vulnerability": "CVE-2025-15467",
+      "image": "egress",
+      "package": "openssl",
+      "reason": "Temporarily accepted while Debian security mirror rebuild completes.",
+      "expires": "2027-01-15",
+      "issue": "#5402"
+    }
+  ]
+}
+JSON
+STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=1 STUB_EXIT=3 \
+  IMAGE_VULN_EXCEPTIONS_FILE="$work/exc-active.json" IMAGE_SCAN_TODAY=2026-12-06 \
+  scan egress "$egress_digest" >"$work/exc.out" 2>"$work/exc.err" ||
+  fail "an unexpired reviewed exception did not pass the scan: $(<"$work/exc.err")"
+python3 - "$work/temp/os-scan-egress-findings.json" <<'PY' || fail "excepted finding not recorded in report JSON"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["fixable_high_or_critical"] == []
+assert len(data["excepted"]) == 1 and data["excepted"][0]["vulnerability"] == "CVE-2025-15467"
+assert data["excepted"][0]["expires"] == "2027-01-15"
+PY
+
+# 5. Same exception after its expiry date: FAILS again.
+if STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=1 STUB_EXIT=3 \
+    IMAGE_VULN_EXCEPTIONS_FILE="$work/exc-active.json" IMAGE_SCAN_TODAY=2027-01-16 \
+    scan egress "$egress_digest" >"$work/expired.out" 2>"$work/expired.err"; then
+  fail "an expired exception still passed the scan"
+fi
+grep -Fq 'EXPIRED exception ignored' "$work/expired.err" ||
+  fail "expired exception was not reported on stderr"
+
+# 6. Active exception scoped to another image (egress) does NOT suppress dashboard: FAILS.
+if STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=1 STUB_EXIT=3 \
+    IMAGE_VULN_EXCEPTIONS_FILE="$work/exc-active.json" IMAGE_SCAN_TODAY=2026-12-06 \
+    scan dashboard "$digest" >/dev/null 2>&1; then
+  fail "an exception for egress suppressed a finding on dashboard"
+fi
+
+# 7. Malformed exceptions file fails closed before invoking the scanner.
+printf '{"schema_version": 99}\n' >"$work/exc-bad.json"
+rm -f "$work/call"
+if IMAGE_VULN_EXCEPTIONS_FILE="$work/exc-bad.json" scan dashboard "$digest" >/dev/null 2>&1; then
+  fail "a malformed exceptions file was accepted"
+fi
+[[ ! -e "$work/call" ]] || fail "a malformed exceptions file still ran the scanner"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, fixable-High gate, unfixed listing, and OpenVEX expiry passed'

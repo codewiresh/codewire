@@ -749,6 +749,35 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
 [[ -n "$source_check_line" && -n "$sign_line" && -n "$tag_line" ]] &&
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
+# Each single-image OS-package sign job (egress, kvm-device-plugin, pod-runtime)
+# runs the report-only OS-package scan after signing, using the job's pull-only
+# Harbor login in a private DOCKER_CONFIG that is shredded in always() (#5402).
+assert_single_image_os_scan() {
+  local family="$1" job="$2"
+  grep -Fq "run: scripts/ci/images/scan-runtime-image-os.sh $family \"\$IMAGE\"" <<<"$job" ||
+    fail "the $family sign job does not scan the signed digest with scan-runtime-image-os.sh"
+  grep -Fq 'run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"' <<<"$job" ||
+    fail "the $family sign job does not prepare a private Harbor pull login for scanning"
+  grep -Fq 'run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"' <<<"$job" ||
+    fail "the $family sign job does not remove the scan Harbor pull login"
+  grep -Fq "if: \${{ always() && steps.scan-auth.outputs.docker_config != '' }}" <<<"$job" ||
+    fail "the $family sign job does not remove the scan login unconditionally"
+  local sign_pos scan_pos
+  sign_pos="$(grep -n 'sign-runtime-image-set.sh' <<<"$job" | cut -d: -f1)"
+  scan_pos="$(grep -n "scan-runtime-image-os.sh $family" <<<"$job" | cut -d: -f1)"
+  [[ -n "$sign_pos" && -n "$scan_pos" && "$sign_pos" -lt "$scan_pos" ]] ||
+    fail "the $family OS-package scan runs before signing"
+  local scan_block
+  scan_block="$(awk '/^      - name: / { capture = ($0 ~ /image scan|OS packages \(report only\)/) } capture { print }' <<<"$job")"
+  [[ "$(grep -c '^        continue-on-error: true$' <<<"$scan_block")" -eq 2 ]] ||
+    fail "the $family OS-package scan can fail the sign job"
+}
+assert_single_image_os_scan egress "$egress_sign_job"
+assert_single_image_os_scan kvm-device-plugin "$plugin_sign_job"
+assert_single_image_os_scan pod-runtime "$pod_sign_job"
+if grep -Fq 'IMAGE_VULN_EXCEPTIONS_FILE' "$WORKFLOW"; then
+  fail 'Deploy Dev overrides the tracked image vulnerability exceptions file'
+fi
 # Only the publish job and the four single-image sign jobs sign, in every workflow.
 signers="$(grep -l 'sign-runtime-image-set.sh' "$ROOT"/.gitea/workflows/*.yaml)"
 [[ "$signers" == "$WORKFLOW" ]] || fail "a workflow other than Deploy Dev signs runtime images: $signers"

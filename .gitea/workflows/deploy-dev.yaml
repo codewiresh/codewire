@@ -528,6 +528,7 @@ jobs:
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it.
       - name: Sign the exact cw-egress image this run built
+        id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
@@ -543,6 +544,30 @@ jobs:
           scripts/ci/images/sign-runtime-image-set.sh --egress "$CODEWIRE_EGRESS_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
+
+      # Report-only OS-package scan of the signed cw-egress digest (codewire#5402).
+      # Uses this job's pull-only Harbor login in a private DOCKER_CONFIG, shredded below.
+      - name: Prepare the image scan's Harbor pull login
+        id: scan-auth
+        if: ${{ steps.sign.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-egress-image.outputs.candidate_ref }}
+        run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
+
+      - name: Scan the egress image's OS packages (report only)
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+          IMAGE: ${{ needs.build-egress-image.outputs.candidate_ref }}
+        run: scripts/ci/images/scan-runtime-image-os.sh egress "$IMAGE"
+
+      - name: Remove the image scan's Harbor pull login
+        if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
+        env:
+          SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+        run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
   # The /dev/kvm device plugin's own image (#6202) is built and signed here and
   # never delivered, exactly as cw-egress is: only a merged pin in
@@ -619,6 +644,7 @@ jobs:
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it.
       - name: Sign the exact kvm device plugin image this run built
+        id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
@@ -634,6 +660,29 @@ jobs:
           scripts/ci/images/sign-runtime-image-set.sh --kvm-device-plugin "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
+
+      # Report-only OS-package scan of the signed kvm-device-plugin digest (codewire#5402).
+      - name: Prepare the image scan's Harbor pull login
+        id: scan-auth
+        if: ${{ steps.sign.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
+        run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
+
+      - name: Scan the kvm-device-plugin image's OS packages (report only)
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+          IMAGE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
+        run: scripts/ci/images/scan-runtime-image-os.sh kvm-device-plugin "$IMAGE"
+
+      - name: Remove the image scan's Harbor pull login
+        if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
+        env:
+          SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+        run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
@@ -766,6 +815,7 @@ jobs:
       # Signs nothing a tag points at: only the build's reported digest, and
       # only while this commit's source tag still names it.
       - name: Sign the exact pod-runtime image this run built
+        id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
@@ -781,6 +831,29 @@ jobs:
           scripts/ci/images/sign-runtime-image-set.sh --pod-runtime "$CODEWIRE_POD_RUNTIME_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
+
+      # Report-only OS-package scan of the signed pod-runtime digest (codewire#5402).
+      - name: Prepare the image scan's Harbor pull login
+        id: scan-auth
+        if: ${{ steps.sign.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
+        run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
+
+      - name: Scan the pod-runtime image's OS packages (report only)
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+          IMAGE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
+        run: scripts/ci/images/scan-runtime-image-os.sh pod-runtime "$IMAGE"
+
+      - name: Remove the image scan's Harbor pull login
+        if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
+        env:
+          SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
+        run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then

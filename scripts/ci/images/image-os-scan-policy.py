@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+"""OS-package image scan exceptions (OpenVEX) and findings report helper (#5402).
+
+Subcommands:
+  validate    Validate .supplychain/image-vulnerability-exceptions.json syntax
+              and field bounds (never fails on expired entries here; expiry is
+              enforced by repo_checks.py in PR/main CI and by stripping expired
+              entries in render-vex at scan time).
+  render-vex  Convert unexpired exceptions for one image family into an OpenVEX
+              v0.2.0 document scoped to matching package PURLs in the SPDX SBOM.
+              Expired entries are excluded so they fail the scan gate again.
+  report      Parse Grype JSON output into a structured findings JSON file
+              (fixable High/Critical, excepted, and unfixed), emit failure lines
+              naming image/package/fixed version, and append a Markdown summary.
+  --self-test Run deterministic offline self-tests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+MAX_EXCEPTION_DAYS = 90
+MIN_REASON_LENGTH = 16
+
+KNOWN_IMAGES = frozenset({
+    "base",
+    "confidential-probe",
+    "daemon",
+    "dashboard",
+    "derp",
+    "egress",
+    "kvm-device-plugin",
+    "mesh",
+    "pod-runtime",
+    "services",
+    "workspace",
+})
+
+ALLOWED_TOP_KEYS = frozenset({"schema_version", "exceptions"})
+ALLOWED_ENTRY_KEYS = frozenset({
+    "vulnerability",
+    "image",
+    "package",
+    "reason",
+    "expires",
+    "issue",
+})
+
+VULN_ID_RE = re.compile(
+    r"^(?:CVE-\d{4}-\d{4,}|GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4})$"
+)
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9.+_-]{0,127}$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ISSUE_RE = re.compile(r"^(?:[a-z0-9_-]+/[a-z0-9_-]+)?#[1-9][0-9]*$")
+
+SEVERITY_ORDER = {
+    "Critical": 0,
+    "High": 1,
+    "Medium": 2,
+    "Low": 3,
+    "Negligible": 4,
+    "Unknown": 5,
+}
+GATE_SEVERITIES = frozenset({"Critical", "High"})
+
+
+def parse_today(raw: str | None) -> datetime.date:
+    if raw:
+        if not ISO_DATE_RE.match(raw):
+            raise ValueError(f"--today must be YYYY-MM-DD, got {raw!r}")
+        return datetime.date.fromisoformat(raw)
+    return datetime.datetime.now(datetime.timezone.utc).date()
+
+
+def load_regular_json(path: Path, label: str) -> Any:
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        raise ValueError(f"{label} must exist as a regular file: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate_exceptions(
+    document: Any,
+    today: datetime.date,
+    *,
+    fail_on_expired: bool = False,
+    source: str = ".supplychain/image-vulnerability-exceptions.json",
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Validate structure and return (parsed_entries, failures)."""
+    if not isinstance(document, dict):
+        return [], [f"{source}: top-level value must be a JSON object"]
+
+    failures: list[str] = []
+    extra_top = sorted(set(document.keys()) - ALLOWED_TOP_KEYS)
+    missing_top = sorted(ALLOWED_TOP_KEYS - set(document.keys()))
+    if extra_top:
+        failures.append(f"{source}: unexpected top-level keys: {', '.join(extra_top)}")
+    if missing_top:
+        failures.append(f"{source}: missing top-level keys: {', '.join(missing_top)}")
+    if document.get("schema_version") != 1:
+        failures.append(f"{source}: schema_version must be integer 1")
+
+    raw_entries = document.get("exceptions")
+    if not isinstance(raw_entries, list):
+        failures.append(f"{source}: exceptions must be a JSON array")
+        return [], failures
+
+    parsed: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    max_expiry = today + datetime.timedelta(days=MAX_EXCEPTION_DAYS)
+    for index, entry in enumerate(raw_entries):
+        prefix = f"{source}: exceptions[{index}]"
+        if not isinstance(entry, dict):
+            failures.append(f"{prefix} must be a JSON object")
+            continue
+
+        extra = sorted(set(entry.keys()) - ALLOWED_ENTRY_KEYS)
+        missing = sorted(ALLOWED_ENTRY_KEYS - set(entry.keys()))
+        if extra:
+            failures.append(f"{prefix}: unexpected keys: {', '.join(extra)}")
+        if missing:
+            failures.append(f"{prefix}: missing required keys: {', '.join(missing)}")
+
+        vuln = entry.get("vulnerability")
+        if not isinstance(vuln, str) or not VULN_ID_RE.match(vuln):
+            failures.append(f"{prefix}: vulnerability {vuln!r} must be a CVE or GHSA ID")
+
+        image = entry.get("image")
+        if not isinstance(image, str) or image not in KNOWN_IMAGES:
+            failures.append(f"{prefix}: image {image!r} is not a known image family")
+
+        package = entry.get("package")
+        if not isinstance(package, str) or not PACKAGE_RE.match(package):
+            failures.append(f"{prefix}: package {package!r} must be a valid OS package name")
+
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or len(reason.strip()) < MIN_REASON_LENGTH:
+            failures.append(f"{prefix}: reason must be at least {MIN_REASON_LENGTH} characters")
+
+        issue = entry.get("issue")
+        if not isinstance(issue, str) or not ISSUE_RE.match(issue):
+            failures.append(f"{prefix}: issue {issue!r} must reference a Forgejo issue")
+
+        expires_raw = entry.get("expires")
+        expires_date: datetime.date | None = None
+        if not isinstance(expires_raw, str) or not ISO_DATE_RE.match(expires_raw):
+            failures.append(f"{prefix}: expires {expires_raw!r} must be YYYY-MM-DD")
+        else:
+            try:
+                expires_date = datetime.date.fromisoformat(expires_raw)
+            except ValueError:
+                failures.append(f"{prefix}: expires {expires_raw!r} is not a valid calendar date")
+            else:
+                if fail_on_expired and today > expires_date:
+                    failures.append(f"{prefix}: exception expired on {expires_raw}")
+                elif expires_date > max_expiry:
+                    failures.append(
+                        f"{prefix}: expires {expires_raw} exceeds {MAX_EXCEPTION_DAYS} days ahead of {today.isoformat()}"
+                    )
+
+        if isinstance(vuln, str) and isinstance(image, str) and isinstance(package, str):
+            key = (vuln, image, package)
+            if key in seen:
+                failures.append(f"{prefix}: duplicate exception for ({vuln}, {image}, {package})")
+            seen.add(key)
+
+        if expires_date is not None and not failures:
+            parsed.append({
+                "vulnerability": vuln,
+                "image": image,
+                "package": package,
+                "reason": reason.strip(),
+                "expires": expires_raw,
+                "expires_date": expires_date,
+                "issue": issue,
+            })
+
+    return parsed, failures
+
+
+def strip_purl_version(purl: str) -> str:
+    """Strip @version, ?qualifiers, and #subpath from a package URL."""
+    base = purl.split("#", 1)[0].split("?", 1)[0]
+    if "@" in base:
+        base = base.rsplit("@", 1)[0]
+    return base
+
+
+def purl_package_name(base_purl: str) -> str:
+    """Return the package name segment of a versionless PURL."""
+    tail = base_purl.rsplit("/", 1)[-1]
+    return tail.split(":", 1)[-1] if ":" in tail and "/" not in base_purl else tail
+
+
+def sbom_package_purls(sbom: dict[str, Any]) -> dict[str, list[str]]:
+    """Map OS package names in an SPDX SBOM to sorted versionless PURLs."""
+    mapping: dict[str, set[str]] = {}
+    for pkg in sbom.get("packages") or []:
+        if not isinstance(pkg, dict):
+            continue
+        spdx_name = pkg.get("name")
+        for ref in pkg.get("externalRefs") or []:
+            if not isinstance(ref, dict) or ref.get("referenceType") != "purl":
+                continue
+            locator = ref.get("referenceLocator")
+            if not isinstance(locator, str) or not locator.startswith("pkg:"):
+                continue
+            base = strip_purl_version(locator)
+            names = {purl_package_name(base)}
+            if isinstance(spdx_name, str) and spdx_name:
+                names.add(spdx_name)
+            for name in names:
+                mapping.setdefault(name, set()).add(base)
+    return {name: sorted(purls) for name, purls in mapping.items()}
+
+
+def render_openvex(
+    *,
+    image: str,
+    sbom: dict[str, Any],
+    entries: list[dict[str, Any]],
+    today: datetime.date,
+) -> tuple[dict[str, Any] | None, int, list[dict[str, Any]]]:
+    """Build an OpenVEX v0.2.0 document for active unexpired entries on image."""
+    purls_by_pkg = sbom_package_purls(sbom)
+    statements: list[dict[str, Any]] = []
+    expired_entries: list[dict[str, Any]] = []
+
+    for entry in entries:
+        if entry["image"] != image:
+            continue
+        if today > entry["expires_date"]:
+            expired_entries.append(entry)
+            continue
+        matched_purls = purls_by_pkg.get(entry["package"], [])
+        if not matched_purls:
+            continue
+        statements.append({
+            "vulnerability": {"name": entry["vulnerability"]},
+            "products": [{"@id": purl} for purl in matched_purls],
+            "status": "not_affected",
+            "justification": "vulnerable_code_not_in_execute_path",
+            "impact_statement": f"{entry['reason']} (expires {entry['expires']}, {entry['issue']})",
+        })
+
+    if not statements:
+        return None, len(expired_entries), expired_entries
+
+    doc = {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": f"https://codewire.sh/openvex/{image}/{today.isoformat()}",
+        "author": "Codewire",
+        "timestamp": f"{today.isoformat()}T00:00:00Z",
+        "version": 1,
+        "statements": statements,
+    }
+    return doc, len(expired_entries), expired_entries
+
+
+def severity_key(sev: str) -> int:
+    return SEVERITY_ORDER.get(sev, 99)
+
+
+def extract_finding(match: dict[str, Any]) -> dict[str, Any]:
+    vuln = match.get("vulnerability") or {}
+    artifact = match.get("artifact") or {}
+    fix = vuln.get("fix") or {}
+    versions = [str(v) for v in (fix.get("versions") or []) if v]
+    return {
+        "vulnerability": str(vuln.get("id") or "unknown"),
+        "severity": str(vuln.get("severity") or "Unknown"),
+        "package": str(artifact.get("name") or "unknown"),
+        "installed_version": str(artifact.get("version") or "unknown"),
+        "fix_state": str(fix.get("state") or "unknown"),
+        "fixed_versions": versions,
+    }
+
+
+def build_report(
+    *,
+    family: str,
+    image: str,
+    scanner_revision: str,
+    grype_data: dict[str, Any],
+    entries: list[dict[str, Any]],
+    today: datetime.date,
+) -> dict[str, Any]:
+    db_built = (
+        ((grype_data.get("descriptor") or {}).get("db") or {}).get("status") or {}
+    ).get("built")
+
+    active_by_key = {
+        (e["vulnerability"], e["package"]): e
+        for e in entries
+        if e["image"] == family and today <= e["expires_date"]
+    }
+
+    fixable_seen: set[tuple[str, str, str]] = set()
+    unfixed_seen: set[tuple[str, str, str]] = set()
+    excepted_seen: set[tuple[str, str, str]] = set()
+
+    fixable_high_or_critical: list[dict[str, Any]] = []
+    unfixed: list[dict[str, Any]] = []
+    excepted: list[dict[str, Any]] = []
+
+    for match in grype_data.get("matches") or []:
+        if not isinstance(match, dict):
+            continue
+        item = extract_finding(match)
+        dedupe_key = (item["vulnerability"], item["package"], item["installed_version"])
+        if item["fix_state"] == "fixed":
+            if item["severity"] in GATE_SEVERITIES and dedupe_key not in fixable_seen:
+                fixable_seen.add(dedupe_key)
+                fixable_high_or_critical.append({
+                    "vulnerability": item["vulnerability"],
+                    "severity": item["severity"],
+                    "package": item["package"],
+                    "installed_version": item["installed_version"],
+                    "fixed_versions": item["fixed_versions"],
+                })
+        elif dedupe_key not in unfixed_seen:
+            unfixed_seen.add(dedupe_key)
+            unfixed.append({
+                "vulnerability": item["vulnerability"],
+                "severity": item["severity"],
+                "package": item["package"],
+                "installed_version": item["installed_version"],
+                "fix_state": item["fix_state"],
+            })
+
+    for match in grype_data.get("ignoredMatches") or []:
+        if not isinstance(match, dict):
+            continue
+        item = extract_finding(match)
+        dedupe_key = (item["vulnerability"], item["package"], item["installed_version"])
+        if item["fix_state"] == "fixed" and item["severity"] in GATE_SEVERITIES and dedupe_key not in excepted_seen:
+            excepted_seen.add(dedupe_key)
+            exc = active_by_key.get((item["vulnerability"], item["package"]))
+            excepted.append({
+                "vulnerability": item["vulnerability"],
+                "severity": item["severity"],
+                "package": item["package"],
+                "installed_version": item["installed_version"],
+                "fixed_versions": item["fixed_versions"],
+                "expires": exc["expires"] if exc else None,
+                "issue": exc["issue"] if exc else None,
+            })
+
+    sort_fn = lambda row: (severity_key(row["severity"]), row["package"], row["vulnerability"], row["installed_version"])
+    fixable_high_or_critical.sort(key=sort_fn)
+    excepted.sort(key=sort_fn)
+    unfixed.sort(key=sort_fn)
+
+    return {
+        "family": family,
+        "image": image,
+        "scanner_revision": scanner_revision,
+        "db_built": db_built,
+        "fixable_high_or_critical": fixable_high_or_critical,
+        "excepted": excepted,
+        "unfixed": unfixed,
+    }
+
+
+def format_markdown_summary(report_data: dict[str, Any]) -> str:
+    family = report_data["family"]
+    image = report_data["image"]
+    fixable = report_data["fixable_high_or_critical"]
+    excepted = report_data["excepted"]
+    unfixed = report_data["unfixed"]
+    db_built = report_data.get("db_built") or "unknown"
+
+    lines = [
+        f"### OS-package scan: `{family}`",
+        "",
+        f"- Image: `{image}`",
+        f"- Scanner: `{report_data['scanner_revision']}` (DB built: `{db_built}`)",
+        f"- Fixable High/Critical: **{len(fixable)}** | Excepted: **{len(excepted)}** | Unfixed (informational): **{len(unfixed)}**",
+        "",
+    ]
+
+    if fixable:
+        lines.extend([
+            "#### Fixable High / Critical findings (blocking)",
+            "",
+            "| Severity | Vulnerability | Package | Installed | Fixed in |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for row in fixable:
+            fixed_in = ", ".join(row["fixed_versions"]) or "unknown"
+            lines.append(
+                f"| {row['severity']} | {row['vulnerability']} | `{row['package']}` | `{row['installed_version']}` | `{fixed_in}` |"
+            )
+        lines.append("")
+
+    if excepted:
+        lines.extend([
+            "#### Reviewed exceptions applied",
+            "",
+            "| Severity | Vulnerability | Package | Installed | Expires | Issue |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
+        for row in excepted:
+            lines.append(
+                f"| {row['severity']} | {row['vulnerability']} | `{row['package']}` | `{row['installed_version']}` | `{row.get('expires') or ''}` | {row.get('issue') or ''} |"
+            )
+        lines.append("")
+
+    if unfixed:
+        lines.extend([
+            "#### Unfixed findings (informational, non-blocking)",
+            "",
+            "| Severity | Vulnerability | Package | Installed | State |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for row in unfixed:
+            lines.append(
+                f"| {row['severity']} | {row['vulnerability']} | `{row['package']}` | `{row['installed_version']}` | `{row['fix_state']}` |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    today = parse_today(args.today)
+    doc = load_regular_json(Path(args.exceptions), "exceptions file")
+    entries, failures = validate_exceptions(doc, today, fail_on_expired=args.fail_on_expired, source=args.exceptions)
+    if failures:
+        for msg in failures:
+            print(f"[image-os-scan-policy] ERROR: {msg}", file=sys.stderr)
+        return 1
+    print(f"valid=true entries={len(entries)}")
+    return 0
+
+
+def cmd_render_vex(args: argparse.Namespace) -> int:
+    if args.image not in KNOWN_IMAGES:
+        print(f"[image-os-scan-policy] ERROR: unknown image family {args.image!r}", file=sys.stderr)
+        return 1
+    today = parse_today(args.today)
+    doc = load_regular_json(Path(args.exceptions), "exceptions file")
+    entries, failures = validate_exceptions(doc, today, fail_on_expired=False, source=args.exceptions)
+    if failures:
+        for msg in failures:
+            print(f"[image-os-scan-policy] ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    sbom = load_regular_json(Path(args.sbom), "SBOM")
+    if not isinstance(sbom, dict) or not str(sbom.get("spdxVersion", "")).startswith("SPDX-"):
+        print("[image-os-scan-policy] ERROR: SBOM is not an SPDX document", file=sys.stderr)
+        return 1
+
+    vex_doc, expired_count, expired_entries = render_openvex(
+        image=args.image, sbom=sbom, entries=entries, today=today
+    )
+    for exc in expired_entries:
+        print(
+            f"[image-os-scan-policy] EXPIRED exception ignored for {exc['image']}/{exc['package']} "
+            f"{exc['vulnerability']} (expired {exc['expires']}, {exc['issue']})",
+            file=sys.stderr,
+        )
+
+    out_path = Path(args.output)
+    if vex_doc is None:
+        if out_path.exists():
+            out_path.unlink()
+        print(f"statements=0 expired={expired_count}")
+        return 0
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(vex_doc, indent=2) + "\n", encoding="utf-8")
+    print(f"statements={len(vex_doc['statements'])} expired={expired_count}")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    today = parse_today(args.today)
+    doc = load_regular_json(Path(args.exceptions), "exceptions file")
+    entries, failures = validate_exceptions(doc, today, fail_on_expired=False, source=args.exceptions)
+    if failures:
+        for msg in failures:
+            print(f"[image-os-scan-policy] ERROR: {msg}", file=sys.stderr)
+        return 1
+
+    grype_data = load_regular_json(Path(args.grype_json), "Grype JSON report")
+    if not isinstance(grype_data, dict):
+        print("[image-os-scan-policy] ERROR: Grype report is not a JSON object", file=sys.stderr)
+        return 1
+
+    report_data = build_report(
+        family=args.family,
+        image=args.image,
+        scanner_revision=args.scanner_rev,
+        grype_data=grype_data,
+        entries=entries,
+        today=today,
+    )
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report_data, indent=2) + "\n", encoding="utf-8")
+
+    for row in report_data["fixable_high_or_critical"]:
+        fixed_in = ", ".join(row["fixed_versions"]) or "unknown"
+        print(
+            f"[scan-runtime-image-os] FAIL {args.family} ({args.image}): "
+            f"{row['severity']} {row['vulnerability']} in {row['package']} {row['installed_version']} "
+            f"(fixed in: {fixed_in})",
+            file=sys.stderr,
+        )
+
+    print(
+        f"[scan-runtime-image-os] {args.family} ({args.image}): "
+        f"fixable_high_or_critical={len(report_data['fixable_high_or_critical'])} "
+        f"excepted={len(report_data['excepted'])} "
+        f"unfixed={len(report_data['unfixed'])}"
+    )
+
+    if args.summary:
+        summary_path = Path(args.summary)
+        summary_md = format_markdown_summary(report_data)
+        with summary_path.open("a", encoding="utf-8") as handle:
+            handle.write(summary_md)
+            if not summary_md.endswith("\n"):
+                handle.write("\n")
+
+    return 0
+
+
+def run_self_test() -> int:
+    today = datetime.date(2026, 12, 6)
+    sbom = {
+        "spdxVersion": "SPDX-2.3",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "packages": [
+            {
+                "name": "openssl",
+                "versionInfo": "3.0.17-1~deb12u2",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:deb/debian/openssl@3.0.17-1~deb12u2?arch=amd64&distro=debian-12",
+                    }
+                ],
+            },
+            {
+                "name": "zlib1g",
+                "versionInfo": "1:1.2.13.dfsg-1",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12",
+                    }
+                ],
+            },
+        ],
+    }
+
+    entries_doc = {
+        "schema_version": 1,
+        "exceptions": [
+            {
+                "vulnerability": "CVE-2025-15467",
+                "image": "egress",
+                "package": "openssl",
+                "reason": "Mitigated while Debian rebuild completes.",
+                "expires": "2027-01-15",
+                "issue": "#5402",
+            },
+            {
+                "vulnerability": "CVE-2025-99999",
+                "image": "egress",
+                "package": "openssl",
+                "reason": "Expired exception must not be emitted.",
+                "expires": "2026-12-05",
+                "issue": "#5402",
+            },
+            {
+                "vulnerability": "CVE-2025-88888",
+                "image": "pod-runtime",
+                "package": "openssl",
+                "reason": "Exception for another image must not apply to egress.",
+                "expires": "2027-01-15",
+                "issue": "#5402",
+            },
+        ],
+    }
+
+    parsed, failures = validate_exceptions(entries_doc, today, fail_on_expired=False)
+    assert not failures, f"unexpected validation failures: {failures}"
+    vex, expired_count, _ = render_openvex(image="egress", sbom=sbom, entries=parsed, today=today)
+    assert vex is not None, "expected OpenVEX doc for unexpired egress entry"
+    assert expired_count == 1, f"expected 1 expired entry, got {expired_count}"
+    assert len(vex["statements"]) == 1, vex["statements"]
+    stmt = vex["statements"][0]
+    assert stmt["vulnerability"]["name"] == "CVE-2025-15467"
+    assert stmt["products"] == [{"@id": "pkg:deb/debian/openssl"}]
+    assert stmt["status"] == "not_affected"
+
+    # When today passes expiry, zero VEX statements are emitted.
+    later = datetime.date(2027, 1, 16)
+    vex_expired, expired_later, _ = render_openvex(image="egress", sbom=sbom, entries=parsed, today=later)
+    assert vex_expired is None, "expired exceptions must not emit an OpenVEX document"
+    assert expired_later == 2, f"expected 2 expired entries on {later}, got {expired_later}"
+
+    grype_payload = {
+        "descriptor": {"db": {"status": {"built": "2026-12-06T06:20:04Z"}}},
+        "matches": [
+            {
+                "vulnerability": {
+                    "id": "CVE-2025-99999",
+                    "severity": "Critical",
+                    "fix": {"state": "fixed", "versions": ["3.0.18-1~deb12u2"]},
+                },
+                "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+            },
+            {
+                "vulnerability": {
+                    "id": "CVE-2026-107496",
+                    "severity": "High",
+                    "fix": {"state": "not-fixed", "versions": []},
+                },
+                "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+            },
+            {
+                "vulnerability": {
+                    "id": "CVE-2026-00001",
+                    "severity": "Medium",
+                    "fix": {"state": "fixed", "versions": ["1.2.14"]},
+                },
+                "artifact": {"name": "zlib1g", "version": "1:1.2.13.dfsg-1"},
+            },
+        ],
+        "ignoredMatches": [
+            {
+                "vulnerability": {
+                    "id": "CVE-2025-15467",
+                    "severity": "Critical",
+                    "fix": {"state": "fixed", "versions": ["3.0.18-1~deb12u2"]},
+                },
+                "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+            }
+        ],
+    }
+
+    report = build_report(
+        family="egress",
+        image="registry.example.com/codewire/egress@sha256:" + "1" * 64,
+        scanner_revision="47a53e3035dbbd040f3249bd2ac858617a7c8fd7",
+        grype_data=grype_payload,
+        entries=parsed,
+        today=today,
+    )
+    assert len(report["fixable_high_or_critical"]) == 1
+    assert report["fixable_high_or_critical"][0]["vulnerability"] == "CVE-2025-99999"
+    assert report["fixable_high_or_critical"][0]["fixed_versions"] == ["3.0.18-1~deb12u2"]
+    assert len(report["excepted"]) == 1
+    assert report["excepted"][0]["expires"] == "2027-01-15"
+    assert report["excepted"][0]["issue"] == "#5402"
+    assert len(report["unfixed"]) == 1
+    assert report["unfixed"][0]["vulnerability"] == "CVE-2026-107496"
+    assert report["unfixed"][0]["fix_state"] == "not-fixed"
+
+    md = format_markdown_summary(report)
+    assert "CVE-2025-99999" in md and "3.0.18-1~deb12u2" in md
+    assert "CVE-2025-15467" in md and "2027-01-15" in md
+    assert "CVE-2026-107496" in md and "not-fixed" in md
+
+    with tempfile.TemporaryDirectory(prefix="image-os-scan-policy-test.") as tmp:
+        tmp_path = Path(tmp)
+        exc_file = tmp_path / "exceptions.json"
+        sbom_file = tmp_path / "sbom.spdx.json"
+        vex_file = tmp_path / "out.openvex.json"
+        exc_file.write_text(json.dumps(entries_doc), encoding="utf-8")
+        sbom_file.write_text(json.dumps(sbom), encoding="utf-8")
+        rc = cmd_render_vex(argparse.Namespace(
+            image="egress",
+            sbom=str(sbom_file),
+            exceptions=str(exc_file),
+            output=str(vex_file),
+            today="2026-12-06",
+        ))
+        assert rc == 0 and vex_file.is_file()
+
+    print("[image-os-scan-policy] self-test passed")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OS-package image scan policy helper")
+    parser.add_argument("--self-test", action="store_true", help="Run offline self-tests")
+    subparsers = parser.add_subparsers(dest="command")
+
+    validate_p = subparsers.add_parser("validate")
+    validate_p.add_argument("--exceptions", required=True)
+    validate_p.add_argument("--today")
+    validate_p.add_argument("--fail-on-expired", action="store_true")
+    validate_p.set_defaults(func=cmd_validate)
+
+    vex_p = subparsers.add_parser("render-vex")
+    vex_p.add_argument("--image", required=True)
+    vex_p.add_argument("--sbom", required=True)
+    vex_p.add_argument("--exceptions", required=True)
+    vex_p.add_argument("--output", required=True)
+    vex_p.add_argument("--today")
+    vex_p.set_defaults(func=cmd_render_vex)
+
+    report_p = subparsers.add_parser("report")
+    report_p.add_argument("--family", required=True)
+    report_p.add_argument("--image", required=True)
+    report_p.add_argument("--scanner-rev", required=True)
+    report_p.add_argument("--grype-json", required=True)
+    report_p.add_argument("--exceptions", required=True)
+    report_p.add_argument("--output", required=True)
+    report_p.add_argument("--summary", default="")
+    report_p.add_argument("--today")
+    report_p.set_defaults(func=cmd_report)
+
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return run_self_test()
+    if not getattr(args, "func", None):
+        parser.print_help(sys.stderr)
+        return 2
+    try:
+        return args.func(args)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"[image-os-scan-policy] ERROR: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

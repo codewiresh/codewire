@@ -2178,6 +2178,8 @@ for guided_input in scripts/dev/test-cli-guided-launch.py scripts/dev/requiremen
 done
 run_paths_case source_approval_policy pull_request refs/pull/2255/head false \
   'policy' .supplychain/source-policy.json
+run_paths_case image_vulnerability_exceptions pull_request refs/pull/5402/head false \
+  'policy' .supplychain/image-vulnerability-exceptions.json
 for host_input in scripts/dev/test-cli-host-managed.py scripts/ci/tests/test-cli-host-managed.py scripts/dev/fixtures/host-member-managed-assets.py; do
   run_paths_case "host_managed_${host_input//\//_}" pull_request refs/pull/2255/head false \
     'policy rust rust_pkg_codewire_cli rust_pkg_codewire_cli_bin security security_js' "$host_input"
