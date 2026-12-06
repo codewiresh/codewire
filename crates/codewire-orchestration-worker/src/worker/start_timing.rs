@@ -6,9 +6,95 @@ use std::time::Duration;
 
 use k8s_openapi::jiff::Timestamp;
 
+use super::create::pool_route::{ColdReason, Route};
 use super::create::{SandboxWorkerCfg, runtime_profile_for_isolation_tier};
 use crate::sandbox::client::PodStartTimeline;
 use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, StartStage};
+
+/// User-facing reason a cold create did not claim a warm-pool sandbox (#6291).
+/// Written to `environment_logs` pod-stage metadata as `"cold_reason"`; the
+/// CLI maps these closed tokens to plain-English explanations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColdStartReason {
+    /// Warm pools are enabled and this image is kept warm, but no ready
+    /// sandbox of this size was available (size not pooled, pool empty or
+    /// exhausted, or rotating).
+    NoReadySandbox,
+    /// The environment's image is not kept in a warm pool.
+    ImageNotWarm,
+    /// Warm pools are not configured or have zero active members.
+    WarmPoolDisabled,
+}
+
+impl ColdStartReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoReadySandbox => "no_ready_sandbox",
+            Self::ImageNotWarm => "image_not_warm",
+            Self::WarmPoolDisabled => "warm_pool_disabled",
+        }
+    }
+}
+
+/// Whether this worker configuration enables at least one warm pool with a
+/// positive member target.
+pub(super) fn warm_pools_enabled(cfg: &SandboxWorkerCfg) -> bool {
+    matches!(
+        cfg.configured_warm_pools(),
+        Ok(Some(resolved)) if resolved.pools.iter().any(|entry| entry.configured.members > 0)
+    )
+}
+
+/// Maps a create's warm-pool routing decision to the closed `"cold_reason"`
+/// token written on cold pod-stage rows.
+pub(super) fn cold_start_reason_for_route(
+    cfg: &SandboxWorkerCfg,
+    route: &Route,
+    direct_pool_missed: bool,
+) -> Option<ColdStartReason> {
+    if direct_pool_missed {
+        return Some(ColdStartReason::NoReadySandbox);
+    }
+    if !warm_pools_enabled(cfg) {
+        return Some(ColdStartReason::WarmPoolDisabled);
+    }
+    match route {
+        // A pool Claim that still landed cold because the controller had no
+        // ready member to adopt.
+        Route::Pool { .. } => Some(ColdStartReason::NoReadySandbox),
+        Route::Cold(ColdReason::Unconfigured) => Some(ColdStartReason::WarmPoolDisabled),
+        Route::Cold(ColdReason::Image) => Some(ColdStartReason::ImageNotWarm),
+        Route::Cold(
+            ColdReason::Shape
+            | ColdReason::Revision
+            | ColdReason::StaleMembers
+            | ColdReason::Unavailable
+            | ColdReason::Reclaimed,
+        ) => Some(ColdStartReason::NoReadySandbox),
+        Route::Cold(
+            ColdReason::Tier
+            | ColdReason::DedicatedCpu
+            | ColdReason::Identity
+            | ColdReason::Rendering
+            | ColdReason::Controller
+            | ColdReason::SourceSnapshot,
+        ) => None,
+    }
+}
+
+/// Resolves the cold-start reason at `mark_running`: uses the reason captured
+/// during `create_claim`, or falls back to `WarmPoolDisabled` when warm pools
+/// are off and `create_claim` ran in an earlier activity attempt.
+pub(super) fn resolve_cold_start_reason(
+    cfg: &SandboxWorkerCfg,
+    path: StartPath,
+    captured: Option<ColdStartReason>,
+) -> Option<ColdStartReason> {
+    if path != StartPath::Cold {
+        return None;
+    }
+    captured.or_else(|| (!warm_pools_enabled(cfg)).then_some(ColdStartReason::WarmPoolDisabled))
+}
 
 /// One workspace Pod start stage between two consecutive Kubernetes marks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,15 +111,28 @@ impl PodStageTiming {
     /// once however many times create reaches it.
     /// The row's metadata. `start_path` tells a reader whether this Pod
     /// booted for the create (cold, resume) or earlier as a warm pool member,
-    /// whose start is not part of the create's time.
-    pub fn metadata(&self, pod_uid: &str, path: StartPath) -> serde_json::Value {
-        serde_json::json!({
+    /// whose start is not part of the create's time. `cold_reason` is emitted
+    /// only on cold starts when known.
+    pub fn metadata(
+        &self,
+        pod_uid: &str,
+        path: StartPath,
+        cold_reason: Option<ColdStartReason>,
+    ) -> serde_json::Value {
+        let mut metadata = serde_json::json!({
             "duration_ms": duration_ms(self.duration),
             "at": self.completed_at.to_string(),
             "since_pod_created_ms": duration_ms(self.since_pod_created),
             "pod_uid": pod_uid,
             "start_path": path.as_str(),
-        })
+        });
+        if path == StartPath::Cold
+            && let Some(reason) = cold_reason
+            && let Some(object) = metadata.as_object_mut()
+        {
+            object.insert("cold_reason".to_owned(), reason.as_str().into());
+        }
+        metadata
     }
 }
 
@@ -340,7 +439,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            stages[1].metadata("pod-uid-1", StartPath::Cold),
+            stages[1].metadata("pod-uid-1", StartPath::Cold, None),
             serde_json::json!({
                 "duration_ms": 33_000,
                 "at": at(36).unwrap().to_string(),
@@ -352,7 +451,7 @@ mod tests {
         // A warm member's rows say so, so a reader does not count its boot
         // in the create that claimed it.
         assert_eq!(
-            stages[1].metadata("pod-uid-1", StartPath::Warm)["start_path"],
+            stages[1].metadata("pod-uid-1", StartPath::Warm, None)["start_path"],
             "warm"
         );
     }
@@ -464,7 +563,10 @@ mod tests {
         for stage in &stages {
             assert!(POD_STAGE_PHASES.contains(&stage.stage.as_str()));
             assert!(stage.stage.as_str().starts_with("pod_"));
-            assert_eq!(stage.metadata("uid", StartPath::Cold)["pod_uid"], "uid");
+            assert_eq!(
+                stage.metadata("uid", StartPath::Cold, None)["pod_uid"],
+                "uid"
+            );
         }
         let created = &stages[0];
         assert_eq!(created.completed_at, at(0).unwrap());
@@ -629,5 +731,217 @@ mod tests {
             with_since_accepted(None, Some(Duration::from_millis(9))),
             Some(serde_json::json!({ "since_accepted_ms": 9 }))
         );
+    }
+
+    #[test]
+    fn cold_reason_metadata_is_recorded_only_on_cold_starts() {
+        let stages = pod_stage_timings(&cold_commodity_pod(), StartPath::Cold);
+        let stage = &stages[0];
+
+        for (reason, expected) in [
+            (ColdStartReason::NoReadySandbox, "no_ready_sandbox"),
+            (ColdStartReason::ImageNotWarm, "image_not_warm"),
+            (ColdStartReason::WarmPoolDisabled, "warm_pool_disabled"),
+        ] {
+            let cold = stage.metadata("pod-uid-1", StartPath::Cold, Some(reason));
+            assert_eq!(cold["start_path"], "cold");
+            assert_eq!(cold["cold_reason"], expected);
+
+            // Warm and resume starts must never emit cold_reason even if a
+            // caller passes one.
+            for non_cold in [StartPath::Warm, StartPath::Resume] {
+                let meta = stage.metadata("pod-uid-1", non_cold, Some(reason));
+                assert_eq!(meta["start_path"], non_cold.as_str());
+                assert!(
+                    meta.get("cold_reason").is_none(),
+                    "non-cold path {non_cold:?} must omit cold_reason: {meta}"
+                );
+            }
+        }
+
+        // Fallback cold start with no known reason omits cold_reason.
+        let fallback = stage.metadata("pod-uid-1", StartPath::Cold, None);
+        assert_eq!(fallback["start_path"], "cold");
+        assert!(fallback.get("cold_reason").is_none());
+    }
+
+    #[test]
+    fn cold_start_reason_for_route_maps_warm_pool_disabled_custom_image_and_exhausted_pool() {
+        let disabled_empty = SandboxWorkerCfg::default();
+        let disabled_zero = SandboxWorkerCfg {
+            warm_pool_shapes: "2000m/8192Mi/120Gi=0".into(),
+            ..Default::default()
+        };
+        let enabled = SandboxWorkerCfg {
+            warm_pool_shapes: "2000m/8192Mi/120Gi=2,4000m/16384Mi/120Gi=0".into(),
+            ..Default::default()
+        };
+
+        assert!(!warm_pools_enabled(&disabled_empty));
+        assert!(!warm_pools_enabled(&disabled_zero));
+        assert!(warm_pools_enabled(&enabled));
+
+        // Warm pool turned off (unset or all zero members) -> warm_pool_disabled.
+        for cfg in [&disabled_empty, &disabled_zero] {
+            assert_eq!(
+                cold_start_reason_for_route(cfg, &Route::Cold(ColdReason::Unconfigured), false),
+                Some(ColdStartReason::WarmPoolDisabled)
+            );
+            assert_eq!(
+                cold_start_reason_for_route(cfg, &Route::Cold(ColdReason::Shape), false),
+                Some(ColdStartReason::WarmPoolDisabled)
+            );
+            assert_eq!(
+                resolve_cold_start_reason(cfg, StartPath::Cold, None),
+                Some(ColdStartReason::WarmPoolDisabled)
+            );
+        }
+
+        // Custom / non-warm-kept image with warm pools enabled -> image_not_warm.
+        assert_eq!(
+            cold_start_reason_for_route(&enabled, &Route::Cold(ColdReason::Image), false),
+            Some(ColdStartReason::ImageNotWarm)
+        );
+
+        // Warm-eligible image with unpooled size, empty/exhausted direct or
+        // legacy warm pool, rotation, or reclaim -> no_ready_sandbox.
+        assert_eq!(
+            cold_start_reason_for_route(&enabled, &Route::Cold(ColdReason::Revision), true),
+            Some(ColdStartReason::NoReadySandbox)
+        );
+        assert_eq!(
+            cold_start_reason_for_route(
+                &enabled,
+                &Route::Pool {
+                    name: "cw-pool-2000m-8192mi-120gi-abcd1234".into(),
+                },
+                false,
+            ),
+            Some(ColdStartReason::NoReadySandbox)
+        );
+        for reason in [
+            ColdReason::Shape,
+            ColdReason::Revision,
+            ColdReason::StaleMembers,
+            ColdReason::Unavailable,
+            ColdReason::Reclaimed,
+        ] {
+            assert_eq!(
+                cold_start_reason_for_route(&enabled, &Route::Cold(reason), false),
+                Some(ColdStartReason::NoReadySandbox),
+                "{reason:?}"
+            );
+        }
+
+        // Non-pooled tiers/snapshots/cluster-internal reasons fall back cleanly to None.
+        for reason in [
+            ColdReason::Tier,
+            ColdReason::DedicatedCpu,
+            ColdReason::Identity,
+            ColdReason::Rendering,
+            ColdReason::Controller,
+            ColdReason::SourceSnapshot,
+        ] {
+            assert_eq!(
+                cold_start_reason_for_route(&enabled, &Route::Cold(reason), false),
+                None,
+                "{reason:?}"
+            );
+        }
+
+        // Non-cold paths resolve to None even if a reason was captured.
+        assert_eq!(
+            resolve_cold_start_reason(
+                &enabled,
+                StartPath::Warm,
+                Some(ColdStartReason::NoReadySandbox)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_cold_start_reason(
+                &disabled_empty,
+                StartPath::Resume,
+                Some(ColdStartReason::WarmPoolDisabled)
+            ),
+            None
+        );
+        // Cold path preserves captured reason when warm pools are enabled.
+        assert_eq!(
+            resolve_cold_start_reason(
+                &enabled,
+                StartPath::Cold,
+                Some(ColdStartReason::ImageNotWarm)
+            ),
+            Some(ColdStartReason::ImageNotWarm)
+        );
+        assert_eq!(
+            resolve_cold_start_reason(&enabled, StartPath::Cold, None),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_config_warm_pool_settings_drive_cold_reason_tokens() {
+        use crate::sandbox::runtime_config::{
+            SandboxRuntimeConfig, WarmPoolEntryConfig, WarmPoolJsonConfig,
+        };
+
+        let mut cfg = SandboxWorkerCfg {
+            runtime_config: Some(SandboxRuntimeConfig {
+                default_profile: "standard".into(),
+                standard: None,
+                warm_pool: None,
+            }),
+            ..Default::default()
+        };
+        assert!(!warm_pools_enabled(&cfg));
+        assert_eq!(
+            cold_start_reason_for_route(&cfg, &Route::Cold(ColdReason::Unconfigured), false),
+            Some(ColdStartReason::WarmPoolDisabled)
+        );
+
+        cfg.runtime_config = Some(SandboxRuntimeConfig {
+            default_profile: "standard".into(),
+            standard: None,
+            warm_pool: Some(WarmPoolJsonConfig {
+                max_node_percent: None,
+                pools: vec![WarmPoolEntryConfig {
+                    cpu_millicores: 2000,
+                    memory_mib: 8192,
+                    disk_gib: 120,
+                    members: 0,
+                    profile: Some("standard".into()),
+                }],
+            }),
+        });
+        assert!(!warm_pools_enabled(&cfg));
+        assert_eq!(
+            cold_start_reason_for_route(&cfg, &Route::Cold(ColdReason::Shape), false),
+            Some(ColdStartReason::WarmPoolDisabled)
+        );
+
+        cfg.runtime_config = Some(SandboxRuntimeConfig {
+            default_profile: "standard".into(),
+            standard: None,
+            warm_pool: Some(WarmPoolJsonConfig {
+                max_node_percent: None,
+                pools: vec![WarmPoolEntryConfig {
+                    cpu_millicores: 2000,
+                    memory_mib: 8192,
+                    disk_gib: 120,
+                    members: 2,
+                    profile: Some("standard".into()),
+                }],
+            }),
+        });
+        assert!(warm_pools_enabled(&cfg));
+        let stages = pod_stage_timings(&cold_commodity_pod(), StartPath::Cold);
+        let meta = stages[0].metadata(
+            "pod-uid-1",
+            StartPath::Cold,
+            cold_start_reason_for_route(&cfg, &Route::Cold(ColdReason::Image), false),
+        );
+        assert_eq!(meta["cold_reason"], "image_not_warm");
     }
 }

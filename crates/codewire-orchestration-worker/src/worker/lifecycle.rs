@@ -1110,6 +1110,7 @@ pub async fn handle_environment_start(
                 super::create::volume_reader(ctx.runtime.as_deref(), &ns).as_ref(),
                 &probe,
                 StartPath::Resume,
+                None,
                 profile,
             )
             .await

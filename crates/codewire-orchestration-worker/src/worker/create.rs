@@ -13,8 +13,9 @@ use super::env_data::{
 };
 use super::env_log::emit_authoritative_environment_log_for_states;
 use super::start_timing::{
-    POD_STAGE_PHASES, bind_stage_path, create_milestone_path, duration_ms, pod_stage_timings,
-    record_create_milestone, since_accepted, start_profile, with_since_accepted,
+    ColdStartReason, POD_STAGE_PHASES, bind_stage_path, cold_start_reason_for_route,
+    create_milestone_path, duration_ms, pod_stage_timings, record_create_milestone,
+    resolve_cold_start_reason, since_accepted, start_profile, with_since_accepted,
 };
 use super::workspace_binding::{
     EarlyBind, FastBindContext, bind_before_ready_with, bind_workspace_runtime, claim_of,
@@ -793,6 +794,8 @@ async fn run_environment_create(
     // Program #2238 C3: after a pool-born Claim failed its first bind and
     // was re-claimed, this attempt claims cold.
     let mut reclaimed_cold = false;
+    // #6291: closed reason captured at `create_claim` when the create goes cold.
+    let mut cold_reason: Option<ColdStartReason> = None;
     // #6790: on an inline warm create, the brand-new environment has no Claim
     // immediately after EnsureNamespace, so skip one guaranteed-404 probe.
     let mut skip_next_probe = false;
@@ -1335,6 +1338,7 @@ async fn run_environment_create(
                 } else {
                     None
                 };
+                let mut direct_pool_missed = false;
                 if already_direct || direct_target.is_some() {
                     match direct_warm::try_direct_warm_create(
                         ctx,
@@ -1357,6 +1361,7 @@ async fn run_environment_create(
                                     .await?;
                                 return Ok(None);
                             }
+                            direct_pool_missed = direct_target.is_some() && ctx.kube.is_some();
                         }
                         Err(e) => {
                             if direct_warm::direct_create_authority_lost(&e) {
@@ -1390,12 +1395,16 @@ async fn run_environment_create(
                 // Program #2238 C3: claim from a shared warm pool only when
                 // every routing condition holds; otherwise cold, unchanged.
                 // The shared rendering is never written for one environment.
-                let (pick, claim_path) = if let Some(pool_name) = seeded_pool
+                let (pick, claim_path, claim_cold_reason) = if let Some(pool_name) = seeded_pool
                     && !reclaimed_cold
                 {
                     pool_route::record_pool_route();
                     tracing::info!(env = env_id, pool = %pool_name, "create: claiming from a warm pool");
-                    (Pick::Pool(pool_name), StartPath::Warm)
+                    (
+                        Pick::Pool(pool_name),
+                        StartPath::Warm,
+                        Some(ColdStartReason::NoReadySandbox),
+                    )
                 } else {
                     let route = pool_route::route(
                         cfg,
@@ -1407,14 +1416,16 @@ async fn run_environment_create(
                         reclaimed_cold,
                     )
                     .await;
+                    let reason = cold_start_reason_for_route(cfg, &route, direct_pool_missed);
                     match &route {
                         pool_route::Route::Pool { name } => {
                             tracing::info!(env = env_id, pool = %name, "create: claiming from a warm pool");
-                            (Pick::Pool(name.clone()), StartPath::Warm)
+                            (Pick::Pool(name.clone()), StartPath::Warm, reason)
                         }
-                        pool_route::Route::Cold(_) => (Pick::Cold, StartPath::Cold),
+                        pool_route::Route::Cold(_) => (Pick::Cold, StartPath::Cold, reason),
                     }
                 };
+                cold_reason = claim_cold_reason;
                 if claim_path == StartPath::Cold && routes == Routes::WarmOnly {
                     emit_create_log(authority, "create_claim", "deferred", "", None).await?;
                     return Ok(None);
@@ -1815,6 +1826,7 @@ async fn run_environment_create(
                                 volumes.as_ref(),
                                 &probe,
                                 start_path,
+                                resolve_cold_start_reason(cfg, start_path, cold_reason),
                                 profile,
                             )
                             .await?;
@@ -2178,6 +2190,7 @@ impl DeferredPodMarks {
             volumes,
             &self.probe,
             self.path,
+            None,
             self.profile,
         )
         .await
@@ -2201,6 +2214,7 @@ pub(super) async fn record_pod_start_marks(
     volumes: Option<&VolumeReader<'_>>,
     probe: &RuntimeProbe,
     path: StartPath,
+    cold_reason: Option<ColdStartReason>,
     profile: StartProfile,
 ) -> anyhow::Result<()> {
     if probe.pod_uid.is_empty() {
@@ -2256,7 +2270,7 @@ pub(super) async fn record_pod_start_marks(
             timing.stage.as_str(),
             "completed",
             "",
-            Some(timing.metadata(&probe.pod_uid, path)),
+            Some(timing.metadata(&probe.pod_uid, path, cold_reason)),
         )
         .await?;
         observe_create_stage(timing.stage, path, profile, timing.duration);

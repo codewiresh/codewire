@@ -1007,3 +1007,111 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
         Some(ColdReason::Tier)
     );
 }
+
+#[tokio::test]
+async fn route_decisions_map_to_closed_cold_start_reason_tokens() {
+    use crate::runtime::fake::FakeRuntimeDriver;
+    use crate::worker::start_timing::{ColdStartReason, cold_start_reason_for_route};
+
+    let placement = Placement::new(NAMESPACE);
+    let canonical = canonical_workspace_runtime_image();
+    let custom_image = "registry.example.invalid/custom/workspace@sha256:4444444444444444444444444444444444444444444444444444444444444444";
+    let small = environment(1000, 4096, 10);
+    let unpooled_size = environment(4000, 16384, 120);
+
+    // 1. Warm pool turned off -> warm_pool_disabled.
+    let disabled_cfg = dev_cfg("");
+    let runtime = FakeRuntimeDriver::default();
+    let disabled_route = route(
+        &disabled_cfg,
+        &small,
+        canonical,
+        &opts(&disabled_cfg, &small, canonical),
+        &runtime,
+        &placement,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cold_start_reason_for_route(&disabled_cfg, &disabled_route, false)
+            .map(ColdStartReason::as_str),
+        Some("warm_pool_disabled")
+    );
+
+    // 2. Warm pools enabled, custom image -> image_not_warm.
+    let enabled_cfg = dev_cfg(SHAPES);
+    let custom_route = route(
+        &enabled_cfg,
+        &small,
+        custom_image,
+        &opts(&enabled_cfg, &small, custom_image),
+        &runtime,
+        &placement,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &custom_route, false)
+            .map(ColdStartReason::as_str),
+        Some("image_not_warm")
+    );
+
+    // 3. Warm pools enabled, warm-eligible default image, unpooled shape -> no_ready_sandbox.
+    let unpooled_route = route(
+        &enabled_cfg,
+        &unpooled_size,
+        canonical,
+        &opts(&enabled_cfg, &unpooled_size, canonical),
+        &runtime,
+        &placement,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &unpooled_route, false)
+            .map(ColdStartReason::as_str),
+        Some("no_ready_sandbox")
+    );
+
+    // 4. Warm pools enabled, matching shape, empty/not-current live pool -> no_ready_sandbox.
+    *runtime.pool_state.lock().unwrap() = Some(PoolState::NotCurrent);
+    let empty_route = route(
+        &enabled_cfg,
+        &small,
+        canonical,
+        &opts(&enabled_cfg, &small, canonical),
+        &runtime,
+        &placement,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &empty_route, false).map(ColdStartReason::as_str),
+        Some("no_ready_sandbox")
+    );
+
+    // 5. Warm pools enabled, direct warm-Pod pool missed -> no_ready_sandbox.
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &empty_route, true).map(ColdStartReason::as_str),
+        Some("no_ready_sandbox")
+    );
+
+    // 6. Claim routed to warm pool that still booted cold -> no_ready_sandbox.
+    *runtime.pool_state.lock().unwrap() = Some(PoolState::Claimable {
+        pool: "cw-pool-1000m-4096mi-10gi-abcd1234".into(),
+    });
+    let pool_route = route(
+        &enabled_cfg,
+        &small,
+        canonical,
+        &opts(&enabled_cfg, &small, canonical),
+        &runtime,
+        &placement,
+        false,
+    )
+    .await;
+    assert_eq!(
+        cold_start_reason_for_route(&enabled_cfg, &pool_route, false).map(ColdStartReason::as_str),
+        Some("no_ready_sandbox")
+    );
+}

@@ -150,3 +150,85 @@ async fn db_marks_a_lost_authority_refuses_change_nothing_and_fail_nothing() -> 
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_marks_record_cold_reason_only_for_cold_starts() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed_running(&db).await?;
+        let authority = ActivityAuthority::capture(&db.pool, ENVIRONMENT, GENERATION).await?;
+
+        let cold_probe = RuntimeProbe {
+            pod_uid: POD.to_owned(),
+            pod_timeline: timeline(),
+            ..Default::default()
+        };
+        record_pod_start_marks(
+            &db.pool,
+            &authority,
+            None,
+            &cold_probe,
+            StartPath::Cold,
+            Some(ColdStartReason::NoReadySandbox),
+            StartProfile::Standard,
+        )
+        .await?;
+
+        let cold_reasons: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT metadata->>'start_path', metadata->>'cold_reason' \
+               FROM environment_logs \
+              WHERE environment_id = $1 AND metadata->>'pod_uid' = $2",
+        )
+        .bind(ENVIRONMENT)
+        .bind(POD)
+        .fetch_all(&db.pool)
+        .await?;
+        ensure!(!cold_reasons.is_empty(), "cold pod marks were written");
+        for (start_path, cold_reason) in &cold_reasons {
+            ensure!(start_path == "cold", "unexpected start_path {start_path}");
+            ensure!(
+                cold_reason.as_deref() == Some("no_ready_sandbox"),
+                "unexpected cold_reason {cold_reason:?}"
+            );
+        }
+
+        // A resumed Pod records no cold_reason even if one were passed.
+        let resume_probe = RuntimeProbe {
+            pod_uid: OTHER_POD.to_owned(),
+            pod_timeline: timeline(),
+            ..Default::default()
+        };
+        record_pod_start_marks(
+            &db.pool,
+            &authority,
+            None,
+            &resume_probe,
+            StartPath::Resume,
+            Some(ColdStartReason::WarmPoolDisabled),
+            StartProfile::Standard,
+        )
+        .await?;
+
+        let resume_reasons: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT metadata->>'start_path', metadata->>'cold_reason' \
+               FROM environment_logs \
+              WHERE environment_id = $1 AND metadata->>'pod_uid' = $2",
+        )
+        .bind(ENVIRONMENT)
+        .bind(OTHER_POD)
+        .fetch_all(&db.pool)
+        .await?;
+        ensure!(!resume_reasons.is_empty(), "resume pod marks were written");
+        for (start_path, cold_reason) in &resume_reasons {
+            ensure!(start_path == "resume", "unexpected start_path {start_path}");
+            ensure!(
+                cold_reason.is_none(),
+                "resume must omit cold_reason: {cold_reason:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
