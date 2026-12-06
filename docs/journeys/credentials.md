@@ -9,7 +9,7 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-01. Every step not listed as observed is **not yet
+Updated 2026-12-06. Every step not listed as observed is **not yet
 observed**.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
@@ -35,6 +35,8 @@ observed**.
 | `cred-wording` | not yet observed | not yet observed | not yet observed |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
 | `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
+| `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
+| `cred-host-bound-basic-git` | not yet observed | not yet observed | not yet observed |
 | `cred-first-run` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
@@ -1827,6 +1829,170 @@ Proposed, not yet shipped (#6555). Written first. The rules are in
   - **Not yet observed:** Linux local VM, Mac local VM, CLI browser sign-in /
     reconnect / revoke / delete, `locked` egress policy, non-intercepted
     placement, and dashboard UI surfaces.
+
+## 21. `cred-host-bound-header`: add a host-bound header credential and swap it at the front door
+
+Proposed, not yet shipped (#5043). Written first. The rules are in
+[`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
+"Host-bound credentials: generic bearer and basic (#5043)".
+
+- **Entry points:** `cw credentials --local|--cloud add bound --name NAME
+  --host FIXTURE [--header HEADER] [--scheme SCHEME] [--prefix PREFIX]` (no
+  command yet; #5043), profile selection of `bound/<id>` (no command yet;
+  #5043), `cw credentials --local|--cloud list`, `rotate`, `revoke`, and
+  `delete`.
+- **States to exercise:**
+  - enrolling a synthetic canary token via stdin and via the hidden prompt in
+    both `--local` and `--cloud`, covering:
+    - default `Authorization: Bearer` (vendor API token);
+    - explicit `--header Authorization --scheme token` (Forgejo / Gitea API
+      token);
+    - custom header with no scheme, `--header X-Api-Key --scheme none`;
+  - enrollment and profile-save refusals:
+    - wildcard host (`*.example.com`), IP address (`1.1.1.1`), non-443 port
+      (`api.example.com:8443`), single-label or internal host (`api.local`),
+      built-in provider host (`api.anthropic.com`), deployment-owned reserved
+      host (`bound_host_reserved`), and refused header (`Cookie`, `Host`,
+      `X-Forwarded-For`, `Codewire-Refusal`);
+    - attempting to change hosts, header, or scheme without creating a new
+      credential (fixed-binding / re-entry rule);
+    - selecting two `header` credentials naming the same host in one profile
+      (`bound_host_conflict`);
+    - organization ownership gate: a plain organization member is refused
+      creating or rotating an organization `bound` credential; an organization
+      admin succeeds, a member selects it through a profile, and the swap audit
+      records the member's user ID;
+  - using the credential inside a Linux local VM, a Mac local VM, and a hosted
+    Sandbox on Dev against `FIXTURE` (the Dev HTTPS echo fixture described in
+    [`docs/journeys/host-bound-secrets.md`](host-bound-secrets.md) that
+    records SHA-256 digests of received headers without logging values), a
+    second bound host `FIXTURE_B`, and an unbound host `OTHER`;
+  - response redaction: `https://FIXTURE/echo` returns the response with the
+    canary redacted in raw, JSON-escaped, percent-encoded, and base64 forms;
+  - fail-closed runtime refusals:
+    - sending `$VAR` to unbound host `OTHER` delivers only the `cwp1_`
+      placeholder and never the canary;
+    - replaying `$VAR` to another bound host `FIXTURE_B` returns `403` with
+      `Codewire-Refusal: credential_not_bound_to_host` and is never forwarded;
+    - sending `$VAR` to `FIXTURE` in another header (`X-Other-Header`), with a
+      wrong scheme (`Basic` instead of `Bearer`), in the query string
+      (`?token=$VAR` or percent-encoded), or in the request body returns `403`
+      with `Codewire-Refusal: placeholder_outside_binding` and is never
+      forwarded;
+    - sending `$VAR` beside a second credential header or a duplicated bound
+      header returns `400` with `Codewire-Refusal: credential_conflict` and is
+      never forwarded;
+    - in a hosted Sandbox, sending a plain application secret or non-Codewire
+      token to `FIXTURE` returns `403` with
+      `Codewire-Refusal: selected_credential_only`;
+    - under the `locked` network policy without an allow rule for
+      `FIXTURE:443`, the request is denied by egress policy;
+    - rotating the token (`rotate NAME`) swaps in the new canary on the next
+      request without changing the binding; revoking (`revoke NAME`) makes the
+      next request fail closed (`403 credential_revoked`) without reaching
+      `FIXTURE`; deleting (`delete NAME`) removes the credential once unset
+      from profiles.
+- **Driving it:**
+  1. Enrol the synthetic canary bound to `FIXTURE` (`add bound`, no command
+     yet; #5043), select it in a scratch profile, and create a Linux local VM
+     and a Dev hosted Sandbox with that profile and a network policy allowing
+     `FIXTURE`, `FIXTURE_B`, and `OTHER` on port 443.
+  2. Inside the environment, inspect the projected environment variable, send
+     `curl -H "Authorization: Bearer $VAR" https://FIXTURE/`, repeat to
+     `https://FIXTURE/echo`, and send the same header to `https://OTHER/` and
+     `https://FIXTURE_B/`.
+  3. Exercise each wrong-header, wrong-scheme, query, body, duplicate-header,
+     plain-secret (hosted), `locked` policy, rotate, and revoke case above,
+     then run `scripts/ci/verify/scan-token-shapes.py` and grep the
+     environment for the canary.
+- **Proof:**
+  - inside the environment, the projected variable holds a `cwp1_` placeholder
+    (`<prefix>cwp1_` + 43 base64url characters), never the canary; a second
+    environment selecting the same profile receives a distinct placeholder;
+  - `FIXTURE` records the SHA-256 digest of `<scheme> <canary>` (matching
+    `Bearer`, `token`, and `none` cases); `FIXTURE/echo` contains no raw,
+    JSON-escaped, percent-encoded, or base64 canary;
+  - `OTHER` records only the placeholder digest, never the canary; `FIXTURE_B`
+    and every wrong-header, wrong-scheme, query, body, and conflict probe
+    return the expected `403`/`400` `Codewire-Refusal` header and never reach
+    the upstream host;
+  - `scripts/ci/verify/scan-token-shapes.py` and a canary scan across
+    `/proc/*/environ`, workspace files, and logs find zero canary bytes;
+  - audit records one closed line per swap and refusal naming credential ID,
+    acting user ID, canonical host, presentation `header`, and outcome, with
+    no token, placeholder, path, or header value.
+- **Gotchas:** compare SHA-256 digests only; never print the canary. Changing a
+  profile's bound hosts takes effect on a restart locally or a replacement Pod
+  hosted, never by mutating a live front door.
+- **Observed:** not yet observed.
+
+## 22. `cred-host-bound-basic-git`: clone a private repository from a non-GitHub forge over HTTPS through the front door
+
+Proposed, not yet shipped (#5043). Written first. The rules are in
+[`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
+"Host-bound credentials: generic bearer and basic (#5043)".
+
+- **Entry points:** `cw credentials --local|--cloud add bound --name NAME
+  --host FORGE_HOST --basic [--username USER]` (no command yet; #5043), profile
+  selection of `bound/<id>` (no command yet; #5043), and
+  `git clone https://FORGE_HOST/OWNER/PRIVATE_REPO.git` inside the environment.
+- **States to exercise:**
+  - enrolling a `basic` bound credential for a non-GitHub forge host
+    (`FORGE_HOST`) with a scoped private-repository token and non-secret
+    username;
+  - selecting that `basic` credential in the same profile alongside a `header`
+    bound credential (for example `Authorization: token`) on `FORGE_HOST`,
+    proving one profile serves both the forge's REST API and Git over HTTPS on
+    the same host without `bound_host_conflict` (while two `basic` credentials
+    or an `Authorization: Basic` `header` credential beside `basic` on
+    `FORGE_HOST` are refused `bound_host_conflict`);
+  - cloning a private repository from `https://FORGE_HOST/OWNER/PRIVATE_REPO.git`
+    over HTTPS inside a Linux local VM, a Mac local VM, and a hosted Sandbox on
+    Dev;
+  - verifying Git's configuration inside the environment has a credential
+    helper for `https://FORGE_HOST` and `http.https://FORGE_HOST/.sslCAInfo`,
+    and **no** `url.*.insteadOf` rewrite for `FORGE_HOST`;
+  - fail-closed checks:
+    - sending the `basic` placeholder to an unbound host `OTHER` delivers only
+      the placeholder and never the forge token;
+    - sending the `basic` placeholder to another intercepted host `FIXTURE_B`
+      returns `403` (`credential_not_bound_to_host`) and is never forwarded;
+    - sending the `basic` placeholder in `Authorization: Bearer <placeholder>`
+      or another header, query string, or body on `FORGE_HOST` returns `403`
+      (`placeholder_outside_binding`), and sending the paired forge API
+      `header` placeholder inside `Authorization: Basic` on `FORGE_HOST` also
+      returns `403` (`placeholder_outside_binding`);
+    - revoking the `basic` credential makes the next `git ls-remote` fail
+      closed (`403 credential_revoked`) without reaching `FORGE_HOST`.
+- **Driving it:**
+  1. Enrol the `basic` credential for `FORGE_HOST` (and a paired `header`
+     credential for `FORGE_HOST`'s API; no command yet; #5043), select both in
+     one profile, and start a Linux local VM and a Dev hosted Sandbox.
+  2. Inside the environment, inspect `git config --list` and invoke the
+     configured Git credential helper for `https://FORGE_HOST` and for
+     `https://OTHER`.
+  3. Run `git clone https://FORGE_HOST/OWNER/PRIVATE_REPO.git`, run a paired
+     forge API request with the `header` credential's placeholder variable,
+     and run the cross-host, cross-presentation, and post-revoke probes above.
+- **Proof:**
+  - `git clone https://FORGE_HOST/OWNER/PRIVATE_REPO.git` succeeds through the
+    front door, and the paired API request on `FORGE_HOST` succeeds with its
+    own distinct `cwp1_` placeholder;
+  - Git's credential helper returns the configured non-secret username and a
+    `cwp1_` placeholder for `https://FORGE_HOST` and returns nothing for
+    `https://OTHER`; `git config --list` contains no `insteadOf` rewrite for
+    `FORGE_HOST`;
+  - neither the forge Git token nor the forge API token appears in the
+    environment's variables, `.git/config`, `~/.git-credentials`,
+    `/proc/*/environ`, or logs (`scripts/ci/verify/scan-token-shapes.py` and
+    canary scan clean);
+  - every cross-host, cross-presentation, and post-revoke probe fails closed
+    with the expected `403` refusal and never forwards the real token.
+- **Gotchas:** SSH to a non-GitHub forge uses the SSH signer and
+  `codewire.yaml` `known_hosts` pins, not this credential. Use a short-lived,
+  scoped test repository token for the walk and revoke and delete it
+  immediately afterwards.
+- **Observed:** not yet observed.
 
 ## 21. `cred-first-run`: first run, empty lists and signed-out choices
 

@@ -3556,6 +3556,214 @@ hosted Sandbox (#4717). The one difference is the hosted refusal of an
 uncarried request on a bound host, which is the hosted rule for every
 intercepted host.
 
+### Host-bound credentials: generic bearer and basic (#5043)
+
+Proposed, not yet shipped (#5043; accepted design in `private-docs:
+designs/2026-11-22-host-bound-credentials.md`). A host-bound credential lets the
+broker hold a static vendor API token or self-hosted forge token (for example, a
+vendor's self-hosted agent-session token, or a Forgejo, Gitea, or GitLab token)
+bound to exact HTTPS hosts and a fixed presentation (`header` or `basic`). Unlike
+a plain application secret — which is injected raw and readable by every process
+in the environment — a host-bound credential keeps provider material outside the
+Sandbox or local VM: the environment receives only a per-environment `cwp1_`
+placeholder, and the TLS front door swaps in the real token only on the bound
+hosts in the bound form. The acceptance journeys are
+[`docs/journeys/credentials.md`](../journeys/credentials.md)
+(`cred-host-bound-header` and `cred-host-bound-basic-git`).
+
+It shares the binding parser, host and header validation, presentation forms,
+profile slot grammar, and front-door swap and redaction engine already built for
+host-bound application secrets and registry credentials
+(`crates/codewire-access/src/binding.rs`, `crates/codewire-access/src/registry.rs`,
+and `crates/codewire-credential-broker/src/runtime/bound_secret.rs`). It adds no
+second proxy, no second host validation list, and no second placeholder scheme.
+
+**Ownership, scope, and immutability.**
+
+- **Provider and form:** Stored under provider id `bound` with authentication
+  kind `access_token` (`CredentialAuthKind::AccessToken`). Because it holds a
+  static secret rather than a personal OAuth login, either a user or an
+  organization may own it. It joins the provider-scoped credential name
+  namespaces (#4928): `bound/<NAME>` disambiguates collisions across providers,
+  and new or renamed credentials may not start with `bound/`.
+- **Profile selection only:** A `bound` credential never reaches an environment
+  by default. It is selected in a credential profile under
+  `AccessProfile.bound_entries` at slot `bound/<credential_id>`
+  (`BoundCredentialSlot`), so one profile may select any number of host-bound
+  credentials without changing the fixed provider-slot map.
+- **Organization admin gate (cw-security condition 4):** Creating, rotating,
+  revoking, or deleting an organization-owned `bound` credential requires an
+  organization owner or admin. Any organization member who can select a profile
+  naming an organization `bound` credential can use whatever operations the
+  bound host grants that token; every profile selection and every swap is
+  audited with the acting user's ID.
+- **Fixed binding (re-entry rule):** A `bound` credential's binding (`hosts`,
+  `presentation`, `header`, `scheme`, `username`) is fixed at creation. Changing
+  hosts, presentation, header, scheme, or user name in place is refused; the
+  caller must create a new credential (re-entering the token value) so an editor
+  of a shared organization credential cannot redirect an existing stored token
+  to another host or alter how it is sent.
+- **Rotation and expiry:** `rotate` replaces only the stored token value through
+  a hidden prompt or stdin while keeping the binding, credential ID, and profile
+  links unchanged, sets status `Active`, and updates or clears `--expires-at`,
+  just as API-key rotation does. The value must be non-empty printable ASCII
+  (`0x20..=0x7e`), at most 8 KiB (`MAX_BOUND_VALUE_BYTES`). It is never printed
+  in `Debug`, never logged, and zeroized when the swap finishes.
+
+**The binding (reusing `codewire_access::HostBinding`).**
+
+| Field | Rule |
+| --- | --- |
+| `hosts` | 1 to 16 exact public DNS names (`BoundHost`), port 443 only. Canonical lowercase LDH names; refuses wildcards (`*.example.com`), IPv4/IPv6 addresses, non-443 ports, trailing dots, Unicode/IDN look-alikes, single-label names, internal suffixes (`localhost`, `local`, `internal`, `arpa`, `cluster.local`, `svc`, plus local-store `example`, `test`, and `invalid`), every built-in provider host (`is_provider_host`: `FRONT_DOOR_HOSTS`, `CLAUDE_TOKEN_HOST`, `GITHUB_HOSTS`, `GEMINI_API_HOST`, `ANTIGRAVITY_HOSTS`, and `*.chatgpt.com`), and every deployment-owned name (`CODEWIRE_BOUND_HOST_RESERVED_NAMES` / `ReservedHosts`). |
+| `presentation` | `header` (default) or `basic`. (`basic-user` stays on host-bound application secrets unless requested later.) |
+| `header` | `header` only. `Authorization` by default; 1 or 2 distinct RFC 9110 token names (`BoundHeader`), matched case-insensitively. Refuses the exact `#4003` blocklist: `Host`, `Cookie`, `Set-Cookie`, `Content-Length`, `Content-Type`, `Content-Encoding`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Via`, `Max-Forwards`, `Early-Data`, `Forwarded`, `Origin`, `Referer`, `User-Agent`, `X-Request-Id`, `Traceparent`, `Tracestate`, every `X-Forwarded-*`, `Proxy-*`, and `Codewire-*`, and any HTTP/2 pseudo-header (`:…`). |
+| `scheme` | `header` only. The word before the token, separated by one ASCII space (`0x20`): `Bearer` by default, or one explicit ASCII RFC 9110 token such as `token` (Forgejo and Gitea) or `ApiKey`, or `none` (the header carries the token value alone, such as `PRIVATE-TOKEN` on GitLab or `X-Api-Key`). Incoming scheme matching is RFC 9110 case-insensitive; the swapped outbound header sends the stored scheme spelling verbatim. |
+| `prefix` | Optional (`header` only). At most 16 characters of `[A-Za-z0-9_-]`, never containing `cwp1_`, prepended to the projected placeholder for clients that check a token's prefix. |
+| `username` | `basic` only. Non-secret fixed HTTP Basic user name (`[A-Za-z0-9._~-]`, 1 to 64 characters; default `x-access-token`), sent as `username:value` on swap. |
+| `env_var` | `header` only. Environment variable projected inside the guest holding the placeholder (`[A-Z_][A-Z0-9_]*`). Defaults to an upper-snake-case name derived from the credential's name and may be chosen at profile selection; refuses OS, Codewire, and provider reserved names (`PATH`, `HOME`, `LD_*`, `SSL_CERT_*`, `NODE_EXTRA_CA_CERTS`, `ANTHROPIC_*`, `OPENAI_*`, `GH_TOKEN`, `GEMINI_API_KEY`, `CODEWIRE_*`, and any colliding variable name in the same environment). |
+
+**Self-hosted forges: `header` API and `basic` Git over HTTPS.**
+
+- Each `bound` credential carries one presentation (`header` or `basic`), not
+  both. A self-hosted forge such as Forgejo, Gitea, or GitLab uses a `header`
+  credential for its REST API (for example `Authorization: token <T>`,
+  `Authorization: Bearer <T>`, or `PRIVATE-TOKEN: <T>` with `--scheme none`) and
+  a second credential of the `basic` form bound to the same forge host for Git
+  over HTTPS.
+- **No `insteadOf` rewrite for non-GitHub hosts:** Preserving the invariant
+  above ("other hosts are never rewritten"), a `basic` credential never adds
+  `url.*.insteadOf` rules. Git over HTTPS uses the remote URL as written and
+  authenticates through Codewire's per-host Git credential helper scoped strictly
+  to `https://<host>`. SSH to a non-GitHub forge already works through the SSH
+  signer (which has no host restriction) and `codewire.yaml` `known_hosts` pins;
+  `bound` covers HTTPS API and Git over HTTPS only.
+- **Same-host conflict rule (`bound_host_conflict`):** Saving a profile or
+  binding an environment refuses two credentials (or a credential and a
+  host-bound application secret) that name the same host, **with one explicit,
+  unambiguous exception:** one profile may select one `header` credential whose
+  presentation is not `Authorization` with scheme `Basic` alongside one `basic`
+  credential on the same host so a forge serves both its API and Git over HTTPS
+  in the same environment. Because each credential owns a distinct
+  `bound/<credential_id>` slot and distinct `cwp1_` placeholder, and their
+  request shapes are disjoint (`<scheme> <placeholder_A>` vs `Authorization:
+  Basic base64(<user>:<placeholder_B>)`), the front door matches each request to
+  at most one credential without guessing. Every other same-host overlap — two
+  `header` credentials, two `basic` credentials, an `Authorization: Basic`
+  `header` credential beside a `basic` credential, or any overlap with a
+  `registry` credential, a built-in provider host, or a host-bound application
+  secret — is refused (`bound_host_conflict`), and as a runtime backstop the
+  front door refuses any ambiguous match (`400 credential_conflict`). The union
+  of distinct bound hosts across an environment's selected bound credentials and
+  host-bound secrets stays within `MAX_BOUND_HOSTS_PER_ENVIRONMENT` (16), so
+  total bindings remain under `cw-egress`'s 32-binding limit.
+
+**Placeholder derivation, hosts, and guest projection.**
+
+- **Placeholder:** `<prefix>cwp1_` plus 43 base64url characters, HMAC-SHA256
+  under its own domain (`codewire.bound-credential-placeholder/v1\0`) over the
+  environment ID and `bound/<credential_id>`, keyed by the environment's
+  `PlaceholderKey` (hosted `platform_placeholder_keys`, or local VM key /
+  owner-local derived key). The separate HMAC domain keeps it disjoint from
+  built-in provider placeholders, host-bound application-secret placeholders,
+  and registry placeholders. It is derived, never stored, never printed in
+  `Debug`, compared in constant time (`ct_eq`), and grants nothing outside that
+  environment's own front door.
+- **Front-door hosts:** `front_door_hosts` includes every selected `bound`
+  credential's hosts in both local VMs and hosted Sandboxes. Adding a host to an
+  environment's selection follows the standard rule: a managed restart locally
+  or a replacement Pod hosted; a host is never added to a live front door.
+  Deployment-owned names (`ReservedHosts`) are rechecked at first bind so a host
+  reserved later is refused (`bound_host_reserved`) rather than served.
+- **No unintercepted fallback:** A boot or Pod selecting a `bound` credential
+  requires TLS front-door interception and a front door advertising bound-host
+  support (`front_door_hosts_unserved` or `bound_credential_not_interceptable`).
+  Codewire never falls back to projecting the real token or starting without
+  interception.
+- **`header` projection:** Injects the placeholder into the credential's
+  `env_var` for managed processes and sessions. The real token never enters the
+  environment, its disk, or durable configuration.
+- **`basic` projection:** Configures Git's credential helper specifically for
+  `https://<host>` (clearing any earlier helper for that URL, setting
+  `http.https://<host>/.sslCAInfo` to trust the environment's interception CA,
+  and adding no `insteadOf` rewrite). The helper answers `username` (the
+  non-secret binding username) and `password` (`<placeholder>`) for that exact
+  host and for no other host.
+
+**The front-door swap and fail-closed refusals.**
+
+The environment's network policy runs first; a `bound` credential never widens
+the network policy (it must allow `<host>:443`). On a bound host:
+
+1. **Lease and authority check:** Every swap evaluates the grant under the
+   environment's admitted profile authority and rereads the credential record's
+   status, expiry, and revocation generation (reusing decrypted material only
+   within one epoch for at most two minutes as [Invariants](#invariants) allow,
+   purged immediately on revoke, delete, or expiry).
+2. **`header` swap:** The bound header must appear exactly once and carry
+   `<scheme> <placeholder>` (or `<placeholder>` alone when `scheme` is `none`).
+   The broker replaces it with `<scheme> <value>` (or `<value>`), sends
+   `accept-encoding: identity`, refuses any non-identity `content-encoding`
+   reply (`502 upstream_failed`), and redacts the real value in raw,
+   JSON-escaped, percent-encoded, and base64 forms from response headers and
+   body.
+3. **`basic` swap:** `Authorization` must appear exactly once and carry
+   `Basic <base64>` decoding to `<any user>:<placeholder>` (matching after the
+   first `:`). The broker replaces it with
+   `Authorization: Basic base64(<username>:<value>)` with the same
+   `accept-encoding: identity` enforcement and response redaction.
+4. **What fails closed (never forwarded with the real token):**
+   - **Unbound host (different host):** Not in `front_door_hosts`; requests
+     bypass the front door carrying only the worthless `cwp1_` placeholder, and
+     the real token never leaves the broker.
+   - **Another intercepted host (cross-host replay):** Presenting credential A's
+     placeholder on another intercepted host (another bound credential's host,
+     a bound secret's host, or a built-in provider host) is refused `403`
+     (`credential_not_bound_to_host`) and never forwarded.
+   - **Wrong header, wrong scheme, wrong presentation, query string, or body:**
+     Presenting the placeholder on its bound host in any header other than the
+     bound header(s), with a different scheme, inside `Authorization: Basic`
+     for a `header` credential (or vice versa), in the URL query string (raw or
+     percent-encoded), or in the first 64 KiB of the request body is refused
+     `403` (`placeholder_outside_binding`) and never forwarded.
+   - **Duplicate or conflicting credential headers:** Sending the bound header
+     more than once (as separate lines or a combined list), sending two
+     placeholders, or sending the placeholder beside any second credential
+     header is refused `400` (`credential_conflict`) and never forwarded.
+   - **Plain secret or non-Codewire credential on a bound host:** In a hosted
+     Sandbox (and a local VM on a platform profile), any request to a bound host
+     carrying none of the environment's placeholders — including a plain
+     application secret or a user-supplied token — is refused `403`
+     (`selected_credential_only`, #5555). Locally on a local profile, a request
+     carrying no placeholder follows the network policy untouched and never
+     receives the stored credential.
+   - **Invalid binding at creation or bind:** Wildcards, IP addresses, non-443
+     ports, internal/single-label names, built-in provider hosts,
+     deployment-owned names, blocked headers, invalid schemes/prefixes/usernames,
+     or values that are empty, non-ASCII, or over 8 KiB are refused before
+     anything is stored or bound.
+   - **Revoked, expired, unselected, or creator-departed credential:** Refused
+     `403` (`credential_revoked`, `credential_expired`,
+     `no_credential_selected`, `credential_owner_departed`,
+     `credential_owner_disabled`) before any upstream connection.
+   - **Refusal body hygiene (#5057):** Refusal responses never echo the token
+     value, placeholder, internal IDs, or caller-supplied `Host`/SNI; they name
+     only the canonical bound host and refusal reason.
+
+**Audit and logs.** Each profile selection and each front-door swap or refusal
+writes one closed audit line naming the credential ID, the acting user ID, the
+canonical bound host, the presentation (`header` or `basic`), and the outcome —
+never the token value, placeholder, request path, query string, or header
+values.
+
+**Delivery scope (#5043 vs follow-up).** `#5043` delivers the shared `bound`
+credential model and binding validation, local and platform storage/proto/SDK
+contracts, CLI management (`cw credentials --local|--cloud add bound …`) and
+profile selection, guest variable (`header`) and Git credential helper (`basic`)
+projection, front-door swap/redaction/audit for `header` and `basic`, and local
+VM + Dev Sandbox acceptance walks. Dashboard management UI for `bound`
+credentials is a separate follow-up after `#5043` (subject to the dashboard UI
+review checkpoint).
+
 ### Registry (Docker/OCI) credentials (#5967)
 
 A registry credential is a host-bound credential for Docker/OCI registries
@@ -3752,7 +3960,8 @@ with #4971.
 | `upstream_failed` | 502, or 504 when no answer came in time | PROVIDER couldn't be reached, or answered in a way Codewire won't pass on. In a local VM that includes a provider whose name did not resolve when the VM's credential broker started (#5286) | "Codewire: PROVIDER couldn't be reached; try again." |
 | `name_not_allowed` | 403 | a request on an intercepted host without a Codewire value, which the network policy refuses (design 3a) | "Codewire: this environment's network policy doesn't allow this request to HOST." Fix: to send it, select a network policy with a rule that allows HOST on port 443; for a Codex workspace host one label under `chatgpt.com`, the rule it names is `*.chatgpt.com`, since a rule for one such name doesn't count until #4931's signed decision. A local VM's owner sees it in `cw --local policy log` (#5058) |
 | `selected_credential_only` | 403 | where the platform's credential service serves the request, a hosted Sandbox or a local VM on a platform profile: a request on an intercepted host that carries none of the environment's placeholders, such as the user's own key, another environment's placeholder, or no credential. The credential service forwards nothing untouched, so it is never sent, whatever the network policy, until such a request can leave through the environment's own egress (#5555). A local VM on a local profile follows its network policy instead | "Codewire: requests to HOST from this environment must carry its Codewire credential." No fix line |
-| `placeholder_outside_binding` | 403 | (#4003) on a bound secret's host, this environment's placeholder for it is in another header, the query string or the body | "Codewire: KEY is bound to HEADER on HOST; this request sent it elsewhere, so it was not sent." Fix: the exact `cw secrets … set KEY --host HOST --header NAME` that binds it there (it asks for the value again); for the query string or body, no command: Codewire can't protect a value sent there, and a plain secret is readable by every process in the environment |
+| `placeholder_outside_binding` | 403 | (#4003, #5043, #5967) on a bound secret's, `bound` credential's, or registry credential's host, this environment's placeholder for it is sent in another header, with a mismatched scheme or presentation, on a disallowed path/method, in the query string, or in the body | For a bound secret: "Codewire: KEY is bound to HEADER on HOST; this request sent it elsewhere, so it was not sent." Fix: the exact `cw secrets … set KEY --host HOST --header NAME` that binds it there (it asks for the value again); for the query string or body, no command: Codewire can't protect a value sent there, and a plain secret is readable by every process in the environment. For a `bound` or registry credential: "Codewire: this credential is bound to a specific presentation on HOST; this request sent it elsewhere, so it was not sent." No fix line |
+| `credential_not_bound_to_host` | 403 | (#5043, #5967) a `bound` or registry credential's placeholder sent to an intercepted host that credential's binding does not name | "Codewire: this credential is not bound to HOST." No fix line |
 | `secret_not_bound_to_host` | 403 | (#4003) a bound secret's placeholder on an intercepted host its binding no longer names, or never named for this environment | "Codewire: KEY is not bound to HOST." Fix: bind it with `cw secrets … set KEY --host HOST`, then restart the environment |
 | `secret_binding_changed` | 403 | (#4003) a bound secret's placeholder from before its binding changed (another header, scheme, prefix or presentation) | "Codewire: KEY's binding changed since this environment started." Fix: restart the environment |
 | `secret_deleted` | 403 | (#4003) a bound secret's placeholder after the secret was deleted | "Codewire: KEY was deleted." No fix line |
