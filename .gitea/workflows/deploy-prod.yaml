@@ -225,6 +225,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.release-selection.outputs.release_tag }}
           SOURCE_SHA: ${{ needs.release-selection.outputs.source_sha }}
+          CODEWIRE_REQUIRE_OS_SCAN: ${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}
         run: |
           set -euo pipefail
           bundle="${RUNNER_TEMP:?}/codewire-prod-image-bundle.json"

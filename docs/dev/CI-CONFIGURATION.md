@@ -79,6 +79,7 @@ secrets; credentials come from OpenBao.
 | `CODEWIRE_WARM_CACHE_EPOCH` | Optional; changing it starts a new warm Rust cache | warm cache selection |
 | `CODEWIRE_IN_JOB_BUILD_SHA` | Optional; a commit whose image builds run in the job instead of trusted BuildKit | image build recovery |
 | `CODEWIRE_CI_ARCHIVE_STORE_TRUSTED` | Optional; where a main push's build publishes its test archives and its test jobs fetch them. Unset, it is main's archive store service; on main's warm VM it is `file:///ci-handoff`, a directory both runners of the VM mount | build once on a main push |
+| `CODEWIRE_REQUIRE_OS_SCAN` | Optional (`0` or `1`, default `0`); when `1`, Production promotion (`deploy-prod.yaml`) and egress pin proposals (`support-images.yaml`) require a valid `dev.codewire.os-scan=pass` Cosign signature on every verified digest (`#5402`) | `deploy-prod.yaml`, `support-images.yaml` (`propose-egress-image-pin`), `verify-runtime-image-signatures.sh` |
 
 A script that needs one of these and does not get it stops with an error that
 names the variable. It never falls back to a built-in site.

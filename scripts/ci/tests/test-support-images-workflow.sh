@@ -524,26 +524,38 @@ grep -qF 'npm cache clean --force' "$WORKSPACE_DOCKERFILE" ||
 [[ "$(grep -Ec -- 'allow-scripts=|NPM_CONFIG_ALLOW_SCRIPTS' "$WORKSPACE_DOCKERFILE")" -eq 0 ]] ||
   fail 'workspace sets a global npm lifecycle-script policy for project installs'
 
-# The OS-package scan (#5402, report only) holds nothing: no OIDC, no
-# OpenBao role, no credential. It reads only the public GHCR copy, by the
-# digest Harbor published, every scan continues on error, and no job waits
-# for it.
+# The OS-package scan (#5402) holds nothing: no OIDC, no OpenBao role, no
+# credential. It reads only the public GHCR copy, by the digest Harbor
+# published, scans all three support images and uploads findings JSON/SBOM
+# artifacts, then fails the job via a blocking verdict step if any scan failed.
+# No delivery or pin job waits for it.
 [[ -n "$scan_job" ]] || fail 'no job scans the published support images'
 if grep -Eq 'enable-openid-connect|OPENBAO_|fetch-openbao|DOCKER_CONFIG|secrets\.|github\.token' <<<"$scan_job"; then
   fail 'the support image scan holds an identity or a credential'
 fi
 [[ "$(grep -Fc 'scripts/ci/images/scan-runtime-image-os.sh' <<<"$scan_job")" -eq 3 ]] ||
   fail 'the support image scan does not scan base, workspace and the confidential probe'
-[[ "$(grep -Fxc '        continue-on-error: true' <<<"$scan_job")" -eq 3 ]] ||
-  fail 'a support image scan can fail the run'
+[[ "$(grep -Fxc '        continue-on-error: true' <<<"$scan_job")" -eq 4 ]] ||
+  fail 'expected continue-on-error: true on the 3 individual scans and findings upload so all images scan before the blocking gate'
+grep -Fq 'name: support-os-scan-findings-' <<<"$scan_job" ||
+  fail 'the support image scan does not upload findings JSON/SBOM artifacts'
+grep -Fq 'name: Enforce support image OS-package vulnerability gate' <<<"$scan_job" ||
+  fail 'the support image scan is missing its blocking OS-package vulnerability gate step'
+support_gate_block="$(awk '/^      - name: / { capture = ($0 ~ /Enforce support image OS-package vulnerability gate/) } capture { print }' <<<"$scan_job")"
+if grep -Fq 'continue-on-error: true' <<<"$support_gate_block"; then
+  fail 'the support image blocking OS-package vulnerability gate continues on error'
+fi
 while read -r scan; do
   [[ "$scan" =~ ^run:\ scripts/ci/images/scan-runtime-image-os\.sh\ ([a-z-]+)\ \"ghcr\.io/codewiresh/([a-z-]+)@\$\{HARBOR_REF##\*@\}\"$ \
     && "${BASH_REMATCH[1]}" == "${BASH_REMATCH[2]}" ]] ||
     fail "a support image scan reads something other than its GHCR copy by digest: $scan"
 done < <(grep -F 'scan-runtime-image-os.sh' <<<"$scan_job" | sed 's/^ *//')
 if grep -Eq '^    needs: .*scan-support-images' "$WORKFLOW"; then
-  fail 'a job waits for the report-only support image scan'
+  fail 'a job waits for the support image scan'
 fi
+# shellcheck disable=SC2016
+grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" "$WORKFLOW" ||
+  fail 'propose-egress-image-pin does not wire CODEWIRE_REQUIRE_OS_SCAN'
 
 # Harbor is the required publication; the GHCR mirror never gates delivery.
 for job_name in publish_job probe_job; do

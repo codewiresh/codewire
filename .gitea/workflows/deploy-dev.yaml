@@ -376,13 +376,12 @@ jobs:
             "${RUNNER_TEMP:?}/codewire-dev-image-bundle.json" \
             scripts/ci/trust/codewire-runtime-signing.pub
 
-      # The OS-package scan of each published runtime digest (codewire#5402,
-      # step 1: scan only). It runs after the rollout is dispatched, so it
-      # delays nothing, and it blocks nothing yet: a finding or a failure is
-      # read from the run and reported on the issue. The job image's own
-      # supplychain (scan-runtime-image-os.sh) reads the pushed digest from
-      # Harbor with this job's pull-only identity, written to a private
-      # registry config for these steps and shredded after them.
+      # The OS-package scan of each published runtime digest (codewire#5402).
+      # It runs after the rollout is dispatched, so it delays nothing, and each
+      # step continues on error until all base images clear their fixable
+      # findings. Each clean pass writes a verified pass receipt and receives a
+      # dev.codewire.os-scan=pass Cosign signature; findings JSON and SPDX SBOMs
+      # are uploaded with the run after the pull-only login is shredded.
       - name: Prepare the image scan's Harbor pull login
         id: scan-auth
         if: ${{ steps.dispatch.outcome == 'success' }}
@@ -392,6 +391,7 @@ jobs:
         run: scripts/ci/images/image-scan-login.sh prepare "$SERVICES_REF"
 
       - name: Scan the dashboard image's OS packages (report only)
+        id: scan-dashboard
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -400,6 +400,7 @@ jobs:
         run: scripts/ci/images/scan-runtime-image-os.sh dashboard "$IMAGE"
 
       - name: Scan the derp image's OS packages (report only)
+        id: scan-derp
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -408,6 +409,7 @@ jobs:
         run: scripts/ci/images/scan-runtime-image-os.sh derp "$IMAGE"
 
       - name: Scan the daemon image's OS packages (report only)
+        id: scan-daemon
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -416,6 +418,7 @@ jobs:
         run: scripts/ci/images/scan-runtime-image-os.sh daemon "$IMAGE"
 
       - name: Scan the services image's OS packages (report only)
+        id: scan-services
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -424,6 +427,7 @@ jobs:
         run: scripts/ci/images/scan-runtime-image-os.sh services "$IMAGE"
 
       - name: Scan the mesh image's OS packages (report only)
+        id: scan-mesh
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -436,6 +440,60 @@ jobs:
         env:
           SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign passing runtime image scan attestations
+        if: ${{ steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-dashboard.outcome }}
+          DASHBOARD_REF: ${{ steps.publish.outputs.dashboard_harbor_ref }}
+          SCAN_DERP_OUTCOME: ${{ steps.scan-derp.outcome }}
+          DERP_REF: ${{ steps.publish.outputs.derp_harbor_ref }}
+          SCAN_DAEMON_OUTCOME: ${{ steps.scan-daemon.outcome }}
+          DAEMON_REF: ${{ steps.publish.outputs.daemon_harbor_ref }}
+          SCAN_SERVICES_OUTCOME: ${{ steps.scan-services.outcome }}
+          SERVICES_REF: ${{ steps.publish.outputs.services_harbor_ref }}
+          SCAN_MESH_OUTCOME: ${{ steps.scan-mesh.outcome }}
+          MESH_REF: ${{ steps.publish.outputs.mesh_harbor_ref }}
+        run: |
+          set -euo pipefail
+          sign_rc=0
+          failed_families=()
+          for entry in \
+            "dashboard:${SCAN_DASHBOARD_OUTCOME}:${DASHBOARD_REF}" \
+            "derp:${SCAN_DERP_OUTCOME}:${DERP_REF}" \
+            "daemon:${SCAN_DAEMON_OUTCOME}:${DAEMON_REF}" \
+            "services:${SCAN_SERVICES_OUTCOME}:${SERVICES_REF}" \
+            "mesh:${SCAN_MESH_OUTCOME}:${MESH_REF}"; do
+            family="${entry%%:*}"
+            rest="${entry#*:}"
+            outcome="${rest%%:*}"
+            ref="${rest#*:}"
+            if [[ "$outcome" != success ]]; then
+              failed_families+=("$family")
+              continue
+            fi
+            scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+              "$family" "$ref" "${RUNNER_TEMP:?}/os-scan-${family}-pass.json" \
+              scripts/ci/trust/codewire-runtime-signing.pub || sign_rc=1
+          done
+          if [[ "${#failed_families[@]}" -gt 0 ]]; then
+            printf '::warning::OS-package vulnerability scan did not pass for: %s (no dev.codewire.os-scan=pass signature attached)\n' \
+              "${failed_families[*]}"
+          fi
+          exit "$sign_rc"
+
+      - name: Upload the runtime image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: runtime-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-*-findings.json
+            ${{ runner.temp }}/os-scan-*.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
 
   # cw-egress is built and signed here but never delivered: only a merged pin
   # in deployments/k8s/egress decides what runs (private-docs
@@ -545,8 +603,10 @@ jobs:
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
 
-      # Report-only OS-package scan of the signed cw-egress digest (codewire#5402).
-      # Uses this job's pull-only Harbor login in a private DOCKER_CONFIG, shredded below.
+      # Blocking OS-package scan of the signed cw-egress digest (codewire#5402).
+      # Runs after signing and tagging (Dev delivery never waits on this job):
+      # uses pull-only Harbor login shredded in always(), signs dev.codewire.os-scan=pass
+      # on clean pass, uploads findings JSON/SBOM, and fails the job on fixable High/Critical.
       - name: Prepare the image scan's Harbor pull login
         id: scan-auth
         if: ${{ steps.sign.outcome == 'success' }}
@@ -555,7 +615,8 @@ jobs:
           IMAGE: ${{ needs.build-egress-image.outputs.candidate_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
 
-      - name: Scan the egress image's OS packages (report only)
+      - name: Scan the egress image's OS packages
+        id: scan
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -568,6 +629,40 @@ jobs:
         env:
           SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign the egress image scan pass
+        if: ${{ steps.scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-egress-image.outputs.candidate_ref }}
+        run: |
+          scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+            egress "$IMAGE" "${RUNNER_TEMP:?}/os-scan-egress-pass.json" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Upload the egress image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: egress-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-egress-findings.json
+            ${{ runner.temp }}/os-scan-egress.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the egress OS-package vulnerability gate
+        if: ${{ always() && steps.sign.outcome == 'success' }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+            echo "::error::egress failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
+            exit 1
+          fi
 
   # The /dev/kvm device plugin's own image (#6202) is built and signed here and
   # never delivered, exactly as cw-egress is: only a merged pin in
@@ -661,7 +756,7 @@ jobs:
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
 
-      # Report-only OS-package scan of the signed kvm-device-plugin digest (codewire#5402).
+      # Blocking OS-package scan of the signed kvm-device-plugin digest (codewire#5402).
       - name: Prepare the image scan's Harbor pull login
         id: scan-auth
         if: ${{ steps.sign.outcome == 'success' }}
@@ -670,7 +765,8 @@ jobs:
           IMAGE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
 
-      - name: Scan the kvm-device-plugin image's OS packages (report only)
+      - name: Scan the kvm-device-plugin image's OS packages
+        id: scan
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -683,6 +779,40 @@ jobs:
         env:
           SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign the kvm-device-plugin image scan pass
+        if: ${{ steps.scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
+        run: |
+          scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+            kvm-device-plugin "$IMAGE" "${RUNNER_TEMP:?}/os-scan-kvm-device-plugin-pass.json" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Upload the kvm-device-plugin image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: kvm-device-plugin-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-kvm-device-plugin-findings.json
+            ${{ runner.temp }}/os-scan-kvm-device-plugin.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the kvm-device-plugin OS-package vulnerability gate
+        if: ${{ always() && steps.sign.outcome == 'success' }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+            echo "::error::kvm-device-plugin failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
+            exit 1
+          fi
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
@@ -832,7 +962,7 @@ jobs:
             scripts/ci/trust/codewire-runtime-signing.pub
           scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
 
-      # Report-only OS-package scan of the signed pod-runtime digest (codewire#5402).
+      # Blocking OS-package scan of the signed pod-runtime digest (codewire#5402).
       - name: Prepare the image scan's Harbor pull login
         id: scan-auth
         if: ${{ steps.sign.outcome == 'success' }}
@@ -841,7 +971,8 @@ jobs:
           IMAGE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$IMAGE"
 
-      - name: Scan the pod-runtime image's OS packages (report only)
+      - name: Scan the pod-runtime image's OS packages
+        id: scan
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -854,6 +985,40 @@ jobs:
         env:
           SCAN_DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
+
+      - name: Sign the pod-runtime image scan pass
+        if: ${{ steps.scan.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IMAGE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
+        run: |
+          scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+            pod-runtime "$IMAGE" "${RUNNER_TEMP:?}/os-scan-pod-runtime-pass.json" \
+            scripts/ci/trust/codewire-runtime-signing.pub
+
+      - name: Upload the pod-runtime image scan findings
+        if: ${{ always() && steps.scan-auth.outcome == 'success' }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: pod-runtime-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-pod-runtime-findings.json
+            ${{ runner.temp }}/os-scan-pod-runtime.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the pod-runtime OS-package vulnerability gate
+        if: ${{ always() && steps.sign.outcome == 'success' }}
+        env:
+          SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+            echo "::error::pod-runtime failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
+            exit 1
+          fi
 
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then

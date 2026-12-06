@@ -9,10 +9,16 @@ Subcommands:
   render-vex  Convert unexpired exceptions for one image family into an OpenVEX
               v0.2.0 document scoped to matching package PURLs in the SPDX SBOM.
               Expired entries are excluded so they fail the scan gate again.
-  report      Parse Grype JSON output into a structured findings JSON file
-              (fixable High/Critical, excepted, and unfixed), emit failure lines
-              naming image/package/fixed version, and append a Markdown summary.
-  --self-test Run deterministic offline self-tests.
+  report              Parse Grype JSON output into a structured findings JSON
+                      file (fixable High/Critical, excepted, and unfixed), emit
+                      failure lines naming image/package/fixed version, and
+                      append a Markdown summary.
+  write-pass-receipt  Validate a passing findings report (zero fixable
+                      High/Critical, pinned scanner, fresh DB <= 120h) and
+                      write a pass receipt JSON for Cosign signing.
+  verify-pass-receipt Validate a pass receipt JSON against expected image,
+                      family, scanner revision, and DB freshness (<= 120h).
+  --self-test         Run deterministic offline self-tests.
 """
 
 from __future__ import annotations
@@ -70,6 +76,97 @@ SEVERITY_ORDER = {
     "Unknown": 5,
 }
 GATE_SEVERITIES = frozenset({"Critical", "High"})
+MAX_DB_AGE_HOURS = 120
+MAX_DB_FUTURE_SKEW_MINUTES = 10
+SCANNER_REV_RE = re.compile(r"^[0-9a-f]{40}$")
+DIGEST_REF_RE = re.compile(r"^[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$")
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+ALLOWED_PASS_RECEIPT_KEYS = frozenset({
+    "schema_version",
+    "status",
+    "family",
+    "image",
+    "scanner_revision",
+    "db_built",
+})
+
+
+def parse_rfc3339_utc(raw: Any, label: str = "timestamp") -> datetime.datetime:
+    if not isinstance(raw, str) or not RFC3339_UTC_RE.match(raw):
+        raise ValueError(f"{label} must be an RFC3339 UTC timestamp, got {raw!r}")
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    parsed = datetime.datetime.fromisoformat(normalized)
+    if parsed.tzinfo is None:
+        raise ValueError(f"{label} is missing UTC timezone: {raw!r}")
+    return parsed.astimezone(datetime.timezone.utc)
+
+
+def parse_now(raw: str | None) -> datetime.datetime:
+    if raw:
+        return parse_rfc3339_utc(raw, "--now")
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def validate_db_built_freshness(
+    db_built_raw: Any,
+    now: datetime.datetime,
+    *,
+    max_age_hours: int = MAX_DB_AGE_HOURS,
+) -> str:
+    built = parse_rfc3339_utc(db_built_raw, "db_built")
+    max_future = now + datetime.timedelta(minutes=MAX_DB_FUTURE_SKEW_MINUTES)
+    if built > max_future:
+        raise ValueError(
+            f"Grype DB built timestamp {db_built_raw!r} is in the future relative to {now.isoformat()}"
+        )
+    age = now - built
+    max_age = datetime.timedelta(hours=max_age_hours)
+    if age > max_age:
+        raise ValueError(
+            f"Grype DB built timestamp {db_built_raw!r} is older than {max_age_hours}h "
+            f"(age {age} at {now.isoformat()})"
+        )
+    return built.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def validate_pass_receipt_doc(
+    doc: Any,
+    *,
+    expected_family: str,
+    expected_image: str,
+    expected_scanner_rev: str,
+    now: datetime.datetime,
+    max_age_hours: int = MAX_DB_AGE_HOURS,
+) -> tuple[str, str]:
+    if expected_family not in KNOWN_IMAGES:
+        raise ValueError(f"unknown image family {expected_family!r}")
+    if not DIGEST_REF_RE.match(expected_image):
+        raise ValueError(f"expected image is not an exact digest reference: {expected_image!r}")
+    if not SCANNER_REV_RE.match(expected_scanner_rev):
+        raise ValueError(f"expected scanner revision must be 40 lowercase hex chars: {expected_scanner_rev!r}")
+    if not isinstance(doc, dict):
+        raise ValueError("pass receipt must be a JSON object")
+    extra = sorted(set(doc.keys()) - ALLOWED_PASS_RECEIPT_KEYS)
+    missing = sorted(ALLOWED_PASS_RECEIPT_KEYS - set(doc.keys()))
+    if extra:
+        raise ValueError(f"pass receipt has unexpected keys: {', '.join(extra)}")
+    if missing:
+        raise ValueError(f"pass receipt is missing keys: {', '.join(missing)}")
+    if doc.get("schema_version") != 1:
+        raise ValueError(f"pass receipt schema_version must be 1, got {doc.get('schema_version')!r}")
+    if doc.get("status") != "pass":
+        raise ValueError(f"pass receipt status must be 'pass', got {doc.get('status')!r}")
+    if doc.get("family") != expected_family:
+        raise ValueError(f"pass receipt family {doc.get('family')!r} != expected {expected_family!r}")
+    if doc.get("image") != expected_image:
+        raise ValueError(f"pass receipt image {doc.get('image')!r} != expected {expected_image!r}")
+    scanner_rev = doc.get("scanner_revision")
+    if scanner_rev != expected_scanner_rev:
+        raise ValueError(
+            f"pass receipt scanner_revision {scanner_rev!r} != expected {expected_scanner_rev!r}"
+        )
+    db_built = validate_db_built_freshness(doc.get("db_built"), now, max_age_hours=max_age_hours)
+    return str(scanner_rev), db_built
 
 
 def parse_today(raw: str | None) -> datetime.date:
@@ -534,6 +631,64 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_write_pass_receipt(args: argparse.Namespace) -> int:
+    if args.family not in KNOWN_IMAGES:
+        raise ValueError(f"unknown image family {args.family!r}")
+    if not DIGEST_REF_RE.match(args.image):
+        raise ValueError(f"image is not an exact digest reference: {args.image!r}")
+    if not SCANNER_REV_RE.match(args.scanner_rev):
+        raise ValueError(f"scanner revision must be 40 lowercase hex chars: {args.scanner_rev!r}")
+    now = parse_now(args.now)
+    report_data = load_regular_json(Path(args.findings), "findings report")
+    if not isinstance(report_data, dict):
+        raise ValueError("findings report must be a JSON object")
+    if report_data.get("family") != args.family:
+        raise ValueError(f"findings family {report_data.get('family')!r} != {args.family!r}")
+    if report_data.get("image") != args.image:
+        raise ValueError(f"findings image {report_data.get('image')!r} != {args.image!r}")
+    if report_data.get("scanner_revision") != args.scanner_rev:
+        raise ValueError(
+            f"findings scanner_revision {report_data.get('scanner_revision')!r} != {args.scanner_rev!r}"
+        )
+    fixable = report_data.get("fixable_high_or_critical")
+    if not isinstance(fixable, list) or len(fixable) != 0:
+        raise ValueError(
+            f"cannot emit pass receipt: findings report still has {len(fixable) if isinstance(fixable, list) else 'invalid'} "
+            "fixable High/Critical findings"
+        )
+    db_built = validate_db_built_freshness(report_data.get("db_built"), now)
+    receipt = {
+        "schema_version": 1,
+        "status": "pass",
+        "family": args.family,
+        "image": args.image,
+        "scanner_revision": args.scanner_rev,
+        "db_built": db_built,
+    }
+    out_path = Path(args.output)
+    if out_path.is_symlink():
+        raise ValueError(f"pass receipt output path must not be a symlink: {out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    print(f"status=pass scanner_revision={args.scanner_rev} db_built={db_built}")
+    return 0
+
+
+def cmd_verify_pass_receipt(args: argparse.Namespace) -> int:
+    now = parse_now(args.now)
+    doc = load_regular_json(Path(args.receipt), "pass receipt")
+    scanner_rev, db_built = validate_pass_receipt_doc(
+        doc,
+        expected_family=args.family,
+        expected_image=args.image,
+        expected_scanner_rev=args.scanner_rev,
+        now=now,
+    )
+    print(f"scanner_revision={scanner_rev}")
+    print(f"db_built={db_built}")
+    return 0
+
+
 def run_self_test() -> int:
     today = datetime.date(2026, 12, 6)
     sbom = {
@@ -691,6 +846,77 @@ def run_self_test() -> int:
         ))
         assert rc == 0 and vex_file.is_file()
 
+        # Pass receipt creation and validation: fails when fixable High/Critical exist,
+        # passes when fixable_high_or_critical is empty and DB timestamp is fresh (<= 120h),
+        # and fails when DB timestamp is stale (> 120h) or scanner/image mismatches.
+        now = datetime.datetime(2026, 12, 6, 15, 0, 0, tzinfo=datetime.timezone.utc)
+        bad_findings = tmp_path / "bad-findings.json"
+        bad_findings.write_text(json.dumps(report), encoding="utf-8")
+        pass_receipt_path = tmp_path / "pass.json"
+        try:
+            cmd_write_pass_receipt(argparse.Namespace(
+                family="egress",
+                image=report["image"],
+                scanner_rev=report["scanner_revision"],
+                findings=str(bad_findings),
+                output=str(pass_receipt_path),
+                now="2026-12-06T15:00:00Z",
+            ))
+            raise AssertionError("expected write-pass-receipt to reject fixable findings")
+        except ValueError:
+            pass
+        assert not pass_receipt_path.exists()
+
+        clean_report = dict(report)
+        clean_report["fixable_high_or_critical"] = []
+        clean_findings = tmp_path / "clean-findings.json"
+        clean_findings.write_text(json.dumps(clean_report), encoding="utf-8")
+        assert cmd_write_pass_receipt(argparse.Namespace(
+            family="egress",
+            image=report["image"],
+            scanner_rev=report["scanner_revision"],
+            findings=str(clean_findings),
+            output=str(pass_receipt_path),
+            now="2026-12-06T15:00:00Z",
+        )) == 0
+        assert pass_receipt_path.is_file()
+        loaded_receipt = json.loads(pass_receipt_path.read_text(encoding="utf-8"))
+        rev, built = validate_pass_receipt_doc(
+            loaded_receipt,
+            expected_family="egress",
+            expected_image=report["image"],
+            expected_scanner_rev=report["scanner_revision"],
+            now=now,
+        )
+        assert rev == report["scanner_revision"] and built == "2026-12-06T06:20:04Z"
+
+        # Stale DB (> 120h) must fail closed.
+        stale_now = datetime.datetime(2026, 12, 12, 0, 0, 0, tzinfo=datetime.timezone.utc)
+        try:
+            validate_pass_receipt_doc(
+                loaded_receipt,
+                expected_family="egress",
+                expected_image=report["image"],
+                expected_scanner_rev=report["scanner_revision"],
+                now=stale_now,
+            )
+            raise AssertionError("expected stale DB timestamp to be rejected")
+        except ValueError:
+            pass
+
+        # Mismatched scanner revision must fail closed.
+        try:
+            validate_pass_receipt_doc(
+                loaded_receipt,
+                expected_family="egress",
+                expected_image=report["image"],
+                expected_scanner_rev="0" * 40,
+                now=now,
+            )
+            raise AssertionError("expected mismatched scanner revision to be rejected")
+        except ValueError:
+            pass
+
     print("[image-os-scan-policy] self-test passed")
     return 0
 
@@ -724,6 +950,23 @@ def main(argv: list[str] | None = None) -> int:
     report_p.add_argument("--summary", default="")
     report_p.add_argument("--today")
     report_p.set_defaults(func=cmd_report)
+
+    write_pass_p = subparsers.add_parser("write-pass-receipt")
+    write_pass_p.add_argument("--family", required=True)
+    write_pass_p.add_argument("--image", required=True)
+    write_pass_p.add_argument("--scanner-rev", required=True)
+    write_pass_p.add_argument("--findings", required=True)
+    write_pass_p.add_argument("--output", required=True)
+    write_pass_p.add_argument("--now")
+    write_pass_p.set_defaults(func=cmd_write_pass_receipt)
+
+    verify_pass_p = subparsers.add_parser("verify-pass-receipt")
+    verify_pass_p.add_argument("--family", required=True)
+    verify_pass_p.add_argument("--image", required=True)
+    verify_pass_p.add_argument("--scanner-rev", required=True)
+    verify_pass_p.add_argument("--receipt", required=True)
+    verify_pass_p.add_argument("--now")
+    verify_pass_p.set_defaults(func=cmd_verify_pass_receipt)
 
     args = parser.parse_args(argv)
     if args.self_test:

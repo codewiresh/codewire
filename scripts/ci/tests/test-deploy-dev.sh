@@ -288,9 +288,10 @@ for signer in 'Sign the exact runtime set' 'Sign the GHCR mirror without gating 
     <<<"$(step_of_job "$publish_job" "$signer")" ||
     fail "the step '$signer' does not sign with the verifying main CI run"
 done
-# Signing happens only here and in the cw-egress sign job, checked below: no
-# other job of any workflow signs a runtime image.
-[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$publish_job")" -eq 2 ]] ||
+# Signing happens only here (Harbor set, GHCR mirror, and --os-scan-pass) and
+# in the single-image sign jobs checked below: no other job of any workflow
+# signs a runtime image.
+[[ "$(grep -Fc 'sign-runtime-image-set.sh' <<<"$publish_job")" -eq 3 ]] ||
   fail "a runtime set is signed outside the publishing job"
 while IFS= read -r -d '' other_workflow; do
   [[ "$other_workflow" == "$WORKFLOW" ]] && continue
@@ -455,8 +456,8 @@ result="$(PATH="$descent_root/shim:$PATH" FAKE_GIT_FETCH=noop DESCENT_REPO="${st
 [[ "$result" == "failed|::error::main's head $sha_d is still not in this checkout after fetching main; signing nothing" ]] ||
   fail "main's head missing after a fetch did not fail closed with its reason: $result"
 
-[[ "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$publish_job")" -eq 2 ]] ||
-  fail "runtime workflow does not sign the Harbor set and GHCR mirror exactly once each"
+[[ "$(grep -Fc 'scripts/ci/images/sign-runtime-image-set.sh' <<<"$publish_job")" -eq 3 ]] ||
+  fail "runtime workflow does not sign the Harbor set, GHCR mirror, and OS-scan pass exactly once each"
 [[ "$(grep -Fc '          CODEWIRE_DEPLOY_BASELINE_SHA:' <<<"$publish_job")" -eq 2 ]] ||
   fail "certified deployed baseline does not reach both signing steps"
 grep -Fq 'CODEWIRE_MAIN_CI_RUN' "$RUNTIME_SIGNER" ||
@@ -498,19 +499,27 @@ mirror_steps="$(awk '
   fail "a GHCR mirror step can fail delivery"
 # Never piped into `grep -q`: its early exit would kill the writer, and pipefail
 # would then pass the violation it just found.
-# The OS-package scan reports and blocks nothing yet (codewire#5402, step 1):
-# its login and scan steps continue on error, and all of them follow the
-# dispatch, so neither a finding nor a scanner fault can delay or fail delivery.
+# The OS-package scan reports, signs clean passes with dev.codewire.os-scan=pass,
+# and uploads findings JSON/SBOM artifacts without blocking Dev delivery
+# (codewire#5402): its login, scan, pass-signing, and upload steps continue on
+# error, and all of them follow the dispatch and shred the pull login in always().
 scan_steps="$(awk '
   /^      - name: / { capture = ($0 ~ /image scan|OS packages \(report only\)/) }
   capture { print }
 ' <<<"$publish_job")"
-scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the )' <<<"$scan_steps")"
-[[ "$scan_best_effort" -eq 6 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
-  fail "an image scan step can fail delivery"
+scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
+[[ "$scan_best_effort" -eq 8 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
+  fail "an image scan, pass-signing, or upload step can fail delivery"
 [[ "$(grep -n '^      - name: Dispatch only the canonical source SHA$' <<<"$publish_job" | cut -d: -f1)" -lt \
    "$(grep -n '^      - name: Prepare the image scan' <<<"$publish_job" | cut -d: -f1)" ]] ||
   fail "the image scan runs before the delivery is dispatched"
+[[ "$(grep -n "^      - name: Remove the image scan's Harbor pull login$" <<<"$publish_job" | cut -d: -f1)" -lt \
+   "$(grep -n '^      - name: Upload the runtime image scan findings$' <<<"$publish_job" | cut -d: -f1)" ]] ||
+  fail "the runtime image scan findings upload runs before removing the Harbor pull login"
+grep -Fq 'sign-runtime-image-set.sh --os-scan-pass' <<<"$publish_job" ||
+  fail "publish-runtime-images does not sign passing OS-package scan attestations"
+grep -Fq 'runtime-os-scan-findings-' <<<"$publish_job" ||
+  fail "publish-runtime-images does not upload OS-package scan findings artifacts"
 if grep -q 'continue-on-error' <<<"$(awk '/^      - name: / { capture = ($0 !~ /GHCR|image scan|OS packages \(report only\)/) } capture' <<<"$publish_job")"; then
   fail "a delivery step outside the GHCR mirror and the image scan continues on error"
 fi
@@ -750,8 +759,10 @@ tag_line="$(grep -n 'kvm-device-plugin-image-tag.sh tag' <<<"$plugin_sign_job" |
   ((source_check_line < sign_line && sign_line < tag_line)) ||
   fail 'the device plugin sign job does not check the source tag, then sign, then tag, in that order'
 # Each single-image OS-package sign job (egress, kvm-device-plugin, pod-runtime)
-# runs the report-only OS-package scan after signing, using the job's pull-only
-# Harbor login in a private DOCKER_CONFIG that is shredded in always() (#5402).
+# runs the OS-package scan after signing, shreds the pull-only Harbor login in
+# always(), signs clean passes with --os-scan-pass, uploads findings JSON/SBOM
+# artifacts, and then fails the job via a blocking verdict step if the scan
+# failed (#5402). Dev delivery never depends on these jobs.
 assert_single_image_os_scan() {
   local family="$1" job="$2"
   grep -Fq "run: scripts/ci/images/scan-runtime-image-os.sh $family \"\$IMAGE\"" <<<"$job" ||
@@ -762,15 +773,29 @@ assert_single_image_os_scan() {
     fail "the $family sign job does not remove the scan Harbor pull login"
   grep -Fq "if: \${{ always() && steps.scan-auth.outputs.docker_config != '' }}" <<<"$job" ||
     fail "the $family sign job does not remove the scan login unconditionally"
-  local sign_pos scan_pos
-  sign_pos="$(grep -n 'sign-runtime-image-set.sh' <<<"$job" | cut -d: -f1)"
+  grep -Fq "sign-runtime-image-set.sh --os-scan-pass" <<<"$job" ||
+    fail "the $family sign job does not sign passing OS-package scan attestations"
+  grep -Fq "name: $family-os-scan-findings-" <<<"$job" ||
+    fail "the $family sign job does not upload OS-package scan findings artifacts"
+  grep -Fq "name: Enforce the $family OS-package vulnerability gate" <<<"$job" ||
+    fail "the $family sign job is missing its blocking OS-package vulnerability gate step"
+  local sign_pos scan_pos remove_pos upload_pos gate_pos
+  sign_pos="$(grep -n 'sign-runtime-image-set.sh --' <<<"$job" | head -n 1 | cut -d: -f1)"
   scan_pos="$(grep -n "scan-runtime-image-os.sh $family" <<<"$job" | cut -d: -f1)"
+  remove_pos="$(grep -n 'image-scan-login.sh remove' <<<"$job" | cut -d: -f1)"
+  upload_pos="$(grep -n "name: $family-os-scan-findings-" <<<"$job" | cut -d: -f1)"
+  gate_pos="$(grep -n "name: Enforce the $family OS-package vulnerability gate" <<<"$job" | cut -d: -f1)"
   [[ -n "$sign_pos" && -n "$scan_pos" && "$sign_pos" -lt "$scan_pos" ]] ||
     fail "the $family OS-package scan runs before signing"
-  local scan_block
-  scan_block="$(awk '/^      - name: / { capture = ($0 ~ /image scan|OS packages \(report only\)/) } capture { print }' <<<"$job")"
-  [[ "$(grep -c '^        continue-on-error: true$' <<<"$scan_block")" -eq 2 ]] ||
-    fail "the $family OS-package scan can fail the sign job"
+  [[ -n "$remove_pos" && -n "$upload_pos" && "$remove_pos" -lt "$upload_pos" ]] ||
+    fail "the $family findings upload runs before removing the Harbor pull login"
+  [[ -n "$upload_pos" && -n "$gate_pos" && "$upload_pos" -lt "$gate_pos" ]] ||
+    fail "the $family blocking gate runs before uploading scan findings"
+  local gate_block
+  gate_block="$(awk -v fam="$family" '/^      - name: / { capture = ($0 ~ ("Enforce the " fam " OS-package vulnerability gate")) } capture { print }' <<<"$job")"
+  if grep -Fq 'continue-on-error: true' <<<"$gate_block"; then
+    fail "the $family blocking OS-package vulnerability gate still continues on error"
+  fi
 }
 assert_single_image_os_scan egress "$egress_sign_job"
 assert_single_image_os_scan kvm-device-plugin "$plugin_sign_job"
@@ -778,10 +803,11 @@ assert_single_image_os_scan pod-runtime "$pod_sign_job"
 if grep -Fq 'IMAGE_VULN_EXCEPTIONS_FILE' "$WORKFLOW"; then
   fail 'Deploy Dev overrides the tracked image vulnerability exceptions file'
 fi
-# Only the publish job and the four single-image sign jobs sign, in every workflow.
+# Only the publish job and the four single-image sign jobs sign, in every workflow
+# (6 delivery/mirror/single image signatures + 4 --os-scan-pass attestation steps).
 signers="$(grep -l 'sign-runtime-image-set.sh' "$ROOT"/.gitea/workflows/*.yaml)"
 [[ "$signers" == "$WORKFLOW" ]] || fail "a workflow other than Deploy Dev signs runtime images: $signers"
-[[ "$(grep -c 'sign-runtime-image-set.sh' "$WORKFLOW")" -eq 6 ]] ||
+[[ "$(grep -c 'sign-runtime-image-set.sh' "$WORKFLOW")" -eq 10 ]] ||
   fail 'a job other than the publish job and the cw-egress, device plugin, pod-runtime and workspace disk sign jobs signs runtime images'
 
 # The standard workspace disk (#5602): its inputs are prepared on the trusted

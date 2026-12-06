@@ -41,9 +41,11 @@ printf 'Fetched the paired Harbor pull credential into private files\n'
 FETCH
 chmod 0755 "$work/fetcher"
 
-# A signature record is "REFERENCE FAMILY SOURCE_SHA VERIFIED", where VERIFIED
-# is the dev.codewire.verified annotation, or "none" for a set signed before
-# Deploy Dev waited for main CI (#2892). Cosign matches the requested
+# A signature record is:
+#   "REFERENCE FAMILY SOURCE_SHA VERIFIED [OS_SCAN] [SCANNER_REV] [DB_BUILT]"
+# where VERIFIED is dev.codewire.verified (or "none"), and optional OS_SCAN
+# fields populate dev.codewire.os-scan, dev.codewire.os-scan-scanner, and
+# dev.codewire.os-scan-db-built (#5402). Cosign matches the requested
 # annotations as a subset of the signed ones.
 cat >"$work/fake-cosign" <<'COSIGN'
 #!/usr/bin/env bash
@@ -54,7 +56,7 @@ printf '\n' >>"$COSIGN_LOG"
 [[ -z "${BAO_ADDR:-}" && -z "${BAO_TOKEN:-}" ]]
 [[ -f "${DOCKER_CONFIG:?}/config.json" ]]
 [[ " $* " == *' --insecure-ignore-tlog '* && " $* " == *' --new-bundle-format=true '* ]]
-family='' source='' verified=''
+family='' source='' verified='' os_scan=''
 args=("$@")
 for ((index = 0; index < ${#args[@]}; index += 1)); do
   case "${args[$index]}" in
@@ -64,24 +66,36 @@ for ((index = 0; index < ${#args[@]}; index += 1)); do
         dev.codewire.image-family=*) family="${value#*=}" ;;
         dev.codewire.source-sha=*) source="${value#*=}" ;;
         dev.codewire.verified=*) verified="${value#*=}" ;;
+        dev.codewire.os-scan=*) os_scan="${value#*=}" ;;
       esac
       ;;
   esac
 done
-# An egress verify names no source and asks for JSON: every matching
-# signature's payload, with its source annotation, as Cosign prints it.
 json=false
 [[ " $* " != *' --output json '* ]] || json=true
 matched=()
-while read -r signed_ref signed_family signed_source signed_verified; do
+while read -r signed_ref signed_family signed_source signed_verified signed_os_scan signed_scanner signed_db_built; do
+  [[ -n "$signed_ref" ]] || continue
   [[ "$signed_ref" == "${!#}" && "$signed_family" == "$family" ]] || continue
   [[ -z "$source" || "$signed_source" == "$source" ]] || continue
   [[ -z "$verified" || "$signed_verified" == "$verified" ]] || continue
-  matched+=("$signed_source")
+  [[ -z "$os_scan" || "${signed_os_scan:-}" == "$os_scan" ]] || continue
+  matched+=("$(jq -nc \
+    --arg source "$signed_source" \
+    --arg os_scan "${signed_os_scan:-}" \
+    --arg scanner "${signed_scanner:-}" \
+    --arg db_built "${signed_db_built:-}" '
+    {optional: (
+      {"dev.codewire.source-sha": $source}
+      + (if $os_scan != "" then {"dev.codewire.os-scan": $os_scan} else {} end)
+      + (if $scanner != "" then {"dev.codewire.os-scan-scanner": $scanner} else {} end)
+      + (if $db_built != "" then {"dev.codewire.os-scan-db-built": $db_built} else {} end)
+    )}
+  ')")
 done <"$SIGNATURES"
 if [[ "${#matched[@]}" -gt 0 ]]; then
   if [[ "$json" == true ]]; then
-    printf '%s\n' "${matched[@]}" | jq -R '{optional: {"dev.codewire.source-sha": .}}' | jq -s .
+    printf '%s\n' "${matched[@]}" | jq -s .
   fi
   exit 0
 fi
@@ -334,5 +348,79 @@ for refused in "registry.example.invalid/codewire/pod-runtime@$digest" "registry
     fail "the workspace disk verifier accepted $refused"
   fi
 done
+
+# --require-os-scan / CODEWIRE_REQUIRE_OS_SCAN=1 (#5402): every verified bundle
+# or single-image digest must carry dev.codewire.os-scan=pass with the pinned
+# scanner revision and a valid RFC3339 UTC db-built timestamp.
+pinned_scanner=47a53e3035dbbd040f3249bd2ac858617a7c8fd7
+db_built=2026-12-06T06:20:04Z
+run_verifier_os_scan() {
+  PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    DOCKER_LOG="$docker_log" COSIGN_LOG="$cosign_log" FETCH_LOG="$fetch_log" \
+    SIGNATURES="$signatures" FAKE_COSIGN_BINARY="$work/fake-cosign" \
+    OPENBAO_HARBOR_CREDENTIAL_FETCHER="$work/fetcher" \
+    "$VERIFIER" "$@"
+}
+
+# Bundle with delivery signatures only (no os-scan=pass) must be refused.
+: >"$signatures"
+for family in dashboard derp daemon services mesh; do
+  sign "$family" "$source_sha"
+done
+if run_verifier_os_scan --require-os-scan "$bundle" "$public_key" >"$work/os-missing.out" 2>"$work/os-missing.err"; then
+  fail 'a runtime bundle without dev.codewire.os-scan=pass was accepted under --require-os-scan'
+fi
+grep -Fq 'Refusing to reuse unsigned or OS-scan-unattested runtime images' "$work/os-missing.err" ||
+  fail 'the missing OS-scan pass refusal was not attributable'
+
+# Adding valid os-scan=pass on 4 of 5 families still refuses the 5th.
+for family in dashboard derp daemon services; do
+  printf 'registry.example.invalid/codewire/%s@%s %s %s none pass %s %s\n' \
+    "$family" "$digest" "$family" "$source_sha" "$pinned_scanner" "$db_built" >>"$signatures"
+done
+if run_verifier_os_scan --require-os-scan "$bundle" "$public_key" >/dev/null 2>"$work/os-partial.err"; then
+  fail 'a runtime bundle with one unattested family passed --require-os-scan'
+fi
+grep -Fq 'mesh' "$work/os-partial.err" || fail 'partial OS-scan refusal did not name mesh'
+
+# Wrong scanner revision on mesh is still refused.
+printf 'registry.example.invalid/codewire/mesh@%s mesh %s none pass %s %s\n' \
+  "$digest" "$source_sha" "0000000000000000000000000000000000000000" "$db_built" >>"$signatures"
+if run_verifier_os_scan --require-os-scan "$bundle" "$public_key" >/dev/null 2>"$work/os-bad-scanner.err"; then
+  fail 'a runtime image attested by an unpinned scanner passed --require-os-scan'
+fi
+
+# Valid os-scan=pass on mesh makes the whole bundle pass under both flag and env.
+printf 'registry.example.invalid/codewire/mesh@%s mesh %s none pass %s %s\n' \
+  "$digest" "$source_sha" "$pinned_scanner" "$db_built" >>"$signatures"
+run_verifier_os_scan --require-os-scan "$bundle" "$public_key" >"$work/os-ok.out" 2>"$work/os-ok.err" || {
+  cat "$work/os-ok.err" >&2
+  fail 'a completely attested runtime bundle failed --require-os-scan'
+}
+grep -Fq 'OS-package scan pass for source' "$work/os-ok.out" ||
+  fail 'bundle verifier omitted OS-package scan pass result'
+CODEWIRE_REQUIRE_OS_SCAN=1 run_verifier_os_scan "$bundle" "$public_key" >/dev/null 2>&1 ||
+  fail 'CODEWIRE_REQUIRE_OS_SCAN=1 failed on a completely attested bundle'
+
+# Single-image egress verification with --require-os-scan / CODEWIRE_REQUIRE_OS_SCAN=1.
+egress_ref="registry.example.invalid/codewire/egress@$digest"
+: >"$signatures"
+printf '%s egress %s main-ci\n' "$egress_ref" "$source_sha" >>"$signatures"
+if run_verifier_os_scan --require-os-scan --egress "$egress_ref" "$public_key" >/dev/null 2>&1; then
+  fail 'an egress image without dev.codewire.os-scan=pass passed --require-os-scan'
+fi
+printf '%s egress %s none pass %s %s\n' "$egress_ref" "$source_sha" "$pinned_scanner" "$db_built" >>"$signatures"
+egress_out="$(CODEWIRE_REQUIRE_OS_SCAN=1 run_verifier_os_scan --egress "$egress_ref" "$public_key")" ||
+  fail 'an egress image with valid delivery + OS-scan pass failed CODEWIRE_REQUIRE_OS_SCAN=1'
+[[ "$egress_out" == "$source_sha" ]] ||
+  fail "single-image --require-os-scan polluted stdout: $egress_out"
+
+# --require-os-scan refuses FROM-scratch workspace-disk and invalid env values.
+if run_verifier_os_scan --require-os-scan --workspace-disk "$disk_ref" "$public_key" >/dev/null 2>&1; then
+  fail '--require-os-scan accepted workspace-disk'
+fi
+if CODEWIRE_REQUIRE_OS_SCAN=maybe run_verifier_os_scan "$bundle" "$public_key" >/dev/null 2>&1; then
+  fail 'invalid CODEWIRE_REQUIRE_OS_SCAN value was accepted'
+fi
 
 printf '[test-verify-runtime-image-signatures] Production signature reuse contract passed\n'

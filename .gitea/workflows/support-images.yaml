@@ -439,13 +439,15 @@ jobs:
 
   scan-support-images:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
-    # The OS-package scan of each published support image (codewire#5402,
-    # report only). It reads the public GHCR copy by the digest Harbor
-    # published, the same manifest, anonymously: this job requests no OIDC
-    # and holds no credential, so it can reach nothing the publishers hold.
-    # Nothing waits for it, and a finding or a failure is read from the run.
-    # An image whose GHCR mirror failed isn't scanned.
-    name: Scan the published support images' OS packages (report only)
+    # The OS-package scan gate for published support images (codewire#5402).
+    # It reads the public GHCR copy by the digest Harbor published, the same
+    # manifest, anonymously: this job requests no OIDC and holds no credential,
+    # so it can reach nothing the publishers hold. Individual image scans
+    # continue on error so every published image is scanned and its findings
+    # JSON/SBOM artifacts are uploaded before the final gate step fails the job
+    # on any unexcepted fixable High or Critical finding. Nothing waits for it,
+    # so Dev and pin delivery are never delayed.
+    name: Scan the published support images' OS packages
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     timeout-minutes: 45
     needs: [publish-support-images, publish-confidential-probe]
@@ -453,26 +455,65 @@ jobs:
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
-      - name: Scan the base image's OS packages (report only)
+      - name: Scan the base image's OS packages
+        id: scan-base
         if: ${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}
         continue-on-error: true
         env:
           HARBOR_REF: ${{ needs.publish-support-images.outputs.base_harbor_ref }}
         run: scripts/ci/images/scan-runtime-image-os.sh base "ghcr.io/codewiresh/base@${HARBOR_REF##*@}"
 
-      - name: Scan the workspace image's OS packages (report only)
+      - name: Scan the workspace image's OS packages
+        id: scan-workspace
         if: ${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}
         continue-on-error: true
         env:
           HARBOR_REF: ${{ needs.publish-support-images.outputs.workspace_harbor_ref }}
         run: scripts/ci/images/scan-runtime-image-os.sh workspace "ghcr.io/codewiresh/workspace@${HARBOR_REF##*@}"
 
-      - name: Scan the confidential probe's OS packages (report only)
+      - name: Scan the confidential probe's OS packages
+        id: scan-confidential-probe
         if: ${{ needs.publish-confidential-probe.outputs.mirrored == 'true' }}
         continue-on-error: true
         env:
           HARBOR_REF: ${{ needs.publish-confidential-probe.outputs.harbor_ref }}
         run: scripts/ci/images/scan-runtime-image-os.sh confidential-probe "ghcr.io/codewiresh/confidential-probe@${HARBOR_REF##*@}"
+
+      - name: Upload the support image scan findings
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: noel/actions-upload-artifact@c6a366c94c3e0affe28c06c8df20a878f24da3cf
+        with:
+          name: support-os-scan-findings-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/os-scan-*-findings.json
+            ${{ runner.temp }}/os-scan-*.spdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce support image OS-package vulnerability gate
+        if: ${{ always() }}
+        env:
+          SCAN_BASE_OUTCOME: ${{ steps.scan-base.outcome }}
+          SCAN_WORKSPACE_OUTCOME: ${{ steps.scan-workspace.outcome }}
+          SCAN_PROBE_OUTCOME: ${{ steps.scan-confidential-probe.outcome }}
+        run: |
+          set -euo pipefail
+          failed=()
+          for pair in \
+            "base:${SCAN_BASE_OUTCOME}" \
+            "workspace:${SCAN_WORKSPACE_OUTCOME}" \
+            "confidential-probe:${SCAN_PROBE_OUTCOME}"; do
+            family="${pair%%:*}"
+            outcome="${pair#*:}"
+            if [[ "$outcome" == failure ]]; then
+              failed+=("$family")
+            fi
+          done
+          if [[ "${#failed[@]}" -gt 0 ]]; then
+            printf '::error::support image OS-package vulnerability gate failed for: %s\n' "${failed[*]}" >&2
+            exit 1
+          fi
 
   propose-workspace-image-pin:
     # zizmor: ignore[excessive-permissions] This exact protected job reads only the workspace-pin bot token, just in time.
@@ -528,6 +569,8 @@ jobs:
           persist-credentials: false
 
       - name: Propose the pin as the workspace-pin bot
+        env:
+          CODEWIRE_REQUIRE_OS_SCAN: ${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}
         run: |
           set -euo pipefail
           bot_work="$(mktemp -d "$RUNNER_TEMP/egress-pin-bot.XXXXXX")"

@@ -598,4 +598,75 @@ for refused in \
   [[ ! -s "$signature_state" ]] || fail "workspace disk signing signed something for $refused"
 done
 
+# OS-package scan pass attestation (--os-scan-pass, #5402): validates the pass
+# receipt (family, exact Harbor digest, pinned scanner revision, fresh DB <= 120h)
+# and attaches dev.codewire.os-scan=pass, scanner revision, and db-built annotations.
+os_scan_ref="registry.example.invalid/codewire/egress@$digest"
+pass_receipt="$work/os-scan-egress-pass.json"
+cat >"$pass_receipt" <<JSON
+{
+  "schema_version": 1,
+  "status": "pass",
+  "family": "egress",
+  "image": "$os_scan_ref",
+  "scanner_revision": "47a53e3035dbbd040f3249bd2ac858617a7c8fd7",
+  "db_built": "2026-12-06T06:20:04Z"
+}
+JSON
+: >"$signature_state"
+: >"$signature_annotations"
+: >"$curl_log"
+if ! env -u CODEWIRE_MAIN_CI_RUN PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \
+    "$SIGNER" --os-scan-pass egress "$os_scan_ref" "$pass_receipt" "$public_key" \
+    >"$work/os-scan.out" 2>"$work/os-scan.err"; then
+  sed -n '1,40p' "$work/os-scan.err" >&2
+  fail 'OS-package scan pass signing fixture failed'
+fi
+[[ "$(wc -l <"$signature_state")" -eq 1 ]] && grep -Fxq "$os_scan_ref" "$signature_state" ||
+  fail 'OS-package scan pass signing did not sign exactly the attested reference'
+for expected_ann in \
+    "dev.codewire.image-family=egress" \
+    "dev.codewire.source-sha=$source_sha" \
+    "dev.codewire.os-scan=pass" \
+    "dev.codewire.os-scan-scanner=47a53e3035dbbd040f3249bd2ac858617a7c8fd7" \
+    "dev.codewire.os-scan-db-built=2026-12-06T06:20:04Z"; do
+  grep -Fq "$os_scan_ref $expected_ann" "$signature_annotations" ||
+    fail "OS-package scan pass signature missed annotation $expected_ann"
+done
+grep -Fq 'OS-package scan pass signature accepted: family=egress' "$work/os-scan.out" ||
+  fail 'OS-package scan pass signing omitted its result'
+
+# Re-running with the same pass receipt detects the existing signature and does not re-sign.
+: >"$cosign_log"
+if ! env -u CODEWIRE_MAIN_CI_RUN PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \
+    "$SIGNER" --os-scan-pass egress "$os_scan_ref" "$pass_receipt" "$public_key" \
+    >"$work/os-scan-idem.out" 2>"$work/os-scan-idem.err"; then
+  sed -n '1,40p' "$work/os-scan-idem.err" >&2
+  fail 'idempotent OS-package scan pass signing failed'
+fi
+if grep -q '^sign ' "$cosign_log"; then
+  fail 'already-attested OS-package scan pass signed again'
+fi
+
+# Stale DB timestamp (> 120h), wrong family, or tampered receipt must fail closed before signing.
+: >"$signature_state"
+if env -u CODEWIRE_MAIN_CI_RUN PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    IMAGE_SCAN_NOW=2026-12-12T00:00:00Z \
+    "$SIGNER" --os-scan-pass egress "$os_scan_ref" "$pass_receipt" "$public_key" >/dev/null 2>&1; then
+  fail 'OS-package scan pass signing accepted a stale DB timestamp'
+fi
+if env -u CODEWIRE_MAIN_CI_RUN PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \
+    "$SIGNER" --os-scan-pass dashboard "registry.example.invalid/codewire/dashboard@$digest" "$pass_receipt" "$public_key" >/dev/null 2>&1; then
+  fail 'OS-package scan pass signing accepted a receipt for another family'
+fi
+if env -u CODEWIRE_MAIN_CI_RUN PATH="$work/bin:$PATH" RUNNER_TEMP="$work/tmp" \
+    IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \
+    "$SIGNER" --os-scan-pass workspace-disk "$disk_ref" "$pass_receipt" "$public_key" >/dev/null 2>&1; then
+  fail 'OS-package scan pass signing accepted FROM-scratch workspace-disk'
+fi
+[[ ! -s "$signature_state" ]] || fail 'refused OS-package scan pass cases still signed something'
+
 printf '[test-sign-runtime-image-set] closed protected signing contract passed\n'

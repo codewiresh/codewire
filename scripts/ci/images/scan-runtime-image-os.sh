@@ -9,8 +9,10 @@
 # on any fixable High or Critical OS-package finding unless an unexpired entry
 # in .supplychain/image-vulnerability-exceptions.json covers it. Unfixed
 # findings are written to RUNNER_TEMP/os-scan-NAME-findings.json and appended
-# to GITHUB_STEP_SUMMARY and never fail the scan. Registry access is the
-# caller's DOCKER_CONFIG (image-scan-login.sh).
+# to GITHUB_STEP_SUMMARY and never fail the scan. On a clean pass, a verified
+# pass receipt (RUNNER_TEMP/os-scan-NAME-pass.json) is emitted for Cosign
+# attestation signing. Registry access is the caller's DOCKER_CONFIG
+# (image-scan-login.sh).
 set -euo pipefail
 
 # The job image's supplychain is a selector over sealed versions: unset, it
@@ -22,6 +24,7 @@ export EXPECTED_SUPPLYCHAIN
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 readonly POLICY_HELPER="$ROOT/scripts/ci/images/image-os-scan-policy.py"
+readonly TOOLS_INSTALLER="${IMAGE_SCAN_TOOLS_INSTALLER:-$ROOT/scripts/ci/images/install-image-scan-tools.sh}"
 readonly EXCEPTIONS_FILE="${IMAGE_VULN_EXCEPTIONS_FILE:-$ROOT/.supplychain/image-vulnerability-exceptions.json}"
 
 fail() {
@@ -52,6 +55,19 @@ python3 -I -B "$POLICY_HELPER" validate --exceptions "$EXCEPTIONS_FILE" "${today
 runner_temp="${RUNNER_TEMP:?}"
 sbom_path="$runner_temp/os-scan-$name.spdx.json"
 findings_path="$runner_temp/os-scan-$name-findings.json"
+pass_receipt_path="$runner_temp/os-scan-$name-pass.json"
+rm -f -- "$findings_path" "$pass_receipt_path"
+
+# Ensure SHA-256-pinned syft and grype are available on PATH when the CI runner
+# image does not seal them yet (reusing $runner_temp/os-scan-tools across scans
+# in the same job).
+if ! command -v syft >/dev/null 2>&1 || ! command -v grype >/dev/null 2>&1; then
+  tools_dir="$runner_temp/os-scan-tools"
+  "$TOOLS_INSTALLER" "$tools_dir" || fail "could not install pinned syft/grype scan tools"
+  export PATH="$tools_dir:$PATH"
+fi
+command -v syft >/dev/null 2>&1 || fail "syft is not available on PATH"
+command -v grype >/dev/null 2>&1 || fail "grype is not available on PATH"
 
 work="$(mktemp -d "$runner_temp/os-scan-work-$name.XXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
@@ -61,13 +77,14 @@ export GRYPE_DB_REQUIRE_UPDATE_CHECK=true GRYPE_DB_AUTO_UPDATE=true GRYPE_DB_MAX
 scan_rc=0
 supplychain image -only-fixed -fail-on high -sbom "$sbom_path" "$image" || scan_rc=$?
 
-# When supplychain produced a validated SPDX SBOM and grype is present, render
-# active (unexpired) OpenVEX exceptions for this image family, record both
-# fixable High/Critical and unfixed findings in JSON + step summary, and
+# Render active (unexpired) OpenVEX exceptions for this image family, record
+# both fixable High/Critical and unfixed findings in JSON + step summary, and
 # re-evaluate the fixable-High gate with active unexpired exceptions when any
 # apply. Expired exceptions are stripped before OpenVEX rendering so they fail
-# the gate again.
-if [[ -f "$sbom_path" && ! -L "$sbom_path" ]] && command -v grype >/dev/null 2>&1; then
+# the gate again. Fail closed if supplychain exited 0 without producing a
+# validated SPDX SBOM or if Grype JSON reporting failed.
+report_written=false
+if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   vex_path="$work/exceptions.openvex.json"
   vex_meta="$(python3 -I -B "$POLICY_HELPER" render-vex \
     --image "$name" \
@@ -113,6 +130,7 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]] && command -v grype >/dev/null 2>&
       --output "$findings_path" \
       "${summary_args[@]}" \
       "${today_args[@]}" || fail "could not format OS-package scan findings report"
+    report_written=true
   fi
 
   # Re-evaluate the fixable-High/Critical gate with active unexpired OpenVEX
@@ -131,6 +149,22 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]] && command -v grype >/dev/null 2>&
       grype --config "$work/grype.yaml" "sbom:$sbom_path" --only-fixed --fail-on high --vex "$vex_path" >/dev/null || vex_rc=$?
     scan_rc="$vex_rc"
   fi
+fi
+
+if [[ "$scan_rc" -eq 0 ]]; then
+  [[ "$report_written" == true && -f "$findings_path" && ! -L "$findings_path" ]] ||
+    fail "scanner exited 0 without producing a validated SPDX SBOM and findings report"
+  now_args=()
+  if [[ -n "${IMAGE_SCAN_NOW:-}" ]]; then
+    now_args=(--now "$IMAGE_SCAN_NOW")
+  fi
+  python3 -I -B "$POLICY_HELPER" write-pass-receipt \
+    --family "$name" \
+    --image "$image" \
+    --scanner-rev "$EXPECTED_SUPPLYCHAIN" \
+    --findings "$findings_path" \
+    --output "$pass_receipt_path" \
+    "${now_args[@]}" >/dev/null || fail "could not verify OS-package scan pass receipt"
 fi
 
 exit "$scan_rc"

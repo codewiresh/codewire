@@ -55,6 +55,9 @@ first_copy_line="$(grep -n 'scripts/ci/images/publish-image-to-harbor.sh' <<<"$p
 # shellcheck disable=SC2016 # Match the literal workflow command.
 grep -Fq '            "$bundle" scripts/ci/trust/codewire-runtime-signing.pub' <<<"$publish_job" ||
   fail "production signature check is not bound to the validated bundle and tracked key"
+# shellcheck disable=SC2016
+grep -Fq "CODEWIRE_REQUIRE_OS_SCAN: \${{ vars.CODEWIRE_REQUIRE_OS_SCAN || '0' }}" <<<"$publish_job" ||
+  fail "production signature check does not wire CODEWIRE_REQUIRE_OS_SCAN"
 signature_line="$(grep -n 'scripts/ci/images/verify-runtime-image-signatures.sh' <<<"$publish_job" | cut -d: -f1)"
 [[ -n "$signature_line" && "$validation_line" -lt "$signature_line" && "$signature_line" -lt "$first_copy_line" ]] ||
   fail "production signature check does not sit between validation and publication"

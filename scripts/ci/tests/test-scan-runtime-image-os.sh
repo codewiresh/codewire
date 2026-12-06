@@ -17,6 +17,13 @@ bash -n "$SCAN"
 python3 -I -B "$POLICY_HELPER" --self-test >/dev/null
 
 mkdir "$work/bin" "$work/temp"
+cat >"$work/bin/syft" <<'SYFT'
+#!/usr/bin/env bash
+if [[ "${1:-}" == --version ]]; then echo "syft 1.45.1"; exit 0; fi
+exit 0
+SYFT
+chmod +x "$work/bin/syft"
+
 cat >"$work/bin/supplychain" <<'STUB'
 #!/usr/bin/env bash
 # Like the job image's selector: the default unless EXPECTED_SUPPLYCHAIN names a revision.
@@ -137,26 +144,9 @@ egress_digest="registry.example.com/codewire/egress@sha256:$(printf '%064d' 2)"
 
 scan() {
   PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" STUB_CALL="$work/call" STUB_ENV="$work/env" \
+    IMAGE_SCAN_NOW="${IMAGE_SCAN_NOW:-2026-12-06T15:00:00Z}" \
     env ${version:+STUB_VERSION="$version"} "$SCAN" "$@"
 }
-
-# 1. Baseline stubbed call (no SBOM written): exact CLI, pinned scanner, DB freshness.
-scan dashboard "$digest" >/dev/null
-[[ "$(<"$work/call")" == "image -only-fixed -fail-on high -sbom $work/temp/os-scan-dashboard.spdx.json $digest" ]] ||
-  fail "the scan call is not the fixable-High scan of the digest: $(<"$work/call")"
-grep -qx 'GRYPE_DB_REQUIRE_UPDATE_CHECK=true' "$work/env" && grep -qx 'GRYPE_DB_AUTO_UPDATE=true' "$work/env" &&
-  grep -qx 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' "$work/env" || fail "the database freshness checks are not set"
-grep -qx "EXPECTED_SUPPLYCHAIN=$pinned" "$work/env" || fail "the scanner does not run the pinned sealed version"
-
-if STUB_EXIT=1 scan dashboard "$digest" >/dev/null 2>&1; then fail "a failing scan passed"; fi
-rm -f "$work/call"
-for reference in registry.example.com/codewire/dashboard:latest "registry.example.com/codewire/dashboard@sha256:abc" \
-    "https://registry.example.com/codewire/dashboard@sha256:$(printf '%064d' 1)"; do
-  if scan dashboard "$reference" >/dev/null 2>&1; then fail "a non-digest reference was scanned: $reference"; fi
-done
-if scan 'Dash board' "$digest" >/dev/null 2>&1; then fail "a malformed name was accepted"; fi
-if version="$(printf '%040d' 0)" scan dashboard "$digest" >/dev/null 2>&1; then fail "another scanner version was used"; fi
-[[ ! -e "$work/call" ]] || fail "a refused call still ran the scanner"
 
 # Synthetic SPDX SBOM carrying openssl 3.0.17-1~deb12u2.
 cat >"$work/sample.spdx.json" <<'SBOM'
@@ -179,7 +169,45 @@ cat >"$work/sample.spdx.json" <<'SBOM'
 }
 SBOM
 
-# 2. Unfixed findings only: scan PASSES, lists unfixed findings in JSON + step summary.
+# 1. Baseline stubbed call with clean SBOM: exact CLI, pinned scanner, DB freshness, pass receipt emitted.
+STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 scan dashboard "$digest" >/dev/null
+[[ "$(<"$work/call")" == "image -only-fixed -fail-on high -sbom $work/temp/os-scan-dashboard.spdx.json $digest" ]] ||
+  fail "the scan call is not the fixable-High scan of the digest: $(<"$work/call")"
+grep -qx 'GRYPE_DB_REQUIRE_UPDATE_CHECK=true' "$work/env" && grep -qx 'GRYPE_DB_AUTO_UPDATE=true' "$work/env" &&
+  grep -qx 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' "$work/env" || fail "the database freshness checks are not set"
+grep -qx "EXPECTED_SUPPLYCHAIN=$pinned" "$work/env" || fail "the scanner does not run the pinned sealed version"
+python3 - "$work/temp/os-scan-dashboard-pass.json" "$digest" "$pinned" <<'PY' || fail "pass receipt mismatch"
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc == {
+    "schema_version": 1,
+    "status": "pass",
+    "family": "dashboard",
+    "image": sys.argv[2],
+    "scanner_revision": sys.argv[3],
+    "db_built": "2026-12-06T06:20:04Z",
+}, doc
+PY
+
+# 1b. Fail closed if supplychain exits 0 without producing a validated SBOM.
+rm -f "$work/temp/os-scan-dashboard.spdx.json"
+if scan dashboard "$digest" >/dev/null 2>&1; then
+  fail "scan passed when supplychain produced no SBOM"
+fi
+[[ ! -e "$work/temp/os-scan-dashboard-pass.json" ]] ||
+  fail "pass receipt was written or left behind after missing-SBOM failure"
+
+if STUB_EXIT=1 scan dashboard "$digest" >/dev/null 2>&1; then fail "a failing scan passed"; fi
+rm -f "$work/call"
+for reference in registry.example.com/codewire/dashboard:latest "registry.example.com/codewire/dashboard@sha256:abc" \
+    "https://registry.example.com/codewire/dashboard@sha256:$(printf '%064d' 1)"; do
+  if scan dashboard "$reference" >/dev/null 2>&1; then fail "a non-digest reference was scanned: $reference"; fi
+done
+if scan 'Dash board' "$digest" >/dev/null 2>&1; then fail "a malformed name was accepted"; fi
+if version="$(printf '%040d' 0)" scan dashboard "$digest" >/dev/null 2>&1; then fail "another scanner version was used"; fi
+[[ ! -e "$work/call" ]] || fail "a refused call still ran the scanner"
+
+# 2. Unfixed findings only: scan PASSES, lists unfixed findings in JSON + step summary, writes pass receipt.
 summary="$work/summary.md"
 : >"$summary"
 GRYPE_INJECTED_OVERRIDE=bad STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 STUB_EXIT=0 \
@@ -198,13 +226,16 @@ assert data["unfixed"][0]["installed_version"] == "3.0.17-1~deb12u2"
 assert data["unfixed"][0]["severity"] == "High"
 PY
 grep -Fq 'CVE-2026-107496' "$summary" || fail "unfixed finding was not written to GITHUB_STEP_SUMMARY"
+[[ -f "$work/temp/os-scan-egress-pass.json" ]] || fail "pass receipt was not written for unfixed-only pass"
 
-# 3. Fixable Critical finding with no exception: FAILS and names image, package, fixed version.
+# 3. Fixable Critical finding with no exception: FAILS, removes any prior pass receipt, and names image, package, fixed version.
 if STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=1 STUB_EXIT=3 \
     IMAGE_SCAN_TODAY=2026-12-06 \
     scan egress "$egress_digest" >"$work/fixable.out" 2>"$work/fixable.err"; then
   fail "a fixable Critical finding passed without an exception"
 fi
+[[ ! -e "$work/temp/os-scan-egress-pass.json" ]] ||
+  fail "stale pass receipt remained after fixable Critical failure"
 grep -Fq "$egress_digest" "$work/fixable.err" &&
   grep -Fq 'openssl' "$work/fixable.err" &&
   grep -Fq '3.0.18-1~deb12u2' "$work/fixable.err" ||
@@ -262,4 +293,28 @@ if IMAGE_VULN_EXCEPTIONS_FILE="$work/exc-bad.json" scan dashboard "$digest" >/de
 fi
 [[ ! -e "$work/call" ]] || fail "a malformed exceptions file still ran the scanner"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, fixable-High gate, unfixed listing, and OpenVEX expiry passed'
+# 8. When syft/grype are absent from PATH, scan-runtime-image-os.sh invokes
+# IMAGE_SCAN_TOOLS_INSTALLER into $RUNNER_TEMP/os-scan-tools and succeeds.
+mkdir -p "$work/bin-no-tools"
+cp "$work/bin/supplychain" "$work/bin-no-tools/supplychain"
+installer_log="$work/installer.log"
+cat >"$work/stub-installer.sh" <<INST
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "\$1" >>"$installer_log"
+mkdir -p "\$1"
+cp "$work/bin/syft" "\$1/syft"
+cp "$work/bin/grype" "\$1/grype"
+INST
+chmod +x "$work/stub-installer.sh"
+PATH="$work/bin-no-tools:/usr/bin:/bin" RUNNER_TEMP="$work/temp" \
+  STUB_CALL="$work/call" STUB_ENV="$work/env" \
+  STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 \
+  IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \
+  IMAGE_SCAN_TOOLS_INSTALLER="$work/stub-installer.sh" \
+  "$SCAN" dashboard "$digest" >/dev/null ||
+  fail "tool bootstrap path failed when syft/grype were absent from PATH"
+[[ "$(cat "$installer_log")" == "$work/temp/os-scan-tools" ]] ||
+  fail "installer was not invoked with \$RUNNER_TEMP/os-scan-tools"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High gate, unfixed listing, and OpenVEX expiry passed'

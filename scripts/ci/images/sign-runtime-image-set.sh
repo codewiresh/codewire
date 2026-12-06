@@ -19,12 +19,27 @@ set -euo pipefail
 # --kvm-device-plugin signs the /dev/kvm device plugin's image (#6202) the
 # same way, and --workspace-disk the standard workspace disk (#5602), which
 # the KVM runner builds and this publisher signs.
+# --os-scan-pass signs one published Harbor digest that passed the OS-package
+# vulnerability scan (#5402) with dev.codewire.os-scan=pass, the pinned sealed
+# scanner revision, and the Grype database build timestamp from its verified
+# pass receipt JSON.
 sign_target=delivery
 single_ref=''
 single_family=''
+os_scan_receipt=''
 if [[ "${1:-}" == --ghcr-mirror ]]; then
   sign_target=ghcr-mirror
   shift
+elif [[ "${1:-}" == --os-scan-pass ]]; then
+  sign_target=os-scan-pass
+  if [[ $# -ne 5 ]]; then
+    echo 'Usage: sign-runtime-image-set.sh --os-scan-pass FAMILY HARBOR_REF PASS_RECEIPT PUBLIC_KEY' >&2
+    exit 2
+  fi
+  single_family="$2"
+  single_ref="$3"
+  os_scan_receipt="$4"
+  set -- "$single_ref" "$5"
 elif [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --workspace-disk ]]; then
   sign_target=single
   single_family="${1#--}"
@@ -38,6 +53,7 @@ if [[ $# -ne 2 ]]; then
   echo '       sign-runtime-image-set.sh --pod-runtime HARBOR_POD_RUNTIME_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --kvm-device-plugin HARBOR_KVM_DEVICE_PLUGIN_REF PUBLIC_KEY' >&2
   echo '       sign-runtime-image-set.sh --workspace-disk HARBOR_WORKSPACE_DISK_REF PUBLIC_KEY' >&2
+  echo '       sign-runtime-image-set.sh --os-scan-pass FAMILY HARBOR_REF PASS_RECEIPT PUBLIC_KEY' >&2
   exit 2
 fi
 
@@ -57,6 +73,7 @@ readonly PROVENANCE_SOURCE_URL="$PIPELINE_SOURCE_URL"
 readonly PROVENANCE_BUILDER_ID="$PIPELINE_BUILDER_ID"
 readonly COSIGN_IMAGE="$HARBOR_HOST/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
 readonly SIGNING_CONFIG_SOURCE="$ROOT/scripts/ci/images/cosign-private-signing-config.json"
+readonly EXPECTED_OS_SCAN_SUPPLYCHAIN='47a53e3035dbbd040f3249bd2ac858617a7c8fd7'
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
 
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
@@ -64,10 +81,12 @@ readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
 : "${ACTIONS_ID_TOKEN_REQUEST_URL:?Forgejo OIDC request URL is required}"
 : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?Forgejo OIDC request token is required}"
 readonly MAIN_CI_RUN="${CODEWIRE_MAIN_CI_RUN:-}"
-[[ "$MAIN_CI_RUN" =~ ^[1-9][0-9]*$ ]] || {
-  echo "Runtime signing requires main CI's verifying ci.yaml run (CODEWIRE_MAIN_CI_RUN)" >&2
-  exit 1
-}
+if [[ "$sign_target" != os-scan-pass ]]; then
+  [[ "$MAIN_CI_RUN" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Runtime signing requires main CI's verifying ci.yaml run (CODEWIRE_MAIN_CI_RUN)" >&2
+    exit 1
+  }
+fi
 
 [[ "$GITHUB_REF" == refs/heads/main ]] || {
   echo 'Runtime signing is restricted to canonical main' >&2
@@ -78,7 +97,11 @@ readonly MAIN_CI_RUN="${CODEWIRE_MAIN_CI_RUN:-}"
   exit 1
 }
 signing_inputs=("$PUBLIC_KEY_INPUT" "$SIGNING_CONFIG_SOURCE")
-[[ "$sign_target" == single ]] || signing_inputs+=("$BUNDLE_INPUT")
+if [[ "$sign_target" == os-scan-pass ]]; then
+  signing_inputs+=("$os_scan_receipt")
+elif [[ "$sign_target" != single ]]; then
+  signing_inputs+=("$BUNDLE_INPUT")
+fi
 for input in "${signing_inputs[@]}"; do
   [[ -f "$input" && -r "$input" && ! -L "$input" ]] || {
     echo "Runtime signing input is missing, unreadable, or a symbolic link: $input" >&2
@@ -109,7 +132,9 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -m 0700 "$docker_config"
-[[ "$sign_target" == single ]] || install -m 0400 "$BUNDLE_INPUT" "$bundle"
+if [[ "$sign_target" != single && "$sign_target" != os-scan-pass ]]; then
+  install -m 0400 "$BUNDLE_INPUT" "$bundle"
+fi
 install -m 0400 "$PUBLIC_KEY_INPUT" "$public_key"
 install -m 0400 "$SIGNING_CONFIG_SOURCE" "$signing_config"
 openssl pkey -pubin -in "$public_key" -noout >/dev/null 2>&1 || {
@@ -125,7 +150,39 @@ jq -e '
   echo 'Private Cosign signing configuration is invalid' >&2
   exit 1
 }
-if [[ "$sign_target" == single ]]; then
+os_scan_scanner_rev=''
+os_scan_db_built=''
+if [[ "$sign_target" == os-scan-pass ]]; then
+  [[ "$single_family" =~ ^(dashboard|derp|daemon|services|mesh|egress|kvm-device-plugin|pod-runtime)$ ]] || {
+    echo "Unsupported OS-package scan family for runtime signing: $single_family" >&2
+    exit 1
+  }
+  [[ "$single_ref" =~ ^"$HARBOR_HOST"/codewire/"$single_family"@sha256:[0-9a-f]{64}$ ]] || {
+    echo "The $single_family image to attest must be a codewire/$single_family digest reference in Harbor" >&2
+    exit 1
+  }
+  receipt_copy="$work/os-scan-pass.json"
+  install -m 0400 "$os_scan_receipt" "$receipt_copy"
+  now_args=()
+  if [[ -n "${IMAGE_SCAN_NOW:-}" ]]; then
+    now_args=(--now "$IMAGE_SCAN_NOW")
+  fi
+  receipt_meta="$(python3 -I -B "$ROOT/scripts/ci/images/image-os-scan-policy.py" verify-pass-receipt \
+    --family "$single_family" \
+    --image "$single_ref" \
+    --scanner-rev "$EXPECTED_OS_SCAN_SUPPLYCHAIN" \
+    --receipt "$receipt_copy" \
+    "${now_args[@]}")" || {
+    echo "OS-package scan pass receipt failed verification for $single_family ($single_ref)" >&2
+    exit 1
+  }
+  os_scan_scanner_rev="$(sed -nE 's/^scanner_revision=([0-9a-f]{40})$/\1/p' <<<"$receipt_meta")"
+  os_scan_db_built="$(sed -nE 's/^db_built=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$/\1/p' <<<"$receipt_meta")"
+  [[ "$os_scan_scanner_rev" == "$EXPECTED_OS_SCAN_SUPPLYCHAIN" && -n "$os_scan_db_built" ]] || {
+    echo "OS-package scan pass receipt metadata is incomplete for $single_family" >&2
+    exit 1
+  }
+elif [[ "$sign_target" == single ]]; then
   [[ "$single_ref" =~ ^"$HARBOR_HOST"/codewire/"$single_family"@sha256:[0-9a-f]{64}$ ]] || {
     echo "The $single_family image to sign must be a codewire/$single_family digest reference in Harbor" >&2
     exit 1
@@ -219,8 +276,8 @@ registry_login() {
 }
 
 refresh_openbao_token
-# Delivery, cw-egress and the pod-runtime image sign in Harbor; the mirror signs in GHCR.
-if [[ "$sign_target" == delivery || "$sign_target" == single ]]; then
+# Delivery, single images, and OS-scan pass attestations sign in Harbor; the mirror signs in GHCR.
+if [[ "$sign_target" == delivery || "$sign_target" == single || "$sign_target" == os-scan-pass ]]; then
   registry_login platform/data/ci/codewire/harbor-publisher "$HARBOR_HOST" password
 else
   registry_login platform/data/ci/codewire/ghcr-publisher "$GHCR_HOST" token
@@ -347,6 +404,50 @@ sign_family() {
   verify_native_attestations "$family" "$reference" "$built_from"
   sign_reference "$family" "$reference" "$built_from"
 }
+
+verify_os_scan_signature() {
+  local family="$1" reference="$2" scanner_rev="$3" db_built="$4"
+  run_cosign false verify \
+    --key "$public_key" \
+    --insecure-ignore-tlog \
+    --new-bundle-format=true \
+    --annotations "dev.codewire.image-family=$family" \
+    --annotations "dev.codewire.source-sha=$GITHUB_SHA" \
+    --annotations "dev.codewire.os-scan=pass" \
+    --annotations "dev.codewire.os-scan-scanner=$scanner_rev" \
+    --annotations "dev.codewire.os-scan-db-built=$db_built" \
+    "$reference"
+}
+
+sign_os_scan_pass() {
+  local family="$1" reference="$2" scanner_rev="$3" db_built="$4"
+  token_dir="$work/sign-os-scan-$family"
+  mkdir -m 0700 "$token_dir"
+  if verify_os_scan_signature "$family" "$reference" "$scanner_rev" "$db_built" >/dev/null 2>&1; then
+    printf 'OS-package scan pass signature already accepted: family=%s ref=%s db_built=%s\n' \
+      "$family" "$reference" "$db_built"
+    return
+  fi
+  refresh_openbao_token
+  run_cosign true sign --yes \
+    --key "$OPENBAO_KEY" \
+    --signing-config "$signing_config" \
+    --new-bundle-format=true \
+    --annotations "dev.codewire.image-family=$family" \
+    --annotations "dev.codewire.source-sha=$GITHUB_SHA" \
+    --annotations "dev.codewire.os-scan=pass" \
+    --annotations "dev.codewire.os-scan-scanner=$scanner_rev" \
+    --annotations "dev.codewire.os-scan-db-built=$db_built" \
+    "$reference" >/dev/null
+  verify_os_scan_signature "$family" "$reference" "$scanner_rev" "$db_built" >/dev/null
+  printf 'OS-package scan pass signature accepted: family=%s ref=%s scanner=%s db_built=%s\n' \
+    "$family" "$reference" "$scanner_rev" "$db_built"
+}
+
+if [[ "$sign_target" == os-scan-pass ]]; then
+  sign_os_scan_pass "$single_family" "$single_ref" "$os_scan_scanner_rev" "$os_scan_db_built"
+  exit 0
+fi
 
 if [[ "$sign_target" == single ]]; then
   sign_family "$single_family" "$single_ref"

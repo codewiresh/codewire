@@ -22,6 +22,23 @@ set -euo pipefail
 # --pod-runtime verifies the standard pod-runtime image (#5602), and
 # --kvm-device-plugin the /dev/kvm device plugin's image (#6202) and
 # --workspace-disk the standard workspace disk (#5602), the same way.
+# --require-os-scan (or CODEWIRE_REQUIRE_OS_SCAN=1) additionally requires a
+# valid Cosign signature carrying dev.codewire.os-scan=pass, the pinned sealed
+# supplychain scanner revision, and a valid Grype DB build timestamp on every
+# verified digest (#5402).
+require_os_scan=false
+case "${CODEWIRE_REQUIRE_OS_SCAN:-0}" in
+  0|'') ;;
+  1) require_os_scan=true ;;
+  *)
+    echo "CODEWIRE_REQUIRE_OS_SCAN must be 0 or 1, got '${CODEWIRE_REQUIRE_OS_SCAN}'" >&2
+    exit 2
+    ;;
+esac
+if [[ "${1:-}" == --require-os-scan ]]; then
+  require_os_scan=true
+  shift
+fi
 single_ref=''
 single_family=''
 if [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-device-plugin || "${1:-}" == --workspace-disk ]]; then
@@ -31,11 +48,15 @@ if [[ "${1:-}" == --egress || "${1:-}" == --pod-runtime || "${1:-}" == --kvm-dev
   set -- "$single_ref" "$@"
 fi
 if [[ $# -ne 2 ]]; then
-  echo 'Usage: verify-runtime-image-signatures.sh IMAGE_BUNDLE PUBLIC_KEY' >&2
-  echo '       verify-runtime-image-signatures.sh --egress HARBOR_EGRESS_REF PUBLIC_KEY' >&2
-  echo '       verify-runtime-image-signatures.sh --pod-runtime HARBOR_POD_RUNTIME_REF PUBLIC_KEY' >&2
-  echo '       verify-runtime-image-signatures.sh --kvm-device-plugin HARBOR_KVM_DEVICE_PLUGIN_REF PUBLIC_KEY' >&2
+  echo 'Usage: verify-runtime-image-signatures.sh [--require-os-scan] IMAGE_BUNDLE PUBLIC_KEY' >&2
+  echo '       verify-runtime-image-signatures.sh [--require-os-scan] --egress HARBOR_EGRESS_REF PUBLIC_KEY' >&2
+  echo '       verify-runtime-image-signatures.sh [--require-os-scan] --pod-runtime HARBOR_POD_RUNTIME_REF PUBLIC_KEY' >&2
+  echo '       verify-runtime-image-signatures.sh [--require-os-scan] --kvm-device-plugin HARBOR_KVM_DEVICE_PLUGIN_REF PUBLIC_KEY' >&2
   echo '       verify-runtime-image-signatures.sh --workspace-disk HARBOR_WORKSPACE_DISK_REF PUBLIC_KEY' >&2
+  exit 2
+fi
+if [[ "$require_os_scan" == true && "$single_family" == workspace-disk ]]; then
+  echo 'OS-package scan verification does not apply to FROM-scratch workspace-disk images' >&2
   exit 2
 fi
 
@@ -45,6 +66,7 @@ readonly BUNDLE_INPUT="$1"
 readonly PUBLIC_KEY_INPUT="$2"
 readonly HARBOR_HOST="${CODEWIRE_IMAGE_REGISTRY:?set to the image registry host}"
 readonly COSIGN_IMAGE="$HARBOR_HOST/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
+readonly EXPECTED_OS_SCAN_SUPPLYCHAIN='47a53e3035dbbd040f3249bd2ac858617a7c8fd7'
 readonly ref_pattern="^${HARBOR_HOST//./\\.}/codewire/(dashboard|derp|daemon|services|mesh)@sha256:[0-9a-f]{64}\$"
 
 inputs=("$PUBLIC_KEY_INPUT")
@@ -128,6 +150,38 @@ cosign_container=''
 }
 chmod 0500 "$cosign_binary"
 
+verify_os_scan_signature() {
+  local family="$1" reference="$2"
+  local out="$work/$family.os-scan.json" err="$work/$family.os-scan.err"
+  if ! env -u BAO_ADDR -u BAO_TOKEN DOCKER_CONFIG="$docker_config" GOMAXPROCS=2 \
+      "$cosign_binary" verify \
+        --key "$public_key" \
+        --insecure-ignore-tlog \
+        --new-bundle-format=true \
+        --annotations "dev.codewire.image-family=$family" \
+        --annotations "dev.codewire.os-scan=pass" \
+        --output json \
+        "$reference" >"$out" 2>"$err"; then
+    printf 'Image has no valid OS-package scan pass signature (dev.codewire.os-scan=pass): family=%s ref=%s\n' \
+      "$family" "$reference" >&2
+    sed -n '1,5p' "$err" >&2
+    return 1
+  fi
+  if ! jq -e --arg scanner "$EXPECTED_OS_SCAN_SUPPLYCHAIN" '
+    any(.[];
+      (.optional["dev.codewire.os-scan"] == "pass")
+      and (.optional["dev.codewire.os-scan-scanner"] == $scanner)
+      and ((.optional["dev.codewire.os-scan-db-built"] // "") | type == "string"
+        and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$"))
+    )
+  ' "$out" >/dev/null; then
+    printf 'Image OS-package scan pass signature is missing pinned scanner %s or valid db-built timestamp: family=%s ref=%s\n' \
+      "$EXPECTED_OS_SCAN_SUPPLYCHAIN" "$family" "$reference" >&2
+    return 1
+  fi
+  return 0
+}
+
 if [[ -n "$single_ref" ]]; then
   display="$single_family"
   [[ "$single_family" != egress ]] || display=cw-egress
@@ -143,6 +197,9 @@ if [[ -n "$single_ref" ]]; then
     echo "The $display image has no valid main-CI-verified signature: $single_ref" >&2
     sed -n '1,5p' "$work/single.verify.err" >&2
     exit 1
+  fi
+  if [[ "$require_os_scan" == true ]]; then
+    verify_os_scan_signature "$single_family" "$single_ref" || exit 1
   fi
   # Each verified signature names the source it was built from; the caller
   # accepts the image only for one of those that main contains.
@@ -170,7 +227,15 @@ while IFS=$'\t' read -r family reference; do
         --annotations "dev.codewire.source-sha=$source_sha" \
         --annotations "dev.codewire.verified=main-ci" \
         "$reference" >/dev/null 2>"$work/$family.verify.err"; then
-    printf 'Runtime signature accepted: family=%s ref=%s\n' "$family" "$reference"
+    if [[ "$require_os_scan" == true ]]; then
+      if verify_os_scan_signature "$family" "$reference"; then
+        printf 'Runtime signature and OS-package scan pass accepted: family=%s ref=%s\n' "$family" "$reference"
+      else
+        failed+=("$family")
+      fi
+    else
+      printf 'Runtime signature accepted: family=%s ref=%s\n' "$family" "$reference"
+    fi
   else
     printf 'Runtime image has no valid main-CI-verified delivery signature for source %s: %s\n' \
       "$source_sha" "$reference" >&2
@@ -179,7 +244,15 @@ while IFS=$'\t' read -r family reference; do
   fi
 done <<<"$entries"
 if [[ "${#failed[@]}" -gt 0 ]]; then
-  printf 'Refusing to reuse unsigned runtime images: %s\n' "${failed[*]}" >&2
+  if [[ "$require_os_scan" == true ]]; then
+    printf 'Refusing to reuse unsigned or OS-scan-unattested runtime images: %s\n' "${failed[*]}" >&2
+  else
+    printf 'Refusing to reuse unsigned runtime images: %s\n' "${failed[*]}" >&2
+  fi
   exit 1
 fi
-echo "Every runtime image carries the main-CI-verified delivery signature for source $source_sha"
+if [[ "$require_os_scan" == true ]]; then
+  echo "Every runtime image carries the main-CI-verified delivery signature and OS-package scan pass for source $source_sha"
+else
+  echo "Every runtime image carries the main-CI-verified delivery signature for source $source_sha"
+fi
