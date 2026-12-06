@@ -33,7 +33,7 @@ separately.
 | `policy-builtins` | #3997 | not yet observed | not yet observed | partly observed 2026-11-24, Dev source d9abce139c (cloud: list, check, the default, web, locked, the widening notice, UDP) | not yet observed |
 | `policy-project-file` | #2537, #4835 | not yet observed | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-28, released v0.4.43 (cloud create refuses `network.policy` as local-only) | not yet observed |
 | `policy-hosted` | #4000, #4211 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (steps 1 to 5 and 8, and the enforcement half; step 6 not walked); the built-ins under their new names 2026-11-24, d9abce139c | not yet observed |
-| `policy-dashboard` | #5114, #5116, #5117 | n/a | n/a | not yet observed | not yet observed |
+| `policy-dashboard` | #5114, #5116, #5117 | n/a | n/a | partly observed 2026-12-06, Dev source `273f744606` (`codewire/deploy` `8d098865e4`, post-#7187; `cw` v0.4.51): #5114 NP1 walked end-to-end with live SSE updates (no not-enforced warning with hosted egress on, empty state, create/allow/remove, `10.0.0.0/8` refusal, destination check matching `cw --cloud policy`, two-tab live SSE list refresh without reload in 258 ms and stale-revision conflict, live `Used by` count + hover/focus/tap popovers, delete refusal while attached -> move -> live delete, non-admin member read-only view); built-in `web` row (#6226), switched-off store (step 8), #5116 and #5117 not yet walked | not yet observed |
 | `policy-protected` | #2537, #4000 | observed 2026-11-16, source 40a2877e7 | observed 2026-11-28, released v0.4.43 (macOS 27.2.1, Apple silicon) | observed 2026-11-24, Dev source 7862128013 (#4000 comment 137354) | not yet observed |
 | `locked-refuses-managed-github` | #4926 | partly observed 2026-11-28, source f883f3a943 (synthetic-broker build, interception off: `open`, `locked`, both-hosts, `github.com`-only, live allow and back to `open` with no restart; platform-profile state and real private-repo clone not yet walked) | not yet observed | n/a | n/a |
 | `egress-late-answer` | #4948 | not yet observed | not yet observed | n/a | n/a |
@@ -579,11 +579,62 @@ policies.
       and "and 2 more";
     - step 6: delete refused, naming the Sandboxes;
     - step 7: the member saw no Create, Allow, Remove or Delete;
-  - not yet observed: step 8 (the Kind overlay switches the store on), Network
-    access on a Sandbox (#5116) and refusals (#5117); Dev and Production;
-  - not yet observed under #3997: step 1 with `web` listed, either notice
-    as it depends on hosted egress, and `open (default)`. The 2026-11-17
-    walk saw `open` and `locked` and the old notice.
+  - on Dev, 2026-12-06, Dev source `273f744606` (`codewire/deploy`
+    `8d098865e4`, promote-dev #98300, post-#7187), with `cw` v0.4.51, using
+    synthetic Dev accounts (two Chromium contexts as the owner of the
+    synthetic billing-rehearsal organization and one Chromium context as the
+    non-admin member of the synthetic personal-walk organization; all scratch
+    policies, Sandboxes and sessions removed and verified empty afterwards):
+    - step 1: Network policies opened with `aria-current="page"`, `/_events/live`
+      connected (`HTTP 200`), built-ins `open` and `locked` listed, "No
+      policies yet" empty state shown, and zero not-enforced warning banners
+      (hosted egress is on);
+    - step 2: created `walk-dash-1796550394` from `locked` with `docs.rs:443`
+      (rev 1), allowed `*.crates.io` on default ports `22, 80, 443` (rev 2),
+      allowed `crates.io:443` (rev 3), removed `docs.rs` (rev 4), and submitted
+      `10.0.0.0/8:443` which was refused (`HTTP 422`, `invalid allow target:
+      the range includes protected addresses`), keeping `10.0.0.0/8` in the
+      input and staying at rev 4;
+    - step 4: checked `static.crates.io:443` (`Allowed by
+      walk-dash-1796550394 rev 4, when the name answers public addresses`) and
+      `pypi.org:443` (`Refused by walk-dash-1796550394 rev 4 (name not
+      allowed)`), matching `cw --cloud policy ls --output json` and `cw
+      --cloud policy check`;
+    - step 3: with window 1 idle on the list page at rev 4, zero fragment
+      requests occurred over a 3 s idle window; when window 2 allowed
+      `github.com:443` (rev 5), window 1 updated live via SSE (`network_policy`
+      -> `/_fragments/network-policies`) to rev 5 + `github.com (443)` in
+      258 ms without reloading, matching `cw --cloud policy ls --output json`.
+      On the detail page, window 1 stayed at rev 5 while window 2 saved
+      `example.com:443` (rev 6); window 1's save of `rust-lang.org:443` was
+      refused (`HTTP 422`, `Revision 6 was saved while you were editing, so
+      your change is not saved yet. Review revision 6 and try again.`), keeping
+      `rust-lang.org` in the input and leaving CLI at rev 6;
+    - step 5: creating scratch Sandbox `walk-dash-sb-1796550394` with
+      `--policy walk-dash-1796550394` updated window 1's `Used by` cell live
+      from `0` to `1` without a reload; hover (1280), keyboard focus (1280) and
+      tap (390) each opened the popover listing `walk-dash-sb-1796550394` (the
+      12-Sandbox "and 2 more" overflow was not repeated on Dev beyond Kind);
+    - step 6: deleting `walk-dash-1796550394` while attached was refused
+      (`HTTP 422`, `walk-dash-1796550394 is selected by
+      walk-dash-sb-1796550394; select another policy for them first`);
+      `cw --cloud update walk-dash-sb-1796550394 --policy locked` updated
+      window 1 live without a reload (`walk-dash-1796550394`: `1 -> 0`,
+      `locked`: `0 -> 1`); deleting `walk-dash-1796550394` then succeeded
+      (`Policy deleted.`) and updated window 1 live to "No policies yet"
+      without a reload;
+    - step 7: the non-admin member saw "Owners and admins change them.", the
+      built-ins, zero not-enforced warnings, and no Create policy button or
+      dialog;
+    - cleanup: `cw --cloud rm walk-dash-sb-1796550394 -y` exited 0; post-walk
+      `cw --cloud policy ls --output json` and `cw --cloud ls --output json`
+      both returned `[]`, and every synthetic browser and CLI session ended.
+  - not yet observed: step 8 (Dev and the Kind overlay switch the store on),
+    Network access on a Sandbox (#5116), refusals (#5117) and Production;
+  - not yet observed under #3997: step 1 with `web` listed and `open (default)`
+    (#6226), and the not-enforced banner with hosted egress off on Dev. The
+    2026-12-06 Dev walk confirmed the not-enforced banner stays hidden when
+    hosted egress is on (#6843).
 
 ## `policy-protected`: addresses no policy can allow
 
