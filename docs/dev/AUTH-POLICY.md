@@ -923,8 +923,9 @@ retries, and only refreshes ahead of expiry.
 ## API key permissions and expiry
 
 Decided on 2026-11-21 (#5688). The journey is
-[`docs/journeys/api-keys.md`](../journeys/api-keys.md). The dashboard's part
-and the audit rows are not yet shipped, and are marked where they appear.
+[`docs/journeys/api-keys.md`](../journeys/api-keys.md). The dashboard's
+permissions form and display are not yet shipped, and are marked where they
+appear.
 
 - **One organization.** A `cw_` key belongs to one organization and acts as
   the person who made it, with their role there (`ApiKey.user_id`).
@@ -1013,11 +1014,19 @@ coordinator's client session, all "every key". The IdP's session read
 returns a key's creator's own record, with the admin flag and the
 second-factor state read as false.
 
-**Audit** (not yet shipped). Each of these writes a row naming the key's id, never its secret:
-`api_key.created`, with its permissions and expiry; `api_key.disabled`,
-`api_key.enabled` and `api_key.deleted`, with the actor; and
-`api_key.refused`, with the method and the missing permission, at most one a
-minute per key and method.
+**Audit.** Each of these writes an `audit_logs` row naming the key's id and
+organization, never its secret or prefix:
+- `api_key.created`, with its permissions and expiry (null when never expiring),
+  committed with the key insert;
+- `api_key.disabled`, `api_key.enabled` and `api_key.deleted`, with the acting
+  user and key owner, committed with the mutation (including `api_key.disabled`
+  with `reason: "membership_ended"` when leaving or removed from the
+  organization);
+- `api_key.refused`, at the shared Connect auth layer, with the method and the
+  missing permission (or refusal reason when `never_key`, `admin_only`, or
+  `unclassified`), at most once a minute per key and classified method via the
+  shared `rate_limit` table (`api_key_refused:<key>:<method>`, with
+  unclassified paths sharing one per-key bucket).
 
 **Revocation**, together with
 [Account access revocation](#account-access-revocation), is unchanged:

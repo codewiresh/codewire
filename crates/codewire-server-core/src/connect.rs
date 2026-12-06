@@ -1192,7 +1192,14 @@ async fn authorize_and_dispatch(
                 &request_headers,
             );
         }
-        Err(admission::Refusal::Unauthorized { error, auth }) => {
+        Err(admission::Refusal::Unauthorized {
+            error,
+            auth,
+            api_key_refusal,
+        }) => {
+            if let Some(refusal) = api_key_refusal.as_deref() {
+                admission::record_api_key_refused(&layer.state.pool, refusal).await;
+            }
             let mut resp = rejection_response(&error, request_id.as_deref(), &request_headers);
             // Authentication succeeded even though authorization failed, so
             // the event retains the validated credential and principal

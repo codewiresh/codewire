@@ -12,6 +12,7 @@ use codewire_server_core::org::{can_admin, user_assignments, user_org_role};
 use codewire_server_core::org_deletion::run_organization_database_mutation;
 use codewire_server_core::{AppError, AppResult};
 
+use super::audit::{self, KeyLifecycleEvent};
 use super::permissions::permissions_for_creator;
 use sqlx::{PgPool, Row};
 
@@ -182,6 +183,7 @@ pub(crate) async fn create(
         .collect();
 
     run_organization_database_mutation(pool, org_id, async {
+        let mut tx = pool.begin().await.map_err(AppError::from)?;
         let row = sqlx::query(
             r#"INSERT INTO api_keys (user_id, org_id, name, key_hash, key_prefix, scopes, permissions, expires_at, created_at)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
@@ -195,7 +197,7 @@ pub(crate) async fn create(
         .bind(&scopes)
         .bind(&stored_permissions)
         .bind(expires_at)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "create api key failed");
@@ -207,16 +209,32 @@ pub(crate) async fn create(
         let stored_expires: Option<NaiveDateTime> =
             row.try_get("expires_at").map_err(AppError::from)?;
 
+        audit::record_created(
+            &mut tx,
+            &user.user_id,
+            &id,
+            org_id,
+            &stored_permissions,
+            stored_expires,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "record api_key.created audit failed");
+            AppError::InternalMsg("failed to create api key".into())
+        })?;
+
         // created_by_* come from the authenticated user's record, like Go's
         // user.Name/user.Email (loaded by the auth middleware).
         let (created_by_name, created_by_email): (String, String) = sqlx::query_as(
             "SELECT COALESCE(name, ''), COALESCE(email, '') FROM users WHERE id = $1",
         )
         .bind(&user.user_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::from)?
         .unwrap_or_default();
+
+        tx.commit().await.map_err(AppError::from)?;
 
         Ok(CreatedApiKey {
             record: ApiKeyRecord {
@@ -338,12 +356,29 @@ pub(crate) async fn update(
                 return Err(error);
             }
         };
-        tx.commit().await.map_err(AppError::from)?;
-
-        scan_api_key(&row).map_err(|e| {
+        let record = scan_api_key(&row).map_err(|e| {
             tracing::error!(error = %e, "scan api key failed");
             AppError::InternalMsg("failed to scan api key".into())
-        })
+        })?;
+        let event = if disabled {
+            KeyLifecycleEvent::Disabled
+        } else {
+            KeyLifecycleEvent::Enabled
+        };
+        audit::record_lifecycle(
+            &mut tx,
+            event,
+            &user.user_id,
+            &record.user_id,
+            &record.id,
+            org_id,
+            None,
+        )
+        .await
+        .map_err(AppError::from)?;
+        tx.commit().await.map_err(AppError::from)?;
+
+        Ok(record)
     })
     .await
 }
@@ -362,18 +397,37 @@ pub(crate) async fn delete(
         return Err(forbidden("only owner or admin can revoke api keys"));
     }
     run_organization_database_mutation(pool, org_id, async {
-        let result = sqlx::query("DELETE FROM api_keys WHERE id = $1 AND org_id = $2")
-            .bind(key_id)
-            .bind(org_id)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "delete api key failed");
-                AppError::InternalMsg("failed to delete api key".into())
-            })?;
-        if result.rows_affected() == 0 {
+        let mut tx = pool.begin().await.map_err(AppError::from)?;
+        let owner_user_id: Option<String> = sqlx::query_scalar(
+            "DELETE FROM api_keys WHERE id = $1 AND org_id = $2 RETURNING user_id",
+        )
+        .bind(key_id)
+        .bind(org_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "delete api key failed");
+            AppError::InternalMsg("failed to delete api key".into())
+        })?;
+        let Some(owner_user_id) = owner_user_id else {
+            tx.rollback().await.map_err(AppError::from)?;
             return Err(AppError::NotFound("api key not found".into()));
-        }
+        };
+        audit::record_lifecycle(
+            &mut tx,
+            KeyLifecycleEvent::Deleted,
+            &user.user_id,
+            &owner_user_id,
+            key_id,
+            org_id,
+            None,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "record api_key.deleted audit failed");
+            AppError::InternalMsg("failed to delete api key".into())
+        })?;
+        tx.commit().await.map_err(AppError::from)?;
 
         Ok(())
     })

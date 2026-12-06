@@ -247,6 +247,18 @@ pub const OPERATOR_PURCHASE_NOTICE: Limit = Limit {
     per_user: false,
 };
 
+/// Audit rows written for one API key's permission refusals on one method
+/// (#5688): at most one a minute, so a tight retry loop writes one row a
+/// minute instead of flooding `audit_logs`. Not in [`LIMITS`]: no setting
+/// raises it.
+pub const API_KEY_REFUSED_AUDIT: Limit = Limit {
+    name: "api_key_refused",
+    key_prefix: "api_key_refused",
+    window_secs: 60,
+    default_max: 1,
+    per_user: false,
+};
+
 /// Every named limit, in the order an admin sees them.
 /// Grouped reads of a Sandbox's audit log per user (#6189): every API key may
 /// read the log, so the read that sums a range by subject is bounded per
@@ -566,6 +578,13 @@ mod tests {
         assert_eq!(ORG_CREATE.key("u1"), "org_create:u1");
         assert_eq!(MAIL_PASSWORD_RESET.key("ab"), "mail_password_reset:ab");
         assert_eq!(MAIL_VERIFICATION.key("ab"), "mail_verification:ab");
+        assert_eq!(
+            API_KEY_REFUSED_AUDIT.key("ak1:/codewire.v1.EnvironmentService/DeleteEnvironment"),
+            "api_key_refused:ak1:/codewire.v1.EnvironmentService/DeleteEnvironment"
+        );
+        assert_eq!(API_KEY_REFUSED_AUDIT.window_secs, 60);
+        assert_eq!(API_KEY_REFUSED_AUDIT.default_max, 1);
+        assert!(!LIMITS.contains(&API_KEY_REFUSED_AUDIT));
         let mut names: Vec<_> = LIMITS.iter().map(|limit| limit.name).collect();
         names.sort_unstable();
         names.dedup();

@@ -7,9 +7,9 @@ is made, is made only from a sign-in, shows its last use, and is audited
 
 ## Where it stands
 
-Updated 2026-11-23. `cw api-keys` and the enforced permissions are built
-(#5958); the dashboard's form and the audit rows are not. Every step is not
-yet observed.
+Updated 2026-12-06. `cw api-keys`, the enforced permissions (#5958) and the
+API key audit rows are built; the dashboard's permissions form and display are
+not. Every step is not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |

@@ -10,7 +10,9 @@ use crate::sandbox_api_token::{
     SandboxPrincipal, authenticate_sandbox_api_token, is_sandbox_api_token,
 };
 
+mod key_audit;
 mod method_classes;
+pub(super) use key_audit::{ApiKeyRefusal, KeyRefusalReason, record_api_key_refused};
 use method_classes::{MethodClass, method_class};
 
 /// Caller admitted by [`admit`].
@@ -33,6 +35,10 @@ pub(super) enum Refusal {
     Unauthorized {
         error: AppError,
         auth: Box<Authentication>,
+        /// Set when an API key was refused by permission, method class, or
+        /// admin-only boundary, so `authorize_and_dispatch` records
+        /// `api_key.refused` (stream rechecks do not).
+        api_key_refusal: Option<Box<ApiKeyRefusal>>,
     },
     /// A sandbox token was resolved, but it may not use this mount or method.
     SandboxUnauthorized {
@@ -90,19 +96,52 @@ pub(super) async fn admit(
     .await
     .map_err(|failure| Refusal::Unresolved { failure, timeout })?;
 
-    let refused = if let Err(error) = require_product_access(&auth) {
-        Some(error)
-    } else if layer.admin_mount || layer.admin_methods.contains(path) {
-        auth.user.require_global_admin().err()
-    } else if let CredentialContext::ApiKey { permissions, .. } = &auth.credential {
-        require_key_permission(permissions, path).err()
-    } else {
-        None
-    };
+    let refused: Option<(AppError, Option<Box<ApiKeyRefusal>>)> =
+        if let Err(error) = require_product_access(&auth) {
+            Some((error, None))
+        } else if layer.admin_mount || layer.admin_methods.contains(path) {
+            auth.user.require_global_admin().err().map(|error| {
+                let refusal = match &auth.credential {
+                    CredentialContext::ApiKey { key_id, .. } => Some(Box::new(ApiKeyRefusal {
+                        key_id: key_id.clone(),
+                        org_id: auth.user.org_id.clone(),
+                        user_id: auth.user.user_id.clone(),
+                        method: path.to_owned(),
+                        known_method: layer.admin_methods.contains(path),
+                        reason: KeyRefusalReason::AdminOnly,
+                    })),
+                    _ => None,
+                };
+                (error, refusal)
+            })
+        } else if let CredentialContext::ApiKey {
+            key_id,
+            permissions,
+            ..
+        } = &auth.credential
+        {
+            check_key_permission(permissions, path)
+                .err()
+                .map(|(reason, error)| {
+                    let known_method = !matches!(reason, KeyRefusalReason::Unclassified);
+                    let refusal = Box::new(ApiKeyRefusal {
+                        key_id: key_id.clone(),
+                        org_id: auth.user.org_id.clone(),
+                        user_id: auth.user.user_id.clone(),
+                        method: path.to_owned(),
+                        known_method,
+                        reason,
+                    });
+                    (error, Some(refusal))
+                })
+        } else {
+            None
+        };
     match refused {
-        Some(error) => Err(Refusal::Unauthorized {
+        Some((error, api_key_refusal)) => Err(Refusal::Unauthorized {
             error,
             auth: Box::new(auth),
+            api_key_refusal,
         }),
         None => Ok(AdmittedCaller::User {
             auth: Box::new(auth),
@@ -150,22 +189,37 @@ async fn admit_sandbox(
 /// does not hold. The message names the missing permission or the method.
 /// Mesh runs it too, for the Mesh methods it serves behind its own auth.
 pub fn require_key_permission(permissions: &ApiKeyPermissions, path: &str) -> Result<(), AppError> {
-    let detail = match method_class(path) {
+    check_key_permission(permissions, path).map_err(|(_, error)| error)
+}
+
+fn check_key_permission(
+    permissions: &ApiKeyPermissions,
+    path: &str,
+) -> Result<(), (KeyRefusalReason, AppError)> {
+    let (reason, detail) = match method_class(path) {
         Some(MethodClass::EveryKey) => return Ok(()),
         Some(MethodClass::Needs(permission)) if permissions.allows(permission) => return Ok(()),
-        Some(MethodClass::Needs(permission)) => {
-            format!("this API key lacks the {permission} permission")
-        }
-        Some(MethodClass::NeverKey) => {
-            format!("an API key cannot call {path}; use a sign-in instead")
-        }
-        None => format!("an API key cannot call {path}: it has no API key classification"),
+        Some(MethodClass::Needs(permission)) => (
+            KeyRefusalReason::MissingPermission(permission),
+            format!("this API key lacks the {permission} permission"),
+        ),
+        Some(MethodClass::NeverKey) => (
+            KeyRefusalReason::NeverKey,
+            format!("an API key cannot call {path}; use a sign-in instead"),
+        ),
+        None => (
+            KeyRefusalReason::Unclassified,
+            format!("an API key cannot call {path}: it has no API key classification"),
+        ),
     };
-    Err(AppError::Coded {
-        status: http::StatusCode::FORBIDDEN,
-        code: "api_key_permission_denied",
-        detail: detail.into(),
-    })
+    Err((
+        reason,
+        AppError::Coded {
+            status: http::StatusCode::FORBIDDEN,
+            code: "api_key_permission_denied",
+            detail: detail.into(),
+        },
+    ))
 }
 
 /// Gives the layer's own refusal of a presented bearer its own code,

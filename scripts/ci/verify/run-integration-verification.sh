@@ -1248,6 +1248,12 @@ database_lane_orchestration_access() {
       'api::organizations::membership_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "API key lifecycle audit matrix" api-key-lifecycle-audit \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::api_keys::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "organization departure clears startup scripts" organization-departure-startup-scripts \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration --lib \

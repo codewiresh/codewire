@@ -10,9 +10,12 @@ use super::*;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Keys {
+    user_id: String,
+    org_id: String,
     session_token: String,
     /// `permissions = '{}'`.
     none: String,
+    write_environments_id: String,
     write_environments: String,
     delete_environments: String,
     /// NULL permissions: a key made before permissions existed.
@@ -79,17 +82,19 @@ async fn seed_keys(pool: &PgPool, tag: &str) -> Keys {
     .execute(pool)
     .await
     .unwrap();
+    let write_environments_id = format!("ak_{ns}_write");
     Keys {
         session_token,
         none: insert_key(pool, &format!("ak_{ns}_none"), &user_id, &org_id, Some(&[])).await,
         write_environments: insert_key(
             pool,
-            &format!("ak_{ns}_write"),
+            &write_environments_id,
             &user_id,
             &org_id,
             Some(&["write:environments"]),
         )
         .await,
+        write_environments_id,
         delete_environments: insert_key(
             pool,
             &format!("ak_{ns}_delete"),
@@ -99,6 +104,8 @@ async fn seed_keys(pool: &PgPool, tag: &str) -> Keys {
         )
         .await,
         existing: insert_key(pool, &format!("ak_{ns}_existing"), &user_id, &org_id, None).await,
+        user_id,
+        org_id,
     }
 }
 
@@ -274,4 +281,158 @@ async fn no_key_makes_a_key_and_a_method_missing_from_the_table_is_refused_to_ke
         let (status, ..) = call(addr, path, Some(&keys.session_token), None).await;
         assert_eq!(status, 200, "a sign-in passes the layer for {path}");
     }
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RefusedAuditRow {
+    user_id: Option<String>,
+    metadata: serde_json::Value,
+    severity: String,
+}
+
+#[tokio::test]
+async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_method() {
+    let Some(pool) = database().await else { return };
+    let keys = seed_keys(&pool, "refused-audit").await;
+    let addr = start_passthrough(pool.clone()).await;
+
+    // Two identical refusals within one minute write a single audit row.
+    for _ in 0..2 {
+        let (status, code, _) = call(
+            addr,
+            DELETE_ENVIRONMENT,
+            None,
+            Some(&keys.write_environments),
+        )
+        .await;
+        assert_eq!((status, code.as_str()), (403, "permission_denied"));
+    }
+
+    // An allowed call writes no refusal row.
+    let (status, ..) = call(
+        addr,
+        "/codewire.v1.EnvironmentService/StopEnvironment",
+        None,
+        Some(&keys.write_environments),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // A different refused method writes its own row.
+    let (status, code, _) = call(
+        addr,
+        "/codewire.v1.ApiKeyService/CreateApiKey",
+        None,
+        Some(&keys.write_environments),
+    )
+    .await;
+    assert_eq!((status, code.as_str()), (403, "permission_denied"));
+
+    // Distinct unclassified paths share one per-key bucket so bogus paths
+    // cannot flood audit_logs within the minute window.
+    for path in [
+        "/codewire.v1.NoSuchService/Alpha",
+        "/codewire.v1.NoSuchService/Beta",
+    ] {
+        let (status, code, _) = call(addr, path, None, Some(&keys.write_environments)).await;
+        assert_eq!((status, code.as_str()), (403, "permission_denied"));
+    }
+
+    let fetch_rows = || async {
+        sqlx::query_as::<_, RefusedAuditRow>(
+            "SELECT user_id, metadata, severity FROM audit_logs \
+             WHERE action = 'api_key.refused' AND metadata->>'api_key_id' = $1 \
+             ORDER BY timestamp, id",
+        )
+        .bind(&keys.write_environments_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    let rows = fetch_rows().await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+
+    assert_eq!(rows[0].user_id.as_deref(), Some(keys.user_id.as_str()));
+    assert_eq!(rows[0].severity, "warn");
+    assert_eq!(
+        rows[0].metadata,
+        serde_json::json!({
+            "api_key_id": keys.write_environments_id,
+            "org_id": keys.org_id,
+            "method": DELETE_ENVIRONMENT,
+            "missing_permission": "delete:environments",
+            "reason": "missing_permission",
+        })
+    );
+
+    assert_eq!(
+        rows[1].metadata,
+        serde_json::json!({
+            "api_key_id": keys.write_environments_id,
+            "org_id": keys.org_id,
+            "method": "/codewire.v1.ApiKeyService/CreateApiKey",
+            "missing_permission": null,
+            "reason": "never_key",
+        })
+    );
+
+    assert_eq!(
+        rows[2].metadata,
+        serde_json::json!({
+            "api_key_id": keys.write_environments_id,
+            "org_id": keys.org_id,
+            "method": "/codewire.v1.NoSuchService/Alpha",
+            "missing_permission": null,
+            "reason": "unclassified",
+        })
+    );
+
+    // Backdating the rate-limit window past 60 seconds admits a new row.
+    let rl_key = format!(
+        "api_key_refused:{}:{DELETE_ENVIRONMENT}",
+        keys.write_environments_id
+    );
+    let updated =
+        sqlx::query("UPDATE rate_limit SET last_request = last_request - 61000 WHERE key = $1")
+            .bind(&rl_key)
+            .execute(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+
+    let (status, code, _) = call(
+        addr,
+        DELETE_ENVIRONMENT,
+        None,
+        Some(&keys.write_environments),
+    )
+    .await;
+    assert_eq!((status, code.as_str()), (403, "permission_denied"));
+
+    let rows = fetch_rows().await;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[3].metadata["method"], DELETE_ENVIRONMENT);
+
+    // Neither the raw key nor its prefix appears in any audit row.
+    let prefix = api_key_prefix(&keys.write_environments);
+    let serialized = rows
+        .iter()
+        .map(|row| row.metadata.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!serialized.contains(&keys.write_environments));
+    assert!(!serialized.contains(prefix));
+
+    // Clean up test rate-limit and audit rows.
+    let _ = sqlx::query("DELETE FROM rate_limit WHERE key LIKE $1")
+        .bind(format!("api_key_refused:{}:%", keys.write_environments_id))
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query(
+        "DELETE FROM audit_logs WHERE action = 'api_key.refused' AND metadata->>'api_key_id' = $1",
+    )
+    .bind(&keys.write_environments_id)
+    .execute(&pool)
+    .await;
 }

@@ -393,7 +393,7 @@ pub(crate) async fn remove_member_core(
 /// member's API keys for that organization in one transaction. A key or a
 /// grant must not outlive the membership, and a later re-add does not revive
 /// it (#3254). `actor` is who ended it: the member when they leave.
-async fn delete_membership(
+pub(crate) async fn delete_membership(
     pool: &sqlx::PgPool,
     org_id: &str,
     user_id: &str,
@@ -418,14 +418,27 @@ async fn delete_membership_in(
     codewire_server_core::org::clear_departed_creator_startup_scripts(conn, org_id, user_id)
         .await?;
     codewire_server_core::org::delete_departed_member_grants(conn, org_id, user_id, actor).await?;
-    sqlx::query(
+    let disabled_key_ids: Vec<String> = sqlx::query_scalar(
         r#"UPDATE api_keys SET disabled_at = NOW()
-           WHERE org_id = $1 AND user_id = $2 AND disabled_at IS NULL"#,
+           WHERE org_id = $1 AND user_id = $2 AND disabled_at IS NULL
+           RETURNING id"#,
     )
     .bind(org_id)
     .bind(user_id)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await?;
+    for key_id in disabled_key_ids {
+        crate::api::api_keys::audit::record_lifecycle(
+            conn,
+            crate::api::api_keys::audit::KeyLifecycleEvent::Disabled,
+            actor,
+            user_id,
+            &key_id,
+            org_id,
+            Some("membership_ended"),
+        )
+        .await?;
+    }
     Ok(())
 }
 
