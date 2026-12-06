@@ -335,7 +335,7 @@ mod tests {
                 ])
                 .unwrap();
                 let Command::Credentials(CredentialsArgs {
-                    command: CredentialsCommand::Set(args),
+                    command: Some(CredentialsCommand::Set(args)),
                     ..
                 }) = cli.command
                 else {
@@ -357,7 +357,7 @@ mod tests {
                 ])
                 .unwrap();
                 let Command::Credentials(CredentialsArgs {
-                    command: CredentialsCommand::Unset(args),
+                    command: Some(CredentialsCommand::Unset(args)),
                     ..
                 }) = cli.command
                 else {

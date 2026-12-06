@@ -15,8 +15,7 @@ use codewire_protected_store::{MAX_PROTECTED_VALUE_BYTES, ProtectedStoreBackend,
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::storage_placement::{
-    StoragePlacement, require_reference_placement,
-    resolve_credential_storage_placement as resolve_storage_placement,
+    StoragePlacement, require_reference_placement, resolve_credential_storage_placement_for,
 };
 use super::{
     CredentialGenerateArgs, CredentialProfileCommand, CredentialProfileDeleteArgs,
@@ -65,47 +64,87 @@ enum CredentialDispatch {
 
 pub(crate) async fn handle_credentials_command(
     globals: &Globals,
-    mut args: CredentialsArgs,
+    args: CredentialsArgs,
 ) -> anyhow::Result<()> {
+    let CredentialsArgs { profile, command } = args;
+    let mut command = match command {
+        Some(command) => command,
+        None if profile.is_none() => return first_run::handle_bare_credentials(globals).await,
+        None => CredentialsCommand::List(super::CredentialListArgs {
+            output: OutputFormat::Text,
+        }),
+    };
     if matches!(
-        &args.command,
+        &command,
         CredentialsCommand::Set(set)
             if set.slot.as_deref().and_then(canonical_profile_slot) == Some("github")
     ) {
         anyhow::bail!(GITHUB_ALWAYS_INCLUDED);
     }
-    if super::guided_credentials::missing(&args) && !super::guided::available(OutputFormat::Text) {
+    if super::guided_credentials::missing(profile.as_deref(), &command)
+        && !super::guided::available(OutputFormat::Text)
+    {
         super::guided::require_available(
             OutputFormat::Text,
-            "supply the provider and --name NAME; profile changes also need --profile NAME and a credential selector",
+            first_run::missing_input_repair(&command),
         )?;
     }
     // A list reads: it never asks where to store something. Without
     // `--local` or `--cloud` it lists every store, each under its heading
     // (#4594). JSON still needs one store named.
     if globals.placement.is_none()
-        && !credential_command_json(&args.command)
-        && let Some(list) = list_command(&args.command)
+        && !credential_command_json(&command)
+        && let Some(list) = list_command(&command)
     {
-        return list_every_store(globals, args.profile, list).await;
+        return first_run::list_every_store(globals, profile, list).await;
     }
+    let cloud_only = matches!(
+        &command,
+        CredentialsCommand::Add(add) if add.provider.as_deref() == Some("registry")
+    );
     // The global `--local` / `--cloud` is the explicit storage choice here.
-    let placement = resolve_storage_placement(
+    let placement = resolve_credential_storage_placement_for(
+        globals,
         globals.placement == Some(super::EnvironmentPlacement::Local),
         globals.placement == Some(super::EnvironmentPlacement::Platform),
-        credential_command_json(&args.command),
+        credential_command_json(&command),
+        cloud_only,
     )?;
-    super::guided_credentials::complete(globals, &mut args, placement, globals.placement.is_none())
-        .await?;
-    let follow_up = if args.profile.is_none() {
-        super::guided_credentials::assignment_slot(&args.command)
+    let mut profile = profile;
+    super::guided_credentials::complete(
+        globals,
+        &mut profile,
+        &mut command,
+        placement,
+        globals.placement.is_none(),
+    )
+    .await?;
+    let is_json = credential_command_json(&command);
+    let follow_up = if profile.is_none() {
+        super::guided_credentials::assignment_slot(&command)
     } else {
         None
     };
-    let operation = resolve_credential_operation(args.profile, args.command, placement)?;
+    let save_slot = if profile.is_none() {
+        super::guided_credentials::command_profile_slot(&command)
+    } else {
+        None
+    };
+    let has_profile = profile.is_some();
+    let operation = resolve_credential_operation(profile, command, placement)?;
     let execution = execute_credential_operation(globals, operation, placement).await?;
-    if let (Some(slot), CredentialExecution::Saved(saved)) = (follow_up, execution) {
-        super::guided_credentials::offer_assignment(globals, placement, &slot, &saved).await?;
+    if let CredentialExecution::Saved(saved) = execution {
+        if let Some(slot) = follow_up {
+            super::guided_credentials::offer_assignment(globals, placement, &slot, &saved).await?;
+        } else if !is_json && !has_profile {
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_save(
+                    placement,
+                    save_slot.as_deref(),
+                    &saved.name,
+                ),
+            );
+        }
     }
     Ok(())
 }
@@ -119,70 +158,25 @@ fn list_command(command: &CredentialsCommand) -> Option<fn() -> CredentialsComma
             })
         }),
         CredentialsCommand::Profiles {
-            command: super::CredentialProfilesCommand::List(_),
+            command: None | Some(super::CredentialProfilesCommand::List(_)),
+            ..
         } => Some(|| CredentialsCommand::Profiles {
-            command: super::CredentialProfilesCommand::List(super::CredentialListArgs {
-                output: OutputFormat::Text,
-            }),
+            output: OutputFormat::Text,
+            command: Some(super::CredentialProfilesCommand::List(
+                super::CredentialListArgs {
+                    output: OutputFormat::Text,
+                },
+            )),
         }),
         _ => None,
     }
 }
 
-/// Lists every store under its heading. A store that can't be read says why
-/// under its heading, and the others are still listed. Signed out is an
-/// expected state; it fails only when no store could be read and one of them
-/// failed for another reason, which its heading already showed.
-async fn list_every_store(
-    globals: &Globals,
-    profile: Option<String>,
-    list: fn() -> CredentialsCommand,
-) -> anyhow::Result<()> {
-    let mut read = 0;
-    let mut failed = false;
-    for (index, placement) in super::storage_placement::list_placements()
-        .into_iter()
-        .enumerate()
-    {
-        if index > 0 {
-            println!();
-        }
-        let word = if placement == StoragePlacement::Platform {
-            "cloud"
-        } else {
-            "local"
-        };
-        println!("{}", super::credentials::output::heading(word));
-        let operation = resolve_credential_operation(profile.clone(), list(), placement)?;
-        match execute_credential_operation(globals, operation, placement).await {
-            Ok(_) => read += 1,
-            Err(error) => {
-                if signed_out(&error) {
-                    // The approved screen 7 (#4717).
-                    println!("Not signed in\n→ {}", super::NOT_SIGNED_IN_NEXT);
-                } else {
-                    println!("Could not be read: {error:#}");
-                    failed = true;
-                }
-            }
-        }
-    }
-    anyhow::ensure!(read > 0 || !failed, "no credential store could be read");
-    Ok(())
-}
-
-/// Whether `error` is, at any depth, having no server or no sign-in.
-fn signed_out(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<crate::config::ConfigError>(),
-            Some(
-                crate::config::ConfigError::NoPlatformServer { .. }
-                    | crate::config::ConfigError::NoPlatformToken { .. }
-            )
-        )
-    })
-}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in crate::commands) use first_run::local_store_is_uninitialized;
+pub(in crate::commands) use first_run::{
+    handle_signed_out_platform, signed_out, signed_out_write_error,
+};
 
 pub(super) async fn execute_credential_operation(
     globals: &Globals,
@@ -285,11 +279,30 @@ pub(super) fn resolve_credential_operation(
         }
         return Ok(match command {
             CredentialsCommand::Profiles {
-                command: CredentialProfilesCommand::List(args),
-            } => CredentialOperation::Profile(CredentialProfileCommand::List(args)),
+                output,
+                command: None,
+            } => CredentialOperation::Profile(CredentialProfileCommand::List(
+                super::CredentialListArgs { output },
+            )),
             CredentialsCommand::Profiles {
-                command: CredentialProfilesCommand::Default(args),
-            } => CredentialOperation::Profile(CredentialProfileCommand::Default(args)),
+                output,
+                command: Some(CredentialProfilesCommand::List(mut args)),
+            } => {
+                if args.output == OutputFormat::Text && output == OutputFormat::Json {
+                    args.output = OutputFormat::Json;
+                }
+                CredentialOperation::Profile(CredentialProfileCommand::List(args))
+            }
+            CredentialsCommand::Profiles {
+                output,
+                command: Some(CredentialProfilesCommand::Default(args)),
+            } => {
+                anyhow::ensure!(
+                    output != OutputFormat::Json,
+                    "`profiles default` does not support --output json"
+                );
+                CredentialOperation::Profile(CredentialProfileCommand::Default(args))
+            }
             command => CredentialOperation::Credential(command),
         });
     };
@@ -372,13 +385,22 @@ pub(super) fn resolve_credential_operation(
 
 pub(super) fn credential_command_json(command: &CredentialsCommand) -> bool {
     let output = match command {
-        CredentialsCommand::List(args)
-        | CredentialsCommand::Revisions(args)
-        | CredentialsCommand::Profiles {
-            command: CredentialProfilesCommand::List(args),
-        } => Some(args.output),
+        CredentialsCommand::List(args) | CredentialsCommand::Revisions(args) => Some(args.output),
+        CredentialsCommand::Profiles { output, command } => match command {
+            None => Some(*output),
+            Some(CredentialProfilesCommand::List(args)) => Some(
+                if args.output == OutputFormat::Json || *output == OutputFormat::Json {
+                    OutputFormat::Json
+                } else {
+                    OutputFormat::Text
+                },
+            ),
+            Some(CredentialProfilesCommand::Default(_)) => Some(*output),
+        },
         CredentialsCommand::Get(args) => Some(args.output),
         CredentialsCommand::Revoke(args) => Some(args.output),
+        CredentialsCommand::Connect(args) => Some(args.output),
+        CredentialsCommand::Add(args) => Some(args.output),
         _ => None,
     };
     output == Some(OutputFormat::Json)
@@ -1400,6 +1422,7 @@ fn read_ssh_passphrase(
 
 mod antigravity;
 pub(super) mod connect;
+mod first_run;
 pub(super) mod profile_slot;
 pub(super) mod types;
 
@@ -1504,9 +1527,10 @@ mod tests {
             else {
                 panic!("{args:?} is not a credentials command");
             };
-            credentials.command
+            credentials.command.expect("subcommand")
         };
         assert!(list_command(&parse(&["cw", "credentials", "list"])).is_some());
+        assert!(list_command(&parse(&["cw", "credentials", "profiles"])).is_some());
         assert!(list_command(&parse(&["cw", "credentials", "profiles", "list"])).is_some());
         assert!(list_command(&parse(&["cw", "credentials", "get", "work"])).is_none());
         let placements = crate::commands::storage_placement::list_placements();
@@ -1707,7 +1731,7 @@ mod tests {
             assert!(matches!(
                 parsed.command,
                 crate::Command::Credentials(super::super::CredentialsArgs {
-                    command: super::super::CredentialsCommand::Connect(_),
+                    command: Some(super::super::CredentialsCommand::Connect(_)),
                     ..
                 })
             ));

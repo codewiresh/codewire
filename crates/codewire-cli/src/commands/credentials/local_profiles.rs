@@ -71,6 +71,10 @@ pub(super) async fn set_profile_entry(
             now_default_message_inner(&updated.profile.name.to_string())
         );
     }
+    output::print_next(&output::next_step_after_profile_change(
+        crate::commands::storage_placement::StoragePlacement::Local,
+        Some(&profile),
+    ));
     Ok(())
 }
 
@@ -149,5 +153,9 @@ pub(super) async fn unset_profile_entry(
     {
         println!("{line}");
     }
+    output::print_next(&output::next_step_after_profile_change(
+        crate::commands::storage_placement::StoragePlacement::Local,
+        Some(&updated.profile.name.to_string()),
+    ));
     Ok(())
 }

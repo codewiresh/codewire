@@ -18,7 +18,13 @@ pub(super) async fn handle_platform_credentials(
 ) -> anyhow::Result<super::credential_input::CredentialExecution> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env)?;
+    let platform = match resolve_platform(globals, &paths, &env) {
+        Ok(platform) => platform,
+        Err(error) if super::credential_input::signed_out(&error) => {
+            return super::credential_input::handle_signed_out_platform(&operation, error);
+        }
+        Err(error) => return Err(error),
+    };
     let client = CodewireClient::with_token_provider(
         platform
             .client_config()?
@@ -111,6 +117,12 @@ async fn handle_profile(
                     .context("Codewire returned no profile")?;
                 super::credentials::output::print_done(
                     &super::credentials::output::profile_created(&created.name, &held),
+                );
+                super::credentials::output::print_next(
+                    &super::credentials::output::next_step_after_profile_change(
+                        super::storage_placement::StoragePlacement::Platform,
+                        Some(&created.name),
+                    ),
                 );
                 Ok(())
             }
@@ -232,6 +244,12 @@ async fn handle_profile(
             eprintln!(
                 "Default profile: {:?}. A cloud `cw create` uses it when you name no profile.",
                 selected.name
+            );
+            super::credentials::output::print_next(
+                &super::credentials::output::next_step_after_profile_change(
+                    super::storage_placement::StoragePlacement::Platform,
+                    None,
+                ),
             );
             Ok(())
         }
@@ -542,6 +560,12 @@ async fn update_profile(
     {
         println!("{line}");
     }
+    super::credentials::output::print_next(
+        &super::credentials::output::next_step_after_profile_change(
+            super::storage_placement::StoragePlacement::Platform,
+            Some(&profile.name),
+        ),
+    );
     Ok(())
 }
 

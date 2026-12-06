@@ -404,7 +404,7 @@ pub(crate) struct CredentialsArgs {
     )]
     pub(crate) profile: Option<String>,
     #[command(subcommand)]
-    pub(crate) command: CredentialsCommand,
+    pub(crate) command: Option<CredentialsCommand>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -435,8 +435,16 @@ pub(crate) enum CredentialsCommand {
     Revisions(CredentialListArgs),
     #[command(about = "List profiles")]
     Profiles {
+        #[arg(
+            short,
+            long,
+            value_enum,
+            default_value_t = OutputFormat::Text,
+            help = "Output format"
+        )]
+        output: OutputFormat,
         #[command(subcommand)]
-        command: CredentialProfilesCommand,
+        command: Option<CredentialProfilesCommand>,
     },
 }
 
@@ -457,7 +465,13 @@ pub(crate) struct CredentialGenerateArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct CredentialListArgs {
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(
+        short,
+        long,
+        value_enum,
+        default_value_t = OutputFormat::Text,
+        help = "Output format"
+    )]
     pub(crate) output: OutputFormat,
 }
 

@@ -755,10 +755,14 @@ pub(in crate::commands) fn print_credentials(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(views)?),
-        OutputFormat::Text => print!(
-            "{}",
-            format_credentials_text(views, with_profiles, now_unix())
-        ),
+        OutputFormat::Text => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
+            print!(
+                "{}",
+                format_credentials_text_with_style(views, with_profiles, now_unix(), style)
+            );
+        }
     }
     Ok(())
 }
@@ -892,9 +896,27 @@ fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
 
 /// The table: name first, sorted by name then kind, no ids. One SSH key
 /// shown alone gets its public key and fingerprint under it.
+#[cfg(test)]
 fn format_credentials_text(views: &[CredentialView], with_profiles: bool, now_unix: u64) -> String {
+    format_credentials_text_with_style(
+        views,
+        with_profiles,
+        now_unix,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+pub(in crate::commands) fn format_credentials_text_with_style(
+    views: &[CredentialView],
+    with_profiles: bool,
+    now_unix: u64,
+    style: crate::output::Style,
+) -> String {
     if views.is_empty() {
-        return "No credentials yet.\n→ cw credentials connect\n".to_owned();
+        return format!(
+            "No credentials yet.\n{} cw credentials connect\n",
+            style.status(crate::output::Status::Next)
+        );
     }
     let mut sorted: Vec<&CredentialView> = views.iter().collect();
     sorted.sort_by_key(|view| (view.name.to_lowercase(), view.kind_label()));
@@ -1129,15 +1151,38 @@ pub(in crate::commands) fn print_profile_revisions(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(views)?),
-        OutputFormat::Text => print!("{}", format_revisions_text(views, names)),
+        OutputFormat::Text => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
+            print!("{}", format_revisions_text_with_style(views, names, style));
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(in crate::commands) fn format_revisions_text(
     views: &[AccessProfileView],
     names: &Names,
 ) -> String {
+    format_revisions_text_with_style(
+        views,
+        names,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+pub(in crate::commands) fn format_revisions_text_with_style(
+    views: &[AccessProfileView],
+    names: &Names,
+    style: crate::output::Style,
+) -> String {
+    if views.is_empty() {
+        return format!(
+            "No profile revisions yet.\n{} {PROFILE_SET}\n",
+            style.status(crate::output::Status::Next)
+        );
+    }
     let rows: Vec<[String; 2]> = views
         .iter()
         .map(|view| [view.revision.to_string(), view.holds(names)])
@@ -1152,7 +1197,11 @@ pub(in crate::commands) fn print_profile_views(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(views)?),
-        OutputFormat::Text => print!("{}", format_profiles_text(views, names)),
+        OutputFormat::Text => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
+            print!("{}", format_profiles_text_with_style(views, names, style));
+        }
     }
     Ok(())
 }
@@ -1193,9 +1242,25 @@ impl AccessProfileView {
 const PROFILE_SET: &str = "cw credentials --profile NAME set PROVIDER CREDENTIAL";
 
 /// Profiles by name, default marked, with what each holds by name.
+#[cfg(test)]
 fn format_profiles_text(views: &[AccessProfileView], names: &Names) -> String {
+    format_profiles_text_with_style(
+        views,
+        names,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+pub(in crate::commands) fn format_profiles_text_with_style(
+    views: &[AccessProfileView],
+    names: &Names,
+    style: crate::output::Style,
+) -> String {
     if views.is_empty() {
-        return format!("No profiles yet.\n→ {PROFILE_SET}\n");
+        return format!(
+            "No profiles yet.\n{} {PROFILE_SET}\n",
+            style.status(crate::output::Status::Next)
+        );
     }
     let rows: Vec<[String; 2]> = views
         .iter()
@@ -1328,6 +1393,82 @@ pub(in crate::commands) fn print_done(line: &str) {
     let style =
         crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stdout_style();
     println!("{} {line}", style.status(crate::output::Status::Done));
+}
+
+/// One next-step command line on stdout.
+pub(in crate::commands) fn print_next(command: &str) {
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stdout_style();
+    println!("{} {command}", style.status(crate::output::Status::Next));
+}
+
+/// First-run screen for bare `cw credentials` when nothing is stored yet
+/// (approved screen 1, #4937).
+pub(in crate::commands) fn format_credentials_first_run(style: crate::output::Style) -> String {
+    format!(
+        "No credentials yet.\n\n\
+         A credential is a sign-in or a key for a provider.\n\
+         A profile is the set of credentials a sandbox or VM may use.\n\n\
+         {} cw credentials connect\n",
+        style.status(crate::output::Status::Next)
+    )
+}
+
+/// Signed-out lines for credential reads (approved screen 7, #4937).
+pub(in crate::commands) fn format_signed_out_credentials(style: crate::output::Style) -> String {
+    format!(
+        "Not signed in\n{} {}\n",
+        style.status(crate::output::Status::Next),
+        super::super::NOT_SIGNED_IN_NEXT,
+    )
+}
+
+/// Next command after saving a credential (`connect`, `add`, `generate`): put
+/// it in a profile, or create an environment when every profile already
+/// includes it (GitHub).
+pub(in crate::commands) fn next_step_after_save(
+    placement: super::super::storage_placement::StoragePlacement,
+    slot: Option<&str>,
+    saved_name: &str,
+) -> String {
+    let flag = placement_flag(placement);
+    match slot {
+        Some(slot) => {
+            let name = super::super::platform_commands::shell_word(saved_name);
+            format!("cw credentials {flag} --profile PROFILE set {slot} {name}")
+        }
+        None => format!("cw create {flag}"),
+    }
+}
+
+/// Next command after changing a profile (`set`, `unset`, `profiles default`):
+/// create an environment using it.
+pub(in crate::commands) fn next_step_after_profile_change(
+    placement: super::super::storage_placement::StoragePlacement,
+    profile: Option<&str>,
+) -> String {
+    let flag = placement_flag(placement);
+    match profile {
+        Some(name) => {
+            let reference = if placement == super::super::storage_placement::StoragePlacement::Local
+            {
+                format!("local:{name}")
+            } else {
+                name.to_owned()
+            };
+            let quoted = super::super::platform_commands::shell_word(&reference);
+            format!("cw create {flag} --profile {quoted}")
+        }
+        None => format!("cw create {flag}"),
+    }
+}
+
+fn placement_flag(placement: super::super::storage_placement::StoragePlacement) -> &'static str {
+    if placement == super::super::storage_placement::StoragePlacement::Local {
+        "--local"
+    } else {
+        "--cloud"
+    }
 }
 
 #[cfg(test)]

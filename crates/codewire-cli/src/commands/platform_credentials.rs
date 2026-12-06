@@ -1100,6 +1100,13 @@ fn github_pending(
 /// any installation still short of what Codewire needs, checked live by the
 /// platform with that connection (#2712). Advisory and text-only: an error,
 /// or no answer within two seconds, prints nothing.
+pub(in crate::commands) async fn report_live_github_status_text(
+    client: &CodewireClient,
+    credentials: &[rpc::Credential],
+) {
+    report_live_github_status(client, credentials, OutputFormat::Text).await;
+}
+
 async fn report_live_github_status(
     client: &CodewireClient,
     credentials: &[rpc::Credential],

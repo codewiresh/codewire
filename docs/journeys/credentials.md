@@ -35,6 +35,7 @@ observed**.
 | `cred-wording` | not yet observed | not yet observed | not yet observed |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
 | `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
+| `cred-first-run` | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -1826,3 +1827,46 @@ Proposed, not yet shipped (#6555). Written first. The rules are in
   - **Not yet observed:** Linux local VM, Mac local VM, CLI browser sign-in /
     reconnect / revoke / delete, `locked` egress policy, non-intercepted
     placement, and dashboard UI surfaces.
+
+## 21. `cred-first-run`: first run, empty lists and signed-out choices
+
+Issue: #4937. Approved screens: `private-docs: designs/2026-11-15-credentials-screens.html`
+(`d8f4279`), screen 1 (first run), screen 2 (store line), and screen 7 (signed-out line).
+
+- **Entry points:** `cw credentials`, `cw credentials list`, `cw credentials --cloud list`,
+  `cw credentials profiles`, `cw credentials --local profiles --output json`,
+  `cw credentials connect` / `add` / `generate` / `set` / `unset` / `profiles default`.
+- **States to exercise:** fresh `HOME` signed out; signed in with nothing stored;
+  after storing a credential and setting a profile; piped, `NO_COLOR=1`, and `TERM=dumb`.
+- **Driving it:**
+  1. In a fresh `HOME` (signed out), run `cw credentials`. Expect:
+     `No credentials yet.`, two lines explaining credentials and profiles
+     (`A credential is a sign-in or a key for a provider.` /
+     `A profile is the set of credentials a sandbox or VM may use.`), and
+     `→ cw credentials connect` (exit 0).
+  2. Run `cw credentials list` and `cw credentials profiles`. Expect empty-state
+     messages naming the command that fills each list (`→ cw credentials connect`,
+     `→ cw credentials --profile NAME set PROVIDER CREDENTIAL`) and `Not signed in` /
+     `→ cw login` under `In your Codewire account` (exit 0).
+  3. Run `cw credentials --cloud list`, `cw credentials --cloud profiles`, and
+     `cw credentials --cloud get work` signed out. Expect `Not signed in` and
+     `→ cw login`, exit 0 (and `[]`, exit 0 with `--output json`). Run a signed-out
+     cloud write (`cw credentials --cloud delete work --yes`); expect `✗ Not signed in`
+     and `→ cw login`, exit 1.
+  4. Run `cw credentials --local profiles --output json`; expect `[]` (exit 0).
+  5. At a terminal while signed out, run `cw credentials connect`; expect
+     `✓ On this computer  for local VMs on this machine` without offering the signed-out
+     account store. While signed in, expect the store picker to describe both stores in
+     one line each (`for local VMs on this machine` /
+     `for cloud sandboxes, and local VMs when signed in`).
+  6. Save a credential (`add` / `connect` / `generate`) and edit a profile (`set` /
+     `unset` / `profiles default`); expect one `→` next-step line after each text
+     command (put it in a profile; create an environment with it), and no `→` line in
+     `--output json`.
+  7. Run `cw credentials` again once a credential is stored; expect the listing rather
+     than the first-run message. Repeat piped, with `NO_COLOR=1`, and with `TERM=dumb`;
+     expect zero ANSI escape sequences in piped, `NO_COLOR=1`, and `TERM=dumb` output.
+- **Proof:** each screen matches the approved wording, signed-out reads exit 0 with
+  `Not signed in` / `→ cw login`, piped output has no escapes, and `profiles --output json`
+  returns valid JSON.
+- **Observed:** not yet observed.

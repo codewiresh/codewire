@@ -102,7 +102,7 @@ pub(crate) fn required(value: &str) -> Result<(), String> {
     }
 }
 
-fn completed(label: &str, value: &str) {
+pub(crate) fn completed(label: &str, value: &str) {
     use super::progress::terminal_text;
     use crate::output::{Role, Status};
     let style = Capabilities::from_process(OutputMode::Text).stderr_style();

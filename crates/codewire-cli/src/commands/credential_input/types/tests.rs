@@ -9,11 +9,12 @@ use crate::{Cli, Command};
 /// The command `argv` parses to, after `route`.
 fn routed(argv: &[&str]) -> anyhow::Result<CredentialsCommand> {
     let cli = Cli::try_parse_from(argv).map_err(|error| anyhow::anyhow!("{error}"))?;
-    let Command::Credentials(mut args) = cli.command else {
+    let Command::Credentials(args) = cli.command else {
         panic!("a credentials command");
     };
-    route(&mut args.command)?;
-    Ok(args.command)
+    let mut command = args.command.expect("a credentials subcommand");
+    route(&mut command)?;
+    Ok(command)
 }
 
 /// Each verb takes each type in both placements and hands it to that

@@ -11,8 +11,8 @@ use super::guided::{self, Choice};
 use super::storage_placement::StoragePlacement;
 use super::*;
 
-pub(super) fn missing(args: &CredentialsArgs) -> bool {
-    match &args.command {
+pub(super) fn missing(profile: Option<&str>, command: &CredentialsCommand) -> bool {
+    match command {
         CredentialsCommand::Add(a) => {
             if a.provider.as_deref() == Some("registry") {
                 a.name.is_none()
@@ -27,7 +27,7 @@ pub(super) fn missing(args: &CredentialsArgs) -> bool {
         }
         CredentialsCommand::Generate(a) => a.provider.is_none() || a.name.is_none(),
         CredentialsCommand::Set(a) => {
-            args.profile.is_none() || a.slot.is_none() || a.credential.is_none()
+            profile.is_none() || a.slot.is_none() || a.credential.is_none()
         }
         _ => false,
     }
@@ -35,11 +35,12 @@ pub(super) fn missing(args: &CredentialsArgs) -> bool {
 
 pub(super) async fn complete(
     globals: &Globals,
-    args: &mut CredentialsArgs,
+    profile: &mut Option<String>,
+    command: &mut CredentialsCommand,
     placement: StoragePlacement,
     storage_missing: bool,
 ) -> anyhow::Result<()> {
-    let was_missing = missing(args);
+    let was_missing = missing(profile.as_deref(), command);
     if was_missing {
         guided::require_available(
             OutputFormat::Text,
@@ -47,11 +48,11 @@ pub(super) async fn complete(
         )?;
     }
     // `add` and `connect` show one picker and take every type (#6286).
-    types::choose_missing_type(&mut args.command)?;
-    types::route(&mut args.command)?;
-    types::ssh_source(&mut args.command)?;
+    types::choose_missing_type(command)?;
+    types::route(command)?;
+    types::ssh_source(command)?;
     let guided = was_missing || storage_missing;
-    match &mut args.command {
+    match command {
         CredentialsCommand::Add(a) => {
             a.guided |= guided;
             if a.provider.as_deref() == Some("registry") {
@@ -98,11 +99,11 @@ pub(super) async fn complete(
         }
         _ => {}
     }
-    if matches!(args.command, CredentialsCommand::Set(_))
-        && (args.profile.is_none()
-            || matches!(&args.command, CredentialsCommand::Set(a) if a.credential.is_none()))
+    if matches!(command, CredentialsCommand::Set(_))
+        && (profile.is_none()
+            || matches!(command, CredentialsCommand::Set(a) if a.credential.is_none()))
     {
-        complete_profile(globals, args, placement).await?;
+        complete_profile(globals, profile, command, placement).await?;
     }
     Ok(())
 }
@@ -174,10 +175,11 @@ fn choose_profile(profiles: &[(String, String)]) -> anyhow::Result<String> {
 
 async fn complete_profile(
     globals: &Globals,
-    args: &mut CredentialsArgs,
+    profile: &mut Option<String>,
+    command: &mut CredentialsCommand,
     placement: StoragePlacement,
 ) -> anyhow::Result<()> {
-    let CredentialsCommand::Set(set) = &mut args.command else {
+    let CredentialsCommand::Set(set) = command else {
         return Ok(());
     };
     let raw_slot = set.slot.as_deref().context("a provider is required")?;
@@ -187,9 +189,9 @@ async fn complete_profile(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let mut client = connect_local_credential_authority().await?;
-            if args.profile.is_none() {
+            if profile.is_none() {
                 let profiles = profile_choices(globals, placement).await?;
-                args.profile = Some(choose_profile(&profiles)?);
+                *profile = Some(choose_profile(&profiles)?);
             }
             if set.credential.is_none() {
                 let records = client
@@ -229,9 +231,9 @@ async fn complete_profile(
         }
     } else {
         let client = platform_client(globals)?;
-        if args.profile.is_none() {
+        if profile.is_none() {
             let profiles = profile_choices(globals, placement).await?;
-            args.profile = Some(choose_profile(&profiles)?);
+            *profile = Some(choose_profile(&profiles)?);
         }
         if set.credential.is_none() {
             let records = platform_credentials(&client)
@@ -268,7 +270,8 @@ async fn complete_profile(
 
 pub(super) fn platform_client(globals: &Globals) -> anyhow::Result<CodewireClient> {
     let paths = ResolvePaths::from_env(&OsEnv)?;
-    let platform = resolve_platform(globals, &paths, &OsEnv)?;
+    let platform = resolve_platform(globals, &paths, &OsEnv)
+        .map_err(super::credential_input::signed_out_write_error)?;
     Ok(CodewireClient::with_token_provider(
         platform
             .client_config()?
@@ -325,22 +328,27 @@ async fn enroll_for_profile(
     };
     // `complete` routes every registry word to its own flow (`add`, `connect`,
     // or the SSH generate-or-import prompt).
-    let mut args = CredentialsArgs {
-        profile: None,
-        command: CredentialsCommand::Add(CredentialAddArgs {
-            provider: Some(chosen.word.into()),
-            name: None,
-            account_hint: None,
-            expires_at: None,
-            key_file: None,
-            registry: types::RegistryAddArgs::default(),
-            yes: false,
-            output: crate::commands::OutputFormat::Text,
-            guided: false,
-        }),
-    };
-    Box::pin(complete(globals, &mut args, placement, false)).await?;
-    let operation = resolve_credential_operation(None, args.command, placement)?;
+    let mut profile = None;
+    let mut command = CredentialsCommand::Add(CredentialAddArgs {
+        provider: Some(chosen.word.into()),
+        name: None,
+        account_hint: None,
+        expires_at: None,
+        key_file: None,
+        registry: types::RegistryAddArgs::default(),
+        yes: false,
+        output: crate::commands::OutputFormat::Text,
+        guided: false,
+    });
+    Box::pin(complete(
+        globals,
+        &mut profile,
+        &mut command,
+        placement,
+        false,
+    ))
+    .await?;
+    let operation = resolve_credential_operation(None, command, placement)?;
     match execute_credential_operation(globals, operation, placement).await? {
         super::credential_input::CredentialExecution::Saved(saved) => {
             Ok(format!("id:{}", saved.id))
@@ -372,16 +380,18 @@ fn enroll_prompt_for_slot(slot: &str) -> String {
     }
 }
 
-pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
+/// The profile slot a saved credential fits (none for GitHub, which every
+/// profile includes automatically).
+pub(super) fn command_profile_slot(command: &CredentialsCommand) -> Option<String> {
     let word = match command {
-        CredentialsCommand::Add(a) if a.guided => match a.provider.as_deref()? {
+        CredentialsCommand::Add(a) => match a.provider.as_deref()? {
             super::credential_input::connect::CLAUDE_SUBSCRIPTION_ALIAS => "claude-token",
             provider => provider,
         },
-        CredentialsCommand::Connect(a) if a.guided => {
+        CredentialsCommand::Connect(a) => {
             super::credential_input::connect::credential_type_of_arg(a.provider?).word
         }
-        CredentialsCommand::Generate(a) if a.guided => "ssh",
+        CredentialsCommand::Generate(_) => "ssh",
         _ => return None,
     };
     let row = codewire_access::credential_type(word)?;
@@ -394,6 +404,16 @@ pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
         *row.slots.first()?
     };
     (slot != "github").then(|| slot.to_owned())
+}
+
+pub(super) fn assignment_slot(command: &CredentialsCommand) -> Option<String> {
+    let guided = match command {
+        CredentialsCommand::Add(a) => a.guided,
+        CredentialsCommand::Connect(a) => a.guided,
+        CredentialsCommand::Generate(a) => a.guided,
+        _ => false,
+    };
+    guided.then(|| command_profile_slot(command)).flatten()
 }
 
 pub(super) async fn offer_assignment(
@@ -417,21 +437,24 @@ pub(super) async fn offer_assignment(
         ],
     )?;
     if action == 1 {
+        super::credentials::output::print_next(&super::credentials::output::next_step_after_save(
+            placement,
+            Some(slot),
+            &saved.name,
+        ));
         return Ok(());
     }
-    let mut args = CredentialsArgs {
-        profile: None,
-        command: CredentialsCommand::Set(CredentialProfileSetArgs {
-            profile: String::new(),
-            slot: Some(slot.into()),
-            credential: Some(format!("id:{}", saved.id)),
-            yes: false,
-        }),
-    };
-    complete_profile(globals, &mut args, placement)
+    let mut profile = None;
+    let mut command = CredentialsCommand::Set(CredentialProfileSetArgs {
+        profile: String::new(),
+        slot: Some(slot.into()),
+        credential: Some(format!("id:{}", saved.id)),
+        yes: false,
+    });
+    complete_profile(globals, &mut profile, &mut command, placement)
         .await
         .context("credential saved; profile selection did not complete")?;
-    let operation = resolve_credential_operation(args.profile, args.command, placement)?;
+    let operation = resolve_credential_operation(profile, command, placement)?;
     execute_credential_operation(globals, operation, placement)
         .await
         .map(drop)
@@ -518,18 +541,16 @@ pub(super) async fn choose_profile_reference(
     let selector = if let Some((_, selector)) = profiles.get(index) {
         selector.clone()
     } else {
-        let mut args = CredentialsArgs {
-            profile: None,
-            command: CredentialsCommand::Set(CredentialProfileSetArgs {
-                profile: String::new(),
-                slot: None,
-                credential: None,
-                yes: false,
-            }),
-        };
-        complete(globals, &mut args, placement, false).await?;
-        let selector = args.profile.clone().context("profile is required")?;
-        if let CredentialsCommand::Set(set) = &args.command {
+        let mut profile = None;
+        let mut command = CredentialsCommand::Set(CredentialProfileSetArgs {
+            profile: String::new(),
+            slot: None,
+            credential: None,
+            yes: false,
+        });
+        complete(globals, &mut profile, &mut command, placement, false).await?;
+        let selector = profile.clone().context("profile is required")?;
+        if let CredentialsCommand::Set(set) = &command {
             eprintln!("  Profile       {}", progress::terminal_text(&selector));
             eprintln!(
                 "  Provider      {}",
@@ -544,7 +565,7 @@ pub(super) async fn choose_profile_reference(
             guided::confirm("Put this credential in the profile?")?,
             super::credentials::output::refusal::CANCELLED
         );
-        let operation = resolve_credential_operation(args.profile, args.command, placement)?;
+        let operation = resolve_credential_operation(profile, command, placement)?;
         execute_credential_operation(globals, operation, placement).await?;
         selector
     };
@@ -577,7 +598,10 @@ mod tests {
             let Command::Credentials(args) = cli.command else {
                 panic!("credentials");
             };
-            assert!(missing(&args));
+            assert!(missing(
+                args.profile.as_deref(),
+                args.command.as_ref().expect("subcommand")
+            ));
         }
         let cli = Cli::try_parse_from([
             "cw",
@@ -592,7 +616,10 @@ mod tests {
         let Command::Credentials(args) = cli.command else {
             panic!("credentials");
         };
-        assert!(!missing(&args));
+        assert!(!missing(
+            args.profile.as_deref(),
+            args.command.as_ref().expect("subcommand")
+        ));
     }
 
     /// `add`'s own flow runs the registry's key types, in picker order, and
@@ -687,7 +714,7 @@ mod tests {
                     Ok(Cli {
                         command:
                             Command::Credentials(CredentialsArgs {
-                                command: CredentialsCommand::Set(args),
+                                command: Some(CredentialsCommand::Set(args)),
                                 ..
                             }),
                         ..

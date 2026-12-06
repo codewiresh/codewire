@@ -76,10 +76,41 @@ pub(crate) async fn handle_local_credentials_command(
     Ok(execution)
 }
 
+pub(in crate::commands) fn store_notice_file_line(root: &std::path::Path) -> String {
+    store_notice::file_store_line(root)
+}
+
 async fn handle_local_with_receipt(
     operation: CredentialOperation,
     execution: &mut super::credential_input::CredentialExecution,
 ) -> anyhow::Result<()> {
+    match &operation {
+        CredentialOperation::Credential(CredentialsCommand::List(args)) => {
+            if let Some(backend) = super::credential_input::local_store_is_uninitialized().await? {
+                output::print_local_credentials(
+                    &[],
+                    Some(backend),
+                    Some(&output::Uses::new()),
+                    args.output,
+                )?;
+                if backend == ProtectedStoreBackend::File
+                    && matches!(args.output, OutputFormat::Text)
+                    && let Ok(root) = super::local_credential_root(&OsEnv)
+                {
+                    eprintln!("{}", store_notice::file_store_line(&root));
+                }
+                return Ok(());
+            }
+        }
+        CredentialOperation::Profile(CredentialProfileCommand::List(args))
+            if super::credential_input::local_store_is_uninitialized()
+                .await?
+                .is_some() =>
+        {
+            return output::print_local_profiles(&[], &output::Names::new(), args.output);
+        }
+        _ => {}
+    }
     let client = match authority_feature_needed(&operation) {
         Some((feature, needed_for)) => {
             super::connect_local_credential_authority_serving(feature, needed_for).await?
@@ -1317,6 +1348,10 @@ async fn profile_command(
                 "{}",
                 default_set_message(&selected.profile.name.to_string())
             );
+            output::print_next(&output::next_step_after_profile_change(
+                super::storage_placement::StoragePlacement::Local,
+                None,
+            ));
             Ok(())
         }
     }
@@ -1823,10 +1858,10 @@ mod tests {
                 assert!(matches!(
                     parsed.command,
                     Command::Credentials(CredentialsArgs {
-                        command: CredentialsCommand::Connect(CredentialConnectArgs {
+                        command: Some(CredentialsCommand::Connect(CredentialConnectArgs {
                             yes: true,
                             ..
-                        }),
+                        })),
                         ..
                     })
                 ));
@@ -2089,6 +2124,7 @@ mod tests {
             vec!["list"],
             vec!["get", "work"],
             vec!["revoke", "work"],
+            vec!["profiles"],
             vec!["profiles", "list"],
             vec!["--profile=work", "get"],
             vec!["--profile=work", "list"],
@@ -2102,9 +2138,10 @@ mod tests {
             let crate::Command::Credentials(args) = cli.command else {
                 panic!("expected credentials command")
             };
-            assert!(credential_command_json(&args.command));
+            let command = args.command.as_ref().expect("subcommand");
+            assert!(credential_command_json(command));
             assert!(
-                resolve_storage_placement(local, platform, credential_command_json(&args.command))
+                resolve_storage_placement(local, platform, credential_command_json(command))
                     .is_err()
             );
         }
@@ -2287,7 +2324,7 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(generated.command, Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Generate(super::super::CredentialGenerateArgs { name, .. }), ..
+                command: Some(CredentialsCommand::Generate(super::super::CredentialGenerateArgs { name, .. })), ..
             }) if name.as_deref() == Some("work"))
             );
             let imported = Cli::try_parse_from([
@@ -2302,7 +2339,7 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(imported.command, Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Add(CredentialAddArgs { key_file: Some(path), .. }), ..
+                command: Some(CredentialsCommand::Add(CredentialAddArgs { key_file: Some(path), .. })), ..
             }) if path == Path::new("./synthetic-key"))
             );
             for provider in ["github", "openai", "rsa"] {
@@ -2340,7 +2377,7 @@ mod tests {
                 .unwrap();
                 assert!(
                     matches!(parsed.command, Command::Credentials(CredentialsArgs {
-                    command: CredentialsCommand::Add(CredentialAddArgs { name, .. }), ..
+                    command: Some(CredentialsCommand::Add(CredentialAddArgs { name, .. })), ..
                 }) if name.as_deref() == Some("work"))
                 );
                 assert!(
@@ -2409,9 +2446,9 @@ mod tests {
             .unwrap();
             assert!(
                 matches!(parsed.command, Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Connect(CredentialConnectArgs {
+                command: Some(CredentialsCommand::Connect(CredentialConnectArgs {
                     credential_type: Some(word), name, ..
-                }), ..
+                })), ..
             }) if word == "claude-token" && name.as_deref() == Some("claude"))
             );
             assert!(
@@ -2493,10 +2530,10 @@ mod tests {
         assert!(matches!(
             connect.command,
             Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Connect(CredentialConnectArgs {
+                command: Some(CredentialsCommand::Connect(CredentialConnectArgs {
                     credential_type: Some(word),
                     ..
-                }),
+                })),
                 ..
             }) if word == "codex"
         ));
@@ -2515,10 +2552,10 @@ mod tests {
         assert!(matches!(
             connect_github.command,
             Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Connect(CredentialConnectArgs {
+                command: Some(CredentialsCommand::Connect(CredentialConnectArgs {
                     credential_type: Some(word),
                     ..
-                }),
+                })),
                 ..
             }) if word == "github"
         ));
@@ -2537,7 +2574,7 @@ mod tests {
         assert!(matches!(
             add.command,
             Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Add(_),
+                command: Some(CredentialsCommand::Add(_)),
                 ..
             })
         ));
@@ -2578,7 +2615,7 @@ mod tests {
         assert!(matches!(
             profile.command,
             Command::Credentials(CredentialsArgs {
-                command: CredentialsCommand::Set(_),
+                command: Some(CredentialsCommand::Set(_)),
                 ..
             })
         ));
@@ -2614,7 +2651,12 @@ mod tests {
                     panic!("credentials")
                 };
                 assert!(
-                    resolve_credential_operation(args.profile, args.command, placement).is_err()
+                    resolve_credential_operation(
+                        args.profile,
+                        args.command.expect("subcommand"),
+                        placement
+                    )
+                    .is_err()
                 );
             }
             let Command::Credentials(args) = Cli::try_parse_from([
@@ -2632,7 +2674,12 @@ mod tests {
                 panic!("credentials")
             };
             let CredentialOperation::GenerateIntoProfile(generate, profile) =
-                resolve_credential_operation(args.profile, args.command, placement).unwrap()
+                resolve_credential_operation(
+                    args.profile,
+                    args.command.expect("subcommand"),
+                    placement,
+                )
+                .unwrap()
             else {
                 panic!("generate ssh with --profile binds that profile")
             };
@@ -2654,7 +2701,12 @@ mod tests {
                     panic!("credentials")
                 };
                 assert!(
-                    resolve_credential_operation(args.profile, args.command, placement).is_err()
+                    resolve_credential_operation(
+                        args.profile,
+                        args.command.expect("subcommand"),
+                        placement
+                    )
+                    .is_err()
                 );
             }
         }
@@ -2682,7 +2734,12 @@ mod tests {
                     panic!("credentials")
                 };
                 let CredentialOperation::Profile(CredentialProfileCommand::Get(args)) =
-                    resolve_credential_operation(args.profile, args.command, placement).unwrap()
+                    resolve_credential_operation(
+                        args.profile,
+                        args.command.expect("subcommand"),
+                        placement,
+                    )
+                    .unwrap()
                 else {
                     panic!("profile get")
                 };
@@ -2703,7 +2760,12 @@ mod tests {
                     panic!("credentials")
                 };
                 assert!(
-                    resolve_credential_operation(args.profile, args.command, placement).is_err()
+                    resolve_credential_operation(
+                        args.profile,
+                        args.command.expect("subcommand"),
+                        placement
+                    )
+                    .is_err()
                 );
             }
         }
