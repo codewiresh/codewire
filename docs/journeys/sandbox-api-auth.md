@@ -8,21 +8,23 @@ in [dev/SANDBOX-API-AUTH.md](../dev/SANDBOX-API-AUTH.md). The format is in
 
 ## Where it stands
 
-Updated 2026-12-05. All 5 Phase 1 journeys observed working on local Kind
+Updated 2026-12-06. All 5 Phase 1 journeys observed working on local Kind
 (`standard` Cloud Hypervisor microVM Sandboxes, kernel `6.18.48-codewire4`,
 `CODEWIRE_SANDBOX_API_AUTH_ENABLED=true`, commit `2f56d1935e` + SQL/pod-binding
-follow-up) and on Dev (`https://codewire-dev.sh`, delivered source
-`a2288682258a`, `codewire/deploy#490`, `infra#3247`, `standard` Cloud Hypervisor
-microVM Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.c0004d1884af`).
-Production not yet observed.
+follow-up), on Dev (`https://codewire-dev.sh`, delivered source `a2288682258a`,
+`codewire/deploy#490`, `infra#3247`, `standard` Cloud Hypervisor microVM
+Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.c0004d1884af`), and
+on Production (`https://codewire.sh`, `v0.4.59`, source `551ffbdcce`,
+`codewire/deploy#493`, `infra#3248`, `standard` Cloud Hypervisor microVM
+Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
 
 | ID | Slice | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
-| `sandbox-api-self-read` | #6978 | observed 2026-12-03 | observed 2026-12-05 | not yet observed |
-| `sandbox-api-no-token-in-guest` | #6978 | observed 2026-12-03 | observed 2026-12-05 | not yet observed |
-| `sandbox-api-locked-egress` | #6978 | observed 2026-12-03 | observed 2026-12-05 | not yet observed |
-| `sandbox-api-fail-closed` | #6978 | observed 2026-12-03 | observed 2026-12-05 | not yet observed |
-| `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | observed 2026-12-05 | not yet observed |
+| `sandbox-api-self-read` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
+| `sandbox-api-no-token-in-guest` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
+| `sandbox-api-locked-egress` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
+| `sandbox-api-fail-closed` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
+| `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
 
 ## Before the walk
 
@@ -59,7 +61,14 @@ Production not yet observed.
   exited `0`, reporting `Capabilities: self-read`,
   `Auth: /codewire/run/cw-api.sock (host pod-runtime)`, `State: running`,
   `Isolation: standard`, `NetworkPolicy: open (default) · enforced`, and
-  `No ports registered.`. Prod: not yet observed.
+  `No ports registered.`. Prod 2026-12-06 (`https://codewire.sh`, `v0.4.59`,
+  source `551ffbdcce`, `standard` Sandbox `cw-6978-prod-074845-a`, no
+  `~/.config/cw` or `CODEWIRE_API_KEY`): `cw whoami`, `cw whoami --output json`,
+  `cw info` (omitted `ENV`), `cw info "$A_ID"`, `cw info "$A_ID" --output json`,
+  and `cw ports "$A_ID"` all exited `0`, reporting `Capabilities: self-read`,
+  `Server: https://codewire.sh`, `Auth: /codewire/run/cw-api.sock (host pod-runtime)`,
+  `State: running`, `Isolation: standard`, `Egress: enforced`, and
+  `No ports registered.`.
 
 ## 2. `sandbox-api-no-token-in-guest`: no bearer token exists inside the guest VM and SSH refuses socket forwarding
 
@@ -87,7 +96,13 @@ Production not yet observed.
   `/home/codewire`, `/run` returned `0` `cwsb_` matches; OpenSSH `-L` via
   `cw --cloud shell --stdio` failed on dial (`rc=56`) with the same
   `administratively prohibited: "/codewire/run/cw-api.sock" is in /codewire, the platform's own directory; forwarding cannot reach it`
-  refusal. Prod: not yet observed.
+  refusal. Prod 2026-12-06 (`standard` Sandbox `cw-6978-prod-074845-a`):
+  `stat -c '%a %u'` printed `600 1000`; `env` and recursive search of
+  `/codewire/run`, `/tmp`, `/home/codewire`, `/run` returned `0` `cwsb_`
+  matches; OpenSSH `-L` via `cw --cloud shell --stdio` failed on dial (`rc=56`)
+  with the same
+  `administratively prohibited: "/codewire/run/cw-api.sock" is in /codewire, the platform's own directory; forwarding cannot reach it`
+  refusal.
 
 ## 3. `sandbox-api-locked-egress`: in-sandbox `cw` keeps working under `locked` egress
 
@@ -118,7 +133,13 @@ Production not yet observed.
   `POST /codewire.admin.v1.AdminService/GetOverview` over
   `/codewire/run/cw-api.sock` both returned HTTP `403`
   (`{"code":"permission_denied","message":"path not allowed on sandbox API socket"}`).
-  Prod: not yet observed.
+  Prod 2026-12-06 (`standard` Sandbox `cw-6978-prod-074845-c`, `--policy locked`):
+  `curl -fsS --max-time 8 https://example.com` failed (`rc=6`); `cw whoami` and
+  `cw info` exited `0` reporting `NetworkPolicy: locked · enforced` and
+  `Egress: enforced`; direct `GET /` and
+  `POST /codewire.admin.v1.AdminService/GetOverview` over
+  `/codewire/run/cw-api.sock` both returned HTTP `403`
+  (`{"code":"permission_denied","message":"path not allowed on sandbox API socket"}`).
 
 ## 4. `sandbox-api-fail-closed`: sibling sandboxes, org listing, API keys, and admin RPCs are refused
 
@@ -154,7 +175,16 @@ Production not yet observed.
   `POST /codewire.v1.ApiKeyService/CreateApiKey`, and direct
   `POST /codewire.v1.EnvironmentService/ListEnvironments` were stopped even
   earlier at the in-cluster `codewire-sandbox` Envoy Gateway with HTTP `404`
-  (exact 3-path allowlist, `infra#3247`). Prod: not yet observed.
+  (exact 3-path allowlist, `infra#3247`). Prod 2026-12-06 (`standard` Sandboxes
+  `cw-6978-prod-074845-a` and sibling `cw-6978-prod-074845-b`): inside `A`,
+  `cw info "$B_ID"` exited `1` (`A sandbox token can only inspect its own sandbox`);
+  forged `Authorization: Bearer fake-attacker-token` on `GetEnvironment(B)`
+  returned HTTP `403` (`SANDBOX_PERMISSION_DENIED`), while the same forged
+  header on `GetEnvironment(A)` was stripped by `pod-runtime` and returned HTTP
+  `200`; `cw --cloud ls`, `cw api-keys create bad`, direct
+  `POST /codewire.v1.ApiKeyService/CreateApiKey`, and direct
+  `POST /codewire.v1.EnvironmentService/ListEnvironments` were stopped at the
+  in-cluster `codewire-sandbox` Envoy Gateway with HTTP `404` (`infra#3248`).
 
 ## 5. `sandbox-api-stop-revokes`: stopping or disabling the Sandbox revokes access immediately
 
@@ -187,5 +217,10 @@ Production not yet observed.
   `ba59ae69-e38a-4099-9e81-318edcaccbde` to
   `f5fed267-baf3-4369-ae89-4b4c17afef28`; inside restarted `A`, `cw whoami` and
   `cw info` exited `0` on the fresh Pod binding while `cw info "$B_ID"` still
-  exited `1` (`A sandbox token can only inspect its own sandbox`). Prod: not yet
-  observed.
+  exited `1` (`A sandbox token can only inspect its own sandbox`). Prod
+  2026-12-06 (`standard` Sandbox `cw-6978-prod-074845-a`): `cw --cloud stop` and
+  `cw --cloud start` rotated the active workspace Pod UID from
+  `b211d1ab-e777-455f-b786-5c0479e35494` to
+  `abb7caea-033f-4f4f-b364-31b487eb1415`; inside restarted `A`, `cw whoami` and
+  `cw info` exited `0` on the fresh Pod binding while `cw info "$B_ID"` still
+  exited `1` (`A sandbox token can only inspect its own sandbox`).
