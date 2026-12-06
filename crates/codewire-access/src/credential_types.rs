@@ -45,9 +45,6 @@ pub enum AgentHolds {
     /// A placeholder in this environment variable, which the front door swaps
     /// for the credential.
     Placeholder(&'static str),
-    /// A fixed stand-in in this environment variable, beside a base URL that
-    /// sends the client's requests through Codewire's route.
-    StandIn(&'static str),
     /// Git's credential helper and `GH_TOKEN`, while GitHub's hosts are bound.
     GitHelper,
     /// A placeholder inside the login Codewire delivers to the client.
@@ -176,7 +173,7 @@ pub const CREDENTIAL_TYPES: [CredentialType; 17] = [
         verb: CredentialVerb::Add,
         flow: CredentialFlow::Paste,
         http: Some(HttpProvider::OpenAiApiKey),
-        agent: AgentHolds::StandIn("OPENAI_API_KEY"),
+        agent: AgentHolds::Placeholder("OPENAI_API_KEY"),
         hosts: &[OPENAI_API_HOST],
         detail: "paste a key from platform.openai.com",
         how: "API key from stdin",

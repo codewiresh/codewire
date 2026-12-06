@@ -128,3 +128,31 @@ fn a_github_placeholder_in_the_seed_intercepts_github() {
             .with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
     );
 }
+
+/// A seed with the `openai` slot's placeholder carries it into `Interception`,
+/// retiring `OPENAI_BASE_URL` and Codex's loopback managed provider (#4002).
+#[test]
+fn an_openai_placeholder_in_the_seed_intercepts_openai() {
+    let selected = ManagedCredentialClients::from_profile_slots(["openai"]).unwrap();
+    let openai_seed = seed(selected, false)
+        .with_egress_ca(ca())
+        .with_credential_placeholders(
+            SeedPlaceholders::new([(PlaceholderSlot::OpenAiApiKey, placeholder("openai"))])
+                .unwrap(),
+        )
+        .unwrap();
+    let interception = from_seed(&openai_seed).unwrap();
+    assert!(interception.openai().unwrap().ct_eq(&placeholder("openai")));
+    let projection = selected.for_placement_intercepted(
+        codewire_access::ManagedCredentialClientPlacement::Native,
+        Some(&interception),
+    );
+    assert!(!projection.environment.contains_key("OPENAI_BASE_URL"));
+    assert_eq!(
+        projection.environment["OPENAI_API_KEY"],
+        placeholder("openai").as_str()
+    );
+    let codex = projection.codex.as_ref().expect("native codex config");
+    assert_eq!(codex.config_toml(), codex.signed_in_config_toml());
+    assert!(!codex.config_toml().contains("model_provider"));
+}

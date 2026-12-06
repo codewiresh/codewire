@@ -226,8 +226,6 @@ pub(crate) fn unsupported_protocol_message(actual: u32) -> String {
         )
     }
 }
-/// The switch's file name in the native root.
-pub(crate) const EGRESS_INTERCEPT_SWITCH: &str = "egress-intercept";
 /// What a user reads when the local credential authority that is running
 /// is too old for what this cw asks of it, and how to replace it: one
 /// sentence for each refusal, so they never drift (#4926, #4912).
@@ -247,12 +245,6 @@ pub struct NativeRuntimeConfig {
 }
 
 impl NativeRuntimeConfig {
-    /// The per-host switch for intercepting agent hosts (#3999); see
-    /// `supervisor::egress_intercept`.
-    pub fn egress_intercept_switch(&self) -> PathBuf {
-        self.root.join(EGRESS_INTERCEPT_SWITCH)
-    }
-
     /// The supervisor's diagnostic log, which names why a boot was refused
     /// where its error code alone can't (#6277).
     pub fn supervisor_log(&self) -> PathBuf {

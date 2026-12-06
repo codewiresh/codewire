@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use codewire_access::{
     CapabilitySlot, CredentialPlaceholder, GEMINI_API_HOST, GITHUB_HOSTS, ManagedCredentialClient,
-    ManagedCredentialClients, front_door_hosts,
+    ManagedCredentialClients, OPENAI_API_HOST, front_door_hosts,
 };
 use codewire_local_credentials::{AuthorityFeature, PlatformCredentialBinding};
 
@@ -26,6 +26,7 @@ const API_KEY_SLOT: u32 = 1;
 const SUBSCRIPTION_TOKEN_SLOT: u32 = 2;
 const GITHUB_SLOT: u32 = 3;
 const GEMINI_API_KEY_SLOT: u32 = 4;
+const OPENAI_API_KEY_SLOT: u32 = 5;
 /// The supervisor's bound on a platform boot's placeholder call, past the
 /// authority's own 10-second deadline for the platform question.
 const PLATFORM_PLACEHOLDERS_CALL_BOUND: Duration = Duration::from_secs(15);
@@ -57,7 +58,7 @@ impl Supervisor {
         clients: ManagedCredentialClients,
     ) -> Result<Vec<v1::SeedCredentialPlaceholder>, SupervisorError> {
         let wanted = WantedSlots::for_boot(egress.intercept, clients);
-        if wanted.anthropic.is_none() && !wanted.github && !wanted.gemini {
+        if wanted.anthropic.is_none() && !wanted.github && !wanted.gemini && !wanted.openai {
             return Ok(Vec::new());
         }
         if let Some(platform) = egress.platform.clone() {
@@ -218,6 +219,8 @@ struct WantedSlots {
     github: bool,
     /// Whether the selection would bind Gemini's API host (#6555).
     gemini: bool,
+    /// Whether the selection would bind OpenAI's API host (#4002).
+    openai: bool,
 }
 
 impl WantedSlots {
@@ -227,6 +230,7 @@ impl WantedSlots {
                 anthropic: None,
                 github: false,
                 gemini: false,
+                openai: false,
             };
         }
         let anthropic = (clients.contains(ManagedCredentialClient::Anthropic)
@@ -241,10 +245,12 @@ impl WantedSlots {
         let hosts = front_door_hosts(clients);
         let github = hosts.iter().any(|host| GITHUB_HOSTS.contains(&host.host));
         let gemini = hosts.iter().any(|host| host.host == GEMINI_API_HOST);
+        let openai = hosts.iter().any(|host| host.host == OPENAI_API_HOST);
         Self {
             anthropic,
             github,
             gemini,
+            openai,
         }
     }
 
@@ -252,15 +258,21 @@ impl WantedSlots {
         let anthropic = self.anthropic.map(|_| CapabilitySlot::anthropic());
         let github = self.github.then(CapabilitySlot::github);
         let gemini = self.gemini.then(CapabilitySlot::gemini);
-        anthropic.into_iter().chain(github).chain(gemini).collect()
+        let openai = self.openai.then(CapabilitySlot::openai);
+        anthropic
+            .into_iter()
+            .chain(github)
+            .chain(gemini)
+            .chain(openai)
+            .collect()
     }
 }
 
 /// The seed's entries from what the authority granted: exactly one
-/// placeholder for the wanted Anthropic form and for Gemini (which has no
-/// loopback fallback), or the start is refused; at most one for GitHub, whose
-/// absence only leaves GitHub unbound. A slot that was not asked for refuses
-/// the start.
+/// placeholder for the wanted Anthropic form, Gemini, and OpenAI (none of
+/// which uses a loopback route on an intercepted boot), or the start is
+/// refused; at most one for GitHub, whose absence only leaves GitHub unbound.
+/// A slot that was not asked for refuses the start.
 fn seed_entries(
     wanted: WantedSlots,
     granted: Vec<(CapabilitySlot, CredentialPlaceholder)>,
@@ -268,6 +280,7 @@ fn seed_entries(
     let mut anthropic = Vec::new();
     let mut github = Vec::new();
     let mut gemini = Vec::new();
+    let mut openai = Vec::new();
     for (slot, placeholder) in granted {
         if slot == CapabilitySlot::anthropic() && wanted.anthropic.is_some() {
             anthropic.push(placeholder);
@@ -275,6 +288,8 @@ fn seed_entries(
             github.push(placeholder);
         } else if slot == CapabilitySlot::gemini() && wanted.gemini {
             gemini.push(placeholder);
+        } else if slot == CapabilitySlot::openai() && wanted.openai {
+            openai.push(placeholder);
         } else {
             return Err(SupervisorError::EnvironmentAccessUnavailable);
         }
@@ -296,6 +311,12 @@ fn seed_entries(
             return Err(SupervisorError::EnvironmentAccessUnavailable);
         };
         entries.push(seed_entry(GEMINI_API_KEY_SLOT, placeholder));
+    }
+    if wanted.openai {
+        let Ok([placeholder]) = <[_; 1]>::try_from(openai) else {
+            return Err(SupervisorError::EnvironmentAccessUnavailable);
+        };
+        entries.push(seed_entry(OPENAI_API_KEY_SLOT, placeholder));
     }
     Ok(entries)
 }
@@ -324,6 +345,7 @@ mod tests {
             anthropic: Some(slot),
             github: false,
             gemini: false,
+            openai: false,
         }
     }
 
@@ -367,6 +389,7 @@ mod tests {
             anthropic: Some(API_KEY_SLOT),
             github: true,
             gemini: false,
+            openai: false,
         };
         assert_eq!(
             both.slots(),
@@ -393,6 +416,7 @@ mod tests {
             anthropic: None,
             github: true,
             gemini: false,
+            openai: false,
         };
         assert!(seed_entries(github_only, Vec::new()).unwrap().is_empty());
         let two = vec![
@@ -421,6 +445,7 @@ mod tests {
             anthropic: Some(API_KEY_SLOT),
             github: true,
             gemini: false,
+            openai: false,
         };
         let granted = |slots: &[CapabilitySlot]| {
             slots

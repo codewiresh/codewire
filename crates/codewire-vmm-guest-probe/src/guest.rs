@@ -425,7 +425,7 @@ pub fn run_init() -> Result<()> {
     persist_active_workspace_plan(&plan)?;
     record_boot_stage("workspace-plan-ready")?;
     normalize_initial_persistent_ownership(&plan)?;
-    prepare_codex_projection(&plan, seed.managed_credential_clients())?;
+    prepare_codex_projection(&plan, &seed)?;
     record_boot_stage("ownership-ready")?;
     prepare_install_state()?;
     let poweroff = prepare_container_control(&seed, &plan.identity)?;
@@ -3588,17 +3588,21 @@ fn valid_workspace_owner_marker(bytes: &[u8]) -> bool {
     canonical_id(uid) && canonical_id(gid)
 }
 
-fn prepare_codex_projection(
-    plan: &WorkspacePlan,
-    clients: codewire_access::ManagedCredentialClients,
-) -> Result<()> {
-    prepare_codex_projection_at(Path::new(PERSISTENT_CODEX_HOME_PATH), plan, clients)
+fn prepare_codex_projection(plan: &WorkspacePlan, seed: &Seed) -> Result<()> {
+    let interception = interception::from_seed(seed);
+    prepare_codex_projection_at(
+        Path::new(PERSISTENT_CODEX_HOME_PATH),
+        plan,
+        seed.managed_credential_clients(),
+        interception.as_ref(),
+    )
 }
 
 fn prepare_codex_projection_at(
     root: &Path,
     plan: &WorkspacePlan,
     clients: codewire_access::ManagedCredentialClients,
+    interception: Option<&codewire_access::Interception>,
 ) -> Result<()> {
     let metadata = fs::symlink_metadata(root).context("inspect persistent Codex home")?;
     ensure!(
@@ -3610,7 +3614,10 @@ fn prepare_codex_projection_at(
     );
     let path = root.join(codewire_access::CODEX_CONFIG_FILE_NAME);
     let Some(projection) = clients
-        .for_placement(codewire_access::ManagedCredentialClientPlacement::Native)
+        .for_placement_intercepted(
+            codewire_access::ManagedCredentialClientPlacement::Native,
+            interception,
+        )
         .codex
     else {
         // This exact managed config is Codewire-owned. Unlink never follows a
@@ -5945,15 +5952,29 @@ mod tests {
         )
         .unwrap()
         .into_config_toml();
-        prepare_codex_projection_at(&codex_home, &plan, openai).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, openai, None).unwrap();
         assert_eq!(fs::read(&config).unwrap(), api.as_bytes());
         assert!(!codex_home.join("auth.json").exists());
+
+        // Intercepted, both OpenAI-only and Codex retire the loopback managed
+        // provider and write only the sandbox setting (#4002).
+        let intercepted = codewire_access::Interception::new(None);
+        prepare_codex_projection_at(&codex_home, &plan, openai, Some(&intercepted)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "sandbox_mode = \"danger-full-access\"\n"
+        );
 
         // Selecting a Codex slot later switches the home to the Codex route.
         let codex =
             codewire_access::ManagedCredentialClients::from_profile_slots(["codex", "openai"])
                 .unwrap();
-        prepare_codex_projection_at(&codex_home, &plan, codex).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, codex, Some(&intercepted)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            "sandbox_mode = \"danger-full-access\"\n"
+        );
+        prepare_codex_projection_at(&codex_home, &plan, codex, None).unwrap();
         assert_eq!(
             fs::read(&config).unwrap(),
             codewire_access::CodexProviderProjection::for_loopback_port(
@@ -5963,7 +5984,7 @@ mod tests {
             .into_config_toml()
             .as_bytes()
         );
-        prepare_codex_projection_at(&codex_home, &plan, Default::default()).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, Default::default(), None).unwrap();
         assert!(!config.exists());
     }
 
@@ -5985,7 +6006,7 @@ mod tests {
         .unwrap()
         .into_config_toml();
 
-        prepare_codex_projection_at(&codex_home, &plan, clients).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, clients, None).unwrap();
         assert_eq!(fs::read(&config).unwrap(), expected.as_bytes());
         let metadata = fs::symlink_metadata(&config).unwrap();
         assert!(metadata.file_type().is_file());
@@ -5999,31 +6020,31 @@ mod tests {
         fs::write(&outside, b"outside-sentinel").unwrap();
         fs::remove_file(&config).unwrap();
         std::os::unix::fs::symlink(&outside, &config).unwrap();
-        prepare_codex_projection_at(&codex_home, &plan, clients).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, clients, None).unwrap();
         assert_eq!(fs::read(&outside).unwrap(), b"outside-sentinel");
         assert_eq!(fs::read(&config).unwrap(), expected.as_bytes());
         assert!(fs::symlink_metadata(&config).unwrap().file_type().is_file());
 
-        prepare_codex_projection_at(&codex_home, &plan, clients).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, clients, None).unwrap();
         assert_eq!(fs::read(&config).unwrap(), expected.as_bytes());
 
         let other_state = codex_home.join("history.jsonl");
         fs::write(&other_state, b"preserve-workload-history").unwrap();
-        prepare_codex_projection_at(&codex_home, &plan, Default::default()).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, Default::default(), None).unwrap();
         assert!(!config.exists());
         assert_eq!(
             fs::read(&other_state).unwrap(),
             b"preserve-workload-history"
         );
-        prepare_codex_projection_at(&codex_home, &plan, Default::default()).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, Default::default(), None).unwrap();
         std::os::unix::fs::symlink(&outside, &config).unwrap();
-        prepare_codex_projection_at(&codex_home, &plan, Default::default()).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, Default::default(), None).unwrap();
         assert_eq!(fs::read(&outside).unwrap(), b"outside-sentinel");
         assert!(fs::symlink_metadata(&config).is_err());
-        prepare_codex_projection_at(&codex_home, &plan, clients).unwrap();
+        prepare_codex_projection_at(&codex_home, &plan, clients, None).unwrap();
         fs::remove_file(&config).unwrap();
         fs::create_dir(&config).unwrap();
-        assert!(prepare_codex_projection_at(&codex_home, &plan, clients).is_err());
+        assert!(prepare_codex_projection_at(&codex_home, &plan, clients, None).is_err());
         assert!(fs::symlink_metadata(&config).unwrap().file_type().is_dir());
     }
 

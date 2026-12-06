@@ -29,14 +29,18 @@ pub enum PlaceholderSlot {
     /// `GEMINI_API_KEY`, a Gemini API key behind the front door (seed format
     /// 13, #6555).
     GeminiApiKey,
+    /// `OPENAI_API_KEY`, an OpenAI API key behind the front door (seed format
+    /// 14, #4002).
+    OpenAiApiKey,
 }
 
 impl PlaceholderSlot {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::AnthropicApiKey,
         Self::AnthropicSubscriptionToken,
         Self::GitHub,
         Self::GeminiApiKey,
+        Self::OpenAiApiKey,
     ];
 
     fn code(self) -> u8 {
@@ -45,6 +49,7 @@ impl PlaceholderSlot {
             Self::AnthropicSubscriptionToken => 2,
             Self::GitHub => 3,
             Self::GeminiApiKey => 4,
+            Self::OpenAiApiKey => 5,
         }
     }
 
@@ -162,9 +167,10 @@ mod registry_tests {
             ),
             (PlaceholderSlot::GitHub, 3, "github"),
             (PlaceholderSlot::GeminiApiKey, 4, "gemini"),
+            (PlaceholderSlot::OpenAiApiKey, 5, "openai"),
         ];
         // Org-gated hosted assistant channels ride on the hosted bridge's
-        // `ProjectedPlaceholders` rather than the `seed=13` local VM seed
+        // `ProjectedPlaceholders` rather than the `seed=14` local VM seed
         // region (#6875).
         let hosted_only = ["gmail", "slack", "linq", "blooio", "sendblue", "notion"];
         assert_eq!(PlaceholderSlot::ALL, slots.map(|(slot, ..)| slot));

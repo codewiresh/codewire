@@ -103,7 +103,9 @@ pub(super) fn with_trust_environment(
     if certificate.is_none() {
         return Ok(plan);
     }
-    let codex: &[(&str, &str)] = if clients.contains(ManagedCredentialClient::Codex) {
+    let codex: &[(&str, &str)] = if clients.contains(ManagedCredentialClient::Codex)
+        || clients.contains(ManagedCredentialClient::OpenAi)
+    {
         &CODEX_TRUST_ENVIRONMENT
     } else {
         &[]

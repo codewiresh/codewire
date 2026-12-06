@@ -44,6 +44,23 @@ fn a_set_round_trips_through_its_header_value() {
         .ct_eq(&both)
     );
 
+    let openai = ProjectedPlaceholders::from_header(&format!("openai={OTHER}")).unwrap();
+    assert!(openai.anthropic().is_none() && !openai.is_empty());
+    assert_eq!(openai.openai().unwrap().as_str(), OTHER);
+    let with_openai = both.clone().with_openai(placeholder(OTHER));
+    assert_eq!(
+        with_openai.header_value(),
+        format!(
+            "anthropic={},github={OTHER},openai={OTHER}",
+            known_answer::PLACEHOLDER
+        )
+    );
+    assert!(
+        ProjectedPlaceholders::from_header(&with_openai.header_value())
+            .unwrap()
+            .ct_eq(&with_openai)
+    );
+
     let empty = ProjectedPlaceholders::default();
     assert_eq!(empty.header_value(), "");
     let read = ProjectedPlaceholders::from_header("").unwrap();
@@ -55,10 +72,10 @@ fn anything_but_a_whole_well_formed_set_is_refused() {
     let good = format!("anthropic={}", known_answer::PLACEHOLDER);
     for value in [
         // An unknown or unprojected slot, alone or beside a good entry.
-        format!("openai={}", known_answer::PLACEHOLDER),
         format!("ssh={}", known_answer::PLACEHOLDER),
         format!("{good},codex={OTHER}"),
         format!("{good},github={OTHER},codex={OTHER}"),
+        format!("openai={OTHER},openai={OTHER}"),
         // A repeated slot, even with the same value.
         format!("{good},{good}"),
         format!("{good},anthropic={OTHER}"),

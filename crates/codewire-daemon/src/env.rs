@@ -256,6 +256,9 @@ fn name_hosted_egress_ca(
     if config
         .managed_credential_clients
         .contains(ManagedCredentialClient::Codex)
+        || config
+            .managed_credential_clients
+            .contains(ManagedCredentialClient::OpenAi)
     {
         trust.push((
             "CODEX_CA_CERTIFICATE",
@@ -562,23 +565,29 @@ mod tests {
         let placeholder =
             codewire_access::CredentialPlaceholder::parse(&format!("cwp1_{}A", "C".repeat(42)))
                 .unwrap();
+        let openai_placeholder =
+            codewire_access::CredentialPlaceholder::parse(&format!("cwp1_{}A", "D".repeat(42)))
+                .unwrap();
         let mut intercepted = config.clone();
-        intercepted.interception = Some(codewire_access::Interception::new(Some(
-            placeholder.clone(),
-        )));
+        intercepted.interception = Some(
+            codewire_access::Interception::new(Some(placeholder.clone()))
+                .with_openai(openai_placeholder.clone()),
+        );
         let on = managed_entries(&intercepted);
         assert!(
             !on.iter()
                 .any(|entry| entry.starts_with("ANTHROPIC_BASE_URL="))
         );
+        assert!(!on.iter().any(|entry| entry.starts_with("OPENAI_BASE_URL=")));
         assert!(on.contains(&format!(
             "ANTHROPIC_AUTH_TOKEN={}",
             placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
         )));
+        assert!(on.contains(&format!("OPENAI_API_KEY={}", openai_placeholder.as_str())));
         let others = |entries: &[String]| {
             entries
                 .iter()
-                .filter(|entry| !entry.starts_with("ANTHROPIC_"))
+                .filter(|entry| !entry.starts_with("ANTHROPIC_") && !entry.starts_with("OPENAI_"))
                 .cloned()
                 .collect::<Vec<_>>()
         };

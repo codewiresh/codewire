@@ -92,21 +92,20 @@ impl FrontDoorStop {
     }
 }
 
-/// A boot that agent interception refuses or fails (#3999). Each has its own
-/// code for the user's message: the switch's refusals are fixed with the
-/// switch file, a front door that stopped by starting the environment again.
+/// A boot that agent interception refuses or fails (#3999, #4002). Each has
+/// its own code for the user's message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InterceptRefusal {
     #[error(
-        "agent interception is switched on (the egress-intercept file in the local VM state root, ~/.codewire/native-v1 by default), but this cw cannot start the TLS front door yet; remove that file to start the VM"
+        "agent interception is enabled, but this cw cannot start the TLS front door; upgrade cw or start the environment again"
     )]
     FrontDoorUnavailable,
     #[error(
-        "this VM checkpoint was taken with agent interception switched off and the switch is now on; the switch applies on a stop and start, not a restore"
+        "this VM checkpoint was taken with agent interception off and cannot be restored with agent interception enabled; start or recreate the environment instead"
     )]
     RestoreSwitchedOn,
     #[error(
-        "this VM checkpoint was taken with agent interception switched on and the switch is now off; the switch applies on a stop and start, not a restore"
+        "this VM checkpoint was taken with agent interception on and cannot be restored without it; start or recreate the environment instead"
     )]
     RestoreSwitchedOff,
     #[error(
@@ -331,6 +330,7 @@ pub(crate) fn boot_placeholders(
                 2 => PlaceholderSlot::AnthropicSubscriptionToken,
                 3 => PlaceholderSlot::GitHub,
                 4 => PlaceholderSlot::GeminiApiKey,
+                5 => PlaceholderSlot::OpenAiApiKey,
                 _ => return Err(RunnerError::InvalidRequest),
             };
             let placeholder = CredentialPlaceholder::parse(&entry.placeholder)
@@ -366,6 +366,10 @@ pub(crate) fn boot_interception(
         .entries()
         .iter()
         .any(|(slot, _)| *slot == PlaceholderSlot::GeminiApiKey);
+    let openai = placeholders
+        .entries()
+        .iter()
+        .any(|(slot, _)| *slot == PlaceholderSlot::OpenAiApiKey);
     let clients = if github {
         clients
     } else {
@@ -393,6 +397,13 @@ pub(crate) fn boot_interception(
         codewire_access::INTERCEPT_PORT,
     );
     if gemini && !binds_gemini {
+        return Err(RunnerError::InvalidRequest);
+    }
+    let binds_openai = intercepts.binds(
+        codewire_access::OPENAI_API_HOST,
+        codewire_access::INTERCEPT_PORT,
+    );
+    if openai && !binds_openai {
         return Err(RunnerError::InvalidRequest);
     }
     Ok((with_bound_hosts(intercepts, record)?, placeholders))
@@ -543,11 +554,14 @@ mod tests {
         assert_eq!(github.entries()[0].0, PlaceholderSlot::GitHub);
         let gemini = boot_placeholders(true, vec![entry(4, &placeholder())]).unwrap();
         assert_eq!(gemini.entries()[0].0, PlaceholderSlot::GeminiApiKey);
+        let openai = boot_placeholders(true, vec![entry(5, &placeholder())]).unwrap();
+        assert_eq!(openai.entries()[0].0, PlaceholderSlot::OpenAiApiKey);
         for (intercept, entries) in [
             (false, vec![entry(1, &placeholder())]),
-            (true, vec![entry(5, &placeholder())]),
+            (true, vec![entry(6, &placeholder())]),
             (false, vec![entry(3, &placeholder())]),
             (false, vec![entry(4, &placeholder())]),
+            (false, vec![entry(5, &placeholder())]),
             (true, vec![entry(1, "codewire-managed")]),
             (
                 true,

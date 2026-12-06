@@ -1211,7 +1211,7 @@ fn a_refused_platform_boot_says_why_and_what_to_do() {
 }
 
 #[test]
-fn interception_refusals_name_the_switch_file() {
+fn interception_refusals_explain_the_mismatch_without_retired_switch_file() {
     for code in [
         "create_intercept_unavailable",
         "start_intercept_unavailable",
@@ -1221,16 +1221,16 @@ fn interception_refusals_name_the_switch_file() {
         "start_restore_interception_switched_off",
     ] {
         let hint = operation_error_hint(code);
-        assert!(hint.contains("egress-intercept file"), "{code}: {hint}");
+        assert!(hint.contains("agent interception"), "{code}: {hint}");
+        assert!(!hint.contains("egress-intercept"), "{code}: {hint}");
     }
-    // Each direction says which way the switch moved.
     assert!(
         operation_error_hint("start_restore_interception_switched_on")
-            .contains("now switches it on")
+            .contains("taken with agent interception off")
     );
     assert!(
         operation_error_hint("start_restore_interception_switched_off")
-            .contains("no egress-intercept file")
+            .contains("taken with agent interception on")
     );
 }
 

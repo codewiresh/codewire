@@ -258,11 +258,8 @@ lifetime ends, the predecessor must exit only after that, and the successor
 must keep serving.
 
 --egress-interception requires --managed-credential-broker alone and replaces
-its application-secret, managed-agent and credential-broker scenarios, whose
-provider requests use the loopback route an intercepting boot removes. It
-boots the VM with interception on, the default; without it the smoke
-switches interception off for its scenarios with `off` in the
-egress-intercept file in the native state root, the one-release rollback.
+its application-secret, managed-agent and credential-broker scenarios.
+Interception is always on for every local VM boot with a broker (#4002).
 It proves, with the synthetic Anthropic API key:
 the boot intercepts and its front door is paired; each credential broker is
 told where the boot's secrets are by a descriptor number and keeps nothing
@@ -3547,12 +3544,6 @@ else
   CREATE_DOCKER_ARGS=(--docker-disk 1Gi)
   EXPECTED_OWNED_OBJECT_COUNT=4
 fi
-if [[ "$EGRESS_INTERCEPTION" -eq 0 ]]; then
-  # Interception is on by default (#3999). The scenarios that use the
-  # loopback routes switch it off, the rollback; the supervisor reads the
-  # switch once at each boot.
-  printf 'off\n' >"$STATE_ROOT/egress-intercept"
-fi
 ALLOW_REGISTRY_EGRESS=1
 CW_COMMAND_TIMEOUT_SECONDS=1500
 run_cw create --local --name "$NAME" --cpu 2 --memory 16GB \
@@ -3698,8 +3689,8 @@ if [[ "$MANAGED_CREDENTIAL_BROKER" -eq 1 ]]; then
   elif [[ "$EGRESS_INTERCEPTION" -eq 1 ]]; then
     run_egress_interception_smoke
   else
-    require_info_interception 'switch off' off \
-      "no placeholders: interception is switched off in $STATE_ROOT/egress-intercept"
+    require_info_interception 'interception on' intercepted \
+      'placeholders only: agents never hold your tokens'
     run_application_secret_smoke
     if [[ "$MANAGED_AGENT_SESSIONS" -eq 1 ]]; then
       log 'checking actual guest managed sessions and parent continuation'

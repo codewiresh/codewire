@@ -73,9 +73,9 @@ is now their one home, and `AGENTS.md` points here.
   and intercepted hosted Sandboxes) receives placeholder login files only,
   swapped at the TLS front door outside the environment. Any epoch without a
   paired front door (a hosted Sandbox whose Pod is stored as not intercepted, a
-  local VM broker started without a front door, including with the temporary
-  `egress-intercept` `off` rollback, or a local VM delegation that declared no
-  front door) receives no agent login at all: the broker refuses every login
+  local VM broker started without a front door, or a local VM delegation that
+  declared no front door) receives no agent login at all: the broker refuses
+  every login
   before any lease, and the daemon removes any pre-cutover Codewire-owned login
   file within 2 minutes while leaving user-owned logins untouched. Refresh
   tokens, API keys, Claude setup tokens, Gemini API keys, Antigravity sign-ins,
@@ -85,15 +85,15 @@ is now their one home, and `AGENTS.md` points here.
 - **TLS front-door interception** (owner, 2026-11-10 and 2026-11-15; Program
   #3997). Agents reach the real provider hosts through a TLS front door outside
   the environment, holding only placeholders. The base-URL routes for
-  intercepted agents (`ANTHROPIC_BASE_URL`, Codex's managed provider) and the
-  direct delivery exceptions above are retired whenever interception is on;
-  retiring the base-URL routes is required, not optional, because an agent's
-  plan display, `/usage` and account features depend on the agent talking to its
-  real host with its own login.
-  - **Local VMs (#3999):** on by default for every local VM boot that can
-    intercept (`crates/codewire-local-vmm/src/supervisor/egress_intercept.rs`);
-    the `egress-intercept` file containing `off` is a temporary one-release
-    rollback until #4002 removes it.
+  intercepted agents (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, Codex's managed
+  provider) and the direct delivery exceptions above are retired whenever
+  interception is on; retiring the base-URL routes is required, not optional,
+  because an agent's plan display, `/usage` and account features depend on the
+  agent talking to its real host with its own login.
+  - **Local VMs (#3999, #4002):** unconditionally on for every local VM boot
+    that can intercept
+    (`crates/codewire-local-vmm/src/supervisor/egress_intercept.rs`); the
+    temporary `egress-intercept` rollback file is retired.
   - **Hosted Sandboxes (#4000–#4002):** always on for every broker-mode
     Sandbox; the temporary `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
     `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` rollout switches are retired.
@@ -436,7 +436,7 @@ One test fails when:
 | `claude` | Claude (sign-in) | anthropic | Claude sign-in | anthropic | sign-in | a placeholder in the delivered login |
 | `claude-token` | Claude (token) | anthropic | OAuth | anthropic | paste | the `CLAUDE_CODE_OAUTH_TOKEN` placeholder |
 | `anthropic` | Anthropic API key | anthropic | API key | anthropic | paste | the `ANTHROPIC_AUTH_TOKEN` placeholder |
-| `openai` | OpenAI API key | openai | API key | codex, openai | paste | an `OPENAI_API_KEY` stand-in |
+| `openai` | OpenAI API key | openai | API key | codex, openai | paste | the `OPENAI_API_KEY` placeholder |
 | `gemini` | Gemini API key | google | API key | gemini | paste | the `GEMINI_API_KEY` placeholder |
 | `antigravity` | Antigravity | google | OAuth | antigravity | sign-in | a placeholder in the delivered login |
 | `ssh` | SSH key | ssh | SSH key | ssh | generate or import | the SSH agent socket |
@@ -2482,14 +2482,14 @@ provider, and every request under its managed base path is forwarded:
 | OpenAI API key slot (`OPENAI_BASE_URL`) | `/_codewire/openai/v1` | `https://api.openai.com/v1` |
 | Codex (its managed provider) | `/v1` | `https://api.openai.com/v1`, or `https://chatgpt.com/backend-api/codex` for a ChatGPT login |
 
-These base-URL routes remain active on non-intercepted environments (pre-cutover
-hosted Sandboxes whose stored binding recorded `interception = false`, direct
-hosted Sandboxes when hosted egress is off, and local VMs started with the
-temporary `egress-intercept` `off` rollback) and for OpenAI API keys. On every
-intercepted environment (local VMs by default under #3999, and every broker-mode
-hosted Sandbox under #4001–#4002), the TLS front door replaces the agent
-base-URL routes so an agent talks to its provider's real host. See
-[Invariants](#invariants).
+These base-URL routes remain active only on non-intercepted environments
+(pre-cutover hosted Sandboxes whose stored binding recorded
+`interception = false`, and direct hosted Sandboxes when hosted egress is off).
+On every intercepted environment (every local VM boot with a broker under
+#3999–#4002, and every broker-mode hosted Sandbox under #4001–#4002), the TLS
+front door replaces the agent base-URL routes (`ANTHROPIC_BASE_URL`,
+`OPENAI_BASE_URL`, and Codex's managed loopback provider) so an agent talks to
+its provider's real host. See [Invariants](#invariants).
 
 Any `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`, any path below the base
 and any query pass through, with every header and the body byte for byte. The
@@ -2545,18 +2545,13 @@ to the agent hosts and swaps a per-environment placeholder for the credential
 intercept (below). A boot that doesn't intercept is exactly as described
 above.
 
-- **The switch, temporary and per host.** The file `egress-intercept` in the
-  local VM state root (`~/.codewire/native-v1` by default, or
-  `CODEWIRE_NATIVE_STATE_ROOT`) switches interception off for every boot the
-  supervisor starts while its whole content is exactly `off`, with an
-  optional trailing newline. It is the rollback for one release, and D3
-  removes it once no local VM gets a real agent login (#4002). A missing
-  file, `on`, or anything else is on; anything but `on` or `off` is logged
-  once. Unreadable or odd content leaves the safe default, placeholders. The
-  supervisor reads it once per boot and logs `egress_intercept` with what the
-  boot used. A boot that doesn't intercept leaves the VM's state disk marked
-  as uncleared, so the first boot that intercepts after it clears the disk
-  first ("Clearing a local VM's state disk", #6277).
+- **Always on (#4002 L5).** Interception is unconditionally on for every local
+  VM boot that can intercept; the temporary `egress-intercept` rollback file is
+  retired. The supervisor evaluates each boot once and logs `egress_intercept`
+  with its generation (and `skipped=...` when the boot has no broker or its
+  authority predates boot secrets). A boot that doesn't intercept leaves the
+  VM's state disk marked as uncleared, so the first boot that intercepts after
+  it clears the disk first ("Clearing a local VM's state disk", #6277).
 - **What a boot with it on does.** The runner binds the hosts the boot's
   selected credentials name (below) on 443 in the egress broker and carries
   the front door's CA certificate, never its key, to the guest in the seed.
@@ -2646,9 +2641,8 @@ above.
     the local credential service that is running is from an earlier cw; stop
     your local VMs so cw replaces that service, then start this one`. That is
     the sentence #4926's refusal uses, from one constant.
-  - `off`, with the switch set to `off`: `no placeholders: interception is
-    switched off in NATIVE_ROOT/egress-intercept`, naming the file, so a
-    rollback left in place is visible.
+  - `off` (retained on the wire for older supervisors): `no placeholders:
+    interception is switched off`.
   - `lost`, once the front door has ended without a stop being asked for:
     `! agents can't reach their providers; restart the VM`, then
     `→ cw --local restart NAME` (#5216).
@@ -2670,9 +2664,9 @@ above.
   and logged, and that tool's intercepted connections fail their TLS
   handshake. It also publishes `/run/codewire-host/ca-certificates.crt`, the
   image's own system bundle (read only from inside the image's root) followed
-  by the CA. While the Codex client is selected, `CODEX_CA_CERTIFICATE` names
-  that bundle, unless the image or project sets the name (kept and logged, as
-  for Node). Codex ignores the Node variable, and the bundle serves whether
+  by the CA. While the Codex or OpenAI client is selected,
+  `CODEX_CA_CERTIFICATE` names that bundle, unless the image or project sets
+  the name (kept and logged, as for Node). Codex ignores the Node variable, and the bundle serves whether
   Codex adds the file to its roots or replaces them with it. Without it, every
   intercepted Codex request fails its handshake (#5447). Only Git's
   GitHub-scoped setting below also names the bundle. `SSL_CERT_FILE` is never
@@ -2763,16 +2757,18 @@ above.
 
 ### Per-environment placeholders
 
-When a local VM's agent hosts go through the TLS front door, which is on by
-default (see [Agent host interception](#agent-host-interception-3999)), the
-guest holds a per-environment placeholder for each credential in place of the
-fixed `codewire-managed`. Before such a boot starts, the supervisor asks the
+When a local VM's agent hosts go through the TLS front door, which is always on
+for boots with a broker (see [Agent host interception](#agent-host-interception-3999)),
+the guest holds a per-environment placeholder for each credential in place of
+the fixed `codewire-managed`. Before such a boot starts, the supervisor asks the
 authority for the placeholder of the selected Anthropic form (an API key or a
 subscription token; the sign-in form's comes with its login), of the `github`
-slot when GitHub's hosts are bound, and of the `gemini` slot when a Gemini API
-key is selected. The runner carries them to the guest in the seed beside the
-CA, one entry per slot. GitHub's entry needs seed format 12, and Gemini's entry
-needs seed format 13. A format 11 guest init refuses a slot
+slot when GitHub's hosts are bound, of the `gemini` slot when a Gemini API key
+is selected, and of the `openai` slot when an OpenAI API key is selected. The
+runner carries them to the guest in the seed beside the CA, one entry per slot.
+GitHub's entry needs seed format 12, Gemini's entry needs seed format 13, and
+OpenAI's entry needs seed format 14 (`MAX_EGRESS_CA_DER_BYTES` reduced by 49
+bytes from 3035 to 2986). A format 11 guest init refuses a slot
 it doesn't know, so this is a guest ABI change: a stopped VM on older boot
 assets moves onto the installed runtime at its next start, and its earlier VM
 checkpoints become unrestorable, as `CLI-ORCHESTRATION.md` describes for any
@@ -2828,6 +2824,18 @@ below).
   one, and partner scanning may report it to Anthropic; all are harmless,
   since a placeholder works only through its environment's own front door.
   Without interception, the projection is exactly the one above.
+- **What OpenAI and Codex get (#4002).** With interception on, the OpenAI
+  projection drops `OPENAI_BASE_URL` and sets `OPENAI_API_KEY` to the `openai`
+  slot's per-environment placeholder (`cwp1_…`), or removes `OPENAI_API_KEY`
+  when no placeholder is carried so the fixed `codewire-managed` stand-in never
+  reaches `api.openai.com`. On `api.openai.com`, the broker swaps the
+  environment's placeholder for the leased OpenAI API key and redacts the
+  reply, refuses the fixed stand-in (`selected_credential_only`), and handles
+  non-placeholder requests under the untouched-forward rule. Codex's `config.toml`
+  projection retires the loopback managed provider (`codewire_openai` /
+  `codewire_openai_api`), keeping only `sandbox_mode = "danger-full-access"`
+  (with the managed header on hosted placement) so Codex talks directly to
+  `chatgpt.com` or `api.openai.com` through the front door.
 - **What Git and `gh` get.** When a boot binds `github.com` and
   `api.github.com`, the GitHub projection sends nothing to the loopback
   ingress, so `git remote -v` prints an HTTPS remote as written. Git prints
@@ -4399,8 +4407,6 @@ interception, as for any boot. These rules hold:
 - **Without a front door the boot fails closed:** a request to an
   intercepted host is refused by the egress broker and counted, never dialled
   directly.
-- **With the switch off** (`egress-intercept`), the VM behaves exactly as
-  today: base-URL routes through the relay.
 
 **The relay's router (both carriers, agreed with cw-security on #4909 and
 #4001, 2026-11-15 and 2026-11-16).** The relay routes each request to the
@@ -4571,10 +4577,11 @@ a Pod, so a live Pod is always on it.
   may report it to Anthropic; all are harmless because the placeholder grants
   nothing outside its environment's front door.
 - **What the Sandbox projects.** Exactly what a local guest's seed carries:
-  the placeholder of the `anthropic` slot, which the API-key and
-  subscription-token forms take as a variable. The sign-in form's and
-  Codex's placeholders travel in their delivered logins, and an OpenAI API
-  key keeps its loopback route as it does locally. With GitHub's hosts
+  the placeholder of the `anthropic` slot (which the API-key and
+  subscription-token forms take as a variable), the `openai` slot (which
+  `OPENAI_API_KEY` takes with `OPENAI_BASE_URL` retired, #4002), and the
+  `gemini` and assistant-channel slots. The sign-in form's and Codex's
+  placeholders travel in their delivered logins. With GitHub's hosts
   bound, the set also carries the `github` slot's placeholder, which the
   daemon projects to Git and `gh` as a local guest does; while they are not
   bound, GitHub keeps today's hosted route (Git and `gh` go through the

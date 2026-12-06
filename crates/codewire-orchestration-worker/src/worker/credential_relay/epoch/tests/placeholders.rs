@@ -39,15 +39,22 @@ fn only_one_whole_set_on_an_intercepted_epoch_is_taken() {
             .is_empty()
     );
     assert!(broker_placeholders(&header(&[]), false).unwrap().is_empty());
-    // GitHub's slot travels beside Anthropic's while its hosts are bound
-    // (#4001).
-    let both = broker_placeholders(&header(&[&format!("{good},github={OTHER}")]), true).unwrap();
-    assert_eq!(both.github().unwrap().as_str(), OTHER);
-    assert!(both.anthropic().is_some());
+    // GitHub and OpenAI slots travel beside Anthropic's while their hosts are
+    // bound (#4001, #4002).
+    let set = broker_placeholders(
+        &header(&[&format!("{good},github={OTHER},openai={OTHER}")]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(set.github().unwrap().as_str(), OTHER);
+    assert_eq!(set.openai().unwrap().as_str(), OTHER);
+    assert!(set.anthropic().is_some());
+    let openai = format!("openai={PLACEHOLDER}");
     for (values, intercepted) in [
         // Missing on an intercepted epoch, present on one that isn't.
         (vec![], true),
         (vec![good.as_str()], false),
+        (vec![openai.as_str()], false),
         (vec![""], false),
         // Repeated header values.
         (vec![good.as_str(), good.as_str()], true),
@@ -59,14 +66,15 @@ fn only_one_whole_set_on_an_intercepted_epoch_is_taken() {
         );
     }
     for value in [
-        format!("openai={PLACEHOLDER}"),
         format!("codex={PLACEHOLDER}"),
         format!("ssh={PLACEHOLDER}"),
         format!("{good},github={OTHER},github={OTHER}"),
         format!("{good},github=not-a-placeholder"),
+        format!("{good},openai={OTHER},openai={OTHER}"),
+        format!("{good},openai=not-a-placeholder"),
         format!("{good},anthropic={OTHER}"),
         format!("{good},{good}"),
-        format!("{good},openai={OTHER}"),
+        format!("{good},ssh={OTHER}"),
         "anthropic=not-a-placeholder".to_owned(),
         format!("anthropic={PLACEHOLDER},"),
     ] {
@@ -148,17 +156,26 @@ async fn the_brokers_placeholders_reach_the_open_whole_and_never_a_log() {
     assert_eq!(open.placeholders[0].capability_slot, "anthropic");
     assert_eq!(open.placeholders[0].placeholder, PLACEHOLDER);
     let open = open_with(
-        vec![format!("github={OTHER},anthropic={PLACEHOLDER}")],
+        vec![format!(
+            "openai={OTHER},github={OTHER},anthropic={PLACEHOLDER}"
+        )],
         true,
     )
     .await
-    .expect("a whole set with GitHub's slot is admitted");
+    .expect("a whole set with GitHub and OpenAI slots is admitted");
     let slots: Vec<_> = open
         .placeholders
         .iter()
         .map(|entry| (entry.capability_slot.as_str(), entry.placeholder.as_str()))
         .collect();
-    assert_eq!(slots, [("anthropic", PLACEHOLDER), ("github", OTHER)]);
+    assert_eq!(
+        slots,
+        [
+            ("anthropic", PLACEHOLDER),
+            ("github", OTHER),
+            ("openai", OTHER),
+        ]
+    );
 
     // An intercepted epoch with nothing to project, and one that isn't
     // intercepted, carry none.
@@ -181,12 +198,13 @@ async fn the_brokers_placeholders_reach_the_open_whole_and_never_a_log() {
     for (values, intercepted) in [
         (Vec::new(), true),
         (vec![format!("anthropic={PLACEHOLDER}")], false),
+        (vec![format!("openai={PLACEHOLDER}")], false),
         (vec![format!("anthropic={PLACEHOLDER}"); 2], true),
         (
             vec![format!("anthropic={PLACEHOLDER},anthropic={OTHER}")],
             true,
         ),
-        (vec![format!("openai={PLACEHOLDER}")], true),
+        (vec![format!("ssh={PLACEHOLDER}")], true),
         (vec!["anthropic=not-a-placeholder".to_owned()], true),
     ] {
         assert!(

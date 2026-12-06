@@ -2853,6 +2853,129 @@ async fn the_openai_api_host_refuses_the_stand_in_and_follows_the_policy_otherwi
     }
 }
 
+/// #4002: on `api.openai.com`, this environment's placeholder is swapped for
+/// the leased OpenAI API key and the real key is redacted from headers and
+/// body, while another credential beside the placeholder is refused as
+/// `credential_conflict`, a disallowed carrier is refused (`InvalidRequest`),
+/// a foreign placeholder follows the untouched-forward rule, and a Codex OAuth
+/// sign-in is never injected onto `api.openai.com`.
+#[tokio::test]
+async fn the_openai_api_host_swaps_this_environments_placeholder_and_redacts_replies() {
+    let openai_request = |headers: &[(&str, String)]| {
+        let mut request = cases()[1].request("api.openai.com");
+        assert_eq!(request.capability_slot, "openai");
+        for (name, value) in headers {
+            request.headers.push(v1::CredentialHttpHeader {
+                name: (*name).into(),
+                value: value.as_bytes().to_vec(),
+            });
+        }
+        request
+    };
+
+    let recorded = Recorded {
+        placeholder: Some(OURS),
+        echo_credential: true,
+        ..Recorded::default()
+    };
+    let broker = recorded.broker().with_untouched_forwards_refused();
+
+    let (status, headers, body) = collect(
+        broker
+            .execute_front_door(openai_request(&[(
+                "authorization",
+                format!("Bearer {OURS}"),
+            )]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recorded.leases(), 1);
+    let outbound = recorded.outbound();
+    assert_eq!(outbound.len(), 1);
+    assert_eq!(outbound[0].1, "https://api.openai.com/v1/responses");
+    assert_eq!(
+        header(&outbound[0], "authorization"),
+        [format!(
+            "Bearer {}",
+            std::str::from_utf8(crate::http_test_support::TOKEN).unwrap()
+        )
+        .as_bytes()]
+    );
+    assert!(
+        !body
+            .windows(crate::http_test_support::TOKEN.len())
+            .any(|window| window == crate::http_test_support::TOKEN),
+        "real key must be redacted from response body"
+    );
+    assert!(
+        !headers
+            .get("x-echo")
+            .unwrap()
+            .as_bytes()
+            .windows(crate::http_test_support::TOKEN.len())
+            .any(|window| window == crate::http_test_support::TOKEN),
+        "real key must be redacted from response headers"
+    );
+
+    // Placeholder beside another credential header -> 400 credential_conflict.
+    let (status, headers, _) = collect(
+        broker
+            .execute_front_door(openai_request(&[
+                ("authorization", format!("Bearer {OURS}")),
+                ("x-api-key", "sk-other".into()),
+            ]))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        headers
+            .get(codewire_access::REFUSAL_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("credential_conflict")
+    );
+
+    // Disallowed carrier (`x-goog-api-key`) carrying a placeholder -> 400 InvalidRequest.
+    assert!(matches!(
+        broker
+            .execute_front_door(openai_request(&[("x-goog-api-key", OURS.into())]))
+            .await,
+        Err(BrokerRequestError::InvalidRequest)
+    ));
+
+    // Foreign placeholder on hosted broker -> refused (SelectedCredentialOnly), never swapped.
+    assert!(matches!(
+        broker
+            .execute_front_door(openai_request(&[(
+                "authorization",
+                format!("Bearer {THEIRS}"),
+            )]))
+            .await,
+        Err(BrokerRequestError::SelectedCredentialOnly)
+    ));
+    assert_eq!(recorded.outbound().len(), 1);
+
+    // OAuth sign-in in the `codex` slot is never injected onto `api.openai.com`.
+    let oauth_recorded = Recorded {
+        placeholder: Some(OURS),
+        codex_sign_in: true,
+        ..Recorded::default()
+    };
+    let mut codex_api = cases()[0].request("api.openai.com");
+    codex_api.headers.push(v1::CredentialHttpHeader {
+        name: "authorization".into(),
+        value: format!("Bearer {OURS}").into_bytes(),
+    });
+    assert!(matches!(
+        oauth_recorded.broker().execute_front_door(codex_api).await,
+        Err(BrokerRequestError::Denied)
+    ));
+    assert!(oauth_recorded.outbound().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Codex's routed origin (#3999 change 11)
 

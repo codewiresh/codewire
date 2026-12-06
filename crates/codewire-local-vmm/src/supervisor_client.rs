@@ -1441,13 +1441,13 @@ fn operation_error_hint(error_code: &str) -> &'static str {
             " (this VM's credentials come from your Codewire account, and cw couldn't get the stand-ins that keep them out of the VM, so it wasn't started; check your connection and that `cw login` is current, then try again)"
         }
         "create_intercept_unavailable" | "start_intercept_unavailable" => {
-            " (the egress-intercept file in the local VM state root switches agent interception on, and this cw cannot start the TLS front door yet)"
+            " (agent interception is enabled, and this cw cannot start the TLS front door)"
         }
         "create_restore_interception_switched_on" | "start_restore_interception_switched_on" => {
-            " (this VM checkpoint was taken with agent interception off, and the egress-intercept file in the local VM state root now switches it on; the file applies on a stop and start, never a restore)"
+            " (this VM checkpoint was taken with agent interception off and cannot be restored with agent interception enabled; start or recreate the environment instead)"
         }
         "create_restore_interception_switched_off" | "start_restore_interception_switched_off" => {
-            " (this VM checkpoint was taken with agent interception on, and no egress-intercept file in the local VM state root switches it on now; the file applies on a stop and start, never a restore)"
+            " (this VM checkpoint was taken with agent interception on and cannot be restored without it; start or recreate the environment instead)"
         }
         "create_state_disk_not_cleared" | "start_state_disk_not_cleared" => {
             " (this VM's state disk may still hold a sign-in from a boot without agent interception, and clearing it failed at the step logs/supervisor.log in the local VM state root names; start it again, or sign the provider out and pass --start-with-uncleared-disk once, which a platform profile refuses, or recreate it)"

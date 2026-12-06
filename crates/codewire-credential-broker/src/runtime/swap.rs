@@ -119,6 +119,96 @@ where
         .await
     }
 
+    /// A front-door OpenAI API request to `api.openai.com` under the swap rule
+    /// (#4002): the fixed stand-in (`codewire-managed`) is always refused so
+    /// it never leaks upstream, this environment's placeholder is swapped for
+    /// the leased OpenAI API key, and any non-placeholder request follows the
+    /// untouched-forward policy (refused on hosted, network policy locally).
+    pub(super) async fn execute_openai_swap(
+        &self,
+        request: ValidatedGuestRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        if super::entry::carries_openai_stand_in(&request.headers) {
+            return Err(BrokerRequestError::SelectedCredentialOnly);
+        }
+        let presented = match Presented::of_for(&request.headers, SwapCarrier::Standard) {
+            Presented::DisallowedPlaceholder => return Err(BrokerRequestError::InvalidRequest),
+            Presented::Conflict => return Ok(credential_conflict_response()),
+            Presented::Foreign => None,
+            Presented::Placeholder(placeholder) => Some(placeholder),
+        };
+        let validated = self
+            .api_key_adapter
+            .validate_request(
+                &request.method,
+                &request.path,
+                request.query.as_deref(),
+                request.headers,
+                request.body,
+            )
+            .map_err(map_adapter_error)?;
+        let Some(presented) = presented else {
+            return self.forward_openai_api(validated).await;
+        };
+        if self.placeholders.known_foreign(&request.slot, &presented) {
+            return self.forward_openai_api(validated).await;
+        }
+        let operation = BrokerOperationId::parse(OPENAI_OPERATION)
+            .map_err(|_| BrokerRequestError::InvalidRequest)?;
+        let lease = self
+            .leases
+            .lease_operation(
+                request.request_id,
+                request.slot.clone(),
+                operation.clone(),
+                request.route.clone(),
+            )
+            .await
+            .map_err(map_lease_error)?;
+        validate_http_lease_coordinates(&lease, &request.slot, &operation, &request.route)?;
+        if lease.placeholder_failed() {
+            drop(lease);
+            return Err(BrokerRequestError::AuthorityUnavailable);
+        }
+        self.placeholders
+            .remember(&request.slot, lease.placeholder());
+        if !lease
+            .placeholder()
+            .is_some_and(|ours| ours.ct_eq(&presented))
+        {
+            drop(lease);
+            return self.forward_openai_api(validated).await;
+        }
+        if lease.credential_metadata().authentication_kind != CredentialAuthKind::ApiKey {
+            return Err(BrokerRequestError::Denied);
+        }
+        self.serve_openai(
+            request.request_id,
+            &request.slot,
+            operation,
+            request.route,
+            lease,
+            validated,
+        )
+        .await
+    }
+
+    async fn forward_openai_api(
+        &self,
+        validated: ValidatedOpenAiRequest,
+    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
+        let forwarded = validated.into_forwarded_api().map_err(map_adapter_error)?;
+        self.forward(
+            forwarded.method,
+            forwarded.target,
+            &forwarded.headers,
+            forwarded.body,
+            None,
+            crate::openai::MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
     /// A front-door Codex request to `chatgpt.com` under the swap rule. Only a
     /// ChatGPT sign-in is swapped in; a key never goes to `chatgpt.com`.
     ///

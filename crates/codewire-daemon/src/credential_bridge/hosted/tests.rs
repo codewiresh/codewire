@@ -591,10 +591,11 @@ async fn a_launch_that_is_not_intercepted_keeps_its_configuration() {
 async fn an_open_with_placeholders_it_cant_take_is_refused() {
     use codewire_access::known_answer::PLACEHOLDER;
     let other = "cwp1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    let cases: [(bool, &[(&str, &str)]); 10] = [
+    let cases: [(bool, &[(&str, &str)]); 11] = [
         (false, &[("anthropic", PLACEHOLDER)]),
         (false, &[("github", PLACEHOLDER)]),
-        (true, &[("openai", PLACEHOLDER)]),
+        (false, &[("openai", PLACEHOLDER)]),
+        (true, &[("ssh", PLACEHOLDER)]),
         (true, &[("anthropic", PLACEHOLDER), ("anthropic", other)]),
         (true, &[("anthropic", PLACEHOLDER), ("codex", other)]),
         (true, &[("anthropic", "not-a-placeholder")]),

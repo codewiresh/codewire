@@ -39,7 +39,7 @@ pub enum BoundSecretsRefusal {
     /// The boot would bind a secret's host and can't intercept: it never
     /// falls back to projecting the value.
     #[error(
-        "{key} is sent only to its hosts through this VM's front door, which this start can't run ({reason}); remove the egress-intercept file if it says off, or update the local credential service, then start it again"
+        "{key} is sent only to its hosts through this VM's front door, which this start can't run ({reason}); update the local credential service, then start it again"
     )]
     NotInterceptable { key: String, reason: &'static str },
     /// A local source's bound secret in a boot whose credentials come from

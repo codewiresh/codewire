@@ -288,7 +288,10 @@ async fn apply_epoch(
         if clients_changed {
             let codex_toggled = prev_clients.contains(ManagedCredentialClient::Codex)
                 != next_clients.contains(ManagedCredentialClient::Codex);
-            if codex_toggled && let Err(error) = sync_codex.sync(next_clients) {
+            if codex_toggled
+                && let Err(error) =
+                    sync_codex.sync_intercepted(next_clients, sync_interception.as_ref())
+            {
                 tracing::warn!(error_kind = ?error.kind(), "hot-sync Codex config failed");
             }
             if next_clients.contains(ManagedCredentialClient::Anthropic)

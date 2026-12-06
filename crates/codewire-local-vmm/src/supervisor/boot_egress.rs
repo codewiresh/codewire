@@ -27,11 +27,11 @@ pub(super) struct BootEgress {
     pub(super) network_policy_document: Vec<u8>,
     /// How the boot's refusal log names that policy (#5058).
     pub(super) network_policy_label: v1::NetworkPolicyLabel,
-    /// Whether the boot intercepts agent hosts (#3999): the per-host switch
-    /// is on and the boot has a local credential broker to pair with.
+    /// Whether the boot intercepts agent hosts (#3999, #4002): the boot has a
+    /// local credential broker to pair with.
     pub(super) intercept: bool,
-    /// What the boot starts with, and why not when the switch is on but it
-    /// does not intercept, for its runner to report (#4912).
+    /// What the boot starts with, and why not when it does not intercept, for
+    /// its runner to report (#4912).
     pub(super) interception: v1::Interception,
     /// The boot's platform selection when its credentials come from the
     /// platform (#4909), whose seed placeholders the platform gives (#4001).
@@ -70,15 +70,11 @@ impl BootEgress {
 }
 
 impl Supervisor {
-    /// What the running credential authority serves that interception
-    /// needs, asked only when the switch is on: an older one would drop a
-    /// boot's secrets, and its brokers could never pair with the front door
-    /// (#3999), and only a newer one joins a platform delegation's front-door
-    /// session (#4909).
+    /// What the running credential authority serves that interception needs:
+    /// an older one would drop a boot's secrets, and its brokers could never
+    /// pair with the front door (#3999), and only a newer one joins a platform
+    /// delegation's front-door session (#4909).
     async fn authority_serves(&self) -> egress_intercept::AuthorityServes {
-        if !egress_intercept::read_switch(&self.config.root).intercepts() {
-            return Default::default();
-        }
         match self.access_control_client().await {
             Ok(client) => {
                 let protocol = client.info().protocol_version;
@@ -117,9 +113,8 @@ impl Supervisor {
                 .canonical_json()
                 .map_err(|error| SupervisorError::NetworkPolicyStore(error.to_string()))?,
         };
-        let interception =
-            egress_intercept::for_boot(&self.config.root, self.log.as_deref(), broker, authority)
-                .map_err(|refusal| {
+        let interception = egress_intercept::for_boot(self.log.as_deref(), broker, authority)
+            .map_err(|refusal| {
                 refusal.record(self.log.as_deref(), broker.environment_generation);
                 SupervisorError::PlatformPlaceholders(refusal)
             })?;

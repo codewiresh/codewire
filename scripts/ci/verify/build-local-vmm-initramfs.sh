@@ -230,7 +230,7 @@ from pathlib import Path
 
 with Path(sys.argv[1]).open('rb') as stream:
     data = stream.read(64 * 1024 * 1024 + 1)
-marker = b'\0CWGUESTABI\0seed=13;cw_catalog=1;net=2\0'
+marker = b'\0CWGUESTABI\0seed=14;cw_catalog=1;net=2\0'
 if len(data) > 64 * 1024 * 1024 or data.count(marker) != 1 or data.count(b'\0CWGUESTABI\0') != 1:
     raise SystemExit('static guest must contain exactly one current seed13/catalog1/net2 capability marker')
 PY

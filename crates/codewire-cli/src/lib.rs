@@ -1413,7 +1413,10 @@ async fn serve_hosted_daemon(
     // Both identity modes: the daemon is the one writer of Codewire's
     // `~/.codex/config.toml`, before it listens, from the served clients.
     #[cfg(unix)]
-    codewire_daemon::codex_home::CodexHome::default().prepare(config.managed_credential_clients);
+    codewire_daemon::codex_home::CodexHome::default().prepare_intercepted(
+        config.managed_credential_clients,
+        config.interception.as_ref(),
+    );
     // Claude Code runs its first-run onboarding, including a login picker,
     // unless `~/.claude.json` records it complete, and asks whether you trust
     // each folder; the daemon marks the workspace root and its repositories

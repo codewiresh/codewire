@@ -35,8 +35,12 @@ pub(super) fn from_seed(seed: &Seed) -> Option<Interception> {
         Some(github) => interception.with_github(github, WORKSPACE_TRUST_BUNDLE_PATH),
         None => interception,
     };
-    Some(match find(PlaceholderSlot::GeminiApiKey) {
+    let interception = match find(PlaceholderSlot::GeminiApiKey) {
         Some(gemini) => interception.with_gemini(gemini),
+        None => interception,
+    };
+    Some(match find(PlaceholderSlot::OpenAiApiKey) {
+        Some(openai) => interception.with_openai(openai),
         None => interception,
     })
 }

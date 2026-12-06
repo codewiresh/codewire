@@ -1,22 +1,19 @@
 //! The next step for a local create, start or restore that the supervisor
-//! refused for agent interception, naming its file's real path: the command
-//! that changes the `egress-intercept` switch file (#3999), or, for a state
-//! disk that couldn't be cleared (#6277), the one that shows in the
-//! supervisor's log which step failed.
+//! refused for agent interception: for a state disk that couldn't be cleared
+//! (#6277), the command that shows in the supervisor's log which step failed.
 
 use codewire_local_vmm::supervisor_client::operation_error_code;
 
 use super::super::native_runtime_config;
 
 /// `error` for the operation `status` failed, carrying the command that
-/// undoes or explains the refusal as its next step.
+/// explains the refusal as its next step.
 pub(in crate::commands) fn with_refusal_step(
     error: anyhow::Error,
     status: &tonic::Status,
 ) -> anyhow::Error {
     with_step(error, status, || {
         native_runtime_config().ok().map(|config| Files {
-            switch: shell_word(&config.egress_intercept_switch().display().to_string()),
             supervisor_log: shell_word(&config.supervisor_log().display().to_string()),
         })
     })
@@ -24,7 +21,6 @@ pub(in crate::commands) fn with_refusal_step(
 
 /// The real files a refusal's step names, each as one shell word.
 struct Files {
-    switch: String,
     supervisor_log: String,
 }
 
@@ -53,17 +49,8 @@ fn shell_word(path: &str) -> String {
     format!("'{}'", path.replace('\'', "'\\''"))
 }
 
-/// The command that undoes or explains the refusal named by `code`.
+/// The command that explains the refusal named by `code`.
 fn refusal_step(code: &str, files: impl FnOnce() -> Option<Files>) -> Option<String> {
-    // Interception is on unless the file holds exactly `off` (#3999).
-    let switch_off = code.ends_with("_intercept_unavailable")
-        || code.ends_with("_restore_interception_switched_on");
-    if switch_off {
-        return files().map(|files| format!("printf off > {}", files.switch));
-    }
-    if code.ends_with("_restore_interception_switched_off") {
-        return files().map(|files| format!("rm {}", files.switch));
-    }
     // Only the supervisor's log names the step a failed clear stopped at: the
     // last such line, read across the rotated file and the current one.
     if code.ends_with("_state_disk_not_cleared") {
@@ -85,7 +72,6 @@ mod tests {
 
     fn files() -> Option<Files> {
         Some(Files {
-            switch: "/home/u/.codewire/native-v1/egress-intercept".to_owned(),
             supervisor_log: "/home/u/.codewire/native-v1/logs/supervisor.log".to_owned(),
         })
     }
@@ -111,22 +97,15 @@ mod tests {
     }
 
     #[test]
-    fn each_refusal_names_the_command_that_undoes_it() {
+    fn retired_switch_refusals_offer_no_switch_file_command() {
         for code in [
             "start_intercept_unavailable",
             "create_intercept_unavailable",
             "start_restore_interception_switched_on",
+            "start_restore_interception_switched_off",
         ] {
-            assert_eq!(
-                step(code).as_deref(),
-                Some("printf off > /home/u/.codewire/native-v1/egress-intercept"),
-                "{code}"
-            );
+            assert_eq!(step(code), None, "{code}");
         }
-        assert_eq!(
-            step("start_restore_interception_switched_off").as_deref(),
-            Some("rm /home/u/.codewire/native-v1/egress-intercept")
-        );
     }
 
     #[test]
@@ -146,7 +125,6 @@ mod tests {
         // A quoted path takes the rotated file's suffix outside its quotes.
         let quoted = refusal_step("start_state_disk_not_cleared", || {
             Some(Files {
-                switch: String::new(),
                 supervisor_log: shell_word("/srv/my state/logs/supervisor.log"),
             })
         });
@@ -197,16 +175,16 @@ mod tests {
     #[test]
     fn a_path_a_shell_would_split_is_quoted() {
         assert_eq!(
-            shell_word("/home/u/.codewire/native-v1/egress-intercept"),
-            "/home/u/.codewire/native-v1/egress-intercept"
+            shell_word("/home/u/.codewire/native-v1/logs/supervisor.log"),
+            "/home/u/.codewire/native-v1/logs/supervisor.log"
         );
         assert_eq!(
-            shell_word("/srv/my state/egress-intercept"),
-            "'/srv/my state/egress-intercept'"
+            shell_word("/srv/my state/logs/supervisor.log"),
+            "'/srv/my state/logs/supervisor.log'"
         );
         assert_eq!(
-            shell_word("/srv/it's/egress-intercept"),
-            "'/srv/it'\\''s/egress-intercept'"
+            shell_word("/srv/it's/logs/supervisor.log"),
+            "'/srv/it'\\''s/logs/supervisor.log'"
         );
     }
 

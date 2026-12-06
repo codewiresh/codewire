@@ -879,6 +879,7 @@ pub struct ManagedCredentialClientProjection {
 #[derive(Clone, Debug)]
 pub struct Interception {
     anthropic: Option<CredentialPlaceholder>,
+    openai: Option<CredentialPlaceholder>,
     github: Option<GitHubInterception>,
     gemini: Option<CredentialPlaceholder>,
     gmail: Option<CredentialPlaceholder>,
@@ -904,6 +905,7 @@ impl Interception {
     pub fn new(anthropic: Option<CredentialPlaceholder>) -> Self {
         Self {
             anthropic,
+            openai: None,
             github: None,
             gemini: None,
             gmail: None,
@@ -926,6 +928,7 @@ impl Interception {
     pub fn with_anthropic(&self, anthropic: Option<CredentialPlaceholder>) -> Self {
         Self {
             anthropic,
+            openai: self.openai.clone(),
             github: self.github.clone(),
             gemini: self.gemini.clone(),
             gmail: self.gmail.clone(),
@@ -937,6 +940,16 @@ impl Interception {
             bound_git: self.bound_git.clone(),
             bound_trust_bundle: self.bound_trust_bundle,
         }
+    }
+
+    /// The same interception with the `openai` slot's placeholder (#4002).
+    pub fn with_openai(mut self, placeholder: CredentialPlaceholder) -> Self {
+        self.openai = Some(placeholder);
+        self
+    }
+
+    pub fn openai(&self) -> Option<&CredentialPlaceholder> {
+        self.openai.as_ref()
     }
 
     /// Attach generic host-bound `header` env entries and `basic` per-host Git
@@ -1055,6 +1068,7 @@ impl PartialEq for Interception {
     fn eq(&self, other: &Self) -> bool {
         self.hosted_ca_installed == other.hosted_ca_installed
             && same_placeholder(self.anthropic(), other.anthropic())
+            && same_placeholder(self.openai(), other.openai())
             && same_placeholder(self.github(), other.github())
             && self.github_trust_bundle() == other.github_trust_bundle()
             && same_placeholder(self.gemini(), other.gemini())
@@ -1093,7 +1107,9 @@ impl ManagedCredentialClients {
         let Some(interception) = interception else {
             return projection;
         };
-        let projection = projection.intercepted(self, interception.anthropic());
+        let projection = projection
+            .intercepted(self, interception.anthropic())
+            .intercepted_openai(self, interception.openai());
         let projection = match &interception.github {
             Some(github) => {
                 projection.intercepted_github(self, Some(&github.placeholder), github.trust_bundle)
@@ -1164,6 +1180,40 @@ impl ManagedCredentialClientProjection {
                     }
                 }
             }
+        }
+        self
+    }
+
+    /// [`Self::intercepted`] for the OpenAI API-key client and Codex's managed
+    /// provider (#4002): removes `OPENAI_BASE_URL` so OpenAI SDKs and Codex
+    /// talk directly to `api.openai.com` through the TLS front door, and sets
+    /// `OPENAI_API_KEY` to `openai`, this environment's placeholder for the
+    /// `openai` slot. Without a placeholder, `OPENAI_API_KEY` is removed so
+    /// the fixed stand-in never reaches the real host.
+    ///
+    /// Also retires the loopback managed provider (`codewire_openai` /
+    /// `codewire_openai_api`) from `self.codex` when present, leaving only
+    /// Codewire's sandbox setting so Codex talks directly to its real provider
+    /// hosts through the front door.
+    pub fn intercepted_openai(
+        mut self,
+        clients: ManagedCredentialClients,
+        openai: Option<&CredentialPlaceholder>,
+    ) -> Self {
+        if clients.contains(ManagedCredentialClient::OpenAi) {
+            self.environment.remove("OPENAI_BASE_URL");
+            match openai {
+                Some(placeholder) => {
+                    self.environment
+                        .insert("OPENAI_API_KEY".into(), placeholder.as_str().into());
+                }
+                None => {
+                    self.environment.remove("OPENAI_API_KEY");
+                }
+            }
+        }
+        if let Some(codex) = self.codex.take() {
+            self.codex = Some(codex.without_managed_provider());
         }
         self
     }
@@ -1363,7 +1413,7 @@ impl GhConfigProjection {
 pub struct CodexProviderProjection {
     config_toml: String,
     signed_in_config_toml: String,
-    overrides: [String; 4],
+    overrides: Vec<String>,
 }
 
 /// The one setting every Codewire `config.toml` holds, with or without a
@@ -1475,13 +1525,26 @@ impl CodexProviderProjection {
                 lines = lines,
             ),
             signed_in_config_toml: sandbox,
-            overrides: [
+            overrides: vec![
                 format!("{sandbox_key}={sandbox_value}"),
                 format!("model_provider=\"{id}\""),
                 format!("model_providers.{id}={{{inline}}}"),
                 "features.enable_request_compression=false".to_owned(),
             ],
         })
+    }
+
+    /// This projection with its loopback managed provider retired (#4002):
+    /// Codex talks directly to its real provider hosts through the TLS front
+    /// door, keeping only Codewire's sandbox setting (and managed header on
+    /// hosted placement) in `config.toml` and in `-c` overrides.
+    pub fn without_managed_provider(self) -> Self {
+        let (sandbox_key, sandbox_value) = CODEX_SANDBOX_SETTING;
+        Self {
+            config_toml: self.signed_in_config_toml.clone(),
+            signed_in_config_toml: self.signed_in_config_toml,
+            overrides: vec![format!("{sandbox_key}={sandbox_value}")],
+        }
     }
 
     /// The same configuration with [`CODEX_MANAGED_CONFIG_HEADER`] as its

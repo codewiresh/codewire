@@ -215,6 +215,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         let github_bound = crate::network::binds_github(&available);
         let ProjectedGrants {
             anthropic,
+            openai,
             github,
             gemini,
             gmail,
@@ -226,6 +227,10 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         if let Some(grant) = anthropic {
             projected =
                 projected.with_anthropic(self.projected_placeholder(placeholders, grant).await?);
+        }
+        if let Some(grant) = openai {
+            projected =
+                projected.with_openai(self.projected_placeholder(placeholders, grant).await?);
         }
         if let Some(grant) = github {
             projected =
@@ -280,6 +285,9 @@ struct ProjectedGrants<'a> {
     /// The `anthropic` slot's, which its API-key and subscription-token forms
     /// take as a variable.
     anthropic: Option<&'a DerivedGrant>,
+    /// The `openai` slot's, projected as `OPENAI_API_KEY` behind the front
+    /// door (#4002).
+    openai: Option<&'a DerivedGrant>,
     /// The `github` slot's, only while GitHub's hosts are bound: unbound,
     /// Git and `gh` keep their loopback route and take no placeholder.
     github: Option<&'a DerivedGrant>,
@@ -307,6 +315,7 @@ fn projected_grants(available: &AvailableGrants, github_bound: bool) -> Projecte
     };
     ProjectedGrants {
         anthropic: granted(CapabilitySlot::anthropic()),
+        openai: granted(CapabilitySlot::openai()),
         github: github_bound
             .then(|| granted(CapabilitySlot::github()))
             .flatten(),
@@ -426,6 +435,7 @@ mod tests {
         [
             projected.anthropic.map(|_| "anthropic"),
             projected.github.map(|_| "github"),
+            projected.openai.map(|_| "openai"),
         ]
         .into_iter()
         .flatten()
@@ -433,8 +443,8 @@ mod tests {
     }
 
     /// The set carries the `github` slot's placeholder only when the binding
-    /// grants that slot and GitHub's hosts are bound; the `anthropic` slot's
-    /// whenever it is granted. No other slot is ever projected (#4001).
+    /// grants that slot and GitHub's hosts are bound; the `anthropic` and
+    /// `openai` slots' whenever they are granted (#4001, #4002).
     #[test]
     fn the_github_slot_is_projected_only_while_its_hosts_are_bound() {
         let both = available(&["codex", "anthropic", "github", "ssh"]);
@@ -446,7 +456,9 @@ mod tests {
         let github = available(&["github"]);
         assert_eq!(slots(&projected_grants(&github, true)), ["github"]);
         assert!(slots(&projected_grants(&github, false)).is_empty());
-        let neither = available(&["codex", "openai", "ssh"]);
+        let openai_only = available(&["codex", "openai", "ssh"]);
+        assert_eq!(slots(&projected_grants(&openai_only, true)), ["openai"]);
+        let neither = available(&["codex", "ssh"]);
         assert!(slots(&projected_grants(&neither, true)).is_empty());
         assert_eq!(
             projected_grants(&both, true).github,

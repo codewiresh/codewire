@@ -663,7 +663,7 @@ pub(crate) fn login_writer(config: &crate::Config, home: CodexHome) -> Option<Co
     }
     let projection = config
         .managed_credential_clients
-        .for_placement(placement)
+        .for_placement_intercepted(placement, config.interception.as_ref())
         .codex?;
     let mut writer = CodexLoginWriter::new(
         home,

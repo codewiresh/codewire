@@ -17,7 +17,7 @@ require_boot_intercepts() {
     die "$label: the supervisor logged no interception decision for this boot"
   INTERCEPT_DECISIONS_SEEN="$decisions"
   decision="$(grep -E ' event=egress_intercept( |$)' "$STATE_ROOT/logs/supervisor.log" | tail -n 1)"
-  [[ "$decision" == *' switch=on'* && "$decision" != *' skipped='* ]] ||
+  [[ -n "$decision" && "$decision" != *' skipped='* ]] ||
     die "$label: the supervisor did not turn interception on for this boot: ${decision:-no decision logged}"
   # Up to a minute, for a loaded host; a boot that paired does not wait.
   for _attempt in {1..300}; do

@@ -152,8 +152,18 @@ impl CodexHome {
     /// the hosted provider configuration while Codex is selected, no file
     /// otherwise.
     pub fn sync(&self, clients: ManagedCredentialClients) -> io::Result<CodexConfigSync> {
+        self.sync_intercepted(clients, None)
+    }
+
+    /// [`Self::sync`], retiring the loopback managed provider when
+    /// `interception` is active (#4002).
+    pub fn sync_intercepted(
+        &self,
+        clients: ManagedCredentialClients,
+        interception: Option<&codewire_access::Interception>,
+    ) -> io::Result<CodexConfigSync> {
         let selected = clients
-            .for_placement(ManagedCredentialClientPlacement::Platform)
+            .for_placement_intercepted(ManagedCredentialClientPlacement::Platform, interception)
             .codex
             .map(CodexProviderProjection::into_config_toml);
         self.sync_config(selected.as_deref())
@@ -164,7 +174,17 @@ impl CodexHome {
     /// never stops the daemon: `~/.codex` belongs to the user, and without
     /// Codewire's file Codex only lacks its managed route.
     pub fn prepare(&self, clients: ManagedCredentialClients) {
-        match self.sync(clients) {
+        self.prepare_intercepted(clients, None);
+    }
+
+    /// [`Self::prepare`], retiring the loopback managed provider when
+    /// `interception` is active (#4002).
+    pub fn prepare_intercepted(
+        &self,
+        clients: ManagedCredentialClients,
+        interception: Option<&codewire_access::Interception>,
+    ) {
+        match self.sync_intercepted(clients, interception) {
             Ok(outcome) => {
                 tracing::info!(codex_config = ?outcome, "hosted Codex home prepared");
             }
@@ -748,5 +768,24 @@ mod tests {
         assert!(home.sync(clients(&["codex"])).is_err());
         // The daemon logs it and keeps starting.
         home.prepare(clients(&["codex"]));
+    }
+
+    #[test]
+    fn intercepted_sync_writes_provider_free_codex_config() {
+        let root = tempfile::tempdir().unwrap();
+        let home = CodexHome::at(root.path().join(".codex"));
+        let interception = codewire_access::Interception::new(None);
+        assert_eq!(
+            home.sync_intercepted(clients(&["codex"]), Some(&interception))
+                .unwrap(),
+            CodexConfigSync::Written
+        );
+        let written = fs::read_to_string(home.config_path()).unwrap();
+        assert_eq!(
+            written,
+            format!("{CODEX_MANAGED_CONFIG_HEADER}\nsandbox_mode = \"danger-full-access\"\n")
+        );
+        assert!(!written.contains("model_provider"));
+        assert!(!written.contains("127.0.0.1"));
     }
 }

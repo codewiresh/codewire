@@ -179,7 +179,7 @@ fn each_row_names_the_family_the_broker_selects() {
 #[test]
 fn an_agents_variable_is_one_its_family_reserves() {
     for row in &CREDENTIAL_TYPES {
-        if let AgentHolds::Placeholder(name) | AgentHolds::StandIn(name) = row.agent {
+        if let AgentHolds::Placeholder(name) = row.agent {
             let http = row.http.expect("a variable implies an HTTP family");
             assert!(
                 http.reserved_environment_keys().contains(&name),
@@ -203,9 +203,13 @@ fn projected_placeholder_slots_are_the_rows_with_a_placeholder() {
             "gmail",
             "slack",
             "messaging",
-            "notion"
+            "notion",
+            "openai",
         ]
     );
+    // An OpenAI API key can also fill the `codex` slot, but `codex` never
+    // projects `OPENAI_API_KEY` (its ChatGPT sign-in travels in a delivered
+    // login instead).
     let slots: BTreeSet<&str> = CREDENTIAL_TYPES
         .iter()
         .filter(|row| {
@@ -215,6 +219,7 @@ fn projected_placeholder_slots_are_the_rows_with_a_placeholder() {
             )
         })
         .flat_map(|row| row.slots.iter().copied())
+        .filter(|slot| *slot != "codex")
         .collect();
     assert_eq!(slots, BTreeSet::from(PROJECTED_PLACEHOLDER_SLOTS));
 }

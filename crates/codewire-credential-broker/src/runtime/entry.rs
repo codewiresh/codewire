@@ -19,7 +19,6 @@ use crate::bridge::BridgeEntry;
 use crate::network::{RouteHost, routed_host};
 use crate::network_policy;
 use codewire_egress_policy::intercept::InterceptBinding;
-use url::Url;
 
 impl<P, U> OpenAiBroker<P, U>
 where
@@ -130,57 +129,14 @@ where
         self.network_policy_allows_github = allowed;
         self
     }
-    /// A front-door request to the OpenAI API host, bound for a selected
-    /// OpenAI API key whose key is served only by the base URL's loopback
-    /// route (#5215). Decided before any lease, grant or credential read: a
-    /// hosted Sandbox refuses it by name (`selected_credential_only`), and so
-    /// does any placement for the Codewire stand-in, a Codewire value never
-    /// forwarded untouched. Anything else carries no Codewire value and
-    /// follows the local network policy, as an Anthropic request with none
-    /// does.
-    async fn execute_openai_api(
-        &self,
-        request: ValidatedGuestRequest,
-    ) -> Result<BrokerHttpResponse, BrokerRequestError> {
-        let target = Url::parse("https://api.openai.com/").expect("a fixed URL");
-        if let Err(BrokerRequestError::SelectedCredentialOnly) =
-            self.untouched_forward_allowed(&target, false)
-        {
-            return Err(BrokerRequestError::SelectedCredentialOnly);
-        }
-        if carries_openai_stand_in(&request.headers) {
-            return Err(BrokerRequestError::SelectedCredentialOnly);
-        }
-        let forwarded = self
-            .api_key_adapter
-            .validate_request(
-                &request.method,
-                &request.path,
-                request.query.as_deref(),
-                request.headers,
-                request.body,
-            )
-            .and_then(crate::openai::ValidatedOpenAiRequest::into_forwarded_api)
-            .map_err(super::map_adapter_error)?;
-        self.forward(
-            forwarded.method,
-            forwarded.target,
-            &forwarded.headers,
-            forwarded.body,
-            None,
-            crate::openai::MAX_RESPONSE_BYTES,
-        )
-        .await
-    }
 
-    /// A front-door request, under the swap rule. The Anthropic route, Codex
-    /// at `chatgpt.com` and GitHub's two hosts have it; any other front-door
-    /// request is refused before a lease, never served by always injecting.
-    /// The OpenAI API host has its own rule (`execute_openai_api`, #5215).
-    /// Claude's token host is answered or forwarded by its own rule
-    /// (`claude_token.rs`), Codex's by its own (`codex_token.rs`), and
-    /// GitHub's hosts by theirs (`github_front_door.rs`). Only a GitHub
-    /// request may stream its body.
+    /// A front-door request, under the swap rule. The Anthropic route, OpenAI
+    /// API at `api.openai.com`, Codex at `chatgpt.com` and GitHub's two hosts
+    /// have it; any other front-door request is refused before a lease, never
+    /// served by always injecting. Claude's token host is answered or forwarded
+    /// by its own rule (`claude_token.rs`), Codex's by its own
+    /// (`codex_token.rs`), and GitHub's hosts by theirs
+    /// (`github_front_door.rs`). Only a GitHub request may stream its body.
     async fn execute_intercepted(
         &self,
         request: ValidatedGuestRequest,
@@ -251,7 +207,7 @@ where
                 self.execute_antigravity_token(request).await
             }
             ("openai" | "codex", Some(RouteHost::OpenAiApi)) => {
-                self.execute_openai_api(request).await
+                self.execute_openai_swap(request).await
             }
             _ => Err(BrokerRequestError::InvalidRequest),
         }
@@ -362,7 +318,7 @@ mod tests;
 
 /// Whether `headers` carry the Codewire stand-in for an OpenAI API key in a
 /// credential header (#5215).
-fn carries_openai_stand_in(headers: &http::HeaderMap) -> bool {
+pub(super) fn carries_openai_stand_in(headers: &http::HeaderMap) -> bool {
     let stand_in = codewire_access::OPENAI_API_KEY_STAND_IN;
     headers.iter().any(|(name, value)| {
         let value = value.to_str().unwrap_or_default();

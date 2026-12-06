@@ -2011,3 +2011,62 @@ fn gemini_projects_only_behind_interception_and_reserves_google_names() {
         );
     }
 }
+
+/// Intercepted, the OpenAI client drops `OPENAI_BASE_URL`, carries its
+/// per-environment placeholder in `OPENAI_API_KEY` (or drops `OPENAI_API_KEY`
+/// without a placeholder so the stand-in never reaches `api.openai.com`), and
+/// retires the loopback managed provider from `codex` on both placements
+/// (#4002).
+#[test]
+fn intercepted_openai_retires_base_url_and_codex_managed_provider() {
+    let openai_placeholder = placeholder();
+    for placement in [
+        ManagedCredentialClientPlacement::Native,
+        ManagedCredentialClientPlacement::Platform,
+    ] {
+        let openai = clients(&["openai"]);
+        let with_placeholder = openai.for_placement_intercepted(
+            placement,
+            Some(&Interception::new(None).with_openai(openai_placeholder.clone())),
+        );
+        assert!(!with_placeholder.environment.contains_key("OPENAI_BASE_URL"));
+        assert_eq!(
+            with_placeholder
+                .environment
+                .get("OPENAI_API_KEY")
+                .map(String::as_str),
+            Some(openai_placeholder.as_str())
+        );
+        if let Some(codex) = &with_placeholder.codex {
+            assert_eq!(codex.config_toml(), codex.signed_in_config_toml());
+            assert!(!codex.config_toml().contains("model_provider"));
+            assert!(!codex.config_toml().contains("127.0.0.1"));
+            assert_eq!(codex.overrides(), ["sandbox_mode=\"danger-full-access\""]);
+        }
+
+        // Without an OpenAI placeholder, neither OPENAI_BASE_URL nor the
+        // fixed stand-in OPENAI_API_KEY is projected.
+        let without_placeholder =
+            openai.for_placement_intercepted(placement, Some(&Interception::new(None)));
+        assert!(
+            !without_placeholder
+                .environment
+                .contains_key("OPENAI_BASE_URL")
+        );
+        assert!(
+            !without_placeholder
+                .environment
+                .contains_key("OPENAI_API_KEY")
+        );
+
+        // Codex slot under interception also retires its loopback managed provider.
+        let codex_only = clients(&["codex"]);
+        let intercepted_codex =
+            codex_only.for_placement_intercepted(placement, Some(&Interception::new(None)));
+        let codex = intercepted_codex.codex.as_ref().expect("codex projection");
+        assert_eq!(codex.config_toml(), codex.signed_in_config_toml());
+        assert!(!codex.config_toml().contains("codewire_openai"));
+        assert!(!codex.config_toml().contains("127.0.0.1"));
+        assert_eq!(codex.overrides(), ["sandbox_mode=\"danger-full-access\""]);
+    }
+}
