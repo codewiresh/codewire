@@ -37,7 +37,7 @@ observed**.
 | `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
 | `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
 | `cred-host-bound-basic-git` | not yet observed | not yet observed | not yet observed |
-| `cred-first-run` | not yet observed | not yet observed | not yet observed |
+| `cred-first-run` | observed, main at `1b6dcccbf7` (#7150 `d2b77ca471`), 2026-12-06 (#4937): fresh scratch `HOME` signed-out and isolated local `file`-store flows (steps 1–7, PTY store picker, `--output json`, piped, `NO_COLOR=1`, and `TERM=dumb` ANSI-free) | not yet observed | observed on Dev, 2026-12-06, `cw` from main at `1b6dcccbf7` (#7150 `d2b77ca471`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (empty cloud as `invitee` and populated cloud + synthetic CRUD as `personal-walk`, steps 1–2 and 5–7, #4937) |
 
 ## Before the walk
 
@@ -1871,7 +1871,62 @@ Issue: #4937. Approved screens: `private-docs: designs/2026-11-15-credentials-sc
 - **Proof:** each screen matches the approved wording, signed-out reads exit 0 with
   `Not signed in` / `→ cw login`, piped output has no escapes, and `profiles --output json`
   returns valid JSON.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux (signed out and isolated local `file` store), `cw` built from `main` at
+    `1b6dcccbf7` (includes #7150 `d2b77ca471`), 2026-12-06 (#4937), in a fresh
+    scratch `HOME` inside a systemd user scope with no host keyring access:
+    - steps 1–4: bare `cw credentials` and `cw credentials --local` printed the
+      approved two-line explanation and `→ cw credentials connect` (exit 0);
+      `cw credentials list` and `cw credentials profiles` showed empty-state
+      commands (`→ cw credentials connect` and
+      `→ cw credentials --profile NAME set PROVIDER CREDENTIAL`) under
+      `On this computer` and `Not signed in` / `→ cw login` under
+      `In your Codewire account` (exit 0); signed-out `cw credentials --cloud
+      list`, `--cloud profiles`, and `--cloud get work` printed `Not signed in`
+      and `→ cw login` (exit 0) and `[]` with `--output json` (exit 0);
+      `cw credentials --cloud delete work --yes` exited 1 with `✗ Not signed in`
+      and `→ cw login`; `cw credentials --local profiles --output json` and
+      `--local list --output json` returned `[]` (exit 0);
+    - step 5 (PTY): signed-out `cw credentials connect` printed
+      `✓ On this computer  for local VMs on this machine` without offering the
+      signed-out account store and went straight to `Which credential?` (Esc
+      cancelled cleanly);
+    - step 6: local `add anthropic`, `connect claude-token`, and `generate ssh`
+      each printed one `→ cw credentials --local --profile PROFILE set …` line,
+      and `connect claude-token --output json` returned a JSON array on stdout
+      with no `→` line; `--profile set`, `--profile unset`, and `profiles
+      default` each printed one `→ cw create --local …` line; `--local profiles`
+      listed the profiles and `--local profiles --output json` returned valid
+      JSON;
+    - step 7: once credentials were stored, bare `cw credentials` showed the
+      listing under `On this computer` and `Not signed in` / `→ cw login` under
+      `In your Codewire account`; piped, `NO_COLOR=1` (piped and PTY), and
+      `TERM=dumb` (piped and PTY, ASCII `->`) produced zero ANSI escape
+      sequences.
+  - Dev (signed in), `cw` built from `main` at `1b6dcccbf7` (includes #7150
+    `d2b77ca471`), 2026-12-06 (#4937), in a fresh scratch `HOME` via
+    `scripts/runtime/dev/with-dev-personal-walk.sh`:
+    - empty cloud (`--identity invitee`): bare `cw credentials` and
+      `cw credentials --cloud` printed the first-run two-line explanation and
+      `→ cw credentials connect` (exit 0); `list` and `profiles` showed the
+      empty-state commands under both stores (exit 0); `--cloud list --output
+      json` and `--cloud profiles --output json` returned `[]` (exit 0);
+    - populated cloud (`personal-walk` identity; every synthetic scratch
+      credential and profile deleted and default profile restored afterward):
+      `cw credentials connect` at a PTY showed the store picker with both
+      one-line descriptions (`On this computer  for local VMs on this machine`
+      and `In your Codewire account  for cloud sandboxes, and local VMs when
+      signed in`, Esc cancelled cleanly); cloud `add anthropic`, `connect
+      claude-token` (text and `--output json` with no `→` line), `generate ssh`,
+      `--profile set`, `--profile unset`, and `profiles default` printed the
+      expected `→` next-step lines; `--cloud profiles` and `--cloud profiles
+      --output json` listed profiles in text and valid JSON; bare
+      `cw credentials` showed the listing with zero ANSI escape sequences piped,
+      under `NO_COLOR=1` (piped and PTY), and under `TERM=dumb` (piped and PTY).
+  - Automated tests on `1b6dcccbf7`:
+    `cargo test -p codewire-cli-bin --test credentials_first_run` (3 passed) and
+    `cargo test -p codewire-cli first_run::tests` (6 passed).
+  - Not yet observed: macOS local VM.
 
 ## 22. `cred-host-bound-header`: add a host-bound header credential and swap it at the front door
 
