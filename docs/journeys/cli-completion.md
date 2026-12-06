@@ -11,16 +11,18 @@ completion"). The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-11-21. Written first; `complete-environments` is observed on a local
-build and, for cloud names with an API key, on Dev.
+Updated 2026-12-06. Written first; `complete-environments` is observed on a local
+build and, for cloud names with an API key, on Dev. Slice 3 (`complete-sessions`,
+`complete-account-names`, `complete-snapshots`) is wired and partially observed on
+a local build and read-only against Dev as the smoke identity (an API key).
 
 | ID | Local | Dev | Production |
 | --- | --- | --- | --- |
 | `complete-environments` | local names observed 2026-11-17; cloud names observed 2026-11-20, a local build against Dev's server | cloud names observed 2026-11-21, a build of `main` as the Dev smoke identity (an API key); a saved sign-in not yet observed | not applicable |
-| `complete-sessions` | not yet observed | not yet observed | not applicable |
-| `complete-account-names` | not yet observed | not yet observed | not applicable |
-| `complete-snapshots` | not yet observed | not yet observed | not applicable |
-| `complete-bounds` | server bounds observed 2026-11-20, and again 2026-11-21 on a build of `main`; cache, expiry and logout states by tests only | not yet observed | not applicable |
+| `complete-sessions` | signed-out empty state and wedged-socket 400 ms bound observed 2026-12-06 (built `cw` + tests); live running local VM session not yet observed | live read-only walk against running Dev environment `acceptance-continuity` (empty session list) observed 2026-12-06 in 266–312 ms; non-empty session list not yet observed | not applicable |
+| `complete-account-names` | built-in policies, signed-out empty states and cached cloud/local names observed 2026-12-06 on built `cw`; live keypress in interactive shell not yet observed | organization slug (`org set`, `attach --org`), `ORG_ID` (`network list --org`), built-in policies, empty lists and API-key silent refusal observed 2026-12-06 against Dev; saved OAuth sign-in with non-empty credentials/profiles/policies/presets/networks not yet observed | not applicable |
+| `complete-snapshots` | signed-out empty state and cached cloud snapshot observed 2026-12-06 on built `cw`; live local snapshot/checkpoint store read by unit test only | empty cloud snapshot list observed 2026-12-06 against Dev (138 ms); non-empty cloud snapshot not yet observed | not applicable |
+| `complete-bounds` | server bounds observed 2026-11-20, 2026-11-21 and 2026-12-06 (built `cw` + `completion_names` integration test); wedged local socket bound covered by unit test | API-key no-cache and silent refusal observed 2026-12-06 against Dev | not applicable |
 | `complete-install` | not yet observed | not applicable | not applicable |
 
 Production is not walked: completion reads only the signed-in user's own
@@ -137,6 +139,18 @@ or hash is ever read for completion, let alone offered.
 - **Proof:** the offered names are the environment's sessions as
   `cw sessions -o json` lists them, and the stopped environment's daemon is
   still stopped afterwards.
+- **Observed:**
+  - 2026-12-06, local build (`cw 0.1.0`) in a throwaway `HOME`: signed out with
+    no environment (`cw attach --session ''`), the engine returned empty in
+    19 ms with 0 B stderr and left no state files behind. Against Dev's server
+    as the smoke identity (`with-dev-smoke-auth.sh`, API key, no cache),
+    `cw --cloud ls acceptance-continuity --output json` returned `[]` and
+    `CW_COMPLETE=fish` for `--cloud attach|msg|logs --in|steer|interrupt
+    acceptance-continuity --session ''` returned empty in 266 to 312 ms each
+    with 0 B stderr. Short-ID formatting, command-argument redaction and the
+    400 ms wedged-socket bound are covered by `completion/sessions/tests.rs`
+    and `crates/codewire-cli-bin/tests/completion_names.rs`. Not yet observed: a live non-empty session
+    on a running local VM or cloud environment.
 
 ## `complete-account-names`: credentials, profiles, policies, networks, presets, organizations
 
@@ -149,6 +163,23 @@ or hash is ever read for completion, let alone offered.
   (`cw credentials ls`, `cw policy ls`, `cw network ls`, `cw org list`).
 - **Gotchas:** an organization's list is the signed-in user's, so walk it as
   a user with two organizations.
+- **Observed:**
+  - 2026-12-06, local build (`cw 0.1.0`) in a throwaway `HOME`: signed out,
+    `create --policy ''` and `policy check ''` offered `open`, `web` and
+    `locked` (`built-in`, 21 ms); `policy create --from ''` offered `locked`
+    alone (21 ms); `policy allow ''`, `credentials get ''`, `create --profile ''`
+    and `org set ''` offered no names (19–21 ms, 0 B stderr, no state files
+    created). Against Dev as the smoke identity (`with-dev-smoke-auth.sh`, API
+    key, throwaway `HOME`): `org set ''` and `attach --org ''` offered
+    `codewire-dev-smoke` (matching `cw org list`) in 76–99 ms across fish, zsh
+    and bash; `network list --org ''` offered its exact organization ID in
+    82 ms; `create --preset ''`, `preset info ''`, `--cloud policy allow ''`
+    and `--cloud create --network ''` returned empty in 145–268 ms (matching
+    empty Dev lists); `--cloud credentials get ''` and `--cloud create
+    --profile ''` silently swallowed API-key endpoint refusals in 79–100 ms
+    with 0 B stderr; no `completion` cache path was created. Not yet observed:
+    a saved OAuth sign-in with non-empty cloud credentials, profiles, policies,
+    presets, networks, or two organizations.
 
 ## `complete-snapshots`: `cw create --snapshot <TAB>`
 
@@ -158,6 +189,17 @@ or hash is ever read for completion, let alone offered.
   checkpoint on a local VM.
 - **Proof:** the offered names equal the list commands' names for the same
   placement.
+- **Observed:**
+  - 2026-12-06, local build (`cw 0.1.0`) in a throwaway `HOME`: signed out,
+    `create --snapshot ''` and `create --checkpoint ''` returned empty in
+    19–20 ms with 0 B stderr and no state files created; against Dev as the
+    smoke identity, `--cloud create --snapshot ''` returned empty in 138 ms
+    (matching `cw --cloud snapshot ls --output json` = `[]`) with 0 B stderr.
+    Cached cloud snapshot completion is verified on the built binary by
+    `crates/codewire-cli-bin/tests/completion_names.rs` and local `snapshots.db` read-only indexing by
+    `snapshot_store::tests::read_snapshot_index_separates_ready_snapshots_and_checkpoints`.
+    Not yet observed: a live non-empty local or cloud snapshot or local VM
+    checkpoint on a built `cw`.
 
 ## `complete-bounds`: completion never hangs, prompts or prints
 

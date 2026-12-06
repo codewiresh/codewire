@@ -313,3 +313,128 @@ fn a_cache_file_or_list_past_its_bound_is_ignored_or_cut() {
         "nothing"
     );
 }
+
+#[test]
+fn credentials_format_shared_names_with_provider_and_drop_hostile_values() {
+    let entries = vec![
+        ("anthropic".to_owned(), "work".to_owned()),
+        ("openai".to_owned(), "work".to_owned()),
+        ("github".to_owned(), "personal".to_owned()),
+        ("openai".to_owned(), "bad;touch pwned".to_owned()),
+        ("evil;id".to_owned(), "shared".to_owned()),
+        ("anthropic".to_owned(), "shared".to_owned()),
+    ];
+    let formatted = format_credential_names(entries);
+    assert_eq!(
+        formatted,
+        vec![
+            "anthropic/work".to_owned(),
+            "openai/work".to_owned(),
+            "personal".to_owned(),
+            "anthropic/shared".to_owned(),
+        ]
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let who = owner("https://codewire.example", "acme");
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Credentials,
+        &[
+            "anthropic/work".to_owned(),
+            "personal".to_owned(),
+            "anthropic/bad name".to_owned(),
+            "unknownprovider/work".to_owned(),
+            "/etc/passwd".to_owned(),
+        ],
+        at(1_000),
+    );
+    assert_eq!(
+        names_of(read_in(
+            directory.path(),
+            &who,
+            Kind::Credentials,
+            at(1_005)
+        )),
+        ("fresh", strings(&["anthropic/work", "personal"]))
+    );
+}
+
+#[test]
+fn multiple_families_share_one_cache_file_for_the_same_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let who = owner("https://codewire.example", "acme");
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Profiles,
+        &strings(&["dev"]),
+        at(1_000),
+    );
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Policies,
+        &strings(&["strict"]),
+        at(1_000),
+    );
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Presets,
+        &strings(&["rust-dev"]),
+        at(1_000),
+    );
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Networks,
+        &strings(&["corp"]),
+        at(1_000),
+    );
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Snapshots,
+        &strings(&["base"]),
+        at(1_000),
+    );
+    write_in(
+        directory.path(),
+        &who,
+        Kind::Organizations,
+        &strings(&["acme"]),
+        at(1_000),
+    );
+
+    assert_eq!(
+        names_of(read_in(directory.path(), &who, Kind::Profiles, at(1_005))),
+        ("fresh", strings(&["dev"]))
+    );
+    assert_eq!(
+        names_of(read_in(directory.path(), &who, Kind::Policies, at(1_005))),
+        ("fresh", strings(&["strict"]))
+    );
+    assert_eq!(
+        names_of(read_in(directory.path(), &who, Kind::Presets, at(1_005))),
+        ("fresh", strings(&["rust-dev"]))
+    );
+    assert_eq!(
+        names_of(read_in(directory.path(), &who, Kind::Networks, at(1_005))),
+        ("fresh", strings(&["corp"]))
+    );
+    assert_eq!(
+        names_of(read_in(directory.path(), &who, Kind::Snapshots, at(1_005))),
+        ("fresh", strings(&["base"]))
+    );
+    assert_eq!(
+        names_of(read_in(
+            directory.path(),
+            &who,
+            Kind::Organizations,
+            at(1_005)
+        )),
+        ("fresh", strings(&["acme"]))
+    );
+}

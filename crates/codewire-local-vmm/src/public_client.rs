@@ -165,6 +165,22 @@ impl NativePublicSessionClient {
         })
     }
 
+    /// Connect to an already-running supervisor for `target`, without ever
+    /// starting a supervisor or VM. Used by shell completion.
+    pub async fn connect_running(
+        config: &NativeRuntimeConfig,
+        target: &str,
+    ) -> Result<Self, NativePublicClientError> {
+        let supervisor = NativeSupervisorClient::connect_runtime(config).await?;
+        let target = connect_target_with(supervisor, target).await?;
+        Ok(Self {
+            _supervisor_peer: target.peer_pin,
+            inner: PublicEnvironmentSessionClient::new(target.transport, target.client_config),
+            org_id: target.org_id,
+            environment_id: target.environment_id,
+        })
+    }
+
     pub async fn launch(
         &self,
         mut request: LaunchSessionRequest,
@@ -610,6 +626,13 @@ async fn connect_target(
     target: &str,
 ) -> Result<ConnectedTarget, NativePublicClientError> {
     let supervisor = NativeSupervisorClient::connect_or_start(config).await?;
+    connect_target_with(supervisor, target).await
+}
+
+async fn connect_target_with(
+    supervisor: NativeSupervisorClient,
+    target: &str,
+) -> Result<ConnectedTarget, NativePublicClientError> {
     let authority: http::Uri = LOCAL_AUTHORITY
         .parse()
         .map_err(|_| NativePublicClientError::Configuration)?;

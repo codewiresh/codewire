@@ -235,3 +235,173 @@ fn a_private_role_is_never_a_completion_request() {
     assert!(!is_private_role(std::ffi::OsStr::new("--")));
     assert!(!is_private_role(std::ffi::OsStr::new("attach")));
 }
+
+fn find_arg<'a>(tree: &'a Command, path: &[&str], arg_id: &str) -> &'a Arg {
+    let mut command = tree;
+    for segment in path {
+        command = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == *segment)
+            .unwrap_or_else(|| panic!("subcommand {segment} not found in {path:?}"));
+    }
+    command
+        .get_arguments()
+        .find(|arg| arg.get_id().as_str() == arg_id)
+        .unwrap_or_else(|| panic!("argument {arg_id} not found in {path:?}"))
+}
+
+#[test]
+fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
+    let tree = command_with_completers();
+    let must_complete: &[(&[&str], &str)] = &[
+        // Sessions
+        (&["attach"], "session"),
+        (&["msg"], "session"),
+        (&["logs"], "session"),
+        (&["steer"], "session"),
+        (&["interrupt"], "session"),
+        (&["stop"], "session"),
+        (&["restart"], "session"),
+        (&["send"], "session"),
+        (&["wait"], "session"),
+        (&["inbox"], "session"),
+        (&["run"], "parent"),
+        // Credentials & profiles
+        (&["credentials"], "profile"),
+        (&["credentials", "get"], "credential"),
+        (&["credentials", "rename"], "credential"),
+        (&["credentials", "rotate"], "credential"),
+        (&["credentials", "revoke"], "credential"),
+        (&["credentials", "delete"], "credential"),
+        (&["credentials", "set"], "credential"),
+        (&["credentials", "unset"], "credential"),
+        (&["credentials", "profiles", "default"], "profile"),
+        (&["create"], "profile"),
+        (&["update"], "profile"),
+        (&["init"], "profile"),
+        // Network policies
+        (&["create"], "policy"),
+        (&["update"], "policy"),
+        (&["policy", "create"], "from"),
+        (&["policy", "allow"], "name"),
+        (&["policy", "rm"], "name"),
+        (&["policy", "check"], "name"),
+        (&["policy", "delete"], "name"),
+        // Mesh networks & nodes
+        (&["create"], "network"),
+        (&["network", "use"], "name"),
+        (&["network", "delete"], "name"),
+        (&["network", "nodes"], "network"),
+        (&["network", "invite"], "network"),
+        (&["network", "revoke"], "network"),
+        (&["network", "revoke"], "node_name"),
+        (&["network", "connect"], "node"),
+        (&["network", "enroll", "create"], "network"),
+        // Presets
+        (&["create"], "preset_slug"),
+        (&["init"], "preset_slug"),
+        (&["preset", "info"], "selector"),
+        // Snapshots & VM checkpoints
+        (&["create"], "snapshot"),
+        (&["snapshot", "inspect"], "snapshot"),
+        (&["snapshot", "rm"], "snapshot"),
+        (&["create"], "checkpoint"),
+        (&["checkpoint", "inspect"], "checkpoint"),
+        (&["checkpoint", "restore"], "checkpoint"),
+        (&["checkpoint", "rm"], "checkpoint"),
+        // Organizations
+        (&["login"], "org"),
+        (&["setup"], "org"),
+        (&["run"], "org"),
+        (&["attach"], "org"),
+        (&["cost"], "org"),
+        (&["org", "set"], "id_or_slug"),
+        (&["org", "delete"], "id_or_slug"),
+        (&["org", "leave"], "org"),
+        (&["org", "members"], "org"),
+        (&["org", "invite"], "org"),
+        (&["org", "member", "rm"], "org"),
+        (&["network", "list"], "org"),
+        (&["network", "create"], "org"),
+        (&["network", "delete"], "org"),
+        (&["network", "nodes"], "org"),
+    ];
+
+    for (path, arg_id) in must_complete {
+        let arg = find_arg(&tree, path, arg_id);
+        assert!(
+            arg.get::<ArgValueCompleter>().is_some(),
+            "{path:?} {arg_id} must have a dynamic completer"
+        );
+    }
+
+    // Names being newly chosen or non-name flags must NOT get a completer.
+    let must_not_complete: &[(&[&str], &str)] = &[
+        (&["run"], "name"),
+        (&["policy", "create"], "name"),
+        (&["network", "create"], "name"),
+        (&["preset", "create"], "slug"),
+        (&["org", "create"], "name"),
+        (&["org", "accept"], "org"),
+        (&["snapshot", "create"], "name"),
+        (&["checkpoint", "create"], "name"),
+        (&["credentials", "add"], "name"),
+        (&["credentials", "add"], "preset"),
+        (&["credentials", "rename"], "name"),
+        (&["attach"], "retired_session"),
+    ];
+
+    for (path, arg_id) in must_not_complete {
+        let arg = find_arg(&tree, path, arg_id);
+        assert!(
+            arg.get::<ArgValueCompleter>().is_none(),
+            "{path:?} {arg_id} must NOT have a dynamic completer"
+        );
+    }
+}
+
+#[test]
+fn every_visible_name_argument_in_command_tree_is_accounted_for() {
+    let tree = command_with_completers();
+    let mut missing = Vec::new();
+    fn visit(path: &[&str], command: &Command, missing: &mut Vec<String>) {
+        if path.first().is_some_and(|name| name.starts_with("__")) {
+            return;
+        }
+        for arg in command.get_arguments() {
+            if arg.is_hide_set() {
+                continue;
+            }
+            let values = arg.get_value_names().unwrap_or_default();
+            let wants_completer = values.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "ENV"
+                        | "SESSION"
+                        | "CREDENTIAL"
+                        | "PROFILE"
+                        | "POLICY"
+                        | "NETWORK"
+                        | "SNAPSHOT"
+                        | "CHECKPOINT"
+                        | "ORG_ID"
+                )
+            });
+            let id = arg.get_id().as_str();
+            let is_new_session_name = path == ["run"] && id == "name";
+            if wants_completer && !is_new_session_name && arg.get::<ArgValueCompleter>().is_none() {
+                missing.push(format!("{} {id}", path.join(" ")));
+            }
+        }
+        for sub in command.get_subcommands() {
+            let mut child = path.to_vec();
+            child.push(sub.get_name());
+            visit(&child, sub, missing);
+        }
+    }
+    visit(&[], &tree, &mut missing);
+    assert!(
+        missing.is_empty(),
+        "visible name arguments missing a completer: {missing:?}"
+    );
+}

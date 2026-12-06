@@ -53,7 +53,7 @@ pub(crate) fn environments(current: &OsStr) -> Vec<CompletionCandidate> {
         offer(local_names(), "local");
     }
     if !said("--local") {
-        offer(super::cloud::environment_names(), "cloud");
+        offer(super::cloud::environment_names(&words), "cloud");
     }
     candidates
 }

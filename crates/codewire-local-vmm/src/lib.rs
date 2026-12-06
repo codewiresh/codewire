@@ -408,6 +408,8 @@ pub use runner::{
     RunnerError, RunningVm,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use snapshot_store::{LocalSnapshotIndex, SnapshotIndexError, read_snapshot_index};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use state::{StateDiskIdentity, VmPaths};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use supervisor_metadata::valid_environment_name;

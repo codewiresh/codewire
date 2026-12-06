@@ -29,6 +29,8 @@ mod credential_rotate;
 mod default_profile;
 mod error;
 mod material;
+mod name_index;
+pub use name_index::{IndexedCredential, LocalCredentialNameIndex, read_name_index};
 #[cfg(test)]
 mod test_store;
 use material::MaterialStore;

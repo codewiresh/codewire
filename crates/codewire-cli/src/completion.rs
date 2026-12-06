@@ -65,25 +65,80 @@ fn end_the_answer_after(bound: Duration) {
 /// argument that takes a name. Only a completion request builds this, so an
 /// ordinary run pays nothing for it.
 pub(crate) fn command_with_completers() -> Command {
-    with_completers(crate::cli_command())
+    with_completers(&[], crate::cli_command())
 }
 
-fn with_completers(command: Command) -> Command {
-    command
-        .mut_args(|argument| match completer_for(&argument) {
-            Some(completer) => argument.add(completer),
-            None => argument,
-        })
-        .mut_subcommands(with_completers)
+fn with_completers(path: &[&str], command: Command) -> Command {
+    let command = command.mut_args(|argument| match completer_for(path, &argument) {
+        Some(completer) => argument.add(completer),
+        None => argument,
+    });
+    command.mut_subcommands(|subcommand| {
+        let name = subcommand.get_name().to_owned();
+        let mut child_path = path.to_vec();
+        child_path.push(&name);
+        with_completers(&child_path, subcommand)
+    })
 }
 
-/// The names an argument takes, by the value name or argument ID its help
-/// already gives it (`ENV` in every command).
-fn completer_for(argument: &Arg) -> Option<ArgValueCompleter> {
+/// The names an argument takes, by command path, value name, or argument ID.
+fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
+    if path.first().is_some_and(|name| name.starts_with("__")) || argument.is_hide_set() {
+        return None;
+    }
+    let id = argument.get_id().as_str();
     let value_names = argument.get_value_names().unwrap_or_default();
     let named = |wanted: &str| value_names.iter().any(|name| name.as_str() == wanted);
-    if named("ENV") || matches!(argument.get_id().as_str(), "environment" | "in_environment") {
+
+    if named("ENV") || matches!(id, "environment" | "in_environment") {
         return Some(ArgValueCompleter::new(environments));
+    }
+    if id == "session" || (path == ["run"] && id == "parent") {
+        return Some(ArgValueCompleter::new(sessions::sessions));
+    }
+    if named("CREDENTIAL") {
+        return Some(ArgValueCompleter::new(account_names::credentials));
+    }
+    if named("PROFILE") || id == "profile" {
+        return Some(ArgValueCompleter::new(account_names::profiles));
+    }
+    if path == ["policy", "create"] && id == "from" {
+        return Some(ArgValueCompleter::new(account_names::policies_from));
+    }
+    if matches!(path, ["policy", "allow" | "rm" | "delete"]) && id == "name" {
+        return Some(ArgValueCompleter::new(account_names::policies_stored));
+    }
+    if (path == ["policy", "check"] && id == "name") || named("POLICY") || id == "policy" {
+        return Some(ArgValueCompleter::new(account_names::policies_select));
+    }
+    if named("NETWORK")
+        || id == "network"
+        || (matches!(path, ["network", "use" | "delete"]) && id == "name")
+    {
+        return Some(ArgValueCompleter::new(account_names::networks));
+    }
+    if matches!(path, ["network", "revoke" | "connect"]) && matches!(id, "node_name" | "node") {
+        return Some(ArgValueCompleter::new(account_names::network_nodes));
+    }
+    if id == "preset_slug" || (path == ["preset", "info"] && id == "selector") {
+        return Some(ArgValueCompleter::new(account_names::presets));
+    }
+    if named("SNAPSHOT") || (matches!(path, ["snapshot", "inspect" | "rm"]) && id == "snapshot") {
+        return Some(ArgValueCompleter::new(account_names::snapshots));
+    }
+    if named("CHECKPOINT")
+        || (matches!(path, ["checkpoint", "inspect" | "restore" | "rm"]) && id == "checkpoint")
+    {
+        return Some(ArgValueCompleter::new(account_names::checkpoints));
+    }
+    if named("ORG_ID") {
+        return Some(ArgValueCompleter::new(account_names::organization_ids));
+    }
+    if (id == "org" && path != ["org", "accept"])
+        || (matches!(path, ["org", "set" | "delete" | "leave"])
+            && matches!(id, "id_or_slug" | "org"))
+    {
+        return Some(ArgValueCompleter::new(account_names::organization_slugs));
     }
     None
 }
@@ -186,11 +241,13 @@ fn words_before_cursor_of(
     words.into_iter().take(index).skip(1).collect()
 }
 
+mod account_names;
 mod cache;
 pub(crate) use cache::remove as forget_cached_names;
 mod cloud;
 mod environments;
 pub(crate) use environments::environments;
+mod sessions;
 
 #[cfg(test)]
 mod tests;

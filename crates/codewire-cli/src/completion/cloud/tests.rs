@@ -104,14 +104,25 @@ fn no_env() -> MapEnv {
     MapEnv::default()
 }
 
+fn no_overrides() -> Overrides<'static> {
+    Overrides::default()
+}
+
 #[test]
 fn signed_out_offers_nothing_and_asks_nobody() {
     let home = Home::signed_out();
     let asked = Cell::new(false);
-    let names = names_in(&home.paths, &no_env(), at(NOW), |_| {
-        asked.set(true);
-        None
-    });
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &no_env(),
+        at(NOW),
+        |_| {
+            asked.set(true);
+            None
+        },
+    );
     assert!(names.is_empty());
     assert!(!asked.get());
 }
@@ -121,10 +132,17 @@ fn a_fresh_cache_is_offered_without_asking_the_cloud() {
     let home = Home::signed_in(NOW + 600, "acme");
     home.keep("acme", &["app", "db"], NOW - 10);
     let asked = Cell::new(false);
-    let names = names_in(&home.paths, &no_env(), at(NOW), |_| {
-        asked.set(true);
-        None
-    });
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &no_env(),
+        at(NOW),
+        |_| {
+            asked.set(true);
+            None
+        },
+    );
     assert_eq!(names, ["app", "db"]);
     assert!(!asked.get());
 }
@@ -132,7 +150,14 @@ fn a_fresh_cache_is_offered_without_asking_the_cloud() {
 #[test]
 fn an_answer_from_the_cloud_is_offered_and_cached() {
     let home = Home::signed_in(NOW + 600, "acme");
-    let names = names_in(&home.paths, &no_env(), at(NOW), answers(&["web"]));
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &no_env(),
+        at(NOW),
+        answers(&["web"]),
+    );
     assert_eq!(names, ["web"]);
 
     let kept = cache::read_in(
@@ -147,16 +172,43 @@ fn an_answer_from_the_cloud_is_offered_and_cached() {
 #[test]
 fn a_cloud_that_does_not_answer_leaves_the_stale_names_and_none_when_there_are_none() {
     let home = Home::signed_in(NOW + 600, "acme");
-    assert!(names_in(&home.paths, &no_env(), at(NOW), is_silent).is_empty());
+    assert!(
+        names_in(
+            Kind::Environments,
+            no_overrides(),
+            &home.paths,
+            &no_env(),
+            at(NOW),
+            is_silent
+        )
+        .is_empty()
+    );
 
     home.keep("acme", &["app"], NOW - 600);
     assert_eq!(
-        names_in(&home.paths, &no_env(), at(NOW), is_silent),
+        names_in(
+            Kind::Environments,
+            no_overrides(),
+            &home.paths,
+            &no_env(),
+            at(NOW),
+            is_silent
+        ),
         ["app"]
     );
 
     home.keep("acme", &["app"], NOW - 4_000);
-    assert!(names_in(&home.paths, &no_env(), at(NOW), is_silent).is_empty());
+    assert!(
+        names_in(
+            Kind::Environments,
+            no_overrides(),
+            &home.paths,
+            &no_env(),
+            at(NOW),
+            is_silent
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -169,10 +221,17 @@ fn an_expired_token_asks_nobody_and_never_refreshes() {
     .unwrap();
     let asked = Cell::new(false);
 
-    let names = names_in(&home.paths, &no_env(), at(NOW), |_| {
-        asked.set(true);
-        None
-    });
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &no_env(),
+        at(NOW),
+        |_| {
+            asked.set(true);
+            None
+        },
+    );
 
     assert_eq!(names, ["app"]);
     assert!(!asked.get());
@@ -187,7 +246,17 @@ fn an_expired_token_asks_nobody_and_never_refreshes() {
 fn another_organization_never_sees_the_cached_names() {
     let home = Home::signed_in(NOW + 600, "globex");
     home.keep("acme", &["app"], NOW - 10);
-    assert!(names_in(&home.paths, &no_env(), at(NOW), is_silent).is_empty());
+    assert!(
+        names_in(
+            Kind::Environments,
+            no_overrides(),
+            &home.paths,
+            &no_env(),
+            at(NOW),
+            is_silent
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -196,7 +265,14 @@ fn an_api_key_reads_and_writes_no_cache() {
     home.keep("acme", &["cached"], NOW - 10);
     let env = MapEnv::new([("CODEWIRE_API_KEY", "synthetic-key")]);
 
-    let names = names_in(&home.paths, &env, at(NOW), answers(&["live"]));
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &env,
+        at(NOW),
+        answers(&["live"]),
+    );
 
     assert_eq!(names, ["live"]);
     let kept = cache::read_in(
@@ -215,6 +291,8 @@ fn an_api_key_reads_and_writes_no_cache() {
 fn hostile_names_from_the_cloud_are_dropped_and_no_account_means_no_cache() {
     let home = Home::signed_in(NOW + 600, "acme");
     let names = names_in(
+        Kind::Environments,
+        no_overrides(),
         &home.paths,
         &no_env(),
         at(NOW),
@@ -231,15 +309,60 @@ fn hostile_names_from_the_cloud_are_dropped_and_no_account_means_no_cache() {
 
     let nobody = Home::signed_in(NOW + 600, "acme");
     std::fs::remove_file(nobody.paths.platform_config_dir.join("account.json")).unwrap();
-    let names = names_in(&nobody.paths, &no_env(), at(NOW), answers(&["app", "a b"]));
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &nobody.paths,
+        &no_env(),
+        at(NOW),
+        answers(&["app", "a b"]),
+    );
     assert_eq!(names, ["app"]);
     assert!(!nobody.cache().exists(), "no user id, no cache");
 
     let env = MapEnv::new([("CODEWIRE_API_KEY", "synthetic-key")]);
-    let names = names_in(&home.paths, &env, at(NOW), answers(&["live", "x$(y)"]));
+    let names = names_in(
+        Kind::Environments,
+        no_overrides(),
+        &home.paths,
+        &env,
+        at(NOW),
+        answers(&["live", "x$(y)"]),
+    );
     assert_eq!(
         names,
         ["live"],
         "a sign-in that keeps no cache is filtered too"
+    );
+}
+
+#[test]
+fn org_flag_override_isolates_cache_for_account_name_families() {
+    let home = Home::signed_in(NOW + 600, "acme");
+    let profiles = names_in(
+        Kind::Profiles,
+        no_overrides(),
+        &home.paths,
+        &no_env(),
+        at(NOW),
+        answers(&["work"]),
+    );
+    assert_eq!(profiles, ["work"]);
+
+    let other_org = Overrides {
+        server: None,
+        org: Some("globex"),
+    };
+    assert!(
+        names_in(
+            Kind::Profiles,
+            other_org,
+            &home.paths,
+            &no_env(),
+            at(NOW + 1),
+            is_silent,
+        )
+        .is_empty(),
+        "an --org override must never read another organization's cached names"
     );
 }

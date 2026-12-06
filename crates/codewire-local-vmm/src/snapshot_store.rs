@@ -423,6 +423,88 @@ impl SnapshotStore {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSnapshotIndex {
+    pub snapshots: Vec<String>,
+    pub checkpoints: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotIndexError {
+    #[error("the snapshot database is not one this cw can read")]
+    InvalidDatabase,
+    #[error("the snapshot database changed identity while opening")]
+    DatabaseIdentityChanged,
+    #[error("could not read the snapshot database path")]
+    Path,
+    #[error(transparent)]
+    Database(#[from] rusqlite::Error),
+}
+
+/// Ready local disk snapshot and VM checkpoint names under `root`, read
+/// without starting or asking a supervisor (`SQLITE_OPEN_READ_ONLY`,
+/// `query_only = true`, zero busy wait). `None` when the root has no
+/// snapshot database yet.
+pub fn read_snapshot_index(root: &Path) -> Result<Option<LocalSnapshotIndex>, SnapshotIndexError> {
+    let root = match PrivateRoot::open(root) {
+        Ok(root) => root,
+        Err(error) if not_found(&error) => return Ok(None),
+        Err(_) => return Err(SnapshotIndexError::Path),
+    };
+    let relative = Path::new(DATABASE_FILE);
+    let opened = match root.open_regular(relative, false, None, false, Some(0o600)) {
+        Ok(opened) => opened,
+        Err(error) if not_found(&error) => return Ok(None),
+        Err(_) => return Err(SnapshotIndexError::Path),
+    };
+    let identity = opened.identity().clone();
+    drop(opened);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = Connection::open_with_flags(root.path().join(relative), flags)?;
+    connection.busy_timeout(std::time::Duration::ZERO)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    connection.pragma_update(None, "query_only", true)?;
+    connection.pragma_update(None, "trusted_schema", false)?;
+    validate_schema(&connection).map_err(|_| SnapshotIndexError::InvalidDatabase)?;
+
+    let mut index = LocalSnapshotIndex::default();
+    let mut statement = connection.prepare(
+        "SELECT snapshots.name, checkpoints.id IS NOT NULL
+         FROM snapshots LEFT JOIN checkpoints ON checkpoints.id = snapshots.id
+         WHERE snapshots.state = 'ready'
+         ORDER BY snapshots.name",
+    )?;
+    struct IndexedRow {
+        name: String,
+        is_checkpoint: bool,
+    }
+    let rows = statement
+        .query_map([], |row| {
+            Ok(IndexedRow {
+                name: row.get(0)?,
+                is_checkpoint: row.get(1)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in rows {
+        if !valid_environment_name(&row.name) {
+            continue;
+        }
+        if row.is_checkpoint {
+            index.checkpoints.push(row.name);
+        } else {
+            index.snapshots.push(row.name);
+        }
+    }
+    let reopened = root
+        .open_regular(relative, false, None, false, Some(0o600))
+        .map_err(|_| SnapshotIndexError::Path)?;
+    if reopened.identity() != &identity {
+        return Err(SnapshotIndexError::DatabaseIdentityChanged);
+    }
+    Ok(Some(index))
+}
+
 fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -745,5 +827,31 @@ mod tests {
             SnapshotStore::open(&root).unwrap().list().unwrap(),
             vec![snapshot]
         );
+    }
+
+    #[test]
+    fn read_snapshot_index_separates_ready_snapshots_and_checkpoints() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = parent.path().join("runtime");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(read_snapshot_index(&path).unwrap(), None);
+
+        let root = PrivateRoot::open(&path).unwrap();
+        let store = SnapshotStore::open(&root).unwrap();
+        store.insert(&row("snap-a")).unwrap();
+        let mut deleting = row("snap-del");
+        deleting.state = SnapshotState::Deleting;
+        store.insert(&deleting).unwrap();
+        let mut checkpoint = row("ckpt-a");
+        checkpoint.kind = SnapshotKind::Checkpoint {
+            source_environment_id: Uuid::new_v4(),
+        };
+        store.insert(&checkpoint).unwrap();
+        drop(store);
+
+        let index = read_snapshot_index(&path).unwrap().unwrap();
+        assert_eq!(index.snapshots, vec!["snap-a".to_owned()]);
+        assert_eq!(index.checkpoints, vec!["ckpt-a".to_owned()]);
     }
 }

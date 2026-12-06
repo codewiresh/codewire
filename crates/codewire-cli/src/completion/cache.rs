@@ -35,6 +35,62 @@ pub(super) fn offerable(names: impl IntoIterator<Item = String>) -> Vec<String> 
         .collect()
 }
 
+/// Shell-safe filter for a specific completion family. Credentials may carry a
+/// `PROVIDER/NAME` disambiguator (#4928) whose segments are each shell-safe.
+pub(super) fn offerable_for(kind: Kind, names: impl IntoIterator<Item = String>) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| valid_name_for(kind, name))
+        .take(MAX_NAMES)
+        .collect()
+}
+
+fn valid_name_for(kind: Kind, name: &str) -> bool {
+    if valid_environment_name(name) {
+        return true;
+    }
+    if kind == Kind::Credentials
+        && let Some((provider, display)) = name.split_once('/')
+    {
+        return codewire_access::is_credential_name_provider(provider)
+            && valid_environment_name(display);
+    }
+    false
+}
+
+/// Format `(provider, display_name)` rows for completion (#4928): bare `NAME`
+/// when unique across providers, or `PROVIDER/NAME` when two providers share
+/// the same name (case-insensitively). Hostile names are dropped.
+pub(super) fn format_credential_names(
+    entries: impl IntoIterator<Item = (String, String)>,
+) -> Vec<String> {
+    let entries: Vec<(String, String)> = entries.into_iter().collect();
+    let mut providers_by_name: BTreeMap<String, std::collections::BTreeSet<String>> =
+        BTreeMap::new();
+    for (provider, display_name) in &entries {
+        providers_by_name
+            .entry(display_name.to_ascii_lowercase())
+            .or_default()
+            .insert(provider.to_ascii_lowercase());
+    }
+    let mut formatted = Vec::with_capacity(entries.len());
+    for (provider, display_name) in entries {
+        let shared = providers_by_name
+            .get(&display_name.to_ascii_lowercase())
+            .is_some_and(|providers| providers.len() > 1);
+        let candidate = if shared {
+            format!("{provider}/{display_name}")
+        } else {
+            display_name
+        };
+        if valid_name_for(Kind::Credentials, &candidate) && !formatted.contains(&candidate) {
+            formatted.push(candidate);
+        }
+    }
+    formatted.truncate(MAX_NAMES);
+    formatted
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn valid_environment_name(name: &str) -> bool {
     codewire_local_vmm::valid_environment_name(name)
@@ -55,12 +111,26 @@ fn valid_environment_name(name: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kind {
     Environments,
+    Credentials,
+    Profiles,
+    Policies,
+    Networks,
+    Presets,
+    Snapshots,
+    Organizations,
 }
 
 impl Kind {
     fn key(self) -> &'static str {
         match self {
             Kind::Environments => "environments",
+            Kind::Credentials => "credentials",
+            Kind::Profiles => "profiles",
+            Kind::Policies => "policies",
+            Kind::Networks => "networks",
+            Kind::Presets => "presets",
+            Kind::Snapshots => "snapshots",
+            Kind::Organizations => "organizations",
         }
     }
 }
@@ -142,7 +212,7 @@ pub(super) fn read_in(directory: &Path, owner: &Owner, kind: Kind, now: SystemTi
         return Held::Nothing;
     };
     let age = Duration::from_secs(unix(now).saturating_sub(list.at_unix));
-    Held::from_age(offerable(list.names), age)
+    Held::from_age(offerable_for(kind, list.names), age)
 }
 
 /// Keeps `names` for `owner`. A file that belongs to another owner is replaced,
@@ -170,7 +240,7 @@ pub(super) fn write_in(
         kind.key().to_owned(),
         List {
             at_unix: unix(now),
-            names: offerable(names.iter().cloned()),
+            names: offerable_for(kind, names.iter().cloned()),
         },
     );
     let Ok(bytes) = serde_json::to_vec(&file) else {
