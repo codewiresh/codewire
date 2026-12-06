@@ -912,6 +912,14 @@ run_paths_case production_signature_reuse pull_request refs/pull/2007/head false
   'deploy go_consumer_interop go_support policy policy_shell release confidential_script_tests security security_js' \
   scripts/ci/images/verify-runtime-image-signatures.sh \
   scripts/ci/tests/test-verify-runtime-image-signatures.sh
+run_paths_case protected_support_signing pull_request refs/pull/5425/head false \
+  'deploy go_consumer_interop go_support policy policy_shell release confidential_script_tests security security_js' \
+  scripts/ci/images/sign-support-image-set.sh \
+  scripts/ci/tests/test-sign-support-image-set.sh \
+  scripts/ci/images/verify-support-image-signatures.sh \
+  scripts/ci/tests/test-verify-support-image-signatures.sh \
+  scripts/ci/tests/test-workspace-image-pin-verify.sh \
+  scripts/ci/trust/codewire-support-signing.pub
 run_paths_case runtime_plan_ci pull_request refs/pull/201/head false \
   'deploy go_consumer_interop go_support policy release confidential_script_tests security security_js' \
   scripts/ci/deploy/resolve-deployed-source.sh \

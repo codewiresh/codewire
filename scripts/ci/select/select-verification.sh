@@ -2765,6 +2765,8 @@ if [ "$event_selected" = false ]; then
       scripts/ci/images/pipeline-identity.sh|\
       scripts/ci/images/sign-runtime-image-set.sh|\
       scripts/ci/tests/test-sign-runtime-image-set.sh|\
+      scripts/ci/images/sign-support-image-set.sh|\
+      scripts/ci/tests/test-sign-support-image-set.sh|\
       scripts/ci/images/egress-image-tag.sh|\
       scripts/ci/images/pod-runtime-image-tag.sh|\
       scripts/ci/images/kvm-device-plugin-image-tag.sh|\
@@ -2772,7 +2774,10 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-egress-image-tag.sh|\
       scripts/ci/images/verify-runtime-image-signatures.sh|\
       scripts/ci/tests/test-verify-runtime-image-signatures.sh|\
-      scripts/ci/trust/codewire-runtime-signing.pub)
+      scripts/ci/images/verify-support-image-signatures.sh|\
+      scripts/ci/tests/test-verify-support-image-signatures.sh|\
+      scripts/ci/trust/codewire-runtime-signing.pub|\
+      scripts/ci/trust/codewire-support-signing.pub)
         select_token deploy
         select_token policy
         select_token release
@@ -2916,6 +2921,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-support-images-workflow.sh|\
       scripts/ci/images/propose-workspace-image-pin.sh|\
       scripts/ci/tests/test-propose-workspace-image-pin.sh|\
+      scripts/ci/tests/test-workspace-image-pin-verify.sh|\
       scripts/ci/images/propose-egress-image-pin.sh|\
       scripts/ci/images/egress-image-pin.py|\
       scripts/ci/tests/test-propose-egress-image-pin.sh|\

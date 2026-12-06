@@ -27,6 +27,10 @@ Commands:
   render --digest D --source-sha S --platforms P,...
                                    rewrite the pin for a published image
   check [--commit REV] [--release] canonical form, platforms and freshness
+  verify-signature --commit REV --digest D --public-key PATH [--public]
+                   [--expected-source-sha S] [--match-inputs-of REV]
+                                   require a valid main-CI support signature
+                                   naming an ancestor commit of REV
 """
 
 from __future__ import annotations
@@ -67,6 +71,8 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
+REGISTRY_RE = re.compile(r"^[A-Za-z0-9.-]+(?::[0-9]+)?$")
+VERIFIER_REL = Path("scripts/ci/images/verify-support-image-signatures.sh")
 
 
 class PinError(Exception):
@@ -289,6 +295,86 @@ def freshness(root: Path, pin: dict, commit: str) -> str | None:
             "after merge and proposes the new pin")
 
 
+def run_bounded(command: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PinError(f"command timed out after {int(timeout)} s: {command[0]}") from None
+
+
+def resolve_commit(root: Path, rev: str) -> str:
+    result = run_bounded(["git", "-C", str(root), "rev-parse", "--verify", f"{rev}^{{commit}}"], 60)
+    require(result.returncode == 0, f"unknown commit {rev!r}: {result.stderr.strip()}")
+    sha = result.stdout.strip()
+    require(bool(SHA_RE.match(sha)), f"unexpected commit object ID {sha!r}")
+    return sha
+
+
+def is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
+    result = run_bounded(["git", "-C", str(root), "merge-base", "--is-ancestor", ancestor, descendant], 60)
+    return result.returncode == 0
+
+
+def verify_signature(
+    root: Path,
+    commit: str,
+    digest: str,
+    public_key: Path,
+    *,
+    public: bool = False,
+    registry: str = "",
+    expected_source_sha: str | None = None,
+    match_inputs_of: str | None = None,
+) -> str:
+    """Require a valid main-CI-verified support signature on `digest` naming an ancestor of `commit`."""
+    base_sha = resolve_commit(root, commit)
+    require(bool(DIGEST_RE.match(digest)), f"not a sha256 digest: {digest!r}")
+    require(public_key.is_file() and not public_key.is_symlink(),
+            f"support signing public key is missing or a symbolic link: {public_key}")
+    verifier = root / VERIFIER_REL
+    require(verifier.is_file() and not verifier.is_symlink(),
+            f"support signature verifier is missing or a symbolic link: {verifier}")
+    if expected_source_sha is not None:
+        require(bool(SHA_RE.match(expected_source_sha)),
+                f"--expected-source-sha must be a full object ID: {expected_source_sha!r}")
+    expected_inputs = None
+    if match_inputs_of is not None:
+        expected_inputs = inputs_sha256(root, resolve_commit(root, match_inputs_of))
+    if public:
+        reference = f"{PUBLIC_REPOSITORY}@{digest}"
+    else:
+        require(bool(REGISTRY_RE.match(registry)), f"not a registry host: {registry!r}")
+        reference = f"{registry}/codewire/workspace@{digest}"
+    timeout_raw = os.environ.get("CODEWIRE_SUPPORT_SIGNATURE_VERIFY_TIMEOUT", "600")
+    try:
+        timeout = float(timeout_raw)
+    except ValueError:
+        raise PinError(f"invalid verifier timeout: {timeout_raw!r}") from None
+    require(timeout > 0, "verifier timeout must be positive")
+    completed = run_bounded([str(verifier), "--workspace", reference, str(public_key)], timeout)
+    if completed.returncode != 0:
+        raise PinError(f"{reference} is missing or has no valid main-CI-verified support signature: "
+                       f"{completed.stderr.strip()[-400:]}")
+    for source in completed.stdout.split():
+        if not SHA_RE.match(source):
+            continue
+        if expected_source_sha is not None and source != expected_source_sha:
+            continue
+        if not is_ancestor(root, source, base_sha):
+            continue
+        if expected_inputs is not None and inputs_sha256(root, source) != expected_inputs:
+            continue
+        return source
+    if expected_source_sha is not None:
+        raise PinError(f"no main-CI-verified support signature of {reference} names expected source "
+                       f"{expected_source_sha} contained in {base_sha}")
+    if expected_inputs is not None:
+        raise PinError(f"no main-CI-verified support signature of {reference} names a source in "
+                       f"{base_sha} with matching workspace inputs")
+    raise PinError(f"no main-CI-verified support signature of {reference} names a source that "
+                   f"{base_sha} contains")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=os.environ.get("CODEWIRE_WORKSPACE_PIN_ROOT", str(ROOT)))
@@ -307,6 +393,15 @@ def main(argv: list[str] | None = None) -> int:
     check_parser = commands.add_parser("check")
     check_parser.add_argument("--commit")
     check_parser.add_argument("--release", action="store_true")
+    verify_parser = commands.add_parser("verify-signature")
+    verify_parser.add_argument("--commit", required=True)
+    verify_parser.add_argument("--digest", required=True)
+    verify_parser.add_argument("--public-key", required=True)
+    verify_parser.add_argument("--public", action="store_true",
+                               help="verify the public GHCR mirror digest anonymously")
+    verify_parser.add_argument("--registry", default="")
+    verify_parser.add_argument("--expected-source-sha")
+    verify_parser.add_argument("--match-inputs-of")
     args = parser.parse_args(argv)
     root = Path(args.root)
     try:
@@ -367,6 +462,19 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             else:
                 print(f"::warning::workspace image pin: {stale}")
+        elif args.command == "verify-signature":
+            registry = args.registry or os.environ.get("CODEWIRE_IMAGE_REGISTRY", "")
+            accepted = verify_signature(
+                root,
+                args.commit,
+                args.digest,
+                Path(args.public_key),
+                public=args.public,
+                registry=registry,
+                expected_source_sha=args.expected_source_sha,
+                match_inputs_of=args.match_inputs_of,
+            )
+            print(f"workspace image pin: {args.digest} carries a main-CI-verified support signature from {accepted}")
     except PinError as error:
         print(f"workspace image pin: {error}", file=sys.stderr)
         return 1
