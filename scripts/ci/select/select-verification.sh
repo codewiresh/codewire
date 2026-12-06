@@ -2420,6 +2420,8 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-smoke-dev-transport-matrix.sh|\
       scripts/runtime/dev/ensure-continuity-sandbox.sh|\
       scripts/runtime/tests/test-ensure-continuity-sandbox.sh|\
+      scripts/runtime/dev/check-pod-continuity.sh|\
+      scripts/runtime/tests/test-check-pod-continuity.sh|\
       scripts/runtime/dev/prove-dev-workspace-binding.sh|\
       scripts/runtime/tests/test-workspace-binding-proof.sh|\
       scripts/runtime/dev/prove-dev-warm-pools.sh|\

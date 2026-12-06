@@ -676,9 +676,33 @@ jq -e --argjson since "$source_time" "$jq_epoch"'
 logged_replaced() { # LOG
   grep -Eq "${continuity_line}replaced( |\$)" "$1"
 }
+# check_prior_acceptance_attempts VIEW PREFIX: when the acceptance job ran
+# more than once, an earlier attempt may have logged a replaced Pod before a
+# rerun on the already-replaced Pod passed (#6095). Read every prior attempt
+# and fail closed if any log is unreadable or logged replaced.
+check_prior_acceptance_attempts() {
+  local view="$1" prefix="$2" job attempt prior prior_log
+  read -r job attempt < <(jq -r --arg name "$acceptance_job" '
+      [.jobs[] | select(.name == $name)] | select(length == 1) | .[0] | "\(.id) \(.attempt)"
+    ' "$view") || fallback 'dev-acceptance-runs-unavailable'
+  [[ "$job" =~ ^[1-9][0-9]*$ && "$attempt" =~ ^[1-9][0-9]*$ ]] \
+    || fallback 'dev-acceptance-runs-unavailable'
+  if (( attempt > 1 )); then
+    for (( prior = 1; prior < attempt; prior++ )); do
+      prior_log="$prefix-att$prior.txt"
+      api_get "$deploy_repo" "/actions/jobs/$job/logs?attempt=$prior" "$prior_log.raw" \
+        || fallback 'dev-acceptance-runs-unavailable'
+      tr -d '\r' <"$prior_log.raw" >"$prior_log"
+      if logged_replaced "$prior_log"; then
+        fallback 'dev-pod-replaced'
+      fi
+    done
+  fi
+}
 if logged_replaced "$tmp/deploy-$dev_run_id-acceptance.txt"; then
   fallback 'dev-pod-replaced'
 fi
+check_prior_acceptance_attempts "$tmp/deploy-view-$dev_run_id.json" "$tmp/deploy-$dev_run_id-acceptance"
 for status in failure cancelled; do
   other_runs="$tmp/deploy-runs-$status.json"
   list_runs "$deploy_repo" "workflow_id=promote-dev.yaml&status=$status" "$other_runs" \
@@ -722,6 +746,7 @@ for status in failure cancelled; do
     if logged_replaced "$acceptance_text"; then
       fallback 'dev-pod-replaced'
     fi
+    check_prior_acceptance_attempts "$view" "$tmp/deploy-$candidate-acceptance"
   done <"$candidates"
 done
 continuity_results="$(grep -Ec "$continuity_line" "$tmp/deploy-$dev_run_id-acceptance.txt")" || true

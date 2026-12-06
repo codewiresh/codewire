@@ -377,7 +377,7 @@ case "$repo:$verb:$target" in
         }
         runs="$(failed 798 2099-01-01T00:00:00Z)"
         case "$FIXTURE_MODE" in
-          replaced_then_green_same_source|replaced_other_source)
+          replaced_then_green_same_source|replaced_other_source|failed_run_replaced_attempt1_then_other_attempt2)
             runs="$(failed 799 2099-01-01T00:00:00+01:00),$runs" ;;
           replaced_invalid_created) runs="$(failed 799 2099-13-45T00:00:00Z),$runs" ;;
           old_unreadable_log) runs="$runs,$(failed 797 2000-01-01T00:00:00Z)" ;;
@@ -405,40 +405,58 @@ case "$repo:$verb:$target" in
     printf '{"schema_version":1,"total_count":1,"runs":[%s]}' "$runs"
     ;;
   deploy:view:801)
-    printf '{"schema_version":1,"run":{"id":801,"workflow":"promote-dev.yaml","status":"%s","event":"","ref":"main","created":"%s"},"jobs":[{"id":810,"name":"Read the continuity Sandbox before delivery","status":"success","attempt":1},{"id":811,"name":"Commit one complete dev release","status":"success","attempt":1},{"id":812,"name":"Verify the exact promoted dev commit","status":"success","attempt":1},{"id":813,"name":"Run exact-source Dev acceptance smokes","status":"%s","attempt":1}]}' \
-      "$dev_status" "$dev_created" "$dev_status"
+    acc_attempt=1
+    case "$FIXTURE_MODE" in
+      replaced_attempt1_then_held_attempt2|prior_attempt_unreadable) acc_attempt=2 ;;
+    esac
+    printf '{"schema_version":1,"run":{"id":801,"workflow":"promote-dev.yaml","status":"%s","event":"","ref":"main","created":"%s"},"jobs":[{"id":810,"name":"Read the continuity Sandbox before delivery","status":"success","attempt":1},{"id":811,"name":"Commit one complete dev release","status":"success","attempt":1},{"id":812,"name":"Verify the exact promoted dev commit","status":"success","attempt":1},{"id":813,"name":"Run exact-source Dev acceptance smokes","status":"%s","attempt":%s}]}' \
+      "$dev_status" "$dev_created" "$dev_status" "$acc_attempt"
     ;;
   deploy:view:79[6-9])
     # Jobs 79x are run 799's, 78x run 798's, 77x run 797's and 76x run 796's.
-    smoke_status=failure jobs="$(( ${target#79} + 70 ))"
+    smoke_status=failure jobs="$(( ${target#79} + 70 ))" smoke_attempt=1
     [ "$target" != 798 ] || smoke_status=skipped
-    printf '{"schema_version":1,"run":{"id":%s,"workflow":"promote-dev.yaml","status":"failure","event":"","ref":"main"},"jobs":[{"id":%s1,"name":"Commit one complete dev release","status":"success","attempt":1},{"id":%s3,"name":"Run exact-source Dev acceptance smokes","status":"%s","attempt":1}]}' \
-      "$target" "$jobs" "$jobs" "$smoke_status"
+    [ "$target" != 799 ] || [ "$FIXTURE_MODE" != failed_run_replaced_attempt1_then_other_attempt2 ] || smoke_attempt=2
+    printf '{"schema_version":1,"run":{"id":%s,"workflow":"promote-dev.yaml","status":"failure","event":"","ref":"main"},"jobs":[{"id":%s1,"name":"Commit one complete dev release","status":"success","attempt":1},{"id":%s3,"name":"Run exact-source Dev acceptance smokes","status":"%s","attempt":%s}]}' \
+      "$target" "$jobs" "$jobs" "$smoke_status" "$smoke_attempt"
     ;;
   deploy:logs:799)
     replaced_source="$FIXTURE_TAG_COMMIT"
     [ "$FIXTURE_MODE" != replaced_other_source ] || replaced_source="$(printf '%040d' 7)"
     case "$job" in
       791) ;;
-      793) printf '2026-09-27T15:10:00.0000000Z [dev-acceptance] pod-continuity replaced cause=generation\r\n' ;;
+      793)
+        if [ "$FIXTURE_MODE" = failed_run_replaced_attempt1_then_other_attempt2 ] && [ "${FIXTURE_ATTEMPT:-1}" != 1 ]; then
+          printf '2026-09-27T15:15:00.0000000Z [dev-acceptance] pod-continuity not-observed reason=unavailable\r\n'
+        else
+          printf '2026-09-27T15:10:00.0000000Z [dev-acceptance] pod-continuity replaced cause=generation\r\n'
+        fi
+        ;;
       *) exit 2 ;;
     esac
     printf '== job %s ==\r\n2026-09-27T15:11:00.0000000Z Checked out exact Codewire source %s\r\n' "$job" "$replaced_source"
     ;;
   deploy:logs:801)
     case "$job" in 811|813) ;; *) exit 2 ;; esac
+    if [ "$job" = 813 ] && [ "$FIXTURE_MODE" = prior_attempt_unreadable ] && [ "${FIXTURE_ATTEMPT:-1}" = 1 ]; then
+      exit 1
+    fi
     printf '== job %s ==\r\n' "$job"
     # The continuity check runs before the acceptance job checks out its
     # source, and prints one line (#6095).
     if [ "$job" = 813 ]; then
-      case "$FIXTURE_MODE" in
-        continuity_missing) ;;
-        continuity_not_observed) continuity='not-observed reason=no-before' ;;
-        continuity_planned) continuity='not-observed reason=planned-node-reboot' ;;
-        continuity_twice) continuity='held' ;;
-        pod_replaced) continuity='replaced cause=pod' ;;
-        *) continuity='held' ;;
-      esac
+      if [ "$FIXTURE_MODE" = replaced_attempt1_then_held_attempt2 ] && [ "${FIXTURE_ATTEMPT:-1}" = 1 ]; then
+        continuity='replaced cause=pod'
+      else
+        case "$FIXTURE_MODE" in
+          continuity_missing) ;;
+          continuity_not_observed) continuity='not-observed reason=no-before' ;;
+          continuity_planned) continuity='not-observed reason=planned-node-reboot' ;;
+          continuity_twice) continuity='held' ;;
+          pod_replaced) continuity='replaced cause=pod' ;;
+          *) continuity='held' ;;
+        esac
+      fi
       [ -z "${continuity:-}" ] \
         || printf '2026-09-27T16:51:40.0000000Z [dev-acceptance] pod-continuity %s\r\n' "$continuity"
       [ "$FIXTURE_MODE" != continuity_twice ] \
@@ -524,10 +542,12 @@ case "$path" in
     ;;
   runs/[0-9]*/jobs) endpoint=jobs run="${path#runs/}"; answer '.jobs' view "${run%/jobs}" --output json ;;
   runs/[0-9]*) endpoint=run; answer ".run | $raw_run" view "${path#runs/}" --output json ;;
-  jobs/[0-9]*/logs\?attempt=1)
-    # Every fixture job is on its first attempt, which the view shows.
+  jobs/[0-9]*/logs\?attempt=[1-9]*)
     endpoint=log
-    job="${path#jobs/}" job="${job%/logs?attempt=1}"
+    job="${path#jobs/}"
+    attempt="${job#*/logs?attempt=}"
+    [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || exit 96
+    job="${job%/logs?attempt=*}"
     case "$job" in
       9020|9022|9023) run=902 ;;
       9320|9322|9323) run=932 ;;
@@ -544,7 +564,7 @@ case "$path" in
       81[0-9]) run=801 ;;
       *) exit 96 ;;
     esac
-    if fixture-forge actions runs logs "$run" --job "$job" "${target[@]}" >"$output"; then
+    if FIXTURE_ATTEMPT="$attempt" fixture-forge actions runs logs "$run" --job "$job" "${target[@]}" >"$output"; then
       served
     else
       printf 404
@@ -645,6 +665,11 @@ run_case new_unreadable_log new_unreadable_log v1.2.3 fallback dev-acceptance-ru
 # A creation time shaped like a date that names none does not parse: that run
 # is read, and its replaced Pod refuses.
 run_case replaced_invalid_created replaced_invalid_created v1.2.3 fallback dev-pod-replaced
+# A job rerun in place on an already-replaced Pod cannot mask an earlier attempt
+# that logged replaced, nor can an unreadable prior attempt pass fail-open.
+run_case replaced_attempt1_then_held_attempt2 replaced_attempt1_then_held_attempt2 v1.2.3 fallback dev-pod-replaced
+run_case prior_attempt_unreadable prior_attempt_unreadable v1.2.3 fallback dev-acceptance-runs-unavailable
+run_case failed_run_replaced_attempt1_then_other_attempt2 failed_run_replaced_attempt1_then_other_attempt2 v1.2.3 fallback dev-pod-replaced
 # One page of 50 failed and of 50 cancelled runs is read. A full page on
 # which any run's creation time does not parse, or whose earliest is at or
 # after the tagged commit, may hide a run of this source: it refuses. A full

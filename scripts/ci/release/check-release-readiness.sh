@@ -201,31 +201,147 @@ if [[ "$skip_dev_receipt" = false ]]; then
   fi
   ok "exact-commit main ci.yaml run $ci_run_id verified and not superseded"
 
-  # 4b. Exact-commit promote-dev.yaml success with pod-continuity held.
-  api_get "$deploy_repo" "/actions/runs?workflow_id=promote-dev.yaml&status=success&page=1&limit=50" "$tmp/dev-runs.json" \
+  # 4b. Exact-commit promote-dev.yaml success with pod-continuity held (#6095).
+  # Applies the same fail-closed Pod-continuity rules as verify-release-tag-receipt.sh
+  # and codewire/deploy's dev_acceptance.py:
+  #   - accepted run's created time parses and is >= source commit time;
+  #   - accepted run (all attempts) and every failed/cancelled run of this source
+  #     created since the source commit (all attempts) logged no `replaced`;
+  #   - a full page of 50 failed/cancelled runs must reach before source commit time;
+  #   - accepted run's acceptance job logged exactly one continuity line: `held`.
+  readonly dev_runs_page_size=50
+  readonly jq_epoch='
+    def epoch:
+      capture("^(?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})([.][0-9]+)?(?<zone>Z|[+-][0-9]{2}:[0-9]{2})$")
+      | try (
+          (.at + "Z" | fromdateiso8601)
+          - (if .zone == "Z" then 0
+             else (.zone[0:1] + "1" | tonumber)
+               * ((.zone[1:3] | tonumber) * 3600 + (.zone[4:6] | tonumber) * 60)
+             end)
+        ) catch null;
+  '
+  source_time="$(git -C "$ROOT" show -s --format=%ct "$commit" 2>/dev/null)" \
+    || fail "cannot read committer timestamp for $commit"
+  [[ "$source_time" =~ ^[0-9]+$ ]] \
+    || fail "invalid committer timestamp for $commit"
+
+  api_get "$deploy_repo" "/actions/runs?workflow_id=promote-dev.yaml&status=success&page=1&limit=${dev_runs_page_size}" "$tmp/dev-runs.json" \
     || fail "failed to list promote-dev.yaml runs in $deploy_repo"
+  jq -e '.workflow_runs | type == "array"' "$tmp/dev-runs.json" >/dev/null 2>&1 \
+    || fail "malformed promote-dev.yaml run list from $deploy_repo"
   checkout_re="^[0-9T:.-]+Z Checked out exact Codewire source ${commit}\$"
   continuity_re='^[0-9T:.-]+Z \[dev-acceptance\] pod-continuity '
   dev_run_id=''
+  dev_acceptance_job=''
+  dev_acceptance_attempt=''
+  dev_acceptance_log=''
   while read -r cand; do
     [[ "$cand" =~ ^[1-9][0-9]*$ ]] || continue
     api_get "$deploy_repo" "/actions/runs/${cand}/jobs" "$tmp/dev-jobs-${cand}.json" || continue
-    jq -e 'all(.[]; .status == "success")' "$tmp/dev-jobs-${cand}.json" >/dev/null || continue
+    jq -e 'type == "array" and length > 0 and all(.[]; .status == "success")' "$tmp/dev-jobs-${cand}.json" >/dev/null 2>&1 || continue
     read -r c_job c_att < <(jq -r '[.[] | select(.name == "Commit one complete dev release")] | select(length == 1) | .[0] | "\(.id) \(.attempt)"' "$tmp/dev-jobs-${cand}.json" 2>/dev/null) || continue
     read -r a_job a_att < <(jq -r '[.[] | select(.name == "Run exact-source Dev acceptance smokes")] | select(length == 1) | .[0] | "\(.id) \(.attempt)"' "$tmp/dev-jobs-${cand}.json" 2>/dev/null) || continue
+    [[ "$c_job" =~ ^[1-9][0-9]*$ && "$c_att" =~ ^[1-9][0-9]*$ && "$a_job" =~ ^[1-9][0-9]*$ && "$a_att" =~ ^[1-9][0-9]*$ ]] || continue
     api_get "$deploy_repo" "/actions/jobs/${c_job}/logs?attempt=${c_att}" "$tmp/dev-c-${cand}.log" || continue
     tr -d '\r' <"$tmp/dev-c-${cand}.log" >"$tmp/dev-c-${cand}.clean"
     grep -Eq "$checkout_re" "$tmp/dev-c-${cand}.clean" || continue
     api_get "$deploy_repo" "/actions/jobs/${a_job}/logs?attempt=${a_att}" "$tmp/dev-a-${cand}.log" || continue
     tr -d '\r' <"$tmp/dev-a-${cand}.log" >"$tmp/dev-a-${cand}.clean"
     grep -Eq "$checkout_re" "$tmp/dev-a-${cand}.clean" || continue
-    grep -Eq "${continuity_re}held\$" "$tmp/dev-a-${cand}.clean" \
-      || fail "promote-dev run $cand for $commit did not log pod-continuity held"
     dev_run_id="$cand"
+    dev_acceptance_job="$a_job"
+    dev_acceptance_attempt="$a_att"
+    dev_acceptance_log="$tmp/dev-a-${cand}.clean"
     break
-  done < <(jq -r '[.workflow_runs[] | select(.workflow_id == "promote-dev.yaml" and .prettyref == "main" and .status == "success") | .id] | sort | reverse | .[]' "$tmp/dev-runs.json")
+  done < <(jq -r '[.workflow_runs[] | select(.workflow_id == "promote-dev.yaml" and .prettyref == "main" and .status == "success" and (.id | type == "number" and . > 0)) | .id] | sort | reverse | .[]' "$tmp/dev-runs.json")
   [[ -n "$dev_run_id" ]] \
     || fail "no green exact-source promote-dev.yaml run with pod-continuity held found for $commit"
+
+  jq -e --argjson id "$dev_run_id" --argjson since "$source_time" "$jq_epoch"'
+      [.workflow_runs[] | select(.id == $id) | .created | strings | epoch][0] as $created
+      | $created != null and $created >= $since
+    ' "$tmp/dev-runs.json" >/dev/null 2>&1 \
+    || fail "promote-dev run $dev_run_id was not created at or after commit $commit (dev-acceptance-before-source)"
+
+  logged_replaced() {
+    grep -Eq "${continuity_re}replaced( |\$)" "$1"
+  }
+
+  check_acceptance_attempts_not_replaced() {
+    local run="$1" job="$2" latest_att="$3" latest_log="$4" att prior_raw prior_clean
+    if logged_replaced "$latest_log"; then
+      fail "promote-dev run $run for $commit saw a replaced continuity Pod (dev-pod-replaced)"
+    fi
+    if (( latest_att > 1 )); then
+      for (( att = 1; att < latest_att; att++ )); do
+        prior_raw="$tmp/dev-a-${run}-att${att}.log"
+        prior_clean="$tmp/dev-a-${run}-att${att}.clean"
+        api_get "$deploy_repo" "/actions/jobs/${job}/logs?attempt=${att}" "$prior_raw" \
+          || fail "failed to read attempt $att acceptance log for promote-dev run $run (dev-acceptance-runs-unavailable)"
+        tr -d '\r' <"$prior_raw" >"$prior_clean"
+        if logged_replaced "$prior_clean"; then
+          fail "promote-dev run $run attempt $att for $commit saw a replaced continuity Pod (dev-pod-replaced)"
+        fi
+      done
+    fi
+  }
+
+  check_acceptance_attempts_not_replaced "$dev_run_id" "$dev_acceptance_job" "$dev_acceptance_attempt" "$dev_acceptance_log"
+
+  for other_status in failure cancelled; do
+    other_runs="$tmp/dev-runs-${other_status}.json"
+    api_get "$deploy_repo" "/actions/runs?workflow_id=promote-dev.yaml&status=${other_status}&page=1&limit=${dev_runs_page_size}" "$other_runs" \
+      || fail "failed to list $other_status promote-dev.yaml runs in $deploy_repo (dev-acceptance-runs-unavailable)"
+    jq -e '.workflow_runs | type == "array"' "$other_runs" >/dev/null 2>&1 \
+      || fail "malformed $other_status promote-dev.yaml run list from $deploy_repo (dev-acceptance-runs-ambiguous)"
+    jq -e --argjson page "$dev_runs_page_size" --argjson since "$source_time" "$jq_epoch"'
+        (.workflow_runs | length) < $page
+        or ([.workflow_runs[] | [.created | strings | epoch][0]] as $created
+          | all($created[]; . != null) and ($created | min) < $since)
+      ' "$other_runs" >/dev/null 2>&1 \
+      || fail "full page of $other_status promote-dev.yaml runs may hide a replaced Pod for $commit (dev-acceptance-runs-truncated)"
+    other_candidates="$tmp/dev-candidates-${other_status}.txt"
+    jq -r --arg status "$other_status" --argjson since "$source_time" "$jq_epoch"'
+        [.workflow_runs[]
+          | select(.workflow_id == "promote-dev.yaml" and .status == $status and (.id | type == "number" and . > 0))
+          | select(([.created | strings | epoch][0]) as $created
+              | $created == null or $created >= $since)
+          | .id]
+        | sort | reverse | .[]
+      ' "$other_runs" >"$other_candidates" 2>/dev/null \
+      || fail "failed to select $other_status promote-dev.yaml runs (dev-acceptance-runs-ambiguous)"
+    while read -r other; do
+      [[ "$other" =~ ^[1-9][0-9]*$ ]] || continue
+      api_get "$deploy_repo" "/actions/runs/${other}/jobs" "$tmp/dev-jobs-${other}.json" \
+        || fail "failed to read jobs for $other_status promote-dev run $other (dev-acceptance-runs-unavailable)"
+      jq -e '
+          type == "array"
+          and ([.[] | select(.name == "Commit one complete dev release")] | length == 1 and .[0].status == "success")
+          and ([.[] | select(.name == "Run exact-source Dev acceptance smokes")]
+            | length == 1 and (.[0].status | IN("success", "failure", "cancelled")))
+        ' "$tmp/dev-jobs-${other}.json" >/dev/null 2>&1 || continue
+      read -r o_c_job o_c_att < <(jq -r '[.[] | select(.name == "Commit one complete dev release")] | .[0] | "\(.id) \(.attempt)"' "$tmp/dev-jobs-${other}.json") \
+        || fail "failed to parse commit job for promote-dev run $other (dev-acceptance-runs-unavailable)"
+      read -r o_a_job o_a_att < <(jq -r '[.[] | select(.name == "Run exact-source Dev acceptance smokes")] | .[0] | "\(.id) \(.attempt)"' "$tmp/dev-jobs-${other}.json") \
+        || fail "failed to parse acceptance job for promote-dev run $other (dev-acceptance-runs-unavailable)"
+      [[ "$o_c_job" =~ ^[1-9][0-9]*$ && "$o_c_att" =~ ^[1-9][0-9]*$ && "$o_a_job" =~ ^[1-9][0-9]*$ && "$o_a_att" =~ ^[1-9][0-9]*$ ]] \
+        || fail "malformed job metadata for promote-dev run $other (dev-acceptance-runs-unavailable)"
+      api_get "$deploy_repo" "/actions/jobs/${o_c_job}/logs?attempt=${o_c_att}" "$tmp/dev-c-${other}.log" \
+        || fail "failed to read commit log for promote-dev run $other (dev-acceptance-runs-unavailable)"
+      tr -d '\r' <"$tmp/dev-c-${other}.log" >"$tmp/dev-c-${other}.clean"
+      grep -Eq "$checkout_re" "$tmp/dev-c-${other}.clean" || continue
+      api_get "$deploy_repo" "/actions/jobs/${o_a_job}/logs?attempt=${o_a_att}" "$tmp/dev-a-${other}.log" \
+        || fail "failed to read acceptance log for promote-dev run $other (dev-acceptance-runs-unavailable)"
+      tr -d '\r' <"$tmp/dev-a-${other}.log" >"$tmp/dev-a-${other}.clean"
+      check_acceptance_attempts_not_replaced "$other" "$o_a_job" "$o_a_att" "$tmp/dev-a-${other}.clean"
+    done <"$other_candidates"
+  done
+
+  continuity_results="$(grep -Ec "$continuity_re" "$dev_acceptance_log")" || true
+  if [[ "$continuity_results" != 1 ]] || ! grep -Eq "${continuity_re}held\$" "$dev_acceptance_log"; then
+    fail "promote-dev run $dev_run_id for $commit did not log pod-continuity held (dev-pod-continuity-not-observed)"
+  fi
   ok "Dev promote-dev run $dev_run_id accepted exact commit ${commit:0:12} (pod-continuity held)"
 fi
 
