@@ -14,12 +14,18 @@ made, without a terminal:
 5. Deletes the environment, whether or not those steps succeeded.
 
 ```sh
+# With a user token and a personal credential profile (for Claude Code):
+export CODEWIRE_JWT_TOKEN=$(cw auth token --expires 1)
+export CODEWIRE_ORGANIZATION_ID=...
+export CODEWIRE_PROFILE=default
+
+# Or with an organization API key (when running a stand-in command):
 export CODEWIRE_API_KEY=cw_...
-export CODEWIRE_ORG_ID=...
+export CODEWIRE_ORGANIZATION_ID=...
 ```
 
-For a server other than the hosted one, set its URL as the
-[quickstart](../quickstart/) describes; each SDK reads its own variable.
+For a server other than the hosted one, set `CODEWIRE_API_URL` (or
+`CODEWIRE_SERVER_URL`).
 
 | Language | Run it |
 | --- | --- |
@@ -28,9 +34,10 @@ For a server other than the hosted one, set its URL as the
 | TypeScript | `cd typescript && npm ci --install-links && npm start`, after `npm run build` in `libs/sdk-ts` |
 | Rust | `cargo run -p codewire --example run_agent` |
 
-Claude Code needs a Claude credential in the environment. A program signed
-in with an API key can't bind a profile to the environment today, so it
-can't give Claude Code your sign-in (#5687).
+When `CODEWIRE_PROFILE` is set, the example binds that personal credential
+profile so Claude Code receives managed credentials through the proxy without
+raw keys entering the sandbox. Binding a personal profile requires
+`CODEWIRE_JWT_TOKEN` (from `cw auth token`), never an API key.
 
 `RUN_AGENT_COMMAND` replaces the agent command, run with `sh -c` in the
 project. CI sets it to a fixed edit that makes the test pass, so the whole

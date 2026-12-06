@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from connectrpc.errors import ConnectError
 
@@ -12,14 +12,21 @@ from codewire.errors import codewire_error_from_connect
 
 
 ResponseT = TypeVar("ResponseT")
+CredentialKind = Literal["api key", "user token", "unknown"]
 
 
 class ConnectContext:
     """Own common generated clients, organization scope, and error mapping."""
 
-    def __init__(self, transport: ConnectTransport, org_id: str) -> None:
+    def __init__(
+        self,
+        transport: ConnectTransport,
+        org_id: str,
+        credential: CredentialKind = "unknown",
+    ) -> None:
         self.transport = transport
         self.org_id = org_id
+        self.credential = credential
 
     def resolve_org_id(self) -> str:
         if not self.org_id:

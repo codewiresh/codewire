@@ -1,16 +1,15 @@
 //! Runs a coding agent in an environment on a small project, without a
-//! terminal, and prints the change it made. Reads `CODEWIRE_API_KEY`,
-//! `CODEWIRE_ORG_ID` and, for a server other than the hosted one,
-//! `CODEWIRE_API_URL`.
+//! terminal, and prints the change it made. Reads `CODEWIRE_API_KEY` or
+//! `CODEWIRE_JWT_TOKEN`, `CODEWIRE_ORGANIZATION_ID` (or `CODEWIRE_ORG_ID`)
+//! and, for a server other than the hosted one, `CODEWIRE_API_URL`.
 //!
 //! ```sh
 //! cargo run -p codewire --example run_agent
 //! ```
 //!
-//! `RUN_AGENT_COMMAND` replaces the agent command, which by default is Claude
-//! Code without a terminal. Claude Code needs a Claude credential in the
-//! environment; a program signed in with an API key can't bind a profile
-//! yet (#5687).
+//! Set `CODEWIRE_PROFILE` to bind a personal credential profile (requires
+//! `CODEWIRE_JWT_TOKEN` from `cw auth token`). `RUN_AGENT_COMMAND` replaces
+//! the agent command, which by default is Claude Code without a terminal.
 
 use std::process::ExitCode;
 
@@ -49,19 +48,29 @@ async fn main() -> ExitCode {
 
 async fn run_agent() -> Result<(), ClientError> {
     let codewire = Codewire::from_env()?;
-    let mut environment = codewire
-        .create_environment(CreateEnvironmentRequest {
-            name: Some("rust-sdk-run-agent".into()),
-            project_spec: ProjectSpec {
-                schema_version: 1,
-                image: "workspace".into(),
-                working_directory: "/workspace".into(),
-                ..Default::default()
-            }
-            .into(),
+    let request = CreateEnvironmentRequest {
+        name: Some("rust-sdk-run-agent".into()),
+        project_spec: ProjectSpec {
+            schema_version: 1,
+            image: "workspace".into(),
+            working_directory: "/workspace".into(),
             ..Default::default()
-        })
-        .await?;
+        }
+        .into(),
+        ..Default::default()
+    };
+    let profile = std::env::var("CODEWIRE_PROFILE")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let mut environment = match profile {
+        Some(profile) => {
+            codewire
+                .create_environment_with_profile(request, profile, true)
+                .await?
+        }
+        None => codewire.create_environment(request).await?,
+    };
     println!("created {}", environment.id());
 
     // Delete the environment whether or not the steps succeeded.

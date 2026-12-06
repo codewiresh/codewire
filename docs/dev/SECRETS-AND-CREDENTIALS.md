@@ -2166,11 +2166,9 @@ confirmation:
   profiles when it signs in with one. A program signed in with an API key
   gets no managed credential.
 
-**Approved, not yet shipped** (owner, 2026-11-21; #5687, #5688): server-side
-user tokens and user-token profile bindings (#5688, above) have shipped, while
-an API key's refusal naming the user token as the way and SDK single-call
-profile binding are not yet shipped, under the rules in
-[AUTH-POLICY.md](AUTH-POLICY.md#user-tokens-and-the-cli-approved-not-yet-shipped).
+Single-call SDK profile binding and client-side API-key refusals naming
+`CODEWIRE_JWT_TOKEN` (`cw auth token`) follow
+[AUTH-POLICY.md](AUTH-POLICY.md#user-tokens-and-the-cli).
 Organization-owned credentials for keys are #5685.
 
 ## Runtime boundaries

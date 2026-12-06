@@ -41,7 +41,7 @@ export class Codewire {
       fetch: opts.fetch,
       timeout: opts.timeout,
     });
-    this.environments = new Environments(clients, orgId);
+    this.environments = new Environments(clients, orgId, settings.credential);
     this.presets = new Presets(clients.presets, orgId);
     this.apiKeys = new APIKeys(clients.apiKeys, orgId);
     this.secrets = new Secrets(clients.secrets, orgId);

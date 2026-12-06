@@ -2,9 +2,12 @@ package codewire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
+	"unicode"
 
 	"connectrpc.com/connect"
 	codewirev1 "github.com/codewiresh/codewire/libs/gen-go/codewire/v1"
@@ -25,12 +28,72 @@ type CreateOptions struct {
 	Wait bool
 }
 
+func parseProfileSelector(raw string) (*codewirev1.GetAccessProfileRequest, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("codewire: profile must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "local:") {
+		return nil, errors.New("codewire: cloud environments cannot use local credential profiles")
+	}
+	selector := strings.TrimPrefix(trimmed, "platform:")
+	if id, ok := strings.CutPrefix(selector, "id:"); ok {
+		if id == "" || strings.Contains(id, "/") || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
+			return nil, errors.New("codewire: invalid credential profile ID selector")
+		}
+		return &codewirev1.GetAccessProfileRequest{
+			Selector: &codewirev1.GetAccessProfileRequest_AccessProfileId{AccessProfileId: id},
+		}, nil
+	}
+	name := strings.TrimPrefix(selector, "user/")
+	if name == "" {
+		return nil, errors.New("codewire: credential profile name must not be empty")
+	}
+	if strings.Contains(name, "/") {
+		return nil, errors.New("codewire: organization credential profile resolution is not supported yet")
+	}
+	return &codewirev1.GetAccessProfileRequest{
+		Selector: &codewirev1.GetAccessProfileRequest_Name{Name: name},
+	}, nil
+}
+
 // Create provisions a new environment. If opts.Wait is set the call blocks
 // until the environment reaches "running".
 func (s *EnvironmentService) Create(ctx context.Context, body CreateEnvironmentBody, opts ...CreateOptions) (*Environment, error) {
+	if s.client.settingsErr != nil {
+		return nil, s.client.settingsErr
+	}
 	orgID, err := s.client.resolveOrgID()
 	if err != nil {
 		return nil, err
+	}
+	if body.Profile != "" {
+		if body.ProjectSpec.Credentials != nil || body.ExpectedProfileRevision != nil {
+			return nil, errors.New("codewire: do not set ProjectSpec.Credentials or ExpectedProfileRevision when passing Profile")
+		}
+		if s.client.credential == "api key" {
+			return nil, errors.New("codewire: an API key cannot bind a personal credential profile; use a user token (CODEWIRE_JWT_TOKEN from `cw auth token`)")
+		}
+		if !body.ConfirmPersonalCredentials {
+			return nil, errors.New("codewire: ConfirmPersonalCredentials must be true to bind a personal credential profile")
+		}
+		selectorReq, err := parseProfileSelector(body.Profile)
+		if err != nil {
+			return nil, err
+		}
+		profileResp, err := s.client.accessProfiles.GetAccessProfile(ctx, connect.NewRequest(selectorReq))
+		if err != nil {
+			return nil, connectSDKError(err)
+		}
+		resolved, err := fromProtoAccessProfile(profileResp.Msg.GetAccessProfile())
+		if err != nil {
+			return nil, err
+		}
+		body.ProjectSpec.Credentials = &ProjectCredentialBinding{Profile: "platform:id:" + resolved.ID}
+		rev := resolved.Revision
+		body.ExpectedProfileRevision = &rev
+		body.ConfirmPersonalCredentials = true
+		body.Profile = ""
 	}
 	req, err := createEnvironmentRequest(orgID, body)
 	if err != nil {

@@ -21,6 +21,8 @@ from codewire._convert import (
 from codewire.environment import Environment
 from codewire.environment_ops import exec_environment, list_environment_ports
 from codewire.files import Files
+from codewire.v1 import access_profile_pb2 as profile_pb
+from codewire.v1.access_profile_connect import AccessProfileServiceClientSync
 from codewire.v1.environment_connect import EnvironmentServiceClientSync
 from codewire.v1.environment_pb2 import (
     CreateEnvironmentRequest,
@@ -88,11 +90,34 @@ def _environment_visibility(value: str | None) -> int:
     raise ValueError("codewire: visibility must be private or organization")
 
 
+def _parse_profile_selector(raw: str) -> profile_pb.GetAccessProfileRequest:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("codewire: profile must be a nonempty string")
+    trimmed = raw.strip()
+    if trimmed.startswith("local:"):
+        raise ValueError("codewire: cloud environments cannot use local credential profiles")
+    selector = trimmed.removeprefix("platform:")
+    if selector.startswith("id:"):
+        profile_id = selector.removeprefix("id:")
+        if not profile_id or "/" in profile_id or any(ch.isspace() for ch in profile_id):
+            raise ValueError("codewire: invalid credential profile ID selector")
+        return profile_pb.GetAccessProfileRequest(access_profile_id=profile_id)
+    name = selector.removeprefix("user/")
+    if not name:
+        raise ValueError("codewire: credential profile name must not be empty")
+    if "/" in name:
+        raise ValueError(
+            "codewire: organization credential profile resolution is not supported yet"
+        )
+    return profile_pb.GetAccessProfileRequest(name=name)
+
+
 class Environments:
     def __init__(self, context: ConnectContext):
         self._context = context
         self._client = context.transport.client(EnvironmentServiceClientSync)
         self._ports = context.transport.client(PortServiceClientSync)
+        self._profiles = context.transport.client(AccessProfileServiceClientSync)
 
     def create(
         self,
@@ -103,6 +128,7 @@ class Environments:
         ttl_seconds: int | None = None,
         isolation_tier: str | None = None,
         visibility: str | None = None,
+        profile: str | None = None,
         expected_profile_revision: int | None = None,
         confirm_personal_credentials: bool = False,
         confirm_personal_secrets: bool = False,
@@ -116,13 +142,52 @@ class Environments:
     ) -> Environment:
         """Create a new environment through EnvironmentService."""
         assert_environment_converter_coverage()
+        confirmed_credentials = explicit_bool(
+            confirm_personal_credentials, "confirm_personal_credentials"
+        )
+        if profile is not None:
+            if not isinstance(profile, str) or not profile.strip():
+                raise ValueError("codewire: profile must be a nonempty string")
+            if (
+                isinstance(project_spec, dict) and project_spec.get("credentials") is not None
+            ) or expected_profile_revision is not None:
+                raise ValueError(
+                    "codewire: do not set project_spec.credentials or "
+                    "expected_profile_revision when passing profile"
+                )
+            if self._context.credential == "api key":
+                raise ValueError(
+                    "codewire: an API key cannot bind a personal credential profile; "
+                    "use a user token (CODEWIRE_JWT_TOKEN from `cw auth token`)"
+                )
+            if not confirmed_credentials:
+                raise ValueError(
+                    "codewire: confirm_personal_credentials must be True to bind "
+                    "a personal credential profile"
+                )
+            org_id = self._context.resolve_org_id()
+            selector_req = _parse_profile_selector(profile)
+            profile_resp = self._context.unary(
+                self._profiles.get_access_profile, selector_req
+            )
+            if not profile_resp.HasField("access_profile"):
+                raise RuntimeError("access profile response omitted access_profile")
+            resolved = profile_resp.access_profile
+            if not resolved.id or resolved.revision <= 0:
+                raise RuntimeError("access profile response omitted id or revision")
+            project_spec = {
+                **project_spec,
+                "credentials": {"profile": f"platform:id:{resolved.id}"},
+            }
+            expected_profile_revision = resolved.revision
+        else:
+            org_id = self._context.resolve_org_id()
+
         request = CreateEnvironmentRequest(
-            org_id=self._context.resolve_org_id(),
+            org_id=org_id,
             isolation_tier=_isolation_tier(isolation_tier),
             visibility=_environment_visibility(visibility),
-            confirm_personal_credentials=explicit_bool(
-                confirm_personal_credentials, "confirm_personal_credentials"
-            ),
+            confirm_personal_credentials=confirmed_credentials,
             confirm_personal_secrets=explicit_bool(
                 confirm_personal_secrets, "confirm_personal_secrets"
             ),

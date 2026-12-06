@@ -1,14 +1,13 @@
 """Runs a coding agent in an environment on a small project, without a
-terminal, and prints the change it made. Reads CODEWIRE_API_KEY,
-CODEWIRE_ORG_ID and, for a server other than the hosted one,
-CODEWIRE_API_URL.
+terminal, and prints the change it made. Reads CODEWIRE_API_KEY or
+CODEWIRE_JWT_TOKEN, CODEWIRE_ORGANIZATION_ID (or CODEWIRE_ORG_ID) and,
+for a server other than the hosted one, CODEWIRE_API_URL.
 
     python run_agent.py
 
-RUN_AGENT_COMMAND replaces the agent command, which by default is Claude
-Code without a terminal. Claude Code needs a Claude credential in the
-environment; a program signed in with an API key can't bind a profile
-yet (#5687).
+Set CODEWIRE_PROFILE to bind a personal credential profile (requires
+CODEWIRE_JWT_TOKEN from `cw auth token`). RUN_AGENT_COMMAND replaces the
+agent command, which by default is Claude Code without a terminal.
 """
 
 import json
@@ -67,8 +66,14 @@ def use_environment(env) -> None:
 
 def run_agent() -> None:
     spec = {"schema_version": 1, "image": "workspace", "working_directory": "/workspace"}
+    profile = os.environ.get("CODEWIRE_PROFILE", "").strip() or None
     with Codewire(timeout=300) as codewire:
-        env = codewire.environments.create(name="python-sdk-run-agent", project_spec=spec)
+        env = codewire.environments.create(
+            name="python-sdk-run-agent",
+            project_spec=spec,
+            profile=profile,
+            confirm_personal_credentials=profile is not None,
+        )
         print("created", env.id)
         # From here on, delete the environment whether or not anything fails.
         try:

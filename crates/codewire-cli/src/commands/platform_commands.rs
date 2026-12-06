@@ -184,9 +184,7 @@ pub(crate) fn resolve_login_server(
     if let Some(server_url) = normalize_login_server_url(globals.server.as_deref()) {
         return (server_url, false);
     }
-    if let Some(server_url) =
-        normalize_login_server_url(env.var(config::CODEWIRE_SERVER_URL_ENV).as_deref())
-    {
+    if let Some(server_url) = normalize_login_server_url(config::env_server_url(env).as_deref()) {
         return (server_url, false);
     }
     if let Ok(config) = config::load_platform_config(&paths.platform_config_dir)

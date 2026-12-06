@@ -232,8 +232,8 @@ pub use codewire_proto::codewire::v1::{
     delegate_credentials_response,
 };
 pub use config::{
-    CODEWIRE_API_URL_ENV, CODEWIRE_URL_ENV, ClientConfig, DEFAULT_CODEWIRE_URL,
-    DEFAULT_UNARY_TIMEOUT, DeploymentCa, DeploymentCaError,
+    CODEWIRE_API_URL_ENV, CODEWIRE_SERVER_URL_ENV, CODEWIRE_URL_ENV, ClientConfig,
+    DEFAULT_CODEWIRE_URL, DEFAULT_UNARY_TIMEOUT, DeploymentCa, DeploymentCaError,
 };
 pub use connectrpc::ErrorCode;
 pub use credentials::{GithubAppInstallUrl, GithubEnrollment, github_app_not_installed};
@@ -241,7 +241,10 @@ pub use error::{ClientError, ErrorInfo, ValidationError, response_trace_id};
 pub use feedback::{
     FeedbackClient, FeedbackPlacement, SubmitFeedbackRequest, SubmitFeedbackResponse,
 };
-pub use sdk::{CODEWIRE_API_KEY_ENV, CODEWIRE_ORG_ID_ENV, Codewire, EnvironmentHandle};
+pub use sdk::{
+    CODEWIRE_API_KEY_ENV, CODEWIRE_JWT_TOKEN_ENV, CODEWIRE_ORG_ID_ENV,
+    CODEWIRE_ORGANIZATION_ID_ENV, Codewire, CodewireOptions, CredentialKind, EnvironmentHandle,
+};
 pub use transport::ReqwestConnectTransport;
 use transport::default_http_client;
 pub use transport_error::{connect_refusal_host_from_request, is_connect_refusal_request};

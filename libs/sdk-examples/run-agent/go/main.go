@@ -1,14 +1,13 @@
 // Runs a coding agent in an environment on a small project, without a
-// terminal, and prints the change it made. Reads CODEWIRE_API_KEY,
-// CODEWIRE_ORG_ID and, for a server other than the hosted one,
-// CODEWIRE_API_URL.
+// terminal, and prints the change it made. Reads CODEWIRE_API_KEY or
+// CODEWIRE_JWT_TOKEN, CODEWIRE_ORGANIZATION_ID (or CODEWIRE_ORG_ID) and,
+// for a server other than the hosted one, CODEWIRE_API_URL.
 //
 //	go run .
 //
-// RUN_AGENT_COMMAND replaces the agent command, which by default is Claude
-// Code without a terminal. Claude Code needs a Claude credential in the
-// environment; a program signed in with an API key can't bind a profile
-// yet (#5687).
+// Set CODEWIRE_PROFILE to bind a personal credential profile (requires
+// CODEWIRE_JWT_TOKEN from `cw auth token`). RUN_AGENT_COMMAND replaces the
+// agent command, which by default is Claude Code without a terminal.
 package main
 
 import (
@@ -47,7 +46,13 @@ func runAgent(ctx context.Context) error {
 	client := codewire.New("")
 	name := "go-sdk-run-agent"
 	spec := codewire.ProjectSpec{SchemaVersion: 1, Image: "workspace", WorkingDirectory: "/workspace"}
-	env, err := client.Environments.Create(ctx, codewire.CreateEnvironmentBody{Name: &name, ProjectSpec: spec})
+	profile := strings.TrimSpace(os.Getenv("CODEWIRE_PROFILE"))
+	body := codewire.CreateEnvironmentBody{Name: &name, ProjectSpec: spec}
+	if profile != "" {
+		body.Profile = profile
+		body.ConfirmPersonalCredentials = true
+	}
+	env, err := client.Environments.Create(ctx, body)
 	if err != nil {
 		return fmt.Errorf("create: %w", err)
 	}

@@ -5,25 +5,49 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::{
-    CreateEnvironmentResponse, DownloadFileResponse, FileEntry, GetEnvironmentResponse,
-    StatFileResponse, UploadFileResponse, WriteFilesResponse,
+    AccessProfile, ClientConfig, CreateEnvironmentResponse, DownloadFileResponse, FileEntry,
+    GetAccessProfileRequest, GetAccessProfileResponse, GetEnvironmentResponse, ProjectSpec,
+    StatFileResponse, UploadFileResponse, WriteFilesResponse, get_access_profile_request,
 };
 
 const CREATE_ENVIRONMENT_PATH: &str = "/codewire.v1.EnvironmentService/CreateEnvironment";
 const GET_ENVIRONMENT_PATH: &str = "/codewire.v1.EnvironmentService/GetEnvironment";
+const GET_ACCESS_PROFILE_PATH: &str = "/codewire.v1.AccessProfileService/GetAccessProfile";
 const EXEC_PATH: &str = "/codewire.v1.ExecService/Exec";
 const DOWNLOAD_FILE_PATH: &str = "/codewire.v1.FileService/DownloadFile";
 const UPLOAD_FILE_PATH: &str = "/codewire.v1.FileService/UploadFile";
 const STAT_FILE_PATH: &str = "/codewire.v1.FileService/StatFile";
 const WRITE_FILES_PATH: &str = "/codewire.v1.FileService/WriteFiles";
 
+fn map_env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+    }
+}
+
 fn codewire(server: &MockServer) -> Codewire {
-    Codewire::from_env_values(
-        Some("test-key".into()),
-        Some("org_test".into()),
-        ClientConfig::new(server.uri()).expect("server URL"),
+    Codewire::from_options_with_env(
+        &CodewireOptions::new()
+            .api_key("test-key")
+            .organization_id("org_test")
+            .client_config(ClientConfig::new(server.uri()).expect("server URL")),
+        map_env(&[]),
     )
     .expect("client")
+}
+
+fn user_token_codewire(server: &MockServer) -> Codewire {
+    Codewire::from_options_with_env(
+        &CodewireOptions::new()
+            .jwt_token("test-user-token")
+            .organization_id("org_test")
+            .client_config(ClientConfig::new(server.uri()).expect("server URL")),
+        map_env(&[]),
+    )
+    .expect("user-token client")
 }
 
 fn unary(message: &impl buffa::Message) -> ResponseTemplate {
@@ -64,24 +88,282 @@ fn environment(state: EnvironmentState) -> GetEnvironmentResponse {
 }
 
 #[test]
-fn from_env_needs_a_key_and_an_organization() {
-    let config = || ClientConfig::new("https://codewire.test").expect("server URL");
-    let no_key = Codewire::from_env_values(None, Some("org".into()), config())
-        .err()
-        .expect("no key");
-    assert_eq!(no_key.code(), ErrorCode::Unauthenticated);
+fn settings_follow_auth_policy_precedence_warnings_and_redaction() {
+    // Neither credential set refuses and names both variables.
+    let missing = settings::resolve_settings(&CodewireOptions::new(), map_env(&[]))
+        .expect_err("no credentials");
+    assert_eq!(missing.code(), ErrorCode::Unauthenticated);
     assert!(
-        no_key.to_string().contains(CODEWIRE_API_KEY_ENV),
-        "{no_key}"
+        missing.to_string().contains(CODEWIRE_API_KEY_ENV),
+        "{missing}"
     );
-    let no_org = Codewire::from_env_values(Some("key".into()), None, config())
-        .err()
-        .expect("no organization");
+    assert!(
+        missing.to_string().contains(CODEWIRE_JWT_TOKEN_ENV),
+        "{missing}"
+    );
+
+    // User token with no organization refuses naming CODEWIRE_ORGANIZATION_ID.
+    let no_org = settings::resolve_settings(
+        &CodewireOptions::new(),
+        map_env(&[(CODEWIRE_JWT_TOKEN_ENV, "tok-secret")]),
+    )
+    .expect_err("user token needs org");
     assert_eq!(no_org.code(), ErrorCode::InvalidArgument);
-    assert!(no_org.to_string().contains(CODEWIRE_ORG_ID_ENV), "{no_org}");
-    let codewire =
-        Codewire::from_env_values(Some("key".into()), Some("org".into()), config()).expect("ok");
-    assert_eq!(codewire.org_id(), "org");
+    assert!(
+        no_org.to_string().contains(CODEWIRE_ORGANIZATION_ID_ENV),
+        "{no_org}"
+    );
+    assert!(!no_org.to_string().contains("tok-secret"));
+
+    // User token with CODEWIRE_ORGANIZATION_ID and CODEWIRE_ORG_ID alias.
+    let from_org_id = settings::resolve_settings(
+        &CodewireOptions::new(),
+        map_env(&[
+            (CODEWIRE_JWT_TOKEN_ENV, "tok-secret"),
+            (CODEWIRE_ORG_ID_ENV, "org_alias"),
+        ]),
+    )
+    .expect("org alias");
+    assert_eq!(from_org_id.credential, CredentialKind::UserToken);
+    assert_eq!(from_org_id.organization_id, "org_alias");
+    assert!(from_org_id.warnings.is_empty());
+
+    let canonical_wins = settings::resolve_settings(
+        &CodewireOptions::new(),
+        map_env(&[
+            (CODEWIRE_JWT_TOKEN_ENV, "tok-secret"),
+            (CODEWIRE_ORGANIZATION_ID_ENV, "org_canonical"),
+            (CODEWIRE_ORG_ID_ENV, "org_alias"),
+        ]),
+    )
+    .expect("canonical org");
+    assert_eq!(canonical_wins.organization_id, "org_canonical");
+
+    // Key and token in the same source: API key wins.
+    let same_source = settings::resolve_settings(
+        &CodewireOptions::new(),
+        map_env(&[
+            (CODEWIRE_API_KEY_ENV, "cw_secret"),
+            (CODEWIRE_JWT_TOKEN_ENV, "tok-secret"),
+            (CODEWIRE_ORGANIZATION_ID_ENV, "org_1"),
+        ]),
+    )
+    .expect("same source");
+    assert_eq!(same_source.credential, CredentialKind::ApiKey);
+    assert_eq!(same_source.bearer, "cw_secret");
+    assert!(same_source.warnings.is_empty());
+
+    // Token in code beats API key in environment; ignored key and org fallback are warned without values.
+    let code_token = CodewireOptions::new().jwt_token("tok-code-secret");
+    let resolved = settings::resolve_settings(
+        &code_token,
+        map_env(&[
+            (CODEWIRE_API_KEY_ENV, "cw_env_secret"),
+            (CODEWIRE_ORGANIZATION_ID_ENV, "org_env"),
+            (crate::CODEWIRE_SERVER_URL_ENV, "https://selfhosted.example"),
+        ]),
+    )
+    .expect("code token beats env key");
+    assert_eq!(resolved.credential, CredentialKind::UserToken);
+    assert_eq!(resolved.bearer, "tok-code-secret");
+    assert_eq!(resolved.organization_id, "org_env");
+    assert_eq!(
+        resolved.config.server_url().as_str(),
+        "https://selfhosted.example/"
+    );
+    assert_eq!(resolved.warnings.len(), 2);
+    assert!(resolved.warnings[0].contains(CODEWIRE_API_KEY_ENV));
+    assert!(resolved.warnings[1].contains(CODEWIRE_ORGANIZATION_ID_ENV));
+    for warning in &resolved.warnings {
+        assert!(!warning.contains("cw_env_secret"));
+        assert!(!warning.contains("tok-code-secret"));
+    }
+
+    // Debug never leaks secrets.
+    let debug_options = format!("{code_token:?}");
+    assert!(
+        !debug_options.contains("tok-code-secret"),
+        "{debug_options}"
+    );
+    let debug_resolved = format!("{resolved:?}");
+    assert!(
+        !debug_resolved.contains("tok-code-secret"),
+        "{debug_resolved}"
+    );
+}
+
+#[tokio::test]
+async fn api_key_without_org_refuses_org_calls_before_sending() {
+    let server = MockServer::start().await;
+    let client = Codewire::from_options_with_env(
+        &CodewireOptions::new()
+            .api_key("cw_secret")
+            .client_config(ClientConfig::new(server.uri()).expect("server URL")),
+        map_env(&[]),
+    )
+    .expect("api key client without org");
+    assert_eq!(client.credential_kind(), Some(CredentialKind::ApiKey));
+    assert_eq!(client.org_id(), "");
+    assert!(!format!("{client:?}").contains("cw_secret"));
+
+    let err = client
+        .create_environment(CreateEnvironmentRequest::default())
+        .await
+        .err()
+        .expect("missing org refuses");
+    assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    assert!(
+        err.to_string().contains(CODEWIRE_ORGANIZATION_ID_ENV),
+        "{err}"
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty(),
+        "no request sent when organization is missing"
+    );
+}
+
+#[tokio::test]
+async fn create_environment_with_profile_resolves_revision_and_refuses_invalid_callers() {
+    let server = MockServer::start().await;
+
+    // 1. API key is refused before any request and names user token.
+    let api_err = codewire(&server)
+        .create_environment_with_profile(CreateEnvironmentRequest::default(), "work", true)
+        .await
+        .err()
+        .expect("api key refused");
+    assert_eq!(api_err.code(), ErrorCode::PermissionDenied);
+    assert!(
+        api_err.to_string().contains(CODEWIRE_JWT_TOKEN_ENV),
+        "{api_err}"
+    );
+    assert!(api_err.to_string().contains("cw auth token"), "{api_err}");
+
+    // 2. Missing confirmation is refused before any request.
+    let unconfirmed = user_token_codewire(&server)
+        .create_environment_with_profile(CreateEnvironmentRequest::default(), "work", false)
+        .await
+        .err()
+        .expect("confirmation required");
+    assert_eq!(unconfirmed.code(), ErrorCode::FailedPrecondition);
+    assert!(
+        unconfirmed
+            .to_string()
+            .contains("confirm_personal_credentials"),
+        "{unconfirmed}"
+    );
+
+    // 3. local: placement is refused before any request.
+    let local_err = user_token_codewire(&server)
+        .create_environment_with_profile(CreateEnvironmentRequest::default(), "local:work", true)
+        .await
+        .err()
+        .expect("local refused");
+    assert_eq!(local_err.code(), ErrorCode::InvalidArgument);
+
+    // 4. Conflicting profile and expected_profile_revision is refused before any request.
+    let conflict = user_token_codewire(&server)
+        .create_environment_with_profile(
+            CreateEnvironmentRequest {
+                expected_profile_revision: Some(2),
+                ..Default::default()
+            },
+            "work",
+            true,
+        )
+        .await
+        .err()
+        .expect("conflict refused");
+    assert_eq!(conflict.code(), ErrorCode::InvalidArgument);
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty(),
+        "all refusals happen before any request"
+    );
+
+    // 5. User token with confirmation resolves the profile revision and pins platform:id:<id>.
+    let expected_get = GetAccessProfileRequest {
+        selector: Some(get_access_profile_request::Selector::Name("work".into())),
+        ..Default::default()
+    };
+    Mock::given(method("POST"))
+        .and(path(GET_ACCESS_PROFILE_PATH))
+        .and(header("authorization", "Bearer test-user-token"))
+        .and(body_bytes(expected_get.encode_to_vec()))
+        .respond_with(unary(&GetAccessProfileResponse {
+            access_profile: AccessProfile {
+                id: "11111111-1111-1111-1111-111111111111".into(),
+                name: "work".into(),
+                revision: 7,
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let expected_create = CreateEnvironmentRequest {
+        org_id: "org_test".into(),
+        name: Some("agent".into()),
+        project_spec: ProjectSpec {
+            schema_version: 1,
+            image: "workspace".into(),
+            credentials: ProjectCredentialBinding {
+                profile: "platform:id:11111111-1111-1111-1111-111111111111".into(),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }
+        .into(),
+        expected_profile_revision: Some(7),
+        confirm_personal_credentials: true,
+        ..Default::default()
+    };
+    Mock::given(method("POST"))
+        .and(path(CREATE_ENVIRONMENT_PATH))
+        .and(header("authorization", "Bearer test-user-token"))
+        .and(body_bytes(expected_create.encode_to_vec()))
+        .respond_with(unary(&CreateEnvironmentResponse {
+            environment: Environment {
+                id: "env_bound".into(),
+                org_id: "org_test".into(),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let handle = user_token_codewire(&server)
+        .create_environment_with_profile(
+            CreateEnvironmentRequest {
+                name: Some("agent".into()),
+                project_spec: ProjectSpec {
+                    schema_version: 1,
+                    image: "workspace".into(),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            "work",
+            true,
+        )
+        .await
+        .expect("bound create");
+    assert_eq!(handle.id(), "env_bound");
 }
 
 #[tokio::test]

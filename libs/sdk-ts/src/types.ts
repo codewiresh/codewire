@@ -256,6 +256,9 @@ export interface CreateEnvironmentRequest {
   isolation_tier?: IsolationTier;
   visibility?: EnvironmentVisibility;
   project_spec: ProjectSpec;
+  /** Personal credential profile name or `id:<uuid>` to bind in one call.
+   * Requires a user token (`CODEWIRE_JWT_TOKEN`) and `confirm_personal_credentials: true`. */
+  profile?: string | null;
   expected_profile_revision?: bigint;
   confirm_personal_credentials?: boolean;
   confirm_personal_secrets?: boolean;

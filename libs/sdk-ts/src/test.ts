@@ -41,6 +41,7 @@ import { runSandboxIdentityTests } from "./sandbox-identity.test.js";
 import { runAuditTests } from "./audit.test.js";
 import { runCredentialTests } from "./credentials.test.js";
 import { runLabelTests } from "./labels.test.js";
+import { runProfileBindingTests } from "./profile-binding.test.js";
 import { runSettingsTests } from "./settings.test.js";
 import {
   assertAPIKeyConverterCoverage,
@@ -1982,6 +1983,7 @@ async function runTests() {
   await runAuditTests();
   await runCredentialTests();
   await runLabelTests();
+  await runProfileBindingTests();
   await runSettingsTests();
 }
 

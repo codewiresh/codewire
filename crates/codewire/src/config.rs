@@ -15,6 +15,7 @@ use deployment_ca::DeploymentTrust;
 pub use deployment_ca::{DeploymentCa, DeploymentCaError};
 
 pub const CODEWIRE_API_URL_ENV: &str = "CODEWIRE_API_URL";
+pub const CODEWIRE_SERVER_URL_ENV: &str = "CODEWIRE_SERVER_URL";
 pub const CODEWIRE_URL_ENV: &str = "CODEWIRE_URL";
 pub const DEFAULT_CODEWIRE_URL: &str = "https://codewire.sh";
 pub const DEFAULT_UNARY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,11 +72,12 @@ impl ClientConfig {
         })
     }
 
-    /// Preserve the legacy desktop's `CODEWIRE_API_URL` → `CODEWIRE_URL` →
-    /// production-default resolution without coupling the wrapper to that app.
+    /// Resolves `CODEWIRE_API_URL` → `CODEWIRE_SERVER_URL` → `CODEWIRE_URL` →
+    /// production default without coupling the wrapper to any app.
     pub fn from_env() -> Result<Self, ClientError> {
         Self::from_env_values(
             env::var(CODEWIRE_API_URL_ENV).ok(),
+            env::var(CODEWIRE_SERVER_URL_ENV).ok(),
             env::var(CODEWIRE_URL_ENV).ok(),
         )
     }
@@ -237,10 +239,12 @@ impl ClientConfig {
 
     fn from_env_values(
         api_url: Option<String>,
+        server_url: Option<String>,
         codewire_url: Option<String>,
     ) -> Result<Self, ClientError> {
         let server_url = api_url
             .filter(|value| !value.trim().is_empty())
+            .or_else(|| server_url.filter(|value| !value.trim().is_empty()))
             .or_else(|| codewire_url.filter(|value| !value.trim().is_empty()))
             .unwrap_or_else(|| DEFAULT_CODEWIRE_URL.to_owned());
         Self::new(server_url)
@@ -330,19 +334,29 @@ mod tests {
     fn desktop_environment_precedence_and_default_are_preserved() {
         let direct = ClientConfig::from_env_values(
             Some("https://api.example.test".into()),
+            Some("https://server.example.test".into()),
             Some("https://edge.example.test".into()),
         )
         .expect("direct URL");
         assert_eq!(direct.server_url().host_str(), Some("api.example.test"));
 
+        let server = ClientConfig::from_env_values(
+            Some("  ".into()),
+            Some("https://server.example.test".into()),
+            Some("https://edge.example.test".into()),
+        )
+        .expect("server URL");
+        assert_eq!(server.server_url().host_str(), Some("server.example.test"));
+
         let edge = ClientConfig::from_env_values(
             Some("  ".into()),
+            None,
             Some("https://edge.example.test".into()),
         )
         .expect("edge URL");
         assert_eq!(edge.server_url().host_str(), Some("edge.example.test"));
 
-        let default = ClientConfig::from_env_values(None, None).expect("default URL");
+        let default = ClientConfig::from_env_values(None, None, None).expect("default URL");
         assert_eq!(default.server_url().as_str(), "https://codewire.sh/");
     }
 

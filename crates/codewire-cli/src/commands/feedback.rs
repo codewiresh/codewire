@@ -240,7 +240,7 @@ fn anonymous_server_url(globals: &Globals, paths: &ResolvePaths, env: &impl conf
     globals
         .server
         .clone()
-        .or_else(|| env.var(config::CODEWIRE_SERVER_URL_ENV))
+        .or_else(|| config::env_server_url(env))
         .map(|url| config::normalize_server_url(&url))
         .filter(|url| !url.is_empty())
         .or_else(|| {

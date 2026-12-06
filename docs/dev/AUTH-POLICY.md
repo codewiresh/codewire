@@ -820,8 +820,8 @@ so only unsuspension brings it back.
   [Signing in from the environment](#signing-in-from-the-environment)
   specifies. Personal access profiles require the person's own bearer;
   supplying an organization API key cannot act as its owning user.
-  [User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped)
-  is the approved change to the second rule.
+  [User tokens and the CLI](#user-tokens-and-the-cli)
+  specifies user-token issuance, revocation, and personal-profile binding.
 - Workspace binding uses an exact-audience, Pod-bound Kubernetes token.
   Coordinator and daemon calls use distinct environment-scoped HMAC
   capabilities; the retired environment bearer is unsupported.
@@ -912,7 +912,7 @@ and the audit rows are not yet shipped, and are marked where they appear.
   Authentication joins `org_members`, so the key stops working when its
   creator leaves, and leaving also disables it. A key never binds a personal
   credential profile. A person's own profiles are reached with a user token
-  ([User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped)).
+  ([User tokens and the CLI](#user-tokens-and-the-cli)).
   Organization-owned credentials for keys are #5685.
 - **Permissions.** Each key carries a set of permissions, chosen when it is
   made and enforced on every call. A key acts with the smaller of its
@@ -1012,11 +1012,10 @@ minute per key and method.
 
 ## Signing in from the environment
 
-The owner decided this on 2026-11-21 (#5687, #5688). The TypeScript, Python
-and Go SDKs ship the configuration below; issuing a user token, binding a
-profile with one and the CLI's part are in
-[User tokens and the CLI](#user-tokens-and-the-cli-approved-not-yet-shipped),
-approved and not yet shipped. The journey is
+The owner decided this on 2026-11-21 (#5687, #5688). All four SDKs
+(TypeScript, Python, Go, and Rust) ship the configuration below; user-token
+issuance, single-call profile binding, and the CLI's environment override are
+in [User tokens and the CLI](#user-tokens-and-the-cli). The journey is
 [`docs/journeys/sdk-sign-in.md`](../journeys/sdk-sign-in.md).
 
 An SDK program, or a script, authenticates in one of two ways:
@@ -1027,7 +1026,7 @@ An SDK program, or a script, authenticates in one of two ways:
 1. code (the client's options);
 2. the process environment;
 3. `.env.local`, then `.env`, in the working directory (Python and
-   TypeScript only; Go reads no file);
+   TypeScript only; Go and Rust read no file);
 4. the defaults.
 
 | Field | Variable | Option |
@@ -1039,7 +1038,10 @@ An SDK program, or a script, authenticates in one of two ways:
 
 The options take each language's own case (`apiKey`, `jwtToken`,
 `organizationId`, `apiUrl`); in Go they are `New`'s key argument or
-`WithAPIKey`, `WithJWTToken`, `WithOrganizationID` and `WithAPIURL`. The
+`WithAPIKey`, `WithJWTToken`, `WithOrganizationID` and `WithAPIURL`; in Rust
+they are `CodewireOptions` methods (`.api_key`, `.jwt_token`,
+`.organization_id`, `.api_url`) passed to `Codewire::from_options`, or
+`Codewire::from_env()` for environment-only setup. The
 older option names still work: `orgId` and `baseUrl` in TypeScript,
 `org_id` and `base_url` in Python, `WithOrgID` and `WithBaseURL` in Go. An
 empty value counts as unset.
@@ -1075,7 +1077,7 @@ empty value counts as unset.
   variables.
 - **A user token with no organization** is refused, naming
   `CODEWIRE_ORGANIZATION_ID`.
-- **Each refusal comes before any request.** The TypeScript and Python
+- **Each refusal comes before any request.** The TypeScript, Python, and Rust
   clients refuse when they are built. Go's `New` returns no error, so each
   call of such a client returns `ErrNoCredentials` or
   `ErrUserTokenWithoutOrganization` without sending anything.
@@ -1087,21 +1089,16 @@ empty value counts as unset.
   them, and they appear in no error message and in no printed form of a
   client.
 
-## User tokens and the CLI (approved, not yet shipped)
+## User tokens and the CLI
 
-The owner decided this on 2026-11-21 (#5687, #5688). Until each part ships,
-nothing issues a user token for `CODEWIRE_JWT_TOKEN` (the SDKs send whatever
-token they are given as the bearer), an SDK binds no profile with one, and
-`cw` changes only as "What runs now" says. The change that ships a part moves
-it into [Signing in from the environment](#signing-in-from-the-environment).
-
-**What runs now (#5688):** the IdP issues user tokens, the product API
-admits them, and `cw auth token` asks for one through the token exchange, as
-below. Against a server from before the exchange, the command says that the
-server doesn't issue user tokens yet. A create or source update made with a
-user token binds the person's own profile without direct delivery, as
-"Credential profiles" below says. It never confirms personal application
-secrets (`user_token_not_allowed`).
+Decided on 2026-11-21 (#5687, #5688). The IdP issues user tokens, the product
+API admits them, `cw auth token` asks for one through the token exchange,
+Settings → API keys → User tokens lists and revokes them, and all four SDKs
+bind personal credential profiles in one call as below. Against a server from
+before the exchange, `cw auth token` says that the server doesn't issue user
+tokens yet. A create or source update made with a user token binds the person's
+own profile without direct delivery, as "Credential profiles" below says. It
+never confirms personal application secrets (`user_token_not_allowed`).
 - **Settings → API keys → User tokens** lists them and revokes one, through
   the routes below.
 - **Settings' routes:** `GET /api/auth/user-tokens?account_id=…` lists the
@@ -1186,15 +1183,16 @@ with a user token gets none of the direct delivery exceptions
 its credentials stay behind the proxy. A user token is made to be copied
 into environment variables and `.env` files, and can live forever, so a
 leaked one must never put a real Codex or Claude login into a Sandbox. Direct
-delivery stays for `cw`'s own sign-in and the dashboard. The server runs
-this now (#5688): the binding records a user token's confirmation apart from
-a sign-in's
+delivery stays for `cw`'s own sign-in and the dashboard. The server records a
+user token's confirmation apart from a sign-in's
 ([SECRETS-AND-CREDENTIALS.md](SECRETS-AND-CREDENTIALS.md#who-may-bind-a-personal-profile)).
-Not yet shipped: an SDK binds one in a single call:
+Each SDK binds a profile in a single call (`profile` + `confirm_personal_credentials`
+in TypeScript, Python, and Go; `Codewire::create_environment_with_profile` or
+`create_environment` with `project_spec.credentials.profile` in Rust):
 the program names the profile and states the confirmation, and the SDK reads
-the profile's revision itself. Before creating anything, the SDK refuses an
-API key asked for a profile, or a missing confirmation, and names the user
-token as the way.
+the profile's revision itself and pins `platform:id:<id>` plus that revision.
+Before creating anything, the SDK refuses an API key asked for a profile, or a
+missing confirmation, and names `CODEWIRE_JWT_TOKEN` (`cw auth token`) as the way.
 
 ## Protocol and error boundaries
 

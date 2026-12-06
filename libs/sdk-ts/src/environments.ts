@@ -47,11 +47,85 @@ function resolveOrgId(orgId: string): string {
   return orgId;
 }
 
+type ProfileSelector =
+  | { case: "accessProfileId"; value: string }
+  | { case: "name"; value: string };
+
+function parseProfileSelector(raw: string): ProfileSelector {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("codewire: profile must be a nonempty string");
+  }
+  if (trimmed.startsWith("local:")) {
+    throw new Error("codewire: cloud environments cannot use local credential profiles");
+  }
+  const selector = trimmed.startsWith("platform:") ? trimmed.slice("platform:".length) : trimmed;
+  if (selector.startsWith("id:")) {
+    const id = selector.slice("id:".length);
+    if (!id || id.includes("/") || /\s/.test(id)) {
+      throw new Error("codewire: invalid credential profile ID selector");
+    }
+    return { case: "accessProfileId", value: id };
+  }
+  const name = selector.startsWith("user/") ? selector.slice("user/".length) : selector;
+  if (!name) {
+    throw new Error("codewire: credential profile name must not be empty");
+  }
+  if (name.includes("/")) {
+    throw new Error("codewire: organization credential profile resolution is not supported yet");
+  }
+  return { case: "name", value: name };
+}
+
 export class Environments {
   constructor(
     private clients: CodewireClients,
     private orgId: string,
+    private credential: "api key" | "user token" | "unknown" = "unknown",
   ) {}
+
+  private async resolveProfileCreateBody(
+    body: CreateEnvironmentRequest,
+  ): Promise<CreateEnvironmentRequest> {
+    if (body.profile === undefined || body.profile === null) {
+      return body;
+    }
+    if (typeof body.profile !== "string" || body.profile.trim() === "") {
+      throw new Error("codewire: profile must be a nonempty string");
+    }
+    if (body.project_spec?.credentials !== undefined || body.expected_profile_revision !== undefined) {
+      throw new Error(
+        "codewire: do not set project_spec.credentials or expected_profile_revision when passing profile",
+      );
+    }
+    if (this.credential === "api key") {
+      throw new Error(
+        "codewire: an API key cannot bind a personal credential profile; " +
+        "use a user token (CODEWIRE_JWT_TOKEN from `cw auth token`)",
+      );
+    }
+    if (body.confirm_personal_credentials !== true) {
+      throw new Error(
+        "codewire: confirm_personal_credentials must be true to bind a personal credential profile",
+      );
+    }
+    const selector = parseProfileSelector(body.profile);
+    const response = await this.clients.accessProfiles.getAccessProfile({ selector });
+    const resolved = response.accessProfile;
+    if (!resolved || !resolved.id || resolved.revision <= 0n) {
+      throw new Error("codewire: access profile response omitted id or revision");
+    }
+    const { profile: _omitted, ...rest } = body;
+    return {
+      ...rest,
+      project_spec: {
+        ...body.project_spec,
+        credentials: { profile: `platform:id:${resolved.id}` },
+      },
+      expected_profile_revision: resolved.revision,
+      confirm_personal_credentials: true,
+    };
+  }
 
   /** Create a new environment. */
   async create(
@@ -59,16 +133,18 @@ export class Environments {
     opts?: { wait?: boolean; waitTimeout?: number },
   ): Promise<Environment> {
     try {
+      const orgId = resolveOrgId(this.orgId);
+      const resolvedBody = await this.resolveProfileCreateBody(body);
       const response = await this.clients.environments.createEnvironment(
-        toProtoCreateEnvironmentRequest(resolveOrgId(this.orgId), body),
+        toProtoCreateEnvironmentRequest(orgId, resolvedBody),
       );
       if (!response.environment) {
         throw new Error("environment response omitted environment");
       }
       const data = fromProtoEnvironment(response.environment);
-      const expectedSources = createEnvironmentSourceSelection(body);
+      const expectedSources = createEnvironmentSourceSelection(resolvedBody);
       if (
-        data.org_id !== resolveOrgId(this.orgId) ||
+        data.org_id !== orgId ||
         data.source_selection === undefined ||
         !environmentSourceSelectionAcknowledges(data.source_selection, expectedSources)
       ) {

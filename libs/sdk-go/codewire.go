@@ -33,6 +33,7 @@ type Client struct {
 
 	baseURL    string
 	orgID      string
+	credential string
 	httpClient *http.Client
 	// auth holds the bearer behind a pointer, so printing a Client never
 	// shows it.
@@ -125,6 +126,7 @@ func New(apiKey string, opts ...Option) *Client {
 	c.pending = nil
 	c.baseURL = resolved.apiURL
 	c.orgID = resolved.organizationID
+	c.credential = resolved.credential
 	c.auth = bearerInterceptor{bearer: &resolved.bearer}
 	if err != nil {
 		c.settingsErr = err

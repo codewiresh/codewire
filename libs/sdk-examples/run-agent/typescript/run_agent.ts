@@ -1,14 +1,13 @@
 // Runs a coding agent in an environment on a small project, without a
-// terminal, and prints the change it made. Reads CODEWIRE_API_KEY,
-// CODEWIRE_ORG_ID and, for a server other than the hosted one,
-// CODEWIRE_API_URL.
+// terminal, and prints the change it made. Reads CODEWIRE_API_KEY or
+// CODEWIRE_JWT_TOKEN, CODEWIRE_ORGANIZATION_ID (or CODEWIRE_ORG_ID) and,
+// for a server other than the hosted one, CODEWIRE_API_URL.
 //
 //   npm start
 //
-// RUN_AGENT_COMMAND replaces the agent command, which by default is Claude
-// Code without a terminal. Claude Code needs a Claude credential in the
-// environment; a program signed in with an API key can't bind a profile
-// yet (#5687).
+// Set CODEWIRE_PROFILE to bind a personal credential profile (requires
+// CODEWIRE_JWT_TOKEN from `cw auth token`). RUN_AGENT_COMMAND replaces the
+// agent command, which by default is Claude Code without a terminal.
 
 import { Codewire, type Environment } from "@codewire/sdk";
 
@@ -61,9 +60,11 @@ async function useEnvironment(env: Environment): Promise<void> {
 
 async function runAgent(): Promise<void> {
   const codewire = new Codewire({ timeout: 300_000 });
+  const profile = process.env.CODEWIRE_PROFILE?.trim() || undefined;
   const env = await codewire.environments.create(
     {
       name: "typescript-sdk-run-agent",
+      ...(profile ? { profile, confirm_personal_credentials: true } : {}),
       project_spec: {
         schema_version: 1,
         image: "workspace",

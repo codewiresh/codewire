@@ -73,7 +73,9 @@ class Codewire:
         self._connect = ConnectTransport(
             settings.api_url, settings.bearer, timeout=timeout, http_client=http_client
         )
-        self._context = ConnectContext(self._connect, settings.organization_id)
+        self._context = ConnectContext(
+            self._connect, settings.organization_id, credential=settings.credential
+        )
         self.environments = Environments(self._context)
         self.presets = Presets(self._context)
         self.api_keys = APIKeys(self._context)

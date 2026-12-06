@@ -7,29 +7,34 @@
 //! reaches every other call.
 
 use std::env;
+use std::fmt;
 use std::time::Duration;
 
 use bytes::Bytes;
 use connectrpc::ErrorCode;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 
+mod profile;
+mod settings;
+
+pub use settings::{
+    CODEWIRE_API_KEY_ENV, CODEWIRE_JWT_TOKEN_ENV, CODEWIRE_ORG_ID_ENV,
+    CODEWIRE_ORGANIZATION_ID_ENV, CodewireOptions, CredentialKind,
+};
+
 use crate::desktop::{
     EnvironmentDesktop, GetDesktopRequest, StartDesktopRequest, StopDesktopRequest,
 };
 use crate::{
-    ClientConfig, ClientError, CodewireClient, CreateEnvironmentRequest, CreatePortRequest,
-    CreatePortResponse, DeleteEnvironmentRequest, DeletePortRequest, DownloadFileRequest,
-    Environment, EnvironmentState, ExecRequest, ExecResponse, FileEntry, GetEnvironmentRequest,
+    ClientError, CodewireClient, CreateEnvironmentRequest, CreatePortRequest, CreatePortResponse,
+    DeleteEnvironmentRequest, DeletePortRequest, DownloadFileRequest, Environment,
+    EnvironmentState, ExecRequest, ExecResponse, FileEntry, GetEnvironmentRequest,
     ListFilesRequest, ListFilesResponse, ListPortsRequest, ListPortsResponse,
-    ResumeEnvironmentRequest, StartEnvironmentRequest, StatFileRequest, StaticTokenProvider,
-    StopEnvironmentRequest, SuspendEnvironmentRequest, UploadFileHeader, UploadFileRequest,
-    UploadFileResponse, WriteFile, WriteFilesRequest, download_file_response, upload_file_request,
+    ProjectCredentialBinding, ResumeEnvironmentRequest, StartEnvironmentRequest, StatFileRequest,
+    StaticTokenProvider, StopEnvironmentRequest, SuspendEnvironmentRequest, UploadFileHeader,
+    UploadFileRequest, UploadFileResponse, WriteFile, WriteFilesRequest, download_file_response,
+    upload_file_request,
 };
-
-/// The API key the SDKs read, a `cw_` key or an OAuth access token.
-pub const CODEWIRE_API_KEY_ENV: &str = "CODEWIRE_API_KEY";
-/// The organization the SDKs act in.
-pub const CODEWIRE_ORG_ID_ENV: &str = "CODEWIRE_ORG_ID";
 
 /// How often [`EnvironmentHandle::wait_ready`] polls when the server names no
 /// interval.
@@ -40,38 +45,56 @@ const UPLOAD_CHUNK: usize = 256 * 1024;
 /// a missing organization or environment.
 const FILE_NOT_FOUND_REASON: &str = "FILE_NOT_FOUND";
 
-/// A Codewire client bound to one organization.
+/// A Codewire client configured with an API key or a user token and an
+/// optional default organization.
 #[derive(Clone)]
 pub struct Codewire {
     client: CodewireClient,
     org_id: String,
+    credential: Option<CredentialKind>,
+}
+
+impl fmt::Debug for Codewire {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Codewire")
+            .field("api_url", &self.client.config().server_url().as_str())
+            .field("org_id", &self.org_id)
+            .field("credential", &self.credential)
+            .finish()
+    }
 }
 
 impl Codewire {
-    /// Reads `CODEWIRE_API_KEY` and `CODEWIRE_ORG_ID`, and the server from
-    /// `CODEWIRE_API_URL`, then `CODEWIRE_URL`, then the hosted service.
+    /// Reads credentials and defaults from the process environment according to
+    /// `docs/dev/AUTH-POLICY.md` ("Signing in from the environment"):
+    /// `CODEWIRE_API_KEY` or `CODEWIRE_JWT_TOKEN` (API key wins when both are
+    /// set), `CODEWIRE_ORGANIZATION_ID` (alias `CODEWIRE_ORG_ID`), and
+    /// `CODEWIRE_API_URL` / `CODEWIRE_SERVER_URL` / `CODEWIRE_URL` (default
+    /// `https://codewire.sh`).
     pub fn from_env() -> Result<Self, ClientError> {
-        Self::from_env_values(
-            env::var(CODEWIRE_API_KEY_ENV).ok(),
-            env::var(CODEWIRE_ORG_ID_ENV).ok(),
-            ClientConfig::from_env()?,
-        )
+        Self::from_options(CodewireOptions::default())
     }
 
-    fn from_env_values(
-        api_key: Option<String>,
-        org_id: Option<String>,
-        config: ClientConfig,
+    /// Builds a client from code-level [`CodewireOptions`], falling back to the
+    /// process environment and default server.
+    pub fn from_options(options: CodewireOptions) -> Result<Self, ClientError> {
+        Self::from_options_with_env(&options, |name| env::var(name).ok())
+    }
+
+    fn from_options_with_env(
+        options: &CodewireOptions,
+        getenv: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ClientError> {
-        let api_key = api_key.filter(|key| !key.is_empty()).ok_or_else(|| {
-            ClientError::new(
-                ErrorCode::Unauthenticated,
-                format!("set {CODEWIRE_API_KEY_ENV} to a Codewire API key"),
-            )
-        })?;
-        let org_id = org_id.unwrap_or_default();
-        let client = CodewireClient::new(config, StaticTokenProvider::new(api_key)?)?;
-        Self::new(client, org_id)
+        let resolved = settings::resolve_settings(options, getenv)?;
+        settings::report_once(&resolved.warnings);
+        let client =
+            CodewireClient::new(resolved.config, StaticTokenProvider::new(resolved.bearer)?)?;
+        Ok(Self {
+            client,
+            org_id: resolved.organization_id,
+            credential: Some(resolved.credential),
+        })
     }
 
     /// Binds an existing client to an organization.
@@ -80,10 +103,14 @@ impl Codewire {
         if org_id.trim().is_empty() {
             return Err(ClientError::new(
                 ErrorCode::InvalidArgument,
-                format!("set {CODEWIRE_ORG_ID_ENV} to the organization's ID"),
+                format!("set {CODEWIRE_ORGANIZATION_ID_ENV} to the organization's ID"),
             ));
         }
-        Ok(Self { client, org_id })
+        Ok(Self {
+            client,
+            org_id,
+            credential: None,
+        })
     }
 
     /// The client underneath, for every call this type doesn't wrap.
@@ -95,13 +122,116 @@ impl Codewire {
         &self.org_id
     }
 
+    /// The credential kind resolved by [`Self::from_env`] or
+    /// [`Self::from_options`], or `None` when built from a custom
+    /// [`CodewireClient`] via [`Self::new`].
+    pub fn credential_kind(&self) -> Option<CredentialKind> {
+        self.credential
+    }
+
+    fn resolve_org_id(&self, field: &mut String) -> Result<(), ClientError> {
+        fill(field, &self.org_id);
+        if field.trim().is_empty() {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "an organization is required: set {CODEWIRE_ORGANIZATION_ID_ENV} \
+                     or pass organization_id in CodewireOptions"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates an environment, in this client's organization when the
     /// request names none.
+    ///
+    /// When `request.project_spec.credentials.profile` is set without
+    /// `expected_profile_revision`, this resolves the profile's current
+    /// revision automatically after verifying that the caller is not using an
+    /// API key and has set `confirm_personal_credentials = true`.
     pub async fn create_environment(
         &self,
         mut request: CreateEnvironmentRequest,
     ) -> Result<EnvironmentHandle, ClientError> {
-        fill(&mut request.org_id, &self.org_id);
+        self.resolve_org_id(&mut request.org_id)?;
+        let requested_profile = request
+            .project_spec
+            .as_option()
+            .and_then(|spec| spec.credentials.as_option())
+            .map(|credentials| credentials.profile.trim().to_owned())
+            .filter(|profile| !profile.is_empty());
+        if let Some(profile_ref) = requested_profile {
+            if self.credential == Some(CredentialKind::ApiKey) {
+                return Err(profile::refuse_api_key_profile_binding());
+            }
+            if !request.confirm_personal_credentials {
+                return Err(profile::refuse_unconfirmed_profile_binding());
+            }
+            if request.expected_profile_revision.is_none() {
+                let (canonical_profile, revision) = profile::resolve_profile_binding(
+                    &self.client,
+                    self.credential,
+                    &profile_ref,
+                    request.confirm_personal_credentials,
+                )
+                .await?;
+                let spec = request.project_spec.get_or_insert_default();
+                spec.credentials = Some(ProjectCredentialBinding {
+                    profile: canonical_profile,
+                    ..Default::default()
+                })
+                .into();
+                request.expected_profile_revision = Some(revision);
+            }
+        }
+        self.send_create_environment(request).await
+    }
+
+    /// Creates an environment bound to the named personal credential profile in
+    /// one call: verifies that the client uses a user token (not an API key)
+    /// and that `confirm_personal_credentials` is true, reads the profile's
+    /// current revision, pins it on the request, and creates the environment.
+    pub async fn create_environment_with_profile(
+        &self,
+        mut request: CreateEnvironmentRequest,
+        profile_name: impl AsRef<str>,
+        confirm_personal_credentials: bool,
+    ) -> Result<EnvironmentHandle, ClientError> {
+        self.resolve_org_id(&mut request.org_id)?;
+        let already_sets_profile = request
+            .project_spec
+            .as_option()
+            .and_then(|spec| spec.credentials.as_option())
+            .is_some_and(|credentials| !credentials.profile.trim().is_empty());
+        if already_sets_profile || request.expected_profile_revision.is_some() {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                "do not set project_spec.credentials or expected_profile_revision when passing a profile argument",
+            ));
+        }
+        let (canonical_profile, revision) = profile::resolve_profile_binding(
+            &self.client,
+            self.credential,
+            profile_name.as_ref(),
+            confirm_personal_credentials,
+        )
+        .await?;
+        let spec = request.project_spec.get_or_insert_default();
+        spec.credentials = Some(ProjectCredentialBinding {
+            profile: canonical_profile,
+            ..Default::default()
+        })
+        .into();
+        request.expected_profile_revision = Some(revision);
+        request.confirm_personal_credentials = true;
+        self.send_create_environment(request).await
+    }
+
+    async fn send_create_environment(
+        &self,
+        request: CreateEnvironmentRequest,
+    ) -> Result<EnvironmentHandle, ClientError> {
         let response = self.client.create_environment(request).await?;
         let environment = response.environment.into_option().ok_or_else(|| {
             ClientError::new(
@@ -117,10 +247,12 @@ impl Codewire {
         &self,
         environment_id: impl Into<String>,
     ) -> Result<EnvironmentHandle, ClientError> {
+        let mut org_id = String::new();
+        self.resolve_org_id(&mut org_id)?;
         let mut handle = self.handle(
             Environment {
                 id: environment_id.into(),
-                org_id: self.org_id.clone(),
+                org_id,
                 ..Default::default()
             },
             None,

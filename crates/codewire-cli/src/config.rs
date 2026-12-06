@@ -28,6 +28,7 @@ pub mod selection;
 
 pub const CW_CONFIG_DIR_ENV: &str = "CW_CONFIG_DIR";
 pub const CW_MESH_DATA_DIR_ENV: &str = "CW_MESH_DATA_DIR";
+pub const CODEWIRE_API_URL_ENV: &str = "CODEWIRE_API_URL";
 pub const CODEWIRE_SERVER_URL_ENV: &str = "CODEWIRE_SERVER_URL";
 pub const CODEWIRE_API_KEY_ENV: &str = "CODEWIRE_API_KEY";
 /// Overrides the saved default organization for one invocation, as
@@ -356,6 +357,12 @@ pub fn oauth_credentials_path(config_dir: &Path) -> PathBuf {
     config_dir.join("credentials.json")
 }
 
+/// Reads the server override from the environment (`CODEWIRE_API_URL`, then
+/// `CODEWIRE_SERVER_URL`), matching `docs/dev/AUTH-POLICY.md`.
+pub fn env_server_url(env: &impl Env) -> Option<String> {
+    trim_opt(env.var(CODEWIRE_API_URL_ENV)).or_else(|| trim_opt(env.var(CODEWIRE_SERVER_URL_ENV)))
+}
+
 pub fn resolve_platform(
     opts: PlatformResolveOptions,
     paths: &ResolvePaths,
@@ -363,7 +370,7 @@ pub fn resolve_platform(
 ) -> Result<ResolvedPlatformConfig, ConfigError> {
     let config_result = load_platform_config(&paths.platform_config_dir);
     let explicit_server = trim_opt(opts.server_url);
-    let env_server = trim_opt(env.var(CODEWIRE_SERVER_URL_ENV));
+    let env_server = env_server_url(env);
     let server_from_override = explicit_server.is_some() || env_server.is_some();
 
     let mut server_url = explicit_server.or(env_server);
@@ -472,15 +479,15 @@ pub fn resolve_platform(
 }
 
 /// The selected platform server without requiring a sign-in: `--server`,
-/// then `CODEWIRE_SERVER_URL`, then the saved login's server, then the
-/// sandbox's.
+/// then `CODEWIRE_API_URL`, then `CODEWIRE_SERVER_URL`, then the saved login's
+/// server, then the sandbox's.
 pub fn resolve_platform_server_url(
     explicit: Option<String>,
     paths: &ResolvePaths,
     env: &impl Env,
 ) -> Option<String> {
     trim_opt(explicit)
-        .or_else(|| trim_opt(env.var(CODEWIRE_SERVER_URL_ENV)))
+        .or_else(|| env_server_url(env))
         .or_else(|| {
             load_platform_config(&paths.platform_config_dir)
                 .ok()
@@ -670,8 +677,7 @@ pub fn local_account(
     }
     let config = load_platform_config(&paths.platform_config_dir).ok()?;
     let server_url = normalize_server_url(&config.server_url);
-    if let Some(overridden) =
-        trim_opt(explicit_server).or_else(|| trim_opt(env.var(CODEWIRE_SERVER_URL_ENV)))
+    if let Some(overridden) = trim_opt(explicit_server).or_else(|| env_server_url(env))
         && !same_server_url(&overridden, &server_url)
     {
         return None;
@@ -1878,6 +1884,34 @@ mod tests {
         assert_eq!(resolved.server_url, "https://api.codewire.test");
         assert_eq!(resolved.session_token, "cw_env_only");
         assert!(!format!("{resolved:?}").contains("cw_env_only"));
+    }
+
+    #[test]
+    fn platform_accepts_codewire_api_url_ahead_of_server_url() {
+        let home = tempfile::tempdir().unwrap();
+        let api_only = MapEnv::new([
+            (CODEWIRE_API_KEY_ENV, "cw_env_api"),
+            (CODEWIRE_API_URL_ENV, "https://api-only.codewire.test"),
+        ]);
+        let paths = paths(home.path(), &api_only);
+        write_platform_config(&paths.platform_config_dir, "https://saved.codewire.test");
+
+        let resolved =
+            resolve_platform(PlatformResolveOptions::default(), &paths, &api_only).unwrap();
+        assert_eq!(resolved.server_url, "https://api-only.codewire.test");
+        assert_eq!(resolved.session_token, "cw_env_api");
+        assert!(!resolved.used_config_token);
+
+        let both = MapEnv::new([
+            (CODEWIRE_API_KEY_ENV, "cw_env_both"),
+            (CODEWIRE_API_URL_ENV, "https://api-first.codewire.test"),
+            (
+                CODEWIRE_SERVER_URL_ENV,
+                "https://server-second.codewire.test",
+            ),
+        ]);
+        let resolved = resolve_platform(PlatformResolveOptions::default(), &paths, &both).unwrap();
+        assert_eq!(resolved.server_url, "https://api-first.codewire.test");
     }
 
     const SANDBOX_SERVER: &str = codewire_daemon_proto::SANDBOX_SERVER_URL_ENV;

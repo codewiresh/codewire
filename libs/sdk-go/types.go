@@ -250,6 +250,10 @@ type CreateEnvironmentBody struct {
 	IsolationTier              *string     `json:"isolation_tier,omitempty"`
 	Visibility                 *string     `json:"visibility,omitempty"`
 	ProjectSpec                ProjectSpec `json:"project_spec"`
+	// Profile names a personal credential profile (name or `id:<uuid>`) to bind
+	// in one call. Requires a user token (`CODEWIRE_JWT_TOKEN`) and
+	// ConfirmPersonalCredentials = true.
+	Profile                    string      `json:"profile,omitempty"`
 	ExpectedProfileRevision    *uint64     `json:"expected_profile_revision,omitempty"`
 	ConfirmPersonalCredentials bool        `json:"confirm_personal_credentials,omitempty"`
 	ConfirmPersonalSecrets     bool        `json:"confirm_personal_secrets,omitempty"`
