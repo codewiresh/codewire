@@ -6,6 +6,7 @@
   <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
   <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css"><link rel="stylesheet" href="../../routes/network-policies.css">
   <script src="../../dashboard.js" defer></script>
+  <script src="../../network-policies.js" defer></script>
 </head>
 <body class="cw-body" data-dashboard-app>
   <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>network policies</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-org-management-page"><div class="cw-org-management-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
@@ -16,6 +17,7 @@
 <ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html" aria-current="page">Network policies</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="/example-org/members/">Members</a></li><li><a class="cw-nav-link" href="/example-org/billing/">Billing</a></li></ul>
 </nav></aside><div class="cw-context-main cw-network-policies">
     <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><h1 class="cw-page-title">Network policies</h1><button class="cw-button" type="button" data-dialog-open="create-network-policy" aria-haspopup="dialog" aria-controls="create-network-policy">Create policy</button></div><p class="cw-page-description">What your organization's Sandboxes may reach on the Internet. A policy allows names, wildcards or address ranges, each on its TCP ports.</p></header>
+    <div class="cw-network-policies" id="network-policies-list" data-network-policies-list data-organization-id="example-org" data-refresh-url="/example-org/_fragments/network-policies">
     <section class="cw-section" aria-labelledby="network-policies-builtin-title">
       <div class="cw-section-header"><div><h2 id="network-policies-builtin-title" class="cw-section-title">Built in</h2></div></div>
       <ul class="cw-list cw-network-policy-list">
@@ -25,6 +27,7 @@
     </section>
     <section class="cw-empty" aria-labelledby="network-policies-empty-title"><h2 id="network-policies-empty-title" class="cw-empty-title">No policies yet</h2><p class="cw-empty-copy">By default, Sandboxes with no policy can reach any public address. Create a policy to lock them down further.</p><button class="cw-button" type="button" data-dialog-open="create-network-policy" aria-haspopup="dialog" aria-controls="create-network-policy">Create policy</button><p class="cw-empty-hint">Or from a terminal: <code>cw --cloud policy create NAME --allow docs.rs:443</code></p></section>
     <p class="cw-network-policy-note">3 Sandboxes select no policy and reach any public address on any TCP port. Policies on your own computer, for local VMs, stay in <code>cw --local policy</code>; the same name here and there is two policies.</p>
+    </div>
     <dialog class="cw-dialog" data-dialog id="create-network-policy" aria-labelledby="create-network-policy-title"><header class="cw-dialog-header"><h2 id="create-network-policy-title">Create a network policy</h2></header>
       <form class="cw-dialog-body cw-form" id="create-network-policy-form" method="post" action="#"><input type="hidden" name="_csrf" value="design-fixture-only">
         <div class="cw-field"><label class="cw-label" for="network-policy-name">Name</label><input class="cw-input cw-input--mono" id="network-policy-name" name="name" value="" maxlength="64" pattern="[a-z0-9]([a-z0-9._\-]{0,62}[a-z0-9])?" autocomplete="off" required aria-describedby="network-policy-name-help"><p class="cw-field-help" id="network-policy-name-help">Lowercase letters, digits, dots and dashes.</p></div>

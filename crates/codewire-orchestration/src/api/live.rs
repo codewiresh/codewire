@@ -2,7 +2,8 @@
 //! designs/live-updates.md).
 //!
 //! One process-wide `LISTEN` on `environment_changes`, `resize_changes`,
-//! `credit_changes` and `audit_changes` fans each notice out over a broadcast
+//! `credit_changes`, `audit_changes`, `session_changes` and
+//! `network_policy_changes` fans each notice out over a broadcast
 //! channel, as
 //! [`super::log_notifications`] does for environment logs. Each watch keeps
 //! the notices for the organizations its caller belonged to when it opened,
@@ -39,6 +40,10 @@ pub(crate) const AUDIT_CHANGES_CHANNEL: &str = "audit_changes";
 /// A Sandbox's sessions or OSC 7501 program status changed (#7039);
 /// `org:environment`, sent by session mutations and status transitions.
 pub(crate) const SESSION_CHANGES_CHANNEL: &str = "session_changes";
+/// An organization's network policies or Sandbox selections changed (#5114);
+/// `org`, sent by network policy and selection writes.
+pub(crate) const NETWORK_POLICY_CHANGES_CHANNEL: &str =
+    codewire_orchestration_core::network_policies::NETWORK_POLICY_CHANGES_CHANNEL;
 /// Watches one account may hold at once in this process: about one per open
 /// signed-in tab.
 pub const MAX_WATCHES_PER_ACCOUNT: usize = 16;
@@ -80,6 +85,9 @@ pub(crate) enum LiveSignal {
         org: Arc<str>,
         environment: Arc<str>,
     },
+    NetworkPolicy {
+        org: Arc<str>,
+    },
     /// Notices may have been missed while the listener was not listening.
     Resync,
 }
@@ -90,6 +98,9 @@ impl LiveSignal {
     pub(crate) fn from_notice(channel: &str, payload: &str) -> Option<Self> {
         match channel {
             CREDIT_CHANGES_CHANNEL => valid_id(payload).then(|| Self::Credit {
+                org: payload.into(),
+            }),
+            NETWORK_POLICY_CHANGES_CHANNEL => valid_id(payload).then(|| Self::NetworkPolicy {
                 org: payload.into(),
             }),
             ENVIRONMENT_CHANGES_CHANNEL
@@ -144,6 +155,9 @@ pub(crate) enum LiveEvent {
         org: Arc<str>,
         environment: Arc<str>,
     },
+    NetworkPolicy {
+        org: Arc<str>,
+    },
 }
 
 /// Whose notices a watch passes on:
@@ -185,7 +199,9 @@ impl Audience {
     fn passes(&self, signal: &LiveSignal) -> bool {
         match signal {
             LiveSignal::Resync => true,
-            LiveSignal::Credit { org } => self.organizations.contains(&**org),
+            LiveSignal::Credit { org } | LiveSignal::NetworkPolicy { org } => {
+                self.organizations.contains(&**org)
+            }
             LiveSignal::Sandbox { org, environment } | LiveSignal::Resize { org, environment } => {
                 self.organizations.contains(&**org)
                     && (self.admin_organizations.contains(&**org)
@@ -341,6 +357,7 @@ async fn listen(pool: &PgPool, notifications: &LiveNotifications) -> anyhow::Res
             CREDIT_CHANGES_CHANNEL,
             AUDIT_CHANGES_CHANNEL,
             SESSION_CHANGES_CHANNEL,
+            NETWORK_POLICY_CHANGES_CHANNEL,
         ])
         .await?;
     notifications.resync();
@@ -489,6 +506,7 @@ pub(crate) fn start_live_watch(
                             LiveSignal::Credit { org } => LiveEvent::Credit { org },
                             LiveSignal::Audit { org, environment } => LiveEvent::Audit { org, environment },
                             LiveSignal::Session { org, environment } => LiveEvent::Session { org, environment },
+                            LiveSignal::NetworkPolicy { org } => LiveEvent::NetworkPolicy { org },
                             LiveSignal::Resync => LiveEvent::Resync,
                         }
                     }

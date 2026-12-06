@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/console/v1/live.proto.
  */
 export const file_codewire_console_v1_live: GenFile = /*@__PURE__*/
-  fileDesc("Ch5jb2Rld2lyZS9jb25zb2xlL3YxL2xpdmUucHJvdG8SE2NvZGV3aXJlLmNvbnNvbGUudjEiDgoMV2F0Y2hSZXF1ZXN0IpQDCg1XYXRjaFJlc3BvbnNlEjEKBnJlc3luYxgBIAEoCzIfLmNvZGV3aXJlLmNvbnNvbGUudjEuTGl2ZVJlc3luY0gAEjcKCWhlYXJ0YmVhdBgCIAEoCzIiLmNvZGV3aXJlLmNvbnNvbGUudjEuTGl2ZUhlYXJ0YmVhdEgAEjYKB3NhbmRib3gYAyABKAsyIy5jb2Rld2lyZS5jb25zb2xlLnYxLlNhbmRib3hDaGFuZ2VkSAASNAoGcmVzaXplGAQgASgLMiIuY29kZXdpcmUuY29uc29sZS52MS5SZXNpemVDaGFuZ2VkSAASNAoGY3JlZGl0GAUgASgLMiIuY29kZXdpcmUuY29uc29sZS52MS5DcmVkaXRDaGFuZ2VkSAASMgoFYXVkaXQYBiABKAsyIS5jb2Rld2lyZS5jb25zb2xlLnYxLkF1ZGl0Q2hhbmdlZEgAEjYKB3Nlc3Npb24YByABKAsyIy5jb2Rld2lyZS5jb25zb2xlLnYxLlNlc3Npb25DaGFuZ2VkSABCBwoFZXZlbnQiDAoKTGl2ZVJlc3luYyI8Cg1MaXZlSGVhcnRiZWF0EisKB3NlbnRfYXQYASABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIjgKDlNhbmRib3hDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSI3Cg1SZXNpemVDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSI2CgxBdWRpdENoYW5nZWQSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJIjgKDlNlc3Npb25DaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSIfCg1DcmVkaXRDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCTJfCgtMaXZlU2VydmljZRJQCgVXYXRjaBIhLmNvZGV3aXJlLmNvbnNvbGUudjEuV2F0Y2hSZXF1ZXN0GiIuY29kZXdpcmUuY29uc29sZS52MS5XYXRjaFJlc3BvbnNlMAFC3AEKF2NvbS5jb2Rld2lyZS5jb25zb2xlLnYxQglMaXZlUHJvdG9QAVpIZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL2NvbnNvbGUvdjE7Y29uc29sZXYxogIDQ0NYqgITQ29kZXdpcmUuQ29uc29sZS5WMcoCE0NvZGV3aXJlXENvbnNvbGVcVjHiAh9Db2Rld2lyZVxDb25zb2xlXFYxXEdQQk1ldGFkYXRh6gIVQ29kZXdpcmU6OkNvbnNvbGU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("Ch5jb2Rld2lyZS9jb25zb2xlL3YxL2xpdmUucHJvdG8SE2NvZGV3aXJlLmNvbnNvbGUudjEiDgoMV2F0Y2hSZXF1ZXN0ItkDCg1XYXRjaFJlc3BvbnNlEjEKBnJlc3luYxgBIAEoCzIfLmNvZGV3aXJlLmNvbnNvbGUudjEuTGl2ZVJlc3luY0gAEjcKCWhlYXJ0YmVhdBgCIAEoCzIiLmNvZGV3aXJlLmNvbnNvbGUudjEuTGl2ZUhlYXJ0YmVhdEgAEjYKB3NhbmRib3gYAyABKAsyIy5jb2Rld2lyZS5jb25zb2xlLnYxLlNhbmRib3hDaGFuZ2VkSAASNAoGcmVzaXplGAQgASgLMiIuY29kZXdpcmUuY29uc29sZS52MS5SZXNpemVDaGFuZ2VkSAASNAoGY3JlZGl0GAUgASgLMiIuY29kZXdpcmUuY29uc29sZS52MS5DcmVkaXRDaGFuZ2VkSAASMgoFYXVkaXQYBiABKAsyIS5jb2Rld2lyZS5jb25zb2xlLnYxLkF1ZGl0Q2hhbmdlZEgAEjYKB3Nlc3Npb24YByABKAsyIy5jb2Rld2lyZS5jb25zb2xlLnYxLlNlc3Npb25DaGFuZ2VkSAASQwoObmV0d29ya19wb2xpY3kYCCABKAsyKS5jb2Rld2lyZS5jb25zb2xlLnYxLk5ldHdvcmtQb2xpY3lDaGFuZ2VkSABCBwoFZXZlbnQiDAoKTGl2ZVJlc3luYyI8Cg1MaXZlSGVhcnRiZWF0EisKB3NlbnRfYXQYASABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIjgKDlNhbmRib3hDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSI3Cg1SZXNpemVDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSI2CgxBdWRpdENoYW5nZWQSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJIjgKDlNlc3Npb25DaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSIfCg1DcmVkaXRDaGFuZ2VkEg4KBm9yZ19pZBgBIAEoCSImChROZXR3b3JrUG9saWN5Q2hhbmdlZBIOCgZvcmdfaWQYASABKAkyXwoLTGl2ZVNlcnZpY2USUAoFV2F0Y2gSIS5jb2Rld2lyZS5jb25zb2xlLnYxLldhdGNoUmVxdWVzdBoiLmNvZGV3aXJlLmNvbnNvbGUudjEuV2F0Y2hSZXNwb25zZTABQtwBChdjb20uY29kZXdpcmUuY29uc29sZS52MUIJTGl2ZVByb3RvUAFaSGdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS9jb25zb2xlL3YxO2NvbnNvbGV2MaICA0NDWKoCE0NvZGV3aXJlLkNvbnNvbGUuVjHKAhNDb2Rld2lyZVxDb25zb2xlXFYx4gIfQ29kZXdpcmVcQ29uc29sZVxWMVxHUEJNZXRhZGF0YeoCFUNvZGV3aXJlOjpDb25zb2xlOjpWMWIGcHJvdG8z", [file_google_protobuf_timestamp]);
 
 /**
  * @generated from message codewire.console.v1.WatchRequest
@@ -94,6 +94,14 @@ export type WatchResponse = Message<"codewire.console.v1.WatchResponse"> & {
      */
     value: SessionChanged;
     case: "session";
+  } | {
+    /**
+     * An organization's network policies or Sandbox selections changed (#5114).
+     *
+     * @generated from field: codewire.console.v1.NetworkPolicyChanged network_policy = 8;
+     */
+    value: NetworkPolicyChanged;
+    case: "networkPolicy";
   } | { case: undefined; value?: undefined };
 };
 
@@ -238,6 +246,23 @@ export type CreditChanged = Message<"codewire.console.v1.CreditChanged"> & {
  */
 export const CreditChangedSchema: GenMessage<CreditChanged> = /*@__PURE__*/
   messageDesc(file_codewire_console_v1_live, 8);
+
+/**
+ * @generated from message codewire.console.v1.NetworkPolicyChanged
+ */
+export type NetworkPolicyChanged = Message<"codewire.console.v1.NetworkPolicyChanged"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+};
+
+/**
+ * Describes the message codewire.console.v1.NetworkPolicyChanged.
+ * Use `create(NetworkPolicyChangedSchema)` to create a new message.
+ */
+export const NetworkPolicyChangedSchema: GenMessage<NetworkPolicyChanged> = /*@__PURE__*/
+  messageDesc(file_codewire_console_v1_live, 9);
 
 /**
  * LiveService tells a signed-in page that state it shows has changed, so the

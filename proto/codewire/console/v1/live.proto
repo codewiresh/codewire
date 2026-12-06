@@ -47,6 +47,8 @@ message WatchResponse {
     AuditChanged audit = 6;
     // A Sandbox's sessions or OSC 7501 program status changed (#7039).
     SessionChanged session = 7;
+    // An organization's network policies or Sandbox selections changed (#5114).
+    NetworkPolicyChanged network_policy = 8;
   }
 }
 
@@ -77,5 +79,9 @@ message SessionChanged {
 }
 
 message CreditChanged {
+  string org_id = 1;
+}
+
+message NetworkPolicyChanged {
   string org_id = 1;
 }

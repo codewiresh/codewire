@@ -4,9 +4,9 @@
 //!
 //! - Orchestration authorizes the watch; a refusal is a plain HTTP status,
 //!   which EventSource does not retry.
-//! - Every event carries ids only: `sandbox`, `resize` and `audit` name the
-//!   organization and the Sandbox, `credit` the organization. The page
-//!   re-fetches through routes that re-authorize.
+//! - Every event carries ids only: `sandbox`, `resize`, `audit` and `session`
+//!   name the organization and the Sandbox, `credit` and `network_policy` the
+//!   organization. The page re-fetches through routes that re-authorize.
 //! - `resync` passes through; heartbeats become comments; over the account's
 //!   limit of watches the page gets `busy` and falls back.
 
@@ -54,6 +54,7 @@ pub(super) fn frame(response: &WatchResponse) -> Option<Bytes> {
             "session",
             json!({"organization": change.org_id, "environment": change.environment_id}),
         ),
+        Event::NetworkPolicy(change) => ("network_policy", json!({"organization": change.org_id})),
     };
     Some(Bytes::from(format!("event: {name}\ndata: {data}\n\n")))
 }

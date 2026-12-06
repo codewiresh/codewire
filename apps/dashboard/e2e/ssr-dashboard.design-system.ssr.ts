@@ -666,6 +666,56 @@ test("a policy's Used by list opens beside its number and shows every name witho
   expect.soft(shape.height, "not a full-height panel").toBeLessThan(shape.viewport * 0.8);
 });
 
+test("Network policies list refreshes live on network_policy events without disturbing an open Used by popover", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  let requests = 0;
+  await page.route("**/example-org/_fragments/network-policies", async (route) => {
+    requests += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: `<div class="cw-network-policies" id="network-policies-list" data-network-policies-list data-organization-id="example-org" data-refresh-url="/example-org/_fragments/network-policies">
+        <div class="cw-table-shell cw-table-shell--plain"><table class="cw-table"><tbody>
+          <tr><th scope="row"><a class="cw-mono" href="network-policy.html">docs-and-crates</a></th><td><span class="cw-network-policy-count">2</span></td><td>rev ${3 + requests}</td><td class="cw-network-policy-allows">docs.rs (443) · crates.io (443)</td></tr>
+        </tbody></table></div>
+      </div>`,
+    });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/network-policies.html`);
+  // Events for another organization trigger no request.
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:network_policy", { detail: { organization: "other-org" } }));
+  });
+  await page.waitForTimeout(100);
+  expect(requests).toBe(0);
+
+  // Matching organization refreshes the list in place without reloading.
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:network_policy", { detail: { organization: "example-org" } }));
+  });
+  await expect(page.locator("#network-policies-list")).toContainText("rev 4");
+  expect(requests).toBe(1);
+  // The create dialog remains outside the swapped region.
+  await expect(page.locator("#create-network-policy")).toBeAttached();
+
+  // While a Used by popover is open, live updates wait until it closes.
+  await page.goto(`${origin}/reference/fixtures/network-policies.html`);
+  const count = page.getByRole("button", { name: "14 Sandboxes use open" });
+  await count.click();
+  await expect(page.locator("#used-open")).toBeVisible();
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:network_policy", { detail: { organization: "example-org" } }));
+  });
+  await page.waitForTimeout(100);
+  expect(requests).toBe(1);
+  await expect(page.locator("#used-open")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#network-policies-list")).toContainText("rev 5");
+  expect(requests).toBe(2);
+});
+
 // When the homepage floating nav collapses (<= 900 px) and is unscrolled, the
 // Get started pill is the leftmost visible item inside the pill bar: its left
 // inset must match its top and bottom inset without extra left padding or a

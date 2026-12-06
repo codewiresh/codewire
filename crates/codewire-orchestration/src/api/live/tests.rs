@@ -41,6 +41,10 @@ fn only_notices_shaped_like_the_triggers_become_signals() {
         LiveSignal::from_notice("credit_changes", ORG),
         Some(LiveSignal::Credit { org: ORG.into() })
     );
+    assert_eq!(
+        LiveSignal::from_notice("network_policy_changes", ORG),
+        Some(LiveSignal::NetworkPolicy { org: ORG.into() })
+    );
     for (channel, payload) in [
         ("environment_changes", ORG),
         ("environment_changes", ":"),
@@ -49,6 +53,9 @@ fn only_notices_shaped_like_the_triggers_become_signals() {
         ("credit_changes", &format!("{ORG}:{ENV}")),
         ("credit_changes", ""),
         ("credit_changes", &"a".repeat(65)),
+        ("network_policy_changes", &format!("{ORG}:{ENV}")),
+        ("network_policy_changes", ""),
+        ("network_policy_changes", &"a".repeat(65)),
         ("environment_logs", ENV),
     ] {
         assert_eq!(
@@ -105,9 +112,11 @@ async fn a_watch_starts_with_a_resync_and_passes_on_only_its_organizations() {
     notifications.notify("environment_changes", &format!("{ORG}:private-other-env"));
     notifications.notify("resize_changes", &format!("{ORG}:private-other-env"));
     notifications.notify("credit_changes", OTHER_ORG);
+    notifications.notify("network_policy_changes", OTHER_ORG);
     notifications.notify("environment_changes", &format!("{ORG}:{ENV}"));
     notifications.notify("resize_changes", &format!("{ORG}:{ENV}"));
     notifications.notify("credit_changes", ORG);
+    notifications.notify("network_policy_changes", ORG);
     assert_eq!(
         next(&mut events).await,
         Some(LiveEvent::Sandbox {
@@ -125,6 +134,10 @@ async fn a_watch_starts_with_a_resync_and_passes_on_only_its_organizations() {
     assert_eq!(
         next(&mut events).await,
         Some(LiveEvent::Credit { org: ORG.into() })
+    );
+    assert_eq!(
+        next(&mut events).await,
+        Some(LiveEvent::NetworkPolicy { org: ORG.into() })
     );
     // A listener reconnect reaches every watch.
     notifications.resync();

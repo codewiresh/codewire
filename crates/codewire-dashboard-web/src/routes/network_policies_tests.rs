@@ -253,3 +253,51 @@ fn the_policy_page_shows_the_check_in_the_cli_words_and_keeps_a_refused_edit() {
     ));
     assert!(!html.contains(NOT_ENFORCED_SHOWN));
 }
+
+#[test]
+fn list_page_and_fragment_wire_live_network_policy_refresh_outside_the_create_dialog() {
+    let list = PolicyList {
+        policies: vec![policy(
+            "walk-dash",
+            &[("docs.rs", &[443])],
+            usage(1, &["api"]),
+        )],
+        hosted_policies_enforced: true,
+        ..Default::default()
+    };
+    let full = list_page(StoreState::Ready, list.clone(), true);
+    assert!(full.contains("/assets/codewire/network-policies-v1.js"));
+    assert!(full.contains(
+        r#"id="network-policies-list" data-network-policies-list data-organization-id="org-test" data-refresh-url="/acme/_fragments/network-policies""#
+    ));
+    let region_start = full.find(r#"id="network-policies-list""#).unwrap();
+    let dialog_start = full.find(r#"id="create-network-policy""#).unwrap();
+    assert!(
+        region_start < dialog_start,
+        "live list region must sit above the create dialog"
+    );
+    assert!(
+        full[region_start..dialog_start].contains("</div>"),
+        "create dialog must live outside the swapped live region"
+    );
+
+    let page = ListPageView {
+        store: StoreState::Ready,
+        list,
+        csrf_token: String::new(),
+        message: "",
+        error: "",
+        create: CreateForm::default(),
+    };
+    let fragment = NetworkPoliciesListFragmentTemplate {
+        organization: &organization(true),
+        page: &page,
+    }
+    .render()
+    .expect("render list fragment");
+    assert!(fragment.contains("data-network-policies-list"));
+    assert!(fragment.contains("walk-dash"));
+    assert!(fragment.contains("rev 3"));
+    assert!(fragment.contains("docs.rs (443)"));
+    assert!(!fragment.contains("create-network-policy-form"));
+}

@@ -407,6 +407,13 @@ pub(crate) struct NetworkPoliciesTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "organization-network-policies-list.html")]
+pub(crate) struct NetworkPoliciesListFragmentTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::network_policies::ListPageView,
+}
+
+#[derive(Template)]
 #[template(path = "organization-network-policy.html")]
 pub(crate) struct NetworkPolicyTemplate<'a> {
     pub(crate) view: &'a DashboardView,

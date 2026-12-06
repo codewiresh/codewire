@@ -42,6 +42,21 @@ const CLEAR_SELECTION: &str = "hosted-default";
 pub const MAX_POLICIES_PER_ORG: i64 = 256;
 /// Revisions one policy may hold, as a local store.
 pub const MAX_REVISIONS: u32 = 10_000;
+/// Postgres `NOTIFY` channel fired when an organization's network policies or
+/// Sandbox selections change (#5114); payload is the organization id.
+pub const NETWORK_POLICY_CHANGES_CHANNEL: &str = "network_policy_changes";
+
+/// Tells live watches the organization's network policies or Sandbox
+/// selections changed, inside the write's own transaction so Postgres sends it
+/// only on commit and coalesces repeated writes within one transaction.
+async fn notify_policy_change(connection: &mut PgConnection, org_id: &str) -> AppResult<()> {
+    sqlx::query("SELECT pg_notify($1, $2)")
+        .bind(NETWORK_POLICY_CHANGES_CHANNEL)
+        .bind(org_id)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
 
 /// The deployment's platform network policy switch, and whether it enforces
 /// the policies.
@@ -655,6 +670,7 @@ pub async fn create_policy(
     };
     insert_revision(&mut tx, &id, 1, &policy, user).await?;
     let view = load_revision(&mut tx, org_id, &id, 1).await?;
+    notify_policy_change(&mut tx, org_id).await?;
     tx.commit().await?;
     Ok(view)
 }
@@ -745,6 +761,7 @@ pub async fn update_policy(
         .execute(&mut *tx)
         .await?;
     let view = load_revision(&mut tx, org_id, &id, next).await?;
+    notify_policy_change(&mut tx, org_id).await?;
     tx.commit().await?;
     Ok(view)
 }
@@ -790,6 +807,7 @@ pub async fn delete_policy(
         .bind(&id)
         .execute(&mut *tx)
         .await?;
+    notify_policy_change(&mut tx, org_id).await?;
     tx.commit().await?;
     Ok(view)
 }
@@ -923,6 +941,7 @@ pub async fn select_in(
             .bind(environment_id)
             .execute(&mut *connection)
             .await?;
+            notify_policy_change(connection, org_id).await?;
             return Ok(());
         }
         Selection::Builtin(builtin) => (None, Some(builtin.name())),
@@ -941,6 +960,7 @@ pub async fn select_in(
     .bind(builtin)
     .execute(&mut *connection)
     .await?;
+    notify_policy_change(connection, org_id).await?;
     Ok(())
 }
 

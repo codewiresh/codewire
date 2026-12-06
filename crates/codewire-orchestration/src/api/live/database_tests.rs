@@ -92,6 +92,20 @@ async fn db_a_watch_passes_on_only_its_callers_organizations() -> anyhow::Result
                     org: "live-org-c".into()
                 }
         );
+        sqlx::query("SELECT pg_notify('network_policy_changes', $1)")
+            .bind("live-org-b")
+            .execute(&db.pool)
+            .await?;
+        sqlx::query("SELECT pg_notify('network_policy_changes', $1)")
+            .bind("live-org-c")
+            .execute(&db.pool)
+            .await?;
+        anyhow::ensure!(
+            next_change(&mut watch).await?
+                == LiveEvent::NetworkPolicy {
+                    org: "live-org-c".into()
+                }
+        );
 
         // An API key sees only its own organization, though its user is a
         // member of two.

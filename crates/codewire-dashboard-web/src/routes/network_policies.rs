@@ -14,13 +14,16 @@ use serde::Deserialize;
 
 use crate::{
     network_policies_connect::{self, CheckError, PolicyList, PolicyRow, RuleInput},
-    response::render_page,
+    response::{render_page, render_template},
     routes::organization_governance::{
-        action_context, connect_page_error, get_context, mutation_redirect,
+        action_context, connect_page_error, get_context, get_context_without_rail,
+        mutation_redirect,
     },
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
-    templates::{NetworkPoliciesTemplate, NetworkPolicyTemplate},
+    templates::{
+        NetworkPoliciesListFragmentTemplate, NetworkPoliciesTemplate, NetworkPolicyTemplate,
+    },
     view::{DashboardView, OrganizationContext, connect_error_reason},
 };
 
@@ -287,6 +290,41 @@ pub(super) async fn list_page(
         CreateForm::default(),
     )
     .await
+}
+
+/// The Network policies list's live region, re-fetched when policies or Sandbox
+/// selections change (`codewire:live:network_policy` / `codewire:live:sandbox`)
+/// or the stream resyncs (#5114, #4762).
+pub(super) async fn list_fragment(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let continuation = list_path(&slug);
+    let (_, organization, cookie) =
+        match get_context_without_rail(&state, &headers, &slug, &continuation).await {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+    let list = match network_policies_connect::list(&state, cookie, &organization.id).await {
+        Ok(list) => list,
+        Err(error) => return connect_page_error(error, &continuation, &headers),
+    };
+    let page = ListPageView {
+        store: StoreState::Ready,
+        list,
+        csrf_token: String::new(),
+        message: "",
+        error: "",
+        create: CreateForm::default(),
+    };
+    render_template(
+        StatusCode::OK,
+        NetworkPoliciesListFragmentTemplate {
+            organization: &organization,
+            page: &page,
+        },
+    )
 }
 
 pub(super) async fn create(

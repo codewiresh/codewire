@@ -1,5 +1,6 @@
 use codewire_proto::codewire::console::v1::{
-    AuditChanged, CreditChanged, LiveHeartbeat, ResizeChanged, SandboxChanged, SessionChanged,
+    AuditChanged, CreditChanged, LiveHeartbeat, NetworkPolicyChanged, ResizeChanged,
+    SandboxChanged, SessionChanged,
 };
 
 use super::*;
@@ -64,6 +65,15 @@ fn each_event_is_one_frame_of_ids_named_by_its_kind() {
             ..Default::default()
         }))))),
         "event: session\ndata: {\"environment\":\"env_1\",\"organization\":\"org_a\"}\n\n"
+    );
+    assert_eq!(
+        text(frame(&response(Event::NetworkPolicy(Box::new(
+            NetworkPolicyChanged {
+                org_id: "org_a".into(),
+                ..Default::default()
+            }
+        ))))),
+        "event: network_policy\ndata: {\"organization\":\"org_a\"}\n\n"
     );
     // A heartbeat is a comment, which EventSource never dispatches.
     assert_eq!(

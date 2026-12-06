@@ -1,9 +1,9 @@
 // The page's one live stream (#4762; private-docs designs/live-updates.md
 // §2.4, §3a). It relays /_events/live as DOM events on <body>:
-// codewire:live:sandbox, :resize, :credit, :audit and :session carry ids in `detail`
-// ({organization, environment}); codewire:live:resync means "refresh
-// everything shown". Regions subscribe and re-fetch through routes that
-// re-authorize; this script never fetches page content itself.
+// codewire:live:sandbox, :resize, :credit, :audit, :session and :network_policy
+// carry ids in `detail` ({organization, environment}); codewire:live:resync
+// means "refresh everything shown". Regions subscribe and re-fetch through
+// routes that re-authorize; this script never fetches page content itself.
 //
 // The stream is closed while the tab is hidden, and showing the tab opens it
 // again; orchestration's first event is always resync, so the page catches up
@@ -14,7 +14,7 @@
 // timer for server state the live-state rule allows.
 (() => {
   if (typeof window.EventSource !== "function") return;
-  const KINDS = ["sandbox", "resize", "credit", "audit", "session", "resync"];
+  const KINDS = ["sandbox", "resize", "credit", "audit", "session", "network_policy", "resync"];
   const FALLBACK_MS = 60_000;
   // Minimum wait before retrying SSE after entering fallback on an explicit
   // demand or visibility return, so a 401/403 refusal never tight-loops.

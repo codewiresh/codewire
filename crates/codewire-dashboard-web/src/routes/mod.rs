@@ -767,6 +767,10 @@ fn organization_resource_routes() -> Router<AppState> {
             get(network_policies::list_page),
         )
         .route(
+            "/{slug}/_fragments/network-policies",
+            get(network_policies::list_fragment),
+        )
+        .route(
             "/{slug}/network-policies/_actions/create",
             post(network_policies::create),
         )

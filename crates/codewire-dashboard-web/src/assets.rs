@@ -32,6 +32,7 @@ pub(crate) const ORGANIZATIONS_STYLE_PATH: &str = "/assets/codewire/routes/organ
 pub(crate) const HOSTS_STYLE_PATH: &str = "/assets/codewire/routes/hosts-v1.css";
 pub(crate) const NETWORK_POLICIES_STYLE_PATH: &str =
     "/assets/codewire/routes/network-policies-v1.css";
+pub(crate) const NETWORK_POLICIES_SCRIPT_PATH: &str = "/assets/codewire/network-policies-v1.js";
 pub(crate) const TAILSCALE_STYLE_PATH: &str = "/assets/codewire/routes/tailscale-v1.css";
 pub(crate) const TAILSCALE_SCRIPT_PATH: &str = "/assets/codewire/tailscale-v1.js";
 pub(crate) const SANDBOX_AUDIT_STYLE_PATH: &str = "/assets/codewire/routes/sandbox-audit-v1.css";
@@ -119,6 +120,8 @@ const ORGANIZATIONS_STYLES: &str =
 const HOSTS_STYLES: &str = include_str!("../../../packages/codewire-design/routes/hosts.css");
 const NETWORK_POLICIES_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/network-policies.css");
+const NETWORK_POLICIES_SCRIPT: &str =
+    include_str!("../../../packages/codewire-design/network-policies.js");
 const TAILSCALE_STYLES: &str =
     include_str!("../../../packages/codewire-design/routes/tailscale.css");
 const TAILSCALE_SCRIPT: &str = include_str!("../../../packages/codewire-design/tailscale.js");
@@ -246,6 +249,11 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         NETWORK_POLICIES_STYLE_PATH,
         CSS,
         NETWORK_POLICIES_STYLES.as_bytes(),
+    ),
+    (
+        NETWORK_POLICIES_SCRIPT_PATH,
+        JS,
+        NETWORK_POLICIES_SCRIPT.as_bytes(),
     ),
     (TAILSCALE_STYLE_PATH, CSS, TAILSCALE_STYLES.as_bytes()),
     (TAILSCALE_SCRIPT_PATH, JS, TAILSCALE_SCRIPT.as_bytes()),

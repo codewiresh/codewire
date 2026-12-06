@@ -8,8 +8,8 @@ use std::time::Duration;
 use buffa_types::Timestamp;
 use codewire_daemon_bridge::drain::{Restart, end_at};
 use codewire_proto::codewire::console::v1::{
-    AuditChanged, CreditChanged, LiveHeartbeat, LiveService, ResizeChanged, SandboxChanged,
-    SessionChanged, WatchRequest, WatchResponse, watch_response::Event,
+    AuditChanged, CreditChanged, LiveHeartbeat, LiveService, NetworkPolicyChanged, ResizeChanged,
+    SandboxChanged, SessionChanged, WatchRequest, WatchResponse, watch_response::Event,
 };
 use codewire_server_core::connect::{auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
@@ -146,6 +146,10 @@ fn proto_watch_event(event: LiveEvent) -> WatchResponse {
             environment_id: environment.to_string(),
             ..Default::default()
         })),
+        LiveEvent::NetworkPolicy { org } => Event::NetworkPolicy(Box::new(NetworkPolicyChanged {
+            org_id: org.to_string(),
+            ..Default::default()
+        })),
     };
     WatchResponse {
         event: Some(event),
@@ -181,5 +185,11 @@ mod tests {
             proto_watch_event(LiveEvent::Credit { org: "org".into() }).event,
             Some(Event::Credit(_))
         ));
+        let Some(Event::NetworkPolicy(policy)) =
+            proto_watch_event(LiveEvent::NetworkPolicy { org: "org".into() }).event
+        else {
+            panic!("not a network policy event");
+        };
+        assert_eq!(policy.org_id, "org");
     }
 }

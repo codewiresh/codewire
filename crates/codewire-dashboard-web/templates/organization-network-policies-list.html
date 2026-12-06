@@ -1,0 +1,23 @@
+<div class="cw-network-policies" id="network-policies-list" data-network-policies-list data-organization-id="{{ organization.id }}" data-refresh-url="/{{ organization.slug }}/_fragments/network-policies">
+        {% if let Some(notice) = page.not_enforced() %}<p class="cw-alert cw-alert--warning" role="status">{{ notice }}</p>{% endif %}
+        {% if !organization.can_admin %}<p class="cw-alert cw-alert--info" role="status">You can read these policies and choose one for Sandboxes you create. Owners and admins change them.</p>{% endif %}
+        <section class="cw-section" aria-labelledby="network-policies-builtin-title">
+          <div class="cw-section-header"><div><h2 id="network-policies-builtin-title" class="cw-section-title">Built in</h2></div></div>
+          <ul class="cw-list cw-network-policy-list">
+            <li class="cw-list-row"><div class="cw-network-policy-copy"><strong class="cw-mono">open</strong><p>Every public destination on TCP 22, 80 and 443</p></div><div class="cw-network-policy-used">Used by {% let usage = page.list.open.clone() %}{% let usage_id = "used-open" %}{% let usage_name = "open" %}{% include "network-policy-usage.html" %}</div></li>
+            <li class="cw-list-row"><div class="cw-network-policy-copy"><strong class="cw-mono">locked</strong><p>Nothing. A Sandbox's terminal, SSH and this dashboard keep working.</p></div><div class="cw-network-policy-used">Used by {% let usage = page.list.locked.clone() %}{% let usage_id = "used-locked" %}{% let usage_name = "locked" %}{% include "network-policy-usage.html" %}</div></li>
+          </ul>
+        </section>
+        {% if page.list.policies.is_empty() %}
+        <section class="cw-empty" aria-labelledby="network-policies-empty-title"><h2 id="network-policies-empty-title" class="cw-empty-title">No policies yet</h2><p class="cw-empty-copy">By default, Sandboxes with no policy can reach any public address. Create a policy to lock them down further.</p>{% if organization.can_admin %}<button class="cw-button" type="button" data-dialog-open="create-network-policy" aria-haspopup="dialog" aria-controls="create-network-policy">Create policy</button>{% endif %}<p class="cw-empty-hint">Or from a terminal: <code>cw --cloud policy create NAME --allow docs.rs:443</code></p></section>
+        {% else %}
+        <div class="cw-table-shell cw-table-shell--plain"><table class="cw-table"><caption class="cw-sr-only">Your network policies</caption>
+          <thead><tr><th scope="col">Name</th><th scope="col">Used by</th><th scope="col">Revision</th><th scope="col">Allows</th></tr></thead>
+          <tbody>
+            {% for policy in page.list.policies %}
+            <tr><th scope="row"><a class="cw-mono" href="/{{ organization.slug }}/network-policies/{{ policy.name }}/">{{ policy.name }}</a></th><td>{% let usage = policy.usage.clone() %}{% let usage_id = format!("used-{}", policy.id) %}{% let usage_name = policy.name.as_str() %}{% include "network-policy-usage.html" %}</td><td>rev {{ policy.revision }}</td><td class="cw-network-policy-allows">{% if policy.rules.is_empty() %}Nothing{% else %}{% for rule in policy.rules %}{% if !loop.first %} · {% endif %}{{ rule.summary() }}{% endfor %}{% endif %}</td></tr>
+            {% endfor %}
+          </tbody></table></div>
+        {% endif %}
+        <p class="cw-network-policy-note">{% if page.list.unselected.sandboxes == 1 %}1 Sandbox selects{% else %}{{ page.list.unselected.sandboxes }} Sandboxes select{% endif %} no policy and reach any public address on any TCP port. Policies on your own computer, for local VMs, stay in <code>cw --local policy</code>; the same name here and there is two policies.</p>
+        </div>

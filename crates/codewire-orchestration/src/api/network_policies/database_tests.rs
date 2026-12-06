@@ -802,3 +802,111 @@ async fn db_usage_counts_the_selections_a_delete_refuses_for() -> anyhow::Result
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_policy_and_selection_writes_notify_live_watches() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        organization(&db, "np-live").await?;
+        let owner = session("np-live-owner");
+        let alice = session("np-live-alice");
+        environment(&db, "np-live-env", "np-live", "np-live-alice").await?;
+
+        async fn next_notice(
+            listener: &mut sqlx::postgres::PgListener,
+        ) -> anyhow::Result<(String, String)> {
+            let notice = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv())
+                .await
+                .expect("network_policy_changes notice within bound")?;
+            Ok((notice.channel().to_owned(), notice.payload().to_owned()))
+        }
+
+        let mut listener = sqlx::postgres::PgListener::connect_with(&db.pool).await?;
+        listener.listen(NETWORK_POLICY_CHANGES_CHANNEL).await?;
+
+        create_policy(
+            &db.pool,
+            &owner,
+            "np-live",
+            "walk-dash",
+            None,
+            &[rule("docs.rs", &[443])],
+        )
+        .await
+        .unwrap();
+        anyhow::ensure!(
+            next_notice(&mut listener).await?
+                == (
+                    NETWORK_POLICY_CHANGES_CHANNEL.to_owned(),
+                    "np-live".to_owned()
+                )
+        );
+
+        update_policy(
+            &db.pool,
+            &owner,
+            "np-live",
+            Selector::Name("walk-dash"),
+            &[rule("crates.io", &[443])],
+            &[],
+            Some(1),
+        )
+        .await
+        .unwrap();
+        anyhow::ensure!(
+            next_notice(&mut listener).await?
+                == (
+                    NETWORK_POLICY_CHANGES_CHANNEL.to_owned(),
+                    "np-live".to_owned()
+                )
+        );
+
+        select_for_environment(&db.pool, &alice, "np-live", "np-live-env", "walk-dash")
+            .await
+            .unwrap();
+        anyhow::ensure!(
+            next_notice(&mut listener).await?
+                == (
+                    NETWORK_POLICY_CHANGES_CHANNEL.to_owned(),
+                    "np-live".to_owned()
+                )
+        );
+
+        // Refused mutations roll back and send no notice.
+        let refused = delete_policy(&db.pool, &owner, "np-live", Selector::Name("walk-dash")).await;
+        anyhow::ensure!(refused.is_err());
+        anyhow::ensure!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), listener.recv())
+                .await
+                .is_err(),
+            "refused delete must not emit network_policy_changes"
+        );
+
+        select_for_environment(&db.pool, &alice, "np-live", "np-live-env", "hosted-default")
+            .await
+            .unwrap();
+        anyhow::ensure!(
+            next_notice(&mut listener).await?
+                == (
+                    NETWORK_POLICY_CHANGES_CHANNEL.to_owned(),
+                    "np-live".to_owned()
+                )
+        );
+
+        delete_policy(&db.pool, &owner, "np-live", Selector::Name("walk-dash"))
+            .await
+            .unwrap();
+        anyhow::ensure!(
+            next_notice(&mut listener).await?
+                == (
+                    NETWORK_POLICY_CHANGES_CHANNEL.to_owned(),
+                    "np-live".to_owned()
+                )
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
