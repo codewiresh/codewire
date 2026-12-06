@@ -1947,11 +1947,11 @@ async fn once_the_loopback_session_ends_no_front_door_joins() {
     );
 }
 
-/// The runner never serves a front door beside an agent's real login,
-/// however it was reached (#4001): with a Real-delivery broker it refuses
-/// before serving either session.
+/// The runner never serves a front door beside a broker that isn't paired for
+/// placeholder login delivery (#4001, #4002): an unpaired default broker is
+/// refused before serving either session.
 #[tokio::test]
-async fn a_front_door_is_never_served_beside_a_real_login() {
+async fn a_front_door_requires_placeholder_login_delivery() {
     let recorded = Recorded::default();
     let environment_id = Uuid::new_v4();
     let (loopback, _loopback_input, _loopback_output) = loopback_session(environment_id).await;
@@ -2414,11 +2414,10 @@ async fn codex_login_through(
         .unwrap()
 }
 
-/// The pairing is `run_admitted_credential_bridges`' own (#3999): served
-/// there beside a front door, a broker seals the loopback session's Codex
-/// login with this environment's placeholder and a placeholder ID token; the
-/// same broker served alone seals the sign-in's own tokens, the listed direct
-/// delivery exception.
+/// The pairing is `run_admitted_credential_bridges`' own (#3999, #4002):
+/// served there beside a front door, a broker seals the loopback session's
+/// Codex login with this environment's placeholder and a placeholder ID token;
+/// the same broker served alone denies the login before any lease.
 #[tokio::test]
 async fn only_a_broker_beside_a_front_door_seals_a_placeholder_codex_login() {
     let environment_id = Uuid::new_v4();
@@ -2439,55 +2438,97 @@ async fn only_a_broker_beside_a_front_door_seals_a_placeholder_codex_login() {
     assert!(paired.login.id_token().ends_with(".codewire-placeholder"));
     assert_eq!(paired.login.account_id(), SIGN_IN_ACCOUNT);
 
+    let leases_after_paired = recorded.login_leases.load(Ordering::Relaxed);
     let (alone, input, mut output) = loopback_session(environment_id).await;
     let broker = recorded.broker();
     let runner = tokio::spawn(async move { run_admitted_credential_bridge(broker, alone).await });
-    let direct = codex_login_through(&input, &mut output, environment_id).await;
-    assert_ne!(direct.login.access_token(), OURS);
-    assert!(direct.login.access_token().starts_with("ey"));
-    assert!(direct.login.id_token().ends_with(".synthetic-signature"));
+    let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+    let request = v1::CodexLoginRequest {
+        request_id: Uuid::new_v4().to_string(),
+        recipient_public_key: recipient.public_key().to_vec(),
+        deadline_unix_ms: crate::runtime::current_unix_time_ms().unwrap()
+            + codewire_workload_secrets::MAX_CODEX_LOGIN_LIFETIME_MS,
+    };
+    input
+        .send(v1::CredentialBridgeGuestMessage {
+            payload: Some(v1::credential_bridge_guest_message::Payload::CodexLogin(
+                request,
+            )),
+        })
+        .await
+        .unwrap();
+    let denied = v1::CredentialBridgeFailureReason::Denied as i32;
+    assert!(matches!(
+        output.recv().await.unwrap(),
+        Payload::CodexLogin(v1::CodexLoginResponse {
+            result: Some(v1::codex_login_response::Result::Failure(reason)),
+            ..
+        }) if reason == denied
+    ));
+    assert_eq!(
+        recorded.login_leases.load(Ordering::Relaxed),
+        leases_after_paired
+    );
     drop(input);
     assert_eq!(runner.await.unwrap(), Err(BrokerBridgeError::Unavailable));
 }
 
-/// A broker that cannot pair with the front door its environment was started
-/// with seals no agent login at all: both are refused before any lease, so
-/// it never hands the environment the sign-in's tokens instead (#3999).
+/// An unpaired broker (whether constructed fresh or explicitly marked refused)
+/// denies every agent login with `front_door_not_paired` before any lease,
+/// never delivering the sign-in's tokens (#3999, #4002).
 #[tokio::test]
 async fn a_broker_whose_front_door_is_gone_refuses_every_agent_login() {
-    let environment_id = Uuid::new_v4();
-    let recorded = Recorded {
-        placeholder: Some(OURS),
-        codex_sign_in: true,
-        codex_login_environment: Some(environment_id),
-        ..Recorded::default()
-    };
-    let broker = recorded.broker().with_agent_logins_refused();
-    let recipient = codewire_workload_secrets::ProjectionRecipient::new();
-    let deadline_unix_ms = crate::runtime::current_unix_time_ms().unwrap()
-        + codewire_workload_secrets::MAX_CODEX_LOGIN_LIFETIME_MS;
-    assert!(matches!(
-        broker
-            .codex_login(v1::CodexLoginRequest {
-                request_id: Uuid::new_v4().to_string(),
-                recipient_public_key: recipient.public_key().to_vec(),
-                deadline_unix_ms,
-            })
-            .await,
-        Err(BrokerRequestError::Denied)
-    ));
-    assert!(matches!(
-        broker
-            .claude_login(v1::ClaudeLoginRequest {
-                request_id: Uuid::new_v4().to_string(),
-                recipient_public_key: recipient.public_key().to_vec(),
-                deadline_unix_ms,
-            })
-            .await,
-        Err(BrokerRequestError::Denied)
-    ));
-    assert_eq!(recorded.login_leases.load(Ordering::Relaxed), 0);
-    assert_eq!(recorded.leases(), 0);
+    for explicit in [false, true] {
+        let environment_id = Uuid::new_v4();
+        let recorded = Recorded {
+            placeholder: Some(OURS),
+            codex_sign_in: true,
+            codex_login_environment: Some(environment_id),
+            claude_login_environment: Some(environment_id),
+            ..Recorded::default()
+        };
+        let broker = if explicit {
+            recorded.broker().with_agent_logins_refused()
+        } else {
+            recorded.broker()
+        };
+        let (log, _capture) = crate::timing::tests::TimingLog::install();
+        let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+        let deadline_unix_ms = crate::runtime::current_unix_time_ms().unwrap()
+            + codewire_workload_secrets::MAX_CODEX_LOGIN_LIFETIME_MS;
+        assert!(matches!(
+            broker
+                .codex_login(v1::CodexLoginRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    recipient_public_key: recipient.public_key().to_vec(),
+                    deadline_unix_ms,
+                })
+                .await,
+            Err(BrokerRequestError::Denied)
+        ));
+        assert!(matches!(
+            broker
+                .claude_login(v1::ClaudeLoginRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    recipient_public_key: recipient.public_key().to_vec(),
+                    deadline_unix_ms,
+                })
+                .await,
+            Err(BrokerRequestError::Denied)
+        ));
+        assert_eq!(recorded.login_leases.load(Ordering::Relaxed), 0);
+        assert_eq!(recorded.leases(), 0);
+        let lines = log.lines();
+        assert_eq!(lines.len(), 2);
+        for (line, event) in lines
+            .iter()
+            .zip(["codex_login_refused", "claude_login_refused"])
+        {
+            crate::timing::tests::assert_secret_free(line);
+            assert_eq!(line["fields"]["event"], event);
+            assert_eq!(line["fields"]["reason"], "front_door_not_paired");
+        }
+    }
 }
 
 /// A hosted Sandbox's broker whose Pod is not intercepted denies every agent

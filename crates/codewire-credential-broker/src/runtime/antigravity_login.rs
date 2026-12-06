@@ -1,12 +1,10 @@
 //! The placeholder-only sealed Antigravity login (#6555).
 //!
-//! Unlike Codex and Claude direct-delivery exceptions, real Google OAuth tokens
-//! NEVER leave the broker: `antigravity_login` is admitted ONLY when the broker
-//! is paired with the environment's front door (`LoginDelivery::Placeholder`),
-//! and seals ONLY the environment's `cwp1_` placeholder, an optional account
-//! email hint, and the broker's refresh timestamp. Non-intercepted boots
-//! (`LoginDelivery::Real`) and unpaired restarts (`LoginDelivery::Refused`)
-//! are both refused with `Denied`.
+//! Real Google OAuth tokens never leave the broker: `antigravity_login` is
+//! admitted only when the broker is paired with the environment's front door
+//! (`LoginDelivery::Placeholder`), and seals only the environment's `cwp1_`
+//! placeholder, an optional account email hint, and the broker's refresh
+//! timestamp. Unpaired and non-intercepted epochs are refused with `Denied`.
 
 use codewire_workload_secrets::{AntigravityLogin, seal_antigravity_login};
 
@@ -33,12 +31,8 @@ where
         // Antigravity has zero direct delivery: real Google tokens never leave
         // the broker. Only an intercepted session paired with a front door may
         // receive the placeholder-backed login file.
-        if self.login_delivery != LoginDelivery::Placeholder {
-            timing::antigravity_login_refused(
-                self.login_delivery
-                    .refusal()
-                    .unwrap_or("front_door_not_paired"),
-            );
+        if let Some(reason) = self.login_delivery.refusal() {
+            timing::antigravity_login_refused(reason);
             return Err(BrokerRequestError::Denied);
         }
         let purpose = OAuthPurpose::AntigravityLogin;

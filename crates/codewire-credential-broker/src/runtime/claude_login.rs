@@ -1,6 +1,10 @@
-//! The sealed Claude login: a listed direct delivery exception, or beside
-//! the environment's front door a login whose access token is the
-//! environment's placeholder (#3999).
+//! The placeholder-only sealed Claude login (#3999, #4002).
+//!
+//! Real Claude sign-in tokens never leave the broker: `claude_login` is
+//! admitted only when the broker is paired with the environment's front door
+//! (`LoginDelivery::Placeholder`), and seals only the environment's
+//! `sk-ant-oat01-cwp1_...` placeholder alongside the sign-in's expiry, scopes,
+//! plan, rate-limit tier and refresh timestamp.
 
 use super::*;
 
@@ -9,21 +13,20 @@ where
     P: BrokerLeaseProvider + 'static,
     U: BrokerUpstreamTransport + 'static,
 {
-    /// Seal the environment creator's own personal Claude sign-in to the
-    /// recipient key of a hosted Sandbox's workspace daemon or a local VM's
-    /// guest daemon, which writes it as `claudeAiOauth` in Claude
-    /// Code's `~/.claude/.credentials.json`: the other listed direct delivery
-    /// exception. Claude Code shows `/usage` and its plan only with its own
-    /// claude.ai login, whose account calls ignore `ANTHROPIC_BASE_URL`, so the
-    /// proxy cannot answer them.
+    /// Seal a placeholder-backed Claude login to the recipient key of a hosted
+    /// Sandbox's workspace daemon or a local VM's guest daemon, which writes it
+    /// as `claudeAiOauth` in Claude Code's `~/.claude/.credentials.json`
+    /// (#3999, #4002). The front door swaps the placeholder for the sign-in's
+    /// real access token on its way to Anthropic.
     ///
     /// The placement's `lease_claude_login` decides delivery: never an API key
-    /// or a Claude subscription token. The access token is refreshed first,
+    /// or a Claude subscription token. The stored sign-in is refreshed first,
     /// through the same serialized path proxied requests use, unless it stays
     /// valid for thirty minutes (capped at half its lifetime). The sealed
-    /// plaintext carries the access token, its expiry, the granted scopes, the
-    /// plan, the rate-limit tier and the refresh time, bound as the Codex
-    /// login is. The refresh token never leaves the broker.
+    /// plaintext carries the environment's prefixed placeholder, the sign-in's
+    /// expiry, the granted scopes, the plan, the rate-limit tier and the
+    /// refresh time, bound as the Codex login is. Neither the real access token
+    /// nor the refresh token ever leaves the broker.
     pub(crate) async fn claude_login(
         &self,
         request: v1::ClaudeLoginRequest,
@@ -42,18 +45,13 @@ where
         let lease = self.lease_oauth(login.request_id, &purpose).await?;
         // Beside the front door the login's access token is this
         // environment's placeholder, and there is no login without one
-        // (#3999): the front door swaps it for the sign-in's token on its way
-        // to Anthropic. Everything else is the sign-in's own, so Claude Code
-        // shows its plan and refreshes at its expiry.
-        let placeholder = match self.login_delivery {
-            LoginDelivery::Placeholder => Some(lease.placeholder().cloned().ok_or_else(|| {
-                timing::claude_login_refused("no_placeholder_beside_front_door");
-                BrokerRequestError::Denied
-            })?),
-            LoginDelivery::Real | LoginDelivery::Refused => None,
-            #[cfg(feature = "platform")]
-            LoginDelivery::NotIntercepted => None,
-        };
+        // (#3999, #4002): the front door swaps it for the sign-in's token on
+        // its way to Anthropic. Everything else is the sign-in's own, so
+        // Claude Code shows its plan and refreshes at its expiry.
+        let placeholder = lease.placeholder().cloned().ok_or_else(|| {
+            timing::claude_login_refused("no_placeholder_beside_front_door");
+            BrokerRequestError::Denied
+        })?;
         let admitted_grant = lease.grant().clone();
         let generation = refresh_generation(&lease);
         let credential = self.claude_oauth_credential(lease, &purpose)?;
@@ -76,20 +74,15 @@ where
 
         // Deliver only the scopes the sign-in asks for: a refresh may replace
         // the stored set, and a scope Claude adds later must not widen the
-        // exception.
+        // login.
         if !crate::claude_oauth::within_sign_in_scopes(credential.scopes()) {
             timing::claude_login_refused("scopes_outside_sign_in");
             return Err(BrokerRequestError::Denied);
         }
-        let prefixed_placeholder = placeholder.as_ref().map(|placeholder| {
-            placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
-        });
-        let access_token = match &prefixed_placeholder {
-            Some(placeholder) => placeholder.as_str(),
-            None => credential.access_token(),
-        };
+        let access_token =
+            placeholder.with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth);
         let claude = ClaudeLogin::new(
-            Zeroizing::new(access_token.to_owned()),
+            Zeroizing::new(access_token),
             credential
                 .expires_at_unix()
                 .checked_mul(1_000)

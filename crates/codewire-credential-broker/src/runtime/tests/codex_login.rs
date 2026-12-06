@@ -49,6 +49,23 @@ fn refresh_response(access_token: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn codex_placeholder(state: &OAuthTestState) -> codewire_access::CredentialPlaceholder {
+    let binding = state
+        .authority
+        .get_environment_access_binding(&state.environment_id)
+        .unwrap();
+    state
+        .authority
+        .environment_credential_placeholder(
+            &state.environment_id,
+            11,
+            &CapabilitySlot::codex(),
+            &state.credential_id,
+            Some(&binding.binding),
+        )
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_token_valid_for_thirty_minutes_is_sealed_without_a_refresh() {
     let now = current_unix_time().unwrap();
@@ -61,6 +78,8 @@ async fn a_token_valid_for_thirty_minutes_is_sealed_without_a_refresh() {
         token.clone(),
         Duration::ZERO,
     );
+    let placeholder = codex_placeholder(&state);
+    let broker = broker.paired_with_front_door();
     let recipient = ProjectionRecipient::new();
     let request = login_request(&recipient);
     let sealed = broker.codex_login(request.clone()).await.unwrap();
@@ -72,7 +91,7 @@ async fn a_token_valid_for_thirty_minutes_is_sealed_without_a_refresh() {
         );
     }
     let opened = open(&state, recipient, &request, &sealed);
-    assert_eq!(opened.login.access_token(), token);
+    assert_eq!(opened.login.access_token(), placeholder.as_str());
     assert_eq!(opened.login.account_id(), "account-work");
     assert!(opened.login.refreshed_at_unix() > 0);
     assert_eq!(opened.binding.credential_id, state.credential_id.as_str());
@@ -92,7 +111,8 @@ async fn concurrent_logins_and_proxied_requests_share_exactly_one_refresh() {
         refreshed.clone(),
         Duration::from_millis(250),
     );
-    let broker = Arc::new(broker);
+    let placeholder = codex_placeholder(&state);
+    let broker = Arc::new(broker.paired_with_front_door());
     let logins = (0..4)
         .map(|_| {
             let recipient = ProjectionRecipient::new();
@@ -119,7 +139,8 @@ async fn concurrent_logins_and_proxied_requests_share_exactly_one_refresh() {
             .unwrap()
             .unwrap();
         let opened = open(&state, recipient, &request, &sealed);
-        assert_eq!(opened.login.access_token(), refreshed);
+        assert_eq!(opened.login.access_token(), placeholder.as_str());
+        assert_ne!(opened.login.access_token(), refreshed);
         assert_eq!(opened.binding.material_generation, 2);
     }
     for task in proxied {
@@ -158,6 +179,8 @@ async fn only_a_login_refreshes_a_token_that_expires_within_thirty_minutes() {
         initial.clone(),
         Duration::ZERO,
     );
+    let placeholder = codex_placeholder(&state);
+    let broker = broker.paired_with_front_door();
     let response = broker.execute(request()).await.unwrap();
     let (_, _, mut body) = response.into_parts();
     while let Some(chunk) = body.next().await {
@@ -169,10 +192,11 @@ async fn only_a_login_refreshes_a_token_that_expires_within_thirty_minutes() {
     let request = login_request(&recipient);
     let sealed = broker.codex_login(request.clone()).await.unwrap();
     let opened = open(&state, recipient, &request, &sealed);
-    assert_eq!(opened.login.access_token(), refreshed);
+    assert_eq!(opened.login.access_token(), placeholder.as_str());
+    assert_ne!(opened.login.access_token(), refreshed);
     assert_eq!(opened.binding.material_generation, 2);
     assert_eq!(state.refresh_count.load(Ordering::Relaxed), 1);
-    // The delivered token comes from the lease taken after the commit.
+    // The delivered login is bound to the lease taken after the commit.
     assert_eq!(state.material_generation.load(Ordering::Relaxed), 2);
 }
 
@@ -204,6 +228,7 @@ async fn deadline_window_refusals_name_their_cause_without_secrets() {
 #[tokio::test]
 async fn denied_or_malformed_requests_neither_lease_nor_refresh() {
     let (broker, state) = oauth_broker(StatusCode::OK, Vec::new(), String::new(), Duration::ZERO);
+    let broker = broker.paired_with_front_door();
     let recipient = ProjectionRecipient::new();
     let valid = login_request(&recipient);
     let mut cases = Vec::new();
@@ -254,6 +279,7 @@ async fn denied_or_malformed_requests_neither_lease_nor_refresh() {
 
     // A placement without the delivery predicate denies through the default.
     let (broker, lease_count) = broker_with_lease_count();
+    let broker = broker.paired_with_front_door();
     let recipient = ProjectionRecipient::new();
     assert_eq!(
         broker
@@ -263,6 +289,36 @@ async fn denied_or_malformed_requests_neither_lease_nor_refresh() {
         BrokerRequestError::Denied
     );
     assert_eq!(lease_count.load(Ordering::Relaxed), 0);
+}
+
+/// An unpaired broker defaults to refusing every Codex login before any lease
+/// or refresh, even when the authority has a placeholder key loaded (#4002).
+#[tokio::test]
+async fn an_unpaired_broker_refuses_codex_login_before_any_lease() {
+    let now = current_unix_time().unwrap();
+    let token = jwt(json!({ "iat": now, "exp": now + 7_200 }));
+    let (broker, state) = oauth_broker_with_initial_token(
+        token.clone(),
+        BTreeSet::new(),
+        StatusCode::OK,
+        Vec::new(),
+        token,
+        Duration::ZERO,
+    );
+    let _ = codex_placeholder(&state);
+    let (log, _capture) = crate::timing::tests::TimingLog::install();
+    let request = login_request(&ProjectionRecipient::new());
+    assert_eq!(
+        broker.codex_login(request).await.unwrap_err(),
+        BrokerRequestError::Denied
+    );
+    assert_eq!(state.lease_count.load(Ordering::Relaxed), 0);
+    assert_eq!(state.refresh_count.load(Ordering::Relaxed), 0);
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1);
+    crate::timing::tests::assert_secret_free(&lines[0]);
+    assert_eq!(lines[0]["fields"]["event"], "codex_login_refused");
+    assert_eq!(lines[0]["fields"]["reason"], "front_door_not_paired");
 }
 
 /// The JSON claims of a three-part JWT, unverified.

@@ -1184,7 +1184,7 @@ where
             github_forced_attempts: forced_refresh::ForcedAttempts::default(),
             network_policy_allows_github: true,
             untouched_forwards: untouched::UntouchedForwards::default(),
-            login_delivery: LoginDelivery::Real,
+            login_delivery: LoginDelivery::Refused,
         })
     }
 

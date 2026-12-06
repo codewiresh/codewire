@@ -476,13 +476,13 @@ where
         Ok((served.stream, served.expires_at_unix, joinable))
     }
 
-    /// [`Self::serve_authenticated`] for an owner's delegation epoch (#4909).
-    /// The admission also says whether the delegation's Open declared a front
-    /// door. If it did, the epoch's broker seals agent logins with
+    /// [`Self::serve_authenticated`] for an owner's delegation epoch (#4909,
+    /// #4002). The admission also says whether the delegation's Open declared a
+    /// front door. If it did, the epoch's broker seals agent logins with
     /// placeholders from its first request, that owner's local front door may
     /// join it, and its handle is returned, for the admission answer and
-    /// nowhere else. If not, logins are delivered as before, no front door
-    /// can join, and the handle is empty.
+    /// nowhere else. If not, every agent login is denied before any lease, no
+    /// front door can join, and the handle is empty.
     pub async fn serve_authenticated_delegation<B, I, F>(
         &self,
         owner: String,
@@ -657,6 +657,9 @@ where
         };
         // Intercepted hosted epochs and front-door delegations seal placeholders
         // from the first request, before any join, so they fail closed.
+        // Non-intercepted hosted epochs deny with `hosted_not_intercepted`;
+        // undeclared local delegations and non-joinable epochs stay at the
+        // broker's default `LoginDelivery::Refused` (`front_door_not_paired`).
         let broker = if seals_placeholders(scope.as_ref()) {
             broker.paired_with_front_door()
         } else if hosted_not_intercepted {

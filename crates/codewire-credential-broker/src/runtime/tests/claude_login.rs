@@ -44,6 +44,7 @@ async fn claude_deadline_refusals_name_their_cause_without_secrets() {
 #[tokio::test]
 async fn malformed_claude_requests_never_lease_and_other_placements_deny() {
     let (broker, state) = oauth_broker(StatusCode::OK, Vec::new(), String::new(), Duration::ZERO);
+    let broker = broker.paired_with_front_door();
     let recipient = ProjectionRecipient::new();
     let valid = login_request(&recipient);
     for change in [
@@ -78,4 +79,24 @@ async fn malformed_claude_requests_never_lease_and_other_placements_deny() {
     assert_eq!(state.lease_count.load(Ordering::Relaxed), 0);
     assert_eq!(state.begin_count.load(Ordering::Relaxed), 0);
     assert_eq!(state.refresh_count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn an_unpaired_broker_refuses_claude_login_before_any_lease() {
+    let (broker, state) = oauth_broker(StatusCode::OK, Vec::new(), String::new(), Duration::ZERO);
+    let (log, _capture) = crate::timing::tests::TimingLog::install();
+    let recipient = ProjectionRecipient::new();
+    assert_eq!(
+        broker
+            .claude_login(login_request(&recipient))
+            .await
+            .unwrap_err(),
+        BrokerRequestError::Denied
+    );
+    assert_eq!(state.lease_count.load(Ordering::Relaxed), 0);
+    let lines = log.lines();
+    assert_eq!(lines.len(), 1);
+    crate::timing::tests::assert_secret_free(&lines[0]);
+    assert_eq!(lines[0]["fields"]["event"], "claude_login_refused");
+    assert_eq!(lines[0]["fields"]["reason"], "front_door_not_paired");
 }

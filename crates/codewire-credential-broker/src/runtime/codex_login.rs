@@ -1,5 +1,10 @@
-//! The sealed Codex login: a listed direct delivery exception, or beside the
-//! environment's front door a login of placeholders (#3999).
+//! The placeholder-only sealed Codex login (#3999, #4002).
+//!
+//! Real Codex ChatGPT tokens never leave the broker: `codex_login` is admitted
+//! only when the broker is paired with the environment's front door
+//! (`LoginDelivery::Placeholder`), and seals only the environment's `cwp1_`
+//! placeholder alongside an unsigned ID token of allow-listed claims, the
+//! account ID and the refresh timestamp.
 
 use codewire_daemon_proto::codewire::bridge::v1;
 use codewire_workload_secrets::{CodexLogin, seal_codex_login};
@@ -7,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::{
     BrokerLeaseProvider, BrokerRequestError, BrokerUpstreamTransport,
-    CODEX_LOGIN_MINIMUM_VALIDITY_SECONDS, LoginDelivery, LoginRequest, OAuthPurpose, OpenAiBroker,
+    CODEX_LOGIN_MINIMUM_VALIDITY_SECONDS, LoginRequest, OAuthPurpose, OpenAiBroker,
     current_unix_time, current_unix_time_ms, refresh_generation, timing,
 };
 use crate::BrokerCredentialLease as _;
@@ -17,25 +22,19 @@ where
     P: BrokerLeaseProvider + 'static,
     U: BrokerUpstreamTransport + 'static,
 {
-    /// Seal the environment creator's own personal Codex ChatGPT login to the
-    /// recipient key of a hosted Sandbox's workspace daemon or a local VM's
-    /// guest daemon: a listed direct delivery exception
-    /// (docs/dev/SECRETS-AND-CREDENTIALS.md, "Direct delivery exceptions").
-    /// Codex enables `/usage`, analytics and account routing only with its own
-    /// login, which a proxy cannot supply.
+    /// Seal a placeholder-backed Codex login to the recipient key of a hosted
+    /// Sandbox's workspace daemon or a local VM's guest daemon (#3999, #4002).
     ///
-    /// The placement's `lease_codex_login` decides delivery. The access token
-    /// is refreshed first, through the same serialized path proxied requests
-    /// use, unless it stays valid for thirty minutes (capped at half its
-    /// lifetime). The sealed plaintext carries the access token, ID token,
-    /// account ID and refresh time, and is bound to this environment and
-    /// generation, the request, the recipient, its deadline and the exact
-    /// credential version. The refresh token never leaves the broker.
-    ///
-    /// Beside the environment's front door (#3999) the access token is the
-    /// lease's placeholder and the ID token holds only allow-listed claims,
-    /// so the environment never sees the sign-in's tokens; a lease with no
-    /// placeholder delivers nothing.
+    /// The placement's `lease_codex_login` decides delivery. The stored access
+    /// token is refreshed first, through the same serialized path proxied
+    /// requests use, unless it stays valid for thirty minutes (capped at half
+    /// its lifetime). The sealed plaintext carries the lease's placeholder in
+    /// place of the access token, an ID token holding only allow-listed claims,
+    /// the account ID and the refresh time, and is bound to this environment
+    /// and generation, the request, the recipient, its deadline and the exact
+    /// credential version. Neither the sign-in's real tokens nor the refresh
+    /// token ever leave the broker; a lease with no placeholder delivers
+    /// nothing.
     pub(crate) async fn codex_login(
         &self,
         request: v1::CodexLoginRequest,
@@ -53,20 +52,11 @@ where
         let purpose = OAuthPurpose::CodexLogin;
         let lease = self.lease_oauth(login.request_id, &purpose).await?;
         // Beside the front door the environment gets this placeholder in
-        // place of the tokens, and nothing without one (#3999). Unpaired, a
-        // lease may carry a placeholder too and is still served with the real
-        // login: the authority attaches one to every lease once its key is
-        // loaded for any environment on the host, so refusing it would break
-        // direct delivery for every environment without a front door.
-        let placeholder = match self.login_delivery {
-            LoginDelivery::Placeholder => Some(lease.placeholder().cloned().ok_or_else(|| {
-                timing::codex_login_refused("no_placeholder_beside_front_door");
-                BrokerRequestError::Denied
-            })?),
-            LoginDelivery::Real | LoginDelivery::Refused => None,
-            #[cfg(feature = "platform")]
-            LoginDelivery::NotIntercepted => None,
-        };
+        // place of the tokens, and nothing without one (#3999, #4002).
+        let placeholder = lease.placeholder().cloned().ok_or_else(|| {
+            timing::codex_login_refused("no_placeholder_beside_front_door");
+            BrokerRequestError::Denied
+        })?;
         let admitted_grant = lease.grant().clone();
         let generation = refresh_generation(&lease);
         let credential = self.codex_oauth_credential(lease, &purpose)?;
@@ -87,18 +77,10 @@ where
             (credential, generation)
         };
 
-        let (access_token, id_token) = match &placeholder {
-            Some(placeholder) => (
-                Zeroizing::new(placeholder.as_str().to_owned()),
-                credential
-                    .placeholder_id_token()
-                    .map_err(|_| BrokerRequestError::Denied)?,
-            ),
-            None => (
-                Zeroizing::new(credential.access_token().to_owned()),
-                Zeroizing::new(credential.id_token().to_owned()),
-            ),
-        };
+        let access_token = Zeroizing::new(placeholder.as_str().to_owned());
+        let id_token = credential
+            .placeholder_id_token()
+            .map_err(|_| BrokerRequestError::Denied)?;
         let codex = CodexLogin::new(
             access_token,
             id_token,

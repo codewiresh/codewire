@@ -488,8 +488,18 @@ async fn concurrent_logins_and_proxied_requests_across_epochs_refresh_once() -> 
         };
         // Two epochs of the same Sandbox: separate in-process mutexes, one
         // durable refresh journal.
-        let first = Arc::new(OpenAiBroker::new(f.second().await?.1, provider.clone())?);
-        let second = Arc::new(OpenAiBroker::new(f.second().await?.1, provider.clone())?);
+        let paired_adapter = |adapter: Adapter| Adapter {
+            placeholders: Some(EpochPlaceholders::default()),
+            ..adapter
+        };
+        let first = Arc::new(
+            OpenAiBroker::new(paired_adapter(f.second().await?.1), provider.clone())?
+                .paired_with_front_door(),
+        );
+        let second = Arc::new(
+            OpenAiBroker::new(paired_adapter(f.second().await?.1), provider.clone())?
+                .paired_with_front_door(),
+        );
         let mut logins = Vec::new();
         for broker in [&first, &first, &first, &second, &second] {
             let recipient = ProjectionRecipient::new();
@@ -530,7 +540,10 @@ async fn concurrent_logins_and_proxied_requests_across_epochs_refresh_once() -> 
                 },
                 unix_now()? * 1_000,
             )?;
-            ensure!(opened.login.access_token() == rotated);
+            ensure!(opened.login.access_token() != rotated);
+            ensure!(codewire_access::CredentialPlaceholder::looks_like(
+                opened.login.access_token()
+            ));
             ensure!(opened.login.account_id() == "synthetic-account");
             ensure!(opened.binding.credential_id == f.record.metadata.id.as_str());
             ensure!(opened.binding.material_generation == 2);
@@ -575,8 +588,18 @@ async fn a_lease_straddling_another_epochs_refresh_commit_evaluates_again() -> R
                 rotated: rotated.clone(),
                 held: None,
             };
-            let first = Arc::new(OpenAiBroker::new(f.second().await?.1, provider.clone())?);
-            let second = Arc::new(OpenAiBroker::new(f.second().await?.1, provider.clone())?);
+            let paired_adapter = |adapter: Adapter| Adapter {
+                placeholders: Some(EpochPlaceholders::default()),
+                ..adapter
+            };
+            let first = Arc::new(
+                OpenAiBroker::new(paired_adapter(f.second().await?.1), provider.clone())?
+                    .paired_with_front_door(),
+            );
+            let second = Arc::new(
+                OpenAiBroker::new(paired_adapter(f.second().await?.1), provider.clone())?
+                    .paired_with_front_door(),
+            );
             let login_request = || -> Result<_> {
                 let recipient = ProjectionRecipient::new();
                 let request = codewire_daemon_proto::codewire::bridge::v1::CodexLoginRequest {
@@ -639,7 +662,11 @@ async fn a_lease_straddling_another_epochs_refresh_commit_evaluates_again() -> R
                 let sent = request.clone();
                 finish_task(spawn(async move { broker.codex_login(sent).await })).await??
             };
-            ensure!(open(recipient, &request, &sealed)?.login.access_token() == rotated);
+            let opened_first = open(recipient, &request, &sealed)?;
+            ensure!(opened_first.login.access_token() != rotated);
+            ensure!(codewire_access::CredentialPlaceholder::looks_like(
+                opened_first.login.access_token()
+            ));
             let committed = f.store.record(&f.owner, &f.record.metadata.id).await?;
             ensure!(committed.version.revocation_generation == 2);
             ensure!(committed.version.material_generation == 2);
@@ -651,7 +678,10 @@ async fn a_lease_straddling_another_epochs_refresh_commit_evaluates_again() -> R
             };
             if let (Some(sealed), Some((recipient, request))) = (straddled, login) {
                 let opened = open(recipient, &request, &sealed)?;
-                ensure!(opened.login.access_token() == rotated);
+                ensure!(opened.login.access_token() != rotated);
+                ensure!(codewire_access::CredentialPlaceholder::looks_like(
+                    opened.login.access_token()
+                ));
                 ensure!(opened.binding.revocation_generation == 2);
                 ensure!(opened.binding.material_generation == 2);
             } else {
@@ -684,7 +714,12 @@ async fn a_login_selected_by_a_new_profile_revision_is_rechecked_after_refresh()
             rotated,
             held: Some(held.clone()),
         };
-        let broker = Arc::new(OpenAiBroker::new(f.second().await?.1, provider.clone())?);
+        let adapter = Adapter {
+            placeholders: Some(EpochPlaceholders::default()),
+            ..f.second().await?.1
+        };
+        let broker =
+            Arc::new(OpenAiBroker::new(adapter, provider.clone())?.paired_with_front_door());
         let recipient = ProjectionRecipient::new();
         let request = codewire_daemon_proto::codewire::bridge::v1::CodexLoginRequest {
             request_id: Uuid::new_v4().to_string(),

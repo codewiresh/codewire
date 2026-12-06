@@ -181,9 +181,9 @@ async fn hosted_and_delegated_handles_never_cross_scopes() {
     assert_eq!(joined.unwrap_err().code(), Code::PermissionDenied);
 }
 
-/// A delegation that didn't declare a front door gets no handle, and keeps
-/// its logins as before; one that did gets a handle and seals placeholders
-/// (#4909, cw-security).
+/// A delegation that didn't declare a front door gets no handle and refuses
+/// every agent login; one that did gets a handle and seals placeholders
+/// (#4909, #4002, cw-security).
 #[tokio::test]
 async fn only_a_delegation_that_declared_a_front_door_can_be_joined() {
     let fixture = Fixture::new().await;
@@ -219,9 +219,78 @@ async fn a_delegation_with_a_front_door_reads_its_bound_secret_grants_at_admissi
     assert_eq!(reads(&fixture), 1);
 }
 
+/// A local VM delegation epoch whose Open did not declare a front door denies
+/// every agent login before any lease, even when the creator confirmed personal
+/// credentials and lease permits are exhausted (#4002).
+#[tokio::test]
+async fn an_undeclared_delegation_denies_every_agent_login_before_any_lease() {
+    for creator_confirmed in [false, true] {
+        let fixture = Fixture::with_limits(TEST_STREAMS, 1).await;
+        fixture
+            .authenticator
+            .authority
+            .session
+            .lock()
+            .unwrap()
+            .context
+            .allow_personal_credentials = creator_confirmed;
+        let held = Arc::clone(&fixture.service.state.leases.permits)
+            .try_acquire_owned()
+            .unwrap();
+        let (input, mut output, handle) = fixture.delegate_declaring(OWNER, false).await;
+        assert!(handle.is_empty());
+        authority_calls_reach(&fixture, 2).await;
+        let denied = v1::CredentialBridgeFailureReason::Denied as i32;
+        for _ in 0..2 {
+            input.send(codex_login_request()).await.unwrap();
+            let frame = tokio::time::timeout(TEST_TIMEOUT, output.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::CodexLogin(response))
+                    if response.result == Some(v1::codex_login_response::Result::Failure(denied))
+            ));
+            input.send(claude_login_request()).await.unwrap();
+            let frame = tokio::time::timeout(TEST_TIMEOUT, output.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::ClaudeLogin(response))
+                    if response.result == Some(v1::claude_login_response::Result::Failure(denied))
+            ));
+            input.send(antigravity_login_request()).await.unwrap();
+            let frame = tokio::time::timeout(TEST_TIMEOUT, output.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::AntigravityLogin(response))
+                    if response.result == Some(v1::antigravity_login_response::Result::Failure(denied))
+            ));
+        }
+        assert_eq!(
+            fixture.authenticator.authority.calls.load(Ordering::SeqCst),
+            2
+        );
+        drop(held);
+        assert_eq!(fixture.service.state.leases.available(), 1);
+        drop((input, output));
+        fixture.slots_released().await;
+        fixture.finish().await;
+    }
+}
+
 /// Every joinable epoch seals its logins with placeholders: a declared
 /// delegation (#4909) and an intercepted hosted epoch (#4001). An epoch no
-/// front door can join keeps its logins.
+/// front door can join denies every agent login (#4002).
 #[test]
 fn every_joinable_scope_seals_placeholders() {
     assert!(super::super::seals_placeholders(Some(

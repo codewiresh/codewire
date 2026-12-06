@@ -422,16 +422,17 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     .context("broker daemon transport readiness timed out")?
     .context("connect broker to guest daemon")?;
     stage.set("bridge.open");
-    // Both brokers serve the Codex and Claude logins, the listed direct
-    // delivery exceptions (docs/dev/SECRETS-AND-CREDENTIALS.md, "Direct
-    // delivery exceptions"). The local broker serves the owner's own Codex
-    // sign-in and Claude sign-in from a local profile. For a platform profile
-    // the relay passes each request through the host authority's delegation,
-    // which admits the login and its answer both ways, to the platform broker,
-    // which decides it for the delegation's creator. A refusal answers DENIED or UNAVAILABLE without ending the
-    // epoch; only the local broker's authority fault ends its epoch, because
-    // a refresh owner it holds is released only when its lease channel
-    // closes.
+    // Both brokers serve the placeholder-only Codex, Claude and Antigravity
+    // logins beside the environment's front door (#3999, #4002, #6555). The
+    // local broker serves the owner's own Codex, Claude and Antigravity
+    // sign-ins from a local profile. For a platform profile the relay passes
+    // each request through the host authority's delegation, which admits the
+    // login and its answer both ways, to the platform broker, which decides it
+    // for the delegation's creator. Without a front door, every agent login is
+    // refused before any lease so real tokens never enter the VM. A refusal
+    // answers DENIED or UNAVAILABLE without ending the epoch; only the local
+    // broker's authority fault ends its epoch, because a refresh owner it holds
+    // is released only when its lease channel closes.
     //
     // Only this broker's own runner serves streamed Git request bodies
     // (#4280). A platform-delegated broker relays frames to an authority that
@@ -573,7 +574,7 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
         Some(owner) => broker.with_github_app_authorization_owner(owner),
         None => broker,
     };
-    let broker = if refuses_agent_logins(intercepted, front_door.is_some()) {
+    let broker = if refuses_agent_logins(front_door.is_some()) {
         broker.with_agent_logins_refused()
     } else {
         broker
@@ -720,11 +721,12 @@ async fn open_guest_bridge(
         .context("open guest credential bridge")
 }
 
-/// Whether a broker seals no agent login: one started with a front door it
-/// could not pair with. The guest's seed says intercepted, so the sign-in's
-/// tokens would reach agents that expect only placeholders (#3999).
-fn refuses_agent_logins(intercepted: bool, paired: bool) -> bool {
-    intercepted && !paired
+/// Whether a local broker refuses every agent login: whenever it is not paired
+/// with the environment's front door (#3999, #4002). Paired brokers seal only
+/// placeholders (`run_admitted_credential_bridges`), and unpaired brokers
+/// never deliver real tokens.
+fn refuses_agent_logins(paired: bool) -> bool {
+    !paired
 }
 
 /// A boot's secrets from the descriptor the authority passed (#3999). It is
@@ -949,14 +951,12 @@ mod tests {
         assert!(read_boot_secrets(5).is_err());
     }
 
-    /// Only a broker that intercepts but could not pair refuses agent logins;
-    /// paired, its logins carry placeholders, and without interception they
-    /// are delivered as before.
+    /// Any broker not paired with a front door refuses agent logins (#4002);
+    /// paired, `run_admitted_credential_bridges` seals placeholders only.
     #[test]
-    fn a_broker_that_intercepts_unpaired_refuses_agent_logins() {
-        assert!(refuses_agent_logins(true, false));
-        assert!(!refuses_agent_logins(true, true));
-        assert!(!refuses_agent_logins(false, false));
+    fn an_unpaired_broker_always_refuses_agent_logins() {
+        assert!(refuses_agent_logins(false));
+        assert!(!refuses_agent_logins(true));
     }
 
     /// A broker that finds this generation's pairing socket gone, its runner

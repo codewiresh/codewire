@@ -83,18 +83,14 @@ returns only signatures.
 - Trusted host: there is no broker. Agents use your own installed clients and
   their own logins.
 
-**Direct delivery exceptions.** Two things are written into an environment as
-the agents' own login files, because those tools only enable plan features
-such as `/usage` with their own login: the environment creator's personal
-Codex (ChatGPT) sign-in access token and their personal Claude sign-in access
-token. Each is delivered only to the creator's own local VM; a hosted sandbox
-holds only placeholders, which the platform swaps for the real token outside
-it. Each is delivered only while the creator's profile selects it, and with a placeholder refresh
-token. A delivered token is a bearer token for your account: every process in
-the environment, and anyone with terminal access to it, can read it, and it
-stays valid at the provider until it expires (about 8 hours for Claude).
-Refresh tokens, API keys, Claude setup tokens, GitHub and SSH material and
-organization-owned credentials are never delivered.
+**Agent login files (placeholders only).** Codex, Claude Code and Antigravity
+receive Codewire-managed login files carrying per-environment placeholders (with
+a managed placeholder refresh token), never your real sign-in tokens. The TLS
+front door outside the environment swaps the placeholder for the real token on
+its way to the provider, and environments without a paired front door receive
+no agent login file at all. Refresh tokens, API keys, Claude setup tokens,
+GitHub and SSH material and organization-owned credentials never enter the
+environment.
 
 A change to a credential applies to the next request. Removing a credential
 from a profile, or revoking it, stops its use in running environments.

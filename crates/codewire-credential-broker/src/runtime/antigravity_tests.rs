@@ -499,7 +499,6 @@ async fn antigravity_login_seals_only_placeholder_and_refuses_real_delivery() {
 
     // Non-placeholder deliveries MUST refuse antigravity_login.
     let refused_deliveries: &[LoginDelivery] = &[
-        LoginDelivery::Real,
         LoginDelivery::Refused,
         #[cfg(feature = "platform")]
         LoginDelivery::NotIntercepted,

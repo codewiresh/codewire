@@ -140,10 +140,6 @@ impl CodexOAuthCredential {
         &self.access_token
     }
 
-    pub(crate) fn id_token(&self) -> &str {
-        &self.id_token
-    }
-
     pub(crate) fn refresh_token(&self) -> &str {
         &self.refresh_token
     }
@@ -612,7 +608,7 @@ mod tests {
             claims.account_hint.as_deref(),
             Some("developer@example.test")
         );
-        assert!(!credential.id_token().contains(PLACEHOLDER_JWT_SIGNATURE));
+        assert!(!credential.id_token.contains(PLACEHOLDER_JWT_SIGNATURE));
     }
 
     /// An `auth` member of an unexpected type is dropped rather than copied

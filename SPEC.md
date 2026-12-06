@@ -296,8 +296,7 @@ These are two product concepts with two boundaries
   **credential profile** selects identities, one per slot (`codex`, `openai`,
   `anthropic`, `ssh`; the user's GitHub connection is part of every profile).
   Selecting a profile authorizes a typed proxy, signer or repository executor,
-  never raw material, except the direct delivery exceptions in
-  [section 8](#8-security-model).
+  never raw provider material ([section 8](#8-security-model)).
 - Storing either does nothing by itself. No selected source means no
   application secrets; no profile means no provider access. Codewire never
   infers the category from a key's name or value, and never copies material
@@ -2285,32 +2284,24 @@ by the `NetworkPolicy` above. The journey is `hosted-enforcement` in
 
 ### Direct delivery exceptions
 
-Provider material enters an environment only where the proxy cannot work, with
-owner approval, listed in
-[docs/dev/SECRETS-AND-CREDENTIALS.md](docs/dev/SECRETS-AND-CREDENTIALS.md)
-"Direct delivery exceptions" and cited at the delivering code. The complete
-list is:
+There are no active direct delivery exceptions for provider credentials
+(#4002). Real Codex (ChatGPT), Claude sign-in and Antigravity tokens never
+enter a hosted sandbox or a local VM:
 
-- the environment creator's own personal Codex (ChatGPT) access token and ID
-  token, written as Codex's `auth.json`;
-- the environment creator's own personal Claude sign-in access token, written
-  as Claude Code's `~/.claude/.credentials.json` (`claudeAiOauth`), with
-  exactly the six scopes of Claude Code's own login (`user:inference`,
-  `user:profile`, `user:sessions:claude_code`, `user:mcp_servers`,
-  `user:file_upload`, `user:plugins`) and never a scope beyond them.
+- beside the environment's TLS front door, the broker delivers placeholder
+  login files (`auth.json`, `~/.claude/.credentials.json` `claudeAiOauth`, and
+  `~/.gemini/antigravity-cli/antigravity-oauth-token`) whose access tokens are
+  per-environment placeholders swapped outside the environment;
+- without a paired front door (a hosted Pod stored as not intercepted, an
+  unpaired local VM broker, or a local VM delegation that declared no front
+  door), the broker denies every agent login before any lease, and the daemon
+  removes any pre-cutover Codewire-owned login file within 2 minutes while
+  leaving user-owned logins untouched.
 
-Each is delivered only to the creator's own local VM (a hosted sandbox holds
-only placeholders beside its front door, or no login, #4002), only
-while the creator's own profile selects that credential and the grant carries
-the dedicated `codex-login` or `claude-login` permission, with a non-empty
-placeholder refresh token. A delivered token is a bearer token for the
-creator's account, usable from anywhere until it expires (about 8 hours for
-Claude); every process in the environment and anyone with terminal access can
-read it, and a stopped local VM keeps it on its state disk until its next
-boot's check removes it or it expires. Delivery stops at the next check (within
-2 minutes when denied, about 14 minutes after the environment loses credential
-authority). Refresh tokens, API keys, Claude setup tokens, GitHub and SSH
-material and organization-owned credentials are never delivered.
+See [docs/dev/SECRETS-AND-CREDENTIALS.md](docs/dev/SECRETS-AND-CREDENTIALS.md)
+"Direct delivery exceptions" for the full history, permanent cleanup rules, and
+placeholder login conditions. Refresh tokens, API keys, Claude setup tokens,
+GitHub and SSH material and organization-owned credentials are never delivered.
 
 ### Authority reuse limits
 

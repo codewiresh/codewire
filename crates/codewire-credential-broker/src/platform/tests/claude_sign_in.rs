@@ -453,9 +453,19 @@ async fn the_claude_login_delivers_only_the_creators_own_active_sign_in() -> Res
                     ensure!(lease.permission() == &claude_login_permission());
                     ensure!(lease.credential_metadata().id == sign_in.metadata.id);
                     drop(lease);
-                    let broker = OpenAiBroker::new(adapter, provider.clone())?;
+                    let adapter = Adapter {
+                        placeholders: Some(EpochPlaceholders::default()),
+                        ..adapter
+                    };
+                    let broker =
+                        OpenAiBroker::new(adapter, provider.clone())?.paired_with_front_door();
                     let opened = deliver(&f, &broker).await?;
-                    ensure!(opened.login.access_token() == "synthetic-access-fresh");
+                    ensure!(opened.login.access_token() != "synthetic-access-fresh");
+                    ensure!(
+                        codewire_access::CredentialPlaceholder::looks_like_anthropic_oauth(
+                            opened.login.access_token()
+                        )
+                    );
                     ensure!(opened.login.scopes().join(" ") == SCOPES);
                     ensure!(opened.login.subscription_type() == Some("max"));
                     ensure!(opened.login.rate_limit_tier() == Some("default_claude_max_20x"));
@@ -586,10 +596,20 @@ async fn the_claude_login_delivers_only_the_creators_own_active_sign_in() -> Res
                             claude_login_permission(),
                         )
                         .await??;
+                    let adapter = Adapter {
+                        placeholders: Some(EpochPlaceholders::default()),
+                        ..adapter
+                    };
                     let provider = SyntheticClaude::default();
-                    let broker = OpenAiBroker::new(adapter, provider.clone())?;
+                    let broker =
+                        OpenAiBroker::new(adapter, provider.clone())?.paired_with_front_door();
                     let opened = deliver(&f, &broker).await?;
-                    ensure!(opened.login.access_token() == "synthetic-access-fresh");
+                    ensure!(opened.login.access_token() != "synthetic-access-fresh");
+                    ensure!(
+                        codewire_access::CredentialPlaceholder::looks_like_anthropic_oauth(
+                            opened.login.access_token()
+                        )
+                    );
                     ensure!(opened.login.scopes().join(" ") == SCOPES);
                     ensure!(opened.login.subscription_type() == Some("max"));
                     ensure!(opened.binding.credential_id == sign_in.metadata.id.as_str());
@@ -629,7 +649,12 @@ async fn the_claude_login_delivers_only_the_creators_own_active_sign_in() -> Res
                 // whose scopes go beyond the sign-in's six.
                 "scopes outside the sign-in" => {
                     let (pool, adapter) = hosted(&f).await?;
-                    let broker = OpenAiBroker::new(adapter, SyntheticClaude::default())?;
+                    let adapter = Adapter {
+                        placeholders: Some(EpochPlaceholders::default()),
+                        ..adapter
+                    };
+                    let broker = OpenAiBroker::new(adapter, SyntheticClaude::default())?
+                        .paired_with_front_door();
                     let recipient = codewire_workload_secrets::ProjectionRecipient::new();
                     let refused = broker.claude_login(claude_login_request(&recipient)?).await;
                     drop(broker);
@@ -693,14 +718,23 @@ async fn an_expiring_claude_login_is_refreshed_once_before_delivery() -> Result<
         let sign_in = bind_sign_in(&f, &sign_in_material("old", 1_200, 27_600, None)).await?;
         let provider = SyntheticClaude::default();
         let (pool, adapter) = hosted(&f).await?;
-        let broker = OpenAiBroker::new(adapter, provider.clone())?;
+        let adapter = Adapter {
+            placeholders: Some(EpochPlaceholders::default()),
+            ..adapter
+        };
+        let broker = OpenAiBroker::new(adapter, provider.clone())?.paired_with_front_door();
         let opened = deliver(&f, &broker).await?;
-        ensure!(opened.login.access_token() == "synthetic-rotated-access-1");
+        ensure!(opened.login.access_token() != "synthetic-rotated-access-1");
+        ensure!(
+            codewire_access::CredentialPlaceholder::looks_like_anthropic_oauth(
+                opened.login.access_token()
+            )
+        );
         ensure!(opened.login.expires_at_unix_ms() >= (unix_now()? + 28_000) * 1_000);
         ensure!(opened.binding.material_generation == sign_in.version.material_generation + 1);
         // A second delivery uses the rotated token without refreshing again.
         let again = deliver(&f, &broker).await?;
-        ensure!(again.login.access_token() == "synthetic-rotated-access-1");
+        ensure!(again.login.access_token() == opened.login.access_token());
         ensure!(provider.refreshes.load(Ordering::SeqCst) == 1);
         ensure!(stored(&f, &sign_in).await?.refresh_token() == "synthetic-rotated-refresh-1");
         drop(broker);
