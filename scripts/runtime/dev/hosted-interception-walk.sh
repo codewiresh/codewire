@@ -385,7 +385,9 @@ probe() { # FILE LABEL: one request with the placeholder in FILE
 }
 keep() { # FILE: keep this process ANTHROPIC_AUTH_TOKEN in FILE; report its shape
   printf %s "${ANTHROPIC_AUTH_TOKEN-}" > "$1"
-  echo "WALK key at=$(date -u +%Y-%m-%dT%H:%M:%SZ) placeholder=$(grep -c "^sk-ant-oat01-cwp1_" "$1") canary=$(printf %s "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}" | grep -c CWCANARY) api_key_set=$([ -n "${ANTHROPIC_API_KEY-}" ] && echo 1 || echo 0) base_url_set=$([ -n "${ANTHROPIC_BASE_URL-}" ] && echo 1 || echo 0)"
+  # Accept both bare and prefixed placeholders while pod-runtime-image.digest
+  # lags main during the changeover (#5159).
+  echo "WALK key at=$(date -u +%Y-%m-%dT%H:%M:%SZ) placeholder=$(grep -cE "^(sk-ant-oat01-)?cwp1_[A-Za-z0-9_-]{43}$" "$1") canary=$(printf %s "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}" | grep -c CWCANARY) api_key_set=$([ -n "${ANTHROPIC_API_KEY-}" ] && echo 1 || echo 0) base_url_set=$([ -n "${ANTHROPIC_BASE_URL-}" ] && echo 1 || echo 0)"
 }
 until_refused() { # FILE LABEL SECONDS: probe every 5 s until a 403 or SECONDS pass
   t0=$(date +%s); n=0
