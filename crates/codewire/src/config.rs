@@ -229,6 +229,16 @@ impl ClientConfig {
         self.base_connect_config(self.server_url())
     }
 
+    /// ExecService owns both unary `Exec` (which applies `DEFAULT_EXEC_TIMEOUT`
+    /// or the request timeout explicitly) and long-lived streaming `StreamExec`
+    /// and `Run` calls. Omit the 30s unary default timeout here so streaming
+    /// commands are not cut off early.
+    pub(crate) fn exec_connect_config(
+        &self,
+    ) -> Result<connectrpc::client::ClientConfig, ClientError> {
+        self.base_connect_config(self.server_url())
+    }
+
     fn environment_session_protocol(&self) -> Protocol {
         match self.server_url.scheme() {
             "https" => Protocol::Grpc,

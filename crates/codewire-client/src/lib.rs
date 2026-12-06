@@ -23,6 +23,9 @@ mod tailnet;
 #[cfg(feature = "tailnet-session")]
 pub mod tailnet_session;
 
+#[cfg(test)]
+mod sandbox_run_tests;
+
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -148,6 +151,12 @@ impl CodewireClient {
         )
     }
 
+    /// Entry point for creating, finding, and listing high-level [`Sandbox`]
+    /// handles bound to `org_id`.
+    pub fn sandboxes(&self, org_id: impl Into<String>) -> Result<Sandboxes, ClientError> {
+        self.sdk.sandboxes(org_id)
+    }
+
     pub async fn get_billing_overview(
         &self,
         request: GetBillingOverviewRequest,
@@ -218,5 +227,68 @@ mod tests {
                 .plan,
             "team"
         );
+    }
+
+    #[tokio::test]
+    async fn codewire_client_reexports_sandbox_and_typed_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.EnvironmentService/GetEnvironment"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(
+                        GetEnvironmentResponse {
+                            environment: Environment {
+                                id: "sb_reexport".into(),
+                                org_id: "org_123".into(),
+                                state: EnvironmentState::Running.into(),
+                                ..Default::default()
+                            }
+                            .into(),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.ExecService/Exec"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(
+                        ExecResponse {
+                            exit_code: 42,
+                            stdout: Vec::new(),
+                            stderr: b"boom".to_vec(),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ),
+            )
+            .mount(&server)
+            .await;
+
+        let client = test_client(&server).await;
+        let sb: Sandbox = client
+            .sandboxes("org_123")
+            .expect("sandboxes")
+            .get("sb_reexport")
+            .await
+            .expect("get sandbox");
+        assert_eq!(sb.id(), "sb_reexport");
+
+        let err: SandboxError = sb
+            .commands()
+            .run(["exit-bad", ""], CommandRunOptions::new().check(true))
+            .await
+            .expect_err("non-zero checked exit");
+        assert!(err.is_command_exit());
+        let exit: &CommandExitError = err.as_command_exit().expect("command exit details");
+        assert_eq!(exit.exit_code, 42);
+        assert_eq!(exit.command, ["exit-bad", ""]);
     }
 }

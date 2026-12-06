@@ -17,7 +17,7 @@ impl CodewireClient {
         let api_key_config = config.connect_config()?;
         let environment_config = config.connect_config()?;
         let session_config = config.environment_session_connect_config()?;
-        let exec_config = config.connect_config()?;
+        let exec_config = config.exec_connect_config()?;
         let file_config = config.file_transfer_connect_config()?;
         let organization_config = config.connect_config()?;
         let preset_config = config.connect_config()?;

@@ -332,6 +332,25 @@ func (s *EnvironmentService) Resume(ctx context.Context, envID string) error {
 	return connectSDKError(err)
 }
 
+// ExtendTTL extends an environment's TTL by additionalSeconds (60 to 86400).
+func (s *EnvironmentService) ExtendTTL(ctx context.Context, envID string, additionalSeconds int64) error {
+	if additionalSeconds <= 0 {
+		return errors.New("codewire: additionalSeconds must be a positive integer")
+	}
+	orgID, err := s.client.resolveOrgID()
+	if err != nil {
+		return err
+	}
+	seconds, err := int32FromInt64("additional_seconds", &additionalSeconds)
+	if err != nil {
+		return err
+	}
+	_, err = s.client.environments.ExtendEnvironmentTtl(ctx, connect.NewRequest(&codewirev1.ExtendEnvironmentTtlRequest{
+		OrgId: orgID, EnvironmentId: envID, AdditionalSeconds: valueOrZero(seconds),
+	}))
+	return connectSDKError(err)
+}
+
 // UpdateLabels sets and removes an environment's labels in one change, or
 // with body.Replace makes body.Set the whole set, and returns the labels it
 // leaves. A change over a limit is refused whole.

@@ -1,13 +1,101 @@
 package codewire
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/encoding/protowire"
 )
+
+// apiError aliases Error under a non-colliding name so typed error structs can
+// embed *apiError, promote all exported *Error fields and Error() string, and
+// still unwrap directly to *Error for errors.As.
+type apiError = Error
+
+// NotFoundError is returned when a requested resource (sandbox, file, or
+// session) does not exist (HTTP 404 / Connect NotFound). It unwraps to [*Error].
+type NotFoundError struct {
+	*apiError
+}
+
+// Unwrap returns the underlying [*Error] so callers matching either
+// [*NotFoundError] or [*Error] with [errors.As] succeed.
+func (e *NotFoundError) Unwrap() error { return e.apiError }
+
+// PermissionDeniedError is returned when the caller lacks permission for an
+// operation (HTTP 403 / Connect PermissionDenied). It unwraps to [*Error].
+type PermissionDeniedError struct {
+	*apiError
+}
+
+// Unwrap returns the underlying [*Error].
+func (e *PermissionDeniedError) Unwrap() error { return e.apiError }
+
+// TimeoutError is returned when a request, readiness wait, or command times
+// out (HTTP 504 / Connect DeadlineExceeded). It unwraps to [*Error] and, when
+// triggered by a context deadline, [context.DeadlineExceeded].
+type TimeoutError struct {
+	*apiError
+	cause error
+}
+
+// Unwrap returns the underlying [*Error] and optional deadline cause.
+func (e *TimeoutError) Unwrap() []error {
+	if e.cause != nil {
+		return []error{e.apiError, e.cause}
+	}
+	return []error{e.apiError}
+}
+
+// CommandExitError is returned when a command exits with a non-zero exit code
+// and checked execution is enabled. It unwraps to [*Error].
+type CommandExitError struct {
+	*apiError
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	Command  []string
+}
+
+// Unwrap returns the underlying [*Error].
+func (e *CommandExitError) Unwrap() error { return e.apiError }
+
+func newCommandExitError(exitCode int, stdout, stderr string, command []string) *CommandExitError {
+	summary := strings.TrimSpace(stderr)
+	if summary == "" {
+		summary = strings.TrimSpace(stdout)
+	}
+	detail := fmt.Sprintf("command exited with status %d", exitCode)
+	if summary != "" {
+		detail = fmt.Sprintf("command exited with status %d: %s", exitCode, summary)
+	}
+	return &CommandExitError{
+		apiError: &Error{
+			StatusCode: 0,
+			Detail:     detail,
+			Reason:     "COMMAND_EXIT_NON_ZERO",
+		},
+		ExitCode: exitCode,
+		Stdout:   stdout,
+		Stderr:   stderr,
+		Command:  append([]string(nil), command...),
+	}
+}
+
+func newTimeoutError(detail string, cause error) *TimeoutError {
+	return &TimeoutError{
+		apiError: &Error{
+			StatusCode: http.StatusGatewayTimeout,
+			Detail:     detail,
+			Reason:     "TIMEOUT",
+		},
+		cause: cause,
+	}
+}
 
 func connectSDKError(err error) error {
 	if err == nil {
@@ -19,6 +107,9 @@ func connectSDKError(err error) error {
 
 	var connectError *connect.Error
 	if !errors.As(err, &connectError) {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return newTimeoutError(err.Error(), err)
+		}
 		return fmt.Errorf("codewire: request: %w", err)
 	}
 
@@ -39,7 +130,20 @@ func connectSDKError(err error) error {
 			sdkError.violations = append(sdkError.violations, fieldViolationsFromBadRequest(detail.Bytes())...)
 		}
 	}
-	return sdkError
+	switch connectError.Code() {
+	case connect.CodeNotFound:
+		return &NotFoundError{apiError: sdkError}
+	case connect.CodePermissionDenied:
+		return &PermissionDeniedError{apiError: sdkError}
+	case connect.CodeDeadlineExceeded:
+		var cause error
+		if errors.Is(err, context.DeadlineExceeded) {
+			cause = context.DeadlineExceeded
+		}
+		return &TimeoutError{apiError: sdkError, cause: cause}
+	default:
+		return sdkError
+	}
 }
 
 func connectStatusCode(code connect.Code) int {

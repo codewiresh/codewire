@@ -2,6 +2,7 @@ package codewire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -67,6 +68,11 @@ func (e *Environment) Remove(ctx context.Context) error {
 	return e.client.Environments.Delete(ctx, e.Id)
 }
 
+// ExtendTTL extends the environment's TTL by additionalSeconds (60 to 86400).
+func (e *Environment) ExtendTTL(ctx context.Context, additionalSeconds int64) error {
+	return e.client.Environments.ExtendTTL(ctx, e.Id, additionalSeconds)
+}
+
 // ListPorts returns all forwarded ports for the environment.
 func (e *Environment) ListPorts(ctx context.Context) ([]EnvironmentPort, error) {
 	return e.client.Environments.ListPorts(ctx, e.Id)
@@ -106,6 +112,9 @@ func (e *Environment) WaitReady(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return newTimeoutError(fmt.Sprintf("environment %s not ready before deadline", e.Id), ctx.Err())
+			}
 			return ctx.Err()
 		case <-time.After(e.pollInterval):
 		}

@@ -21,6 +21,7 @@ const DefaultBaseURL = "https://codewire.sh"
 // Client is the SDK entry point.
 type Client struct {
 	Environments    *EnvironmentService
+	Sandboxes       *SandboxService
 	Presets         *PresetService
 	APIKeys         *APIKeyService
 	Secrets         *SecretService
@@ -44,6 +45,8 @@ type Client struct {
 	// found no usable credential.
 	settingsErr           error
 	environments          codewirev1connect.EnvironmentServiceClient
+	sessions              codewirev1connect.EnvironmentSessionServiceClient
+	snapshots             codewirev1connect.SnapshotServiceClient
 	exec                  codewirev1connect.ExecServiceClient
 	files                 codewirev1connect.FileServiceClient
 	ports                 codewirev1connect.PortServiceClient
@@ -134,6 +137,8 @@ func New(apiKey string, opts ...Option) *Client {
 	}
 	connectOptions := connect.WithInterceptors(c.auth)
 	c.environments = codewirev1connect.NewEnvironmentServiceClient(c.httpClient, c.baseURL, connectOptions)
+	c.sessions = codewirev1connect.NewEnvironmentSessionServiceClient(c.httpClient, c.baseURL, connectOptions)
+	c.snapshots = codewirev1connect.NewSnapshotServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.exec = codewirev1connect.NewExecServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.files = codewirev1connect.NewFileServiceClient(c.httpClient, c.baseURL, connectOptions)
 	c.ports = codewirev1connect.NewPortServiceClient(c.httpClient, c.baseURL, connectOptions)
@@ -154,6 +159,7 @@ func New(apiKey string, opts ...Option) *Client {
 	enrollmentHTTP.Timeout = 0
 	c.credentialEnrollments = codewirev1connect.NewCredentialMutationServiceClient(&enrollmentHTTP, c.baseURL, connectOptions)
 	c.Environments = &EnvironmentService{c}
+	c.Sandboxes = &SandboxService{c}
 	c.Presets = &PresetService{c}
 	c.APIKeys = &APIKeyService{c}
 	c.Secrets = &SecretService{c}

@@ -261,6 +261,14 @@ impl Codewire {
         Ok(handle)
     }
 
+    pub(crate) fn handle_for_environment(
+        &self,
+        environment: Environment,
+        poll_interval: Option<Duration>,
+    ) -> EnvironmentHandle {
+        self.handle(environment, poll_interval)
+    }
+
     fn handle(
         &self,
         environment: Environment,
@@ -291,6 +299,10 @@ impl EnvironmentHandle {
     /// The environment as the server last described it.
     pub fn environment(&self) -> &Environment {
         &self.environment
+    }
+
+    pub(crate) fn set_cached_labels(&mut self, labels: std::collections::BTreeMap<String, String>) {
+        self.environment.labels = labels.into_iter().collect();
     }
 
     fn org_id(&self) -> &str {

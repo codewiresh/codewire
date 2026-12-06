@@ -41,12 +41,14 @@ pub mod desktop;
 mod environment_idle;
 mod environment_settings;
 mod error;
+mod exec_stream;
 mod feedback;
 mod files;
 pub mod hosts;
 mod mesh;
 mod network_policies;
 pub mod platform_agents;
+pub mod sandbox;
 pub mod sandbox_identity;
 mod sdk;
 mod secrets;
@@ -99,7 +101,7 @@ pub use codewire_proto::codewire::v1::{
     EnvironmentSession, EnvironmentSessionOutputChunk, EnvironmentSessionOutputStream,
     EnvironmentSessionServiceClient as GeneratedEnvironmentSessionServiceClient,
     EnvironmentSessionState, EnvironmentSourceSelection, EnvironmentSourcesUpdateOutcome,
-    EnvironmentState, EnvironmentTrustReport, ExecRequest, ExecResponse,
+    EnvironmentState, EnvironmentTrustReport, EnvironmentVisibility, ExecRequest, ExecResponse,
     ExecServiceClient as GeneratedExecServiceClient, ExtendEnvironmentTtlRequest,
     ExtendEnvironmentTtlResponse, FileEntry, FileServiceClient as GeneratedFileServiceClient,
     GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse,
@@ -132,13 +134,14 @@ pub use codewire_proto::codewire::v1::{
     SetSecretRequest, SetSecretResponse, SetUserSecretRequest, SetUserSecretResponse,
     StartEnvironmentRequest, StartEnvironmentResponse, StatFileRequest, StatFileResponse,
     StopEnvironmentRequest, StopEnvironmentResponse, StopSessionRequest, StopSessionResponse,
-    StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamLogsRequest,
-    StreamLogsResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse,
-    UnprotectEnvironmentRequest, UnprotectEnvironmentResponse, UpdateApiKeyRequest,
-    UpdateApiKeyResponse, UpdateEnvironmentLabelsRequest, UpdateEnvironmentLabelsResponse,
-    UpdateEnvironmentSourcesRequest, UpdateEnvironmentSourcesResponse, UploadFileHeader,
-    UploadFilePartHeader, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest,
-    UploadFileResponse, WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse,
+    StreamEnvironmentDaemonLogsRequest, StreamEnvironmentDaemonLogsResponse, StreamExecRequest,
+    StreamExecResponse, StreamLogsRequest, StreamLogsResponse, SuspendEnvironmentRequest,
+    SuspendEnvironmentResponse, UnprotectEnvironmentRequest, UnprotectEnvironmentResponse,
+    UpdateApiKeyRequest, UpdateApiKeyResponse, UpdateEnvironmentLabelsRequest,
+    UpdateEnvironmentLabelsResponse, UpdateEnvironmentSourcesRequest,
+    UpdateEnvironmentSourcesResponse, UploadFileHeader, UploadFilePartHeader,
+    UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest, UploadFileResponse,
+    WatchEnvironmentCreateRequest, WatchEnvironmentCreateResponse,
 };
 pub use codewire_proto::codewire::v1::{
     AccessProfile, AccessProfileEntry, AccessProfileRevision, CreateAccessProfileRequest,
@@ -218,7 +221,7 @@ pub use codewire_proto::codewire::v1::{
     SecretProjectEnvironment, SelectedByEnvironment, SetProjectEnvironmentSecretRequest,
     SetProjectEnvironmentSecretResponse, WorkloadSecretSource, attach_session_request,
     attach_session_response, download_file_response, run_request, run_response, secret_binding,
-    stream_logs_response, upload_file_part_request, upload_file_request,
+    stream_exec_response, stream_logs_response, upload_file_part_request, upload_file_request,
     watch_environment_create_response,
 };
 pub use codewire_proto::codewire::v1::{
@@ -240,6 +243,14 @@ pub use credentials::{GithubAppInstallUrl, GithubEnrollment, github_app_not_inst
 pub use error::{ClientError, ErrorInfo, ValidationError, response_trace_id};
 pub use feedback::{
     FeedbackClient, FeedbackPlacement, SubmitFeedbackRequest, SubmitFeedbackResponse,
+};
+pub use sandbox::{
+    CommandExitError, CommandHandle, CommandInput, CommandResult, CommandRunOptions,
+    CommandWaitOptions, FileRemoveOptions, PortUrlOptions, Sandbox, SandboxCommands,
+    SandboxCreateOptions, SandboxError, SandboxFiles, SandboxListOptions, SandboxPorts,
+    SandboxResources, SandboxSession, SandboxSessionState, SandboxSnapshot, SandboxSnapshotState,
+    SandboxTerminal, Sandboxes, SessionOutputChunk, SessionOutputOptions, SessionOutputPage,
+    SessionOutputStream, TerminalOpenOptions, TerminalSession,
 };
 pub use sdk::{
     CODEWIRE_API_KEY_ENV, CODEWIRE_JWT_TOKEN_ENV, CODEWIRE_ORG_ID_ENV,
@@ -1356,7 +1367,7 @@ impl EnvironmentSessionAttachmentInput {
     }
 }
 
-async fn run_stream_driver(
+pub(crate) async fn run_stream_driver(
     mut stream: connectrpc::client::BidiStream<reqwest::Body, RunRequest, RunResponseView<'static>>,
     mut input: tokio::sync::mpsc::Receiver<RunRequest>,
     output: tokio::sync::mpsc::Sender<Result<RunResponse, ClientError>>,

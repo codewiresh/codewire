@@ -97,6 +97,22 @@ impl ClientError {
         self.code
     }
 
+    /// Whether the server reported a missing resource (`NotFound` / 404).
+    pub fn is_not_found(&self) -> bool {
+        self.code == ErrorCode::NotFound
+    }
+
+    /// Whether the server refused the operation due to insufficient
+    /// permissions (`PermissionDenied` / 403).
+    pub fn is_permission_denied(&self) -> bool {
+        self.code == ErrorCode::PermissionDenied
+    }
+
+    /// Whether the request or operation timed out (`DeadlineExceeded` / 504).
+    pub fn is_timeout(&self) -> bool {
+        self.code == ErrorCode::DeadlineExceeded
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
