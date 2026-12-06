@@ -1570,11 +1570,11 @@ def check_dry_run(text, release):
          "    if: needs.build-darwin.outputs.superseded == 'false' && needs.pack-runtime.outputs.runtime == 'true'\n"
          f"    runs-on: {MACOS}\n" in walk,
          "the Mac's local VM walk runs without a packed runtime or before this run's macOS cw")
-    need("    needs: [protected-main, build-darwin]\n"
-         "    if: needs.build-darwin.outputs.superseded == 'false'\n"
+    need("    needs: [protected-main, build-helper-darwin]\n"
+         "    if: needs.build-helper-darwin.outputs.superseded == 'false'\n"
          f"    runs-on: {MACOS}\n" in helper
          and "needs.pack-runtime" not in helper,
-         "the VZ helper tests do not run on the Mac whether or not a runtime was built")
+         "the VZ helper tests do not run on the Mac after build-helper-darwin whether or not a runtime was built")
     need("          DOCUMENT_SHA256: ${{ needs.pack-runtime.outputs.document_sha256 }}\n"
          in walked.get("Verify the received runtime is the packed runtime", "")
          and '.local-runtime/local-runtime.json | cut -c1-64)" = "$DOCUMENT_SHA256" ]'

@@ -319,25 +319,44 @@ grep -qF 'rm -rf /tmp/cargo-target' <<<"$builder_stage" ||
   fail 'workspace compiler exports disposable target artifacts to the layer cache'
 [[ "$(grep -c '^RUN ' <<<"$builder_stage")" == 1 ]] ||
   fail 'workspace target cleanup must share the compile layer'
+base_tools_stage="$(sed -n '/^FROM ${BASE_IMAGE_REF} AS workspace-base-tools$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
+pinned_agents_stage="$(sed -n '/^FROM workspace-base-tools AS workspace-pinned-agents$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
+foundation_stage="$(sed -n '/^FROM workspace-base-tools AS workspace-foundation$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
 floating_stage="$(sed -n '/^FROM workspace-foundation AS workspace-floating-tools$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
-# The shipped agents install in a fresh stage of their own, as codewire, and
-# reach the image once, owned by root (owner, 2026-11-12, #3013).
-agents_stage="$(sed -n '/^FROM workspace-floating-tools AS workspace-agents$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
+# Floating coding agent installs in a fresh stage of its own, as codewire, and
+# reaches the image once, owned by root (owner, 2026-11-12, #3013). Pinned
+# package managers, locked npm agents, agy, XFCE, Chromium, Tailscale, systemd,
+# and stock-ssh-fixture stay in the cached foundation stages above
+# workspace-floating-tools so cw-only rebuilds reuse them (#6989).
+agents_stage="$(sed -n '/^FROM workspace-base-tools AS workspace-agents$/,/^FROM /p' "$WORKSPACE_DOCKERFILE")"
 grep -qF 'PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/bin pipx install aider-chat' \
   <<<"$agents_stage" || fail 'aider is not installed in the fresh agents stage'
 grep -qF 'install -m 0755 /tmp/antigravity /opt/codewire/agents/antigravity/agy' \
-  <<<"$agents_stage" || fail 'agy is not installed in the fresh agents stage'
+  <<<"$pinned_agents_stage" || fail 'agy is not installed in the cached pinned-agents stage'
+grep -qF -- '--mount=type=bind,source=images/workspace/agents,target=/tmp/codewire-agents,readonly' \
+  <<<"$pinned_agents_stage" || fail 'agent lockfile inputs are not mounted into the cached pinned-agents stage'
+grep -qF -- '--strict-allow-scripts --no-audit --no-fund' \
+  <<<"$pinned_agents_stage" || fail 'locked npm agents are not installed in the cached pinned-agents stage'
 grep -qF 'ADD --checksum=sha256:7a29d559fed896471a846e067023eee84e4bed60654f1dd0c9e00f70671565eb' \
   "$WORKSPACE_DOCKERFILE" || fail 'agy amd64 archive is not checksum-pinned'
 grep -qF 'ADD --checksum=sha256:561694715657ff8d3e790fd723de0a5e8be624e95f8b839f171cbafdf334ab9b' \
   "$WORKSPACE_DOCKERFILE" || fail 'agy arm64 archive is not checksum-pinned'
+grep -qxF 'COPY --from=workspace-pinned-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/' <<<"$foundation_stage" ||
+  fail 'the pinned agents do not reach the cached foundation once, owned by root'
 grep -qxF 'COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/' "$WORKSPACE_DOCKERFILE" ||
   fail 'the shipped agents do not reach the workspace once, owned by root'
 if grep -qF 'chown -R -h root:root /opt/codewire/agents' "$WORKSPACE_DOCKERFILE"; then
   fail 'a recursive chown copies every agent file into a second layer'
 fi
-for tool in 'NPM_CONFIG_PREFIX=/usr/local npm install' 'npm@12.2.0 pnpm@12.9.0 yarn@1.22.22' \
-  'echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -' 'pipx install poetry' 'pipx install uv' \
+for pinned_tool in 'NPM_CONFIG_PREFIX=/usr/local npm install' 'npm@12.2.0 pnpm@12.9.0 yarn@1.22.22' \
+  'echo "${bun_sha}  /tmp/bun.zip" | sha256sum -c -'; do
+  grep -qF "$pinned_tool" <<<"$base_tools_stage" || fail "pinned tool omitted from cached base-tools stage: $pinned_tool"
+done
+for cached_layer in 'tigervnc-standalone-server=' 'chromium=156.' 'COPY --from=workspace-tailscale' \
+  'systemd-analyze verify' 'COPY --from=stock-ssh-fixture'; do
+  grep -qF "$cached_layer" <<<"$foundation_stage" || fail "pinned OS/system layer moved out of cached foundation: $cached_layer"
+done
+for tool in 'pipx install poetry' 'pipx install uv' \
   'COPY --from=workspace-floating-go --chown=codewire:codewire /out/ /home/codewire/go/bin/' \
   'RUN gopls version && hcloud version'; do
   grep -qF "$tool" <<<"$floating_stage" || fail "floating tool omitted from the fresh stage: $tool"

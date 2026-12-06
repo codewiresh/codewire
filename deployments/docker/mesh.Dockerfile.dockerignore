@@ -1,12 +1,42 @@
 # BuildKit per-Dockerfile ignore for the hosted Codewire Mesh image.
+# Only codewire-mesh's transitive crate closure enters in full; other workspace
+# members keep only their Cargo manifests and target entrypoints so unrelated
+# dashboard/orchestration/CLI edits reuse the mesh BuildKit layer cache (#6989).
 *
 !Cargo.toml
 !Cargo.lock
 !third_party
 !third_party/sqlx-sqlite-unused
 !third_party/sqlx-sqlite-unused/**
-!crates
-!crates/**
 !proto
 !proto/**
+!crates
+crates/**
+!crates/*/Cargo.toml
+!crates/*/build.rs
+!crates/*/src/lib.rs
+!crates/*/src/main.rs
+!crates/*/src/bin/*.rs
+!crates/*/src/bin/*/main.rs
+!crates/*/examples/*.rs
+!crates/*/examples/*/main.rs
+!crates/*/tests/*.rs
+!crates/*/tests/*/main.rs
+!crates/*/benches/*.rs
+!crates/*/benches/*/main.rs
+crates/codewire-desktop/**
+crates/codewire-ui/**
+
+# Transitive Cargo dependency closure of codewire-mesh:
+!crates/codewire-daemon-proto/**
+!crates/codewire-mesh/**
+!crates/codewire-netstack/**
+!crates/codewire-prost-debug-redact/**
+!crates/codewire-proto/**
+!crates/codewire-server-core/**
+!crates/codewire-tailnet/**
+!crates/codewire-tls/**
+!crates/codewire-workload-secrets/**
+!crates/codewire-workspace-image/**
+
 crates/**/target

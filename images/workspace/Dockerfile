@@ -233,7 +233,7 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     host_keys="$(find /out -name 'ssh_host_*' -print -quit)"; test -z "$host_keys"; \
     chown -R root:root /out; chmod -R go-w /out
 
-FROM ${BASE_IMAGE_REF} AS workspace-foundation
+FROM ${BASE_IMAGE_REF} AS workspace-base-tools
 # OCI image configs do not carry the base SHELL; never inherit it.
 SHELL ["/bin/bash", "-c"]
 USER root
@@ -310,29 +310,11 @@ RUN for proxy in /opt/codewire/rust/cargo/bin/*; do \
     done && \
     chmod -R go-w /opt/codewire/rust/cargo /opt/codewire/rust/bin
 
-USER codewire
-ENV CARGO_HOME="/home/codewire/.cargo"
-# User installations persist in the mounted home and take precedence over the
-# shipped agents. Image configuration, not a hidden ~/.npmrc, selects their
-# npm prefix. npm's install-script policy is left at its default, so project
-# and user installs behave like stock npm; only the shipped agents' own install
-# below runs under a strict allowlist. The upgrade commands of shipped agents
-# that would update in place come next.
-ENV NPM_CONFIG_PREFIX="/home/codewire/.npm-global"
-ENV PATH="/home/codewire/.npm-global/bin:/home/codewire/.local/bin:/opt/codewire/agents/upgrade:/opt/codewire/agents/npm/bin:/opt/codewire/agents/bin:${CARGO_HOME}/bin:/opt/codewire/rust/bin:${PATH}"
-
-RUN cargo --version && rustc --version && rustfmt --version && cargo clippy --version
-
-# Every actual workspace builder bypasses this named stage. Floating developer
-# tools refresh even when the compiler and foundation layers came from R2.
-FROM workspace-foundation AS workspace-floating-tools
-USER root
-# Moving convenience channels intentionally resolve at image-build time. Their
-# result remains visible to the SBOM and is identified by the immutable output
-# image digest. The package managers are exact pins: npm also installs the
-# shipped agents below. Bun is an exact, checksum-verified release: 1.4.4 fixes
-# the Brotli decoder out-of-bounds write (CVE-2026-111497).
-ARG TARGETARCH
+# The package managers are exact pins: npm also installs the shipped agents
+# below. Bun is an exact, checksum-verified release: 1.4.4 fixes the Brotli
+# decoder out-of-bounds write (CVE-2026-111497). Keeping these pinned tools in
+# the cached base stage avoids re-downloading and re-exporting them on every
+# cw-only support build.
 ARG BUN_VERSION=1.4.4
 RUN set -euo pipefail; \
     NPM_CONFIG_PREFIX=/usr/local npm install -g --ignore-scripts npm@12.2.0 pnpm@12.9.0 yarn@1.22.22; \
@@ -355,22 +337,29 @@ RUN set -euo pipefail; \
     test "$(bun --version)" = "$BUN_VERSION"
 
 USER codewire
-COPY --from=workspace-floating-go --chown=codewire:codewire /out/ /home/codewire/go/bin/
-RUN gopls version && hcloud version && \
-    pipx install poetry && \
-    pipx install uv
+ENV CARGO_HOME="/home/codewire/.cargo"
+# User installations persist in the mounted home and take precedence over the
+# shipped agents. Image configuration, not a hidden ~/.npmrc, selects their
+# npm prefix. npm's install-script policy is left at its default, so project
+# and user installs behave like stock npm; only the shipped agents' own install
+# below runs under a strict allowlist. The upgrade commands of shipped agents
+# that would update in place come next.
+ENV NPM_CONFIG_PREFIX="/home/codewire/.npm-global"
+ENV PATH="/home/codewire/.npm-global/bin:/home/codewire/.local/bin:/opt/codewire/agents/upgrade:/opt/codewire/agents/npm/bin:/opt/codewire/agents/bin:${CARGO_HOME}/bin:/opt/codewire/rust/bin:${PATH}"
 
-# The shipped coding agents install in their own stage, as codewire, so npm's
-# script allowlist and pipx run unprivileged. The workspace copies the result
-# once, owned by root: a recursive chown in the image itself rewrote every
-# agent file into a second layer (owner, 2026-11-12, #3013).
-FROM workspace-floating-tools AS workspace-agents
+RUN cargo --version && rustc --version && rustfmt --version && cargo clippy --version
+
+# Checksum-pinned and lockfile-pinned coding agents install in their own cached
+# stage, as codewire, so npm's script allowlist runs unprivileged and unchanged
+# agent pins stay cached across cw-only support builds. The workspace foundation
+# copies the result once, owned by root: a recursive chown in the image itself
+# rewrote every agent file into a second layer (owner, 2026-11-12, #3013).
+FROM workspace-base-tools AS workspace-pinned-agents
 USER root
 RUN mkdir -p /opt/codewire/agents/npm/lib /opt/codewire/agents/npm/bin \
-      /opt/codewire/agents/pipx /opt/codewire/agents/bin /opt/codewire/agents/antigravity && \
+      /opt/codewire/agents/antigravity && \
     chown -R codewire:codewire /opt/codewire/agents
 USER codewire
-RUN PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/bin pipx install aider-chat
 # Antigravity CLI (agy) is a standalone native binary fetched by exact SHA-256
 # above (#4341). Verify the single expected archive entry before extracting so
 # no extra files enter /opt/codewire/agents/antigravity.
@@ -402,7 +391,11 @@ RUN --mount=type=bind,source=images/workspace/agents,target=/tmp/codewire-agents
     done && \
     chmod -R go-w /opt/codewire/agents
 
-FROM workspace-floating-tools AS workspace
+# All pinned OS, desktop, browser, tailnet, systemd, and locked agent layers
+# live in workspace-foundation, ABOVE the uncached floating stages, so cw-only
+# support builds reuse these multi-GiB layers from BuildKit cache and Harbor
+# instead of re-installing, re-compressing, and re-pushing them (#6989).
+FROM workspace-base-tools AS workspace-foundation
 
 # Claude Code fills the terminal, its input box on the bottom rows, as with
 # `"tui": "fullscreen"` (#4332); its default draws inline below the output.
@@ -421,7 +414,7 @@ RUN printf '\n%s\nset +h\n' \
 # Codex and Gemini update into the home's npm prefix themselves; pi, Kimi Code,
 # Amp and aider reach the home through their upgrade wrappers, and Claude Code's
 # wrapper installs its native, self-updating build in the home on first use.
-COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/
+COPY --from=workspace-pinned-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/
 COPY --chmod=0755 images/workspace/agent-upgrade/ /opt/codewire/agents/upgrade/
 # Pre-seed Antigravity CLI (`agy`) defaults so first launch skips color scheme,
 # onboarding, and workspace-trust prompts even before daemon token sync or in
@@ -443,8 +436,8 @@ RUN docker --version
 # An environment's desktop (docs/dev/SANDBOX-DESKTOP.md). The layer is inert:
 # no package here starts a service, and only the environment daemon runs the
 # launcher. The XFCE parts are named one by one because the xfce4 metapackage
-# also brings an audio plugin and its sound server. It sits after the agents,
-# whose layers stay cached, and before `cw`, which changes with every commit.
+# also brings an audio plugin and its sound server. It sits in the cached
+# foundation before floating tools and `cw`, which change frequently.
 RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     apt-get-with-retry update && apt-get-with-retry install -y --no-install-recommends \
       tigervnc-standalone-server=1.13.1+dfsg-2build2 tigervnc-common=1.13.1+dfsg-2build2 \
@@ -491,8 +484,8 @@ RUN tailscale version && tailscaled --version
 RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     apt-get-with-retry update && apt-get-with-retry install -y --no-install-recommends \
       systemd systemd-sysv dbus dbus-user-session libpam-systemd && \
-    rm -rf /var/lib/apt/lists/*
-RUN systemctl mask \
+    rm -rf /var/lib/apt/lists/* && \
+    systemctl mask \
       console-getty.service getty.target systemd-firstboot.service systemd-initctl.socket \
       apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer \
       e2scrub_all.timer fstrim.timer motd-news.timer \
@@ -510,9 +503,38 @@ RUN systemctl enable codewire-daemon.service && \
     systemd-analyze verify /etc/systemd/system/codewire-daemon.service
 ENV container=oci
 
+COPY --from=stock-ssh-fixture /out/ /opt/codewire/fixtures/openssh/
+USER codewire
+
+# Every actual workspace builder bypasses this named stage. Floating developer
+# tools refresh even when the compiler and foundation layers came from cache.
+FROM workspace-foundation AS workspace-floating-tools
+# Moving convenience channels intentionally resolve at image-build time. Their
+# result remains visible to the SBOM and is identified by the immutable output
+# image digest.
+USER codewire
+COPY --from=workspace-floating-go --chown=codewire:codewire /out/ /home/codewire/go/bin/
+RUN gopls version && hcloud version && \
+    pipx install poetry && \
+    pipx install uv
+
+# Floating coding agent (aider-chat) installs in its own uncached stage, as
+# codewire, in parallel with workspace-floating-tools and workspace-floating-go,
+# and reaches the workspace once, owned by root.
+FROM workspace-base-tools AS workspace-agents
+USER root
+RUN mkdir -p /opt/codewire/agents/pipx /opt/codewire/agents/bin && \
+    chown -R codewire:codewire /opt/codewire/agents
+USER codewire
+RUN PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/bin pipx install aider-chat && \
+    chmod -R go-w /opt/codewire/agents
+
+FROM workspace-floating-tools AS workspace
+USER root
+COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/
+
 # Keep the source-built CLI after the moving developer tools. The final image proves
 # and exposes the exact binary built from this source tree.
-COPY --from=stock-ssh-fixture /out/ /opt/codewire/fixtures/openssh/
 COPY --from=cw-builder --chown=0:0 --chmod=0555 /out/cw /usr/local/bin/cw
 COPY --from=cw-builder --chown=0:0 /out/provenance/ /usr/local/share/codewire/cw-runtime/
 RUN /usr/local/bin/cw --version

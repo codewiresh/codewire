@@ -1,0 +1,66 @@
+# BuildKit per-Dockerfile ignore for the hosted Codewire Dashboard image.
+# Only codewire-dashboard-web's transitive crate closure and its docs/design/
+# install/license assets enter the build context; unrelated workspace crates
+# keep only their Cargo manifests and target entrypoints so orchestration/CLI/
+# mesh edits reuse the dashboard BuildKit layer cache (#6989).
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!third_party
+!third_party/sqlx-sqlite-unused
+!third_party/sqlx-sqlite-unused/**
+!proto
+!proto/**
+!libs/daemon-proto
+!libs/daemon-proto/**
+!packages/codewire-design
+!packages/codewire-design/**
+packages/codewire-design/node_modules
+packages/codewire-design/node_modules/**
+!apps/cli/install.sh
+!apps/cli/install.ps1
+!apps/dashboard/Dockerfile
+!apps/dashboard/runtime-inventory.json
+!apps/docs/zola
+!apps/docs/zola/**
+apps/docs/zola/public
+apps/docs/zola/public/**
+!crates
+crates/**
+!crates/*/Cargo.toml
+!crates/*/build.rs
+!crates/*/src/lib.rs
+!crates/*/src/main.rs
+!crates/*/src/bin/*.rs
+!crates/*/src/bin/*/main.rs
+!crates/*/examples/*.rs
+!crates/*/examples/*/main.rs
+!crates/*/tests/*.rs
+!crates/*/tests/*/main.rs
+!crates/*/benches/*.rs
+!crates/*/benches/*/main.rs
+crates/codewire-desktop/**
+crates/codewire-ui/**
+
+# Transitive Cargo dependency closure of codewire-dashboard-web:
+!crates/codewire-access/**
+!crates/codewire-admin-proto/**
+!crates/codewire-audit-text/**
+!crates/codewire-daemon-proto/**
+!crates/codewire-dashboard-web/**
+!crates/codewire-egress-policy/**
+!crates/codewire-oidc/**
+!crates/codewire-project/**
+!crates/codewire-project-proto/**
+!crates/codewire-prost-debug-redact/**
+!crates/codewire-proto/**
+!crates/codewire-server-core/**
+!crates/codewire-workload-secrets/**
+!crates/codewire-workspace-image/**
+
+crates/**/target
+**/.tmp
+**/__pycache__
+**/*.pyc
+**/*.pyo

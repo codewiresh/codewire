@@ -253,7 +253,8 @@ ci_script_test_input() {
     Cargo.toml|crates/*/Cargo.toml|\
     scripts/runtime/dev/preflight-openbao-native-secrets.sh|\
     Makefile|package.json|rust-toolchain.toml|.dockerignore|docker-bake.hcl|.gitleaks.toml|\
-    images/*|deployments/docker/*.Dockerfile|apps/dashboard/Dockerfile|\
+    images/*|deployments/docker/*.Dockerfile|deployments/docker/*.Dockerfile.dockerignore|\
+    apps/dashboard/Dockerfile|apps/dashboard/Dockerfile.dockerignore|\
     proto/buf.gen.*.yaml|proto/README.md|docs/dev/PROTO-STYLE.md|\
     libs/gen-go/codewire/internal/v1/internalv1connect/coordinate.connect.go|\
     tests/contract/go.mod|tests/contract/billing/*|\
@@ -2930,6 +2931,7 @@ if [ "$event_selected" = false ]; then
       scripts/ci/tests/test-forgejo-action-mirrors.sh|\
       scripts/ci/tests/test-harbor-runtime-pull-contract.sh|\
       scripts/ci/tests/test-image-bundle.py|\
+      scripts/ci/tests/test-runtime-dockerignore-closures.py|\
       scripts/ci/tests/test-mirror-git-tags.sh|scripts/ci/tests/test-publish-cw-release.sh|\
       scripts/ci/tests/test-mint-github-app-token.sh|\
       scripts/ci/tests/test-deploy-prod-workflow.sh|\

@@ -392,7 +392,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # The single Mac runner: decide again before holding it for a commit
       # main has passed while this run waited (as build-darwin does).
@@ -506,7 +505,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips
@@ -587,7 +585,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips
@@ -649,10 +646,13 @@ jobs:
   test-vz-helper-darwin:
     # zizmor: ignore[excessive-permissions] Forgejo ignores permissions; this job's capabilities come from its runner label and whether it requests OIDC.
     # The VZ helper's own tests, whether or not this run embeds a runtime.
+    # Runs right after build-helper-darwin during the Mac runner's idle window
+    # while build-runtime-linux compiles on Linux, keeping it off the Mac
+    # critical tail ahead of walk-local-vm-darwin (#6989).
     # Advisory until a run passes on the Mac; #4506 makes it blocking.
     name: Test the VZ helper on the Mac
-    needs: [protected-main, build-darwin]
-    if: needs.build-darwin.outputs.superseded == 'false'
+    needs: [protected-main, build-helper-darwin]
+    if: needs.build-helper-darwin.outputs.superseded == 'false'
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_MACOS || 'unset-CODEWIRE_CI_RUNNER_MACOS' }}
     timeout-minutes: 15
     env:
@@ -661,7 +661,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for the Mac: decide
       # again, by the same rule, before using it.
@@ -705,7 +704,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for the Mac: decide
       # again, by the same rule, before using it.
@@ -874,7 +872,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips
@@ -945,7 +942,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips
@@ -1017,7 +1013,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips
@@ -1058,7 +1053,6 @@ jobs:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.protected-main.outputs.source_sha }}
-          fetch-depth: 0
 
       # Main may have moved on while this run waited for a builder: decide
       # again, by the same rule, before using one. A superseded commit skips

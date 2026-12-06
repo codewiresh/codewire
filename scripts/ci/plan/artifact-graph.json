@@ -260,6 +260,7 @@
         "apps/cli/install.sh",
         "apps/cli/install.ps1",
         "apps/dashboard/Dockerfile",
+        "apps/dashboard/Dockerfile.dockerignore",
         "apps/dashboard/runtime-inventory.json",
         "apps/docs/zola/**",
         "crates/**",
