@@ -90,7 +90,7 @@ fn with_demo_frame_policy(mut response: Response, status: StatusCode) -> Respons
     response
 }
 
-const ASSISTANT_CHANNEL_FORM_ACTION_ORIGINS: &str = "https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so";
+const ASSISTANT_CHANNEL_FORM_ACTION_ORIGINS: &str = "https://accounts.google.com https://slack.com https://*.slack.com https://notion.so https://*.notion.so https://notion.com https://*.notion.com";
 
 pub(crate) fn render_credential_settings_page(template: impl Template) -> Response {
     render_credential_settings_page_with_channels(template, false)
@@ -615,11 +615,11 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(channel_policy.contains(
-            "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so;"
+            "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://notion.so https://*.notion.so https://notion.com https://*.notion.com;"
         ));
         assert_eq!(
             channel_policy.replace(
-                "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so",
+                "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://notion.so https://*.notion.so https://notion.com https://*.notion.com",
                 "form-action 'self'"
             ),
             CONTENT_SECURITY_POLICY
