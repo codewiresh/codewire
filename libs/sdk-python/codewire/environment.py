@@ -22,6 +22,7 @@ from codewire.v1.environment_connect import EnvironmentServiceClientSync
 from codewire.v1.environment_pb2 import (
     DeleteEnvironmentRequest,
     EnvironmentResizeDisruptionPolicy,
+    ExtendEnvironmentTtlRequest,
     GetEnvironmentResizeOperationRequest,
     GetEnvironmentRequest,
     PlanEnvironmentResizeRequest,
@@ -187,6 +188,17 @@ class Environment:
             ),
         )
 
+    def extend_ttl(self, additional_seconds: int) -> None:
+        """Extend the environment's TTL by ``additional_seconds`` (60 to 86400)."""
+        self._context.unary(
+            self._environments.extend_environment_ttl,
+            ExtendEnvironmentTtlRequest(
+                org_id=self._context.resolve_org_id(),
+                environment_id=self.id,
+                additional_seconds=additional_seconds,
+            ),
+        )
+
     def list_ports(self) -> list[dict]:
         return list_environment_ports(self._context, self.id)
 
@@ -219,7 +231,7 @@ class Environment:
 
     def wait_ready(self, *, timeout: float = 300, interval: float = 2) -> None:
         """Poll until running, honoring a positive server poll interval."""
-        from codewire.errors import CodewireError
+        from codewire.errors import CodewireError, TimeoutError as CodewireTimeoutError
 
         deadline = time.monotonic() + timeout
         effective_interval = interval
@@ -247,7 +259,7 @@ class Environment:
                     f"environment entered state {data['state']}: {data.get('error_reason', '')}",
                 )
             time.sleep(effective_interval)
-        raise CodewireError(0, f"environment not ready after {timeout}s")
+        raise CodewireTimeoutError(f"environment not ready after {timeout}s")
 
     def __repr__(self) -> str:
         return f"<Environment id={getattr(self, 'id', '?')} state={getattr(self, 'state', '?')}>"

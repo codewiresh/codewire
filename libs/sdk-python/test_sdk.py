@@ -15,6 +15,7 @@ from test_credentials import CredentialsTestCase
 from test_environment_sources import EnvironmentSourcesTestCase
 from test_environment_labels import EnvironmentLabelsTestCase
 from test_profile_binding import ProfileBindingTestCase
+from test_sandbox import SandboxTestCase
 from test_settings import SettingsTestCase
 
 import httpx

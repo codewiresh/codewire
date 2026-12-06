@@ -19,6 +19,7 @@ import {
 import type { CodewireClients } from "./transport.js";
 import {
   CodewireError,
+  TimeoutError,
   mapConnectError,
   type CreatePortRequest,
   type EnvironmentData,
@@ -321,6 +322,19 @@ export class Environment implements EnvironmentData {
     }
   }
 
+  /** Extend the environment's TTL by `additionalSeconds` (60 to 86400). */
+  async extendTtl(additionalSeconds: number): Promise<void> {
+    try {
+      await this.clients.environments.extendEnvironmentTtl({
+        orgId: this.orgId,
+        environmentId: this.id,
+        additionalSeconds,
+      });
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
   /** List exposed ports for the environment. */
   async listPorts(): Promise<EnvironmentPort[]> {
     try {
@@ -397,6 +411,6 @@ export class Environment implements EnvironmentData {
       }
       await new Promise((resolve) => setTimeout(resolve, interval));
     }
-    throw new CodewireError(0, `environment not ready after ${timeout}ms`);
+    throw new TimeoutError(`environment not ready after ${timeout}ms`);
   }
 }

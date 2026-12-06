@@ -12,6 +12,7 @@ from codewire.audit import Audit
 from codewire.access_profiles import AccessProfiles
 from codewire.credentials import Credentials
 from codewire.environments import Environments
+from codewire.sandbox import Sandboxes
 from codewire.network_policies import NetworkPolicies
 from codewire.sandbox_identity import SandboxIdentity
 from codewire.secrets import SecretProjects, Secrets
@@ -77,6 +78,7 @@ class Codewire:
             self._connect, settings.organization_id, credential=settings.credential
         )
         self.environments = Environments(self._context)
+        self.sandboxes = Sandboxes(self._context, self.environments)
         self.presets = Presets(self._context)
         self.api_keys = APIKeys(self._context)
         self.secrets = Secrets(self._context)

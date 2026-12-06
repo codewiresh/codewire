@@ -3,18 +3,23 @@ import {
   type Client,
   type Interceptor,
 } from "@connectrpc/connect";
-import { createConnectTransport as createNodeConnectTransport } from "@connectrpc/connect-node";
+import {
+  Http2SessionManager,
+  createConnectTransport as createNodeConnectTransport,
+} from "@connectrpc/connect-node";
 import { createConnectTransport as createWebConnectTransport } from "@connectrpc/connect-web";
 import { ApiKeyService } from "@codewire/proto-ts/gen/codewire/v1/api_key_pb";
 import { EnvironmentService } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import { EnvironmentCwRuntimeService } from "@codewire/proto-ts/gen/codewire/v1/environment_cw_runtime_pb";
 import { EnvironmentAgentService } from "@codewire/proto-ts/gen/codewire/v1/environment_agent_pb";
 import { EnvironmentDesktopService } from "@codewire/proto-ts/gen/codewire/v1/environment_desktop_pb";
+import { EnvironmentSessionService } from "@codewire/proto-ts/gen/codewire/v1/environment_session_pb";
 import { ExecService } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
 import { PortService } from "@codewire/proto-ts/gen/codewire/v1/port_pb";
 import { PresetService } from "@codewire/proto-ts/gen/codewire/v1/preset_pb";
 import { SecretService } from "@codewire/proto-ts/gen/codewire/v1/secret_pb";
+import { SnapshotService } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { AccessProfileService } from "@codewire/proto-ts/gen/codewire/v1/access_profile_pb";
 import { NetworkPolicyService } from "@codewire/proto-ts/gen/codewire/v1/network_policy_pb";
 import { SandboxIdentityService } from "@codewire/proto-ts/gen/codewire/v1/sandbox_identity_pb";
@@ -26,11 +31,13 @@ export type EnvironmentClient = Client<typeof EnvironmentService>;
 export type CwRuntimeClient = Client<typeof EnvironmentCwRuntimeService>;
 export type EnvironmentAgentClient = Client<typeof EnvironmentAgentService>;
 export type DesktopClient = Client<typeof EnvironmentDesktopService>;
+export type SessionClient = Client<typeof EnvironmentSessionService>;
 export type ExecClient = Client<typeof ExecService>;
 export type FileClient = Client<typeof FileService>;
 export type PortClient = Client<typeof PortService>;
 export type PresetClient = Client<typeof PresetService>;
 export type SecretClient = Client<typeof SecretService>;
+export type SnapshotClient = Client<typeof SnapshotService>;
 export type AccessProfileClient = Client<typeof AccessProfileService>;
 export type NetworkPolicyClient = Client<typeof NetworkPolicyService>;
 export type SandboxIdentityClient = Client<typeof SandboxIdentityService>;
@@ -53,12 +60,17 @@ export interface CodewireClients {
   cwRuntimeUpdates: CwRuntimeClient;
   environmentAgents: EnvironmentAgentClient;
   desktop: DesktopClient;
+  sessions: SessionClient;
   exec: ExecClient;
+  execRun: ExecClient;
   files: FileClient;
   fileUploads: FileClient;
   ports: PortClient;
   presets: PresetClient;
   secrets: SecretClient;
+  snapshots: SnapshotClient;
+  /** Close any pooled HTTP/2 sessions opened by this client set. */
+  close: () => void;
 }
 
 interface ConnectClientOptions {
@@ -127,6 +139,21 @@ export function createCodewireClients(
     useBinaryFormat: false,
   });
 
+  // ExecService.Run is a bidirectional stream, which requires HTTP/2 on Node.
+  // Use a short idle timeout and expose close() so scripts and tests do not
+  // hold idle HTTP/2 sessions open against servers.
+  const bidiSessionManager = new Http2SessionManager(options.baseUrl, {
+    idleConnectionTimeoutMs: 5_000,
+  });
+  const bidiTransport = createNodeConnectTransport({
+    baseUrl: options.baseUrl,
+    httpVersion: "2",
+    sessionManager: bidiSessionManager,
+    defaultTimeoutMs: options.timeout ?? 30_000,
+    interceptors: [bearerInterceptor],
+    useBinaryFormat: true,
+  });
+
   const runtimeUnaryTransport = createWebConnectTransport({
     baseUrl: options.baseUrl,
     defaultTimeoutMs: options.timeout ?? 30_000,
@@ -165,12 +192,18 @@ export function createCodewireClients(
     cwRuntimeUpdates: createClient(EnvironmentCwRuntimeService, runtimeUpdateTransport),
     environmentAgents: createClient(EnvironmentAgentService, agentTransport),
     desktop: createClient(EnvironmentDesktopService, fetchTransport),
+    sessions: createClient(EnvironmentSessionService, fetchTransport),
     exec: createClient(ExecService, fetchTransport),
+    execRun: createClient(ExecService, bidiTransport),
     files: createClient(FileService, fetchTransport),
     fileUploads: createClient(FileService, uploadTransport),
     ports: createClient(PortService, fetchTransport),
     presets: createClient(PresetService, fetchTransport),
     secrets: createClient(SecretService, fetchTransport),
+    snapshots: createClient(SnapshotService, fetchTransport),
+    close: () => {
+      bidiSessionManager.abort();
+    },
   };
 }
 

@@ -6,7 +6,28 @@ __path__ = extend_path(__path__, __name__)
 
 from codewire.client import Codewire
 from codewire.environment import Environment
-from codewire.errors import CodewireError
+from codewire.errors import (
+    CodewireError,
+    CommandExitError,
+    NotFoundError,
+    PermissionDeniedError,
+    TimeoutError,
+)
+from codewire.sandbox import (
+    CommandHandle,
+    CommandResult,
+    Sandbox,
+    SandboxCommands,
+    SandboxFiles,
+    SandboxPorts,
+    SandboxSession,
+    SandboxSnapshot,
+    SandboxTerminal,
+    Sandboxes,
+    SessionOutputChunk,
+    SessionOutputPage,
+    TerminalSession,
+)
 from codewire.files import Files
 from codewire.cw_runtime import CwRuntime, CwRuntimeOutcomeUnknownError
 from codewire.desktop import Desktop
@@ -77,6 +98,23 @@ __all__ = [
     "Codewire",
     "Environment",
     "CodewireError",
+    "NotFoundError",
+    "PermissionDeniedError",
+    "TimeoutError",
+    "CommandExitError",
+    "Sandbox",
+    "Sandboxes",
+    "SandboxCommands",
+    "CommandResult",
+    "CommandHandle",
+    "SandboxFiles",
+    "SandboxPorts",
+    "SandboxTerminal",
+    "TerminalSession",
+    "SandboxSnapshot",
+    "SandboxSession",
+    "SessionOutputChunk",
+    "SessionOutputPage",
     "Files",
     "CwRuntime",
     "CwRuntimeOutcomeUnknownError",

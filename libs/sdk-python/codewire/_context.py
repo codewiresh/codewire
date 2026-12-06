@@ -72,3 +72,16 @@ class ConnectContext:
             return self.transport.client_stream(call, request, timeout_ms=timeout_ms)
         except ConnectError as error:
             raise codewire_error_from_connect(error) from error
+
+    def bidi_stream(
+        self,
+        call: Callable[..., Iterator[ResponseT]],
+        request: Iterator[object],
+        *,
+        timeout_ms: int | None = None,
+    ) -> Iterator[ResponseT]:
+        try:
+            stream = self.transport.bidi_stream(call, request, timeout_ms=timeout_ms)
+            yield from stream
+        except ConnectError as error:
+            raise codewire_error_from_connect(error) from error

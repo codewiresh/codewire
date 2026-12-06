@@ -157,3 +157,13 @@ class ConnectTransport:
     ) -> ResponseT:
         """Issue a generated client-streaming call without translating errors."""
         return call(request, headers=self._headers, timeout_ms=timeout_ms)
+
+    def bidi_stream(
+        self,
+        call: Callable[..., Iterator[ResponseT]],
+        request: Iterator[object],
+        *,
+        timeout_ms: int | None = None,
+    ) -> Iterator[ResponseT]:
+        """Issue a generated bidirectional-streaming call without translating errors."""
+        return call(request, headers=self._headers, timeout_ms=timeout_ms)

@@ -43,6 +43,7 @@ import { runCredentialTests } from "./credentials.test.js";
 import { runLabelTests } from "./labels.test.js";
 import { runProfileBindingTests } from "./profile-binding.test.js";
 import { runSettingsTests } from "./settings.test.js";
+import { runSandboxTests } from "./sandbox.test.js";
 import {
   assertAPIKeyConverterCoverage,
   assertRuntimeConverterCoverage,
@@ -1985,6 +1986,7 @@ async function runTests() {
   await runLabelTests();
   await runProfileBindingTests();
   await runSettingsTests();
+  await runSandboxTests();
 }
 
 runTests().catch((e) => {

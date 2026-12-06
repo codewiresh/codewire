@@ -28,6 +28,68 @@ class CodewireError(Exception):
         super().__init__(msg)
 
 
+class NotFoundError(CodewireError):
+    """Raised when a requested resource (sandbox, file, or session) does not exist."""
+
+    def __init__(
+        self,
+        detail: str,
+        request_id: str = "",
+        violations: list[dict[str, str]] | None = None,
+        reason: str = "",
+    ):
+        super().__init__(404, detail, request_id, violations, reason)
+
+
+class PermissionDeniedError(CodewireError):
+    """Raised when the caller lacks permission for an operation."""
+
+    def __init__(
+        self,
+        detail: str,
+        request_id: str = "",
+        violations: list[dict[str, str]] | None = None,
+        reason: str = "",
+    ):
+        super().__init__(403, detail, request_id, violations, reason)
+
+
+class TimeoutError(CodewireError):  # noqa: A001 - intentional SDK error name
+    """Raised when a request, readiness wait, or command times out."""
+
+    def __init__(
+        self,
+        detail: str,
+        request_id: str = "",
+        violations: list[dict[str, str]] | None = None,
+        reason: str = "",
+    ):
+        super().__init__(504, detail, request_id, violations, reason)
+
+
+class CommandExitError(CodewireError):
+    """Raised when a command exits non-zero and ``check=True`` is enabled."""
+
+    def __init__(
+        self,
+        exit_code: int,
+        stdout: str,
+        stderr: str,
+        command: str | list[str] | tuple[str, ...],
+    ):
+        self.exit_code = exit_code
+        self.stdout = stdout
+        self.stderr = stderr
+        self.command = command
+        summary = stderr.strip() or stdout.strip()
+        detail = (
+            f"command exited with status {exit_code}: {summary}"
+            if summary
+            else f"command exited with status {exit_code}"
+        )
+        super().__init__(0, detail, reason="COMMAND_EXIT_NON_ZERO")
+
+
 _CONNECT_STATUS = {
     Code.CANCELED: 499,
     Code.INVALID_ARGUMENT: 400,
@@ -69,6 +131,12 @@ def codewire_error_from_connect(error: ConnectError) -> CodewireError:
             if error_info is not None:
                 request_id = request_id or error_info.metadata.get("request_id", "")
                 reason = reason or error_info.reason
+    if error.code == Code.NOT_FOUND:
+        return NotFoundError(error.message, request_id, violations, reason)
+    if error.code == Code.PERMISSION_DENIED:
+        return PermissionDeniedError(error.message, request_id, violations, reason)
+    if error.code == Code.DEADLINE_EXCEEDED:
+        return TimeoutError(error.message, request_id, violations, reason)
     return CodewireError(
         _CONNECT_STATUS[error.code],
         error.message,

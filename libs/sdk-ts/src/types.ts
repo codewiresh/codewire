@@ -570,6 +570,62 @@ export class CodewireError extends Error {
   }
 }
 
+/** Raised when a requested resource (such as a sandbox, file, or session) does not exist. */
+export class NotFoundError extends CodewireError {
+  constructor(
+    detail: string,
+    requestId?: string,
+    violations?: FieldViolation[],
+    reason = "",
+  ) {
+    super(404, detail, requestId, violations, reason);
+    this.name = "NotFoundError";
+  }
+}
+
+/** Raised when the caller lacks permission for an operation. */
+export class PermissionDeniedError extends CodewireError {
+  constructor(
+    detail: string,
+    requestId?: string,
+    violations?: FieldViolation[],
+    reason = "",
+  ) {
+    super(403, detail, requestId, violations, reason);
+    this.name = "PermissionDeniedError";
+  }
+}
+
+/** Raised when a request, readiness wait, or command times out. */
+export class TimeoutError extends CodewireError {
+  constructor(
+    detail: string,
+    requestId?: string,
+    violations?: FieldViolation[],
+    reason = "",
+  ) {
+    super(504, detail, requestId, violations, reason);
+    this.name = "TimeoutError";
+  }
+}
+
+/** Raised when a command exits with a non-zero exit code and non-zero checking is enabled. */
+export class CommandExitError extends CodewireError {
+  constructor(
+    public readonly exitCode: number,
+    public readonly stdout: string,
+    public readonly stderr: string,
+    public readonly command: string | readonly string[],
+  ) {
+    const summary = stderr.trim() || stdout.trim();
+    const detail = summary
+      ? `command exited with status ${exitCode}: ${summary}`
+      : `command exited with status ${exitCode}`;
+    super(0, detail, undefined, undefined, "COMMAND_EXIT_NON_ZERO");
+    this.name = "CommandExitError";
+  }
+}
+
 function connectStatus(code: Code): number {
   switch (code) {
     case Code.Canceled:
@@ -616,13 +672,25 @@ export function mapConnectError(error: unknown): unknown {
     errorInfo?.metadata.request_id ??
     error.metadata.get("x-request-id") ??
     undefined;
+  const fieldViolations = violations.length === 0 ? undefined : violations;
+  const reason = errorInfo?.reason ?? "";
+
+  if (error.code === Code.NotFound) {
+    return new NotFoundError(error.rawMessage, requestId, fieldViolations, reason);
+  }
+  if (error.code === Code.PermissionDenied) {
+    return new PermissionDeniedError(error.rawMessage, requestId, fieldViolations, reason);
+  }
+  if (error.code === Code.DeadlineExceeded) {
+    return new TimeoutError(error.rawMessage, requestId, fieldViolations, reason);
+  }
 
   return new CodewireError(
     connectStatus(error.code),
     error.rawMessage,
     requestId,
-    violations.length === 0 ? undefined : violations,
-    errorInfo?.reason ?? "",
+    fieldViolations,
+    reason,
   );
 }
 

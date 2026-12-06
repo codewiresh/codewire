@@ -1,4 +1,5 @@
 import { Environments } from "./environments.js";
+import { Sandboxes } from "./sandbox.js";
 import { Presets } from "./presets.js";
 import { APIKeys } from "./api-keys.js";
 import { Secrets } from "./secrets.js";
@@ -14,6 +15,7 @@ import type { ClientOptions } from "./types.js";
 
 export class Codewire {
   readonly environments: Environments;
+  readonly sandboxes: Sandboxes;
   readonly presets: Presets;
   readonly apiKeys: APIKeys;
   readonly secrets: Secrets;
@@ -23,6 +25,7 @@ export class Codewire {
   readonly sandboxIdentity: SandboxIdentity;
   readonly audit: Audit;
   readonly credentials: Credentials;
+  private readonly closeClients: () => void;
 
   /**
    * Each setting comes from `opts`, then the process environment, then
@@ -42,6 +45,7 @@ export class Codewire {
       timeout: opts.timeout,
     });
     this.environments = new Environments(clients, orgId, settings.credential);
+    this.sandboxes = new Sandboxes(clients, orgId, this.environments);
     this.presets = new Presets(clients.presets, orgId);
     this.apiKeys = new APIKeys(clients.apiKeys, orgId);
     this.secrets = new Secrets(clients.secrets, orgId);
@@ -51,11 +55,54 @@ export class Codewire {
     this.sandboxIdentity = new SandboxIdentity(clients.sandboxIdentity, orgId);
     this.audit = new Audit(clients.audit, orgId);
     this.credentials = new Credentials(clients.credentials, clients.credentialMutations, clients.githubRepositories);
+    this.closeClients = clients.close;
+  }
+
+  /** Close any pooled HTTP/2 sessions opened by this client. */
+  close(): void {
+    this.closeClients();
   }
 }
 
 export { Codewire as default };
-export { CodewireError } from "./types.js";
+export {
+  CodewireError,
+  NotFoundError,
+  PermissionDeniedError,
+  TimeoutError,
+  CommandExitError,
+} from "./types.js";
+export {
+  Sandbox,
+  Sandboxes,
+  SandboxCommands,
+  CommandHandle,
+  SandboxFiles,
+  SandboxPorts,
+  SandboxTerminal,
+  TerminalSession,
+} from "./sandbox.js";
+export type {
+  SandboxClientLike,
+  SandboxClientOptions,
+  SandboxResources,
+  SandboxCreateOptions,
+  SandboxListOptions,
+  CommandResult,
+  CommandRunOptions,
+  CommandWaitOptions,
+  SandboxSessionState,
+  SandboxSession,
+  SessionOutputStreamName,
+  SessionOutputChunk,
+  SessionOutputPage,
+  SandboxSnapshotState,
+  SandboxSnapshot,
+  TerminalOpenOptions,
+  FileReadOptions,
+  FileRemoveOptions,
+  PortUrlOptions,
+} from "./sandbox.js";
 export { Environment } from "./environment.js";
 export { Files } from "./files.js";
 export { CwRuntime, CwRuntimeOutcomeUnknownError } from "./cw-runtime.js";
