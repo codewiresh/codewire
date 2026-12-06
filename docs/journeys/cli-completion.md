@@ -11,22 +11,24 @@ completion"). The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-06. All six journeys are wired and observed on a built `cw` on
-Linux (isolated scratch Linux local VMs + live Dev cloud sandboxes as the smoke
-identity via API key, with interactive `zsh 5.9.2` and `bash 5.3.20` PTY
-keypresses and `CW_COMPLETE=fish|zsh|bash`). Remaining gaps before closing
-#5108: saved OAuth sign-in on Dev (cache population/expiry/`cw logout` with
-non-empty cloud credentials, profiles, presets, mesh networks/nodes, and two
-organizations), interactive `fish` keypresses, and macOS `zsh`.
+Updated 2026-12-06. All six journeys are wired and observed on Linux against
+isolated scratch Linux local VMs and live Dev (`0b06869b4d`, deploy
+`b70785d844`, which carries #7179), covering both API-key auth and a real saved
+OAuth sign-in (`with-dev-personal-walk.sh`), interactive `zsh 5.9.2` and `bash
+5.3.20` PTY keypresses, `CW_COMPLETE=fish|zsh|bash`, the 0600 names-only cache
+and `cw logout` removal, and live Dev install/CLI reference docs. Remaining
+narrow gaps: non-empty cloud presets, mesh networks/nodes, and a two-org user
+on Dev; interactive `fish` PTY keypresses (engine and `--install` verified);
+and macOS `zsh`.
 
 | ID | Local | Dev | Production |
 | --- | --- | --- | --- |
-| `complete-environments` | local + cloud names together, placement narrowing, prefix match, signed-out and set equality observed 2026-12-06 in interactive `zsh 5.9.2` & `bash 5.3.20` PTYs and `CW_COMPLETE=fish\|zsh\|bash` on Linux local VMs; macOS `zsh` and interactive `fish` keypresses not yet observed | live cloud + local names together, placement narrowing and interactive `zsh`/`bash` PTY `<TAB>` observed 2026-12-06 as the Dev smoke identity (API key); saved OAuth sign-in not yet observed | not applicable |
-| `complete-sessions` | live running Linux local VM sessions (named + secret-arg redaction) and stopped local VM (empty, remains stopped) observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish`; wedged-socket 400 ms bound and unnamed short-ID formatting covered by tests | live running Dev cloud sandbox sessions (named + secret-arg redaction) observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish` (234–253 ms); stopped cloud sandbox and unnamed short-ID live session not yet observed | not applicable |
-| `complete-account-names` | built-in policies, live custom local policy (`create --policy`, `policy allow`), signed-out empty states and interactive `zsh`/`bash` PTY `<TAB>` observed 2026-12-06 on built `cw` | live custom cloud policy (`walk-cloud-pol`), org slug (`org set`, `attach --org`), `ORG_ID` (`network list --org`), interactive `zsh`/`bash` PTY `<TAB>`, empty lists and API-key silent refusal observed 2026-12-06 against Dev; saved OAuth sign-in with non-empty credentials/profiles/presets/networks or two orgs not yet observed | not applicable |
-| `complete-snapshots` | live local disk snapshot and Linux local VM checkpoint observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish` (19–143 ms) | live non-empty Dev cloud disk snapshot observed 2026-12-06 (`create --snapshot`, 123–143 ms) | not applicable |
-| `complete-bounds` | server bounds observed 2026-11-20, 2026-11-21 and 2026-12-06 (built `cw` + `completion_names` integration test); wedged local socket bound covered by unit test | API-key no-cache and silent refusal observed 2026-12-06 against Dev; saved OAuth cache/expiry/`cw logout` not yet observed live | not applicable |
-| `complete-install` | fresh install, `cw doctor` (`missing`, `ok` with names, stale version, static script, shadowed system static `_cw`), version headers and install/reference docs observed 2026-12-06 across `zsh`, `bash` and `fish` | not applicable | not applicable |
+| `complete-environments` | local + cloud names together, placement narrowing, prefix match, signed-out and set equality observed 2026-12-06 in interactive `zsh 5.9.2` & `bash 5.3.20` PTYs and `CW_COMPLETE=fish\|zsh\|bash` on Linux local VMs; macOS `zsh` and interactive `fish` keypresses not yet observed | live cloud + local names together, API-key and saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`: cold 195 ms -> cached 39 ms, interactive `zsh`/`bash` PTY `<TAB>`) observed 2026-12-06 | not applicable |
+| `complete-sessions` | live running Linux local VM sessions (named + secret-arg redaction) and stopped local VM (empty, remains stopped) observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish`; wedged-socket 400 ms bound and unnamed short-ID formatting covered by tests | live running Dev cloud sandbox sessions (named + secret-arg redaction) observed 2026-12-06 under both API-key and saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`: 242–319 ms across all 5 commands + interactive `zsh` PTY); stopped cloud sandbox and unnamed short-ID live session not yet observed | not applicable |
+| `complete-account-names` | built-in policies, live custom local policy (`create --policy`, `policy allow`), signed-out empty states and interactive `zsh`/`bash` PTY `<TAB>` observed 2026-12-06 on built `cw` | saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`) observed 2026-12-06 with live cloud credentials (bare + `PROVIDER/NAME` disambiguation), live cloud profiles (`zsh`/`bash` PTY `<TAB>`), custom cloud policy (smoke org), org slug and `ORG_ID`; non-empty cloud presets, mesh networks/nodes and a two-org account not yet observed | not applicable |
+| `complete-snapshots` | live local disk snapshot and Linux local VM checkpoint observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish` (19–143 ms) | live non-empty Dev cloud disk snapshot observed 2026-12-06 under both API-key (123–143 ms) and saved OAuth sign-in (`0b06869b4d`, 147 ms) | not applicable |
+| `complete-bounds` | server bounds observed 2026-11-20, 2026-11-21 and 2026-12-06 (built `cw` + `completion_names` integration test); wedged local socket bound covered by unit test | API-key no-cache and saved OAuth (`0b06869b4d`, deploy `b70785d844`) 0700/0600 names-only cache (zero tokens/secrets/UUIDs), warm cache hits (25–39 ms), server/org isolation and `cw logout` removal observed 2026-12-06; live expired-token no-refresh covered by unit tests | not applicable |
+| `complete-install` | fresh install, `cw doctor` (`missing`, `ok` with names, stale version, static script, shadowed system static `_cw`), version headers and install/reference docs observed 2026-12-06 across `zsh`, `bash` and `fish` | live Dev docs (`/docs/install/` and `/docs/reference/cli/cw/`, `0b06869b4d`, deploy `b70785d844`) verified serving all completed name families 2026-12-06 | not applicable |
 
 Production is not walked: completion reads only the signed-in user's own
 names, and a walk on Dev proves the same code. Record it on Production when a
@@ -138,6 +140,15 @@ or hash is ever read for completion, let alone offered.
     `cw attach <TAB>`, `cw attach <prefix><TAB>`, `cw --cloud attach <TAB>` and
     `cw --local attach <TAB>`. Not yet observed: saved OAuth sign-in (cache,
     expiry, `cw logout`), macOS `zsh`, and interactive `fish` keypresses.
+  - 2026-12-06, `cw 0.1.0` built from `main` against live Dev (`0b06869b4d`,
+    deploy `b70785d844`) via saved OAuth device sign-in
+    (`with-dev-personal-walk.sh`) with a scratch Sandbox (`personal-walk-…`,
+    deleted by exact ID afterwards): `CW_COMPLETE=fish cw -- cw attach ''`
+    offered the scratch Sandbox labelled `cloud` in 195 ms cold and 39 ms warm
+    from cache (`zsh` 32 ms, `bash` 30 ms, 0 B stderr); interactive `zsh 5.9.2`
+    PTY completed `cw attach <prefix><TAB>` on the very first Tab press after
+    autoloading `~/.zfunc/_cw`. Not yet observed: macOS `zsh` and interactive
+    `fish` keypresses.
 
 ## `complete-sessions`: `cw msg ENV --session <TAB>`
 
@@ -181,6 +192,14 @@ or hash is ever read for completion, let alone offered.
     `walk-local-stopped` returned empty in 28 ms and remained `stopped`. Not
     yet observed: a live session with an empty name offering its short ID (unit
     tested in `completion/sessions/tests.rs`) and a stopped cloud sandbox.
+  - 2026-12-06, `cw 0.1.0` against live Dev (`0b06869b4d`, deploy `b70785d844`)
+    via saved OAuth sign-in (`with-dev-personal-walk.sh`) on a running scratch
+    Sandbox with named session `oauth-worker` and `sh` carrying a canary
+    argument: `CW_COMPLETE=fish` offered both sessions with `program · state ·
+    relative-time` descriptions and zero argument leakage across `attach`
+    (242 ms), `msg` (272 ms), `logs --in` (255 ms), `steer` (267 ms) and
+    `interrupt` (319 ms), 0 B stderr; interactive `zsh 5.9.2` PTY `<TAB>`
+    listed both sessions on `cw logs --in <ENV> --session <TAB>`.
 
 ## `complete-account-names`: credentials, profiles, policies, networks, presets, organizations
 
@@ -223,6 +242,21 @@ or hash is ever read for completion, let alone offered.
     5.3.20`, and `cw org set c<TAB>` in both shells. Still not observed: saved
     OAuth sign-in with non-empty cloud credentials, profiles, presets, mesh
     networks/nodes, or two organizations.
+  - 2026-12-06, `cw 0.1.0` against live Dev (`0b06869b4d`, deploy `b70785d844`)
+    via saved OAuth sign-in (`with-dev-personal-walk.sh`) with three synthetic
+    canary credentials (one unique `anthropic` plus a shared display name on
+    both `anthropic` and `openai`) and a non-default cloud profile (all deleted
+    by exact ID afterwards): `credentials get ''` offered the unique name bare
+    and disambiguated the shared name as `anthropic/shared-…` and
+    `openai/shared-…` (111 ms cold, 39 ms cached, zero canary values); `create
+    --profile ''` offered the scratch profile and `personal-walk-default` (106
+    ms cold, 25 ms cached); `org set ''` offered `codewire-dev-personal-walk`
+    (97 ms) and `network list --org ''` offered its exact `ORG_ID` (83 ms);
+    empty Dev presets (150 ms) and networks (218 ms) returned empty cleanly.
+    Interactive PTY `<TAB>` completed unique and `anthropic/…` credentials,
+    cloud profile and org slug in `zsh 5.9.2`, and cloud profile and org slug
+    in `bash 5.3.20`. Still not observed: non-empty cloud presets, mesh
+    networks/nodes, or a two-organization account on Dev.
 
 ## `complete-snapshots`: `cw create --snapshot <TAB>`
 
@@ -253,6 +287,10 @@ or hash is ever read for completion, let alone offered.
     --checkpoint ''` offered `walk-local-ckpt` (`local`) in 19 ms (0 B stderr).
     Interactive `zsh 5.9.2` PTY `<TAB>` completed `cw create --snapshot
     walk-l<TAB>` and `cw create --checkpoint w<TAB>`.
+  - 2026-12-06, `cw 0.1.0` against live Dev (`0b06869b4d`, deploy `b70785d844`)
+    via saved OAuth sign-in (`with-dev-personal-walk.sh`) with a scratch cloud
+    snapshot (deleted by exact ID afterwards): `create --snapshot ''` offered
+    the scratch cloud snapshot labelled `cloud` in 147 ms with 0 B stderr.
 
 ## `complete-bounds`: completion never hangs, prompts or prints
 
@@ -297,6 +335,18 @@ or hash is ever read for completion, let alone offered.
     real server. The cache, an expired sign-in and `cw logout` need a saved
     sign-in, which the smoke identity does not give, so they are still not
     observed on a built `cw`.
+  - 2026-12-06, `cw 0.1.0` against live Dev (`0b06869b4d`, deploy `b70785d844`)
+    via saved OAuth sign-in (`with-dev-personal-walk.sh`): completion created
+    `$CW_CONFIG_DIR/completion` (mode `0700`) and `names-v1.json` (mode `0600`)
+    holding all 8 list families (`environments`, `credentials`, `profiles`,
+    `policies`, `networks`, `presets`, `snapshots`, `organizations`) and zero
+    OAuth access/refresh tokens, synthetic credential values or resource UUIDs.
+    Warm hits returned in 25–39 ms across `fish`, `zsh` and `bash`; switching
+    `CODEWIRE_SERVER_URL` (`http://127.0.0.1:1`, 31 ms) or `--org other-org`
+    (112 ms) offered none of the cached owner's names; `cw logout` removed
+    `names-v1.json` and subsequent `create --profile ''` returned empty in
+    22 ms with 0 B stderr. Live expired-token no-refresh remains unit-tested in
+    `completion/cloud/tests.rs`.
 
 ## `complete-install`: install, doctor and upgrade
 
@@ -331,3 +381,8 @@ or hash is ever read for completion, let alone offered.
     `apps/docs/zola/content/install.md` and
     `apps/docs/zola/content/reference/cli/cw.md` list every completed name
     family matching the table above.
+  - 2026-12-06, live Dev (`0b06869b4d`, deploy `b70785d844`): verified
+    `https://codewire-dev.sh/docs/install/` (`#shell-completion`) and
+    `https://codewire-dev.sh/docs/reference/cli/cw/` (`#cw-completion`) render
+    all completed name families, names-only/bounded rules and `cw doctor`
+    guidance.
