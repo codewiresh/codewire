@@ -103,9 +103,19 @@ pub(super) fn create_output_pipe() -> Result<(File, File)> {
 
 /// Drains currently available bytes from `reader` into `tail`.
 pub(super) fn drain_nonblocking(reader: &mut File, tail: &mut BoundedTail) {
-    let mut buffer = [0_u8; 4096];
     // Cap reads per tick so a noisy command cannot starve the deadline loop.
-    for _ in 0..32 {
+    drain_nonblocking_bounded(reader, tail, 32);
+}
+
+/// Drains remaining buffered bytes after the setup command has exited or been
+/// stopped, using a higher bound so a large pipe buffer cannot drop the tail.
+pub(super) fn drain_remaining_nonblocking(reader: &mut File, tail: &mut BoundedTail) {
+    drain_nonblocking_bounded(reader, tail, 256);
+}
+
+fn drain_nonblocking_bounded(reader: &mut File, tail: &mut BoundedTail, max_reads: usize) {
+    let mut buffer = [0_u8; 4096];
+    for _ in 0..max_reads {
         match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => tail.push(&buffer[..n]),

@@ -432,6 +432,63 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_with_state_preserves_setup_detail_and_single_next_step() {
+        let (_dir, config) = test_config();
+        let engine_dir = config.root.join("engine");
+        let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&engine_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&setup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env_id = Uuid::new_v4();
+        let record = SetupLogRecord {
+            phase: SetupPhase::Startup,
+            status: SetupExitStatus::FailedToStart,
+            truncated: false,
+            output: b"failed to start workspace startup script\n".to_vec(),
+        };
+        let path = setup_dir.join(codewire_local_vmm::setup_log::environment_setup_log_name(
+            env_id,
+        ));
+        std::fs::write(&path, record.encode_file().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let err = attach_failure_detail(
+            anyhow::anyhow!("guest_start_failed"),
+            "app",
+            &config,
+            Some(env_id),
+            Some("start_guest_workspace_failed"),
+        );
+        let reported = super::super::lifecycle::with_state(
+            "start app at \"Starting the VM\"",
+            &err,
+            "app reports state error; inspect it with `cw --local info app`",
+        );
+        let rendered = crate::error_report::render(
+            &reported,
+            crate::output::Style::new(false, crate::output::Charset::Unicode),
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "✗ Couldn't start app at \"Starting the VM\": setup startup_script failed to start\n",
+                "last lines of setup output:\n",
+                "  failed to start workspace startup script\n",
+                "app reports state error; inspect it with `cw --local info app`\n",
+                "→ cw logs app --setup\n",
+            )
+        );
+    }
+
+    #[test]
     fn unrelated_failure_codes_do_not_attach_stale_setup_log() {
         let (_dir, config) = test_config();
         let engine_dir = config.root.join("engine");

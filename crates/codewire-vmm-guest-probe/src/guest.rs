@@ -1860,7 +1860,7 @@ fn wait_workspace_install(
                 .context("observe workspace install command")?
             {
                 if let Some(reader) = output_reader.as_deref_mut() {
-                    setup_capture::drain_nonblocking(reader, &mut tail);
+                    setup_capture::drain_remaining_nonblocking(reader, &mut tail);
                 }
                 exit_status = Some(setup_capture::exit_status_from_std(status));
                 ensure_workspace_start_active(deadline, canceled)?;
@@ -1873,7 +1873,7 @@ fn wait_workspace_install(
     if result.is_err() {
         stop_workspace_install(&mut child)?;
         if let Some(reader) = output_reader {
-            setup_capture::drain_nonblocking(reader, &mut tail);
+            setup_capture::drain_remaining_nonblocking(reader, &mut tail);
         }
     }
     let (output, truncated) = tail.into_parts();

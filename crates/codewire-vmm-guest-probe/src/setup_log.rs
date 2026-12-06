@@ -427,41 +427,36 @@ impl SetupLogFrame {
 }
 
 /// Converts raw setup command bytes to UTF-8 lossily and strips ANSI escape
-/// sequences and terminal control characters (keeping `\n` and `\t`).
+/// sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC, and 8-bit C1 CSI/OSC) and
+/// terminal control characters (keeping `\n` and `\t`).
 pub fn sanitize_terminal_output(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\x1b' => {
-                // Skip ANSI CSI (`ESC [ ... @-~`), OSC (`ESC ] ... BEL/ST`), or 2-byte ESC sequence.
-                match chars.peek().copied() {
-                    Some('[') => {
-                        chars.next();
-                        for next in chars.by_ref() {
-                            if ('@'..='~').contains(&next) {
-                                break;
-                            }
-                        }
-                    }
-                    Some(']') => {
-                        chars.next();
-                        while let Some(next) = chars.next() {
-                            if next == '\x07' {
-                                break;
-                            }
-                            if next == '\x1b' && chars.peek() == Some(&'\\') {
-                                chars.next();
-                                break;
-                            }
-                        }
-                    }
-                    Some(_) => {
-                        chars.next();
-                    }
-                    None => {}
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    skip_csi(&mut chars);
                 }
+                Some(']') => {
+                    chars.next();
+                    skip_string_sequence(&mut chars, true);
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    skip_string_sequence(&mut chars, false);
+                }
+                Some(next) if next != '\n' && next != '\r' => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{009b}' => skip_csi(&mut chars),
+            '\u{009d}' => skip_string_sequence(&mut chars, true),
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => {
+                skip_string_sequence(&mut chars, false);
             }
             '\r' => {
                 if chars.peek() == Some(&'\n') {
@@ -475,6 +470,37 @@ pub fn sanitize_terminal_output(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(next) = chars.peek().copied() {
+        if (' '..='?').contains(&next) {
+            chars.next();
+        } else if ('@'..='~').contains(&next) {
+            chars.next();
+            break;
+        } else {
+            // Unterminated CSI (e.g. truncated before final byte or followed by newline).
+            break;
+        }
+    }
+}
+
+fn skip_string_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, allow_bel: bool) {
+    while let Some(next) = chars.peek().copied() {
+        if next == '\n' || next == '\r' {
+            // Never let an unterminated OSC/DCS/APC sequence swallow later lines.
+            break;
+        }
+        chars.next();
+        if (allow_bel && next == '\x07') || next == '\u{009c}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
 }
 
 /// Returns up to the last `max_lines` lines of `text` (ignoring trailing empty
@@ -631,6 +657,20 @@ mod tests {
         let raw = b"\x1b[31merror:\x1b[0m \x1b]0;title\x07bad\x00byte\xff\r\nnext\tline\n";
         let clean = sanitize_terminal_output(raw);
         assert_eq!(clean, "error: badbyte\u{fffd}\nnext\tline\n");
+    }
+
+    #[test]
+    fn sanitize_handles_unterminated_sequences_c1_controls_and_dcs() {
+        let raw = concat!(
+            "\x1b]0;unterminated-osc\n",
+            "\x1b[31\n",
+            "\u{009b}31mred\u{009b}0m ",
+            "\u{009d}0;c1-osc\u{009c}",
+            "\x1bP1$r\x1b\\",
+            "real error line\n"
+        );
+        let clean = sanitize_terminal_output(raw.as_bytes());
+        assert_eq!(clean, "\n\nred real error line\n");
     }
 
     #[test]

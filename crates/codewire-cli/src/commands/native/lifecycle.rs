@@ -349,7 +349,7 @@ pub(super) async fn lifecycle_failure(
 
 /// `error` under `couldn't ACTION`, followed by the environment's state line,
 /// keeping the next step `error` carries as the error's own.
-fn with_state(action: &str, error: &anyhow::Error, after: &str) -> anyhow::Error {
+pub(super) fn with_state(action: &str, error: &anyhow::Error, after: &str) -> anyhow::Error {
     let message = anyhow::anyhow!(
         "couldn't {action}: {}\n{after}",
         crate::error_report::sentence(error)
