@@ -19,13 +19,11 @@ use connectrpc::ErrorCode;
 use serde::Deserialize;
 
 use crate::{
-    account_sessions,
-    auth::{authenticated_identity, enforce_two_factor},
     connect,
     error::WebError,
     organization_connect::future_time,
     response::{error_page, login_redirect, redirect, render_template, two_factor_redirect},
-    security::{canonical_cookie, csrf_cookie, page_csrf_token, with_csrf_cookie},
+    security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
     state::AppState,
     view::{ASSIGNMENTS, AssignmentView, DashboardView},
 };
@@ -131,28 +129,17 @@ pub(super) async fn page(
     Query(query): Query<PageQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if !account_sessions::cookie_authority_is_unique(&headers) {
-        return private(login_redirect(PATH, &headers));
-    }
-    let identity = match authenticated_identity(&state, &headers).await {
-        Ok(identity) => identity,
+    let shell = match super::dashboard::personal_settings_shell_ready(&state, &headers).await {
+        Ok(shell) => shell,
         Err(WebError::Unauthorized) => return private(login_redirect(PATH, &headers)),
+        Err(WebError::TwoFactorRequired) => return private(two_factor_redirect(PATH, &headers)),
         Err(error) => return private(error_page(error)),
     };
-    if enforce_two_factor(&identity).is_err() {
-        return private(two_factor_redirect(PATH, &headers));
-    }
-    let Ok(cookie) = canonical_cookie(&headers) else {
-        return private(login_redirect(PATH, &headers));
-    };
+    let email = shell.identity.email().to_owned();
+    let email_verified = shell.identity.email_verified();
+    let cookie = shell.cookie.clone();
     let (dashboard, invitations) = tokio::join!(
-        super::dashboard::personal_settings_shell_view_from_identity(
-            &state,
-            &headers,
-            &identity,
-            cookie.clone(),
-            &query.org,
-        ),
+        shell.finish(&state, &headers, &query.org),
         connect::my_invitations(&state, cookie),
     );
     let dashboard = match dashboard {
@@ -172,8 +159,8 @@ pub(super) async fn page(
     };
     let page = InvitationsPage {
         csrf_token: page_csrf_token(&headers),
-        email: identity.email().to_owned(),
-        email_verified: identity.email_verified(),
+        email,
+        email_verified,
         invitations,
         error: AcceptError::parse(&query.error).map_or("", AcceptError::message),
     };

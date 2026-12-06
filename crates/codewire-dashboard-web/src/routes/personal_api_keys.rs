@@ -29,7 +29,7 @@ use crate::{
     templates::SettingsApiKeysTemplate,
     time_display::calendar_datetime,
     view::{
-        ApiKeyRow, DashboardView, PersonalApiKeyFormView, PersonalApiKeyGroupView,
+        ApiKeyRow, DashboardView, OrganizationRow, PersonalApiKeyFormView, PersonalApiKeyGroupView,
         PersonalApiKeyRow, PersonalApiKeysPageView,
     },
 };
@@ -102,6 +102,29 @@ struct PageContext {
     organizations_available: bool,
 }
 
+fn sort_organizations(organizations: &mut [OrganizationRow]) {
+    organizations.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then(left.id.cmp(&right.id))
+    });
+}
+
+#[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
+fn resolve_organizations(
+    result: Result<Vec<OrganizationRow>, connectrpc::ConnectError>,
+    headers: &HeaderMap,
+) -> Result<(Vec<OrganizationRow>, bool), Response> {
+    let (mut organizations, available) = match result {
+        Ok(rows) => (rows, true),
+        Err(error) if operational(error.code) => (Vec::new(), false),
+        Err(error) => return Err(web_error(WebError::Connect(error), headers)),
+    };
+    sort_organizations(&mut organizations);
+    Ok((organizations, available))
+}
+
 #[expect(clippy::result_large_err, reason = "the error is the HTTP response")]
 async fn context(
     state: &AppState,
@@ -128,17 +151,8 @@ async fn context(
             "account-changed",
         ));
     }
-    let (mut organizations, available) = match api::organizations(state, cookie.clone()).await {
-        Ok(rows) => (rows, true),
-        Err(error) if operational(error.code) => (Vec::new(), false),
-        Err(error) => return Err(web_error(WebError::Connect(error), headers)),
-    };
-    organizations.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then(left.id.cmp(&right.id))
-    });
+    let (organizations, available) =
+        resolve_organizations(api::organizations(state, cookie.clone()).await, headers)?;
     let view = super::dashboard::personal_settings_shell_view_from_organizations(
         state,
         headers,
@@ -166,34 +180,78 @@ pub(super) async fn page(
     let Ok(Query(query)) = query else {
         return feedback(&headers, &PageQuery::default(), "error", "invalid-page");
     };
-    let context = match context(&state, &headers, &query, None).await {
-        Ok(context) => context,
-        Err(response) => return response,
+    if !account_sessions::cookie_authority_is_unique(&headers) {
+        return private(login_redirect(PATH, &headers));
+    }
+    let Ok(cookie) = canonical_cookie(&headers) else {
+        return private(login_redirect(PATH, &headers));
     };
-    inventory_response(
-        &state,
-        &headers,
-        &context,
-        &query,
-        PersonalApiKeysPageView::default(),
-        StatusCode::OK,
-    )
-    .await
+    // The read-only organization list leaves with the session check, as on
+    // other settings pages; its result is used only once session and 2FA pass.
+    let (identity, organizations) = tokio::join!(
+        authenticated_identity(&state, &headers),
+        api::organizations(&state, cookie.clone()),
+    );
+    let identity = match identity {
+        Ok(identity) => identity,
+        Err(error) => return web_error(error, &headers),
+    };
+    if let Err(error) = enforce_two_factor(&identity) {
+        return web_error(error, &headers);
+    }
+    if !account_sessions::valid_id(&identity.id) {
+        return private(error_page(WebError::IdentityUnavailable));
+    }
+    let (organizations, organizations_available) =
+        match resolve_organizations(organizations, &headers) {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
+    let mut page = PersonalApiKeysPageView::default();
+    prepare_inventory_page(&organizations, organizations_available, &query, &mut page);
+    // The optional sidebar rail, API-key groups and user tokens are independent.
+    let (view, groups, mut user_tokens) = tokio::join!(
+        super::dashboard::personal_settings_shell_view_from_organizations(
+            &state,
+            &headers,
+            &identity,
+            cookie.clone(),
+            &query.org,
+            organizations,
+            !organizations_available,
+        ),
+        async {
+            if !organizations_available {
+                return Ok(());
+            }
+            load_groups(&state, &cookie, &identity.id, &mut page.groups).await
+        },
+        super::user_tokens::read(&state, cookie.clone(), &identity.id, &query.token_cursor),
+    );
+    let view = match view {
+        Ok(view) => view,
+        Err(error) => return web_error(error, &headers),
+    };
+    if let Err(error) = groups {
+        return web_error(WebError::Connect(error), &headers);
+    }
+    apply_inventory_feedback(&query, &mut page, &mut user_tokens);
+    let context = PageContext {
+        account_id: identity.id,
+        cookie,
+        view,
+        organizations_available,
+    };
+    render(&state, &context, page, &user_tokens, StatusCode::OK)
 }
 
-async fn inventory_response(
-    state: &AppState,
-    headers: &HeaderMap,
-    context: &PageContext,
+fn prepare_inventory_page(
+    organizations: &[OrganizationRow],
+    organizations_available: bool,
     query: &PageQuery,
-    mut page: PersonalApiKeysPageView,
-    status: StatusCode,
-) -> Response {
-    let cursor_index = context
-        .view
-        .organizations
-        .iter()
-        .position(|org| org.id == query.cursor);
+    page: &mut PersonalApiKeysPageView,
+) {
+    let cursor_index = organizations.iter().position(|org| org.id == query.cursor);
     let start = if query.cursor.is_empty() {
         0
     } else if let Some(index) = cursor_index {
@@ -202,15 +260,12 @@ async fn inventory_response(
         page.error = approved_error("invalid-page").into();
         0
     };
-    let end = (start + ORGANIZATIONS_PER_PAGE).min(context.view.organizations.len());
+    let end = (start + ORGANIZATIONS_PER_PAGE).min(organizations.len());
     if start > 0 {
         page.first_page_url = format!("{PATH}{}", context_query(""));
     }
-    if end < context.view.organizations.len() {
-        page.next_page_url = format!(
-            "{PATH}{}",
-            context_query(&context.view.organizations[end - 1].id)
-        );
+    if end < organizations.len() {
+        page.next_page_url = format!("{PATH}{}", context_query(&organizations[end - 1].id));
     }
     page.action_query = context_query(if start > 0 { &query.cursor } else { "" });
     if start > 0 {
@@ -218,14 +273,14 @@ async fn inventory_response(
     }
     page.filter = crate::view::ApiKeyFilterView::new(&query.search, &query.status);
     // Only an organization on this page narrows the list; anything else shows all.
-    if context.view.organizations[start..end]
+    if organizations[start..end]
         .iter()
         .any(|org| org.id == query.organization)
     {
         page.filter.organization.clone_from(&query.organization);
     }
-    if context.organizations_available {
-        page.groups = context.view.organizations[start..end]
+    if organizations_available {
+        page.groups = organizations[start..end]
             .iter()
             .cloned()
             .map(|organization| PersonalApiKeyGroupView {
@@ -236,6 +291,39 @@ async fn inventory_response(
             })
             .collect();
     }
+}
+
+fn apply_inventory_feedback(
+    query: &PageQuery,
+    page: &mut PersonalApiKeysPageView,
+    user_tokens: &mut UserTokensView,
+) {
+    if page.error.is_empty() {
+        page.error = approved_error(&query.error).into();
+    }
+    if page.message.is_empty() {
+        page.message = approved_message(&query.message).into();
+    }
+    user_tokens.message = super::user_tokens::approved_message(&query.message).into();
+    if user_tokens.error.is_empty() {
+        user_tokens.error = super::user_tokens::approved_error(&query.error).into();
+    }
+}
+
+async fn inventory_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    context: &PageContext,
+    query: &PageQuery,
+    mut page: PersonalApiKeysPageView,
+    status: StatusCode,
+) -> Response {
+    prepare_inventory_page(
+        &context.view.organizations,
+        context.organizations_available,
+        query,
+        &mut page,
+    );
     let (groups, mut user_tokens) = tokio::join!(
         async {
             if !context.organizations_available {
@@ -259,16 +347,7 @@ async fn inventory_response(
     if let Err(error) = groups {
         return web_error(WebError::Connect(error), headers);
     }
-    if page.error.is_empty() {
-        page.error = approved_error(&query.error).into();
-    }
-    if page.message.is_empty() {
-        page.message = approved_message(&query.message).into();
-    }
-    user_tokens.message = super::user_tokens::approved_message(&query.message).into();
-    if user_tokens.error.is_empty() {
-        user_tokens.error = super::user_tokens::approved_error(&query.error).into();
-    }
+    apply_inventory_feedback(query, &mut page, &mut user_tokens);
     render(state, context, page, &user_tokens, status)
 }
 

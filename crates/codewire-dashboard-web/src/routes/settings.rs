@@ -135,16 +135,33 @@ async fn account_page(
     cursor: Option<&str>,
 ) -> Result<AccountPage, Response> {
     let account_organizations = organizations.as_ref().ok().cloned();
-    let dashboard = match super::dashboard::personal_settings_shell_view_from_rows(
-        state,
-        headers,
-        identity,
-        cookie.clone(),
-        selected_org,
-        organizations,
-    )
-    .await
-    {
+    let (organizations, unavailable) =
+        match super::dashboard::resolve_personal_settings_organizations(organizations) {
+            Ok(resolved) => resolved,
+            Err(WebError::Unauthorized) => return Err(login_redirect(SETTINGS_PATH, headers)),
+            Err(WebError::TwoFactorRequired) => {
+                return Err(two_factor_redirect(SETTINGS_PATH, headers));
+            }
+            Err(error) => return Err(error_page(error)),
+        };
+    if cursor.is_some_and(|cursor| !account_sessions::valid_id(cursor)) {
+        return Err(settings_redirect("invalid-session-page", true, headers));
+    }
+    // The optional sidebar rail, sign-in methods and session inventory are independent.
+    let (dashboard, sign_in_methods, inventory) = tokio::join!(
+        super::dashboard::personal_settings_shell_view_from_organizations(
+            state,
+            headers,
+            identity,
+            cookie.clone(),
+            selected_org,
+            organizations,
+            unavailable,
+        ),
+        super::sign_in_methods::view(state, cookie.clone(), &identity.id),
+        account_sessions::inventory(state, cookie, &identity.id, cursor),
+    );
+    let dashboard = match dashboard {
         Ok(view) => view,
         Err(WebError::Unauthorized) => return Err(login_redirect(SETTINGS_PATH, headers)),
         Err(WebError::TwoFactorRequired) => {
@@ -152,14 +169,6 @@ async fn account_page(
         }
         Err(error) => return Err(error_page(error)),
     };
-    if cursor.is_some_and(|cursor| !account_sessions::valid_id(cursor)) {
-        return Err(settings_redirect("invalid-session-page", true, headers));
-    }
-    // The two reads are independent; neither waits for the other.
-    let (sign_in_methods, inventory) = tokio::join!(
-        super::sign_in_methods::view(state, cookie.clone(), &identity.id),
-        account_sessions::inventory(state, cookie, &identity.id, cursor),
-    );
     let inventory = match inventory {
         Ok(inventory) => Some(inventory),
         Err(account_sessions::Failure::Unauthorized) => {

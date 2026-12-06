@@ -357,13 +357,52 @@ pub(crate) fn sidebar_collapsed(headers: &HeaderMap) -> bool {
 
 pub(crate) const SIDEBAR_COOKIE_NAME: &str = "codewire.sidebar";
 
+/// Authenticated personal-settings context after the session check and
+/// organization read finish together, before the optional sidebar rail read
+/// runs alongside the page's own data calls.
+pub(super) struct PersonalSettingsShell {
+    pub(super) identity: IdentityUser,
+    pub(super) cookie: axum::http::HeaderValue,
+    pub(super) organizations: Vec<OrganizationRow>,
+    pub(super) organizations_unavailable: bool,
+}
+
+impl PersonalSettingsShell {
+    pub(super) async fn finish(
+        self,
+        state: &AppState,
+        headers: &HeaderMap,
+        selected_slug: &str,
+    ) -> Result<DashboardView, WebError> {
+        personal_settings_shell_view_from_organizations(
+            state,
+            headers,
+            &self.identity,
+            self.cookie,
+            selected_slug,
+            self.organizations,
+            self.organizations_unavailable,
+        )
+        .await
+    }
+}
+
+pub(super) fn resolve_personal_settings_organizations(
+    organizations: Result<Vec<OrganizationRow>, WebError>,
+) -> Result<(Vec<OrganizationRow>, bool), WebError> {
+    let dependency = resolve_web(PageDependency::PersonalSettingsOrganizations, organizations)?;
+    Ok(match dependency {
+        DependencyResult::Available(rows) => (rows, false),
+        DependencyResult::Unavailable => (Vec::new(), true),
+    })
+}
+
 /// Personal settings have their own authority. An organization is optional
 /// navigation context, never a prerequisite for current-user resources.
-pub(super) async fn personal_settings_shell_view(
+pub(super) async fn personal_settings_shell_ready(
     state: &AppState,
     headers: &HeaderMap,
-    selected_slug: &str,
-) -> Result<DashboardView, WebError> {
+) -> Result<PersonalSettingsShell, WebError> {
     if !crate::account_sessions::cookie_authority_is_unique(headers) {
         return Err(WebError::Unauthorized);
     }
@@ -374,15 +413,25 @@ pub(super) async fn personal_settings_shell_view(
         identity_and_organizations(state, headers, cookie.clone()).await;
     let identity = identity?;
     enforce_two_factor(&identity)?;
-    personal_settings_shell_view_from_rows(
-        state,
-        headers,
-        &identity,
+    let (organizations, organizations_unavailable) =
+        resolve_personal_settings_organizations(organizations)?;
+    Ok(PersonalSettingsShell {
+        identity,
         cookie,
-        selected_slug,
         organizations,
-    )
-    .await
+        organizations_unavailable,
+    })
+}
+
+pub(super) async fn personal_settings_shell_view(
+    state: &AppState,
+    headers: &HeaderMap,
+    selected_slug: &str,
+) -> Result<DashboardView, WebError> {
+    personal_settings_shell_ready(state, headers)
+        .await?
+        .finish(state, headers, selected_slug)
+        .await
 }
 
 pub(super) async fn personal_settings_shell_view_from_identity(
@@ -412,11 +461,7 @@ pub(super) async fn personal_settings_shell_view_from_rows(
     selected_slug: &str,
     organizations: Result<Vec<OrganizationRow>, WebError>,
 ) -> Result<DashboardView, WebError> {
-    let dependency = resolve_web(PageDependency::PersonalSettingsOrganizations, organizations)?;
-    let (organizations, unavailable) = match dependency {
-        DependencyResult::Available(rows) => (rows, false),
-        DependencyResult::Unavailable => (Vec::new(), true),
-    };
+    let (organizations, unavailable) = resolve_personal_settings_organizations(organizations)?;
     personal_settings_shell_view_from_organizations(
         state,
         headers,

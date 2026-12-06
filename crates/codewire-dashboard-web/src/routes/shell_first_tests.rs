@@ -15,7 +15,8 @@ use axum::{
 };
 use buffa::Message as _;
 use codewire_proto::codewire::v1::{
-    ListEnvironmentsResponse, ListOrganizationsResponse, Organization, OrganizationMembership,
+    ListEnvironmentsResponse, ListOrganizationsResponse, OrgRole, Organization,
+    OrganizationMembership,
 };
 use tokio::sync::Barrier;
 
@@ -92,6 +93,7 @@ async fn upstream(wait: Duration) -> (TestServer, Calls) {
                             ..Default::default()
                         })
                         .into(),
+                        role: OrgRole::Owner.into(),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -217,7 +219,10 @@ async fn fragments_send_the_session_check_and_organization_read_together() {
 async fn settings_pages_send_the_session_check_and_organization_read_together() {
     for (path, next) in [
         ("/settings/", "/api/auth/sessions"),
+        ("/settings/api-keys/", "/ListApiKeys"),
         ("/settings/credentials/", "/GetGitIdentity"),
+        ("/settings/secrets/", "/ListUserSecrets"),
+        ("/settings/invitations/", "/ListMyInvitations"),
     ] {
         let (_, _, calls) = get(path).await;
         assert_eq!(
@@ -230,6 +235,186 @@ async fn settings_pages_send_the_session_check_and_organization_read_together() 
             count(&calls, next) >= 1,
             "{path} reads past the shell: {calls:?}"
         );
+    }
+}
+
+/// With a remembered organization, every personal settings page runs its
+/// sidebar `ListEnvironments` read concurrently with its own page reads rather
+/// than waiting for the rail first (#5206).
+#[tokio::test]
+async fn personal_settings_pages_overlap_sidebar_rail_with_page_reads() {
+    use codewire_proto::codewire::{
+        console::v1::GetGitIdentityResponse,
+        v1::{
+            ListAccessProfilesResponse, ListApiKeysResponse, ListCredentialsResponse,
+            ListMyInvitationsResponse, ListUserSecretsResponse,
+        },
+    };
+    const WAIT: Duration = Duration::from_secs(5);
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "/settings/",
+            &[
+                "/ListEnvironments",
+                "/api/auth/oauth/identities",
+                "/api/auth/sessions",
+            ],
+        ),
+        (
+            "/settings/api-keys/",
+            &["/ListEnvironments", "/ListApiKeys", "/api/auth/user-tokens"],
+        ),
+        (
+            "/settings/credentials/",
+            &[
+                "/ListEnvironments",
+                "/GetGitIdentity",
+                "/ListCredentials",
+                "/ListAccessProfiles",
+            ],
+        ),
+        (
+            "/settings/secrets/",
+            &["/ListEnvironments", "/ListUserSecrets"],
+        ),
+        (
+            "/settings/invitations/",
+            &["/ListEnvironments", "/ListMyInvitations"],
+        ),
+    ];
+    for &(path, round_two) in cases {
+        let calls = Calls::default();
+        let captured = calls.clone();
+        let round_one_barrier = Arc::new(Barrier::new(2));
+        let round_two_barrier = Arc::new(Barrier::new(round_two.len()));
+        let expected_round_two: Vec<String> = round_two.iter().map(|s| (*s).to_owned()).collect();
+        let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+            let calls = captured.clone();
+            let round_one_barrier = round_one_barrier.clone();
+            let round_two_barrier = round_two_barrier.clone();
+            let expected_round_two = expected_round_two.clone();
+            async move {
+                let req_path = request.uri().path().to_owned();
+                calls.lock().unwrap().push(req_path.clone());
+                if req_path == "/api/auth/get-session" || req_path.ends_with("/ListOrganizations") {
+                    if tokio::time::timeout(WAIT, round_one_barrier.wait())
+                        .await
+                        .is_err()
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                } else if expected_round_two
+                    .iter()
+                    .any(|suffix| req_path.ends_with(suffix))
+                    && tokio::time::timeout(WAIT, round_two_barrier.wait())
+                        .await
+                        .is_err()
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                if req_path == "/api/auth/get-session" {
+                    return Json(serde_json::json!({"user": {"id": "synthetic-account", "email": "synthetic@example.test", "two_factor_enabled": true}})).into_response();
+                }
+                if req_path == "/api/auth/sessions" {
+                    return Json(serde_json::json!({
+                        "account_id": "synthetic-account",
+                        "current_session": {
+                            "id": "session-1",
+                            "expires_at": "2026-12-07T00:00:00Z",
+                            "created_at": "2026-12-06T00:00:00Z"
+                        },
+                        "sessions": [{
+                            "id": "session-1",
+                            "expires_at": "2026-12-07T00:00:00Z",
+                            "created_at": "2026-12-06T00:00:00Z"
+                        }],
+                        "next_cursor": null
+                    }))
+                    .into_response();
+                }
+                if req_path == "/api/auth/oauth/identities" {
+                    return Json(serde_json::json!({
+                        "account_id": "synthetic-account",
+                        "has_password": true,
+                        "providers": []
+                    }))
+                    .into_response();
+                }
+                if req_path == "/api/auth/user-tokens" {
+                    return Json(serde_json::json!({
+                        "account_id": "synthetic-account",
+                        "tokens": [],
+                        "next_cursor": null
+                    }))
+                    .into_response();
+                }
+                let bytes = if req_path.ends_with("/ListOrganizations") {
+                    ListOrganizationsResponse {
+                        organizations: vec![OrganizationMembership {
+                            organization: Some(Organization {
+                                id: ORG.into(),
+                                name: "Synthetic organization".into(),
+                                slug: "synthetic".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Owner.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                } else if req_path.ends_with("/ListEnvironments") {
+                    ListEnvironmentsResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/ListApiKeys") {
+                    ListApiKeysResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/GetGitIdentity") {
+                    GetGitIdentityResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/ListCredentials") {
+                    ListCredentialsResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/ListAccessProfiles") {
+                    ListAccessProfilesResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/ListUserSecrets") {
+                    ListUserSecretsResponse::default().encode_to_vec()
+                } else if req_path.ends_with("/ListMyInvitations") {
+                    ListMyInvitationsResponse::default().encode_to_vec()
+                } else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                ([(header::CONTENT_TYPE, "application/proto")], bytes).into_response()
+            }
+        }));
+        let upstream = serve(router).await;
+        let dashboard = serve(crate::app(config(&upstream.origin))).await;
+        let mut headers = session();
+        headers.insert(
+            header::COOKIE,
+            "codewire.session_token=synthetic-session; codewire_current_org=synthetic"
+                .parse()
+                .unwrap(),
+        );
+        let response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap()
+            .get(format!("{}{path}", dashboard.origin))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(status, StatusCode::OK, "{path} {calls:?}");
+        assert_eq!(
+            count(&calls, "/api/auth/get-session"),
+            1,
+            "{path} {calls:?}"
+        );
+        assert_eq!(count(&calls, "/ListOrganizations"), 1, "{path} {calls:?}");
+        for suffix in round_two {
+            assert_eq!(count(&calls, suffix), 1, "{path} {suffix} {calls:?}");
+        }
     }
 }
 

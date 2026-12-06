@@ -178,45 +178,44 @@ async fn render_page(
         }
     }
     let continuation = page_path(query);
-    let mut timing = ServerTiming::start();
-    let dashboard =
-        match super::dashboard::personal_settings_shell_view(state, headers, &query.org).await {
-            Ok(view) => view,
-            Err(WebError::Unauthorized) => return login_redirect(&continuation, headers),
-            Err(WebError::TwoFactorRequired) => {
-                return two_factor_redirect(&continuation, headers);
-            }
-            Err(error) => return error_page(error),
-        };
-    timing.mark("shell");
-    let cookie = match canonical_cookie(headers) {
-        Ok(cookie) => cookie,
-        Err(()) => return login_redirect(&continuation, headers),
+    let shell_error = |error| match error {
+        WebError::Unauthorized => login_redirect(&continuation, headers),
+        WebError::TwoFactorRequired => two_factor_redirect(&continuation, headers),
+        WebError::Connect(error) if error.code == ErrorCode::Unauthenticated => {
+            login_redirect(&continuation, headers)
+        }
+        error => error_page(error),
     };
+    let mut timing = ServerTiming::start();
+    let shell = match super::dashboard::personal_settings_shell_ready(state, headers).await {
+        Ok(shell) => shell,
+        Err(error) => return shell_error(error),
+    };
+    timing.mark("shell");
+    let cookie = shell.cookie.clone();
     // The GitHub permission notice is not part of this render: a person whose
     // GitHub connection is active gets a placeholder that fills it in after
     // the page has loaded, so GitHub never holds the page up (#5206). A page
     // load another site started gets no placeholder, so a link elsewhere
     // cannot make the dashboard call GitHub or renew a token (#2712).
     let live = credentials_connect::live_check_allowed(headers, &state.public_origin);
-    let (git_identity, data) = tokio::join!(
+    let (dashboard, git_identity, data) = tokio::join!(
+        shell.finish(state, headers, &query.org),
         git_identity_data(state, cookie.clone()),
-        credentials_connect::settings_data(state, cookie.clone()),
+        credentials_connect::settings_data(state, cookie),
     );
     timing.mark("reads");
+    let dashboard = match dashboard {
+        Ok(view) => view,
+        Err(error) => return shell_error(error),
+    };
     let git_identity = match git_identity {
         Ok(identity) => identity,
-        Err(WebError::Connect(error)) if error.code == ErrorCode::Unauthenticated => {
-            return login_redirect(&continuation, headers);
-        }
-        Err(error) => return error_page(error),
+        Err(error) => return shell_error(error),
     };
     let data = match data {
         Ok(data) => data,
-        Err(error) if error.code == ErrorCode::Unauthenticated => {
-            return login_redirect(&continuation, headers);
-        }
-        Err(error) => return error_page(WebError::Connect(error)),
+        Err(error) => return shell_error(WebError::Connect(error)),
     };
     let csrf = page_csrf_token(headers);
     let (dialog, message, error, retained_name) = match &rejected {

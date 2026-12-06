@@ -122,15 +122,14 @@ pub(super) async fn page(
     let Ok(PersonalSecretQuery(query)) = query else {
         return feedback(&headers, &PageQuery::default(), "error", "invalid-page");
     };
-    let (identity, cookie) = match identity_context(&state, &headers).await {
-        Ok(context) => context,
-        Err(response) => return response,
+    let shell = match super::dashboard::personal_settings_shell_ready(&state, &headers).await {
+        Ok(shell) => shell,
+        Err(error) => return identity_error(error, &headers),
     };
-    render(
+    render_with_shell(
         &state,
         &headers,
-        &identity,
-        cookie,
+        shell,
         &query,
         PersonalSecretsPageView::default(),
         StatusCode::OK,
@@ -450,34 +449,93 @@ pub(super) async fn delete_action(
     }
 }
 
+struct RenderContext<'a> {
+    account_id: &'a str,
+    cookie: HeaderValue,
+    query: &'a PageQuery,
+    page: PersonalSecretsPageView,
+    status: StatusCode,
+}
+
 async fn render(
     state: &AppState,
     headers: &HeaderMap,
     identity: &IdentityUser,
     cookie: HeaderValue,
     query: &PageQuery,
-    mut page: PersonalSecretsPageView,
+    page: PersonalSecretsPageView,
     status: StatusCode,
 ) -> Response {
-    let dashboard = match super::dashboard::personal_settings_shell_view_from_identity(
+    render_parts(
         state,
         headers,
-        identity,
-        cookie.clone(),
-        &query.org,
+        RenderContext {
+            account_id: &identity.id,
+            cookie: cookie.clone(),
+            query,
+            page,
+            status,
+        },
+        super::dashboard::personal_settings_shell_view_from_identity(
+            state, headers, identity, cookie, &query.org,
+        ),
     )
     .await
-    {
-        Ok(view) => view,
-        Err(error) => return identity_error(error, headers),
-    };
+}
+
+async fn render_with_shell(
+    state: &AppState,
+    headers: &HeaderMap,
+    shell: super::dashboard::PersonalSettingsShell,
+    query: &PageQuery,
+    page: PersonalSecretsPageView,
+    status: StatusCode,
+) -> Response {
+    let account_id = shell.identity.id.clone();
+    let cookie = shell.cookie.clone();
+    render_parts(
+        state,
+        headers,
+        RenderContext {
+            account_id: &account_id,
+            cookie,
+            query,
+            page,
+            status,
+        },
+        shell.finish(state, headers, &query.org),
+    )
+    .await
+}
+
+async fn render_parts(
+    state: &AppState,
+    headers: &HeaderMap,
+    context: RenderContext<'_>,
+    shell_read: impl std::future::Future<Output = Result<crate::view::DashboardView, WebError>>,
+) -> Response {
+    let RenderContext {
+        account_id,
+        cookie,
+        query,
+        mut page,
+        status,
+    } = context;
     let cursor = if secrets_presets_connect::valid_user_secret_cursor(&query.cursor) {
         query.cursor.as_str()
     } else {
         page.error = approved_error("invalid-page").into();
         ""
     };
-    page.account_id = identity.id.clone();
+    let (dashboard, inventory) = tokio::join!(
+        shell_read,
+        secrets_presets_connect::user_secret_page(state, cookie, cursor),
+    );
+    let dashboard = match dashboard {
+        Ok(view) => view,
+        Err(error) => return identity_error(error, headers),
+    };
+    page.account_id = account_id.to_owned();
     page.action_query = context_query(cursor, &query.draft);
     page.reload_url = format!("{PATH}{}", page.action_query);
     page.creation_return_url = if dashboard.has_selected_organization
@@ -503,7 +561,7 @@ async fn render(
     if page.error.is_empty() {
         page.error = approved_error(&query.error).into();
     }
-    match secrets_presets_connect::user_secret_page(state, cookie, cursor).await {
+    match inventory {
         Ok(inventory) => {
             page.available = true;
             page.secrets = inventory.secrets;
