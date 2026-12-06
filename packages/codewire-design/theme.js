@@ -1,13 +1,14 @@
-// The theme mode (system, light or dark) and user-selectable palette (default: enterprise-cream).
+// The theme mode (system, light or dark) and user-selectable palette (default: slate-cream).
 // Loaded synchronously in <head> without defer, so both data-theme and data-palette apply before
 // the first paint with zero flash. The stylesheets read data-theme and data-palette on <html>.
 (() => {
   const MODE_KEY = 'codewire-theme';
   const PALETTE_KEY = 'codewire-palette';
-  const DEFAULT_PALETTE = 'enterprise-cream';
+  const DEFAULT_PALETTE = 'slate-cream';
   const NEXT = { system: 'light', light: 'dark', dark: 'system' };
   const MODE_NAMES = { system: 'System', light: 'Light', dark: 'Dark' };
   const PALETTES = {
+    'slate-cream': 'Slate Cream',
     'enterprise-cream': 'Enterprise Cream',
     'enterprise-teal': 'Enterprise Teal',
     'codewire-classic': 'Codewire Classic',

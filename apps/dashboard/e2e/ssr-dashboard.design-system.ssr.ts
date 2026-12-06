@@ -307,9 +307,9 @@ test("Settings Appearance selects palettes and colour mode and persists across n
 
   await expect(html).not.toHaveAttribute("data-palette", /./);
   await expect(html).not.toHaveAttribute("data-theme", /./);
-  await expect(page.locator('[data-palette-choice="enterprise-cream"]')).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator('[data-palette-choice="slate-cream"]')).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator('[data-theme-mode="system"]')).toHaveAttribute("aria-pressed", "true");
-  await expect(status).toContainText("Enterprise Cream");
+  await expect(status).toContainText("Slate Cream");
 
   const defaultAccent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
   const defaultSidebar = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--bg-sidebar").trim());
@@ -320,7 +320,7 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await page.locator('[data-palette-choice="enterprise-teal"]').click();
   await expect(html).toHaveAttribute("data-palette", "enterprise-teal");
   await expect(page.locator('[data-palette-choice="enterprise-teal"]')).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator('[data-palette-choice="enterprise-cream"]')).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator('[data-palette-choice="slate-cream"]')).toHaveAttribute("aria-pressed", "false");
   await expect(status).toContainText("Enterprise Teal");
   const tealAccent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
   expect(tealAccent).not.toBe(defaultAccent);
@@ -337,10 +337,10 @@ test("Settings Appearance selects palettes and colour mode and persists across n
   await expect(html).toHaveAttribute("data-theme", "light");
   await expect(page.locator(".cw-sidebar-slot [data-theme-switch]")).toHaveAttribute("data-theme-current", "light");
 
-  // Return to Settings and restore defaults (Enterprise Cream + System).
+  // Return to Settings and restore defaults (Slate Cream + System).
   await page.goto(`${origin}/reference/fixtures/settings-account.html`);
   await expect(page.locator('[data-palette-choice="redline"]')).toHaveAttribute("aria-pressed", "true");
-  await page.locator('[data-palette-choice="enterprise-cream"]').click();
+  await page.locator('[data-palette-choice="slate-cream"]').click();
   await page.locator('[data-theme-mode="system"]').click();
   await expect(html).not.toHaveAttribute("data-palette", /./);
   await expect(html).not.toHaveAttribute("data-theme", /./);

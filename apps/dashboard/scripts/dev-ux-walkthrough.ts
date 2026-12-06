@@ -788,21 +788,21 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
   if (width === 1440) await credentialLink(page, slug);
 }
 
-// What each theme paints for the default Enterprise Cream palette. The terminal
+// What each theme paints for the default Slate Cream palette. The terminal
 // keeps its own dark surface and text in both modes, so the surface holding its
 // text is what shows the output stays readable.
 const THEMES = {
   light: {
-    background: "rgb(255, 255, 255)",
-    text: "rgb(56, 55, 51)",
-    terminalBackground: "rgb(15, 15, 14)",
-    terminalText: "rgb(244, 242, 236)",
+    background: "rgb(248, 249, 251)",
+    text: "rgb(43, 49, 61)",
+    terminalBackground: "rgb(14, 16, 20)",
+    terminalText: "rgb(230, 232, 238)",
   },
   dark: {
-    background: "rgb(25, 25, 25)",
-    text: "rgb(237, 232, 217)",
-    terminalBackground: "rgb(20, 20, 20)",
-    terminalText: "rgb(237, 232, 217)",
+    background: "rgb(17, 19, 23)",
+    text: "rgb(228, 230, 236)",
+    terminalBackground: "rgb(13, 15, 18)",
+    terminalText: "rgb(230, 232, 238)",
   },
 } as const;
 
