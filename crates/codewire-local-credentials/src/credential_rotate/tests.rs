@@ -303,6 +303,16 @@ fn a_busy_database_refuses_admission_and_rolls_a_rotation_back() {
 #[test]
 fn writes_on_both_connections_wait_their_turn() {
     let (_temp, authority) = authority(HeldStore::default());
+    // Keep the product's 5 s busy timeout unchanged while giving this test's
+    // two connections a 30 s hang guard against busy CI runners (#6574): a
+    // deferred-transaction upgrade regression still fails with SQLITE_BUSY at
+    // once regardless of busy_timeout.
+    for connection in [
+        authority.connection().unwrap(),
+        authority.material_connection().unwrap(),
+    ] {
+        connection.busy_timeout(Duration::from_secs(30)).unwrap();
+    }
     let work = authority.add_credential(codex("work"), material()).unwrap();
     let other = authority
         .add_credential(codex("other"), material())

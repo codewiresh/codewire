@@ -23,15 +23,19 @@ const RENEWAL: BrokerRenewal = BrokerRenewal {
     lead: Duration::from_millis(600),
     ..BrokerRenewal::PRODUCTION
 };
-/// For the overlap test: a successor has the whole lead to spawn and answer
-/// before its predecessor's lifetime ends, and a slow CI slot can stall the
-/// test process for seconds. A successor that misses the lead is a gap the
-/// test rightly reports, so the lead is far longer than any spawn (#3277).
+/// For the overlap and regular-replacement tests: child 1 has `lead` to spawn
+/// before child 0 ends, while child 2 cannot start until child 0 finishes
+/// draining at `lifetime`, leaving child 2 `lifetime - lead` before child 1
+/// ends. Keeping both windows at 6 s gives every renewal the same headroom
+/// against slow CI slots (#3277), and keeping `recovery_first` past
+/// `lifetime - lead` ensures regular-replacement tests do not fire an early
+/// recovery before the regular slot.
 /// The fail-closed test keeps RENEWAL: it needs a successor retry that is not
 /// due before the lifetime ends.
 const SLOW_SLOT_RENEWAL: BrokerRenewal = BrokerRenewal {
-    lifetime: Duration::from_millis(8000),
-    lead: Duration::from_millis(6000),
+    lifetime: Duration::from_secs(12),
+    lead: Duration::from_secs(6),
+    recovery_first: Duration::from_secs(12),
     ..BrokerRenewal::PRODUCTION
 };
 const PROBE_INTERVAL: Duration = Duration::from_millis(20);
@@ -353,7 +357,7 @@ impl Lifecycle {
     }
 
     async fn until(&self, condition: impl Fn(&RenewalSpawner) -> bool) {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             while !condition(&self.spawner) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -366,7 +370,7 @@ impl Lifecycle {
     /// lifecycle goes on running until it is stopped, so a later state may
     /// follow before the test reads them; it is not among these.
     async fn until_states(&self, count: usize) -> Vec<BrokerProcessState> {
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 {
                     let states = self.states.lock().unwrap();
@@ -425,7 +429,7 @@ impl Lifecycle {
     async fn stop(self) -> (Vec<ChildRecord>, Vec<BrokerProcessState>) {
         let states = self.states.lock().unwrap().clone();
         self.shutdown.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(10), self.task)
+        tokio::time::timeout(Duration::from_secs(30), self.task)
             .await
             .expect("lifecycle stops")
             .unwrap();
@@ -662,7 +666,7 @@ async fn a_broker_that_ended_at_its_first_step_is_recorded_with_its_exit_and_its
     });
     let lifecycle = Lifecycle::start(Arc::clone(&spawner));
     let log = lifecycle.directory.path().join("logs/brokers.log");
-    let not_ready = tokio::time::timeout(Duration::from_secs(20), async {
+    let not_ready = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let lines = std::fs::read_to_string(&log).unwrap_or_default();
             if let Some(line) = lines
@@ -753,8 +757,11 @@ async fn early_replacements_that_get_nothing_back_leave_the_regular_replacement_
         .unwrap()
     });
     let renewal = BrokerRenewal {
-        lifetime: Duration::from_millis(3000),
-        lead: Duration::from_millis(2000),
+        // Regular replacement is still due at 1 s (after early attempts at
+        // 100/200/400 ms); the 20 s lead prevents child 0's lifetime from
+        // expiring and failing closed while child 1 spawns under CI load.
+        lifetime: Duration::from_secs(21),
+        lead: Duration::from_secs(20),
         ..EARLY_RENEWAL
     };
     let lifecycle = Lifecycle::start_with(Arc::clone(&spawner), renewal);
