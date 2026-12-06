@@ -95,6 +95,72 @@ pub(super) async fn source_snapshot_image(
     }))
 }
 
+/// Source environment sizing joined onto a `hosted_snapshots` lookup so
+/// snapshots captured before #7157 (whose `size_bytes` recorded the inflated
+/// `standard` PVC `restoreSize` instead of billed `disk_gb`) still match
+/// their source's billed disk without refusing matching `--disk` or inflating
+/// omitted `--disk`.
+#[derive(sqlx::FromRow)]
+struct SnapshotDiskRow {
+    size_bytes: Option<i64>,
+    source_runtime_profile: Option<String>,
+    source_disk_gb: Option<i32>,
+    source_memory_mb: Option<i32>,
+    source_image: Option<String>,
+}
+
+/// The minimum billed disk size (in GiB) required to restore a snapshot
+/// (#6276, #7157). New `standard` snapshots record their billed disk size in
+/// `size_bytes` directly; pre-#7157 `standard` snapshots whose `size_bytes`
+/// matches the source's unbilled-headroom PVC size (`standard_pvc_gib` or
+/// `oci-pull` PVC size) resolve to `source.disk_gb` while still refusing
+/// genuinely smaller disks.
+fn effective_snapshot_disk_gib(
+    size_bytes: Option<i64>,
+    source_runtime_profile: Option<&str>,
+    source_disk_gb: Option<i32>,
+    source_memory_mb: Option<i32>,
+    source_image: Option<&str>,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
+) -> u64 {
+    let recorded_gib = size_bytes.map(snapshot_disk_gib).unwrap_or(0);
+    let (Some(profile), Some(disk_gb), Some(memory_mb)) =
+        (source_runtime_profile, source_disk_gb, source_memory_mb)
+    else {
+        return recorded_gib;
+    };
+    if profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD || disk_gb <= 0 {
+        return recorded_gib;
+    }
+    let source_disk_gib = u64::try_from(disk_gb).unwrap_or(0);
+    if recorded_gib <= source_disk_gib {
+        return recorded_gib;
+    }
+    let disk_pvc_gib = u64::try_from(
+        crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
+            profile, disk_gb, memory_mb, false,
+        ),
+    )
+    .unwrap_or(0);
+    if recorded_gib == disk_pvc_gib {
+        return source_disk_gib;
+    }
+    let oci_pull = source_image
+        .is_some_and(|image| standard_runtime.is_some_and(|runtime| runtime.uses_oci_pull(image)));
+    if oci_pull {
+        let oci_pvc_gib = u64::try_from(
+            crate::sandbox::template::workspace_pvc_target_gib_for_image_source(
+                profile, disk_gb, memory_mb, true,
+            ),
+        )
+        .unwrap_or(0);
+        if recorded_gib == oci_pvc_gib {
+            return source_disk_gib;
+        }
+    }
+    recorded_gib
+}
+
 /// A create from a snapshot whose request names no disk gets at least the
 /// snapshot's size, so a plain restore of a disk larger than the default works
 /// (#6276). A snapshot it can't read is left to the admission to refuse.
@@ -103,22 +169,39 @@ pub(super) async fn fit_disk_to_source_snapshot(
     org_id: &str,
     user_id: &str,
     body: &mut CreateEnvironmentBody,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
 ) -> AppResult<()> {
     let Some(snapshot_id) = body.source_snapshot_id.as_deref() else {
         return Ok(());
     };
-    let size_bytes: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT size_bytes FROM hosted_snapshots
-          WHERE id = $1 AND org_id = $2 AND created_by = $3 AND state = 'ready'",
+    let row: Option<SnapshotDiskRow> = sqlx::query_as(
+        "SELECT s.size_bytes,
+                e.runtime_profile AS source_runtime_profile,
+                e.disk_gb AS source_disk_gb,
+                e.memory_mb AS source_memory_mb,
+                NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '') AS source_image
+           FROM hosted_snapshots s
+           LEFT JOIN environments e ON e.id = s.source_environment_id
+          WHERE s.id = $1 AND s.org_id = $2 AND s.created_by = $3 AND s.state = 'ready'",
     )
     .bind(snapshot_id)
     .bind(org_id)
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    if let Some(size_bytes) = size_bytes.flatten() {
+    if let Some(row) = row
+        && row.size_bytes.is_some()
+    {
+        let required_disk_gib = effective_snapshot_disk_gib(
+            row.size_bytes,
+            row.source_runtime_profile.as_deref(),
+            row.source_disk_gb,
+            row.source_memory_mb,
+            row.source_image.as_deref(),
+            standard_runtime,
+        );
         let disk_gib = body.project_spec.resources.disk_gib.get_or_insert(0);
-        *disk_gib = (*disk_gib).max(snapshot_disk_gib(size_bytes));
+        *disk_gib = (*disk_gib).max(required_disk_gib);
     }
     Ok(())
 }
@@ -136,6 +219,10 @@ struct SourceSnapshotRow {
     idle_stop_seconds: Option<i32>,
     idle_suspend_seconds: Option<i32>,
     idle_hibernate_seconds: Option<i32>,
+    source_runtime_profile: Option<String>,
+    source_disk_gb: Option<i32>,
+    source_memory_mb: Option<i32>,
+    source_image: Option<String>,
 }
 
 /// The source's timeouts when it was captured, which a fork takes unless its
@@ -153,11 +240,19 @@ pub(crate) async fn admit_source_snapshot(
     user_id: &str,
     snapshot_id: &str,
     disk_gib: i32,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
 ) -> AppResult<SnapshotTimeouts> {
     let row: Option<SourceSnapshotRow> = sqlx::query_as(
-        "SELECT state, size_bytes, idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds FROM hosted_snapshots
-          WHERE id = $1 AND org_id = $2 AND created_by = $3
-          FOR SHARE",
+        "SELECT s.state, s.size_bytes, s.idle_stop_seconds, s.idle_suspend_seconds,
+                s.idle_hibernate_seconds,
+                e.runtime_profile AS source_runtime_profile,
+                e.disk_gb AS source_disk_gb,
+                e.memory_mb AS source_memory_mb,
+                NULLIF(BTRIM(COALESCE(e.project_spec->>'image', '')), '') AS source_image
+           FROM hosted_snapshots s
+           LEFT JOIN environments e ON e.id = s.source_environment_id
+          WHERE s.id = $1 AND s.org_id = $2 AND s.created_by = $3
+          FOR SHARE OF s",
     )
     .bind(snapshot_id)
     .bind(org_id)
@@ -170,6 +265,10 @@ pub(crate) async fn admit_source_snapshot(
         idle_stop_seconds,
         idle_suspend_seconds,
         idle_hibernate_seconds,
+        source_runtime_profile,
+        source_disk_gb,
+        source_memory_mb,
+        source_image,
     }) = row
     else {
         return Err(coded(
@@ -185,14 +284,20 @@ pub(crate) async fn admit_source_snapshot(
             "this snapshot is not ready",
         ));
     }
-    if size_bytes.unwrap_or(0) > i64::from(disk_gib) * (1 << 30) {
+    let required_disk_gib = effective_snapshot_disk_gib(
+        size_bytes,
+        source_runtime_profile.as_deref(),
+        source_disk_gb,
+        source_memory_mb,
+        source_image.as_deref(),
+        standard_runtime,
+    );
+    let requested_disk_gib = u64::try_from(disk_gib).unwrap_or(0);
+    if required_disk_gib > requested_disk_gib {
         return Err(crate::api::environments::coded_owned(
             StatusCode::BAD_REQUEST,
             "snapshot_disk_too_small",
-            format!(
-                "the disk must be at least as large as the snapshot, {} GiB",
-                snapshot_disk_gib(size_bytes.unwrap_or(0))
-            ),
+            format!("the disk must be at least as large as the snapshot, {required_disk_gib} GiB"),
         ));
     }
     sqlx::query("UPDATE hosted_snapshots SET last_used_at = now() WHERE id = $1")
@@ -204,4 +309,96 @@ pub(crate) async fn admit_source_snapshot(
         idle_suspend_seconds,
         idle_hibernate_seconds,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: i64 = 1 << 30;
+    const RUNTIME_IMAGE: &str = "registry.example.invalid/codewire/pod-runtime@sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    const DISK_IMAGE: &str = "registry.example.invalid/codewire/workspace-disk@sha256:0000000000000000000000000000000000000000000000000000000000000002";
+    const PUBLISHED_IMAGE: &str = "registry.example.invalid/codewire/disk-base@sha256:0000000000000000000000000000000000000000000000000000000000000003";
+    const HASH_64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SALT_32: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn standard_runtime_with_oci_pull() -> crate::sandbox::template::StandardRuntime {
+        crate::sandbox::template::StandardRuntime::parse(
+            RUNTIME_IMAGE,
+            &format!("{DISK_IMAGE} {HASH_64} {SALT_32} {PUBLISHED_IMAGE}"),
+        )
+        .unwrap()
+        .unwrap()
+        .with_arbitrary_images(true)
+    }
+
+    #[test]
+    fn effective_snapshot_disk_handles_new_and_pre_fix_standard_and_commodity_snapshots() {
+        let rt = standard_runtime_with_oci_pull();
+
+        // Post-#7157 standard snapshot: size_bytes already holds billed 60 GiB
+        // (works whether the source environment still exists or was deleted).
+        assert_eq!(
+            effective_snapshot_disk_gib(
+                Some(60 * GIB),
+                Some("standard"),
+                Some(60),
+                Some(4096),
+                Some(PUBLISHED_IMAGE),
+                Some(&rt),
+            ),
+            60
+        );
+        assert_eq!(
+            effective_snapshot_disk_gib(Some(60 * GIB), None, None, None, None, Some(&rt)),
+            60
+        );
+
+        // Pre-#7157 standard snapshot: size_bytes holds 65 GiB (60 + 5 GiB
+        // hibernate headroom) -> resolves to billed 60 GiB.
+        assert_eq!(
+            effective_snapshot_disk_gib(
+                Some(65 * GIB),
+                Some("standard"),
+                Some(60),
+                Some(4096),
+                Some(PUBLISHED_IMAGE),
+                Some(&rt),
+            ),
+            60
+        );
+
+        // Pre-#7157 oci-pull standard snapshot: size_bytes holds 87 GiB
+        // (60 + 5 hibernate + 22 oci-pull headroom) -> resolves to billed 60 GiB.
+        assert_eq!(
+            effective_snapshot_disk_gib(
+                Some(87 * GIB),
+                Some("standard"),
+                Some(60),
+                Some(4096),
+                Some("ubuntu:24.04"),
+                Some(&rt),
+            ),
+            60
+        );
+
+        // Commodity snapshot: PVC == disk_gb, so 65 GiB stays 65 GiB.
+        assert_eq!(
+            effective_snapshot_disk_gib(
+                Some(65 * GIB),
+                Some("commodity"),
+                Some(60),
+                Some(4096),
+                Some(PUBLISHED_IMAGE),
+                Some(&rt),
+            ),
+            65
+        );
+
+        // Non-aligned bytes still round up to whole GiB.
+        assert_eq!(
+            effective_snapshot_disk_gib(Some(140 * GIB + 1), None, None, None, None, Some(&rt)),
+            141
+        );
+    }
 }

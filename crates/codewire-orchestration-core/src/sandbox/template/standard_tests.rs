@@ -1057,3 +1057,57 @@ fn oci_pull_standard_template_renders_zero_image_volumes_and_unbilled_headroom()
     };
     assert!(bad_img.validate_standard_runtime().is_err());
 }
+
+#[test]
+fn snapshot_restore_min_gib_floors_pvc_without_inflating_billed_or_guest_disks() {
+    use super::standard::{docker_disk_mib, root_disk_mib, state_disk_mib};
+    // Source was a 60 GiB / 16 GiB RAM standard Sandbox (77 GiB PVC). Restoring
+    // into a 60 GiB / 4 GiB RAM Sandbox (computed 65 GiB PVC) must request a
+    // 77 GiB PVC to satisfy CSI `storage >= restoreSize`, while keeping billed
+    // `codewire.sh/disk-gib` and VM sparse disks sized for 60 GiB (#7157).
+    let base = TemplateOpts {
+        disk_gib: 60,
+        memory_mib: 4_096,
+        workspace_source_snapshot: Some("cw-snap-11111111-1111-4111-8111-111111111111".into()),
+        workspace_source_snapshot_min_gib: Some(77),
+        ..opts()
+    };
+    let rendered = render_sandbox_template(NAMESPACE, &base);
+    assert_eq!(
+        rendered.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+        Some(&json!("77Gi"))
+    );
+    assert_eq!(
+        rendered.pointer("/spec/podTemplate/metadata/annotations/codewire.sh~1disk-gib"),
+        Some(&json!("60"))
+    );
+    let vars = env(&rendered);
+    assert_eq!(
+        vars["CODEWIRE_VM_STATE_DISK_MIB"],
+        state_disk_mib(60).to_string()
+    );
+    assert_eq!(
+        vars["CODEWIRE_VM_ROOT_DISK_MIB"],
+        root_disk_mib(60).to_string()
+    );
+    assert_eq!(
+        vars["CODEWIRE_VM_DOCKER_DISK_MIB"],
+        docker_disk_mib(60).to_string()
+    );
+
+    // When the clone's own standard PVC (60 + 17 = 77 GiB for 16 GiB RAM) is
+    // already larger than the snapshot's restoreSize (65 GiB), the larger PVC
+    // stands so hibernate memory headroom is preserved.
+    let larger_ram = TemplateOpts {
+        disk_gib: 60,
+        memory_mib: 16_384,
+        workspace_source_snapshot: Some("cw-snap-11111111-1111-4111-8111-111111111111".into()),
+        workspace_source_snapshot_min_gib: Some(65),
+        ..opts()
+    };
+    let rendered_larger = render_sandbox_template(NAMESPACE, &larger_ram);
+    assert_eq!(
+        rendered_larger.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+        Some(&json!("77Gi"))
+    );
+}

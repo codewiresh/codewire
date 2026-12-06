@@ -14,6 +14,7 @@ pub(super) async fn resolve_create_defaults(
     org_id: &str,
     body: &mut CreateEnvironmentBody,
     isolation_tier: &str,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
 ) -> AppResult<Option<Preset>> {
     let disk_named = body.project_spec.resources.disk_gib.is_some();
     let preset: Option<Preset> = if body.preset_id.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -85,7 +86,7 @@ pub(super) async fn resolve_create_defaults(
     }
     apply_environment_resource_defaults(&mut body.project_spec, isolation_tier);
     if !disk_named {
-        fit_disk_to_source_snapshot(pool, org_id, &user.user_id, body).await?;
+        fit_disk_to_source_snapshot(pool, org_id, &user.user_id, body, standard_runtime).await?;
     }
     Ok(preset)
 }

@@ -82,11 +82,13 @@ pub(crate) use runtime_policy::{dind_image, docker_data_size_gib};
 pub use standard::validate_sizing as validate_standard_sizing;
 pub(crate) use standard::{
     KVM_DEVICE_RESOURCE, StandardSizing, apply_sizing_to_runtime_object, grow_disk_gib_annotation,
-    is_standard_oci_pull_object, is_standard_runtime_object, standard_pvc_gib_for_image_source,
-    vm_restore_generation, vm_state_existing,
+    is_standard_oci_pull_object, is_standard_runtime_object, vm_restore_generation,
+    vm_state_existing,
 };
 #[cfg(test)]
-pub(crate) use standard::{OCI_PULL_IMAGE_HEADROOM_GIB, standard_pvc_gib};
+pub(crate) use standard::{
+    OCI_PULL_IMAGE_HEADROOM_GIB, standard_pvc_gib, standard_pvc_gib_for_image_source,
+};
 pub use standard::{
     STANDARD_ARBITRARY_IMAGES_ENV, STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV,
     StandardRuntime, StandardWorkspaceDisk, default_workspace_image, is_valid_oci_pull_image_ref,
@@ -349,6 +351,10 @@ pub struct TemplateOpts {
     /// The `VolumeSnapshot` a new workspace PVC restores from. Only a create
     /// from a hosted snapshot has one; such a claim never comes from a pool.
     pub workspace_source_snapshot: Option<String>,
+    /// Minimum physical PVC storage (in GiB) required by the source
+    /// `VolumeSnapshot`'s `status.restoreSize` (#7157). Floors the PVC request
+    /// without inflating billed `disk_gib` or guest sparse disk budgets.
+    pub workspace_source_snapshot_min_gib: Option<i64>,
     pub network_policy_management: String,
     pub dind_enabled: bool,
     pub kata_agent_policy_enabled: bool,
@@ -485,6 +491,11 @@ impl fmt::Debug for TemplateOpts {
             .field("cpu_sharing", &self.cpu_sharing)
             .field("memory_mib", &self.memory_mib)
             .field("disk_gib", &self.disk_gib)
+            .field("workspace_source_snapshot", &self.workspace_source_snapshot)
+            .field(
+                "workspace_source_snapshot_min_gib",
+                &self.workspace_source_snapshot_min_gib,
+            )
             .field("workspace_storage_class", &self.workspace_storage_class)
             .field("network_policy_management", &self.network_policy_management)
             .field("dind_enabled", &self.dind_enabled)

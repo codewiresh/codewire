@@ -321,7 +321,55 @@ async fn db_the_kept_snapshot_is_taken_after_the_clearing_stops_under_the_captur
         .unwrap();
     assert!(runtime.snapshot_calls.lock().unwrap().is_empty());
 
+    // A `standard` source with 60 GiB billed disk and a 65 GiB PVC restoreSize
+    // records 60 GiB (never the +5 GiB unbilled hibernate headroom; #7157).
+    let std_env = format!("std-env-{suffix}");
+    let std_snap = format!("std-snap-{suffix}");
+    sqlx::query(
+        "INSERT INTO environments (id, org_id, created_by, name, type, state, desired_state,
+                                   project_spec, runtime_profile, disk_gb, memory_mb)
+         VALUES ($1, $2, $3, $1, 'sandbox', 'running', 'started',
+                 '{}'::jsonb, 'standard', 60, 4096)",
+    )
+    .bind(&std_env)
+    .bind(&org)
+    .bind(&user)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO hosted_snapshots
+           (id, org_id, created_by, source_environment_id, name, state)
+         VALUES ($1, $2, $3, $4, $1, 'capturing')",
+    )
+    .bind(&std_snap)
+    .bind(&org)
+    .bind(&user)
+    .bind(&std_env)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let std_runtime = FakeRuntimeDriver {
+        kept_size: Some("65Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    keep_cleared(&pool, &std_runtime, &placement, "class", &std_snap)
+        .await
+        .unwrap();
+    let (std_state, std_size): (String, Option<i64>) =
+        sqlx::query_as("SELECT state, size_bytes FROM hosted_snapshots WHERE id = $1")
+            .bind(&std_snap)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((std_state.as_str(), std_size), ("ready", Some(60 << 30)));
+
     sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
+        .bind(&org)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM environments WHERE org_id = $1")
         .bind(&org)
         .execute(&pool)
         .await
@@ -956,4 +1004,48 @@ async fn db_live_snapshot_preserves_already_paused_state_and_refuses_ineligible_
             .any(|call| call.starts_with("wake "))
     );
     cleanup_source(&pool, &seeded_old).await;
+}
+
+#[test]
+fn standard_snapshots_record_billed_disk_instead_of_pvc_headroom() {
+    const GIB: i64 = 1 << 30;
+    let standard_60 = SourceDiskSizingRow {
+        runtime_profile: "standard".to_owned(),
+        disk_gb: 60,
+    };
+    // 60 GiB standard Sandbox with 4 GiB RAM allocates a 65 GiB PVC (+5 GiB
+    // hibernate headroom); snapshot records billed 60 GiB (#7157).
+    assert_eq!(
+        snapshot_recorded_size_bytes(Some(&standard_60), Some(65 * GIB)),
+        Some(60 * GIB)
+    );
+    // oci-pull adds +22 GiB more headroom (87 GiB PVC); still records 60 GiB.
+    assert_eq!(
+        snapshot_recorded_size_bytes(Some(&standard_60), Some(87 * GIB)),
+        Some(60 * GIB)
+    );
+    // If the source somehow grew during clearing, never record more than the
+    // actual CSI restoreSize.
+    let standard_100 = SourceDiskSizingRow {
+        runtime_profile: "standard".to_owned(),
+        disk_gb: 100,
+    };
+    assert_eq!(
+        snapshot_recorded_size_bytes(Some(&standard_100), Some(65 * GIB)),
+        Some(65 * GIB)
+    );
+    // Commodity snapshots have no unbilled PVC headroom and keep restoreSize.
+    let commodity_60 = SourceDiskSizingRow {
+        runtime_profile: "commodity".to_owned(),
+        disk_gb: 60,
+    };
+    assert_eq!(
+        snapshot_recorded_size_bytes(Some(&commodity_60), Some(65 * GIB)),
+        Some(65 * GIB)
+    );
+    // Absent source falls back to CSI restoreSize.
+    assert_eq!(
+        snapshot_recorded_size_bytes(None, Some(65 * GIB)),
+        Some(65 * GIB)
+    );
 }

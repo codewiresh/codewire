@@ -673,6 +673,25 @@ pub fn workspace_pvc_target_gib_for_image_source(
     }
 }
 
+/// Physical PVC storage request (in GiB) for a rendered workspace template:
+/// `standard` reserves unbilled hibernate and `oci-pull` headroom on top of
+/// billed `disk_gib`, and any snapshot restore respects the source
+/// `VolumeSnapshot`'s `status.restoreSize` floor without inflating billed
+/// `disk_gib` or guest sparse disk budgets (#7157).
+pub(super) fn workspace_claim_gib(opts: &TemplateOpts, runtime_profile: &str) -> i64 {
+    let base = if runtime_profile == super::RUNTIME_PROFILE_STANDARD {
+        let oci_pull = opts
+            .standard_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.uses_oci_pull(&opts.image));
+        standard_pvc_gib_for_image_source(opts.disk_gib, opts.memory_mib, oci_pull)
+    } else {
+        opts.disk_gib
+    };
+    opts.workspace_source_snapshot_min_gib
+        .map_or(base, |min_gib| base.max(min_gib))
+}
+
 /// Usable volume space in MiB on a `disk_gib` volume after ext4's non-root
 /// block reserve and fixed filesystem metadata margin.
 pub(super) fn usable_volume_mib(disk_gib: i64) -> i64 {

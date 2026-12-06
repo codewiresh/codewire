@@ -687,6 +687,7 @@ impl KubernetesRenderConfig {
             memory_mib: shape.memory_mib,
             disk_gib: shape.disk_gib,
             workspace_source_snapshot: None,
+            workspace_source_snapshot_min_gib: None,
             workspace_storage_class: if confidential {
                 self.confidential_workspace_storage_class.clone()
             } else {

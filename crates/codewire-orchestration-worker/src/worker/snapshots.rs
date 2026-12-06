@@ -623,6 +623,35 @@ pub async fn keep_and_finish(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
     keep_cleared(&ctx.pool, runtime, &placement, class, snapshot_id).await
 }
 
+/// The source environment sizing read when a snapshot completes, so a
+/// `standard` snapshot records its billed workspace disk rather than its
+/// unbilled PVC hibernate / `oci-pull` headroom (#7157).
+#[derive(sqlx::FromRow)]
+struct SourceDiskSizingRow {
+    runtime_profile: String,
+    disk_gb: i32,
+}
+
+/// The logical size recorded in `hosted_snapshots.size_bytes` when a capture
+/// finishes (#7157). `standard` volumes add unbilled hibernate and `oci-pull`
+/// PVC headroom that never sizes guest sparse disks or billing; recording the
+/// billed `disk_gb` (clamped to `restore_bytes` if the source grew during
+/// clearing) keeps matching-disk restores working without inflating each
+/// generation. Non-`standard` profiles keep the CSI `restoreSize`.
+fn snapshot_recorded_size_bytes(
+    source: Option<&SourceDiskSizingRow>,
+    restore_bytes: Option<i64>,
+) -> Option<i64> {
+    if let Some(source) = source
+        && source.runtime_profile == RUNTIME_PROFILE_STANDARD
+        && source.disk_gb > 0
+        && let Some(billed_bytes) = i64::from(source.disk_gb).checked_mul(1 << 30)
+    {
+        return Some(restore_bytes.map_or(billed_bytes, |restore| restore.min(billed_bytes)));
+    }
+    restore_bytes
+}
+
 /// [`keep_and_finish`] over its parts, so a test can drive it with a fake.
 async fn keep_cleared(
     pool: &PgPool,
@@ -631,9 +660,9 @@ async fn keep_cleared(
     class: &str,
     snapshot_id: &str,
 ) -> anyhow::Result<()> {
-    if capturing_source(pool, snapshot_id).await?.is_none() {
+    let Some(source_environment_id) = capturing_source(pool, snapshot_id).await? else {
         return Ok(());
-    }
+    };
     runtime
         .stop_clearing(placement, snapshot_id, OBJECT_TIMEOUT)
         .await?;
@@ -653,13 +682,20 @@ async fn keep_cleared(
     runtime
         .delete_capture(placement, snapshot_id, KeptSnapshot::Retain, OBJECT_TIMEOUT)
         .await?;
+    let source_sizing: Option<SourceDiskSizingRow> =
+        sqlx::query_as("SELECT runtime_profile, disk_gb FROM environments WHERE id = $1")
+            .bind(&source_environment_id)
+            .fetch_optional(pool)
+            .await?;
+    let size_bytes =
+        snapshot_recorded_size_bytes(source_sizing.as_ref(), quantity_bytes(&restore_size));
     sqlx::query(
         "UPDATE hosted_snapshots
             SET state = 'ready', size_bytes = $2, updated_at = now()
           WHERE id = $1 AND state = 'capturing'",
     )
     .bind(snapshot_id)
-    .bind(quantity_bytes(&restore_size))
+    .bind(size_bytes)
     .execute(pool)
     .await?;
     Ok(())

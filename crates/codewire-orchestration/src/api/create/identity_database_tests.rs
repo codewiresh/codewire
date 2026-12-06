@@ -80,6 +80,7 @@ async fn fork(db: &TestDatabase, actor: &str, snapshot_id: &str, name: &str) -> 
                 systemd_workspace: false,
                 profile: "commodity".into(),
             },
+            standard_runtime: None,
         },
     );
     let environment = tokio::time::timeout(std::time::Duration::from_secs(60), create)

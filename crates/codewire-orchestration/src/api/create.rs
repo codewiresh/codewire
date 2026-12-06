@@ -751,6 +751,7 @@ struct InsertEnvironmentParams<'a> {
     /// The organization's limits, read before the transaction; usage is
     /// counted inside it.
     quota: OrgQuota,
+    standard_runtime: Option<&'a crate::sandbox::template::StandardRuntime>,
 }
 
 impl InsertEnvironmentParams<'_> {
@@ -903,6 +904,7 @@ async fn insert_environment(
                 &p.user.user_id,
                 snapshot_id,
                 p.disk_gb,
+                p.standard_runtime,
             )
             .await?
         }
@@ -1325,8 +1327,15 @@ pub(crate) async fn create_environment_core(
             let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
             let pool = &state.pool;
             let result: AppResult<Environment> = async {
-                let preset =
-                    resolve_create_defaults(pool, user, org_id, &mut body, isolation_tier).await?;
+                let preset = resolve_create_defaults(
+                    pool,
+                    user,
+                    org_id,
+                    &mut body,
+                    isolation_tier,
+                    state.sandbox_cfg.standard_runtime.as_ref(),
+                )
+                .await?;
                 if !had_image {
                     if !body.project_spec.image.is_empty() || body.source_snapshot_id.is_some() {
                         runtime =
@@ -1385,6 +1394,7 @@ pub(crate) async fn create_environment_core(
                         body: &body,
                         runtime,
                         quota,
+                        standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
                     },
                 )
                 .await?;
@@ -2289,7 +2299,7 @@ credentials: {profile: user/work}
             ..Default::default()
         };
 
-        let resolved = resolve_create_defaults(&pool, &user, &org_id, &mut body, "standard")
+        let resolved = resolve_create_defaults(&pool, &user, &org_id, &mut body, "standard", None)
             .await
             .unwrap();
         assert!(resolved.is_none());
@@ -2315,6 +2325,7 @@ credentials: {profile: user/work}
                     profile: "commodity".into(),
                 },
                 quota,
+                standard_runtime: None,
             },
         )
         .await
@@ -2482,10 +2493,16 @@ credentials: {profile: user/work}
             project_spec: codewire_project::ProjectSpec::default(),
             ..Default::default()
         };
-        let select_err =
-            resolve_create_defaults(&pool, &user, &org_id, &mut create_with_auto_id, "standard")
-                .await
-                .expect_err("historical auto-saved presets must not be selectable for new creates");
+        let select_err = resolve_create_defaults(
+            &pool,
+            &user,
+            &org_id,
+            &mut create_with_auto_id,
+            "standard",
+            None,
+        )
+        .await
+        .expect_err("historical auto-saved presets must not be selectable for new creates");
 
         sqlx::query("DELETE FROM environments WHERE id = $1")
             .bind(&env_id)
@@ -3150,6 +3167,7 @@ credentials: {profile: user/work}
                         profile: "commodity".into(),
                     },
                     quota,
+                    standard_runtime: None,
                 },
             )
             .await

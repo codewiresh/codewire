@@ -148,3 +148,98 @@ async fn db_a_restore_without_a_disk_gets_the_snapshots_size() -> anyhow::Result
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_standard_snapshot_restores_at_billed_disk_without_pvc_inflation() -> anyhow::Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.organization("disk-org").await?;
+        db.user("disk-alice").await?;
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) \
+             VALUES ($1, 'disk-org', 'disk-alice', 'member')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) VALUES \
+             ('disk-default', 'disk-org', 'Default', 'ready', \
+              '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb), \
+             ('disk-50', 'disk-org', 'Fifty', 'ready', \
+              '{\"schema_version\":1,\"working_directory\":\"/workspace\",\
+                \"resources\":{\"disk_gib\":50}}'::jsonb)",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        // #7157: a `standard` source with 60 GiB billed disk and 4 GiB RAM
+        // allocates a 65 GiB PVC (+5 GiB hibernate headroom). Both a post-fix
+        // snapshot (60 GiB) and a pre-fix snapshot whose size_bytes holds the
+        // inflated 65 GiB PVC restoreSize accept --disk 60, do not inflate
+        // omitted --disk, and still refuse genuinely smaller --disk 59.
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, name, type, state, desired_state, \
+             project_spec, runtime_profile, disk_gb, memory_mb) VALUES \
+             ('std-src-60', 'disk-org', 'disk-alice', 'std-src-60', 'sandbox', 'running', 'started', \
+              '{}'::jsonb, 'standard', 60, 4096), \
+             ('std-src-140', 'disk-org', 'disk-alice', 'std-src-140', 'sandbox', 'running', 'started', \
+              '{}'::jsonb, 'standard', 140, 4096)",
+        )
+        .execute(&db.pool)
+        .await?;
+        for (id, source_id, size_bytes) in [
+            ("snap-std-60-billed", "std-src-60", 60 * GIB),
+            ("snap-std-60-legacy-pvc", "std-src-60", 65 * GIB),
+            ("snap-std-140-legacy-pvc", "std-src-140", 145 * GIB),
+        ] {
+            sqlx::query(
+                "INSERT INTO hosted_snapshots (id, org_id, created_by, source_environment_id, \
+                 name, state, size_bytes) VALUES ($1, 'disk-org', 'disk-alice', $2, $1, 'ready', $3)",
+            )
+            .bind(id)
+            .bind(source_id)
+            .bind(size_bytes)
+            .execute(&db.pool)
+            .await?;
+        }
+
+        let mut state = crate::api::test_state::offline(db.pool.clone()).await;
+        state.sandbox_cfg.volume_snapshot_class = "snapshots".to_owned();
+
+        for (snap_id, prefix) in [
+            ("snap-std-60-billed", "std60-billed"),
+            ("snap-std-60-legacy-pvc", "std60-legacy"),
+        ] {
+            anyhow::ensure!(
+                fork(&state, "disk-default", snap_id, &format!("{prefix}-exact"), Some(60)).await?
+                    == 60
+            );
+            anyhow::ensure!(
+                fork(&state, "disk-50", snap_id, &format!("{prefix}-omitted"), None).await? == 60
+            );
+            let small = fork(&state, "disk-default", snap_id, &format!("{prefix}-small"), Some(59))
+                .await
+                .expect_err("a disk smaller than the standard snapshot's billed disk is refused");
+            anyhow::ensure!(
+                matches!(&small, AppError::Coded { code, .. } if *code == "snapshot_disk_too_small"),
+                "unexpected refusal: {small:?}"
+            );
+            anyhow::ensure!(
+                small
+                    .to_string()
+                    .contains("the disk must be at least as large as the snapshot, 60 GiB"),
+                "unexpected refusal: {small}"
+            );
+        }
+        anyhow::ensure!(
+            fork(&state, "disk-default", "snap-std-140-legacy-pvc", "std140-omitted", None).await?
+                == 140
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

@@ -68,6 +68,32 @@ fn volume_snapshot_progress(object: &DynamicObject) -> VolumeSnapshotProgress {
     }
 }
 
+fn restore_size_gib_from_progress(
+    name: &str,
+    progress: &VolumeSnapshotProgress,
+) -> anyhow::Result<i64> {
+    match progress {
+        VolumeSnapshotProgress::Ready { restore_size } => {
+            let bytes =
+                crate::sandbox::snapshots::quantity_bytes(restore_size).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "VolumeSnapshot {name} has unreadable restoreSize {restore_size:?}"
+                    )
+                })?;
+            let gib = u64::try_from(bytes).unwrap_or(0).div_ceil(1 << 30);
+            i64::try_from(gib).map_err(|_| {
+                anyhow::anyhow!("VolumeSnapshot {name} restoreSize {restore_size:?} overflows GiB")
+            })
+        }
+        VolumeSnapshotProgress::Pending => {
+            anyhow::bail!("VolumeSnapshot {name} is not ready")
+        }
+        VolumeSnapshotProgress::Failed => {
+            anyhow::bail!("VolumeSnapshot {name} failed")
+        }
+    }
+}
+
 fn clearing_progress(pod: &Pod) -> ClearingProgress {
     match pod
         .status
@@ -154,6 +180,34 @@ impl SandboxClient {
             .await
             .map_err(|error| anyhow::anyhow!("get VolumeSnapshot {name}: {error}"))?;
         Ok(volume_snapshot_progress(&object))
+    }
+
+    /// Read a ready `VolumeSnapshot`'s `status.restoreSize` rounded up to whole
+    /// GiB, which is the CSI lower bound on any PVC restored from it (#7157).
+    pub async fn snapshot_restore_gib(&self, name: &str) -> anyhow::Result<i64> {
+        let progress = self.volume_snapshot_progress(name).await?;
+        restore_size_gib_from_progress(name, &progress)
+    }
+
+    /// When `opts` restores from a `VolumeSnapshot`, record its CSI
+    /// `status.restoreSize` floor on `opts.workspace_source_snapshot_min_gib`
+    /// so the rendered PVC never falls below `restoreSize` (#7157).
+    pub async fn resolve_source_snapshot_restore_floor(
+        &self,
+        opts: &mut TemplateOpts,
+    ) -> anyhow::Result<()> {
+        let Some(snapshot) = opts.workspace_source_snapshot.as_deref() else {
+            return Ok(());
+        };
+        opts.workspace_source_snapshot_min_gib = Some(self.snapshot_restore_gib(snapshot).await?);
+        Ok(())
+    }
+
+    /// Resolve any source `VolumeSnapshot` `restoreSize` floor onto `opts` and
+    /// ensure its per-environment `SandboxTemplate` exists (#7157).
+    pub async fn ensure_cold_claim_template(&self, opts: &mut TemplateOpts) -> anyhow::Result<()> {
+        self.resolve_source_snapshot_restore_floor(opts).await?;
+        self.ensure_sandbox_template(opts).await
     }
 
     /// Wait until the VolumeSnapshot `name` is ready, and return its size. An
@@ -637,6 +691,45 @@ mod tests {
             ClearingProgress::Succeeded {
                 report: Some("cleared logins=1 trees=0".into())
             }
+        );
+    }
+
+    #[test]
+    fn restore_size_gib_rounds_up_ready_quantities_and_refuses_unready_snapshots() {
+        assert_eq!(
+            restore_size_gib_from_progress(
+                "cw-snap-1",
+                &VolumeSnapshotProgress::Ready {
+                    restore_size: "65Gi".into()
+                }
+            )
+            .unwrap(),
+            65
+        );
+        assert_eq!(
+            restore_size_gib_from_progress(
+                "cw-snap-1",
+                &VolumeSnapshotProgress::Ready {
+                    restore_size: (65_i64 * (1 << 30) + 1).to_string()
+                }
+            )
+            .unwrap(),
+            66
+        );
+        assert!(
+            restore_size_gib_from_progress(
+                "cw-snap-1",
+                &VolumeSnapshotProgress::Ready {
+                    restore_size: "65G".into()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            restore_size_gib_from_progress("cw-snap-1", &VolumeSnapshotProgress::Pending).is_err()
+        );
+        assert!(
+            restore_size_gib_from_progress("cw-snap-1", &VolumeSnapshotProgress::Failed).is_err()
         );
     }
 }

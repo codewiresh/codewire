@@ -402,15 +402,7 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
         } else {
             "ReadWriteOnce"
         };
-        let claim_gib = if runtime_spec.profile == super::RUNTIME_PROFILE_STANDARD {
-            let oci_pull = opts
-                .standard_runtime
-                .as_ref()
-                .is_some_and(|runtime| runtime.uses_oci_pull(&opts.image));
-            super::standard_pvc_gib_for_image_source(opts.disk_gib, opts.memory_mib, oci_pull)
-        } else {
-            opts.disk_gib
-        };
+        let claim_gib = super::standard::workspace_claim_gib(opts, &runtime_spec.profile);
         let mut claim_spec = json!({
             "accessModes": [access_mode],
             "storageClassName": storage_class,

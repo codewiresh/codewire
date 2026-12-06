@@ -380,29 +380,29 @@ impl RuntimeClaims for KubernetesDriver {
         claim: &ClaimOpts,
         authorized: Option<&[u8; 32]>,
     ) -> anyhow::Result<()> {
-        let rendering = &self.render(intent)?;
+        let mut rendering = self.render(intent)?;
         anyhow::ensure!(
             claim.template_ref == rendering.name,
             "claim template does not match environment-scoped daemon template"
         );
-        check_authorized(rendering, authorized)?;
+        check_authorized(&rendering, authorized)?;
         let client = self.sandbox_client(placement);
-        let template = rendering.name.as_str();
+        let template = rendering.name.clone();
         let shadow_pool = if claim.warm_pool_ref.is_empty() {
-            shadow_warm_pool_name(template)
+            shadow_warm_pool_name(&template)
         } else {
             claim.warm_pool_ref.clone()
         };
         client
-            .ensure_sandbox_template(rendering)
+            .ensure_cold_claim_template(&mut rendering)
             .await
             .context("template")?;
         if let Err(error) = client
-            .ensure_shadow_pool(&shadow_pool, template, &rendering.environment_id)
+            .ensure_shadow_pool(&shadow_pool, &template, &rendering.environment_id)
             .await
         {
             // The pool's error is the one that counts.
-            let _ = client.delete_sandbox_template(template).await;
+            let _ = client.delete_sandbox_template(&template).await;
             return Err(error.context("shadow pool"));
         }
         Ok(())
@@ -3300,6 +3300,15 @@ mod tests {
                         .push((method.clone(), path.clone(), body.clone()));
                 }
                 let (status, body) = match method.as_str() {
+                    "GET" if path.ends_with("/volumesnapshots/cw-snap-snap-77gi") => (
+                        StatusCode::OK,
+                        json!({
+                            "apiVersion": "snapshot.storage.k8s.io/v1",
+                            "kind": "VolumeSnapshot",
+                            "metadata": { "name": "cw-snap-snap-77gi", "namespace": "dev-sandboxes" },
+                            "status": { "readyToUse": true, "restoreSize": "77Gi" },
+                        }),
+                    ),
                     "POST" if pools_fail && path.ends_with("/sandboxwarmpools") => (
                         StatusCode::FORBIDDEN,
                         json!({"apiVersion": "v1", "kind": "Status",
@@ -3456,6 +3465,33 @@ mod tests {
                 "POST dev-sandboxes/sandboxwarmpools",
                 "DELETE dev-sandboxes/sandboxtemplates/workspace-env-1",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cold_claim_from_a_snapshot_floors_pvc_storage_to_restore_size() {
+        let placement = Placement::new("dev-sandboxes");
+        let mut rendering = cold_intent();
+        rendering.shape.disk_gib = 60;
+        rendering.identity.source_snapshot_id = Some("snap-77gi".into());
+        let (driver, writes) = driver_over_claimable_cluster(false);
+        driver
+            .prepare_cold_claim(&placement, &rendering, &cold_claim_opts(), None)
+            .await
+            .unwrap();
+        let writes = writes.lock().unwrap();
+        let template_body: serde_json::Value = serde_json::from_str(&writes[0].2).unwrap();
+        assert_eq!(
+            template_body.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
+            Some(&json!("77Gi"))
+        );
+        assert_eq!(
+            template_body.pointer("/spec/volumeClaimTemplates/0/spec/dataSource/name"),
+            Some(&json!("cw-snap-snap-77gi"))
+        );
+        assert_eq!(
+            template_body.pointer("/spec/podTemplate/metadata/annotations/codewire.sh~1disk-gib"),
+            Some(&json!("60"))
         );
     }
 
