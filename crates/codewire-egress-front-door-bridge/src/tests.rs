@@ -1815,6 +1815,11 @@ async fn the_brokers_refusals_are_reported_and_a_providers_answers_are_not() {
             Some(RefusalCode::SecretBindingChanged),
         ),
         (403, "secret_deleted", Some(RefusalCode::SecretDeleted)),
+        (
+            403,
+            "credential_not_bound_to_host",
+            Some(RefusalCode::CredentialNotBoundToHost),
+        ),
         (200, "placeholder_outside_binding", None),
         (400, "secret_not_bound_to_host", None),
     ];

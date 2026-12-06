@@ -112,7 +112,7 @@ const GIT_SERVICES: [&str; 2] = ["git-upload-pack", "git-receive-pack"];
 /// whole query is `service=` and one of [`GIT_SERVICES`], or
 /// `POST <repository>/<service>` with no query. Any other method, path
 /// suffix or query is not Git's.
-fn git_smart_http(method: &Method, path: &str, query: Option<&str>) -> bool {
+pub(crate) fn git_smart_http(method: &Method, path: &str, query: Option<&str>) -> bool {
     let under_repository = |suffix: &str| {
         path.strip_suffix(suffix)
             .is_some_and(|repository| repository.len() > 1)

@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
+mod bound_credentials;
+pub use bound_credentials::{BoundCredentialEnvEntry, BoundCredentialGitEntry};
+
 use crate::CredentialAuthKind;
 use crate::CredentialPlaceholder;
 

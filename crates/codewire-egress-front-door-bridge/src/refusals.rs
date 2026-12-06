@@ -35,11 +35,12 @@ const BROKER_ANSWERED: [Refusal; 5] = [
 /// Bound-secret refusals the credential broker answers itself as 403
 /// responses with `Codewire-Refusal`, reported to the local refusal log
 /// under the route's bound host name (#4003).
-const BROKER_ANSWERED_BOUND_SECRET: [RefusalCode; 4] = [
+const BROKER_ANSWERED_BOUND_SECRET: [RefusalCode; 5] = [
     RefusalCode::PlaceholderOutsideBinding,
     RefusalCode::SecretNotBoundToHost,
     RefusalCode::SecretBindingChanged,
     RefusalCode::SecretDeleted,
+    RefusalCode::CredentialNotBoundToHost,
 ];
 
 /// The refusal `response` answers, if it is one: one the bridge or the

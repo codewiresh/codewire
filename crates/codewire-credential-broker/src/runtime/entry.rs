@@ -191,6 +191,28 @@ where
         if request.routed.is_some() && request.slot.as_str() != "codex" {
             return Err(BrokerRequestError::InvalidRequest);
         }
+        // A generic host-bound credential placeholder replayed on any built-in
+        // provider host fails closed with `credential_not_bound_to_host`
+        // (#5043; docs/dev/SECRETS-AND-CREDENTIALS.md).
+        let bound_grants = self
+            .leases
+            .bound_credentials()
+            .map_err(|_| BrokerRequestError::AuthorityUnavailable)?;
+        if !bound_grants.is_empty()
+            && let Some(host) = request.intercepted_host
+        {
+            let target_host = request
+                .routed
+                .as_ref()
+                .map_or(host.as_str(), |dial| dial.host.as_str());
+            if let Some(refusal) = self.check_bound_credential_replay_on_provider_host(
+                &request,
+                target_host,
+                bound_grants,
+            ) {
+                return Ok(refusal);
+            }
+        }
         match (request.slot.as_str(), request.intercepted_host) {
             ("github", Some(host @ (RouteHost::GitHub | RouteHost::GitHubApi))) => {
                 self.execute_github_intercepted(host, request, body).await

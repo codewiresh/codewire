@@ -30,11 +30,12 @@ pub enum RefusalCode {
     SecretNotBoundToHost,
     SecretBindingChanged,
     SecretDeleted,
+    CredentialNotBoundToHost,
 }
 
 impl RefusalCode {
     /// Every code, in a fixed order a wire may index: a new one goes last.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::CredentialRevoked,
         Self::CredentialExpired,
         Self::CredentialNeedsReconnect,
@@ -60,6 +61,7 @@ impl RefusalCode {
         Self::SecretNotBoundToHost,
         Self::SecretBindingChanged,
         Self::SecretDeleted,
+        Self::CredentialNotBoundToHost,
     ];
 
     /// The `Codewire-Refusal` value.
@@ -89,6 +91,7 @@ impl RefusalCode {
             Self::SecretNotBoundToHost => "secret_not_bound_to_host",
             Self::SecretBindingChanged => "secret_binding_changed",
             Self::SecretDeleted => "secret_deleted",
+            Self::CredentialNotBoundToHost => "credential_not_bound_to_host",
         }
     }
 
@@ -119,6 +122,7 @@ impl RefusalCode {
             Self::SecretNotBoundToHost => "secret not bound to this host",
             Self::SecretBindingChanged => "secret binding changed",
             Self::SecretDeleted => "secret deleted",
+            Self::CredentialNotBoundToHost => "credential not bound to this host",
         }
     }
 

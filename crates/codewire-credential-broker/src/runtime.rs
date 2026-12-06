@@ -75,6 +75,7 @@ mod antigravity_route;
 #[cfg(test)]
 mod antigravity_tests;
 mod antigravity_token;
+mod bound_credential;
 mod bound_secret;
 mod claude_login;
 mod claude_token;

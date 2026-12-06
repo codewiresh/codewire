@@ -8,8 +8,10 @@
 
 use std::borrow::Cow;
 
+mod bound_credential;
 mod bound_secret;
 mod code;
+pub use bound_credential::BoundCredentialRefusal;
 pub use bound_secret::{BoundSecretRefusal, OutsideBinding};
 pub use code::RefusalCode;
 

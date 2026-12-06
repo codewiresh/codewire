@@ -7,6 +7,7 @@
 //! and the derived grants consumed by a placement credential broker.
 
 mod binding;
+mod bound_credential;
 mod catalog;
 mod credential_name;
 mod credential_types;
@@ -32,6 +33,11 @@ pub use binding::{
     MAX_PLACEHOLDER_PREFIX_LENGTH, PlaceholderPrefix, Presentation, ReservedHosts, Scheme,
     StoredBinding, StoredPresentation, change_moves_generation, change_needs_value,
     is_provider_host,
+};
+pub use bound_credential::{
+    BoundCredentialBinding, BoundCredentialBindingError, BoundCredentialEnvVar,
+    BoundCredentialPlaceholder, BoundHostConflict, BoundHostTable, MAX_BOUND_ENV_VAR_LENGTH,
+    StoredBoundCredentialBinding,
 };
 pub use catalog::{
     ANTIGRAVITY_LOGIN_OPERATION, ANTIGRAVITY_LOGIN_ROUTE, CLAUDE_LOGIN_OPERATION,
@@ -87,21 +93,21 @@ pub use platform_boot_record::{PlatformBootBinding, PlatformBootRecord, Platform
 pub use presets::{BINDING_PRESETS, BindingPreset, binding_preset, nearest_binding_preset};
 pub use projected_placeholders::{PROJECTED_PLACEHOLDER_SLOTS, ProjectedPlaceholders};
 pub use projection::{
-    CODEX_CONFIG_FILE_NAME, CODEX_MANAGED_CONFIG_HEADER, CODEX_NATIVE_HOME, CODEX_PLATFORM_HOME,
-    CODEX_PLATFORM_TOKEN_FILE, CodexProviderProjection, GH_CONFIG_FILE_NAME, GH_NATIVE_CONFIG_DIR,
-    GH_PLATFORM_CONFIG_DIR, GH_TOKEN_PLACEHOLDER, GITHUB_GIT_URL, GITHUB_HTTPS_URL, GITHUB_SCP_URL,
-    GITHUB_SSH_KNOWN_HOSTS, GITHUB_SSH_URL, GhConfigProjection, Interception,
-    MANAGED_ANTHROPIC_API_PREFIX, MANAGED_ANTHROPIC_OAUTH_PREFIX, MANAGED_CREDENTIAL_CLIENTS_ENV,
-    MANAGED_GITHUB_GIT_PREFIX, MANAGED_HTTP_NATIVE_SOCKET, MANAGED_HTTP_PLATFORM_SOCKET,
-    MANAGED_HTTP_PORT, MANAGED_NO_PROXY, MANAGED_OPENAI_API_PREFIX, ManagedAgent,
-    ManagedCredentialClient, ManagedCredentialClientPlacement, ManagedCredentialClientProjection,
-    ManagedCredentialClients, NO_PROXY_NAMES, OPENAI_API_KEY_STAND_IN, ProjectionError,
-    SSH_NATIVE_AUTH_SOCK, SSH_PLATFORM_AUTH_SOCK, WorkspaceBindingClients,
-    github_known_hosts_additions,
+    BoundCredentialEnvEntry, BoundCredentialGitEntry, CODEX_CONFIG_FILE_NAME,
+    CODEX_MANAGED_CONFIG_HEADER, CODEX_NATIVE_HOME, CODEX_PLATFORM_HOME, CODEX_PLATFORM_TOKEN_FILE,
+    CodexProviderProjection, GH_CONFIG_FILE_NAME, GH_NATIVE_CONFIG_DIR, GH_PLATFORM_CONFIG_DIR,
+    GH_TOKEN_PLACEHOLDER, GITHUB_GIT_URL, GITHUB_HTTPS_URL, GITHUB_SCP_URL, GITHUB_SSH_KNOWN_HOSTS,
+    GITHUB_SSH_URL, GhConfigProjection, Interception, MANAGED_ANTHROPIC_API_PREFIX,
+    MANAGED_ANTHROPIC_OAUTH_PREFIX, MANAGED_CREDENTIAL_CLIENTS_ENV, MANAGED_GITHUB_GIT_PREFIX,
+    MANAGED_HTTP_NATIVE_SOCKET, MANAGED_HTTP_PLATFORM_SOCKET, MANAGED_HTTP_PORT, MANAGED_NO_PROXY,
+    MANAGED_OPENAI_API_PREFIX, ManagedAgent, ManagedCredentialClient,
+    ManagedCredentialClientPlacement, ManagedCredentialClientProjection, ManagedCredentialClients,
+    NO_PROXY_NAMES, OPENAI_API_KEY_STAND_IN, ProjectionError, SSH_NATIVE_AUTH_SOCK,
+    SSH_PLATFORM_AUTH_SOCK, WorkspaceBindingClients, github_known_hosts_additions,
 };
 pub use refusal::{
-    BoundSecretRefusal, OutsideBinding, REFUSAL_HEADER, Refusal, RefusalCode, RefusalProvider,
-    Unforwarded, UpstreamFailure,
+    BoundCredentialRefusal, BoundSecretRefusal, OutsideBinding, REFUSAL_HEADER, Refusal,
+    RefusalCode, RefusalProvider, Unforwarded, UpstreamFailure,
 };
 pub use registry::{
     BoundCredentialSlot, DEFAULT_REGISTRY_TOKEN_TTL_SECONDS, DOCKER_CREDENTIAL_HELPER_NAME,

@@ -64,9 +64,11 @@ where
     P: BrokerLeaseProvider + 'static,
     U: BrokerUpstreamTransport + 'static,
 {
-    /// Dispatch a front-door request on the shared bound-host route to either
-    /// the host-bound registry credential swap or the host-bound application
-    /// secret swap, enforcing zero host or placeholder overlap between them.
+    /// Dispatch a front-door request on the shared bound-host route to the
+    /// host-bound registry credential swap (#5967), the generic host-bound
+    /// credential swap (#5043), or the host-bound application secret swap
+    /// (#4003), enforcing zero host or placeholder overlap across the three
+    /// families.
     pub(super) async fn execute_bound_or_registry(
         &self,
         dial: BoundDial,
@@ -77,33 +79,69 @@ where
             .leases
             .registry_credentials()
             .map_err(|_| BrokerRequestError::AuthorityUnavailable)?;
-        if registry_grants.is_empty() {
+        let bound_grants = self
+            .leases
+            .bound_credentials()
+            .map_err(|_| BrokerRequestError::AuthorityUnavailable)?;
+        if registry_grants.is_empty() && bound_grants.is_empty() {
             return self.execute_bound_secret(dial, request).await;
         }
         let secret_grants = self
             .leases
             .bound_secrets()
             .map_err(|_| BrokerRequestError::AuthorityUnavailable)?;
+
         let registry_names_host = registry_grants
             .iter()
             .any(|grant| grant.binding.names_any_host(&dial.host));
+        let bound_names_host = bound_grants
+            .iter()
+            .any(|grant| grant.binding.names(&dial.host));
         let secret_names_host = secret_grants
             .iter()
             .any(|grant| grant.record.names(&dial.host));
-        if registry_names_host && secret_names_host {
+        let host_families = usize::from(registry_names_host)
+            + usize::from(bound_names_host)
+            + usize::from(secret_names_host);
+        if host_families > 1 {
             return Ok(credential_conflict_response());
         }
+
         let carries_registry = request_carries_registry_placeholder(
             &request,
             registry_grants,
             &session.registry_tokens,
         );
+        let carries_bound = super::bound_credential::request_carries_bound_credential_placeholder(
+            &request,
+            bound_grants,
+        );
         let carries_secret = request_carries_any_secret_placeholder(&request, secret_grants);
-        if carries_registry && carries_secret {
+        let carried_families = usize::from(carries_registry)
+            + usize::from(carries_bound)
+            + usize::from(carries_secret);
+        if carried_families > 1 {
             return Ok(credential_conflict_response());
         }
-        if registry_names_host || carries_registry {
+
+        // Dispatch by carried placeholder family first so a cross-family
+        // placeholder replayed on another family's host reaches its own
+        // handler and fails closed (`credential_not_bound_to_host` /
+        // `secret_not_bound_to_host`) rather than looking uncarried. Fall back
+        // to host ownership only when no family's placeholder is carried.
+        if carries_registry {
             self.execute_registry_credential(dial, request, session, registry_grants)
+                .await
+        } else if carries_bound {
+            self.execute_bound_credential(dial, request, bound_grants)
+                .await
+        } else if carries_secret {
+            self.execute_bound_secret(dial, request).await
+        } else if registry_names_host {
+            self.execute_registry_credential(dial, request, session, registry_grants)
+                .await
+        } else if bound_names_host {
+            self.execute_bound_credential(dial, request, bound_grants)
                 .await
         } else {
             self.execute_bound_secret(dial, request).await
@@ -844,23 +882,19 @@ fn request_carries_any_secret_placeholder(
     request: &ValidatedGuestRequest,
     grants: &[crate::bound_secret::EpochBoundSecret],
 ) -> bool {
-    let scanned_body = &request.body[..request.body.len().min(SCANNED_BODY_BYTES)];
-    for grant in grants {
-        let needle = grant.placeholder.as_str().as_bytes();
-        if request
-            .headers
-            .iter()
-            .any(|(name, value)| header_contains_placeholder(name, value.as_bytes(), needle))
-            || request
-                .query
-                .as_deref()
-                .is_some_and(|query| query_contains_bytes(query, needle))
-            || contains_bytes(scanned_body, needle)
-        {
-            return true;
-        }
+    if grants.is_empty() {
+        return false;
     }
-    false
+    let carried = bound_secret::scan::Carried {
+        headers: &request.headers,
+        query: request.query.as_deref(),
+        body: &request.body,
+    };
+    let needles: Vec<&[u8]> = grants
+        .iter()
+        .map(|grant| grant.placeholder.as_str().as_bytes())
+        .collect();
+    !bound_secret::scan::find_needles(&carried, &needles).is_empty()
 }
 
 fn header_contains_placeholder(name: &HeaderName, value: &[u8], needle: &[u8]) -> bool {

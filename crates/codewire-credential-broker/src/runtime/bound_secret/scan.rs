@@ -21,24 +21,24 @@ pub(super) const SCANNED_BODY_BYTES: usize = 64 * 1024;
 
 /// One place a request carried a grant's placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Found {
+pub(in crate::runtime) struct Found {
     /// The grant's index in the epoch's grants.
-    pub(super) secret: usize,
-    pub(super) place: Place,
+    pub(in crate::runtime) secret: usize,
+    pub(in crate::runtime) place: Place,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Place {
+pub(in crate::runtime) enum Place {
     Header(HeaderName),
     Query,
     Body,
 }
 
 /// The request's parts that are searched.
-pub(super) struct Carried<'a> {
-    pub(super) headers: &'a HeaderMap,
-    pub(super) query: Option<&'a str>,
-    pub(super) body: &'a [u8],
+pub(in crate::runtime) struct Carried<'a> {
+    pub(in crate::runtime) headers: &'a HeaderMap,
+    pub(in crate::runtime) query: Option<&'a str>,
+    pub(in crate::runtime) body: &'a [u8],
 }
 
 /// Every place `carried` holds one of `grants`' placeholders, once per
@@ -46,9 +46,18 @@ pub(super) struct Carried<'a> {
 /// `Authorization: Basic` value decodes to; in the query string as sent or
 /// percent-decoded; and in the first [`SCANNED_BODY_BYTES`] of the body.
 pub(super) fn find(carried: &Carried<'_>, grants: &[EpochBoundSecret]) -> Vec<Found> {
+    let needles: Vec<&[u8]> = grants
+        .iter()
+        .map(|grant| grant.placeholder.as_str().as_bytes())
+        .collect();
+    find_needles(carried, &needles)
+}
+
+/// Same placeholder scan over arbitrary placeholder byte slices, shared by
+/// host-bound secrets (#4003) and generic host-bound credentials (#5043).
+pub(in crate::runtime) fn find_needles(carried: &Carried<'_>, needles: &[&[u8]]) -> Vec<Found> {
     let mut found = Vec::new();
-    for (index, grant) in grants.iter().enumerate() {
-        let needle = grant.placeholder.as_str().as_bytes();
+    for (index, needle) in needles.iter().enumerate() {
         let mut names: Vec<&HeaderName> = Vec::new();
         for (name, value) in carried.headers {
             if !names.contains(&name) && header_holds(name, value.as_bytes(), needle) {
@@ -110,16 +119,16 @@ fn basic_credentials(value: &[u8]) -> Option<Vec<u8>> {
 
 /// What the request's placeholders allow before any row is read.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Candidate {
-    /// None of this environment's bound-secret placeholders.
+pub(in crate::runtime) enum Candidate {
+    /// None of this environment's bound placeholders.
     None,
-    /// More than one secret's placeholder: `credential_conflict`.
+    /// More than one bound placeholder: `credential_conflict`.
     Conflict,
-    /// One secret's, the grant at this index.
+    /// One bound placeholder, the grant at this index.
     Secret(usize),
 }
 
-pub(super) fn candidate(found: &[Found]) -> Candidate {
+pub(in crate::runtime) fn candidate(found: &[Found]) -> Candidate {
     let Some(first) = found.first() else {
         return Candidate::None;
     };
@@ -130,9 +139,9 @@ pub(super) fn candidate(found: &[Found]) -> Candidate {
     }
 }
 
-/// What the request gets once its secret's binding is read.
+/// What the request gets once its binding is read.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Decision {
+pub(in crate::runtime) enum Decision {
     /// Swap the value into each of these headers, each sent exactly once in
     /// the binding's shape.
     Swap(Vec<HeaderName>),
@@ -163,18 +172,36 @@ pub(super) fn decide(
     grant: &EpochBoundSecret,
     binding: &HostBinding,
 ) -> Decision {
+    decide_for_binding(
+        carried,
+        found,
+        grant.placeholder.as_str().as_bytes(),
+        |bytes| grant.placeholder.ct_eq(bytes),
+        binding,
+    )
+}
+
+/// Shared shape check for both host-bound secrets (#4003) and generic
+/// host-bound credentials (#5043), comparing the placeholder in constant time
+/// through `ct_eq`.
+pub(in crate::runtime) fn decide_for_binding(
+    carried: &Carried<'_>,
+    found: &[Found],
+    needle: &[u8],
+    ct_eq: impl Fn(&[u8]) -> bool,
+    binding: &HostBinding,
+) -> Decision {
     let bound = bound_headers(binding);
     for place in found.iter().map(|found| &found.place) {
         match place {
             Place::Query => return Decision::Outside(OutsideBinding::Query),
             Place::Body => return Decision::Outside(OutsideBinding::Body),
             Place::Header(name) if !bound.contains(name) => {
-                return Decision::Outside(outside_header(carried.headers, name, grant));
+                return Decision::Outside(outside_header(carried.headers, name, &ct_eq));
             }
             Place::Header(_) => {}
         }
     }
-    let needle = grant.placeholder.as_str().as_bytes();
     let mut swapped = Vec::new();
     for name in &bound {
         let mut lines = carried.headers.get_all(name).iter();
@@ -196,8 +223,8 @@ pub(super) fn decide(
         if !header_holds(name, value, needle) {
             return Decision::Conflict;
         }
-        if !exact_shape(value, binding.presentation(), grant) {
-            return Decision::Outside(outside_header(carried.headers, name, grant));
+        if !exact_shape(value, binding.presentation(), &ct_eq) {
+            return Decision::Outside(outside_header(carried.headers, name, &ct_eq));
         }
         swapped.push(name.clone());
     }
@@ -215,12 +242,12 @@ pub(super) fn decide(
 /// 9110 compares it) or the placeholder alone; for `basic`, Basic of any
 /// user and the placeholder as the password; for `basic-user`, Basic of the
 /// placeholder and an empty password.
-fn exact_shape(value: &[u8], presentation: &Presentation, grant: &EpochBoundSecret) -> bool {
+fn exact_shape(value: &[u8], presentation: &Presentation, ct_eq: &impl Fn(&[u8]) -> bool) -> bool {
     match presentation {
         Presentation::Header {
             scheme: Scheme::None,
             ..
-        } => grant.placeholder.ct_eq(value),
+        } => ct_eq(value),
         Presentation::Header {
             scheme: Scheme::Word(word),
             ..
@@ -229,19 +256,16 @@ fn exact_shape(value: &[u8], presentation: &Presentation, grant: &EpochBoundSecr
             .is_some_and(|(prefix, rest)| {
                 prefix[..word.len()].eq_ignore_ascii_case(word.as_bytes())
                     && prefix[word.len()] == b' '
-                    && grant.placeholder.ct_eq(rest)
+                    && ct_eq(rest)
             }),
         Presentation::Basic { .. } => basic_credentials(value).is_some_and(|decoded| {
             decoded
                 .iter()
                 .position(|byte| *byte == b':')
-                .is_some_and(|colon| grant.placeholder.ct_eq(&decoded[colon + 1..]))
+                .is_some_and(|colon| ct_eq(&decoded[colon + 1..]))
         }),
-        Presentation::BasicUser => basic_credentials(value).is_some_and(|decoded| {
-            decoded
-                .strip_suffix(b":")
-                .is_some_and(|user| grant.placeholder.ct_eq(user))
-        }),
+        Presentation::BasicUser => basic_credentials(value)
+            .is_some_and(|decoded| decoded.strip_suffix(b":").is_some_and(ct_eq)),
     }
 }
 
@@ -252,12 +276,12 @@ fn exact_shape(value: &[u8], presentation: &Presentation, grant: &EpochBoundSecr
 fn outside_header(
     headers: &HeaderMap,
     name: &HeaderName,
-    grant: &EpochBoundSecret,
+    ct_eq: &impl Fn(&[u8]) -> bool,
 ) -> OutsideBinding {
     let display = display_name(name);
     let mut lines = headers.get_all(name).iter();
     let shape = match (lines.next(), lines.next()) {
-        (Some(line), None) => sent_scheme(line.as_bytes(), grant),
+        (Some(line), None) => sent_scheme(line.as_bytes(), ct_eq),
         _ => None,
     };
     match shape {
@@ -276,8 +300,8 @@ fn outside_header(
 
 /// `Some(None)` for the placeholder alone, `Some(Some(word))` for one token
 /// and a space before it, `None` for any other shape.
-fn sent_scheme(value: &[u8], grant: &EpochBoundSecret) -> Option<Option<String>> {
-    if grant.placeholder.ct_eq(value) {
+fn sent_scheme(value: &[u8], ct_eq: &impl Fn(&[u8]) -> bool) -> Option<Option<String>> {
+    if ct_eq(value) {
         return Some(None);
     }
     let text = std::str::from_utf8(value).ok()?;
@@ -286,7 +310,7 @@ fn sent_scheme(value: &[u8], grant: &EpochBoundSecret) -> Option<Option<String>>
         && word
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte));
-    (token && grant.placeholder.ct_eq(rest.as_bytes())).then(|| Some(word.to_owned()))
+    (token && ct_eq(rest.as_bytes())).then(|| Some(word.to_owned()))
 }
 
 /// Whether a binding could name `name`: the hint never offers a command the

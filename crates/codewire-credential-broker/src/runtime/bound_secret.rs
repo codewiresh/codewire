@@ -25,7 +25,7 @@
 //!
 //! Each request that names a secret writes one closed audit line.
 
-mod scan;
+pub(super) mod scan;
 #[cfg(test)]
 mod tests;
 
@@ -158,7 +158,7 @@ where
 
     /// `request` with `value` in each of `swapped`, sent, and its reply
     /// redacted of every form of the value and of each header sent with it.
-    async fn swap_and_send(
+    pub(super) async fn swap_and_send(
         &self,
         dial: &BoundDial,
         request: ValidatedGuestRequest,

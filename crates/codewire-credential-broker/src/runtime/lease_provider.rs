@@ -11,6 +11,9 @@ use zeroize::Zeroizing;
 
 use super::lease_error::BrokerLeaseError;
 use crate::antigravity_oauth::CanonicalAntigravityOAuthBundle;
+use crate::bound_credential::{
+    BoundCredentialLeaseError, BoundCredentialSwap, EpochBoundCredential,
+};
 use crate::bound_secret::{
     BoundSecretLeaseError, BoundSecretRow, BoundSecretSwap, EpochBoundSecret,
 };
@@ -178,6 +181,35 @@ pub trait BrokerLeaseProvider: Send + Sync {
             host = swap.host,
             presentation = swap.presentation,
             repository = swap.repository,
+            outcome = swap.outcome,
+        );
+    }
+
+    /// This epoch's generic host-bound credential grants (#5043): `header` and
+    /// `basic` credentials selected in the environment's profile.
+    fn bound_credentials(&self) -> Result<&[EpochBoundCredential], BoundCredentialLeaseError> {
+        Ok(&[])
+    }
+
+    /// Lease the real static token for generic host-bound `credential_id` on
+    /// `host`, rechecking status, expiry, revocation generation, owner/creator
+    /// authority, and host binding.
+    async fn lease_bound_credential_value(
+        &self,
+        _credential_id: &CredentialId,
+        _host: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, BoundCredentialLeaseError> {
+        Err(BoundCredentialLeaseError::Denied)
+    }
+
+    /// Write one closed audit line for a generic host-bound credential swap or
+    /// refusal (#5043).
+    fn audit_bound_credential(&self, swap: BoundCredentialSwap<'_>) {
+        tracing::info!(
+            event = "bound_credential_swap",
+            credential_id = swap.credential_id,
+            host = swap.host,
+            presentation = swap.presentation,
             outcome = swap.outcome,
         );
     }
