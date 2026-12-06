@@ -14,6 +14,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 from xml.etree import ElementTree
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from stage_sdk_examples import CANONICAL_SDK_EXAMPLES, read_example_source
+
 
 CANONICAL_ORIGIN = "https://codewire.sh"
 EXPECTED_ROUTE_COUNT = 58
@@ -262,6 +265,65 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
     return routes, parsed
 
 
+class CodeBlockCollector(HTMLParser):
+    """Collect plain text inside every `<pre><code>` block of a rendered page."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.in_pre = False
+        self.in_code = False
+        self.current: list[str] = []
+        self.blocks: list[tuple[str, str]] = []
+        self.lang = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "pre":
+            self.in_pre = True
+        elif tag == "code" and self.in_pre:
+            self.in_code = True
+            self.current = []
+            self.lang = dict(attrs).get("data-lang") or ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "code" and self.in_code:
+            self.blocks.append((self.lang, "".join(self.current)))
+            self.in_code = False
+            self.current = []
+            self.lang = ""
+        elif tag == "pre":
+            self.in_pre = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_code:
+            self.current.append(data)
+
+
+def verify_sdk_examples(site_root: Path, output_root: Path) -> None:
+    """Every canonical Slice 1 SDK example is embedded directly with zero drift."""
+    sdks_source = (site_root / "content/reference/sdks.md").read_text(encoding="utf-8")
+    sdks_html = (output_root / "reference/sdks/index.html").read_text(encoding="utf-8")
+    sdks_markdown = (output_root / "reference/sdks.md").read_text(encoding="utf-8")
+    llms_full = (output_root / "llms-full.txt").read_text(encoding="utf-8")
+
+    collector = CodeBlockCollector()
+    collector.feed(sdks_html)
+    rendered_blocks = [(lang, text.rstrip()) for lang, text in collector.blocks]
+
+    for relative_path, expected_lang in CANONICAL_SDK_EXAMPLES:
+        if f'"{relative_path}"' not in sdks_source:
+            fail(f"content/reference/sdks.md does not embed canonical SDK example {relative_path}")
+        expected_code = read_example_source(site_root, relative_path).rstrip()
+        if (expected_lang, expected_code) not in rendered_blocks:
+            fail(
+                f"rendered reference/sdks/index.html drifted from {relative_path} "
+                f"(expected highlighted {expected_lang!r} code block)"
+            )
+        if expected_code not in sdks_markdown:
+            fail(f"exported reference/sdks.md drifted from {relative_path}")
+        if expected_code not in llms_full:
+            fail(f"exported llms-full.txt drifted from {relative_path}")
+
+
 def verify_markdown(routes: list[dict[str, str]], site_root: Path, output_root: Path) -> None:
     markdown_urls = {f"{CANONICAL_ORIGIN}{markdown_path(route['canonical'])}" for route in routes}
     linked_markdown = re.compile(r"\]\((?P<url>https://codewire\.sh/docs[^)#\s]*)")
@@ -498,6 +560,7 @@ def main() -> int:
     verify_code_fences(site_root)
     routes, _ = verify_routes(site_root, output_root)
     verify_markdown(routes, site_root, output_root)
+    verify_sdk_examples(site_root, output_root)
     verify_search(routes, site_root, output_root)
     verify_sitemap(routes, output_root)
     verify_updated_dates(routes, site_root)

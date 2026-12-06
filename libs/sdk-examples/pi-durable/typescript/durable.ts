@@ -12,8 +12,9 @@
 // The tools reach the environment over SSH through `cw --cloud shell --stdio`,
 // with the environment's host key from `cw --cloud ssh known-hosts`, the same
 // route `cw setup ssh` writes; here it lives in a config file of its own, so
-// your ~/.ssh/config is untouched. Reads CODEWIRE_API_KEY, CODEWIRE_ORG_ID
-// and, for a server other than the hosted one, CODEWIRE_API_URL. With
+// your ~/.ssh/config is untouched. Reads CODEWIRE_API_KEY or
+// CODEWIRE_JWT_TOKEN, CODEWIRE_ORGANIZATION_ID (or CODEWIRE_ORG_ID) and, for
+// a server other than the hosted one, CODEWIRE_API_URL. With
 // ANTHROPIC_API_KEY set the agent is Claude (PI_DURABLE_MODEL, default
 // claude-sonnet-5-5); without it, a scripted model plays the same turn.
 

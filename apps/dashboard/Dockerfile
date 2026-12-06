@@ -72,6 +72,8 @@ COPY --from=zola /usr/share/licenses/zola/LICENSE /usr/share/licenses/zola/LICEN
 COPY apps/docs/zola /workspace/apps/docs/zola
 COPY apps/dashboard/Dockerfile /workspace/apps/dashboard/Dockerfile
 COPY packages/codewire-design/styles.css /workspace/packages/codewire-design/styles.css
+COPY libs/sdk-examples /workspace/libs/sdk-examples
+COPY crates/codewire/examples /workspace/crates/codewire/examples
 WORKDIR /workspace/apps/docs/zola
 RUN ./build.sh /out/docs \
   && ./tests/verify.sh /out/docs \

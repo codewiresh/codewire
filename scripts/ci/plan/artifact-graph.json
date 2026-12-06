@@ -267,6 +267,7 @@
         "deployments/docker/rust-base.Dockerfile",
         "docker-bake.hcl",
         "libs/daemon-proto/**",
+        "libs/sdk-examples/**",
         "packages/codewire-design/**",
         "proto/**",
         "third_party/sqlx-sqlite-unused/**"

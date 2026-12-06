@@ -10,5 +10,5 @@ Look up exact commands, flags, `codewire.yaml` keys, status/error codes, and tro
 {{ card_grid(
   titles=["CLI cheat sheet", "codewire.yaml keys", "Troubleshooting", "Statuses and errors", "Security model", "SDKs"],
   hrefs=["/docs/reference/cli", "/docs/reference/codewire-yaml", "/docs/reference/troubleshooting", "/docs/reference/errors", "/docs/reference/security", "/docs/reference/sdks"],
-  descriptions=["Everyday cw commands on one page, plus full per-domain CLI references.", "Every key, type, and limit supported in codewire.yaml.", "Diagnose and recover cloud sandboxes and local VMs.", "Environment states and platform error codes with fixes.", "Isolation boundaries, credential handling, and cw report.", "Go SDK and machine-readable docs for agents."]
+  descriptions=["Everyday cw commands on one page, plus full per-domain CLI references.", "Every key, type, and limit supported in codewire.yaml.", "Diagnose and recover cloud sandboxes and local VMs.", "Environment states and platform error codes with fixes.", "Isolation boundaries, credential handling, and cw report.", "Go, Python, TypeScript, and Rust SDKs with runnable examples."]
 ) }}

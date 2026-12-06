@@ -21,6 +21,7 @@ trap cleanup EXIT
 
 export CODEWIRE_BUILD_TIMESTAMP="2026-11-08T00:00:00Z"
 export CODEWIRE_OPENSSF_OFFLINE=1
+python3 "$site_root/stage_sdk_examples.py" --site-root "$site_root"
 (
   cd "$site_root"
   "$zola_bin" check --skip-external-links
@@ -40,6 +41,7 @@ diff -u "$manifest_a" "$manifest_b"
 
 python3 "$site_root/tests/test_updated_dates.py"
 python3 "$site_root/tests/test_code_fences.py"
+python3 "$site_root/tests/test_sdk_examples.py"
 python3 "$site_root/tests/verify_site.py" --site-root "$site_root" --output "$output_a"
 
 (

@@ -16,10 +16,14 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from stage_sdk_examples import read_example_source
+
 
 CANONICAL_ORIGIN = "https://codewire.sh"
 
 CARD_GRID = re.compile(r"\{\{\s*card_grid\((?P<args>.*?)\)\s*\}\}", re.DOTALL)
+SDK_EXAMPLE = re.compile(r"\{\{\s*sdk_example\((?P<args>.*?)\)\s*\}\}", re.DOTALL)
+SDK_EXAMPLE_TABS = re.compile(r"\{\{\s*sdk_example_tabs\((?P<args>.*?)\)\s*\}\}", re.DOTALL)
 ASIDE = re.compile(r'\{%\s*aside\(kind="(?P<kind>\w+)"\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}', re.DOTALL)
 DETAILS = re.compile(
     r'\{%\s*details\(title="(?P<title>[^"]*)"(?:,\s*open=(?:true|false))?\)\s*%\}(?P<body>.*?)\{%\s*end\s*%\}',
@@ -84,12 +88,42 @@ def split_front_matter(text: str, source: str) -> tuple[dict[str, object], str]:
     raise ValueError(f"{source} has no front matter")
 
 
-def card_grid(match: re.Match[str]) -> str:
-    call = ast.parse(f"card_grid({match.group('args')})", mode="eval").body
+def parse_call_kwargs(name: str, args: str) -> dict[str, object]:
+    call = ast.parse(f"{name}({args})", mode="eval").body
     assert isinstance(call, ast.Call)
-    arguments = {keyword.arg: ast.literal_eval(keyword.value) for keyword in call.keywords}
+    return {str(keyword.arg): ast.literal_eval(keyword.value) for keyword in call.keywords}
+
+
+def fenced_code(code: str, syntax: str) -> str:
+    content = code.rstrip()
+    fence = "````" if "```" in content else "```"
+    return f"{fence}{syntax}\n{content}\n{fence}"
+
+
+def card_grid(match: re.Match[str]) -> str:
+    arguments = parse_call_kwargs("card_grid", match.group("args"))
     rows = zip(arguments["titles"], arguments["hrefs"], arguments["descriptions"], strict=True)
     return "\n".join(f"- [{title}]({href}): {description}" for title, href, description in rows)
+
+
+def sdk_example(site_root: Path, match: re.Match[str]) -> str:
+    arguments = parse_call_kwargs("sdk_example", match.group("args"))
+    code = read_example_source(site_root, str(arguments["file"]))
+    return fenced_code(code, str(arguments["syntax"]))
+
+
+def sdk_example_tabs(site_root: Path, match: re.Match[str]) -> str:
+    arguments = parse_call_kwargs("sdk_example_tabs", match.group("args"))
+    labels = list(arguments["labels"])
+    files = list(arguments["files"])
+    syntaxes = list(arguments["syntaxes"])
+    if not (len(labels) == len(files) == len(syntaxes)):
+        raise ValueError("sdk_example_tabs labels, files, and syntaxes must have equal length")
+    sections = []
+    for label, relative_path, syntax in zip(labels, files, syntaxes, strict=True):
+        code = read_example_source(site_root, str(relative_path))
+        sections.append(f"#### {label}\n\n{fenced_code(code, str(syntax))}")
+    return "\n\n".join(sections)
 
 
 def aside(match: re.Match[str]) -> str:
@@ -120,7 +154,7 @@ def figure(match: re.Match[str]) -> str:
     return f"> **Figure:** {match.group('alt').strip()} {caption}"
 
 
-def convert(body: str, canonical_by_source: dict[str, str], routes: set[str]) -> str:
+def convert(body: str, canonical_by_source: dict[str, str], routes: set[str], site_root: Path | None = None) -> str:
     body = re.sub(r'\{\{\s*tool_logo\(name="(?:rex|orca)"\)\s*\}\}', "", body)
     body = re.sub(
         r"\{%\s*agent_prompt\(\)\s*%\}(.*?)\{%\s*end\s*%\}",
@@ -129,6 +163,9 @@ def convert(body: str, canonical_by_source: dict[str, str], routes: set[str]) ->
         flags=re.DOTALL,
     )
     body = CARD_GRID.sub(card_grid, body)
+    if site_root is not None:
+        body = SDK_EXAMPLE.sub(lambda match: sdk_example(site_root, match), body)
+        body = SDK_EXAMPLE_TABS.sub(lambda match: sdk_example_tabs(site_root, match), body)
     body = ASIDE.sub(aside, body)
     body = DETAILS.sub(details, body)
     body = TABS.sub(tabs, body)
@@ -169,7 +206,7 @@ def load_pages(site_root: Path) -> list[Page]:
     for source, canonical in canonical_by_source.items():
         front_matter, body = split_front_matter((site_root / source).read_text(encoding="utf-8"), source)
         try:
-            converted = convert(body, canonical_by_source, routes)
+            converted = convert(body, canonical_by_source, routes, site_root=site_root)
         except ValueError as error:
             raise ValueError(f"{source}: {error}") from error
         pages.append(

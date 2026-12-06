@@ -1,6 +1,7 @@
 // Creates an environment, runs a command in it, writes and reads back a
-// file, and deletes it. Reads CODEWIRE_API_KEY, CODEWIRE_ORG_ID and, for a
-// server other than the hosted one, CODEWIRE_API_URL.
+// file, and deletes it. Reads CODEWIRE_API_KEY or CODEWIRE_JWT_TOKEN,
+// CODEWIRE_ORGANIZATION_ID (or CODEWIRE_ORG_ID) and, for a server other
+// than the hosted one, CODEWIRE_API_URL.
 //
 //	go run .
 package main

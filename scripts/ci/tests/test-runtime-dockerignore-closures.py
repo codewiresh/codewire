@@ -245,6 +245,8 @@ def main() -> int:
                 "apps/dashboard/Dockerfile",
                 "apps/dashboard/runtime-inventory.json",
                 "apps/docs/zola/build.sh",
+                "libs/sdk-examples/quickstart/go/main.go",
+                "crates/codewire/examples/quickstart.rs",
                 "crates/codewire-dashboard-web/assets/LICENSE-HTMX",
                 "crates/codewire-dashboard-web/vendor/umami-3.5.0/LICENSE",
             ],

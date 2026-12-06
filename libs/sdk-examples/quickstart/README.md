@@ -5,11 +5,12 @@ ready. Then it runs `python3 --version` in it, writes `/workspace/hello.txt`,
 lists `/workspace` and reads the file back. Last, it deletes the environment,
 whether or not those steps succeeded.
 
-Each program reads an API key and its organization from the environment:
+Each program reads an API key (or a personal user token in `CODEWIRE_JWT_TOKEN`)
+and its organization from the environment:
 
 ```sh
 export CODEWIRE_API_KEY=cw_...
-export CODEWIRE_ORG_ID=...
+export CODEWIRE_ORGANIZATION_ID=...   # CODEWIRE_ORG_ID is also accepted
 ```
 
 For a server other than the hosted one, set `CODEWIRE_API_URL` to its URL.

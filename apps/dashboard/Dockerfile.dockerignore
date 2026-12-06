@@ -14,6 +14,10 @@
 !proto/**
 !libs/daemon-proto
 !libs/daemon-proto/**
+!libs/sdk-examples
+!libs/sdk-examples/**
+libs/sdk-examples/**/node_modules
+libs/sdk-examples/**/node_modules/**
 !packages/codewire-design
 !packages/codewire-design/**
 packages/codewire-design/node_modules
@@ -26,6 +30,8 @@ packages/codewire-design/node_modules/**
 !apps/docs/zola/**
 apps/docs/zola/public
 apps/docs/zola/public/**
+apps/docs/zola/.sdk-examples
+apps/docs/zola/.sdk-examples/**
 !crates
 crates/**
 !crates/*/Cargo.toml

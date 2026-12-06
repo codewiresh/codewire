@@ -1610,16 +1610,20 @@ if [ "$event_selected" = false ]; then
         recognized=true
         ;;
       libs/sdk-examples/*/go/*)
-        # The SDK examples (#5109) build and run with their SDK's family.
+        # The SDK examples (#5109) build and run with their SDK's family,
+        # and the Zola SDK docs embed them directly.
+        select_token docs
         select_token sdk_go
         select_token go_support
         recognized=true
         ;;
       libs/sdk-examples/*/typescript/*)
+        select_token docs
         select_token sdk_ts
         recognized=true
         ;;
       libs/sdk-examples/*/python/*)
+        select_token docs
         select_token sdk_python
         recognized=true
         ;;
@@ -1896,6 +1900,10 @@ if [ "$event_selected" = false ]; then
         # run against real local VMs and never in CI.
         select_token policy
         recognized=true
+        ;;
+      crates/codewire/examples/*)
+        # Rust SDK examples are embedded directly into the Zola SDK docs page (#5109).
+        select_token docs
         ;;
       crates/codewire-netstack/*)
         # The tailnet wrapper consumes the shared userspace TCP/IP engine.

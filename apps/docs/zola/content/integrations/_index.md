@@ -30,4 +30,4 @@ keeps running when you disconnect; install additional tools inside it as needed.
 [pi-durable](https://github.com/earendil-works/pi/tree/main/packages/durable)
 is an application runtime, rather than a Codewire plugin. Run your pi-durable
 app in an environment and compose it with Codewire's [CLI](@/reference/cli/_index.md)
-or [SDKs](@/reference/sdks.md), just as you would any other development tool.
+or [SDKs](@/reference/sdks.md#durable-agent-with-pi-durable), just as you would any other development tool.

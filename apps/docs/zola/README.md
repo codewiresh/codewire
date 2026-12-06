@@ -68,6 +68,14 @@ the existing plugin guides. The Markdown export omits them and retains the
 guide's title and setup instructions. Their static artwork matches the shared
 design assets; the dashboard asset test checks that parity.
 
+`sdk_example` and `sdk_example_tabs` embed the checked-in SDK examples from
+`libs/sdk-examples/` and `crates/codewire/examples/` without copies. Because
+Zola's `load_data` stays inside the site root, `stage_sdk_examples.py` stages
+the canonical files into the gitignored `.sdk-examples/` directory before
+`zola check` and `zola build`, `export_markdown.py` reads the same source files
+directly, and `tests/verify_site.py` checks both HTML and Markdown outputs
+against those files for zero drift.
+
 The OpenSSF page is the one HTML exception to checked-in-only content: its
 shortcode fetches the public Scorecard and Best Practices APIs at build time.
 An unavailable API produces a source-linked fallback, never a failed build or a

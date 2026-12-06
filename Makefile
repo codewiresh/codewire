@@ -615,7 +615,7 @@ ios-clean:
 # Targets here mirror what the old separate codewiresh/sdk Makefile exposed.
 
 .PHONY: test-sdk test-sdk-go test-sdk-python test-sdk-ts \
-        test-sdk-examples test-sdk-examples-go test-sdk-examples-python test-sdk-examples-ts \
+        test-sdk-examples test-sdk-examples-go test-sdk-examples-python test-sdk-examples-ts test-sdk-examples-rust \
         sdk-e2e sdk-e2e-go sdk-e2e-python sdk-e2e-ts sdk-e2e-rust
 
 test-sdk: test-sdk-go test-sdk-python test-sdk-ts
@@ -628,7 +628,7 @@ test-sdk-ts:
 
 # The SDK examples (#5109) build and typecheck offline here; make sdk-e2e-*
 # runs them against a server.
-test-sdk-examples: test-sdk-examples-go test-sdk-examples-python test-sdk-examples-ts
+test-sdk-examples: test-sdk-examples-go test-sdk-examples-python test-sdk-examples-ts test-sdk-examples-rust
 
 test-sdk-examples-go:
 	cd libs/sdk-examples/quickstart/go && GOWORK=off go build -o /dev/null . && GOWORK=off go vet .
@@ -646,6 +646,9 @@ test-sdk-examples-ts:
 	  ./node_modules/.bin/tsc --noEmit -p .
 	cd libs/sdk-examples/run-agent/typescript && npm ci --silent --install-links --ignore-scripts && \
 	  ./node_modules/.bin/tsc --noEmit -p .
+
+test-sdk-examples-rust:
+	cargo check --locked -p codewire --examples
 
 test-sdk-python:
 	cd libs/sdk-python && \

@@ -14,5 +14,7 @@ The Rust examples live with the crate, as Cargo expects
 (`cargo run -p codewire --example quickstart`).
 
 Every example deletes the environment it creates, even when a step fails.
-`make test-sdk-examples` builds and typechecks them all without a server, and
-`make sdk-e2e` runs them against one with the SDK end-to-end suites.
+`make test-sdk-examples` builds and typechecks them all without a server,
+`make sdk-e2e` runs them against one with the SDK end-to-end suites, and the
+SDK reference page (`apps/docs/zola/content/reference/sdks.md`) embeds these
+files directly.

@@ -1,0 +1,5 @@
+{%- set nl = "
+" -%}
+{%- set code = load_data(path=".sdk-examples/" ~ file, format="plain") | trim_end -%}
+{%- set fenced = "~~~~" ~ syntax ~ nl ~ code ~ nl ~ "~~~~" -%}
+{{ fenced | markdown | safe }}

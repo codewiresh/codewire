@@ -23,6 +23,8 @@ fi
 
 export CODEWIRE_BUILD_TIMESTAMP="${CODEWIRE_BUILD_TIMESTAMP:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 
+python3 "$site_root/stage_sdk_examples.py" --site-root "$site_root"
+
 (
   cd "$site_root"
   "$zola_bin" build --force --output-dir "$output"

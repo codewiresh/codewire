@@ -35,8 +35,8 @@ server, which is `https://codewire.sh` for the hosted one.
 
 ```sh
 export CODEWIRE_API_KEY=cw_...
-export CODEWIRE_ORG_ID=...
-export CODEWIRE_API_URL=...         # only for a server other than the hosted one
+export CODEWIRE_ORGANIZATION_ID=...   # CODEWIRE_ORG_ID is also accepted
+export CODEWIRE_API_URL=...           # only for a server other than the hosted one
 cd libs/sdk-ts && npm ci --install-links && npm run build && cd -
 cd typescript && npm ci --install-links && npm start
 ```
