@@ -5940,7 +5940,7 @@ deletes them. cw-security agreed this design on #5255 (2026-11-18).
   files in ROOT/protected-v1, not encrypted by cw (protected by file
   permissions and your disk encryption)`), and their `--output json` gives
   each credential `"protected_store": "file"`. `cw doctor` reports the store
-  with its local store check (#5271).
+  with its local store check (#5271) as `file, not encrypted by cw`.
 - **Only where it is set.** There is no automatic default: every root, from
   a released or a development build, uses Secret Service unless its
   `local_credential_store` says `file` (cw-security, 2026-11-18, #5255).
@@ -5948,13 +5948,14 @@ deletes them. cw-security agreed this design on #5255 (2026-11-18).
   moves anyone's credentials from the keyring into files.
 - **Changing it.** Setting it switches a root's store by the copy, read-back
   and compare described above for macOS.
-- **The keyring warning.** A `--local` command that writes a credential from
-  a root that is not the account's own, while that root's store is Secret
-  Service, first prints one line on stderr: `Saving to your desktop keyring
-  (Secret Service), not inside ROOT. Set local_credential_store = "file" to
-  keep this root's credentials with it.` With `--output json` it is still on
-  stderr, so stdout stays JSON. A root is the account's own when it is
-  `~/.codewire/credentials-v1` under the account's home directory, whatever
+- **The keyring warning.** A `--local` command that writes credential or
+  workload-secret material (`cw credentials --local` or `cw secrets --local …
+  set`) from a root that is not the account's own, while that root's store is
+  Secret Service, first prints one line on stderr: `Saving to your desktop
+  keyring (Secret Service), not inside ROOT. Set local_credential_store =
+  "file" to keep this root's credentials with it.` With `--output json` it is
+  still on stderr, so stdout stays JSON. A root is the account's own when it
+  is `~/.codewire/credentials-v1` under the account's home directory, whatever
   `HOME` says, links included.
 - **Children.** The authority names its store on every broker's command
   line, on Linux as on macOS (`--protected-store`, and for `file` its

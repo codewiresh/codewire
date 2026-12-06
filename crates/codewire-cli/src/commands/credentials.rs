@@ -80,6 +80,10 @@ pub(in crate::commands) fn store_notice_file_line(root: &std::path::Path) -> Str
     store_notice::file_store_line(root)
 }
 
+pub(in crate::commands) fn warn_before_keyring_write(client: &LocalCredentialClient) {
+    store_notice::warn_before_keyring_write(client);
+}
+
 async fn handle_local_with_receipt(
     operation: CredentialOperation,
     execution: &mut super::credential_input::CredentialExecution,

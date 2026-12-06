@@ -6,16 +6,14 @@
 
 use std::path::Path;
 
-use codewire_local_credentials::FILE_STORE_DIRECTORY;
 #[cfg(target_os = "linux")]
-use codewire_local_credentials::LocalCredentialClient;
+use codewire_local_credentials::AuthorityInfo;
+use codewire_local_credentials::{FILE_STORE_DIRECTORY, LocalCredentialClient};
 #[cfg(target_os = "linux")]
-use codewire_protected_store::ProtectedStoreBackend;
+use codewire_protected_store::{ProtectedStoreBackend, ProtectedStorePersistence};
 
 #[cfg(target_os = "linux")]
-use super::super::CredentialsCommand;
-#[cfg(target_os = "linux")]
-use super::super::credential_input::CredentialOperation;
+use super::super::{CredentialsCommand, credential_input::CredentialOperation};
 
 /// Said after a local listing whose store is the file store.
 pub(super) fn file_store_line(root: &Path) -> String {
@@ -60,21 +58,38 @@ pub(super) fn writes_material(operation: &CredentialOperation) -> bool {
     }
 }
 
-/// One stderr line before a scratch root writes to the desktop keyring
-/// (#5255). A root, store or home that can't be read says nothing.
+/// The backend a Linux authority writes to: its reported store, or Secret
+/// Service for an older OS-backed authority that predates the report.
 #[cfg(target_os = "linux")]
+fn effective_linux_backend(info: &AuthorityInfo) -> Option<ProtectedStoreBackend> {
+    match &info.protected_store {
+        Some(store) => Some(store.backend),
+        None if info.protected_store_persistence == ProtectedStorePersistence::OperatingSystem => {
+            Some(ProtectedStoreBackend::SecretService)
+        }
+        None => None,
+    }
+}
+
+/// One stderr line before a scratch root writes to the desktop keyring
+/// (#5255). A root, store or home that can't be read says nothing; no-op off
+/// Linux.
 pub(super) fn warn_before_keyring_write(client: &LocalCredentialClient) {
-    let Some(store) = client.info().protected_store else {
-        return;
-    };
-    let (Ok(root), Ok(home)) = (
-        super::super::local_credential_root(&crate::config::OsEnv),
-        crate::config::account::home_directory(),
-    ) else {
-        return;
-    };
-    if let Some(warning) = keyring_warning(&root, store.backend, &home) {
-        eprintln!("{warning}");
+    let _ = client;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(backend) = effective_linux_backend(&client.info()) else {
+            return;
+        };
+        let (Ok(root), Ok(home)) = (
+            super::super::local_credential_root(&crate::config::OsEnv),
+            crate::config::account::home_directory(),
+        ) else {
+            return;
+        };
+        if let Some(warning) = keyring_warning(&root, backend, &home) {
+            eprintln!("{warning}");
+        }
     }
 }
 

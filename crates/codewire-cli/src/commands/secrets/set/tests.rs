@@ -40,6 +40,10 @@ impl KeyStore for Recorded {
         Ok(())
     }
 
+    fn before_material_write(&mut self) {
+        self.calls.push("before_material_write");
+    }
+
     async fn write(
         &mut self,
         _key: &str,

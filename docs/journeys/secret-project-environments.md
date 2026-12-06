@@ -21,10 +21,14 @@ Written first, 2026-11-29. Every step is **not yet observed**.
 ## Before the walk
 
 - **Accounts and isolation.** Use synthetic canary values only, passed on
-  stdin. For `--local` on Linux, run inside a private D-Bus / Secret Service
-  session (`scripts/ci/verify/lib/local-smoke-isolation.sh`), never the host's
-  keyring. For `--cloud` on Dev, use an admin account (and a plain member
-  account for role-refusal checks) with a scratch `HOME` and `CW_CONFIG_DIR`.
+  stdin. For `--local` on Linux (#5255), a scratch `HOME` alone still writes
+  to the host keyring: either set `local_credential_store = "file"` in a
+  `0600` `$HOME/.codewire/config.toml` with `DBUS_SESSION_BUS_ADDRESS` unset,
+  or run inside a private D-Bus / Secret Service session
+  (`scripts/ci/verify/lib/local-smoke-isolation.sh` or `dbus-run-session`; see
+  `docs/dev/LINUX-LOCAL-VMS.md`), never against the host's keyring (#5256). For
+  `--cloud` on Dev, use an admin account (and a plain member account for
+  role-refusal checks) with a scratch `HOME` and `CW_CONFIG_DIR`.
 - **Clean up** every project, environment and Sandbox created by the walk by
   exact name afterwards.
 - **What to record:** `cw version`, the source commit Dev was running, and the

@@ -36,6 +36,9 @@ pub(super) trait KeyStore {
     /// Make sure the store keeps bindings before one is written, or a write
     /// with no value is sent.
     async fn require_bindings(&mut self) -> anyhow::Result<()>;
+    /// Called just before reading and writing new secret material, so a local
+    /// root backed by the desktop keyring can warn on Linux (#5255).
+    fn before_material_write(&mut self) {}
     /// The key's row after the write, when the store answers with it.
     async fn write(
         &mut self,
@@ -82,6 +85,9 @@ pub(super) async fn set_key(
     let plan = binding::plan(&command, key, flags, current)?;
     if plan.write != BindingWrite::Keep || plan.value == ValueNeed::None {
         store.require_bindings().await?;
+    }
+    if plan.value != ValueNeed::None {
+        store.before_material_write();
     }
     let value = match plan.value {
         ValueNeed::None => None,

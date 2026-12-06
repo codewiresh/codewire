@@ -589,6 +589,9 @@ pub struct LocalCredentialAuthority<S: ProtectedStore> {
     active_refreshes: Mutex<BTreeMap<CredentialId, CredentialRefreshPermit>>,
     /// Orders store probes among themselves; they touch no row (#5413).
     store_probe: Mutex<()>,
+    /// Per-authority random scope for the store-write probe canary (#5255), so
+    /// two roots sharing Secret Service never collide on a shared entry.
+    store_probe_id: Uuid,
     /// The credentials adds are writing now, to tell one in flight from a
     /// pending row only start-up recovery removes (#5413).
     adds_in_flight: Mutex<BTreeSet<CredentialId>>,
@@ -745,6 +748,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             owner_id,
             active_refreshes: Mutex::new(BTreeMap::new()),
             store_probe: Mutex::new(()),
+            store_probe_id: Uuid::new_v4(),
             adds_in_flight: Mutex::new(BTreeSet::new()),
             settling_refreshes: Default::default(),
             placeholder_key: Default::default(),

@@ -43,7 +43,7 @@ observed**.
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
-| `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, and main 8880d56e7, 2026-11-21 (a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone, 0700 and 0600; a root with nothing set uses Secret Service and says so first; the upgraded root, the 0644 refusal and a due refresh not yet observed) | the macOS file store; not part of this check | local stores only |
+| `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, and main 8880d56e7, 2026-11-21 (a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone, 0700 and 0600; a root with nothing set uses Secret Service and says so first; an existing Secret Service root created by released `v0.4.26` stays on Secret Service after updating to `8880d56e7`; the 0644 refusal through a VM's lease and a due refresh not yet observed) | the macOS file store; not part of this check | local stores only |
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286) and released `cw v0.4.59` (`551ffbdcce`), 2026-12-06 (#5446, #6286, #6929, #7052) in an isolated `file` store: unified 9-row `Which credential?` picker (`--local connect`, `connect --local`, `--local add`), 7-row `set` picker, Esc cancel, explicit `connect claude` screen, SSH import and paste; a completed sign-in through the picker not yet observed | not yet observed | partly observed on Dev, 2026-11-25 (#6286) and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh` (account with two saved credentials): identical 9-row `Which credential?` picker (`connect --cloud`, `--cloud connect`, `--cloud add`), identical 7-row `set` picker, Esc cancel with saved credentials, and explicit `connect claude` screen; a completed sign-in through the picker not yet observed |
@@ -55,14 +55,19 @@ observed**.
 ## Before the walk
 
 - **Local, Linux:** never walk against the workstation's own keyring. A
-  throwaway `HOME` alone doesn't keep `cw` out of it (#5255). Give the walk a
-  private Secret Service too, its own `dbus-daemon` and
-  `gnome-keyring-daemon` on a private `XDG_RUNTIME_DIR`, as
-  `scripts/ci/verify/lib/local-smoke-isolation.sh` starts them. `cw`'s
-  authority reads only `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, so
-  that pair selects the store. Never script or loop calls to the
-  workstation's own Secret Service (#5256). The runtime is built from the same source as
-  `cw` (`docs/dev/LINUX-LOCAL-VMS.md`).
+  throwaway `HOME` alone doesn't keep `cw` out of it (#5255). For walks with
+  synthetic credentials only, set `local_credential_store = "file"` in a
+  `0600` `$HOME/.codewire/config.toml` and unset `DBUS_SESSION_BUS_ADDRESS`
+  so credentials stay inside `protected-v1` (plaintext on disk; never use
+  real credentials there). For walks that exercise Secret Service, give the
+  walk a private Secret Service too: its own `dbus-daemon` and
+  `gnome-keyring-daemon` on a private `XDG_RUNTIME_DIR`, either through
+  `scripts/ci/verify/lib/local-smoke-isolation.sh` or `dbus-run-session` (see
+  `docs/dev/LINUX-LOCAL-VMS.md`). `cw`'s authority reads only
+  `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, so that pair selects the
+  store. Never script or loop calls to the workstation's own Secret Service
+  (#5256). The runtime is built from the same source as `cw`
+  (`docs/dev/LINUX-LOCAL-VMS.md`).
 - **Local, Mac:** cw-dogfood's `cw` on the M3, in a session where the login
   keychain is unlocked (a GUI or rex shell; over SSH, `security
   unlock-keychain` first), as in [local-vm-mac.md](local-vm-mac.md).
@@ -1118,11 +1123,15 @@ The spec is
   - a root with nothing set printed the one-line Secret Service warning
     before the write, listed `"protected_store": "secret-service"` with no
     material under its `credentials-v1`, held one item in the private
-    keyring, and a delete left none.
+    keyring, and a delete left none;
+  - an existing Secret Service root created by released `cw v0.4.26` (with
+    nothing set, warning printed, `"protected_store": "secret-service"`, 1
+    item in the private keyring) kept `"protected_store": "secret-service"`
+    and the same 1 item when read by `cw` built from main `8880d56e7` (plus
+    #5837, error-formatting only), and `delete` left 0 items.
 
-  Not yet observed: an existing Secret Service root after the update, a
-  `chmod 0644` entry's refusal (it needs a VM's lease to read the material),
-  and a due sign-in's refresh in a VM from a `file` root.
+  Not yet observed: a `chmod 0644` entry's refusal (it needs a VM's lease to
+  read the material), and a due sign-in's refresh in a VM from a `file` root.
 
 ## 14. `cred-same-name`: one name for a credential of each provider
 

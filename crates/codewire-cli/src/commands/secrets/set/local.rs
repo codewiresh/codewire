@@ -156,6 +156,10 @@ impl KeyStore for LocalKeys<'_> {
         Ok(())
     }
 
+    fn before_material_write(&mut self) {
+        crate::commands::credentials::warn_before_keyring_write(self.client);
+    }
+
     async fn write(
         &mut self,
         key: &str,

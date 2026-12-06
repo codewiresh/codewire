@@ -160,22 +160,32 @@ fn local_store_row(
     backend: &str,
     answer: Result<Result<(), Option<String>>, tokio::time::error::Elapsed>,
 ) -> DoctorCheck {
+    let is_file = backend == codewire_protected_store::ProtectedStoreBackend::File.as_str();
     let unlock = if cfg!(target_os = "macos") {
         "unlock it with `security unlock-keychain`"
     } else {
         "unlock it, or restart it with `systemctl --user restart gnome-keyring-daemon`"
     };
-    let store = if cfg!(target_os = "macos") {
+    let store = if is_file {
+        "the local file store"
+    } else if cfg!(target_os = "macos") {
         "your login keychain"
     } else {
         "your keyring (Secret Service)"
     };
     match answer {
-        Ok(Ok(())) => doctor_check(
-            LOCAL_STORE,
-            DoctorStatus::Ok,
-            format!("accepts a test write ({backend})"),
-        ),
+        Ok(Ok(())) => {
+            let label = if is_file {
+                format!("{backend}, not encrypted by cw")
+            } else {
+                backend.to_owned()
+            };
+            doctor_check(
+                LOCAL_STORE,
+                DoctorStatus::Ok,
+                format!("accepts a test write ({label})"),
+            )
+        }
         Ok(Err(reason)) => {
             use codewire_local_credentials::StoreRefusal;
             let is = |refusal: StoreRefusal| reason.as_deref() == Some(refusal.reason());
@@ -288,6 +298,30 @@ mod tests {
         assert_eq!(silent.status, DoctorStatus::Warn);
         assert!(
             silent.detail.contains("didn't answer within 10 s"),
+            "{}",
+            silent.detail
+        );
+    }
+
+    /// #5255: doctor names a file store as not encrypted by cw.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test(start_paused = true)]
+    async fn doctor_names_a_file_store_as_not_encrypted_by_cw() {
+        let ok = local_store_row("file", Ok(Ok(())));
+        assert_eq!(ok.status, DoctorStatus::Ok);
+        assert_eq!(
+            ok.detail,
+            "accepts a test write (file, not encrypted by cw)"
+        );
+        let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let silent = local_store_row("file", Err(elapsed));
+        assert_eq!(silent.status, DoctorStatus::Warn);
+        assert!(
+            silent
+                .detail
+                .starts_with("the local file store didn't answer"),
             "{}",
             silent.detail
         );

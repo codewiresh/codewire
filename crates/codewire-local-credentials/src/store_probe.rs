@@ -5,10 +5,17 @@ use codewire_protected_store::{ProtectedEntryId, ProtectedStore, ProtectedValue}
 
 use crate::{LocalCredentialAuthority, LocalCredentialError};
 
-/// The probe's one entry. Credential material lives under
-/// `local/credentials/` and the placeholder key under `local/authority/`, so
-/// the canary never names, overwrites or deletes either.
-const STORE_PROBE_ENTRY: &str = "local/store-probe/canary-v1";
+/// Format this authority's store-write probe canary entry (#5255).
+/// Credential material lives under `local/credentials/`, workload secrets
+/// under `local/workload-secrets/`, and the placeholder key under
+/// `local/authority/`, so the canary never names, overwrites or deletes any
+/// of them; scoping by `scope` ensures two roots sharing Secret Service never
+/// collide on the canary either.
+fn probe_entry_id(scope: uuid::Uuid) -> Result<ProtectedEntryId, LocalCredentialError> {
+    Ok(ProtectedEntryId::parse(format!(
+        "local/store-probe/{scope}/canary-v1"
+    ))?)
+}
 const STORE_PROBE_VALUE: &[u8] = b"codewire-store-probe-canary";
 
 impl<S: ProtectedStore> LocalCredentialAuthority<S> {
@@ -23,7 +30,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             .store_probe
             .lock()
             .map_err(|_| LocalCredentialError::DatabaseUnavailable)?;
-        let entry = ProtectedEntryId::parse(STORE_PROBE_ENTRY)?;
+        let entry = probe_entry_id(self.store_probe_id)?;
         let value = ProtectedValue::from_slice(STORE_PROBE_VALUE)?;
         let written = self.protected_store.put(&entry, &value);
         let deleted = self.protected_store.delete(&entry);
@@ -122,11 +129,12 @@ mod tests {
 
         authority.probe_protected_store().unwrap();
 
+        let canary = probe_entry_id(authority.store_probe_id).unwrap();
         assert_eq!(
             *store.touched.lock().unwrap(),
-            vec![STORE_PROBE_ENTRY.to_owned()]
+            vec![canary.expose_reference().to_owned()]
         );
-        let canary = ProtectedEntryId::parse(STORE_PROBE_ENTRY).unwrap();
+        assert!(canary.expose_reference().starts_with("local/store-probe/"));
         assert!(store.inner.get(&canary).unwrap().is_none());
         assert_eq!(
             store
@@ -150,7 +158,7 @@ mod tests {
                 ProtectedStoreError::AccessDenied
             ))
         );
-        let canary = ProtectedEntryId::parse(STORE_PROBE_ENTRY).unwrap();
+        let canary = probe_entry_id(authority.store_probe_id).unwrap();
         assert!(store.inner.get(&canary).unwrap().is_none());
     }
 
@@ -167,9 +175,35 @@ mod tests {
                 ProtectedStoreError::AccessDenied
             ))
         );
+        let canary = probe_entry_id(authority.store_probe_id).unwrap();
         assert_eq!(
             *store.touched.lock().unwrap(),
-            vec![STORE_PROBE_ENTRY.to_owned()]
+            vec![canary.expose_reference().to_owned()]
         );
+    }
+
+    /// Two roots sharing one desktop keyring use distinct probe canaries so
+    /// concurrent or interrupted probes never collide (#5255).
+    #[test]
+    fn two_roots_use_distinct_probe_canaries_and_never_collide_in_a_shared_store() {
+        let store = Store::default();
+        let (_temp_a, authority_a) = authority(store.clone());
+        let (_temp_b, authority_b) = authority(store.clone());
+
+        authority_a.probe_protected_store().unwrap();
+        authority_b.probe_protected_store().unwrap();
+
+        let touched = store.touched.lock().unwrap().clone();
+        assert_eq!(touched.len(), 2, "{touched:?}");
+        assert_ne!(
+            touched[0], touched[1],
+            "two roots must not share one probe canary entry"
+        );
+        assert!(touched[0].starts_with("local/store-probe/"));
+        assert!(touched[1].starts_with("local/store-probe/"));
+        for entry in &touched {
+            let id = ProtectedEntryId::parse(entry.clone()).unwrap();
+            assert!(store.inner.get(&id).unwrap().is_none());
+        }
     }
 }

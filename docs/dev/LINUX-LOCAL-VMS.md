@@ -788,24 +788,40 @@ in the first place (#4819). Run it with its own `HOME`, or set the variable
 to a scratch root, or to your store to use it on purpose.
 
 A separate `HOME` or state root keeps VMs and settings apart, not
-credentials (#5255). On Linux, local credentials go to the Secret Service on
-your session bus, whatever `HOME` or the `CODEWIRE_` variables say. A
-`cw` run from a scratch `HOME` stores what it adds in your own keyring, where
-any process in your session can read it. Deleting the scratch root leaves
-those entries behind: run `cw credentials --local delete NAME` for each
-credential first, and the few entries the store keeps for itself still stay.
-Every entry is named by a fresh random ID, so two roots never overwrite each
-other. To keep a test or a walk out of your keyring, give its root
-the file store: `local_credential_store = "file"` in that root's
-`config.toml` keeps every credential in `protected-v1` inside the credential
-root, so deleting the root deletes them, and needs no session bus. Those
-files are not encrypted by `cw`: they are protected by their permissions and
-your disk encryption, so use synthetic credentials there. Or run it in a
-private session bus and keyring, as
-`scripts/ci/verify/lib/local-smoke-isolation.sh` sets one up for the local
-VM credentials smoke (#5220). Never script or loop calls to your own Secret
-Service: a loop of short D-Bus reads has crashed a desktop keyring daemon
-(#5256).
+credentials (#5255). On Linux, local credentials and workload secrets go to the
+Secret Service on your session bus, whatever `HOME` or the `CODEWIRE_`
+variables say. A `cw` run from a scratch `HOME` or custom
+`CODEWIRE_LOCAL_CREDENTIAL_ROOT` prints a one-line stderr warning before
+writing to your own keyring, where any process in your session can read it.
+Deleting the scratch root leaves those entries behind: run `cw credentials
+--local delete NAME` for each credential first, and the few entries the store
+keeps for itself still stay. Every entry (credentials, workload secrets,
+authority placeholder keys, and store-probe canaries) is named by a fresh
+random ID, so two roots never collide or overwrite each other. To keep a test
+or a walk out of your keyring, give its root the file store:
+`local_credential_store = "file"` in that root's `config.toml` (mode `0600`)
+keeps every credential in `protected-v1` inside the credential root, so
+deleting the root deletes them, and needs no session bus (unset
+`DBUS_SESSION_BUS_ADDRESS`). Those files are not encrypted by `cw`: they are
+protected by their permissions and your disk encryption, so use synthetic
+credentials there. When a walk specifically exercises Secret Service, run it in
+a private session bus and keyring — either through
+`scripts/ci/verify/lib/local-smoke-isolation.sh` (a private `HOME`, D-Bus, and
+Secret Service in a mount namespace, as used by the local VM credentials smoke,
+#5220), or for a quick ad-hoc shell with a private `XDG_RUNTIME_DIR` and
+`dbus-run-session`:
+
+```sh
+SCRATCH=$(mktemp -d)
+mkdir -m 0700 "$SCRATCH/home" "$SCRATCH/run"
+HOME="$SCRATCH/home" XDG_RUNTIME_DIR="$SCRATCH/run" dbus-run-session -- sh -c '
+  printf "\n" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+  cw credentials --local list
+'
+```
+
+Never script or loop calls to your own Secret Service: a loop of short D-Bus
+reads has crashed a desktop keyring daemon (#5256).
 
 ## Root and sudo in a VM
 

@@ -353,9 +353,12 @@ Issue: #5238. The spec is "Credentials after an upgrade" in
   - The earlier side must be a released build: a `cw` built from source has
     no provenance.
   - A scratch `HOME` does not isolate the operating system's keyring
-    (#5255): walk with credentials only in a private D-Bus session and
-    keyring of the walk's own, as the local VM credentials smoke does
-    (#5220), never against your own.
+    (#5255): for synthetic credentials, set `local_credential_store = "file"`
+    in a `0600` `$HOME/.codewire/config.toml` with `DBUS_SESSION_BUS_ADDRESS`
+    unset, or walk with credentials only in a private D-Bus session and
+    keyring of the walk's own (`scripts/ci/verify/lib/local-smoke-isolation.sh`
+    or `dbus-run-session`, see `docs/dev/LINUX-LOCAL-VMS.md`), never against
+    your own.
   - A first VM start from a scratch `HOME` can spend minutes in its network
     step where the host firewall has no rule for that `cw`.
 - **Observed:**

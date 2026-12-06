@@ -50,6 +50,14 @@ yet observed.
 - **Where.** A Linux local VM, a macOS local VM, and a hosted Sandbox on Dev.
   Fake credentials and the echo demonstrations run only inside a Codewire
   VM or Sandbox, never on the walker's computer.
+- **Linux local keyring isolation (#5255).** A scratch `HOME` alone does not
+  keep `cw secrets --local` out of the host desktop keyring. For synthetic
+  canaries, set `local_credential_store = "file"` in a `0600`
+  `$HOME/.codewire/config.toml` and unset `DBUS_SESSION_BUS_ADDRESS`, or run
+  inside a private D-Bus / Secret Service session
+  (`scripts/ci/verify/lib/local-smoke-isolation.sh` or `dbus-run-session`; see
+  `docs/dev/LINUX-LOCAL-VMS.md`). Never script or loop against the host Secret
+  Service (#5256).
 - **A network policy** that allows `FIXTURE` and `OTHER` on 443.
 - **What to record:** `cw version`, the source Dev was running, and the
   fixture's request IDs.
