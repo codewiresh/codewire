@@ -108,8 +108,15 @@ test("locked Create Sandbox renders only the lock icon and explanation with zero
   page.on("console", (message) => {
     if (message.type() === "error") errors.push(message.text());
   });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      errors.push(`${response.status()} ${new URL(response.url()).pathname}`);
+    }
+  });
 
   await page.goto(`${origin}/reference/fixtures/create-sandbox-locked.html`);
+  const favicon = await page.request.get(`${origin}/favicon.ico`);
+  expect(favicon.status()).toBe(200);
 
   const card = page.locator("#environment-create-card");
   await expect(card).toBeVisible();

@@ -134,4 +134,61 @@ if "$RUNNER" unexpected-argument >"$TMP/usage.out" 2>&1; then
   fail 'runner accepted an unexpected argument'
 fi
 
-printf '[test-run-design-fixtures] report judgement: pass, flaky, network namespace and fallback, empty, missing project, skipped, failed, untagged mobile, foreign project, unreadable and run errors; failure diagnostics kept and cleared\n'
+# Static fixtures omit <link rel="icon">, so browsers request /favicon.ico
+# asynchronously after load. design-system-server.py must serve the brand icon
+# for /favicon.ico rather than 404ing and racing console-error assertions, while
+# still returning 404 for genuinely missing paths.
+python3 - "$ROOT" <<'PY' || fail 'design-system-server.py /favicon.ico contract failed'
+import importlib.util
+from functools import partial
+from pathlib import Path
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+root = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location(
+    "design_system_server", root / "scripts" / "dev" / "design-system-server.py"
+)
+module = importlib.util.module_from_spec(spec)
+assert spec is not None and spec.loader is not None
+spec.loader.exec_module(module)
+
+
+class QuietHandler(module.DesignSystemHandler):
+    def log_message(self, format, *args):
+        pass
+
+
+handler = partial(QuietHandler, directory=str(module.DESIGN_ROOT))
+server = module.bind(module.port_range("0"), handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    expected = (root / "packages" / "codewire-design" / "assets" / "brand-icon.svg").read_bytes()
+
+    with urllib.request.urlopen(f"{origin}/favicon.ico") as resp:
+        assert resp.status == 200, f"expected 200 for /favicon.ico, got {resp.status}"
+        ctype = resp.headers.get("Content-Type", "")
+        assert ctype.startswith("image/svg+xml"), f"unexpected Content-Type {ctype!r}"
+        body = resp.read()
+        assert body == expected, "favicon body did not match brand-icon.svg"
+
+    with urllib.request.urlopen(f"{origin}/reference/fixtures/create-sandbox-locked.html") as resp:
+        assert resp.status == 200, f"expected 200 for create-sandbox-locked.html, got {resp.status}"
+
+    try:
+        urllib.request.urlopen(f"{origin}/definitely-missing-fixture-asset")
+    except urllib.error.HTTPError as err:
+        assert err.code == 404, f"expected 404 for missing path, got {err.code}"
+    else:
+        raise AssertionError("expected 404 for missing path")
+finally:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+PY
+
+printf '[test-run-design-fixtures] report judgement: pass, flaky, network namespace and fallback, empty, missing project, skipped, failed, untagged mobile, foreign project, unreadable and run errors; failure diagnostics kept and cleared; design-system-server /favicon.ico serves 200\n'

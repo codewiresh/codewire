@@ -25,6 +25,7 @@ TERMINAL_ASSET_ROUTES = {
 }
 HTMX_ASSET = REPOSITORY_ROOT / "crates" / "codewire-dashboard-web" / "assets" / "htmx-2.0.10.min.js"
 NOVNC_ASSET = REPOSITORY_ROOT / "crates" / "codewire-dashboard-web" / "assets" / "novnc" / "novnc-1.7.0.js"
+FAVICON_ASSET = DESIGN_ROOT / "assets" / "brand-icon.svg"
 
 
 class DesignSystemHandler(SimpleHTTPRequestHandler):
@@ -37,14 +38,17 @@ class DesignSystemHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def translate_path(self, path: str) -> str:
-        if urlsplit(path).path == "/assets/codewire/htmx-2.0.10.min.js":
+        request_path = urlsplit(path).path
+        if request_path == "/favicon.ico":
+            return str(FAVICON_ASSET)
+        if request_path == "/assets/codewire/htmx-2.0.10.min.js":
             return str(HTMX_ASSET)
-        if urlsplit(path).path == "/assets/codewire/novnc-1.7.0.js":
+        if request_path == "/assets/codewire/novnc-1.7.0.js":
             return str(NOVNC_ASSET)
-        font_name = FONT_ROUTES.get(urlsplit(path).path)
+        font_name = FONT_ROUTES.get(request_path)
         if font_name is not None:
             return str(FONT_ROOT / font_name)
-        terminal_asset = TERMINAL_ASSET_ROUTES.get(urlsplit(path).path)
+        terminal_asset = TERMINAL_ASSET_ROUTES.get(request_path)
         if terminal_asset is not None:
             return str(TERMINAL_ASSET_ROOT / terminal_asset)
         return super().translate_path(path)
