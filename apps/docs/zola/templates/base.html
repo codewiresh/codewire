@@ -22,18 +22,18 @@
     <meta property="og:description" content="{{ share.description | default(value="Codewire documentation") }}">
     <meta property="og:url" content="{{ share.permalink | trim_end_matches(pat="/") | safe }}">
     {% set site_origin = canonical_docs_root | trim_end_matches(pat="/docs") %}
-    <meta property="og:image" content="{{ site_origin | safe }}/assets/codewire/share-1200x630-v1.png">
+    <meta property="og:image" content="{{ site_origin | safe }}/assets/codewire/share-1200x630-v2.png">
+    <meta property="og:image:type" content="image/png">
     <meta property="og:image:width" content="1200">
     <meta property="og:image:height" content="630">
     <meta property="og:image:alt" content="Codewire">
-    <meta property="og:image" content="{{ site_origin | safe }}/assets/codewire/share-1200x1200-v1.png">
-    <meta property="og:image:width" content="1200">
-    <meta property="og:image:height" content="1200">
-    <meta property="og:image:alt" content="Codewire">
     <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:image" content="{{ site_origin | safe }}/assets/codewire/share-1200x630-v2.png">
+    <meta name="twitter:image:alt" content="Codewire">
     {% endif %}
     <link rel="alternate" type="text/markdown" href="{% if current_path == "/" %}/docs/index.md{% else %}/docs{{ current_path | trim_end_matches(pat="/") | safe }}.md{% endif %}">
     <link rel="icon" href="{{ get_url(path="favicon.svg", cachebust=true) | replace(from=canonical_docs_root, to=browser_docs_root) | safe }}" type="image/svg+xml">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ get_url(path="apple-touch-icon.png", cachebust=true) | replace(from=canonical_docs_root, to=browser_docs_root) | safe }}">
     <link rel="stylesheet" href="{{ get_url(path="giallo-dark.css", cachebust=true) | replace(from=canonical_docs_root, to=browser_docs_root) | safe }}" media="(prefers-color-scheme: dark)">
     <link rel="stylesheet" href="{{ get_url(path="giallo-light.css", cachebust=true) | replace(from=canonical_docs_root, to=browser_docs_root) | safe }}" media="(prefers-color-scheme: light)">
     <link rel="stylesheet" href="{{ get_url(path="docs.css", cachebust=true) | replace(from=canonical_docs_root, to=browser_docs_root) | safe }}">

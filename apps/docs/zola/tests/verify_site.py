@@ -63,7 +63,7 @@ class DocumentParser(HTMLParser):
                 self.canonical = href
             if "alternate" in rel and values.get("type") == "text/markdown":
                 self.markdown_alternate = href
-            if href and rel.intersection({"stylesheet", "icon", "preload", "modulepreload"}):
+            if href and rel.intersection({"stylesheet", "icon", "apple-touch-icon", "preload", "modulepreload"}):
                 self.resources.append((tag, href))
         if tag in {"script", "img", "iframe", "source", "video", "audio"}:
             source = values.get("src")
@@ -200,18 +200,24 @@ def verify_routes(site_root: Path, output_root: Path) -> tuple[list[dict[str, st
             fail(f"expected one active navigation item in {route['output']}, found {parser.active_navigation}")
         if not parser.csp or "default-src 'self'" not in parser.csp or "connect-src 'self'" not in parser.csp:
             fail(f"missing restrictive CSP in {route['output']}")
-        # A link to any docs page, shared on LinkedIn, X or Slack, shows that
-        # page's own title and URL and the wordmark images the dashboard serves.
+        # A link to any docs page, shared on iMessage, LinkedIn, X or Slack,
+        # shows that page's own title and URL and the single wordmark image the
+        # dashboard serves (a second og:image causes iMessage to render a 2-up
+        # gallery collage).
+        share_image = f"{CANONICAL_ORIGIN}/assets/codewire/share-1200x630-v2.png"
         share_expected = {
             "og:type": ["website"],
             "og:site_name": ["Codewire"],
             "og:title": [parser.title],
             "og:url": [expected_canonical],
-            "og:image": [
-                f"{CANONICAL_ORIGIN}/assets/codewire/share-1200x630-v1.png",
-                f"{CANONICAL_ORIGIN}/assets/codewire/share-1200x1200-v1.png",
-            ],
+            "og:image": [share_image],
+            "og:image:type": ["image/png"],
+            "og:image:width": ["1200"],
+            "og:image:height": ["630"],
+            "og:image:alt": ["Codewire"],
             "twitter:card": ["summary_large_image"],
+            "twitter:image": [share_image],
+            "twitter:image:alt": ["Codewire"],
         }
         for key, values in share_expected.items():
             if parser.share.get(key) != values:

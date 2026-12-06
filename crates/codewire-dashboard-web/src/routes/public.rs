@@ -356,17 +356,31 @@ mod tests {
                 format!("{}{path}", origin()),
                 "{name}"
             );
+            let expected_image = format!("{}{}", origin(), crate::assets::SHARE_IMAGE_PATH);
             let images: Vec<&str> = html
                 .split("<meta property=\"og:image\" content=\"")
                 .skip(1)
                 .map(|rest| &rest[..rest.find('"').unwrap()])
                 .collect();
+            assert_eq!(images, [expected_image.as_str()], "{name}");
             assert_eq!(
-                images,
-                [
-                    format!("{}{}", origin(), crate::assets::SHARE_IMAGE_PATH),
-                    format!("{}{}", origin(), crate::assets::SHARE_IMAGE_SQUARE_PATH),
-                ],
+                content(&html, "property=\"og:image:type\""),
+                "image/png",
+                "{name}"
+            );
+            assert_eq!(
+                content(&html, "property=\"og:image:width\""),
+                "1200",
+                "{name}"
+            );
+            assert_eq!(
+                content(&html, "property=\"og:image:height\""),
+                "630",
+                "{name}"
+            );
+            assert_eq!(
+                content(&html, "property=\"og:image:alt\""),
+                "Codewire",
                 "{name}"
             );
             assert_eq!(content(&html, "property=\"og:type\""), "website", "{name}");
@@ -379,6 +393,23 @@ mod tests {
                 content(&html, "name=\"twitter:card\""),
                 "summary_large_image",
                 "{name}"
+            );
+            assert_eq!(
+                content(&html, "name=\"twitter:image\""),
+                expected_image,
+                "{name}"
+            );
+            assert_eq!(
+                content(&html, "name=\"twitter:image:alt\""),
+                "Codewire",
+                "{name}"
+            );
+            assert!(
+                html.contains(&format!(
+                    "<link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"{}\">",
+                    crate::assets::APPLE_TOUCH_ICON_PATH
+                )),
+                "{name} missing apple-touch-icon"
             );
         }
     }

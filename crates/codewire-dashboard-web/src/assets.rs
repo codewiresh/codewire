@@ -79,11 +79,15 @@ pub(crate) const DESKTOP_VIEWER_SCRIPT_PATH: &str = "/assets/codewire/desktop-vi
 pub(crate) const LOGO_PATH: &str = "/assets/codewire/logo-v1.svg";
 pub(crate) const BRAND_WORDMARK_PATH: &str = "/assets/codewire/brand-wordmark-v1.svg";
 pub(crate) const BRAND_ICON_PATH: &str = "/assets/codewire/brand-icon-v1.svg";
-/// The images a link to a public page shows when it is shared: the wordmark,
-/// centred, rendered from `logo/share-1200x630.svg` and
-/// `logo/share-1200x1200.svg` with `rsvg-convert`.
-pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v1.png";
-pub(crate) const SHARE_IMAGE_SQUARE_PATH: &str = "/assets/codewire/share-1200x1200-v1.png";
+/// The image a link to a public page shows when it is shared: the wordmark,
+/// centred inside a 630×630 safe square on a 1200×630 canvas, rendered from
+/// `logo/share-1200x630.svg` with `rsvg-convert`. Emit only one `og:image`
+/// tag per page; multiple tags cause Apple's LinkPresentation (iMessage) to
+/// render a split 2-up gallery collage.
+pub(crate) const SHARE_IMAGE_PATH: &str = "/assets/codewire/share-1200x630-v2.png";
+/// 180×180 PNG touch icon rendered from `logo/avatar.svg` with `rsvg-convert`
+/// for iOS/macOS LinkPresentation and Safari.
+pub(crate) const APPLE_TOUCH_ICON_PATH: &str = "/assets/codewire/apple-touch-icon-v1.png";
 const REX_ICON_PATH: &str = "/assets/codewire/tools/rex-v1.png";
 pub(crate) const CONSOLE_LOGO_PATH: &str = "/assets/codewire/console-logo-v1.svg";
 pub(crate) const ICONS_PATH: &str = "/assets/codewire/icons-v2.svg";
@@ -194,8 +198,8 @@ const ICONS: &str = include_str!("../../../packages/codewire-design/assets/icons
 const REX_ICON: &[u8] = include_bytes!("../../../packages/codewire-design/assets/tools/rex.png");
 const SHARE_IMAGE: &[u8] =
     include_bytes!("../../../packages/codewire-design/assets/share-1200x630.png");
-const SHARE_IMAGE_SQUARE: &[u8] =
-    include_bytes!("../../../packages/codewire-design/assets/share-1200x1200.png");
+const APPLE_TOUCH_ICON: &[u8] =
+    include_bytes!("../../../packages/codewire-design/assets/apple-touch-icon.png");
 const SCHIBSTED_GROTESK_LATIN: &[u8] =
     include_bytes!("../assets/fonts/SchibstedGrotesk-latin-5.3.0.woff2");
 const SCHIBSTED_GROTESK_LATIN_EXT: &[u8] =
@@ -371,7 +375,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (ICONS_PATH, SVG, ICONS.as_bytes()),
     (REX_ICON_PATH, "image/png", REX_ICON),
     (SHARE_IMAGE_PATH, "image/png", SHARE_IMAGE),
-    (SHARE_IMAGE_SQUARE_PATH, "image/png", SHARE_IMAGE_SQUARE),
+    (APPLE_TOUCH_ICON_PATH, "image/png", APPLE_TOUCH_ICON),
 ];
 
 const ASSET_PREFIX: &str = "/assets/codewire/";
@@ -600,6 +604,7 @@ mod tests {
                 ("demo-modal.js", DEMO_MODAL_SCRIPT_PATH),
                 ("theme.js", THEME_SCRIPT_PATH),
                 ("assets/brand-icon.svg", BRAND_ICON_PATH),
+                ("assets/apple-touch-icon.png", APPLE_TOUCH_ICON_PATH),
                 ("assets/brand-wordmark.svg", BRAND_WORDMARK_PATH),
                 ("assets/tools/rex.png", REX_ICON_PATH),
             ] {
@@ -623,8 +628,12 @@ mod tests {
             REX_ICON,
             include_bytes!("../../../apps/docs/zola/static/tools/rex.png")
         );
+        assert_eq!(
+            APPLE_TOUCH_ICON,
+            include_bytes!("../../../apps/docs/zola/static/apple-touch-icon.png")
+        );
         // A PNG's IHDR holds its width and height, big-endian, at bytes 16..24.
-        for (image, width, height) in [(SHARE_IMAGE, 1200, 630), (SHARE_IMAGE_SQUARE, 1200, 1200)] {
+        for (image, width, height) in [(SHARE_IMAGE, 1200, 630), (APPLE_TOUCH_ICON, 180, 180)] {
             assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
             assert_eq!(u32::from_be_bytes(image[16..20].try_into().unwrap()), width);
             assert_eq!(
