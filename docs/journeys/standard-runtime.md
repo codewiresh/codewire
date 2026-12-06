@@ -22,7 +22,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-create` | not yet observed | observed 2026-11-26 through `cw` (paused and unpaused warm-pool creates, cold create, and side-by-side `commodity` baseline, `#5602`); dashboard, SDK, uncached image disk and no-KVM pending not yet | not yet observed |
 | `standard-exec` | not yet observed | observed 2026-11-26 for `cw exec`, `cw run`, `cw shell --durable` persistence, `cw setup ssh` + OpenSSH login and `codewire.yaml` setup (`#5602`); dashboard terminal not yet | not yet observed |
 | `standard-application-secrets` | not yet observed | observed 2026-11-26 for setup and `cw exec` (`#5602`); unset check on a no-secrets sandbox not yet | not yet observed |
-| `standard-docker` | not yet observed | steps 1 to 3 observed 2026-11-26 (`#5602`); Docker-published preview port not yet | not yet observed |
+| `standard-docker` | not yet observed | steps 1 to 3 observed 2026-11-26 (`#5602`); Docker-published preview port and step 4 (shared `/tmp` bind mount, `#7117`) not yet | not yet observed |
 | `standard-network` | not yet observed | observed 2026-11-26 for allowed HTTPS, RFC1918 refusal, live `locked`/`open` policy switch, applied NetworkPolicy read, pre-bind self-check, credential interception and 11 min silent TCP hold (`#5602`, `#6399`); `cw --cloud policy log` no command yet (`#4000`) | not yet observed |
 | `standard-closed-egress` | not yet observed | not yet observed | not yet observed |
 | `standard-stop-start` | not yet observed | steps 1 to 3 observed 2026-11-24 and 2026-11-26 (`#5602`); step 4 not yet | not yet observed |
@@ -166,7 +166,8 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 
 - **Entry points:** `docker` in a shell or a command.
 - **States to exercise:** a container run; a published port reached through
-  a preview; two sandboxes side by side.
+  a preview; two sandboxes side by side; a bidirectional `/tmp` bind mount
+  between the workspace container and a sibling Docker container (`#7117`).
 - **Driving it:**
   1. `cw exec --in std-a -- docker run --rm busybox echo hello` prints `hello`.
   2. `cw exec --in std-a -- docker images -q` lists the image; the same command
@@ -175,8 +176,12 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
      disk, about half the room the VM's disks have on the sandbox's volume.
      Docker's data root is `/var/lib/docker` in the guest, outside the
      workspace container, so the workspace itself has no such directory.
-- **Proof:** the image ID present in one sandbox and absent in the other, and
-  Docker's data on its own disk.
+  4. Write a file under `/tmp` in the workspace container and run
+     `cw exec --in std-a -- docker run --rm -v /tmp:/shared alpine sh -c 'cat /shared/from-ws && echo from-docker > /shared/from-docker'`,
+     then read `/tmp/from-docker` from the workspace container (`#7117`).
+- **Proof:** the image ID present in one sandbox and absent in the other,
+  Docker's data on its own disk, and both files read back with their exact
+  contents across the workspace and container boundary.
 - **Observed:** steps 1 to 3 on Dev, 2026-11-26 (`cw v0.4.26`, source
   `f07496877d` with runtime digest
   `sha256:34d0586252dae97b2a87f9a4a6ee5f3ddf624aa450fbed3ca2d3f24ff09d5550`,
@@ -189,8 +194,8 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
   `vda` (`/workspace` + `/home/codewire`) and `35.1G` `vdb` disks,
   `docker info` reported `DockerRootDir=/var/lib/docker`, and
   `docker run --rm busybox df -h /` showed a `34.2G` overlay (~half the
-  sandbox volume). Reaching a Docker-published port through a preview is not
-  yet observed.
+  sandbox volume). Reaching a Docker-published port through a preview and step
+  4 (shared `/tmp` bidirectional bind mount, `#7117`) are not yet observed.
 
 ## `standard-closed-egress`: the first version refuses every workload connection
 

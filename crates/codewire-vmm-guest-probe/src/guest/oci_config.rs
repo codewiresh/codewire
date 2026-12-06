@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn tmp_mount_bind_mounts_shared_guest_tmpfs_with_nosuid_nodev_and_exec() {
         let plan = super::super::tests::test_workspace_plan();
-        for (hosted, systemd) in [(true, true), (true, false), (false, false)] {
+        for (hosted, systemd) in [(true, true), (true, false), (false, true), (false, false)] {
             let config: serde_json::Value = serde_json::from_slice(
                 &workspace_oci_config_with_options(&plan, true, true, hosted, systemd).unwrap(),
             )

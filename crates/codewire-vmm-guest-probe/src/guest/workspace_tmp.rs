@@ -77,4 +77,31 @@ mod tests {
         );
         assert!(options.contains(&"size=50%"), "missing size=50% in {data}");
     }
+
+    #[test]
+    fn prepare_workspace_tmp_fails_closed_when_mountpoint_is_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let mountpoint = root.path().join("workspace-tmp");
+        std::os::unix::fs::symlink(&target, &mountpoint).unwrap();
+
+        let mut mount_called = false;
+        let error = prepare_workspace_tmp_at(&mountpoint, |_, _, _, _, _| {
+            mount_called = true;
+            Ok(())
+        })
+        .expect_err("symlink mountpoint must fail closed");
+
+        assert!(
+            !mount_called,
+            "mount must not be called when mountpoint is a symlink"
+        );
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.to_string().contains("not a directory")),
+            "unexpected error for symlink mountpoint: {error:#}"
+        );
+    }
 }
