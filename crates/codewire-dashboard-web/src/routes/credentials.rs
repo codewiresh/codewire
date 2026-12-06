@@ -2132,11 +2132,11 @@ mod tests {
 
         assert_eq!(
             approved_message("claude-token-added"),
-            "Claude subscription token added."
+            "Claude (token) added."
         );
         assert_eq!(
             approved_message("claude-token-replaced"),
-            "Claude subscription token replaced."
+            "Claude (token) replaced."
         );
         assert!(valid_subscription_token(b"sk-ant-oat01-synthetic-token"));
         for token in [
@@ -2304,7 +2304,7 @@ mod tests {
                 < html.find("id=\"create-profile\"").unwrap()
         );
         // Rows open their actions from a menu with no per-row manage dialog;
-        // the profile row has Rename, Edit identities and Delete dialogs.
+        // the profile row has Rename, Edit credentials and Delete dialogs.
         assert_eq!(html.matches("data-dialog id=").count(), 19);
         assert!(!html.contains("data-dialog-auto-open"));
         assert!(!html.contains("<dialog open"));
@@ -2329,7 +2329,7 @@ mod tests {
         let (profile_primary, profile_dialogs) = profile_row.split_once("<dialog").unwrap();
         assert!(!profile_primary.contains("Revision"));
         assert!(profile_primary.contains(">Rename</button>"));
-        assert!(profile_primary.contains(">Edit identities</button>"));
+        assert!(profile_primary.contains(">Edit credentials</button>"));
         let profile_edit = profile_dialogs
             .split("id=\"profile-00000000-0000-4000-8000-000000000002-edit\"")
             .nth(1)
@@ -2402,7 +2402,7 @@ mod tests {
             .skip(1)
             .map(|item| item.split('>').nth(1).unwrap().split('<').next().unwrap())
             .collect();
-        assert_eq!(items, ["Rename", "Edit identities", "Delete"]);
+        assert_eq!(items, ["Rename", "Edit credentials", "Delete"]);
         assert!(menu.contains(&format!(
             "action=\"{PATH}#profile-{id}-rename\"><input type=\"hidden\" name=\"dialog\" value=\"profile-{id}-rename\">"
         )));
@@ -2459,10 +2459,7 @@ mod tests {
             rename_error_code(ErrorCode::PermissionDenied),
             "request-failed"
         );
-        assert_eq!(
-            approved_message("profile-renamed"),
-            "Credential profile renamed."
-        );
+        assert_eq!(approved_message("profile-renamed"), "Profile renamed.");
     }
 
     #[test]
@@ -2511,11 +2508,11 @@ mod tests {
             assert_eq!(html.matches("data-dialog-auto-open").count(), 1);
             assert_eq!(html.matches(escaped).count(), 1, "{dialog}");
             assert!(html.contains(&format!(
-                "id=\"{input}\" name=\"name\" autofocus maxlength=\"256\" {escaped} required>"
+                "id=\"{input}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" {escaped} required>"
             )));
             for (_, other) in additions.iter().filter(|(other, _)| *other != dialog) {
                 assert!(html.contains(&format!(
-                    "id=\"{other}\" name=\"name\" autofocus maxlength=\"256\" value=\"\" required>"
+                    "id=\"{other}\" name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" value=\"\" required>"
                 )));
             }
             // Keys, tokens, private keys and passphrases never carry a value.
@@ -2537,7 +2534,7 @@ mod tests {
         let message = approved_error("claude-token-invalid");
         assert_eq!(
             message,
-            "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token."
+            "That doesn't look like a Claude token. Run claude setup-token and paste the whole token."
         );
         let html = rendered_page(
             "add-claude-subscription-token",
@@ -2547,7 +2544,7 @@ mod tests {
             name,
         );
         assert!(html.contains(
-            "role=\"alert\">That doesn&#39;t look like a Claude subscription token. Run claude setup-token and paste the whole token.</p>"
+            "role=\"alert\">That doesn&#39;t look like a Claude token. Run claude setup-token and paste the whole token.</p>"
         ));
     }
 
@@ -2789,10 +2786,7 @@ mod tests {
 
     #[test]
     fn redirects_preserve_only_static_messages() {
-        assert_eq!(
-            approved_message("profile-created"),
-            "Credential profile created."
-        );
+        assert_eq!(approved_message("profile-created"), "Profile created.");
         assert!(approved_message("attacker text").is_empty());
         assert!(approved_error("attacker text").is_empty());
         assert_eq!(
@@ -3098,10 +3092,7 @@ mod tests {
                 "Claude sign-in needs Reconnect",
                 (String::new(), list.clone()),
             ),
-            (
-                "Claude subscription token needs replacing",
-                linked(15, "replace"),
-            ),
+            ("Claude (token) needs replacing", linked(15, "replace")),
             ("Codex needs Reconnect", linked(11, "reconnect")),
             ("GitHub needs Reconnect", linked(17, "reconnect")),
             ("OpenAI API key needs replacing", linked(12, "rotate")),

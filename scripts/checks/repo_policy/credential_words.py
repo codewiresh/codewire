@@ -1,26 +1,36 @@
-"""The credentials CLI uses only the words in docs/GLOSSARY.md (#4938).
+"""The credentials CLI and dashboard use only the words in docs/GLOSSARY.md (#4938).
 
 One thing had several names on screen ("access profile", "credential
 profile", "profile"; "platform", "cloud", "your Codewire account") and
 internal words reached it ("protected value", "hard expiry", "OAuth"). The
 glossary's "Words users see: credentials" fixes the words; this fails on a
-banned word in the text the credentials commands show.
+banned word in the text the credentials commands, dashboard routes, templates
+and editable fixtures show.
 
-The files, the banned words with the word to use, and the exceptions are in
-scripts/checks/contracts/credential-words.json, so the dashboard's files and
-words can join the same list.
+The files, the banned words with the word to use, and any exceptions are in
+scripts/checks/contracts/credential-words.json.
 
-What is checked, in each listed Rust file outside its tests:
-- a string literal with a space in it, or one that ends a sentence (`.`, `?`
-  or `!`), so prose and not an identifier, a key or a protocol name, and not
-  a URL;
-- whose statement shows it to a person: a print or `write!` macro, `bail!`,
-  `anyhow!`, `ensure!`, an error's `.context(` (a context is shown in the
-  error chain), `format!` (messages are built with it), a `const` (these files
-  keep their messages in constants), `with_next_step`, a clap `help`,
-  `about` or `long_about`, or a picker or prompt (`Choice::new`, `choose`,
-  `confirm`, `text`, a `prompt_*` helper);
-- and not a `tracing` macro's message, which only a log reads.
+What is checked:
+- In each listed Rust file outside its tests:
+  - a string literal with a space in it, or one that ends a sentence (`.`, `?`
+    or `!`), so prose and not an identifier, a key or a protocol name, and not
+    a URL;
+  - whose statement shows it to a person: a print or `write!` macro, `bail!`,
+    `anyhow!`, `ensure!`, an error's `.context(` (a context is shown in the
+    error chain), `format!` (messages are built with it), a `const` (these
+    files keep their messages in constants), `with_next_step`, a clap `help`,
+    `about` or `long_about`, a picker or prompt (`Choice::new`, `choose`,
+    `confirm`, `text`, a `prompt_*` helper), or a `match` arm (`=>`) returning
+    a message;
+  - and not a `tracing` macro's message, which only a log reads, and not an
+    `.expect(` panic message.
+  - If a literal carries HTML fragments, only its visible text and
+    user-visible attributes (`placeholder`, `title`, `aria-label`, `alt`) are
+    checked, not CSS classes or element IDs.
+- In each listed HTML file (Askama templates and design fixtures):
+  - visible text outside comments, `<script>`, `<style>`, Askama tags
+    (`{% ... %}`, `{{ ... }}`) and HTML tags, plus user-visible attributes
+    (`placeholder`, `title`, `aria-label`, `alt`).
 A statement runs back from the literal to the nearest `;`, `{` or `}` in the
 code with every literal's contents blanked, so a brace inside an earlier
 literal never ends it. A banned word's plural counts as the word.
@@ -46,9 +56,18 @@ SINKS = re.compile(
     # text, and the prompt_* helpers that ask at the terminal.
     r"|\bChoice::new\(|\b(?:choose|confirm|text)\(|\bprompt_[a-z_]+\("
 )
-LOG_ONLY = re.compile(r"\b(?:tracing::|debug!|trace!|info!|warn!|error!)")
+MATCH_ARM_RHS = re.compile(r"=>[^,;}]*$")
+LOG_ONLY = re.compile(r"\b(?:tracing::|debug!|trace!|info!|warn!|error!)|\.expect\(")
 LITERAL = re.compile(r'(?<![A-Za-z0-9_])(r#*)?"((?:[^"\\]|\\.)*)"', re.S)
 ITEM = re.compile(r"\b(?:fn|struct|enum|impl|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+HTML_SCRIPT_STYLE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.I | re.S)
+ASKAMA_TAG = re.compile(r"\{[%#].*?[%#]\}|\{\{.*?\}\}", re.S)
+HTML_TAG = re.compile(r"<[^>]+>", re.S)
+VISIBLE_ATTR = re.compile(r'\b(?:placeholder|title|aria-label|alt)\s*=\s*"([^"]*)"', re.I)
+# URLs and bare hostnames (e.g. `platform.openai.com/api-keys`) are external
+# addresses, not product vocabulary.
+URL_OR_HOST = re.compile(r"(?:https?://)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/[^\s)\"']*)?")
 
 
 def strip_comments(source: str) -> str:
@@ -83,7 +102,7 @@ def strip_comments(source: str) -> str:
 
 def test_start(source: str) -> int:
     """Where the file's own test module starts, or its end."""
-    match = re.search(r"#\[cfg\(test\)\]\s*mod\s+tests\b", source)
+    match = re.search(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*mod\s+tests\b", source)
     return match.start() if match else len(source)
 
 
@@ -125,9 +144,48 @@ def blank_literals(source: str) -> str:
 
 def statement_before(source: str, offset: int) -> str:
     """The text from the statement's start up to `offset`, in a `source`
-    whose literals are blanked."""
+    whose literals are blanked. A single-expression match arm block
+    `=> { "..." }` is included in the statement."""
     start = max(source.rfind(";", 0, offset), source.rfind("{", 0, offset), source.rfind("}", 0, offset))
+    if start >= 0 and source[start] == "{" and not source[start + 1 : offset].strip():
+        prev = source[:start].rstrip()
+        if prev.endswith("=>"):
+            return "=>"
     return source[start + 1 : offset]
+
+
+def html_visible_text(fragment: str) -> str:
+    """Visible text and user-visible attributes from an HTML/Askama fragment."""
+    cleaned = HTML_COMMENT.sub(" ", fragment)
+    cleaned = HTML_SCRIPT_STYLE.sub(" ", cleaned)
+    cleaned = ASKAMA_TAG.sub(" ", cleaned)
+    attrs = [m.group(1) for m in VISIBLE_ATTR.finditer(cleaned) if m.group(1).strip()]
+    visible = HTML_TAG.sub(" ", cleaned)
+    if attrs:
+        return f"{visible} {' '.join(attrs)}"
+    return visible
+
+
+def shown_html_texts(source: str) -> list[tuple[int, int, str]]:
+    """(offset, line, text) of visible text and user-visible attributes in HTML."""
+    # Blank multi-line comments, scripts, styles, and Askama tags while keeping newlines.
+    def keep_newlines(match: re.Match[str]) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in match.group(0))
+
+    cleaned = HTML_COMMENT.sub(keep_newlines, source)
+    cleaned = HTML_SCRIPT_STYLE.sub(keep_newlines, cleaned)
+    cleaned = ASKAMA_TAG.sub(keep_newlines, cleaned)
+    found = []
+    offset = 0
+    for lineno, line in enumerate(cleaned.splitlines(keepends=True), 1):
+        attrs = [m.group(1) for m in VISIBLE_ATTR.finditer(line) if m.group(1).strip()]
+        visible = re.sub(r"\s+", " ", HTML_TAG.sub(" ", line)).strip()
+        combined = " ".join(part for part in [visible, *attrs] if part).strip()
+        combined = URL_OR_HOST.sub(" ", combined).strip()
+        if combined and (" " in combined or combined.rstrip().endswith((".", "?", "!"))):
+            found.append((offset, lineno, combined))
+        offset += len(line)
+    return found
 
 
 def shown_literals(source: str) -> list[tuple[int, int, str]]:
@@ -138,13 +196,21 @@ def shown_literals(source: str) -> list[tuple[int, int, str]]:
     found = []
     for match in LITERAL.finditer(code, 0, end):
         text = match.group(2)
-        sentence = " " in text or text.rstrip().endswith((".", "?", "!"))
-        if not sentence or text.lstrip().startswith(("http://", "https://")):
+        if text.lstrip().startswith("<") or "</" in text:
+            text = html_visible_text(text.replace('\\"', '"'))
+        # Strip Rust format placeholders like `{ENROLLMENT_UNCERTAIN}` and
+        # external URLs/hostnames like `platform.openai.com/api-keys`.
+        check_text = re.sub(r"\{[A-Za-z0-9_.:?#-]*\}", " ", text)
+        check_text = URL_OR_HOST.sub(" ", check_text)
+        sentence = " " in check_text or check_text.rstrip().endswith((".", "?", "!"))
+        if not sentence or check_text.lstrip().startswith(("http://", "https://")):
             continue
         before = statement_before(structure, match.start())
-        if LOG_ONLY.search(before) or not SINKS.search(before):
+        if LOG_ONLY.search(before):
             continue
-        found.append((match.start(), code.count("\n", 0, match.start()) + 1, text))
+        if not SINKS.search(before) and not MATCH_ARM_RHS.search(before):
+            continue
+        found.append((match.start(), code.count("\n", 0, match.start()) + 1, check_text))
     return found
 
 
@@ -177,9 +243,11 @@ def scan(contract: dict, read) -> tuple[list[str], int]:
     for entry in contract["files"]:
         rel = entry["path"]
         source = read(rel)
-        spans = item_spans(strip_comments(source))
+        is_html = rel.endswith(".html")
+        spans = [] if is_html else item_spans(strip_comments(source))
         only = entry.get("items")
-        for offset, line, text in shown_literals(source):
+        shown = shown_html_texts(source) if is_html else shown_literals(source)
+        for offset, line, text in shown:
             if only and not any(
                 any(fnmatch.fnmatchcase(name, pattern) for pattern in only) and start <= offset <= stop
                 for name, start, stop in spans
@@ -205,8 +273,18 @@ def scan(contract: dict, read) -> tuple[list[str], int]:
 
 def self_test() -> list[str]:
     contract = {
-        "banned": {"access profile": "\"profile\"", "OAuth": "\"sign-in\"", "canceled": "\"cancelled\""},
-        "files": [{"path": "a.rs"}, {"path": "b.rs", "items": ["Credential*"]}],
+        "banned": {
+            "access profile": "\"profile\"",
+            "OAuth": "\"sign-in\"",
+            "canceled": "\"cancelled\"",
+            "hard expiry": "\"expiry date\"",
+            "enrollment": "\"sign-in\"",
+        },
+        "files": [
+            {"path": "a.rs"},
+            {"path": "b.rs", "items": ["Credential*"]},
+            {"path": "page.html"},
+        ],
         "exceptions": [
             {"file": "a.rs", "items": ["connect_*"], "reason": "track B"},
             {"file": "a.rs", "text": "kept OAuth", "reason": "a test of the exception"},
@@ -229,12 +307,24 @@ def self_test() -> list[str]:
             'fn picked() { let c = vec![Choice::new("OAuth app", "pick it")]; }\n'
             'fn plural() { let x = y.context("list local access profiles")?; }\n'
             'const LINK: &str = "https://example.test/oauth thing";\n'
+            'fn mapped(code: &str) -> &\'static str { match code {\n'
+            '    "OAuth pattern" => "plain sign-in",\n'
+            '    "bad" => "OAuth sign-in failed.",\n'
+            '    _ => "",\n'
+            '} }\n'
+            'fn html_frag() { format!("<div class=\\"cw-device-enrollment\\"><p>Connected.</p></div>"); }\n'
             '#[cfg(test)]\nmod tests { fn t() { assert_eq!(x, "no access profile"); } }\n'
         ),
         "b.rs": (
             'pub(crate) enum CredentialsCommand {\n'
             '    #[command(about = "Set one OAuth identity")]\n    Set,\n}\n'
             'pub(crate) struct Other {\n    #[arg(help = "an OAuth flag elsewhere")]\n    x: bool,\n}\n'
+        ),
+        "page.html": (
+            '<div class="cw-device-enrollment"><label>Hard expiry (UTC)</label></div>\n'
+            '<input name="oauth_name" placeholder="OAuth account">\n'
+            '<!-- Hard expiry in a comment -->\n'
+            '{% if page.enrollment %}<p>Sign in with your account.</p>{% endif %}\n'
         ),
     }
     failures, _ = scan(contract, files.__getitem__)
@@ -245,7 +335,10 @@ def self_test() -> list[str]:
         'a.rs:12: "access profile" on screen; use "profile"',
         'a.rs:13: "OAuth" on screen; use "sign-in"',
         'a.rs:14: "access profile" on screen; use "profile"',
+        'a.rs:18: "OAuth" on screen; use "sign-in"',
         'b.rs:2: "OAuth" on screen; use "sign-in"',
+        'page.html:1: "hard expiry" on screen; use "expiry date"',
+        'page.html:2: "OAuth" on screen; use "sign-in"',
         f"{CONTRACT_REL}: the exception for a.rs text 'a line since rewritten' matches nothing; remove it",
     ]
     if failures != wanted:

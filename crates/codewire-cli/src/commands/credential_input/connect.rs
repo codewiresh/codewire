@@ -160,7 +160,8 @@ pub(in crate::commands) fn read_claude_token(
 }
 
 /// What a connect says when it stops before anything was saved.
-pub(in crate::commands) const CANCELED: &str = "canceled; no credential was changed";
+pub(in crate::commands) const CANCELED: &str =
+    crate::commands::credentials::output::refusal::CANCELLED;
 
 /// The provider a `connect` names, as both stores record it.
 pub(in crate::commands) fn provider_id(provider: CredentialConnectProviderArg) -> &'static str {
@@ -390,7 +391,10 @@ async fn connect_with<S: ConnectStore>(
             is_terminal,
             prompt,
         )? {
-            eprintln!("Canceled; no credential was changed.");
+            eprintln!(
+                "{}",
+                crate::commands::credentials::output::refusal::CANCELLED
+            );
             anyhow::ensure!(!args.guided, CANCELED);
             return Ok(());
         }

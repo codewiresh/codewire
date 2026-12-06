@@ -76,7 +76,7 @@ pub(in crate::commands) fn confirm(
             };
             let confirmed = prompt_confirm_default_no(&question)?;
             if !confirmed {
-                eprintln!("Cancelled; nothing was changed.");
+                eprintln!("{}", refusal::CANCELLED);
             }
             Ok(confirmed)
         }

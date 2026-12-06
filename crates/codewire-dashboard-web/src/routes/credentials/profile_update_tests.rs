@@ -606,11 +606,11 @@ fn confirmation_ids_and_saved_edit_reach_messages_are_validated() {
     };
     assert_eq!(
         message(&updated(reach(3, 1, 2))),
-        "Credential profile updated. Applied to 3 running environments. 2 stopped ones get it when they start, and 1 at its next restart."
+        "Profile updated. Applied to 3 running environments. 2 stopped ones get it when they start, and 1 at its next restart."
     );
     assert_eq!(updated(reach(0, 0, 0)), "profile-updated");
-    assert_eq!(message("profile-updated"), "Credential profile updated.");
-    assert_eq!(message("profile-renamed"), "Credential profile renamed.");
+    assert_eq!(message("profile-updated"), "Profile updated.");
+    assert_eq!(message("profile-renamed"), "Profile renamed.");
     for code in [
         "profile-updated-3-1",
         "profile-updated-3-1-2-4",

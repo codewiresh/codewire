@@ -413,7 +413,7 @@ test.describe("server-rendered public, auth, and account routes", () => {
     await expect(editor).toBeVisible();
     await expect(page.locator("dialog[open]")).toHaveCount(1);
     await expect(editor.getByRole("alert")).toHaveText(
-      "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token.",
+      "That doesn't look like a Claude token. Run claude setup-token and paste the whole token.",
     );
     await expect(editor.getByLabel("Credential name", { exact: true })).toHaveValue("Synthetic Claude plan");
     await expect(editor.getByLabel("Token", { exact: true })).toHaveValue("");

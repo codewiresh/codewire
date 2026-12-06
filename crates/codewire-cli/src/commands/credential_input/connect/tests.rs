@@ -309,7 +309,7 @@ async fn a_ctrl_c_after_the_provider_answers_saves_nothing() {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.to_string(), "canceled; no credential was changed");
+        assert_eq!(error.to_string(), "Cancelled; nothing was changed.");
         assert_eq!(store.approvals, 1);
         // What the provider approved is discarded, never saved (#4904).
         assert_eq!(store.discarded, 1);

@@ -433,7 +433,7 @@ test.describe("managed provider credential browser journey", () => {
       await renameProfile.getByRole("textbox", { name: "New name", exact: true }).fill(profileName);
       await renameProfile.getByRole("button", { name: "Save name", exact: true }).click();
       await expect(page).toHaveURL(`${ssrUrl}${settingsPath}&message=profile-renamed`);
-      await expect(page.getByRole("status")).toHaveText("Credential profile renamed.");
+      await expect(page.getByRole("status")).toHaveText("Profile renamed.");
       await expect(page.locator(".cw-profile-row", { hasText: createdName })).toHaveCount(0);
       profileRow = page.locator(".cw-profile-row", { hasText: profileName });
       await expect(profileRow).toHaveCount(1);

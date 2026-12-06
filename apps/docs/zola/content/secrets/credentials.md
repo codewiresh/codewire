@@ -1,7 +1,7 @@
 ---
 title: Credentials
-description: Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a credential profile.
-updated: 2026-12-05
+description: Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a profile.
+updated: 2026-12-06
 weight: 1
 aliases: ["/guides/credentials"]
 ---
@@ -24,7 +24,7 @@ cw create --cloud --name app --profile work
 cw create --local --name app --path . --profile work
 ```
 
-Every `cw credentials` command names its store before the subcommand: `--cloud` (platform store; works with cloud sandboxes and local VMs) or `--local` (Linux Secret Service / macOS Keychain; local VMs only). API keys and tokens are read from a hidden prompt or stdin, never CLI arguments.
+Every `cw credentials` command names its store before the subcommand: `--cloud` (in your Codewire account; works with cloud sandboxes and local VMs) or `--local` (on this computer, using Linux Secret Service or macOS Keychain; local VMs only). API keys and tokens are read from a hidden prompt or stdin, never CLI arguments.
 
 ## Add or connect providers
 
@@ -72,6 +72,6 @@ cw credentials --cloud delete NAME                # revokes first if active
 
 {% details(title="Revocation behavior and local Secret Service notes") %}
 - **Revoking:** for Codex sign-ins and GitHub App connections, Codewire also asks OpenAI/GitHub to revoke the token (remove the GitHub App authorization in GitHub settings to sever it completely). For API keys, also revoke them in your provider's console.
-- **Local store:** requires an unlocked Secret Service on Linux (GNOME Keyring / KWallet) or Keychain on macOS. Claude setup tokens are cloud-store only.
+- **On this computer (`--local`):** requires an unlocked Secret Service on Linux (GNOME Keyring / KWallet) or Keychain on macOS.
 - **Your own keys inside a local VM:** requests without Codewire's placeholder bypass the broker and follow the VM's [egress policy](@/secrets/egress.md).
 {% end %}

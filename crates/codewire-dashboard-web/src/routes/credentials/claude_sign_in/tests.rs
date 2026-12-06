@@ -166,7 +166,9 @@ mod rendered {
         assert!(add.contains(
             "action=\"/settings/credentials/_actions/credentials/claude-sign-in/start?org=sample-org\""
         ));
-        assert!(add.contains("name=\"name\" autofocus maxlength=\"256\" value=\"Work Claude\""));
+        assert!(add.contains(
+            "name=\"name\" autofocus maxlength=\"256\" placeholder=\"Up to 256 characters\" value=\"Work Claude\""
+        ));
         assert!(add.contains(">Continue</button>"));
         assert!(!add.contains("name=\"code\""));
         assert!(!add.contains("name=\"credential_id\""));

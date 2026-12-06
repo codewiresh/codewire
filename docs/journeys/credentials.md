@@ -32,7 +32,7 @@ observed**.
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
 | `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, and main 8880d56e7, 2026-11-21 (a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone, 0700 and 0600; a root with nothing set uses Secret Service and says so first; the upgraded root, the 0644 refusal and a due refresh not yet observed) | the macOS file store; not part of this check | local stores only |
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
-| `cred-wording` | not yet observed | not yet observed | not yet observed |
+| `cred-wording` | partly observed, 2026-12-06 (#4938): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, and `delete --yes`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions; interactive sign-in cancel at a pty not yet observed | not yet observed | not yet observed (dashboard wording verified in SSR unit tests and `credential-words`; Dev browser walk pending delivery) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
 | `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
 | `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
@@ -1269,7 +1269,17 @@ dashboard's half.
   (`scripts/checks/contracts/credential-words.json`) and skips the
   exceptions it names; a word outside those files is caught only by the
   walk.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Linux, 2026-12-06 (#4938), with a built
+  `cw` in a throwaway `HOME` (`local_credential_store = "file"`, no host
+  keyring): `cw --help`, `cw credentials --help`, `cw credentials add --help`,
+  first-run empty state, signed-out `--cloud list`, empty stdin
+  (`Nothing was entered; nothing was saved`), invalid and valid `--expires-at`
+  dates (`2027-11-15`), duplicate name, wrong kind for a profile slot,
+  not-found credential and profile, piped unconfirmed `delete`, and `delete
+  --yes` all matched the glossary wording, and
+  `python3 scripts/checks/repo_checks.py credential-words` passed across 54
+  files (1,825 shown texts, zero exceptions). Interactive sign-in cancel at a
+  pty, macOS, and the Dev dashboard browser walk are not yet observed.
 
 ## 15. `cred-pickers`: what each guided picker offers
 

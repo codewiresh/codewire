@@ -804,7 +804,7 @@ async fn unusable_additions_reopen_their_dialog_with_the_name_and_no_secret() {
         let (status, headers, html) = submit_addition(&dashboard.origin, dialog, false).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{dialog}");
         let message = if dialog == "add-claude-subscription-token" {
-            "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token."
+            "That doesn't look like a Claude token. Run claude setup-token and paste the whole token."
         } else {
             "The credential submission is invalid."
         };

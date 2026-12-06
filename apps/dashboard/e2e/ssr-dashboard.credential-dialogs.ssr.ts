@@ -113,7 +113,7 @@ test("nine full-row choices open focused provider editors with Back and one foot
     if (name.includes("key")) {
       await expect(editor.getByRole("combobox")).toHaveCount(0);
       await expect(editor.getByLabel("Credential name", { exact: true })).toBeFocused();
-      await expect(editor.getByLabel("Hard expiry (UTC)", { exact: true })).not.toBeVisible();
+      await expect(editor.getByLabel("Expiry date (UTC)", { exact: true })).not.toBeVisible();
     }
     if (name === "Connect Antigravity") {
       // The name first; the sign-in starts on Continue, so no code field yet.
@@ -209,7 +209,7 @@ test("SSH chooses Generate or Import and Back clears private values only after d
 test("rows keep status and expiry visible and open focused editors straight from their menu", { tag: "@mobile" }, async ({ page }) => {
   // Anchored on the menu's name, which stays put when the label text is replaced below.
   const row = page.locator(".cw-credential-row").filter({ has: page.locator('summary[aria-label="Actions for Work API"]') });
-  await expect(row.locator(".cw-credential-identity")).toContainText("Expires 2026-12-31 12:00 UTC");
+  await expect(row.locator(".cw-credential-identity")).toContainText("Expires December 31, 2026");
   await expect(row.locator(".cw-credential-status")).toHaveText("Active");
   await expect(row).not.toContainText("Generation");
   // No intermediary manage step: the row menu holds the actions themselves.
@@ -363,8 +363,8 @@ test("profile rows open exact-revision editors from their menu with native valid
   await discard(page);
   await expect(create).toBeFocused();
   const menu = await rowMenu(row);
-  await expect(menuItems(menu)).toHaveText(["Rename", "Edit identities", "Delete"]);
-  await action(menu, "Edit identities").click();
+  await expect(menuItems(menu)).toHaveText(["Rename", "Edit credentials", "Delete"]);
+  await action(menu, "Edit credentials").click();
   const edit = dialog(page, "Edit work");
   await footer(edit, "Save profile");
   await expect(edit.getByText("Revision 7. Saving creates a new revision; existing Sandboxes keep their bound revision.", { exact: true })).not.toBeVisible();
@@ -377,13 +377,13 @@ test("profile rows open exact-revision editors from their menu with native valid
   await codex.selectOption("fixture-codex");
   await action(edit, "Close").click();
   await expect(prompt(page)).not.toBeVisible();
-  await expect(action(menu, "Edit identities")).toBeFocused();
-  await action(menu, "Edit identities").click();
+  await expect(action(menu, "Edit credentials")).toBeFocused();
+  await action(menu, "Edit credentials").click();
   await edit.locator('[name="expected_revision"]').evaluate((node: HTMLInputElement) => { node.value = "8"; });
   await codex.selectOption("");
   await action(edit, "Close").click();
   await discard(page);
-  await action(menu, "Edit identities").click();
+  await action(menu, "Edit credentials").click();
   await expect(codex).toHaveValue("fixture-codex");
   await expect(edit.locator('[name="expected_revision"]')).toHaveValue("8");
   expect(posts).toBe(0);
@@ -532,7 +532,7 @@ test("reconnect consent and destructive confirms preserve exact authority and ne
   await action(revoked, "Delete").click();
   const deleted = dialog(page, "Delete Old Anthropic?");
   await footer(deleted, "Delete credential", true);
-  await expect(deleted).toContainText("no profile references");
+  await expect(deleted).toContainText("no profile uses");
   await action(deleted, "Cancel").click();
   expect(posts).toHaveLength(1);
 });
@@ -749,7 +749,7 @@ test("an empty credentials page keeps both add actions and says what to do", asy
   await page.goto(`${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/settings-credentials-empty.html`);
   const credentials = page.getByRole("region", { name: "Credentials", exact: true });
   const profiles = page.getByRole("region", { name: "Profiles", exact: true });
-  await expect(credentials).toContainText("No credentials yet. Add a provider account, API key or SSH identity to get started.");
+  await expect(credentials).toContainText("No credentials yet. Add a sign-in, API key or SSH key to get started.");
   await expect(profiles).toContainText("No profiles yet. Create a profile from your credentials, then select it for a Sandbox.");
   await expect(action(credentials, "Add credential")).toBeVisible();
   await expect(action(profiles, "Create profile")).toBeVisible();

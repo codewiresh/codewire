@@ -166,7 +166,7 @@ fn choose_profile(profiles: &[(String, String)]) -> anyhow::Result<String> {
     if let Some((_, selector)) = profiles.get(index) {
         return Ok(selector.clone());
     }
-    guided::text("New profile name", None, |name| {
+    guided::text(super::credential_input::PROFILE_NAME_HELP, None, |name| {
         AccessProfileName::parse(name)
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -505,7 +505,7 @@ pub(super) async fn profile_choices(
             ));
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        anyhow::bail!("local protected storage is unavailable on this host");
+        anyhow::bail!("local credential storage is unavailable on this host");
     }
     let client = platform_client(globals)?;
     Ok(order_profile_choices(

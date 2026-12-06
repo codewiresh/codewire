@@ -1556,7 +1556,7 @@ fn attention_notice(form: &str) -> &'static str {
         "linq" => "Linq API key needs replacing",
         "blooio" => "Blooio API key needs replacing",
         "sendblue" => "Sendblue iMessage credential needs replacing",
-        "claude-token" => "Claude subscription token needs replacing",
+        "claude-token" => "Claude (token) needs replacing",
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
         "registry" => "Container registry credential needs replacing",
@@ -2131,7 +2131,7 @@ mod tests {
                 .map(|attention| attention.notice)
                 .collect::<Vec<_>>()
         };
-        let notice = ["Claude subscription token needs replacing"];
+        let notice = ["Claude (token) needs replacing"];
         assert!(attention(1).is_empty());
         // Expiring soon still works; expired and revoked do not.
         assert!(attention(2).is_empty());

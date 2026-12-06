@@ -64,7 +64,7 @@ fn choose_inner(title: &str, choices: &[Choice], echo: bool) -> anyhow::Result<u
             }
             Ok(index)
         }
-        PickerOutcome::Canceled => anyhow::bail!("canceled; nothing selected"),
+        PickerOutcome::Canceled => anyhow::bail!(super::credentials::output::refusal::CANCELLED),
         PickerOutcome::Unavailable => anyhow::bail!("selection needs an interactive terminal"),
     }
 }
@@ -81,7 +81,7 @@ pub(crate) fn text(
         validate,
         &Capabilities::from_process(OutputMode::Text),
     )?
-    .ok_or_else(|| anyhow::anyhow!("canceled; no value entered"))?;
+    .ok_or_else(|| anyhow::anyhow!(super::credentials::output::refusal::CANCELLED))?;
     completed(label, &value);
     Ok(value)
 }

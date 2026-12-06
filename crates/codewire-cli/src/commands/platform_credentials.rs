@@ -406,7 +406,7 @@ impl ConnectStore for CloudConnectStore<'_> {
         let scope = provider_id(provider);
         let Some(current) = find_name(self.client, CredentialName::parse(name), Some(scope))
             .await
-            .context("inspect existing platform credential before enrollment")?
+            .context("inspect existing cloud credential before signing in")?
         else {
             admit_new_name(name)?;
             return Ok(None);
@@ -433,7 +433,7 @@ impl ConnectStore for CloudConnectStore<'_> {
         let kind = cloud_connected_kind(provider);
         let mut credentials = list_all(self.client)
             .await
-            .context("inspect existing platform credentials before enrollment")?;
+            .context("inspect existing cloud credentials before signing in")?;
         credentials.retain(|credential| {
             credential.provider == provider_id(provider) && credential.authentication_kind == kind
         });
@@ -641,7 +641,7 @@ impl ConnectStore for CloudConnectStore<'_> {
             Ok(enrolled) => enrolled,
             Err(Some(error)) => return Err(refused_connect(client, &target, error).await),
             Err(None) => anyhow::bail!(
-                "enrollment cancelled; inspect the credential by name before retrying because storage acknowledgement may be unknown"
+                "sign-in cancelled; inspect the credential by name before retrying because it may already have been saved"
             ),
         };
         let (who, expires) = match target.provider {
@@ -948,7 +948,7 @@ async fn start_claude_sign_in(
             .authorize_url
             .starts_with("https://claude.com/cai/oauth/authorize?")
             && !started.sign_in.is_empty(),
-        "platform returned an invalid Claude sign-in"
+        "Codewire returned an invalid Claude sign-in"
     );
     let pasted = login_screen::claude_sign_in_code(screen, &started.authorize_url)?;
     Ok((started.sign_in, pasted))
@@ -999,7 +999,7 @@ fn oauth_connection_request(
                 && existing.name.eq_ignore_ascii_case(name)
                 && !existing.id.is_empty()
                 && existing.revocation_generation > 0,
-            "platform credential belongs to a different provider or authentication kind, or its metadata is invalid; inspect it before reconnecting"
+            "cloud credential belongs to a different provider or kind, or its metadata is invalid; inspect it before reconnecting"
         );
         request.name = existing.name.clone();
         request.credential_id = Some(existing.id.clone());

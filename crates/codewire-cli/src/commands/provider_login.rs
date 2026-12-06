@@ -42,7 +42,7 @@ use codewire_protected_store::ProtectedValue;
 use super::credential_input::connect::Interrupt;
 use super::login_screen::SignInScreen;
 
-const CANCELLED: &str = "login cancelled; no credential was changed";
+const CANCELLED: &str = super::credentials::output::refusal::CANCELLED;
 
 /// How long a cancel waits for OpenAI to revoke the unsaved sign-in: the
 /// lookup and the request together.

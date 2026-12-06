@@ -196,19 +196,21 @@ Official client libraries for the Codewire API, in this repository under
 The words the CLI, the dashboard and the docs use for credentials and
 profiles (#4938), from the approved credentials screens. Internal names in
 code and in these docs above may differ; what reaches the screen uses the
-"Use" column, and `scripts/ci/verify/check-credential-words.py` fails on the
-"Never on screen" column in the credential files it lists. Command and flag
-names don't change: `profiles`, `rotate` and `--cloud` stay.
+"Use" column, and `python3 scripts/checks/repo_checks.py credential-words`
+(contract `scripts/checks/contracts/credential-words.json`) fails on the
+"Never on screen" column in the credential CLI, dashboard and fixture files it
+lists. Command and flag names don't change: `profiles`, `rotate` and `--cloud`
+stay.
 
 | Use | Means | Never on screen |
 | --- | --- | --- |
 | credential | a sign-in or a key for a provider | identity, provider identity, protected credential, protected value |
-| profile | the set of credentials a sandbox or VM may use, one per provider | access profile, credential profile, profile members |
+| profile | the set of credentials a sandbox or VM may use, one per provider | access profile, credential profile, profile member, profile members, runtime adapter, bindings are not reassigned |
 | on this computer | where a local VM's credentials are kept | local store, local authority, credential authority |
 | in your Codewire account | where a cloud Sandbox's credentials are kept | platform, cloud store |
 | sign-in, sign in | the browser flow for Codex, GitHub, Claude (sign-in) and Antigravity | OAuth, enrollment |
 | API key | an Anthropic, OpenAI or Gemini key | raw key |
-| token | Claude (token), from `claude setup-token` | subscription token |
+| token, setup token | Claude (token), the setup token from `claude setup-token` | subscription token |
 | SSH key | a key for SSH and Git | |
 | revoke | stop a credential working and keep its name | disable |
 | replace | put a new key under the same name (the command stays `rotate`) | raw rotation |

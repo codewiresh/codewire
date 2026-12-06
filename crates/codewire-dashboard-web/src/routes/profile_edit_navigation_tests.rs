@@ -213,7 +213,7 @@ async fn a_sign_in_edit_asks_then_sends_exactly_the_environments_it_listed() {
         .await
         .unwrap();
     assert!(page.text().await.unwrap().contains(
-        "role=\"status\">Credential profile updated. Applied to 2 running environments. 1 stopped one gets it when it starts.</div>"
+        "role=\"status\">Profile updated. Applied to 2 running environments. 1 stopped one gets it when it starts.</div>"
     ));
 
     let sent = sent.lock().unwrap();

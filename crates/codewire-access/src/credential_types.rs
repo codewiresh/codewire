@@ -253,7 +253,7 @@ pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
             ANTIGRAVITY_OAUTH_HOST,
         ],
         detail: "sign in with Google for Gmail and Calendar",
-        how: "Gmail: Google OAuth sign-in; defaults to read and draft at the front door",
+        how: "Gmail: Google sign-in; defaults to read and draft at the front door",
     },
     CredentialType {
         word: "slack",
@@ -268,7 +268,7 @@ pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
         agent: AgentHolds::Placeholder("CODEWIRE_SLACK_TOKEN"),
         hosts: &[SLACK_API_HOST],
         detail: "sign in with Slack (@Codewire bot or user)",
-        how: "Slack: Slack OAuth v2 sign-in",
+        how: "Slack: Slack sign-in",
     },
     CredentialType {
         word: "notion",
@@ -283,7 +283,7 @@ pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
         agent: AgentHolds::Placeholder("CODEWIRE_NOTION_TOKEN"),
         hosts: &[NOTION_API_HOST],
         detail: "sign in with Notion and pick pages or databases",
-        how: "Notion: Notion OAuth 2.0 sign-in",
+        how: "Notion: Notion sign-in",
     },
     CredentialType {
         word: "linq",

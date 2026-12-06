@@ -58,7 +58,7 @@ pub(super) fn pinned_platform_clients(
     let authority = environment
         .platform_source_authority
         .as_ref()
-        .context("the native environment's platform profile has no pinned selection")?;
+        .context("the local VM's cloud profile has no pinned selection")?;
     Ok(
         codewire_access::ManagedCredentialClients::from_profile_slots(
             authority.profile_slots.iter().map(String::as_str),
@@ -77,9 +77,7 @@ pub(super) fn require_managed_agent_client(
             codewire_access::ManagedAgent::Agy => "Antigravity or Gemini",
             codewire_access::ManagedAgent::Pi => "Anthropic, Codex, OpenAI, Antigravity or Gemini",
         };
-        anyhow::bail!(
-            "the native environment's selected credential profile has no {provider} provider"
-        );
+        anyhow::bail!("the local VM's selected profile has no {provider} credential");
     }
     Ok(())
 }

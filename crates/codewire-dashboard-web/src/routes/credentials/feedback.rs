@@ -11,22 +11,22 @@ pub(crate) fn approved_message(code: &str) -> &'static str {
         "identity-saved" => "Git commit identity saved.",
         "credential-added" => "API key credential added.",
         "registry-added" => "Container registry credential added.",
-        "credential-generated" => "SSH identity generated.",
-        "credential-imported" => "SSH identity imported.",
+        "credential-generated" => "SSH key generated.",
+        "credential-imported" => "SSH key imported.",
         "credential-renamed" => "Credential renamed.",
         "credential-rotated" => "API key credential rotated.",
-        "claude-token-added" => "Claude subscription token added.",
-        "claude-token-replaced" => "Claude subscription token replaced.",
+        "claude-token-added" => "Claude (token) added.",
+        "claude-token-replaced" => "Claude (token) replaced.",
         "credential-revoked" => "Credential revoked.",
         "credential-deleted" => "Credential deleted.",
         "credential-connected" => "Credential connected.",
         "github-app-connected" => "GitHub connected through the GitHub App.",
         "github-permissions-updated" => "GitHub permissions updated.",
         "github-app-installed" => "GitHub App installed.",
-        "profile-created" => "Credential profile created.",
-        "profile-updated" => "Credential profile updated.",
-        "profile-renamed" => "Credential profile renamed.",
-        "profile-deleted" => "Credential profile deleted.",
+        "profile-created" => "Profile created.",
+        "profile-updated" => "Profile updated.",
+        "profile-renamed" => "Profile renamed.",
+        "profile-deleted" => "Profile deleted.",
         code => {
             let msg = claude_sign_in::approved_message(code);
             if msg.is_empty() {
@@ -50,7 +50,7 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
         "credential-invalid" => "The credential submission is invalid.",
         "registry-invalid" => "Check the registry preset or host, username, and password or token.",
         "claude-token-invalid" => {
-            "That doesn't look like a Claude subscription token. Run claude setup-token and paste the whole token."
+            "That doesn't look like a Claude token. Run claude setup-token and paste the whole token."
         }
         "credential-conflict" => "The credential changed. Reload and try again.",
         "credential-in-use" => {
@@ -84,12 +84,12 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
         "profile-invalid" => {
             "Check the profile name and selected credentials. Use 1–128 lowercase letters, numbers, hyphens, underscores or dots; start and end with a letter or number."
         }
-        "profile-conflict" => "The credential profile changed. Reload and try again.",
+        "profile-conflict" => "The profile changed. Reload and try again.",
         "profile-rename-conflict" => {
             "Another profile already uses that name, or this profile changed. Choose a different name, or reload and try again."
         }
-        "profile-in-use" => "The credential profile is still in use and cannot be deleted.",
-        "request-failed" => "The credential profile change could not be completed. Try again.",
+        "profile-in-use" => "The profile is still in use and cannot be deleted.",
+        "request-failed" => "The profile change could not be completed. Try again.",
         code => {
             let err = claude_sign_in::approved_error(code);
             if err.is_empty() {

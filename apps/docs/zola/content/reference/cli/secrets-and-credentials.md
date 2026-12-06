@@ -1,7 +1,7 @@
 ---
 title: Secrets and credentials
 description: cw secrets for application secrets and cw credentials for provider credentials and profiles.
-updated: 2026-12-04
+updated: 2026-12-06
 weight: 5
 aliases: ["/cli/secrets-and-credentials"]
 ---
@@ -27,12 +27,12 @@ cw secrets projects create
 
 `cw` asks for missing choices and keeps supplied flags. Use arrows or type to
 filter a menu, then Enter to select. Invalid names can be corrected in place.
-Escape, Ctrl-C, or Ctrl-D cancels; protected values stay hidden, including when
-correcting or canceling them. Prompts and completed answers appear on stderr;
+Escape, Ctrl-C, or Ctrl-D cancels; secret values stay hidden, including when
+correcting or cancelling them. Prompts and completed answers appear on stderr;
 credential and secret values never appear in summaries or arguments.
 
 Scripts and JSON commands never open menus. Supply the store and all required
-metadata explicitly before piping a protected value. The full forms below work
+metadata explicitly before piping a key or token. The full forms below work
 for automation as well as interactive use.
 
 ## cw secrets
@@ -122,9 +122,9 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
 | `registry` | Docker Hub, GHCR, or private registry host, username, and password or token from stdin |
-| `gmail` | Gmail: Google OAuth sign-in; defaults to read and draft at the front door |
-| `slack` | Slack: Slack OAuth v2 sign-in |
-| `notion` | Notion: Notion OAuth 2.0 sign-in |
+| `gmail` | Gmail: Google sign-in; defaults to read and draft at the front door |
+| `slack` | Slack: Slack sign-in |
+| `notion` | Notion: Notion sign-in |
 | `linq`, `blooio` | API key from stdin |
 | `sendblue` | API key or 1-click pairing |
 
@@ -132,9 +132,9 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 
 Guided `add`, `connect`, and `generate` ask for missing provider, name, and
 SSH-file choices. Menus offer providers supported by the chosen store. After a
-successful guided enrollment, `cw` offers optional profile assignment; choosing
-or canceling that later step keeps the saved credential. Assignment binds the
-exact saved identity, even if its name changes while the menu is open.
+successful guided add or sign-in, `cw` offers optional profile assignment; choosing
+or cancelling that later step keeps the saved credential. Assignment binds the
+exact saved credential, even if its name changes while the menu is open.
 
 Repeating `connect` with an existing name reconnects after confirmation (`-y`).
 Declining the reconnect stops the walkthrough without changing a profile.
@@ -182,10 +182,10 @@ cw credentials --local profiles default NAME                       # make NAME y
 
 Guided `credentials set` offers an existing profile or a new name, then a
 compatible active credential for the selected provider. If none exists, it
-offers the supported connection, API-key, or SSH setup route and returns to the
-profile selection. Canceling before enrollment leaves the profile unchanged.
+offers the supported sign-in, API-key, or SSH setup route and returns to the
+profile selection. Cancelling before saving leaves the profile unchanged.
 
-A profile names one identity per slot. The `codex` slot takes a Codex sign-in
+A profile names one credential per slot. The `codex` slot takes a Codex sign-in
 or an OpenAI API key, `openai` an OpenAI API key, `anthropic` (alias `claude`)
 an Anthropic API key, a Claude (token), or a Claude (sign-in), `gemini` a
 Gemini API key, `antigravity` an Antigravity sign-in, and `ssh` an SSH key.

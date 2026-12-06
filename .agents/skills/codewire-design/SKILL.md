@@ -217,7 +217,8 @@ simple." Don't over-tune: no optical offsets for text.
   Policy: `scripts/checks/contracts/design-token-policy.json`.
 
 Credentials and profiles on screen use the words in `docs/GLOSSARY.md`,
-"Words users see: credentials".
+"Words users see: credentials", which
+`python3 scripts/checks/repo_checks.py credential-words` checks.
 
 ## 7. Semantics
 

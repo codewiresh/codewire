@@ -638,7 +638,7 @@ enum Command {
     },
     #[command(about = "Manage secrets and secret projects")]
     Secrets(SecretsArgs),
-    #[command(about = "Manage protected credentials and access profiles")]
+    #[command(about = "Manage credentials and profiles")]
     Credentials(CredentialsArgs),
     #[command(
         about = "Manage sandbox identity: groups, audiences and minting",
@@ -820,8 +820,8 @@ enum Command {
     #[command(about = "Remove an environment")]
     Rm(EnvDeleteArgs),
     #[command(
-        about = "Change an environment's application secrets and credential profile",
-        long_about = "Change the application secrets and credential profile selected for an environment:\n  cw update ENV --profile local:work\n  cw update --in ENV --clear-secrets\n\nTo upgrade the CLI itself, use `cw upgrade`."
+        about = "Change an environment's application secrets and profile",
+        long_about = "Change the application secrets and profile selected for an environment:\n  cw update ENV --profile local:work\n  cw update --in ENV --clear-secrets\n\nTo upgrade the CLI itself, use `cw upgrade`."
     )]
     Update(UpdateEnvironmentArgs),
     #[command(

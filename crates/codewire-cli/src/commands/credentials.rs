@@ -465,7 +465,7 @@ impl ConnectStore for LocalConnectStore<'_> {
                         .into_parts();
                 let mut bytes = bundle.into_bytes();
                 let material = ProtectedValue::new(std::mem::take(&mut *bytes))
-                    .context("prepare protected Claude sign-in")?;
+                    .context("prepare Claude sign-in")?;
                 Ok(LocalApproval {
                     material,
                     account_hint,
@@ -479,7 +479,7 @@ impl ConnectStore for LocalConnectStore<'_> {
                         .into_parts();
                 let mut bytes = bundle.into_bytes();
                 let material = ProtectedValue::new(std::mem::take(&mut *bytes))
-                    .context("prepare protected Antigravity sign-in")?;
+                    .context("prepare Antigravity sign-in")?;
                 Ok(LocalApproval {
                     material,
                     account_hint,
@@ -493,7 +493,7 @@ impl ConnectStore for LocalConnectStore<'_> {
                         .into_parts();
                 let mut bytes = bundle.into_bytes();
                 let material = ProtectedValue::new(std::mem::take(&mut *bytes))
-                    .context("prepare protected Codex credential")?;
+                    .context("prepare Codex credential")?;
                 Ok(LocalApproval {
                     material,
                     account_hint,
@@ -530,11 +530,10 @@ impl ConnectStore for LocalConnectStore<'_> {
                         import.account_hint(),
                     );
                 }
-                let (mut bytes, account_hint) = import
-                    .take_import()
-                    .context("prepare protected GitHub credential")?;
+                let (mut bytes, account_hint) =
+                    import.take_import().context("prepare GitHub credential")?;
                 let material = ProtectedValue::new(std::mem::take(&mut *bytes))
-                    .context("prepare protected GitHub credential")?;
+                    .context("prepare GitHub credential")?;
                 Ok(LocalApproval {
                     material,
                     account_hint,

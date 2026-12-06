@@ -400,7 +400,7 @@ pub(crate) struct CredentialsArgs {
     #[arg(
         long,
         value_name = "PROFILE",
-        help = "Select a profile by name; accepts user/NAME and storage-qualified references"
+        help = "Select a profile by name (lowercase letters, digits, -, _, .; used in --profile and codewire.yaml); accepts user/NAME and storage-qualified references"
     )]
     pub(crate) profile: Option<String>,
     #[command(subcommand)]
@@ -413,11 +413,11 @@ pub(crate) enum CredentialsCommand {
     Connect(CredentialConnectArgs),
     #[command(about = credential_input::types::ADD_AND_CONNECT_ABOUT)]
     Add(CredentialAddArgs),
-    #[command(about = "Generate a protected SSH identity; asks for a missing name at a terminal")]
+    #[command(about = "Generate an SSH key; asks for a missing name at a terminal")]
     Generate(CredentialGenerateArgs),
-    #[command(visible_alias = "ls", about = "List credential metadata")]
+    #[command(visible_alias = "ls", about = "List credentials")]
     List(CredentialListArgs),
-    #[command(about = "Show credential metadata")]
+    #[command(about = "Show a credential, or --profile")]
     Get(CredentialGetArgs),
     #[command(about = "Rename a credential")]
     Rename(CredentialRenameArgs),
@@ -431,7 +431,7 @@ pub(crate) enum CredentialsCommand {
     Set(CredentialProfileSetArgs),
     #[command(about = "Take one provider's credential out of --profile")]
     Unset(CredentialProfileSlotArgs),
-    #[command(about = "List immutable revisions of --profile (local storage)")]
+    #[command(about = "List revisions of --profile")]
     Revisions(CredentialListArgs),
     #[command(about = "List profiles")]
     Profiles {

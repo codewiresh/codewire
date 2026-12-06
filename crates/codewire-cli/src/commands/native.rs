@@ -4169,7 +4169,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             refused.to_string(),
-            "the native environment's selected credential profile has no Anthropic provider"
+            "the local VM's selected profile has no Anthropic credential"
         );
         // No pinned selection, or an unknown slot, is never a qualification.
         assert!(pinned_platform_clients(&v1::Environment::default()).is_err());

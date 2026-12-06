@@ -217,7 +217,7 @@ pub(crate) fn resolve_local_credential_store(
 ) -> anyhow::Result<ProtectedStoreBackend> {
     let Some(value) = setting else {
         return ProtectedStoreBackend::platform_default()
-            .context("local protected storage is unavailable on this operating system");
+            .context("local credential storage is unavailable on this operating system");
     };
     ProtectedStoreBackend::parse(value)
         .filter(|backend| backend.supported())
@@ -720,6 +720,10 @@ pub(super) const GITHUB_ALWAYS_INCLUDED: &str = "every profile includes your one
 /// The rule for a credential's name, at its prompt and in its flag's help.
 pub(super) const NAME_HELP: &str = "Its name, up to 256 bytes; spaces at either end are dropped";
 
+/// The rule for a profile's name, stated at its prompt (#4938).
+pub(super) const PROFILE_NAME_HELP: &str =
+    "New profile name (lowercase letters, digits, -, _, .; used in --profile and codewire.yaml)";
+
 /// What `--expires-at` takes (#4938).
 pub(super) const EXPIRES_AT_HELP: &str =
     "When it stops working: a date (YYYY-MM-DD, the start of that day in UTC) or Unix seconds";
@@ -903,7 +907,7 @@ fn read_terminal_bytes(
         eprint!("{prompt}");
         std::io::stderr()
             .flush()
-            .context("flush protected input prompt")?;
+            .context("flush hidden input prompt")?;
         let fd = input.as_raw_fd();
         let mut more = || super::login_screen::keys_readable(fd, PASTE_BURST_MS);
         let copied = |url: &str| {
@@ -932,9 +936,7 @@ fn read_terminal_bytes(
     {
         // No terminal to read from here, so these go unused.
         let _ = (prompt, maximum, copy);
-        anyhow::bail!(
-            "protected terminal input is unavailable on this host; pipe the value to stdin"
-        )
+        anyhow::bail!("hidden terminal input is unavailable on this host; pipe the value to stdin")
     }
 }
 
@@ -989,9 +991,9 @@ fn read_hidden_bytes_with(
     let mut pasting = false;
     loop {
         match reader.read(&mut *byte) {
-            Ok(0) => anyhow::bail!("canceled; no protected value was saved"),
+            Ok(0) => anyhow::bail!(super::credentials::output::refusal::CANCELLED),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("read protected terminal input"),
+            Err(error) => return Err(error).context("read hidden terminal input"),
             Ok(_) => {}
         }
         if let Some(key) = copy_key.as_mut() {
@@ -1015,7 +1017,7 @@ fn read_hidden_bytes_with(
         }
         match byte[0] {
             b'\r' | b'\n' => return Ok(value),
-            0x1b | 0x03 | 0x04 => anyhow::bail!("canceled; no protected value was saved"),
+            0x1b | 0x03 | 0x04 => anyhow::bail!(super::credentials::output::refusal::CANCELLED),
             0x15 => {
                 value.as_mut_slice().zeroize();
                 value.clear();
@@ -1029,7 +1031,7 @@ fn read_hidden_bytes_with(
                 value.truncate(start);
             }
             byte => {
-                anyhow::ensure!(value.len() < maximum, "protected input is too large");
+                anyhow::ensure!(value.len() < maximum, "hidden input is too large");
                 value.push(byte);
             }
         }
@@ -1045,7 +1047,7 @@ fn read_sequence(reader: &mut impl Read) -> anyhow::Result<Vec<u8>> {
         match reader.read(&mut byte) {
             Ok(0) => break,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("read protected terminal input"),
+            Err(error) => return Err(error).context("read hidden terminal input"),
             Ok(_) => {}
         }
         sequence.push(byte[0]);
@@ -1389,8 +1391,12 @@ fn read_ssh_key(reader: impl Read) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         .read_to_end(&mut bytes)
         .context("read explicit SSH key")?;
     anyhow::ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_SSH_KEY_BYTES,
-        "SSH key input is empty or exceeds 64 KiB"
+        !bytes.is_empty(),
+        super::credentials::output::refusal::NOTHING_ENTERED
+    );
+    anyhow::ensure!(
+        bytes.len() <= MAX_SSH_KEY_BYTES,
+        "SSH key input exceeds 64 KiB"
     );
     Ok(bytes)
 }
@@ -1556,7 +1562,10 @@ mod tests {
             let mut input =
                 std::io::Cursor::new([b"synthetic-partial".as_slice(), &[suffix]].concat());
             let error = read_hidden_bytes(&mut input, 128).unwrap_err();
-            assert!(error.to_string().contains("canceled"));
+            assert_eq!(
+                error.to_string(),
+                crate::commands::credentials::output::refusal::CANCELLED
+            );
             assert!(!error.to_string().contains("synthetic-partial"));
         }
         assert!(read_hidden_bytes(&mut std::io::Cursor::new(b"partial"), 128).is_err());
@@ -1627,7 +1636,10 @@ mod tests {
             }),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("canceled"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            crate::commands::credentials::output::refusal::CANCELLED
+        );
         assert_eq!(copies, 0);
     }
 
@@ -2010,6 +2022,81 @@ mod tests {
         let mut missing = Vec::new();
         walk(credentials, "credentials", &mut missing);
         assert!(missing.is_empty(), "no help line: {missing:?}");
+    }
+
+    /// `cw credentials` help and every subcommand's help use only glossary words (#4938).
+    #[test]
+    fn credentials_help_uses_no_banned_words() {
+        fn collect_help(command: &mut clap::Command, path: &str, out: &mut Vec<(String, String)>) {
+            let rendered = command.render_long_help().to_string();
+            out.push((path.to_owned(), rendered));
+            for sub in command.get_subcommands_mut() {
+                let sub_path = format!("{path} {}", sub.get_name());
+                collect_help(sub, &sub_path, out);
+            }
+        }
+        let mut cli = <crate::Cli as clap::CommandFactory>::command();
+        let top_help = cli.render_help().to_string();
+        let creds_line = top_help
+            .lines()
+            .find(|line| line.trim_start().starts_with("credentials"))
+            .expect("credentials in top-level help");
+        assert!(
+            !creds_line.to_ascii_lowercase().contains("protected")
+                && !creds_line.to_ascii_lowercase().contains("access profile"),
+            "top-level credentials help uses banned words: {creds_line}"
+        );
+        let credentials = cli
+            .find_subcommand_mut("credentials")
+            .expect("cw credentials");
+        let mut helps = Vec::new();
+        collect_help(credentials, "credentials", &mut helps);
+        let banned = [
+            "access profile",
+            "credential profile",
+            "profile member",
+            "provider identity",
+            "provider identities",
+            "protected credential",
+            "protected value",
+            "local store",
+            "local authority",
+            "credential authority",
+            "cloud store",
+            "oauth",
+            "enrollment",
+            "raw key",
+            "subscription token",
+            "raw rotation",
+            "hard expiry",
+            "runtime adapter",
+            "canceled",
+        ];
+        for (path, text) in helps {
+            let lower = text.to_ascii_lowercase();
+            for word in banned {
+                assert!(
+                    !lower.contains(word),
+                    "{path} --help contains banned word {word:?}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_ssh_key_uses_the_uniform_nothing_entered_sentence() {
+        let error = read_ssh_key(b"".as_slice()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            crate::commands::credentials::output::refusal::NOTHING_ENTERED
+        );
+    }
+
+    #[test]
+    fn profile_name_prompt_states_the_rule() {
+        assert!(PROFILE_NAME_HELP.contains("lowercase letters"));
+        assert!(PROFILE_NAME_HELP.contains("--profile"));
+        assert!(PROFILE_NAME_HELP.contains("codewire.yaml"));
     }
 
     #[test]

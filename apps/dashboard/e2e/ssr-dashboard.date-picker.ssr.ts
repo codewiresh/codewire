@@ -26,10 +26,10 @@ test.beforeEach(async () => {
 test("the expiry calendar selects UTC dates by keyboard and pointer and writes the native value", { tag: "@mobile" }, async ({ page }) => {
   await page.goto(fixture());
   const dialog = await openExpiry(page);
-  const input = dialog.getByLabel("Hard expiry (UTC)", { exact: true });
+  const input = dialog.getByLabel("Expiry date (UTC)", { exact: true });
   const toggle = dialog.getByRole("button", { name: "Choose date and time", exact: true });
   await toggle.click();
-  const picker = page.getByRole("dialog", { name: "Choose Hard expiry (UTC)", exact: true });
+  const picker = page.getByRole("dialog", { name: "Choose Expiry date (UTC)", exact: true });
   await expect(picker).toBeVisible();
   await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(picker.locator("[aria-current='date']")).toBeFocused();
@@ -61,12 +61,12 @@ test("past days cannot be chosen and months page without leaving the dialog", as
   await page.goto(fixture());
   const dialog = await openExpiry(page);
   await dialog.getByRole("button", { name: "Choose date and time", exact: true }).click();
-  const picker = page.getByRole("dialog", { name: "Choose Hard expiry (UTC)", exact: true });
+  const picker = page.getByRole("dialog", { name: "Choose Expiry date (UTC)", exact: true });
   await expect(picker.getByRole("button", { name: "Previous month", exact: true })).toBeDisabled();
   await picker.getByRole("button", { name: "Next month", exact: true }).click();
   await expect(picker.locator("tbody button:disabled")).toHaveCount(0);
   await picker.locator("tbody button").first().click();
-  await expect(dialog.getByLabel("Hard expiry (UTC)", { exact: true })).toHaveValue(/T00:00$/);
+  await expect(dialog.getByLabel("Expiry date (UTC)", { exact: true })).toHaveValue(/T00:00$/);
 });
 
 test.describe("without JavaScript", () => {

@@ -141,7 +141,7 @@ function credentialRows(page: Page): Expectation[] {
   return [
     ["row-parts", async () => {
       const count = await credentials.count();
-      if (!count) await expect(page.getByText("No credentials yet. Add a provider account, API key or SSH identity to get started.", { exact: true })).toBeVisible();
+      if (!count) await expect(page.getByText("No credentials yet. Add a sign-in, API key or SSH key to get started.", { exact: true })).toBeVisible();
       await expect(page.locator(".cw-credential-row > .cw-credential-identity > svg.cw-icon")).toHaveCount(count);
       await expect(page.locator(".cw-credential-row > .cw-credential-identity strong").filter({ hasText: /\S/ })).toHaveCount(count);
       await expect(page.locator(".cw-credential-row > .cw-credential-status").filter({ hasText: /\S/ })).toHaveCount(count);
@@ -155,7 +155,7 @@ function credentialRows(page: Page): Expectation[] {
     ["profile-rows", async () => {
       if (!await profiles.count()) await expect(page.getByText("No profiles yet. Create a profile from your credentials, then select it for a Sandbox.", { exact: true })).toBeVisible();
       await expect(page.locator(".cw-profile-row > header").filter({ hasText: /Generation|Revision/ })).toHaveCount(0);
-      for (const items of await menuItems(profiles)) expect(items).toBe("Rename,Edit identities,Delete");
+      for (const items of await menuItems(profiles)) expect(items).toBe("Rename,Edit credentials,Delete");
       const github = credentialMenus.some((items) => items.endsWith("Disconnect GitHub")) ? /GitHub: @\S/ : /GitHub: missing/;
       for (const summary of await profiles.locator(":scope > header").allTextContents()) expect(summary).toMatch(github);
       await expect(page.locator(":is(.cw-credential-row, .cw-profile-row)").getByRole("button", { name: /^Manage\b/ })).toHaveCount(0);
@@ -435,7 +435,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
       ["git-identity", async () => {
         await expect(identity.getByRole("heading", { name: "Git commit identity", exact: true, level: 2 })).toBeVisible();
         await expect(identity.locator(".cw-section-description"))
-          .toHaveText("Author name and email for Sandbox commits. This is commit attribution, not a GitHub login, provider credential or profile member.");
+          .toHaveText("Author name and email for Sandbox commits. This is commit attribution, not a GitHub sign-in or a credential in a profile.");
         await expect(identity.getByText("Clear either field to use its independent account fallback. Connecting GitHub does not overwrite your Codewire email.")).toBeVisible();
         for (const field of ["Commit author name", "Commit author email"]) await expect(identity.getByLabel(field, { exact: true })).toBeVisible();
       }],
