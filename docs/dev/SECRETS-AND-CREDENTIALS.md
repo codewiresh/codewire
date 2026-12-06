@@ -70,15 +70,16 @@ is now their one home, and `AGENTS.md` points here.
 - Direct delivery of provider material into a sandbox is allowed only where the
   proxy cannot work, with owner approval, listed with its reason under
   [Direct delivery exceptions](#direct-delivery-exceptions) and cited at the
-  delivering code. It applies only when TLS front-door interception is off:
-  hosted Sandboxes whose deployment keeps `CODEWIRE_HOSTED_INTERCEPTION_ENABLED`
-  off (the default in base manifests, and on Production until its rollout), and
-  local VMs started with the temporary `egress-intercept` `off` rollback (until
-  #4002 removes it). On every intercepted environment (local VMs by default,
-  and hosted Sandboxes where hosted interception is on, including Dev), no real
-  provider token enters the environment. Where direct delivery applies, the
-  only exceptions are the environment creator's own personal sign-ins for Codex
-  and Claude Code, in a hosted Sandbox and in the creator's own local VM: the
+  delivering code. It applies only to local VMs started with the temporary
+  `egress-intercept` `off` rollback (until the local half of #4002 removes it).
+  No hosted Sandbox receives a real Claude or Codex sign-in token (#4002): an
+  intercepted hosted Sandbox holds placeholders only, and a hosted Sandbox
+  whose Pod is stored as not intercepted receives no agent login at all. On
+  every intercepted environment (local VMs by default, and intercepted hosted
+  Sandboxes), no real provider token enters the environment. Where direct
+  delivery applies (a local VM started with `egress-intercept` `off`), the only
+  exceptions are the environment creator's own personal sign-ins for Codex and
+  Claude Code, in the creator's own local VM: the
   Codex ChatGPT access token and ID token, written as Codex's `auth.json`, and
   the Claude access token, written as Claude Code's `~/.claude/.credentials.json`
   (`claudeAiOauth`), each with a non-empty placeholder refresh token, because
@@ -92,7 +93,7 @@ is now their one home, and `AGENTS.md` points here.
   organization-owned credentials are never delivered. A delivered token is a
   bearer token for the creator's account, usable from anywhere, and stays valid
   at the provider until it expires (about 8 hours for Claude); every process in
-  the Sandbox or VM, and anyone who can open its terminal, can read it, and a
+  the VM, and anyone who can open its terminal, can read it, and a
   stopped local VM keeps it on its state disk until its next boot's check
   removes it or it expires.
 - **TLS front-door interception** (owner, 2026-11-10 and 2026-11-15; Program
@@ -4668,9 +4669,13 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   rolled back. While the credential service's hosted placeholders are off
   (`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`) it reads as `false`, so such a
   deploy changes nothing; with them on, it refuses the epoch.
-- **The sign-in exception ends.** With the switch on, the two hosted rows of
-  [Direct delivery exceptions](#direct-delivery-exceptions) no longer apply:
-  no real Codex or Claude sign-in token is written into the Sandbox (#4002).
+- **No real sign-in in a hosted Sandbox** (#4002). A hosted epoch never
+  delivers the sign-in's own tokens. One whose Pod is stored as not
+  intercepted delivers no Claude, Codex or Antigravity login at all (it is
+  refused, `hosted_not_intercepted`, before any lease), so the daemon removes
+  Codewire's earlier login file at that denial. Such a Pod keeps its loopback
+  routes, without the agents' sign-in features, until it is replaced.
+  [Direct delivery exceptions](#direct-delivery-exceptions) has no hosted row.
 - **Codex's own refresh** (#6197). With the Codex slot selected,
   `auth.openai.com` is one of the Sandbox's exact bound names, and its leaf
   is signed beside `chatgpt.com`'s, for the same grant. Codex's refresh
@@ -4741,7 +4746,7 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   report.
 - **Off is the base default.** With the switch off (the default in base
   manifests and on Production until its rollout), every hosted path uses the
-  loopback routes and direct delivery exceptions as before.
+  loopback routes as before, except that no real sign-in is delivered (#4002).
 
 **Shipped status.** Hosted interception (#4001) is built and running on Dev
 (`CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true` paired with
@@ -4958,19 +4963,22 @@ subscription-OAuth workaround or raw provider fallback.
 Provider material stays behind the proxy, signer or executor wherever they
 work. Delivering provider material into a Sandbox is allowed only where the
 proxy cannot work, with owner approval, listed here with its reason, and cited
-at the delivering code. These exceptions apply **only when TLS front-door
-interception is off** (hosted Sandboxes where
-`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` is `false`, such as Production pending
-its rollout, and local VMs started with the temporary `egress-intercept` `off`
-rollback until #4002 removes it); on every intercepted environment (local VMs
-by default, and hosted Sandboxes where hosted interception is on, including
-Dev), Codex and Claude sign-ins deliver placeholders only and no real sign-in
-token enters the environment. This table is the complete list.
+at the delivering code. These exceptions apply **only to local VMs started with
+the temporary `egress-intercept` `off` rollback** (until the local half of
+#4002 removes it); on every intercepted environment (local VMs by default, and
+intercepted hosted Sandboxes), Codex and Claude sign-ins deliver placeholders
+only and no real sign-in token enters the environment. This table is the
+complete list.
 
 | Delivered | Where | Why | Readable by | Revocation | Never delivered |
 |---|---|---|---|---|---|
-| The environment creator's own personal Codex ChatGPT access token, ID token and account ID, with the non-empty placeholder refresh token `codewire-managed-no-refresh-token` | Codex's `auth.json` (mode 0600): `~/.codex/auth.json` in a hosted Sandbox, written by the workspace daemon; in the creator's own local VM, Codewire's native Codex home (`/run/codewire-agent/codex/auth.json`), written by the guest daemon for the workload user | Codex enables `/usage`, analytics and account routing only with its own ChatGPT login and has no hook for a login held elsewhere, so the proxy cannot provide them | Every process in the Sandbox or VM, the creator, org owners/admins of a hosted Sandbox and anyone granted terminal access | Delivery stops at the next check. Codewire deletes its `auth.json` within 2 minutes when the broker denies delivery, which includes the creator leaving the organization, being removed from it or being disabled (#6406), and within about 14 minutes when the environment loses credential authority entirely (the first failed check within 2 minutes, then 10 minutes of failed checks, then the next check within 2 minutes). A stopped local VM keeps it on its state disk until its next boot, which removes it unless that boot's writer keeps it, and always when the disk boots as another environment; every earlier copy stays in the disk's freed blocks until a boot that intercepts first clears the disk ("Clearing a local VM's state disk", #6277). A VM checkpoint of the local VM holds it in the guest's memory until the provider's expiry; it stays on the creator's host and is never exported (owner, 2026-10-25). The token stays valid at the provider until its `exp`; a copy taken before the removal works until then (the owner accepted that residue for whoever can open the Sandbox, "always deliver"; it holds for a departed creator by cw-security's ruling on #6406). To end it sooner, revoke the sign-in at the provider, if the provider offers that | The refresh token, API keys, GitHub and SSH material, organization-owned credentials, another user's login, and a login for any local VM but the creator's own |
-| The environment creator's own personal Claude sign-in access token, with its expiry, its scopes (exactly `user:inference`, `user:profile`, `user:sessions:claude_code`, `user:mcp_servers`, `user:file_upload` and `user:plugins`, the scopes of Claude Code's own login; a stored scope beyond them is never delivered), plan and tier, and a per-delivery placeholder refresh token `codewire-managed-no-refresh-token-<nonce>` | `claudeAiOauth` in `~/.claude/.credentials.json` (mode 0600), other keys kept: in a hosted Sandbox, merged into the file by the workspace daemon; in the creator's own local VM, in the workload user's home, by the guest daemon | Claude Code shows `/usage` and the plan only with its own claude.ai login; the proxy cannot answer those calls. In a hosted Sandbox they were observed going straight to `api.anthropic.com` while `ANTHROPIC_BASE_URL` was set. That does not hold everywhere: in a local VM with this delivery the usage view was reported failing while `ANTHROPIC_BASE_URL` pointed at the host broker (#4877, owner, 2026-11-15; cause not confirmed), and with only a token variable and a custom `ANTHROPIC_BASE_URL`, Claude Code 2.1.309 on a host labelled the session "Claude API" and requested neither `/api/oauth/usage` nor `/api/oauth/profile` from that base URL (#4877). The front door (#3999) removes the base URL for agents | Every process in the Sandbox or VM, the creator, org owners and admins of a hosted Sandbox, and anyone granted terminal access | Delivery stops at the next check. Codewire removes its `claudeAiOauth` within 2 minutes when the broker denies delivery, which includes the creator leaving the organization, being removed from it or being disabled (#6406), and within about 14 minutes when the environment loses credential authority (as for Codex). A stopped local VM keeps it on its state disk until its next boot, which removes it unless that boot's writer keeps it, and always when the disk boots as another environment; every earlier copy stays in the disk's freed blocks until a boot that intercepts first clears the disk ("Clearing a local VM's state disk", #6277). A VM checkpoint of the local VM holds it in the guest's memory until `expiresAt`; it stays on the creator's host and is never exported (owner, 2026-10-25). The token stays valid at the provider until `expiresAt` (about 8 hours); a copy taken before the removal works until then (the owner accepted that residue for whoever can open the Sandbox, "always deliver"; it holds for a departed creator by cw-security's ruling on #6406). To end it sooner, revoke the sign-in at the provider, if the provider offers that | The refresh token, Claude setup tokens, API keys, GitHub and SSH material, organization-owned credentials, another user's login, and a login for any local VM but the creator's own |
+| The environment creator's own personal Codex ChatGPT access token, ID token and account ID, with the non-empty placeholder refresh token `codewire-managed-no-refresh-token` | Codex's `auth.json` (mode 0600): in the creator's own local VM, Codewire's native Codex home (`/run/codewire-agent/codex/auth.json`), written by the guest daemon for the workload user | Codex enables `/usage`, analytics and account routing only with its own ChatGPT login and has no hook for a login held elsewhere, so the proxy cannot provide them | Every process in the VM, the creator, and anyone granted terminal access | Delivery stops at the next check. Codewire deletes its `auth.json` within 2 minutes when the broker denies delivery, which includes the creator leaving the organization, being removed from it or being disabled (#6406), and within about 14 minutes when the environment loses credential authority entirely (the first failed check within 2 minutes, then 10 minutes of failed checks, then the next check within 2 minutes). A stopped local VM keeps it on its state disk until its next boot, which removes it unless that boot's writer keeps it, and always when the disk boots as another environment; every earlier copy stays in the disk's freed blocks until a boot that intercepts first clears the disk ("Clearing a local VM's state disk", #6277). A VM checkpoint of the local VM holds it in the guest's memory until the provider's expiry; it stays on the creator's host and is never exported (owner, 2026-10-25). The token stays valid at the provider until its `exp`; a copy taken before the removal works until then (the owner accepted that residue for whoever can open the Sandbox, "always deliver"; it holds for a departed creator by cw-security's ruling on #6406). To end it sooner, revoke the sign-in at the provider, if the provider offers that | The refresh token, API keys, GitHub and SSH material, organization-owned credentials, another user's login, and a login for any local VM but the creator's own |
+| The environment creator's own personal Claude sign-in access token, with its expiry, its scopes (exactly `user:inference`, `user:profile`, `user:sessions:claude_code`, `user:mcp_servers`, `user:file_upload` and `user:plugins`, the scopes of Claude Code's own login; a stored scope beyond them is never delivered), plan and tier, and a per-delivery placeholder refresh token `codewire-managed-no-refresh-token-<nonce>` | `claudeAiOauth` in `~/.claude/.credentials.json` (mode 0600), other keys kept: in the creator's own local VM, in the workload user's home, by the guest daemon | Claude Code shows `/usage` and the plan only with its own claude.ai login; the proxy cannot answer those calls. In a hosted Sandbox they were observed going straight to `api.anthropic.com` while `ANTHROPIC_BASE_URL` was set. That does not hold everywhere: in a local VM with this delivery the usage view was reported failing while `ANTHROPIC_BASE_URL` pointed at the host broker (#4877, owner, 2026-11-15; cause not confirmed), and with only a token variable and a custom `ANTHROPIC_BASE_URL`, Claude Code 2.1.309 on a host labelled the session "Claude API" and requested neither `/api/oauth/usage` nor `/api/oauth/profile` from that base URL (#4877). The front door (#3999) removes the base URL for agents | Every process in the VM, the creator, and anyone granted terminal access | Delivery stops at the next check. Codewire removes its `claudeAiOauth` within 2 minutes when the broker denies delivery, which includes the creator leaving the organization, being removed from it or being disabled (#6406), and within about 14 minutes when the environment loses credential authority (as for Codex). A stopped local VM keeps it on its state disk until its next boot, which removes it unless that boot's writer keeps it, and always when the disk boots as another environment; every earlier copy stays in the disk's freed blocks until a boot that intercepts first clears the disk ("Clearing a local VM's state disk", #6277). A VM checkpoint of the local VM holds it in the guest's memory until `expiresAt`; it stays on the creator's host and is never exported (owner, 2026-10-25). The token stays valid at the provider until `expiresAt` (about 8 hours); a copy taken before the removal works until then (the owner accepted that residue for whoever can open the Sandbox, "always deliver"; it holds for a departed creator by cw-security's ruling on #6406). To end it sooner, revoke the sign-in at the provider, if the provider offers that | The refresh token, Claude setup tokens, API keys, GitHub and SSH material, organization-owned credentials, another user's login, and a login for any local VM but the creator's own |
+
+No row applies to a hosted Sandbox (#4002): a hosted epoch delivers the login
+with placeholders beside its front door, or, for a Pod stored as not
+intercepted, no login at all ([Hosted interception](#hosted-interception-4001)).
+The conditions below apply to both kinds of delivery.
 
 The broker delivers the login only when all of these hold: the environment
 is a hosted Sandbox, or a local VM whose platform delegation is authenticated
@@ -5029,7 +5037,7 @@ environment, such as a copy, it removes both before any writer or workload runs,
 so a copy never serves the source's login, not even while a writer would keep
 it. Each removal recognises only a file Codewire wrote; the user's own logins
 stay. Whoever holds the creator's saved `cw` login on the host
-can obtain the token, as they already can by creating a hosted Sandbox.
+can obtain the token, as they can by starting a local VM of their own.
 
 A local VM's start returns once each agent login its profile delivers is in
 the guest, or the guest has settled without it (not selected, the user's own
@@ -5729,12 +5737,14 @@ never touches it again; Codex then uses your configuration. A symlinked
 home still reaches it.
 
 Once it listens, while Codex is selected, the daemon asks the broker for the
-creator's login ([Direct delivery exceptions](#direct-delivery-exceptions))
+creator's login, which holds the Sandbox's placeholder beside its front door
+([Hosted interception](#hosted-interception-4001)); a Pod stored as not
+intercepted is denied one (#4002). It asks
 at start and every 2 minutes, sooner with jittered backoff while no bridge
 epoch is admitted. It writes a delivered login as Codex's standard ChatGPT
 `auth.json` (0600) and replaces Codewire's `config.toml` with one that holds
 only the sandbox line (see below), so Codex uses its built-in provider and
-talks to chatgpt.com directly; this holds even when
+reaches chatgpt.com through the front door; this holds even when
 your own login is in `auth.json`, so your login is the one Codex uses. A
 denial, an expired login or 10 minutes of bridge failure removes Codewire's
 `auth.json` and brings back Codewire's `config.toml` with the provider. `auth.json` is

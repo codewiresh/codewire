@@ -134,6 +134,9 @@ pub const AGENT_LOGIN_REFUSAL_REASONS: &[&str] = &[
     // agent's login has no placeholder to deliver.
     "front_door_not_paired",
     "no_placeholder_beside_front_door",
+    // A hosted Sandbox's epoch whose Pod is not intercepted (#4002); a local
+    // broker never gives it.
+    "hosted_not_intercepted",
 ];
 /// One line per reason and child at most this often: the guest asks for a
 /// login every two minutes, so a lasting refusal would otherwise repeat.

@@ -88,6 +88,8 @@ mod guest_request;
 mod lease_error;
 pub use lease_error::BrokerLeaseError;
 mod lease_provider;
+mod login_delivery;
+pub(crate) use login_delivery::LoginDelivery;
 mod refresh_outcome;
 mod registry;
 mod token_exchange;
@@ -883,21 +885,6 @@ pub struct OpenAiBroker<P, U> {
     login_delivery: LoginDelivery,
 }
 
-/// What this broker's sealed agent logins carry (#3999).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LoginDelivery {
-    /// The sign-in's own tokens: the listed direct delivery exception, for an
-    /// environment with no front door.
-    Real,
-    /// Serving beside the environment's front door: placeholders, never the
-    /// sign-in's tokens. Codex's login has its placeholder form; Claude's is
-    /// refused until #3999 change 12c gives it one.
-    Placeholder,
-    /// The environment was started with a front door this broker cannot
-    /// pair with, such as after a restart within the generation: no login.
-    Refused,
-}
-
 struct PreparedOAuthRequest {
     request: crate::PreparedOpenAiRequest,
     generation: RefreshCredentialGeneration,
@@ -1199,30 +1186,6 @@ where
             untouched_forwards: untouched::UntouchedForwards::default(),
             login_delivery: LoginDelivery::Real,
         })
-    }
-
-    /// What this broker's sealed agent logins carry.
-    pub(crate) fn login_delivery(&self) -> LoginDelivery {
-        self.login_delivery
-    }
-
-    /// This broker serves beside the environment's front door. Only
-    /// [`crate::run_admitted_credential_bridges`], before either session
-    /// serves, and a delegation epoch whose admitted Open declared a front
-    /// door (#4909), at admission, call it; no request can turn it on or off.
-    pub(crate) fn paired_with_front_door(mut self) -> Self {
-        self.login_delivery = LoginDelivery::Placeholder;
-        self
-    }
-
-    /// This broker serves an environment started with a front door it cannot
-    /// pair with, such as one restarted within the generation after its
-    /// front door's socket is gone: it seals no agent login at all, never the
-    /// sign-in's tokens in place of placeholders (#3999). The local broker's
-    /// restart path calls it, from #3999 change 12c.
-    pub fn with_agent_logins_refused(mut self) -> Self {
-        self.login_delivery = LoginDelivery::Refused;
-        self
     }
 
     /// Install the App owner only through private process composition: the

@@ -789,16 +789,15 @@ async fn a_delegated_epoch_with_a_front_door_leases_its_environments_placeholder
     f.finish(result).await
 }
 
-/// A hosted Sandbox's login follows its stored interception decision, not
-/// either service's switch alone (#4001, the switch-on's mixed states). Its
-/// broker is paired with the front door exactly when the relay says the Pod
-/// is intercepted, and its leases carry placeholders exactly while the
-/// credential service's hosted placeholders are on, as the bridge composes
-/// them. An intercepted Pod never gets the sign-in's token: with placeholders
-/// on its login carries its placeholder, and with them off (orchestration on
-/// before the credential service, or the credential service alone reverted)
-/// its login is refused. A Pod that isn't intercepted gets the sign-in's own
-/// login, as before, whichever way the credential service's switch is.
+/// A hosted Sandbox's login never carries the sign-in's real tokens (#4002),
+/// whatever either service's switch says. Its broker is paired with the front
+/// door when the relay says the Pod is intercepted, and marked not intercepted
+/// otherwise, as the bridge composes them:
+/// - not intercepted (`false`, either switch): denied before any lease or
+///   refresh;
+/// - intercepted with placeholders off (`true`, `false`): denied;
+/// - intercepted with placeholders on (`true`, `true`): delivers only the
+///   environment's placeholder, never the sign-in's real token.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says() -> Result<()> {
@@ -815,7 +814,7 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
             held: None,
         };
         for (intercepted, hosted_placeholders) in
-            [(false, false), (false, true), (true, true), (true, false)]
+            [(false, false), (false, true), (true, false), (true, true)]
         {
             let adapter = f.second().await?.1;
             let adapter = Adapter {
@@ -831,7 +830,7 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
             let broker = if intercepted {
                 broker.paired_with_front_door()
             } else {
-                broker
+                broker.not_intercepted()
             };
             let recipient = ProjectionRecipient::new();
             let request = codewire_daemon_proto::codewire::bridge::v1::CodexLoginRequest {
@@ -842,14 +841,20 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
             let case = format!("intercepted={intercepted} placeholders={hosted_placeholders}");
             let sealed = match broker.codex_login(request.clone()).await {
                 Ok(sealed) => sealed,
-                Err(crate::BrokerRequestError::Denied) if intercepted && !hosted_placeholders => {
+                Err(crate::BrokerRequestError::Denied) if !intercepted || !hosted_placeholders => {
+                    if !intercepted {
+                        ensure!(
+                            provider.exchanges.load(Ordering::SeqCst) == 0,
+                            "{case}: a not-intercepted hosted login must not refresh"
+                        );
+                    }
                     continue;
                 }
                 Err(error) => anyhow::bail!("{case}: {error:?}"),
             };
             ensure!(
-                !(intercepted && !hosted_placeholders),
-                "{case}: an intercepted Pod without placeholders got a login"
+                intercepted && hosted_placeholders,
+                "{case}: only an intercepted Pod with placeholders may get a login"
             );
             let opened = recipient.open_codex_login(
                 &sealed,
@@ -862,17 +867,10 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
                 unix_now()? * 1_000,
             )?;
             let access = opened.login.access_token();
-            if intercepted {
-                ensure!(
-                    access != rotated && codewire_access::CredentialPlaceholder::looks_like(access),
-                    "{case}: an intercepted Pod's login carries its placeholder, never the token"
-                );
-            } else {
-                ensure!(
-                    access == rotated,
-                    "{case}: the sign-in's own login, as before"
-                );
-            }
+            ensure!(
+                access != rotated && codewire_access::CredentialPlaceholder::looks_like(access),
+                "{case}: an intercepted Pod's login carries its placeholder, never the token"
+            );
         }
         Ok(())
     }

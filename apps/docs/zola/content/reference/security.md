@@ -1,7 +1,7 @@
 ---
 title: Security model
 description: What isolates an environment, where secrets and credentials live, and what each placement does not protect.
-updated: 2026-12-05
+updated: 2026-12-06
 weight: 4
 aliases: ["/security", "/environments/isolation-evidence"]
 ---
@@ -87,8 +87,9 @@ returns only signatures.
 the agents' own login files, because those tools only enable plan features
 such as `/usage` with their own login: the environment creator's personal
 Codex (ChatGPT) sign-in access token and their personal Claude sign-in access
-token. Each is delivered only to a hosted sandbox or to the creator's own local
-VM, only while the creator's profile selects it, and with a placeholder refresh
+token. Each is delivered only to the creator's own local VM; a hosted sandbox
+holds only placeholders, which the platform swaps for the real token outside
+it. Each is delivered only while the creator's profile selects it, and with a placeholder refresh
 token. A delivered token is a bearer token for your account: every process in
 the environment, and anyone with terminal access to it, can read it, and it
 stays valid at the provider until it expires (about 8 hours for Claude).

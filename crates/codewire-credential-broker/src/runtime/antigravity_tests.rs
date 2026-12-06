@@ -497,8 +497,14 @@ async fn antigravity_login_seals_only_placeholder_and_refuses_real_delivery() {
         deadline_unix_ms: now_ms + 30_000,
     };
 
-    // Real (non-intercepted) and Refused deliveries MUST refuse antigravity_login.
-    for delivery in [LoginDelivery::Real, LoginDelivery::Refused] {
+    // Non-placeholder deliveries MUST refuse antigravity_login.
+    let refused_deliveries: &[LoginDelivery] = &[
+        LoginDelivery::Real,
+        LoginDelivery::Refused,
+        #[cfg(feature = "platform")]
+        LoginDelivery::NotIntercepted,
+    ];
+    for &delivery in refused_deliveries {
         let mut broker = OpenAiBroker::new(provider.clone(), upstream.clone()).unwrap();
         broker.login_delivery = delivery;
         let err = broker

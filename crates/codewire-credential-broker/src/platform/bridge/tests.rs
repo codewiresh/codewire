@@ -1141,12 +1141,54 @@ fn codex_login_request() -> v1::CredentialBridgeGuestMessage {
     }
 }
 
+fn claude_login_request() -> v1::CredentialBridgeGuestMessage {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    v1::CredentialBridgeGuestMessage {
+        payload: Some(v1::credential_bridge_guest_message::Payload::ClaudeLogin(
+            v1::ClaudeLoginRequest {
+                request_id: Uuid::new_v4().to_string(),
+                recipient_public_key: codewire_workload_secrets::ProjectionRecipient::new()
+                    .public_key()
+                    .to_vec(),
+                deadline_unix_ms: now + 10_000,
+            },
+        )),
+    }
+}
+
+fn antigravity_login_request() -> v1::CredentialBridgeGuestMessage {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    v1::CredentialBridgeGuestMessage {
+        payload: Some(
+            v1::credential_bridge_guest_message::Payload::AntigravityLogin(
+                v1::AntigravityLoginRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    recipient_public_key: codewire_workload_secrets::ProjectionRecipient::new()
+                        .public_key()
+                        .to_vec(),
+                    deadline_unix_ms: now + 10_000,
+                },
+            ),
+        ),
+    }
+}
+
+/// A hosted epoch the relay says is not intercepted still lists agent logins,
+/// so its daemon asks and, on the denial, removes the login it wrote earlier.
+/// Every ask is denied before any lease or material read, even with the lease
+/// budget exhausted and the creator's own confirmed profile: such an epoch
+/// never reaches the sign-in's real tokens, and has no fallback to them
+/// (#4002, cw-security).
 #[tokio::test]
-async fn admitted_streams_list_codex_login_and_answer_it_under_the_lease_budget() {
+async fn a_not_intercepted_hosted_epoch_denies_every_agent_login_before_any_lease() {
     for creator_confirmed in [false, true] {
         let fixture = Fixture::with_limits(TEST_STREAMS, 1).await;
-        // Without the creator's own confirmed personal profile, the session
-        // alone fails the delivery predicate, before any grant or record read.
         fixture
             .authenticator
             .authority
@@ -1177,26 +1219,9 @@ async fn admitted_streams_list_codex_login_and_answer_it_under_the_lease_budget(
         );
         let mut output = response.into_inner();
         authority_calls_reach(&fixture, 2).await;
-        input.send(codex_login_request()).await.unwrap();
-        // A login lease waits for the shared lease budget like any lease.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), output.message())
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            fixture.authenticator.authority.calls.load(Ordering::SeqCst),
-            2
-        );
-        drop(held);
-        let expected = if creator_confirmed {
-            // The session passes; the closed synthetic database then fails
-            // the grant read, which is not a decision about the login.
-            v1::CredentialBridgeFailureReason::Unavailable
-        } else {
-            v1::CredentialBridgeFailureReason::Denied
-        };
-        for answered in 0..2 {
+        let denied = v1::CredentialBridgeFailureReason::Denied as i32;
+        for _ in 0..2 {
+            input.send(codex_login_request()).await.unwrap();
             let frame = tokio::time::timeout(TEST_TIMEOUT, output.message())
                 .await
                 .unwrap()
@@ -1204,12 +1229,32 @@ async fn admitted_streams_list_codex_login_and_answer_it_under_the_lease_budget(
                 .unwrap();
             assert!(matches!(frame.payload,
                 Some(v1::credential_bridge_host_message::Payload::CodexLogin(response))
-                if response.result == Some(v1::codex_login_response::Result::Failure(expected as i32))));
-            if answered == 0 {
-                // The epoch survives either answer.
-                input.send(codex_login_request()).await.unwrap();
-            }
+                if response.result == Some(v1::codex_login_response::Result::Failure(denied))));
+            input.send(claude_login_request()).await.unwrap();
+            let frame = tokio::time::timeout(TEST_TIMEOUT, output.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::ClaudeLogin(response))
+                if response.result == Some(v1::claude_login_response::Result::Failure(denied))));
+            input.send(antigravity_login_request()).await.unwrap();
+            let frame = tokio::time::timeout(TEST_TIMEOUT, output.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::AntigravityLogin(response))
+                if response.result == Some(v1::antigravity_login_response::Result::Failure(denied))));
         }
+        // No lease was taken and no authority read made for any of them.
+        assert_eq!(
+            fixture.authenticator.authority.calls.load(Ordering::SeqCst),
+            2
+        );
+        drop(held);
         assert_eq!(fixture.service.state.leases.available(), 1);
         drop((input, output));
         fixture.slots_released().await;

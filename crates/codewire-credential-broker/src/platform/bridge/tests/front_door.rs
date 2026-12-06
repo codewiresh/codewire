@@ -293,9 +293,8 @@ async fn a_hosted_front_door_request_without_the_placeholder_is_refused_and_neve
     assert_eq!(fixture.upstream.calls.load(Ordering::SeqCst), 0);
 }
 
-/// Only an epoch the relay says is intercepted can be joined (#4001): one it
-/// says isn't carries no handle, so no front door is ever served beside its
-/// real logins.
+/// Only an epoch the relay says is intercepted can be joined (#4001); one it
+/// says isn't carries no handle and refuses agent logins (#4002).
 #[tokio::test]
 async fn an_epoch_the_relay_says_is_not_intercepted_carries_no_handle() {
     let fixture = Fixture::new().await;

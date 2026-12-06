@@ -690,3 +690,206 @@ async fn a_reselect_reaches_a_running_epoch_once_its_decision_is_past_reuse() ->
     })
     .await
 }
+
+/// #4002: over the real hosted gRPC bridge with stored Codex and Claude
+/// sign-ins, an intercepted epoch delivers only placeholder logins (never the
+/// sign-ins' real tokens), and a not-intercepted epoch denies every agent
+/// login with no fallback to real tokens.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn hosted_agent_logins_deliver_placeholders_when_intercepted_and_deny_otherwise() -> Result<()>
+{
+    hosted_case(async |f, hosted| {
+        let (codex_record, codex_access) = codex_sign_in(f, "hosted-login").await?;
+        let claude_record = f
+            .store
+            .create(
+                &f.owner,
+                sign_in_registration("Claude hosted login"),
+                &sign_in_material("hosted-login", 3_600, 60, None),
+            )
+            .await?;
+        f.select(CapabilitySlot::codex(), &codex_record).await?;
+        let binding = f
+            .select(CapabilitySlot::anthropic(), &claude_record)
+            .await?;
+        let codex_placeholder = placeholder(f, &binding, &CapabilitySlot::codex()).await?;
+        let claude_placeholder = {
+            let key = f
+                .store
+                .environment_placeholder_key(&binding.environment_id)
+                .await?;
+            CredentialPlaceholder::derive(
+                &key,
+                &binding.environment_id,
+                &CapabilitySlot::anthropic(),
+            )
+            .with_anthropic_prefix(codewire_access::AnthropicPlaceholderPrefix::OAuth)
+        };
+        let env_id = *Uuid::parse_str(f.context.environment_id.as_str())?.as_bytes();
+        let now_ms = crate::platform::unix_now()? * 1_000;
+
+        // 1. Intercepted hosted epoch: Codex and Claude logins carry placeholders only.
+        let mut client = Client::connect(hosted.endpoint.clone()).await?;
+        let (input, receiver) = mpsc::channel(4);
+        input.send(ready(f)).await?;
+        let mut intercepted = tokio::time::timeout(
+            TIMEOUT,
+            client.credential_bridge(intercepted_as(
+                rpc_request(receiver, Some("synthetic-allow")),
+                &["true"],
+            )),
+        )
+        .await
+        .context("intercepted epoch admission timed out")??
+        .into_inner();
+
+        let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+        let codex_req_id = Uuid::new_v4();
+        let deadline_ms = now_ms + 25_000;
+        input
+            .send(v1::CredentialBridgeGuestMessage {
+                payload: Some(v1::credential_bridge_guest_message::Payload::CodexLogin(
+                    v1::CodexLoginRequest {
+                        request_id: codex_req_id.to_string(),
+                        recipient_public_key: recipient.public_key().to_vec(),
+                        deadline_unix_ms: deadline_ms,
+                    },
+                )),
+            })
+            .await?;
+        let frame = tokio::time::timeout(TIMEOUT, intercepted.message())
+            .await
+            .context("intercepted codex login timed out")??
+            .context("intercepted stream ended before codex login")?;
+        let Some(v1::credential_bridge_host_message::Payload::CodexLogin(v1::CodexLoginResponse {
+            result: Some(v1::codex_login_response::Result::SealedLogin(sealed)),
+            ..
+        })) = frame.payload
+        else {
+            anyhow::bail!("expected sealed codex placeholder login, got {frame:?}");
+        };
+        let opened_codex = recipient.open_codex_login(
+            &sealed,
+            &codewire_workload_secrets::CodexLoginContext {
+                environment_id: env_id,
+                environment_generation: f.context.environment_generation,
+                request_id: *codex_req_id.as_bytes(),
+                deadline_unix_ms: deadline_ms,
+            },
+            now_ms,
+        )?;
+        ensure!(opened_codex.login.access_token() == codex_placeholder);
+        ensure!(!opened_codex.login.access_token().contains(&codex_access));
+        ensure!(!opened_codex.login.id_token().contains(&codex_access));
+
+        let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+        let claude_req_id = Uuid::new_v4();
+        input
+            .send(v1::CredentialBridgeGuestMessage {
+                payload: Some(v1::credential_bridge_guest_message::Payload::ClaudeLogin(
+                    v1::ClaudeLoginRequest {
+                        request_id: claude_req_id.to_string(),
+                        recipient_public_key: recipient.public_key().to_vec(),
+                        deadline_unix_ms: deadline_ms,
+                    },
+                )),
+            })
+            .await?;
+        let frame = tokio::time::timeout(TIMEOUT, intercepted.message())
+            .await
+            .context("intercepted claude login timed out")??
+            .context("intercepted stream ended before claude login")?;
+        let Some(v1::credential_bridge_host_message::Payload::ClaudeLogin(
+            v1::ClaudeLoginResponse {
+                result: Some(v1::claude_login_response::Result::SealedLogin(sealed)),
+                ..
+            },
+        )) = frame.payload
+        else {
+            anyhow::bail!("expected sealed claude placeholder login, got {frame:?}");
+        };
+        let opened_claude = recipient.open_claude_login(
+            &sealed,
+            &codewire_workload_secrets::CodexLoginContext {
+                environment_id: env_id,
+                environment_generation: f.context.environment_generation,
+                request_id: *claude_req_id.as_bytes(),
+                deadline_unix_ms: deadline_ms,
+            },
+            now_ms,
+        )?;
+        ensure!(opened_claude.login.access_token() == claude_placeholder.as_str());
+        ensure!(
+            !opened_claude
+                .login
+                .access_token()
+                .contains("synthetic-access-hosted-login")
+        );
+        drop((input, intercepted));
+
+        // 2. Not-intercepted hosted epoch: both Codex and Claude logins are Denied.
+        let (input, receiver) = mpsc::channel(4);
+        input.send(ready(f)).await?;
+        let mut not_intercepted = tokio::time::timeout(
+            TIMEOUT,
+            client.credential_bridge(intercepted_as(
+                rpc_request(receiver, Some("synthetic-allow")),
+                &["false"],
+            )),
+        )
+        .await
+        .context("not-intercepted epoch admission timed out")??
+        .into_inner();
+        let denied = v1::CredentialBridgeFailureReason::Denied as i32;
+        let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+        input
+            .send(v1::CredentialBridgeGuestMessage {
+                payload: Some(v1::credential_bridge_guest_message::Payload::CodexLogin(
+                    v1::CodexLoginRequest {
+                        request_id: Uuid::new_v4().to_string(),
+                        recipient_public_key: recipient.public_key().to_vec(),
+                        deadline_unix_ms: deadline_ms,
+                    },
+                )),
+            })
+            .await?;
+        let frame = tokio::time::timeout(TIMEOUT, not_intercepted.message())
+            .await
+            .context("not-intercepted codex login timed out")??
+            .context("not-intercepted stream ended before codex login")?;
+        ensure!(
+            matches!(
+                &frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::CodexLogin(response))
+                    if response.result == Some(v1::codex_login_response::Result::Failure(denied))
+            ),
+            "not-intercepted hosted epoch must deny codex login: {frame:?}"
+        );
+        input
+            .send(v1::CredentialBridgeGuestMessage {
+                payload: Some(v1::credential_bridge_guest_message::Payload::ClaudeLogin(
+                    v1::ClaudeLoginRequest {
+                        request_id: Uuid::new_v4().to_string(),
+                        recipient_public_key: recipient.public_key().to_vec(),
+                        deadline_unix_ms: deadline_ms,
+                    },
+                )),
+            })
+            .await?;
+        let frame = tokio::time::timeout(TIMEOUT, not_intercepted.message())
+            .await
+            .context("not-intercepted claude login timed out")??
+            .context("not-intercepted stream ended before claude login")?;
+        ensure!(
+            matches!(
+                &frame.payload,
+                Some(v1::credential_bridge_host_message::Payload::ClaudeLogin(response))
+                    if response.result == Some(v1::claude_login_response::Result::Failure(denied))
+            ),
+            "not-intercepted hosted epoch must deny claude login: {frame:?}"
+        );
+        Ok(())
+    })
+    .await
+}

@@ -46,8 +46,8 @@ where
             request.deadline_unix_ms,
             timing::codex_login_refused,
         )?;
-        if self.login_delivery == LoginDelivery::Refused {
-            timing::codex_login_refused("front_door_not_paired");
+        if let Some(reason) = self.login_delivery.refusal() {
+            timing::codex_login_refused(reason);
             return Err(BrokerRequestError::Denied);
         }
         let purpose = OAuthPurpose::CodexLogin;
@@ -64,6 +64,8 @@ where
                 BrokerRequestError::Denied
             })?),
             LoginDelivery::Real | LoginDelivery::Refused => None,
+            #[cfg(feature = "platform")]
+            LoginDelivery::NotIntercepted => None,
         };
         let admitted_grant = lease.grant().clone();
         let generation = refresh_generation(&lease);

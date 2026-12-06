@@ -435,13 +435,9 @@ where
     }
 
     /// [`Self::serve_authenticated`] for a relayed hosted epoch whose
-    /// admission also says whether its Pod is intercepted (#4001). Only an
-    /// intercepted epoch can be joined by a front-door stream, and its broker
-    /// then delivers placeholder logins or none, never the sign-in's own
-    /// tokens beside the front door: one decision, the relay's, for both
-    /// (cw-security, 2026-11-19). It returns the epoch's handle and the
-    /// placeholders its Sandbox projects exactly then, for its response
-    /// headers and nowhere else.
+    /// admission says whether its Pod is intercepted (#4001, #4002). Only an
+    /// intercepted epoch can be joined by a front door and returns its handle
+    /// and placeholders; a non-intercepted one denies every agent login.
     pub async fn serve_authenticated_joinable<B, I, F>(
         &self,
         admission: F,
@@ -646,6 +642,9 @@ where
         } = admission?;
         sink.epoch.ensure_live().map_err(bridge_status)?;
         let expires_at_unix = sink.epoch.expires_at_unix;
+        // A hosted epoch the relay said is not intercepted gets no agent login
+        // at all, never the sign-in's tokens (#4002).
+        let hosted_not_intercepted = matches!(joinable, Joinable::Binding(_)) && !relay_intercepted;
         let scope = match joinable {
             Joinable::No => None,
             Joinable::Binding(_) => relay_intercepted.then_some(FrontDoorScope::Binding {
@@ -656,12 +655,12 @@ where
                 delegated_front_door.then_some(FrontDoorScope::Owner(owner))
             }
         };
-        // An intercepted hosted epoch, or a delegation that declared a front
-        // door, delivers placeholders, never the sign-in's tokens, from its
-        // first request: before any join, so a front door that never joins
-        // fails closed.
+        // Intercepted hosted epochs and front-door delegations seal placeholders
+        // from the first request, before any join, so they fail closed.
         let broker = if seals_placeholders(scope.as_ref()) {
             broker.paired_with_front_door()
+        } else if hosted_not_intercepted {
+            broker.not_intercepted()
         } else {
             broker
         };
@@ -1348,9 +1347,6 @@ where
     }
 }
 
-/// Whether an epoch joinable in `scope` seals its agent logins with
-/// placeholders: every joinable one, an intercepted hosted epoch (#4001) and
-/// a delegation that declared a front door (#4909).
 /// A hosted epoch's uses, filed under the workspace Pod its identity was
 /// reviewed as: the binding the credential service reports, never a name.
 fn epoch_uses(
@@ -1365,6 +1361,7 @@ fn epoch_uses(
     }
 }
 
+/// Every joinable epoch seals agent logins with placeholders (#4001, #4909).
 fn seals_placeholders(scope: Option<&FrontDoorScope>) -> bool {
     scope.is_some()
 }

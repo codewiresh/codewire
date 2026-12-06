@@ -1563,3 +1563,46 @@ fn the_recorded_format_is_for_the_codex_the_image_pins() {
         "the pinned {package} changed: check it still reads the recorded login file, then record its version in fixtures/agent-formats/manifest.json"
     );
 }
+
+/// A Sandbox stopped for months after Codewire wrote a real login, started
+/// again after the hosted cutover (#4002): a new container's writer, which
+/// remembers no write, removes Codewire's long-expired `auth.json` at the
+/// first denial and restores the proxy, and leaves a user's own login
+/// untouched (cw-security, #4002).
+#[test]
+fn after_a_long_stop_a_denial_removes_codewires_login_and_never_the_users() {
+    const LATER: u64 = T0 + 90 * 86_400;
+    let fixture = Fixture::new();
+    fixture
+        .writer()
+        .apply(delivery(CREDENTIAL, 1, T0 + 86_400), T0)
+        .unwrap();
+    assert!(fixture.auth().exists());
+    // A new container: fresh `/tmp` state and the next generation.
+    let fresh = fixture
+        .root
+        .path()
+        .join("tmp-after-stop/codewire-codex-login");
+    let mut writer = fixture.writer_for(&fresh, GENERATION + 1);
+    assert_eq!(
+        writer.apply(CodexLoginDelivery::Denied, LATER).unwrap(),
+        CodexLoginSync::Denied
+    );
+    assert!(!fixture.auth().exists());
+    assert_eq!(fixture.config(), Some(proxy_config()));
+
+    let users = Fixture::new();
+    fs::write(users.auth(), users_login()).unwrap();
+    fs::set_permissions(users.auth(), fs::Permissions::from_mode(0o600)).unwrap();
+    let before = users.snapshot();
+    let fresh = users
+        .root
+        .path()
+        .join("tmp-after-stop/codewire-codex-login");
+    let mut writer = users.writer_for(&fresh, GENERATION + 1);
+    assert_eq!(
+        writer.apply(CodexLoginDelivery::Denied, LATER).unwrap(),
+        CodexLoginSync::Denied
+    );
+    assert_eq!(users.snapshot(), before);
+}

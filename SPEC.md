@@ -2299,7 +2299,8 @@ list is:
   `user:profile`, `user:sessions:claude_code`, `user:mcp_servers`,
   `user:file_upload`, `user:plugins`) and never a scope beyond them.
 
-Each is delivered only to a hosted sandbox or the creator's own local VM, only
+Each is delivered only to the creator's own local VM (a hosted sandbox holds
+only placeholders beside its front door, or no login, #4002), only
 while the creator's own profile selects that credential and the grant carries
 the dedicated `codex-login` or `claude-login` permission, with a non-empty
 placeholder refresh token. A delivered token is a bearer token for the

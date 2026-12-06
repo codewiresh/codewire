@@ -34,7 +34,11 @@ where
         // the broker. Only an intercepted session paired with a front door may
         // receive the placeholder-backed login file.
         if self.login_delivery != LoginDelivery::Placeholder {
-            timing::antigravity_login_refused("front_door_not_paired");
+            timing::antigravity_login_refused(
+                self.login_delivery
+                    .refusal()
+                    .unwrap_or("front_door_not_paired"),
+            );
             return Err(BrokerRequestError::Denied);
         }
         let purpose = OAuthPurpose::AntigravityLogin;

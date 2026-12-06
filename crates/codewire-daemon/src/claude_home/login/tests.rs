@@ -1475,3 +1475,40 @@ fn the_recorded_format_is_for_the_claude_code_the_image_pins() {
         "the pinned {package} changed: check it still reads the recorded login file, then record its version in fixtures/agent-formats/manifest.json"
     );
 }
+
+/// A Sandbox stopped for months after Codewire wrote a real login, started
+/// again after the hosted cutover (#4002): a new container's writer, which
+/// remembers no write, removes Codewire's long-expired login at the first
+/// denial, and leaves a user's own login untouched (cw-security, #4002).
+#[test]
+fn after_a_long_stop_a_denial_removes_codewires_login_and_never_the_users() {
+    const LATER: u64 = T0 + 90 * 86_400;
+    let fixture = Fixture::new();
+    fixture.writer().apply(first(), T0).unwrap();
+    assert!(fixture.credentials().exists());
+    // A new container: fresh `/tmp` state and the next generation.
+    let fresh = fixture
+        .root
+        .path()
+        .join("tmp-after-stop/codewire-claude-login");
+    let mut writer = fixture.writer_for(&fresh, GENERATION + 1);
+    assert_eq!(
+        writer.apply(ClaudeLoginDelivery::Denied, LATER).unwrap(),
+        ClaudeLoginSync::Denied
+    );
+    assert!(!fixture.credentials().exists());
+
+    let users = Fixture::new();
+    users.store(&users_login());
+    let before = users.snapshot();
+    let fresh = users
+        .root
+        .path()
+        .join("tmp-after-stop/codewire-claude-login");
+    let mut writer = users.writer_for(&fresh, GENERATION + 1);
+    assert_eq!(
+        writer.apply(ClaudeLoginDelivery::Denied, LATER).unwrap(),
+        ClaudeLoginSync::Denied
+    );
+    assert_eq!(users.snapshot(), before);
+}

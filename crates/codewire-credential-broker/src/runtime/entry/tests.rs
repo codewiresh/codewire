@@ -2490,6 +2490,59 @@ async fn a_broker_whose_front_door_is_gone_refuses_every_agent_login() {
     assert_eq!(recorded.leases(), 0);
 }
 
+/// A hosted Sandbox's broker whose Pod is not intercepted denies every agent
+/// login with `hosted_not_intercepted` before any lease, never delivering the
+/// sign-in's real tokens (#4002).
+#[cfg(feature = "platform")]
+#[tokio::test]
+async fn a_not_intercepted_hosted_broker_refuses_every_agent_login() {
+    let environment_id = Uuid::new_v4();
+    let recorded = Recorded {
+        placeholder: Some(OURS),
+        codex_sign_in: true,
+        codex_login_environment: Some(environment_id),
+        claude_login_environment: Some(environment_id),
+        ..Recorded::default()
+    };
+    let broker = recorded.broker().not_intercepted();
+    let (log, _capture) = crate::timing::tests::TimingLog::install();
+    let recipient = codewire_workload_secrets::ProjectionRecipient::new();
+    let deadline_unix_ms = crate::runtime::current_unix_time_ms().unwrap()
+        + codewire_workload_secrets::MAX_CODEX_LOGIN_LIFETIME_MS;
+    assert!(matches!(
+        broker
+            .codex_login(v1::CodexLoginRequest {
+                request_id: Uuid::new_v4().to_string(),
+                recipient_public_key: recipient.public_key().to_vec(),
+                deadline_unix_ms,
+            })
+            .await,
+        Err(BrokerRequestError::Denied)
+    ));
+    assert!(matches!(
+        broker
+            .claude_login(v1::ClaudeLoginRequest {
+                request_id: Uuid::new_v4().to_string(),
+                recipient_public_key: recipient.public_key().to_vec(),
+                deadline_unix_ms,
+            })
+            .await,
+        Err(BrokerRequestError::Denied)
+    ));
+    assert_eq!(recorded.login_leases.load(Ordering::Relaxed), 0);
+    assert_eq!(recorded.leases(), 0);
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2);
+    for (line, event) in lines
+        .iter()
+        .zip(["codex_login_refused", "claude_login_refused"])
+    {
+        crate::timing::tests::assert_secret_free(line);
+        assert_eq!(line["fields"]["event"], event);
+        assert_eq!(line["fields"]["reason"], "hosted_not_intercepted");
+    }
+}
+
 fn claude_login_request(
     recipient: &codewire_workload_secrets::ProjectionRecipient,
 ) -> v1::ClaudeLoginRequest {
