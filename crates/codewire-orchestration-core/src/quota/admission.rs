@@ -257,27 +257,72 @@ pub async fn check_plan_vm_size_in(
     check_plan_shape_limits(&row, cpu_millicores, memory_mb, disk_gb)
 }
 
-/// Enforces monthly plan gating and per-sandbox VM shape / concurrency caps
-/// from `billing_plan_definitions` (#6659). Unlimited rate-card organizations
-/// and non-cloud (local/host) runtimes are never restricted.
-pub async fn check_plan_in(
+#[derive(Debug, sqlx::FromRow)]
+struct OrgQuotaStateRow {
+    suspended: bool,
+    cloud_waiting: bool,
+    rate_card: String,
+    slug: String,
+    sub_status: Option<String>,
+    plan_display_name: Option<String>,
+    max_concurrent_sandboxes: Option<i32>,
+    max_vcpu: Option<i32>,
+    max_memory_gib: Option<i32>,
+    max_disk_gib: Option<i32>,
+}
+
+impl OrgQuotaStateRow {
+    fn as_plan_row(&self) -> OrgPlanEnforcementRow {
+        OrgPlanEnforcementRow {
+            rate_card: self.rate_card.clone(),
+            slug: self.slug.clone(),
+            sub_status: self.sub_status.clone(),
+            plan_display_name: self.plan_display_name.clone(),
+            max_concurrent_sandboxes: self.max_concurrent_sandboxes,
+            max_vcpu: self.max_vcpu,
+            max_memory_gib: self.max_memory_gib,
+            max_disk_gib: self.max_disk_gib,
+        }
+    }
+}
+
+async fn load_org_quota_state(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
+) -> Result<Option<OrgQuotaStateRow>, AppError> {
+    sqlx::query_as(
+        r#"SELECT o.suspended_at IS NOT NULL AS suspended,
+                  o.cloud_activated_at IS NULL AS cloud_waiting,
+                  o.rate_card,
+                  o.slug,
+                  os.status AS sub_status,
+                  d.display_name AS plan_display_name,
+                  d.max_concurrent_sandboxes,
+                  d.max_vcpu,
+                  d.max_memory_gib,
+                  d.max_disk_gib
+           FROM organizations o
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+           WHERE o.id = $1"#,
+    )
+    .bind(org_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| quota_unavailable(org_id, &error))
+}
+
+fn evaluate_plan_enforcement(
+    row: &OrgPlanEnforcementRow,
     usage: OrgEnvironmentUsage,
     request: &QuotaRequest<'_>,
 ) -> Result<(), AppError> {
-    if !request.backend.platform_compute() {
-        return Ok(());
-    }
-    let Some(row) = load_org_plan_enforcement(transaction, org_id).await? else {
-        return Ok(());
-    };
     if row.rate_card == UNLIMITED_RATE_CARD {
         return Ok(());
     }
-    check_plan_status(&row, request.credit_enforcement)?;
+    check_plan_status(row, request.credit_enforcement)?;
     check_plan_shape_limits(
-        &row,
+        row,
         request.cpu_millicores,
         request.memory_mb,
         request.disk_gb,
@@ -296,6 +341,24 @@ pub async fn check_plan_in(
         ));
     }
     Ok(())
+}
+
+/// Enforces monthly plan gating and per-sandbox VM shape / concurrency caps
+/// from `billing_plan_definitions` (#6659). Unlimited rate-card organizations
+/// and non-cloud (local/host) runtimes are never restricted.
+pub async fn check_plan_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    usage: OrgEnvironmentUsage,
+    request: &QuotaRequest<'_>,
+) -> Result<(), AppError> {
+    if !request.backend.platform_compute() {
+        return Ok(());
+    }
+    let Some(row) = load_org_plan_enforcement(transaction, org_id).await? else {
+        return Ok(());
+    };
+    evaluate_plan_enforcement(&row, usage, request)
 }
 
 /// Refuses anything that would use compute or storage in a suspended
@@ -361,19 +424,46 @@ pub async fn check_quota_in(
     org_id: &str,
     request: QuotaRequest<'_>,
 ) -> Result<(), AppError> {
-    check_not_suspended_in(transaction, org_id).await?;
-    check_cloud_activated_in(transaction, org_id, request.backend).await?;
+    // Load suspension, cloud activation, rate card, and plan limits in one
+    // round trip while holding the organization FOR UPDATE lock (#7140).
+    let org_state = load_org_quota_state(transaction, org_id).await?;
+    if let Some(row) = org_state.as_ref() {
+        if row.suspended {
+            return Err(coded(
+                StatusCode::FORBIDDEN,
+                "organization_suspended",
+                "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
+            ));
+        }
+        if request.backend.platform_compute() && row.cloud_waiting {
+            return Err(coded(
+                StatusCode::FORBIDDEN,
+                "org_not_activated",
+                "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
+            ));
+        }
+    }
     let usage = count_active_environments(&mut **transaction, org_id)
         .await
         .map_err(|error| quota_unavailable(org_id, &error))?;
     // Check plan gating before credit balance so an inactive-plan org with $0
     // credit receives `plan_required` (with the plan URL and local hint)
     // instead of `credit_exhausted` (#6659).
-    check_plan_in(transaction, org_id, usage, &request).await?;
+    if request.backend.platform_compute()
+        && let Some(row) = org_state.as_ref()
+    {
+        evaluate_plan_enforcement(&row.as_plan_row(), usage, &request)?;
+    }
     // A host's compute is its owner's: it needs no credit (owner,
     // 2026-11-13, #3609) and no CPU or memory headroom, but still counts as
-    // an environment (design §10 Q1).
-    if request.backend.platform_compute() && request.credit_enforcement.is_on() {
+    // an environment (design §10 Q1). Skip the extra credit query when the
+    // org is already confirmed on the Unlimited rate card.
+    let needs_credit_check = request.backend.platform_compute()
+        && request.credit_enforcement.is_on()
+        && org_state
+            .as_ref()
+            .is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
+    if needs_credit_check {
         check_credit_in(transaction, org_id).await?;
     }
     evaluate_quota(

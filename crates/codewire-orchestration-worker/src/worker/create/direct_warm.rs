@@ -7,6 +7,8 @@
 //! (1 K8s RTT), commit the Pod-scoped binding + in-process wakeup, prove SSH
 //! access directly on `pod_ip`, and commit `creating -> running` in one pass.
 
+use std::time::Duration;
+
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, Patch, PatchParams};
 use tokio::sync::watch;
@@ -609,6 +611,60 @@ async fn finalize_direct_create(
     }))
 }
 
+const PATCH_429_RETRY_BASE_DELAYS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(350),
+];
+const PATCH_429_JITTER_MAX_MS: u64 = 40;
+
+fn is_k8s_too_many_requests(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(resp) if resp.code == 429)
+}
+
+fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let jitter_ms =
+        nanos.wrapping_add((attempt as u64).wrapping_mul(17)) % (PATCH_429_JITTER_MAX_MS + 1);
+    base + Duration::from_millis(jitter_ms)
+}
+
+async fn retry_k8s_too_many_requests<T, F, Fut>(
+    pod_name: &str,
+    base_delays: &[Duration],
+    mut op: F,
+) -> Result<T, kube::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, kube::Error>>,
+{
+    let mut attempt = 0;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) if is_k8s_too_many_requests(&error) && attempt < base_delays.len() => {
+                let delay = jittered_retry_delay(base_delays[attempt], attempt);
+                attempt += 1;
+                tracing::warn!(
+                    pod = pod_name,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "direct warm-Pod identity patch received 429 TooManyRequests; retrying"
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn patch_direct_pod_identity(
     kube: &kube::Client,
     namespace: &str,
@@ -616,13 +672,16 @@ async fn patch_direct_pod_identity(
     patch: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let pods: Api<Pod> = Api::namespaced(kube.clone(), namespace);
+    let patch_params = PatchParams::default();
     let patch = Patch::Json::<()>(
         serde_json::from_value(patch.clone())
             .map_err(|error| anyhow::anyhow!("decode direct warm-Pod JSON patch: {error}"))?,
     );
-    pods.patch(pod_name, &PatchParams::default(), &patch)
-        .await
-        .map_err(|error| anyhow::anyhow!("patch direct warm-Pod {pod_name} identity: {error}"))?;
+    retry_k8s_too_many_requests(pod_name, &PATCH_429_RETRY_BASE_DELAYS, || {
+        pods.patch(pod_name, &patch_params, &patch)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("patch direct warm-Pod {pod_name} identity: {error}"))?;
     Ok(())
 }
 
@@ -696,5 +755,69 @@ mod tests {
             *runtime.ensure_access_calls.lock().unwrap(),
             vec!["ensure_access_for_create", "ensure_access"]
         );
+    }
+
+    fn k8s_api_error(code: u16, reason: &str) -> kube::Error {
+        kube::Error::Api(
+            kube::core::Status {
+                metadata: Default::default(),
+                status: Some(kube::core::response::StatusSummary::Failure),
+                message: format!("status {code}"),
+                reason: reason.to_owned(),
+                details: None,
+                code,
+            }
+            .boxed(),
+        )
+    }
+
+    #[tokio::test]
+    async fn patch_identity_retries_transient_429_and_succeeds() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let delays = [Duration::ZERO; 3];
+        let result = retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err(k8s_api_error(429, "TooManyRequests"))
+                } else {
+                    Ok("patched")
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), "patched");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn patch_identity_does_not_retry_non_429_errors() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let delays = [Duration::ZERO; 3];
+        let result: Result<(), kube::Error> =
+            retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(k8s_api_error(409, "Conflict")) }
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn patch_identity_stops_after_bounded_429_retries() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let delays = [Duration::ZERO; 3];
+        let result: Result<(), kube::Error> =
+            retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Err(k8s_api_error(429, "TooManyRequests")) }
+            })
+            .await;
+
+        assert!(is_k8s_too_many_requests(&result.unwrap_err()));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

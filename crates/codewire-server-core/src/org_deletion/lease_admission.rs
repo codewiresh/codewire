@@ -14,8 +14,12 @@ pub(super) async fn admit_mutation_lease_in(
     mutation_class: OrganizationMutationClass,
     environment_id: Option<&str>,
 ) -> Result<OrganizationMutationLease, AppError> {
+    // FOR SHARE is strictly mutually exclusive with organization deletion's
+    // FOR UPDATE fence on `organizations` while allowing concurrent runtime
+    // dispatches (e.g. Burst-100 creates) in the same organization to admit
+    // their mutation leases in parallel (#7140).
     let deletion_state: Option<String> =
-        sqlx::query_scalar(r#"SELECT deletion_state FROM organizations WHERE id = $1 FOR UPDATE"#)
+        sqlx::query_scalar(r#"SELECT deletion_state FROM organizations WHERE id = $1 FOR SHARE"#)
             .bind(organization_id)
             .fetch_optional(&mut **tx)
             .await

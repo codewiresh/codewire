@@ -943,7 +943,7 @@ async fn insert_environment(
         super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork).await?;
     }
     let mut admitted = p.body.clone();
-    super::environment_sources::admit_create_sources_in(
+    super::environment_sources::admit_create_sources_for_new_environment_in(
         &mut transaction,
         &profiles,
         p.user,

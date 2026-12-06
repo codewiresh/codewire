@@ -197,6 +197,31 @@ pub async fn admit_create_sources_in(
     if pending != Some(true) {
         return Err(stale());
     }
+    admit_create_sources_locked_in(tx, profiles, user, organization, environment, body).await
+}
+
+/// Fast path for `insert_environment`, which has already acquired
+/// `lock_source_owners_in` and inserted the pending generation-0 sandbox row
+/// in the same transaction (#7140).
+pub(crate) async fn admit_create_sources_for_new_environment_in(
+    tx: &mut Transaction<'_, Postgres>,
+    profiles: &PlatformAccessProfileStore,
+    user: &AuthUser,
+    organization: &str,
+    environment: &str,
+    body: &mut CreateEnvironmentBody,
+) -> AppResult<()> {
+    admit_create_sources_locked_in(tx, profiles, user, organization, environment, body).await
+}
+
+async fn admit_create_sources_locked_in(
+    tx: &mut Transaction<'_, Postgres>,
+    profiles: &PlatformAccessProfileStore,
+    user: &AuthUser,
+    organization: &str,
+    environment: &str,
+    body: &mut CreateEnvironmentBody,
+) -> AppResult<()> {
     lock_membership_in(tx, user, organization).await?;
     let selection = EnvironmentSourceSelection {
         secrets: body.project_spec.secrets.clone(),
@@ -225,14 +250,18 @@ pub async fn admit_create_sources_in(
             .await
             .map_err(profile_error)?;
     }
+    let project_spec_changed = body.project_spec.secrets != selection.secrets
+        || body.project_spec.credentials != selection.credentials;
     body.project_spec.secrets = selection.secrets;
     body.project_spec.credentials = selection.credentials;
-    sqlx::query("UPDATE environments SET project_spec=$2 WHERE id=$1")
-        .bind(environment)
-        .bind(serde_json::to_value(&body.project_spec).map_err(|_| unavailable())?)
-        .execute(&mut **tx)
-        .await
-        .map_err(database_error)?;
+    if project_spec_changed {
+        sqlx::query("UPDATE environments SET project_spec=$2 WHERE id=$1")
+            .bind(environment)
+            .bind(serde_json::to_value(&body.project_spec).map_err(|_| unavailable())?)
+            .execute(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    }
     sqlx::query(
         "INSERT INTO environment_access (environment_id,user_id,permission,granted_by) \
          VALUES ($1,$2,'owner',$2)",

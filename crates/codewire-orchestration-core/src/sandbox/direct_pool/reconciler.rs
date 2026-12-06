@@ -36,6 +36,12 @@ use crate::worker_config::SandboxWorkerCfg;
 /// Maximum new direct warm-Pod slots created per reconcile pass.
 const MAX_CREATES_PER_PASS: usize = 16;
 
+/// Maximum direct warm-Pod slots allowed in `warming` state concurrently across
+/// passes so large pool refills (e.g. 100-slot bursts) do not saturate CSI
+/// volume provisioning and trigger the 5-minute `WARMING_STUCK_AGE` reap loop
+/// (#7140).
+const MAX_CONCURRENT_WARMING: usize = 16;
+
 /// Concurrency for parallel PVC+Pod creation during pool refill.
 const CREATE_CONCURRENCY: usize = 8;
 
@@ -154,6 +160,7 @@ pub async fn reconcile_once(
     // 1. Evaluate warming & ready slots: promote attested warming slots, drain unhealthy/stale/excess.
     let mut active_by_key: BTreeMap<(String, String), Vec<&WarmPoolSlotRow>> = BTreeMap::new();
     let mut to_teardown: Vec<&WarmPoolSlotRow> = Vec::new();
+    let mut in_flight_warming: usize = 0;
 
     for slot in &slots {
         let slot_state = slot.slot_state()?;
@@ -231,6 +238,7 @@ pub async fn reconcile_once(
                                     );
                                 }
                                 active_by_key.entry(key).or_default().push(slot);
+                                in_flight_warming += 1;
                             }
                         }
                     }
@@ -312,7 +320,8 @@ pub async fn reconcile_once(
     }
 
     // 5. Refill deficits behind the image-cache gate (and broker lockdown gate when enabled).
-    if !wanted.draining && cache_warm && direct_pool_policy_ok {
+    let create_budget = refill_create_budget(in_flight_warming);
+    if !wanted.draining && cache_warm && direct_pool_policy_ok && create_budget > 0 {
         let mut create_queue: Vec<&RenderedDirectPool> = Vec::new();
         for (pool_def, target) in rendered.iter().zip(allowed_targets.iter().copied()) {
             let target = usize::try_from(target.max(0)).unwrap_or(0);
@@ -320,7 +329,7 @@ pub async fn reconcile_once(
             let current = active_by_key.get(&key).map_or(0, Vec::len);
             let needed = target.saturating_sub(current);
             for _ in 0..needed {
-                if create_queue.len() >= MAX_CREATES_PER_PASS {
+                if create_queue.len() >= create_budget {
                     break;
                 }
                 create_queue.push(pool_def);
@@ -819,6 +828,12 @@ fn pvc_older_than(pvc: &PersistentVolumeClaim, now: Timestamp, max_age: Duration
     age >= max_age
 }
 
+fn refill_create_budget(in_flight_warming: usize) -> usize {
+    MAX_CONCURRENT_WARMING
+        .saturating_sub(in_flight_warming)
+        .min(MAX_CREATES_PER_PASS)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -888,5 +903,13 @@ mod tests {
             &old_pod,
             now
         ));
+    }
+
+    #[test]
+    fn refill_create_budget_caps_total_concurrent_warming_slots() {
+        assert_eq!(refill_create_budget(0), MAX_CONCURRENT_WARMING);
+        assert_eq!(refill_create_budget(10), 6);
+        assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING), 0);
+        assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING + 9), 0);
     }
 }
