@@ -90,17 +90,30 @@ fn with_demo_frame_policy(mut response: Response, status: StatusCode) -> Respons
     response
 }
 
+const ASSISTANT_CHANNEL_FORM_ACTION_ORIGINS: &str = "https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so";
+
 pub(crate) fn render_credential_settings_page(template: impl Template) -> Response {
+    render_credential_settings_page_with_channels(template, false)
+}
+
+pub(crate) fn render_credential_settings_page_with_channels(
+    template: impl Template,
+    assistant_channels: bool,
+) -> Response {
     let mut response = render_page(template);
     if response.status() == StatusCode::OK {
         // Chromium applies the initiating document's form-action policy to
-        // the native authorization POST's cross-origin redirect as well. Only
-        // Credentials permits this fixed provider destination; other pages,
-        // scripts, connections and error responses keep the default policy.
-        let policy = CONTENT_SECURITY_POLICY.replace(
-            "form-action 'self'",
-            "form-action 'self' https://github.com",
-        );
+        // the native authorization POST's cross-origin redirect chain as well.
+        // Only Credentials permits these fixed provider destinations (and
+        // Assistant channel OAuth origins are added only when enabled for the
+        // selected organization); other pages, scripts, connections and error
+        // responses keep the default policy.
+        let form_action = if assistant_channels {
+            format!("form-action 'self' https://github.com {ASSISTANT_CHANNEL_FORM_ACTION_ORIGINS}")
+        } else {
+            "form-action 'self' https://github.com".to_owned()
+        };
+        let policy = CONTENT_SECURITY_POLICY.replace("form-action 'self'", &form_action);
         response.headers_mut().insert(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_str(&policy).expect("static credential form policy"),
@@ -594,6 +607,21 @@ mod tests {
         assert!(policy.contains("form-action 'self' https://github.com;"));
         assert_eq!(
             render_page(Credentials).headers()[header::CONTENT_SECURITY_POLICY],
+            CONTENT_SECURITY_POLICY
+        );
+
+        let with_channels = render_credential_settings_page_with_channels(Credentials, true);
+        let channel_policy = with_channels.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(channel_policy.contains(
+            "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so;"
+        ));
+        assert_eq!(
+            channel_policy.replace(
+                "form-action 'self' https://github.com https://accounts.google.com https://slack.com https://*.slack.com https://api.notion.com https://www.notion.so",
+                "form-action 'self'"
+            ),
             CONTENT_SECURITY_POLICY
         );
     }

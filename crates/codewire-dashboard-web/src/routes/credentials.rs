@@ -21,7 +21,8 @@ use crate::{
     environment_source_forms::exact_id,
     error::WebError,
     response::{
-        error_page, login_redirect, redirect, render_credential_settings_page, two_factor_redirect,
+        error_page, login_redirect, redirect, render_credential_settings_page_with_channels,
+        two_factor_redirect,
     },
     security::{
         GitHubAppAuthorizationAttempt, canonical_cookie, clear_github_app_authorization_cookie,
@@ -285,13 +286,16 @@ async fn render_page(
         github_notice_deferred: live && github_connected,
     };
     let mut response = with_csrf_cookie(
-        render_credential_settings_page(CredentialSettingsTemplate {
-            view: &dashboard,
-            page: &page,
-            delivery: rejected
-                .as_ref()
-                .and_then(|rejected| rejected.delivery.as_ref()),
-        }),
+        render_credential_settings_page_with_channels(
+            CredentialSettingsTemplate {
+                view: &dashboard,
+                page: &page,
+                delivery: rejected
+                    .as_ref()
+                    .and_then(|rejected| rejected.delivery.as_ref()),
+            },
+            dashboard.selected_organization_assistant_channels,
+        ),
         csrf_cookie(&state.public_origin, &csrf),
     );
     if rejected.is_some_and(|rejected| !rejected.error.is_empty())

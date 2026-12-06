@@ -14,8 +14,8 @@ use axum::{
 use serde::Deserialize;
 
 use super::{
-    CredentialQuery, QueryParameters, canonical_cookie, mutation_cookie, mutation_error,
-    page_error_redirect, page_redirect, valid_name,
+    CredentialQuery, QueryParameters, canonical_cookie, credential_mutation_error, mutation_cookie,
+    page_error_redirect, page_redirect, valid_credential_name,
 };
 use crate::{
     credentials_connect,
@@ -147,11 +147,22 @@ fn handle_cookie_header(name: &str, value: &str, max_age_secs: u64, secure: bool
 
 fn normalize_phone_token(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with('+') {
-        trimmed
-            .chars()
-            .filter(|c| !matches!(c, ' ' | '\t' | '-' | '(' | ')' | '.'))
-            .collect()
+    let stripped: String = trimmed
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '-' | '(' | ')' | '.'))
+        .collect();
+    if stripped.starts_with('+') {
+        stripped
+    } else if let Some(rest) = stripped.strip_prefix("00")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        format!("+{rest}")
+    } else if stripped.len() == 11
+        && stripped.starts_with('1')
+        && stripped.bytes().all(|b| b.is_ascii_digit())
+    {
+        format!("+{stripped}")
     } else {
         trimmed.to_owned()
     }
@@ -195,7 +206,7 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     let api_key_trimmed = form.api_key.trim();
     let is_one_click_sendblue = form.provider == "sendblue" && api_key_trimmed.is_empty();
     if !matches!(form.provider.as_str(), "sendblue" | "linq" | "blooio")
-        || !valid_name(name)
+        || !valid_credential_name(name)
         || (!is_one_click_sendblue && api_key_trimmed.is_empty())
     {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
@@ -204,6 +215,11 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     if is_one_click_sendblue && recipients.len() != 1 {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
     }
+    let success_code = if form.provider == "sendblue" {
+        "imessage-connected"
+    } else {
+        "credential-connected"
+    };
     match credentials_connect::add_messaging_credential(
         &state,
         cookie,
@@ -214,8 +230,8 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     )
     .await
     {
-        Ok(()) => page_redirect("credential-added", false, &query, &headers),
-        Err(error) => mutation_error(error.code, false, dialog, &query, &headers),
+        Ok(()) => page_redirect(success_code, false, &query, &headers),
+        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
     }
 }
 
@@ -260,7 +276,7 @@ pub(in crate::routes) async fn start_gmail_sign_in_action(
             );
             response
         }
-        Err(error) => mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
     }
 }
 
@@ -305,8 +321,10 @@ pub(in crate::routes) async fn gmail_callback_action(
     )
     .await
     {
-        Ok(()) => page_redirect("credential-added", false, &query, &headers),
-        Err(error) => mutation_error(error.code, false, "connect-gmail", &query, &headers),
+        Ok(()) => page_redirect("gmail-connected", false, &query, &headers),
+        Err(error) => {
+            credential_mutation_error(error.code, false, "connect-gmail", &query, &headers)
+        }
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);
@@ -344,7 +362,7 @@ pub(in crate::routes) async fn start_slack_sign_in_action(
             );
             response
         }
-        Err(error) => mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
     }
 }
 
@@ -389,8 +407,10 @@ pub(in crate::routes) async fn slack_callback_action(
     )
     .await
     {
-        Ok(()) => page_redirect("credential-added", false, &query, &headers),
-        Err(error) => mutation_error(error.code, false, "connect-slack", &query, &headers),
+        Ok(()) => page_redirect("slack-connected", false, &query, &headers),
+        Err(error) => {
+            credential_mutation_error(error.code, false, "connect-slack", &query, &headers)
+        }
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);
@@ -423,7 +443,7 @@ pub(in crate::routes) async fn start_notion_sign_in_action(
             );
             response
         }
-        Err(error) => mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
     }
 }
 
@@ -471,8 +491,10 @@ pub(in crate::routes) async fn notion_callback_action(
     )
     .await
     {
-        Ok(()) => page_redirect("credential-added", false, &query, &headers),
-        Err(error) => mutation_error(error.code, false, "connect-notion", &query, &headers),
+        Ok(()) => page_redirect("notion-connected", false, &query, &headers),
+        Err(error) => {
+            credential_mutation_error(error.code, false, "connect-notion", &query, &headers)
+        }
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);
@@ -655,10 +677,35 @@ mod tests {
             .expect("1-click Sendblue form must deserialize without api_key");
         assert_eq!(form.provider, "sendblue");
         assert_eq!(form.name, "iMessage");
+        assert!(super::valid_credential_name(&form.name));
         assert!(form.api_key.is_empty());
         assert_eq!(
             super::parse_messaging_recipients(&form.allowed_recipients, true),
             vec!["+15551234567".to_owned()]
+        );
+        assert_eq!(
+            super::parse_messaging_recipients("001 555 123 4567", true),
+            vec!["+15551234567".to_owned()]
+        );
+        assert_eq!(
+            super::parse_messaging_recipients("1-555-123-4567", true),
+            vec!["+15551234567".to_owned()]
+        );
+        assert_eq!(
+            super::super::feedback::approved_message("imessage-connected"),
+            "iMessage connected."
+        );
+        assert_eq!(
+            super::super::feedback::approved_message("gmail-connected"),
+            "Google Workspace connected."
+        );
+        assert_eq!(
+            super::super::feedback::approved_message("slack-connected"),
+            "Slack connected."
+        );
+        assert_eq!(
+            super::super::feedback::approved_message("notion-connected"),
+            "Notion connected."
         );
     }
 }
