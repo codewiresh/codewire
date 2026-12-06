@@ -436,7 +436,7 @@ async function credentials(page: Page, slug: string, width: number): Promise<voi
         await expect(identity.getByRole("heading", { name: "Git commit identity", exact: true, level: 2 })).toBeVisible();
         await expect(identity.locator(".cw-section-description"))
           .toHaveText("Author name and email for Sandbox commits. This is commit attribution, not a GitHub sign-in or a credential in a profile.");
-        await expect(identity.getByText("Clear either field to use its independent account fallback. Connecting GitHub does not overwrite your Codewire email.")).toBeVisible();
+        await expect(identity.getByText("Leave a field empty to use your account's name or email. Connecting GitHub does not overwrite your Codewire email.")).toBeVisible();
         for (const field of ["Commit author name", "Commit author email"]) await expect(identity.getByLabel(field, { exact: true })).toBeVisible();
       }],
       ["no-unset", () => noUnsetValues(page)],
