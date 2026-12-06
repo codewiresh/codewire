@@ -292,14 +292,28 @@ async fn try_inline_warm_create_inner(
     };
 
     if matches!(outcome, InlineWarmOutcome::Completed(_)) {
-        let (done_res, updated_res) = tokio::join!(
-            authority.mark_inline_create_done(),
-            crate::api::create::load_api_environment(&wctx.pool, &env.id),
-        );
-        if let Err(error) = done_res {
-            tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");
+        match crate::api::create::finish_inline_create_and_load_api_environment(
+            &wctx.pool, &authority,
+        )
+        .await
+        {
+            Ok(updated) => return InlineWarmOutcome::Completed(updated.map(Box::new)),
+            Err(error) => {
+                tracing::warn!(
+                    env = %env.id,
+                    error = %format!("{error:?}"),
+                    "failed to finalize inline warm create and reload environment"
+                );
+                if let Err(done_error) = authority.mark_inline_create_done().await {
+                    tracing::warn!(
+                        env = %env.id,
+                        error = %format!("{done_error:#}"),
+                        "failed to mark inline warm create done"
+                    );
+                }
+                return InlineWarmOutcome::Completed(None);
+            }
         }
-        return InlineWarmOutcome::Completed(updated_res.ok().flatten().map(Box::new));
     }
     if let Err(error) = authority.mark_inline_create_done().await {
         tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");

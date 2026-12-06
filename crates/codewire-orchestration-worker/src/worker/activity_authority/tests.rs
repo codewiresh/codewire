@@ -1058,6 +1058,14 @@ async fn claim_inline_creating_and_locked_env_reads_are_atomic_and_fenced() {
     .unwrap();
     assert_eq!(authority.operation_generation(), 1);
     assert_eq!(authority.desired_state(), "started");
+    assert_eq!(
+        authority.inline_create_done_transition(),
+        Some((
+            1,
+            run_id.as_str(),
+            inline_create_done_run_id(&environment_id)
+        ))
+    );
 
     // Second claim on generation 1 must fail with AuthorityLost.
     let duplicate = ActivityAuthority::claim_inline_creating(

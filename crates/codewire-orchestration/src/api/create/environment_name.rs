@@ -1,9 +1,10 @@
 //! The name a create takes. Names are unique among an organization's live
 //! environments, so every command that takes a name finds one environment;
 //! a removed environment's name is free again (docs/dev/CLI-PARITY.md, R1).
-//! The check runs under the create's organization row lock, which every
-//! create takes before its insert, so two creates of one name cannot both
-//! pass it.
+//! Each candidate name acquires a transaction-scoped PostgreSQL advisory lock
+//! keyed on `(org_id, name)`, so creates with the same name serialize cleanly
+//! while creates with distinct names run in parallel without taking an
+//! exclusive organization row lock.
 
 use axum::http::StatusCode;
 use codewire_server_core::{AppError, AppResult};
@@ -15,14 +16,16 @@ use super::generate_short_id;
 const GENERATED_NAME_DRAWS: usize = 8;
 
 /// The name the create records: the one asked for, refused when a live
-/// environment in `org_id` has it, or a free generated `env-XXXX`. Called
-/// with the organization row locked in `transaction`.
+/// environment in `org_id` has it, or a free generated `env-XXXX`. Acquires a
+/// transaction-scoped advisory lock on `(org_id, name)` so concurrent creates
+/// in the same organization can race without an exclusive organization lock.
 pub(super) async fn admitted_name(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
     requested: Option<&str>,
 ) -> AppResult<String> {
     if let Some(name) = requested.filter(|name| !name.is_empty()) {
+        lock_name(transaction, org_id, name).await?;
         if in_use(transaction, org_id, name).await? {
             return Err(name_taken(name));
         }
@@ -30,7 +33,9 @@ pub(super) async fn admitted_name(
     }
     for _ in 0..GENERATED_NAME_DRAWS {
         let name = format!("env-{}", generate_short_id());
-        if !in_use(transaction, org_id, &name).await? {
+        if try_lock_name(transaction, org_id, &name).await?
+            && !in_use(transaction, org_id, &name).await?
+        {
             return Ok(name);
         }
     }
@@ -39,6 +44,35 @@ pub(super) async fn admitted_name(
         code: "internal_error",
         detail: "no free environment name was found; name it with --name".into(),
     })
+}
+
+async fn lock_name(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    name: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('environment-name:' || length($1)::text || ':' || $1 || ':' || $2, 0))",
+    )
+    .bind(org_id)
+    .bind(name)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+async fn try_lock_name(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    name: &str,
+) -> AppResult<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('environment-name:' || length($1)::text || ':' || $1 || ':' || $2, 0))",
+    )
+    .bind(org_id)
+    .bind(name)
+    .fetch_one(&mut **transaction)
+    .await?)
 }
 
 async fn in_use(

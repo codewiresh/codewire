@@ -257,21 +257,40 @@ pub async fn check_plan_vm_size_in(
     check_plan_shape_limits(&row, cpu_millicores, memory_mb, disk_gb)
 }
 
-#[derive(Debug, sqlx::FromRow)]
-struct OrgQuotaStateRow {
+/// Row lock strength taken on `organizations` while admitting an environment
+/// create. `Share` fences organization deletion and every admin/billing update
+/// (`FOR UPDATE`) while allowing concurrent same-org creates to run in
+/// parallel; `Update` serializes creates when an aggregate capacity or host
+/// count must be checked atomically against the insert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrgLockMode {
+    Share,
+    Update,
+}
+
+/// Organization admission state loaded from `organizations`,
+/// `environment_quotas`, `org_subscriptions`, and `billing_plan_definitions`
+/// in one round trip.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OrgQuotaState {
     suspended: bool,
     cloud_waiting: bool,
     rate_card: String,
     slug: String,
     sub_status: Option<String>,
+    plan_key: Option<String>,
     plan_display_name: Option<String>,
     max_concurrent_sandboxes: Option<i32>,
     max_vcpu: Option<i32>,
     max_memory_gib: Option<i32>,
     max_disk_gib: Option<i32>,
+    quota_max_environments: Option<i32>,
+    quota_max_sandbox: Option<i32>,
+    quota_max_cpu_millicores: Option<i32>,
+    quota_max_memory_mb: Option<i32>,
 }
 
-impl OrgQuotaStateRow {
+impl OrgQuotaState {
     fn as_plan_row(&self) -> OrgPlanEnforcementRow {
         OrgPlanEnforcementRow {
             rate_card: self.rate_card.clone(),
@@ -284,32 +303,113 @@ impl OrgQuotaStateRow {
             max_disk_gib: self.max_disk_gib,
         }
     }
+
+    /// Whether monthly plan enforcement imposes a finite concurrent-sandbox
+    /// cap on `(env_type, backend)`.
+    pub fn has_finite_plan_concurrency_limit(
+        &self,
+        env_type: &str,
+        backend: crate::runtime::RuntimeBackend,
+    ) -> bool {
+        backend.platform_compute()
+            && self.rate_card != UNLIMITED_RATE_CARD
+            && env_type == "sandbox"
+            && self.plan_display_name.is_some()
+            && self.max_concurrent_sandboxes.is_some()
+    }
+
+    /// Whether the locked organization row's effective quota or plan state
+    /// requires serializing concurrent creates with `organizations FOR UPDATE`.
+    pub fn requires_exclusive_org_lock(
+        &self,
+        env_type: &str,
+        backend: crate::runtime::RuntimeBackend,
+    ) -> bool {
+        if self.rate_card == UNLIMITED_RATE_CARD {
+            return false;
+        }
+        if self.has_finite_plan_concurrency_limit(env_type, backend) {
+            return true;
+        }
+        if let (Some(envs), Some(sandbox), Some(cpu), Some(mem)) = (
+            self.quota_max_environments,
+            self.quota_max_sandbox,
+            self.quota_max_cpu_millicores,
+            self.quota_max_memory_mb,
+        ) {
+            return OrgQuota {
+                max_concurrent_environments: envs,
+                max_concurrent_sandbox: sandbox,
+                max_cpu_millicores: cpu,
+                max_memory_mb: mem,
+            }
+            .has_finite_usage_limit(env_type, backend);
+        }
+        let active_max_plan = self.plan_key.as_deref() == Some("max")
+            && matches!(
+                self.sub_status.as_deref(),
+                Some("active" | "trialing" | "past_due")
+            );
+        !active_max_plan
+    }
+}
+
+const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS suspended,
+                  o.cloud_activated_at IS NULL AS cloud_waiting,
+                  o.rate_card,
+                  o.slug,
+                  os.status AS sub_status,
+                  d.plan_key,
+                  d.display_name AS plan_display_name,
+                  d.max_concurrent_sandboxes,
+                  d.max_vcpu,
+                  d.max_memory_gib,
+                  d.max_disk_gib,
+                  q.max_concurrent_environments AS quota_max_environments,
+                  q.max_concurrent_sandbox AS quota_max_sandbox,
+                  q.max_cpu_millicores AS quota_max_cpu_millicores,
+                  q.max_memory_mb AS quota_max_memory_mb
+           FROM organizations o
+           LEFT JOIN environment_quotas q ON q.org_id = o.id
+           LEFT JOIN org_subscriptions os ON os.org_id = o.id
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan"#;
+
+/// Locks an active organization row (`FOR SHARE OF o` or `FOR UPDATE OF o`)
+/// and loads its quota/plan admission state in one round trip. Returns `None`
+/// when the organization is missing or no longer `active`.
+pub async fn lock_active_org_quota_state_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    lock_mode: OrgLockMode,
+) -> Result<Option<OrgQuotaState>, sqlx::Error> {
+    let sql = match lock_mode {
+        OrgLockMode::Share => {
+            format!(
+                "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR SHARE OF o"
+            )
+        }
+        OrgLockMode::Update => {
+            format!(
+                "{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1 AND o.deletion_state = 'active' FOR UPDATE OF o"
+            )
+        }
+    };
+    sqlx::query_as(&sql)
+        .bind(org_id)
+        .fetch_optional(&mut **transaction)
+        .await
 }
 
 async fn load_org_quota_state(
     transaction: &mut Transaction<'_, Postgres>,
     org_id: &str,
-) -> Result<Option<OrgQuotaStateRow>, AppError> {
-    sqlx::query_as(
-        r#"SELECT o.suspended_at IS NOT NULL AS suspended,
-                  o.cloud_activated_at IS NULL AS cloud_waiting,
-                  o.rate_card,
-                  o.slug,
-                  os.status AS sub_status,
-                  d.display_name AS plan_display_name,
-                  d.max_concurrent_sandboxes,
-                  d.max_vcpu,
-                  d.max_memory_gib,
-                  d.max_disk_gib
-           FROM organizations o
-           LEFT JOIN org_subscriptions os ON os.org_id = o.id
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
-           WHERE o.id = $1"#,
-    )
-    .bind(org_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|error| quota_unavailable(org_id, &error))
+) -> Result<Option<OrgQuotaState>, AppError> {
+    let sql = format!("{ORG_QUOTA_STATE_SELECT} WHERE o.id = $1");
+    sqlx::query_as(&sql)
+        .bind(org_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| quota_unavailable(org_id, &error))
 }
 
 fn evaluate_plan_enforcement(
@@ -424,10 +524,21 @@ pub async fn check_quota_in(
     org_id: &str,
     request: QuotaRequest<'_>,
 ) -> Result<(), AppError> {
-    // Load suspension, cloud activation, rate card, and plan limits in one
-    // round trip while holding the organization FOR UPDATE lock (#7140).
     let org_state = load_org_quota_state(transaction, org_id).await?;
-    if let Some(row) = org_state.as_ref() {
+    check_quota_with_org_state_in(transaction, org_id, org_state.as_ref(), request).await
+}
+
+/// Evaluates suspension, cloud activation, plan enforcement, credit, and quota
+/// using an already-loaded [`OrgQuotaState`] inside `transaction`. Skips the
+/// `environments` aggregate count when neither the quota nor the active plan
+/// imposes any finite aggregate limit.
+pub async fn check_quota_with_org_state_in(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    org_state: Option<&OrgQuotaState>,
+    request: QuotaRequest<'_>,
+) -> Result<(), AppError> {
+    if let Some(row) = org_state {
         if row.suspended {
             return Err(coded(
                 StatusCode::FORBIDDEN,
@@ -443,14 +554,24 @@ pub async fn check_quota_in(
             ));
         }
     }
-    let usage = count_active_environments(&mut **transaction, org_id)
-        .await
-        .map_err(|error| quota_unavailable(org_id, &error))?;
+    let needs_usage = request
+        .quota
+        .has_finite_usage_limit(request.env_type, request.backend)
+        || org_state.is_some_and(|row| {
+            row.has_finite_plan_concurrency_limit(request.env_type, request.backend)
+        });
+    let usage = if needs_usage {
+        count_active_environments(&mut **transaction, org_id)
+            .await
+            .map_err(|error| quota_unavailable(org_id, &error))?
+    } else {
+        OrgEnvironmentUsage::default()
+    };
     // Check plan gating before credit balance so an inactive-plan org with $0
     // credit receives `plan_required` (with the plan URL and local hint)
     // instead of `credit_exhausted` (#6659).
     if request.backend.platform_compute()
-        && let Some(row) = org_state.as_ref()
+        && let Some(row) = org_state
     {
         evaluate_plan_enforcement(&row.as_plan_row(), usage, &request)?;
     }
@@ -460,9 +581,7 @@ pub async fn check_quota_in(
     // org is already confirmed on the Unlimited rate card.
     let needs_credit_check = request.backend.platform_compute()
         && request.credit_enforcement.is_on()
-        && org_state
-            .as_ref()
-            .is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
+        && org_state.is_none_or(|row| row.rate_card != UNLIMITED_RATE_CARD);
     if needs_credit_check {
         check_credit_in(transaction, org_id).await?;
     }
@@ -485,4 +604,104 @@ pub struct QuotaRequest<'a> {
     pub cpu_millicores: i32,
     pub memory_mb: i32,
     pub disk_gb: i32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::RuntimeBackend;
+
+    fn base_org_state(rate_card: &str) -> OrgQuotaState {
+        OrgQuotaState {
+            suspended: false,
+            cloud_waiting: false,
+            rate_card: rate_card.to_owned(),
+            slug: "acme".to_owned(),
+            sub_status: None,
+            plan_key: None,
+            plan_display_name: None,
+            max_concurrent_sandboxes: None,
+            max_vcpu: None,
+            max_memory_gib: None,
+            max_disk_gib: None,
+            quota_max_environments: None,
+            quota_max_sandbox: None,
+            quota_max_cpu_millicores: None,
+            quota_max_memory_mb: None,
+        }
+    }
+
+    #[test]
+    fn org_quota_finite_usage_limit_classification() {
+        assert!(!NO_QUOTA.has_finite_usage_limit("sandbox", RuntimeBackend::Kubernetes));
+        assert!(!NO_QUOTA.has_finite_usage_limit("sandbox", RuntimeBackend::Host));
+
+        let env_cap = OrgQuota {
+            max_concurrent_environments: 10,
+            ..NO_QUOTA
+        };
+        assert!(env_cap.has_finite_usage_limit("sandbox", RuntimeBackend::Kubernetes));
+        assert!(env_cap.has_finite_usage_limit("sandbox", RuntimeBackend::Host));
+
+        let sandbox_cap = OrgQuota {
+            max_concurrent_sandbox: 5,
+            ..NO_QUOTA
+        };
+        assert!(sandbox_cap.has_finite_usage_limit("sandbox", RuntimeBackend::Kubernetes));
+        assert!(!sandbox_cap.has_finite_usage_limit("other", RuntimeBackend::Kubernetes));
+
+        let cpu_cap = OrgQuota {
+            max_cpu_millicores: 8_000,
+            ..NO_QUOTA
+        };
+        assert!(cpu_cap.has_finite_usage_limit("sandbox", RuntimeBackend::Kubernetes));
+        assert!(!cpu_cap.has_finite_usage_limit("sandbox", RuntimeBackend::Host));
+    }
+
+    #[test]
+    fn org_quota_state_exclusive_lock_classification() {
+        let mut unlimited = base_org_state(UNLIMITED_RATE_CARD);
+        unlimited.plan_display_name = Some("Pro".into());
+        unlimited.max_concurrent_sandboxes = Some(5);
+        unlimited.quota_max_environments = Some(5);
+        unlimited.quota_max_sandbox = Some(5);
+        unlimited.quota_max_cpu_millicores = Some(8_000);
+        unlimited.quota_max_memory_mb = Some(8_192);
+        assert!(!unlimited.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
+
+        let mut plan_capped = base_org_state("regular");
+        plan_capped.sub_status = Some("active".into());
+        plan_capped.plan_key = Some("pro".into());
+        plan_capped.plan_display_name = Some("Pro".into());
+        plan_capped.max_concurrent_sandboxes = Some(10);
+        plan_capped.quota_max_environments = Some(-1);
+        plan_capped.quota_max_sandbox = Some(-1);
+        plan_capped.quota_max_cpu_millicores = Some(-1);
+        plan_capped.quota_max_memory_mb = Some(-1);
+        assert!(plan_capped.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
+        assert!(!plan_capped.requires_exclusive_org_lock("sandbox", RuntimeBackend::Host));
+
+        let mut custom_unbounded = base_org_state("regular");
+        custom_unbounded.quota_max_environments = Some(-1);
+        custom_unbounded.quota_max_sandbox = Some(-1);
+        custom_unbounded.quota_max_cpu_millicores = Some(-1);
+        custom_unbounded.quota_max_memory_mb = Some(-1);
+        assert!(
+            !custom_unbounded.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes)
+        );
+
+        let mut active_max = base_org_state("regular");
+        active_max.sub_status = Some("active".into());
+        active_max.plan_key = Some("max".into());
+        active_max.plan_display_name = Some("Max".into());
+        assert!(!active_max.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
+
+        active_max.sub_status = Some("canceled".into());
+        assert!(active_max.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
+
+        let fallback_defaults = base_org_state("regular");
+        assert!(
+            fallback_defaults.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes)
+        );
+    }
 }

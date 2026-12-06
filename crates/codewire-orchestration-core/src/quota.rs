@@ -7,7 +7,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use crate::errors::{coded, coded_owned};
 
 pub mod admission;
-pub use admission::{QuotaRequest, check_quota_in};
+pub use admission::{
+    OrgLockMode, OrgQuotaState, QuotaRequest, check_quota_in, check_quota_with_org_state_in,
+    lock_active_org_quota_state_in,
+};
 
 /// Mirrors `api.OrgEnvironmentUsage`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -25,6 +28,21 @@ pub struct OrgQuota {
     pub max_concurrent_sandbox: i32,
     pub max_cpu_millicores: i32,
     pub max_memory_mb: i32,
+}
+
+impl OrgQuota {
+    /// Whether any aggregate active-environment cap in this quota applies to a
+    /// create or start of `(env_type, backend)`.
+    pub fn has_finite_usage_limit(
+        self,
+        env_type: &str,
+        backend: crate::runtime::RuntimeBackend,
+    ) -> bool {
+        self.max_concurrent_environments != -1
+            || (env_type == "sandbox" && self.max_concurrent_sandbox != -1)
+            || (backend.platform_compute()
+                && (self.max_cpu_millicores != -1 || self.max_memory_mb != -1))
+    }
 }
 
 /// Mirrors `countActiveEnvironments` (active = consuming compute). A stopped

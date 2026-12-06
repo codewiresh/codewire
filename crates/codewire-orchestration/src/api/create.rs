@@ -18,8 +18,8 @@ use sqlx::{PgPool, Row};
 
 use super::ApiState;
 use super::environments::{
-    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, check_quota_in,
-    coded, require_org_member, scan_environment, take_user_rate_limit, trigger_environment,
+    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, coded,
+    require_org_member, scan_environment, take_user_rate_limit, trigger_environment,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::egress::confidential_hold;
@@ -841,6 +841,11 @@ fn insert_refused(error: sqlx::Error) -> AppError {
     }
 }
 
+enum InsertEnvironmentAttempt {
+    Inserted(Box<Environment>),
+    RetryWithExclusiveOrgLock,
+}
+
 #[tracing::instrument(level = "debug", skip_all)]
 async fn insert_environment(
     pool: &PgPool,
@@ -856,6 +861,48 @@ async fn insert_environment(
         )
     })?;
 
+    // Only serialize same-org creates on `organizations FOR UPDATE` when an
+    // org-wide aggregate count (finite quota or host placement capacity) must
+    // be checked atomically against the insert. Otherwise `FOR SHARE` fences
+    // org deletion and every admin/billing update while letting concurrent
+    // creates run in parallel.
+    let initial_lock_mode =
+        if p.body.placement_host.is_some() || p.quota.has_finite_usage_limit(p.env_type, backend) {
+            crate::quota::OrgLockMode::Update
+        } else {
+            crate::quota::OrgLockMode::Share
+        };
+
+    match insert_environment_attempt(pool, &p, &project_spec, p.quota, initial_lock_mode).await? {
+        InsertEnvironmentAttempt::Inserted(environment) => Ok(*environment),
+        InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+            let fresh_quota = admission_quota(pool, p.org_id).await?;
+            match insert_environment_attempt(
+                pool,
+                &p,
+                &project_spec,
+                fresh_quota,
+                crate::quota::OrgLockMode::Update,
+            )
+            .await?
+            {
+                InsertEnvironmentAttempt::Inserted(environment) => Ok(*environment),
+                InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+                    unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
+                }
+            }
+        }
+    }
+}
+
+async fn insert_environment_attempt(
+    pool: &PgPool,
+    p: &InsertEnvironmentParams<'_>,
+    project_spec: &serde_json::Value,
+    quota: OrgQuota,
+    lock_mode: crate::quota::OrgLockMode,
+) -> AppResult<InsertEnvironmentAttempt> {
+    let backend = p.backend();
     let preset_id = p.preset_id.filter(|id| !id.is_empty());
     let source_snapshot_id = p.body.source_snapshot_id.as_deref();
 
@@ -878,13 +925,29 @@ async fn insert_environment(
         .begin_transaction()
         .await
         .map_err(crate::access_profiles::profile_error)?;
-    super::environment_sources::lock_source_owners_in(&mut transaction, p.user, p.org_id).await?;
-    reserve_capacity(
+    let org_state = super::environment_sources::lock_create_owners_and_quota_state_in(
+        &mut transaction,
+        p.user,
+        p.org_id,
+        lock_mode,
+    )
+    .await?;
+    // If an admin/billing update tightened rate_card, plan, or quotas after
+    // `admission_quota` ran, roll back the FOR SHARE transaction cleanly and
+    // retry under FOR UPDATE rather than upgrading the lock in-place.
+    if lock_mode == crate::quota::OrgLockMode::Share
+        && org_state.requires_exclusive_org_lock(p.env_type, backend)
+    {
+        transaction.rollback().await?;
+        return Ok(InsertEnvironmentAttempt::RetryWithExclusiveOrgLock);
+    }
+    reserve_capacity_with_org_state(
         &mut transaction,
         p.org_id,
+        Some(&org_state),
         CapacityRequest {
             credit_enforcement: p.credit_enforcement,
-            quota: p.quota,
+            quota,
             env_type: p.env_type,
             backend,
             cpu_millicores: p.cpu_millicores,
@@ -895,7 +958,7 @@ async fn insert_environment(
     .await?;
     let name =
         environment_name::admitted_name(&mut transaction, p.org_id, p.name.as_deref()).await?;
-    let host_id = placed_host(&mut transaction, &p, source_snapshot_id.is_some()).await?;
+    let host_id = placed_host(&mut transaction, p, source_snapshot_id.is_some()).await?;
     let snapshot = match source_snapshot_id {
         Some(snapshot_id) => {
             admit_source_snapshot(
@@ -912,89 +975,159 @@ async fn insert_environment(
     };
     let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) =
         timeouts::resolve(p.body, snapshot, &p.runtime.profile)?;
-    let row = sqlx::query(SQL)
-        .bind(p.org_id)
-        .bind(&p.user.user_id)
-        .bind(preset_id)
-        .bind(p.env_type)
-        .bind(&name)
-        .bind(p.cpu_millicores)
-        .bind(p.memory_mb)
-        .bind(p.disk_gb)
-        .bind(p.isolation_tier)
-        .bind(p.ttl_seconds)
-        .bind(p.ttl_seconds)
-        .bind(project_spec)
-        .bind(source_snapshot_id)
-        .bind(backend.as_str())
-        .bind(host_id.as_deref())
-        .bind(p.body.request_id.as_deref())
-        .bind(idle_stop_seconds)
-        .bind(p.runtime.systemd_workspace)
-        .bind(&p.runtime.profile)
-        .bind(idle_suspend_seconds)
-        .bind(idle_hibernate_seconds)
-        .bind(sqlx::types::Json(&p.body.labels))
-        .bind(p.body.visibility.as_str())
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(insert_refused)?;
-    let environment_id: String = row.try_get("id")?;
-    if let Some(snapshot_id) = source_snapshot_id {
-        let fork = (p.org_id, snapshot_id, environment_id.as_str());
-        super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork).await?;
-    }
-    let mut admitted = p.body.clone();
-    super::environment_sources::admit_create_sources_for_new_environment_in(
-        &mut transaction,
-        &profiles,
-        p.user,
-        p.org_id,
-        &environment_id,
-        &mut admitted,
-    )
-    .await?;
-    if let Some(network_id) = p.body.network.as_deref() {
-        // The node takes the environment's name, generated or chosen.
-        if !crate::environment_mesh::valid_node_name(&name) {
-            return Err(invalid_node_name());
-        }
-        crate::environment_mesh::insert_attachment(
+    let plain_create = source_snapshot_id.is_none()
+        && p.body.project_spec.secrets.project.is_empty()
+        && p.body.project_spec.credentials.is_none()
+        && p.body.network.is_none()
+        && p.body.network_policy.is_none()
+        && p.body.tailscale.is_none();
+    let environment = if plain_create {
+        super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
-            &environment_id,
-            &crate::environment_mesh::Attachment {
-                org_id: p.org_id.to_owned(),
-                network_id: network_id.to_owned(),
-                node_name: name.clone(),
-            },
-            &p.user.user_id,
+            p.user,
+            p.org_id,
+            p.body,
         )
         .await?;
-    }
-    if let Some(reference) = p.body.network_policy.as_deref() {
-        super::network_policies::select_in(&mut transaction, p.org_id, &environment_id, reference)
-            .await?;
-    }
-    if let Some(tailscale) = p.body.tailscale.as_ref() {
-        super::tailscale_connections::attach_on_create(
+        let sql = format!(
+            r#"WITH env_ins AS (
+                   INSERT INTO environments
+                       (org_id, created_by, preset_id, type, name,
+                        cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                        shutdown_at, project_spec, source_snapshot_id,
+                        runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                        systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                        labels, visibility)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                        CASE WHEN $11::int IS NOT NULL THEN NOW() + make_interval(secs => $11::int) END,
+                        $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                    RETURNING *
+               ),
+               access_ins AS (
+                   INSERT INTO environment_access (environment_id, user_id, permission, granted_by)
+                   SELECT id, $2, 'owner', $2 FROM env_ins
+               )
+               SELECT {ENV_SELECT_COLS} FROM env_ins e {ENV_SELECT_JOINS}"#
+        );
+        let row = sqlx::query(&sql)
+            .bind(p.org_id)
+            .bind(&p.user.user_id)
+            .bind(preset_id)
+            .bind(p.env_type)
+            .bind(&name)
+            .bind(p.cpu_millicores)
+            .bind(p.memory_mb)
+            .bind(p.disk_gb)
+            .bind(p.isolation_tier)
+            .bind(p.ttl_seconds)
+            .bind(p.ttl_seconds)
+            .bind(project_spec)
+            .bind(source_snapshot_id)
+            .bind(backend.as_str())
+            .bind(host_id.as_deref())
+            .bind(p.body.request_id.as_deref())
+            .bind(idle_stop_seconds)
+            .bind(p.runtime.systemd_workspace)
+            .bind(&p.runtime.profile)
+            .bind(idle_suspend_seconds)
+            .bind(idle_hibernate_seconds)
+            .bind(sqlx::types::Json(&p.body.labels))
+            .bind(p.body.visibility.as_str())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(insert_refused)?;
+        scan_environment(&row)?
+    } else {
+        let row = sqlx::query(SQL)
+            .bind(p.org_id)
+            .bind(&p.user.user_id)
+            .bind(preset_id)
+            .bind(p.env_type)
+            .bind(&name)
+            .bind(p.cpu_millicores)
+            .bind(p.memory_mb)
+            .bind(p.disk_gb)
+            .bind(p.isolation_tier)
+            .bind(p.ttl_seconds)
+            .bind(p.ttl_seconds)
+            .bind(project_spec)
+            .bind(source_snapshot_id)
+            .bind(backend.as_str())
+            .bind(host_id.as_deref())
+            .bind(p.body.request_id.as_deref())
+            .bind(idle_stop_seconds)
+            .bind(p.runtime.systemd_workspace)
+            .bind(&p.runtime.profile)
+            .bind(idle_suspend_seconds)
+            .bind(idle_hibernate_seconds)
+            .bind(sqlx::types::Json(&p.body.labels))
+            .bind(p.body.visibility.as_str())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(insert_refused)?;
+        let environment_id: String = row.try_get("id")?;
+        if let Some(snapshot_id) = source_snapshot_id {
+            let fork = (p.org_id, snapshot_id, environment_id.as_str());
+            super::identity::groups::inherit_on_fork(&mut transaction, pool, p.user, fork).await?;
+        }
+        let mut admitted = p.body.clone();
+        super::environment_sources::admit_create_sources_for_new_environment_in(
             &mut transaction,
+            &profiles,
+            p.user,
             p.org_id,
             &environment_id,
-            tailscale,
+            &mut admitted,
         )
         .await?;
-    }
-    // Admission has resolved exact source IDs and created the immutable profile
-    // pin. Only this final, same-transaction read describes the published row.
-    let sql =
-        format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1");
-    let row = sqlx::query(&sql)
-        .bind(&environment_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-    let environment = scan_environment(&row)?;
+        if let Some(network_id) = p.body.network.as_deref() {
+            // The node takes the environment's name, generated or chosen.
+            if !crate::environment_mesh::valid_node_name(&name) {
+                return Err(invalid_node_name());
+            }
+            crate::environment_mesh::insert_attachment(
+                &mut transaction,
+                &environment_id,
+                &crate::environment_mesh::Attachment {
+                    org_id: p.org_id.to_owned(),
+                    network_id: network_id.to_owned(),
+                    node_name: name.clone(),
+                },
+                &p.user.user_id,
+            )
+            .await?;
+        }
+        if let Some(reference) = p.body.network_policy.as_deref() {
+            super::network_policies::select_in(
+                &mut transaction,
+                p.org_id,
+                &environment_id,
+                reference,
+            )
+            .await?;
+        }
+        if let Some(tailscale) = p.body.tailscale.as_ref() {
+            super::tailscale_connections::attach_on_create(
+                &mut transaction,
+                p.org_id,
+                &environment_id,
+                tailscale,
+            )
+            .await?;
+        }
+        // Admission has resolved exact source IDs and created the immutable profile
+        // pin. Only this final, same-transaction read describes the published row.
+        let sql = format!(
+            "SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1"
+        );
+        let row = sqlx::query(&sql)
+            .bind(&environment_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        scan_environment(&row)?
+    };
     transaction.commit().await?;
-    Ok(environment)
+    Ok(InsertEnvironmentAttempt::Inserted(Box::new(environment)))
 }
 
 pub(crate) async fn load_api_environment(
@@ -1005,6 +1138,38 @@ pub(crate) async fn load_api_environment(
         format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1");
     let row = sqlx::query(&sql)
         .bind(environment_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.as_ref().map(scan_environment).transpose()?)
+}
+
+/// Marks an active inline warm-create claim done and reloads the published API
+/// environment row in one round trip on one connection.
+pub(crate) async fn finish_inline_create_and_load_api_environment(
+    pool: &PgPool,
+    authority: &crate::worker::activity_authority::ActivityAuthority,
+) -> AppResult<Option<Environment>> {
+    let Some((generation, active, done)) = authority.inline_create_done_transition() else {
+        return load_api_environment(pool, authority.environment_id()).await;
+    };
+    let sql = format!(
+        r#"WITH claim_done AS (
+               UPDATE environment_operation_generation_claims
+                  SET workflow_run_id = $4
+                WHERE environment_id = $1
+                  AND generation = $2
+                  AND workflow_run_id = $3
+           )
+           SELECT {ENV_SELECT_COLS}
+             FROM environments e
+             {ENV_SELECT_JOINS}
+            WHERE e.id = $1"#
+    );
+    let row = sqlx::query(&sql)
+        .bind(authority.environment_id())
+        .bind(generation)
+        .bind(active)
+        .bind(&done)
         .fetch_optional(pool)
         .await?;
     Ok(row.as_ref().map(scan_environment).transpose()?)
@@ -1069,12 +1234,36 @@ struct CapacityRequest<'a> {
 /// organization are counted one after another (#3256). A successful check is a
 /// reservation; a refused check, or any later failure before commit, rolls back
 /// and leaves no environment behind.
+async fn reserve_capacity_with_org_state(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    org_state: Option<&crate::quota::OrgQuotaState>,
+    request: CapacityRequest<'_>,
+) -> AppResult<()> {
+    crate::quota::check_quota_with_org_state_in(
+        transaction,
+        org_id,
+        org_state,
+        super::environments::QuotaRequest {
+            credit_enforcement: request.credit_enforcement,
+            quota: request.quota,
+            env_type: request.env_type,
+            backend: request.backend,
+            cpu_millicores: request.cpu_millicores,
+            memory_mb: request.memory_mb,
+            disk_gb: request.disk_gb,
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn reserve_capacity(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
     request: CapacityRequest<'_>,
 ) -> AppResult<()> {
-    check_quota_in(
+    super::environments::check_quota_in(
         transaction,
         org_id,
         super::environments::QuotaRequest {
@@ -3854,6 +4043,310 @@ credentials: {profile: user/work}
             }
         ));
         assert_eq!(fixture.environment_count().await, 0);
+        fixture.cleanup().await;
+    }
+
+    /// #7140: an unlimited/unbounded organization's creates take `organizations
+    /// FOR SHARE` instead of `FOR UPDATE`, so concurrent same-org creates make
+    /// progress even while another transaction holds `organizations FOR SHARE`,
+    /// while still blocking behind `organizations FOR UPDATE` (org deletion).
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_unbounded_org_creates_do_not_serialize_on_organizations_for_update() {
+        const RACERS: usize = 10;
+        let fixture = std::sync::Arc::new(QuotaFixture::new(RACERS as u32 + 4, 3).await);
+        sqlx::query("UPDATE organizations SET rate_card = 'unlimited' WHERE id = $1")
+            .bind(&fixture.org_id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        // Hold an external `organizations FOR SHARE` lock for the entire burst.
+        // If `insert_environment` took `FOR UPDATE`, every create would block
+        // until timeout.
+        let mut share_tx = fixture.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR SHARE")
+            .bind(&fixture.org_id)
+            .fetch_one(&mut *share_tx)
+            .await
+            .unwrap();
+
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+        let mut racers = tokio::task::JoinSet::new();
+        for _ in 0..RACERS {
+            let (fixture, start) = (fixture.clone(), start.clone());
+            racers.spawn(async move {
+                start.wait().await;
+                fixture.create(&CreateEnvironmentBody::default()).await
+            });
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut ids = Vec::with_capacity(RACERS);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(outcome) = racers.join_next().await {
+                let env = outcome
+                    .unwrap()
+                    .expect("unbounded create must not block on FOR SHARE");
+                let name = env
+                    .name
+                    .clone()
+                    .expect("unbounded create must assign a generated name");
+                assert!(
+                    names.insert(name.clone()),
+                    "duplicate generated name {name}"
+                );
+                ids.push(env.id);
+            }
+        })
+        .await
+        .expect("concurrent unbounded creates must complete without waiting on FOR SHARE");
+        share_tx.rollback().await.unwrap();
+
+        let owner_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM environment_access \
+             WHERE environment_id = ANY($1) AND user_id = $2 AND permission = 'owner'",
+        )
+        .bind(&ids)
+        .bind(&fixture.user.user_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(owner_grants, RACERS as i64);
+
+        // Now hold `organizations FOR UPDATE` (simulating organization deletion)
+        // and confirm `FOR SHARE` creates still strictly block behind it and
+        // fail closed once `deletion_state` leaves `'active'`.
+        let mut delete_tx = fixture.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE")
+            .bind(&fixture.org_id)
+            .fetch_one(&mut *delete_tx)
+            .await
+            .unwrap();
+        let blocked_fixture = fixture.clone();
+        let blocked = tokio::spawn(async move {
+            blocked_fixture
+                .create(&CreateEnvironmentBody::default())
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            !blocked.is_finished(),
+            "FOR SHARE create must wait behind organizations FOR UPDATE"
+        );
+        sqlx::query(
+            "UPDATE organizations \
+                SET deletion_state = 'deleting', \
+                    deletion_generation = 1, \
+                    deletion_operation_id = 'op-7140-test', \
+                    deletion_workflow_id = 'wf-7140-test', \
+                    deletion_requested_by = $2, \
+                    deletion_requested_at = NOW(), \
+                    deletion_phase = 'fencing' \
+              WHERE id = $1",
+        )
+        .bind(&fixture.org_id)
+        .bind(&fixture.user.user_id)
+        .execute(&mut *delete_tx)
+        .await
+        .unwrap();
+        delete_tx.commit().await.unwrap();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), blocked)
+            .await
+            .expect("blocked create resumes after delete_tx commits")
+            .unwrap()
+            .expect_err("deleting organization must refuse create");
+        assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
+
+        sqlx::query(
+            "UPDATE organizations \
+                SET deletion_state = 'active', \
+                    deletion_operation_id = NULL, \
+                    deletion_workflow_id = NULL, \
+                    deletion_requested_by = NULL, \
+                    deletion_requested_at = NULL, \
+                    deletion_phase = NULL, \
+                    deletion_failure_code = NULL \
+              WHERE id = $1",
+        )
+        .bind(&fixture.org_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        std::sync::Arc::into_inner(fixture).unwrap().cleanup().await;
+    }
+
+    /// #7140: concurrent creates requesting the same explicit name in an
+    /// unlimited org (which uses `organizations FOR SHARE`) still admit
+    /// exactly one via the per-`(org_id, name)` advisory lock.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_unbounded_org_parallel_creates_of_one_name_admit_exactly_one() {
+        const RACERS: usize = 10;
+        let fixture = std::sync::Arc::new(QuotaFixture::new(RACERS as u32 + 2, 20).await);
+        sqlx::query("UPDATE organizations SET rate_card = 'unlimited' WHERE id = $1")
+            .bind(&fixture.org_id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+        let mut racers = tokio::task::JoinSet::new();
+        for _ in 0..RACERS {
+            let (fixture, start) = (fixture.clone(), start.clone());
+            racers.spawn(async move {
+                start.wait().await;
+                fixture.create(&named("shared-race")).await.map(|_| ())
+            });
+        }
+        let (mut admitted, mut refused) = (0, 0);
+        while let Some(outcome) = racers.join_next().await {
+            match outcome.unwrap() {
+                Ok(()) => admitted += 1,
+                Err(error) if is_name_taken(&error, "shared-race") => refused += 1,
+                Err(error) => panic!("unexpected create error: {error:?}"),
+            }
+        }
+        assert_eq!((admitted, refused), (1, RACERS - 1));
+        assert_eq!(fixture.environment_count().await, 1);
+        std::sync::Arc::into_inner(fixture).unwrap().cleanup().await;
+    }
+
+    /// #7140: if `admission_quota` observed unbounded limits before a
+    /// concurrent rate-card/quota tightening, `insert_environment` detects the
+    /// finite limit under `FOR SHARE`, rolls back cleanly without deadlocking,
+    /// and enforces the limit under `FOR UPDATE` with zero over-quota.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_stale_unbounded_quota_retries_under_exclusive_lock_without_over_quota() {
+        const RACERS: usize = 10;
+        let fixture = std::sync::Arc::new(QuotaFixture::new(RACERS as u32 + 2, 3).await);
+        for _ in 0..2 {
+            fixture
+                .create(&CreateEnvironmentBody::default())
+                .await
+                .expect("seed active environments below limit");
+        }
+
+        let start = std::sync::Arc::new(tokio::sync::Barrier::new(RACERS));
+        let mut racers = tokio::task::JoinSet::new();
+        for _ in 0..RACERS {
+            let (fixture, start) = (fixture.clone(), start.clone());
+            racers.spawn(async move {
+                let body = CreateEnvironmentBody::default();
+                start.wait().await;
+                insert_environment(
+                    &fixture.pool,
+                    InsertEnvironmentParams {
+                        credit_enforcement: fixture.credit_enforcement,
+                        org_id: &fixture.org_id,
+                        user: &fixture.user,
+                        preset_id: Some(&fixture.preset_id),
+                        env_type: "sandbox",
+                        name: None,
+                        cpu_millicores: 1_000,
+                        memory_mb: 1_024,
+                        disk_gb: 10,
+                        isolation_tier: "standard",
+                        ttl_seconds: None,
+                        body: &body,
+                        runtime: RecordedRuntime {
+                            systemd_workspace: false,
+                            profile: "commodity".into(),
+                        },
+                        quota: crate::quota::NO_QUOTA,
+                        standard_runtime: None,
+                    },
+                )
+                .await
+                .map(|_| ())
+            });
+        }
+        let (mut admitted, mut refused) = (0, 0);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(outcome) = racers.join_next().await {
+                match outcome.unwrap() {
+                    Ok(()) => admitted += 1,
+                    Err(error) if is_quota_exceeded(&error) => refused += 1,
+                    Err(error) => panic!("unexpected create error: {error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("stale NO_QUOTA retry must not deadlock");
+        assert_eq!((admitted, refused), (1, RACERS - 1));
+        assert_eq!(fixture.environment_count().await, 3);
+        std::sync::Arc::into_inner(fixture).unwrap().cleanup().await;
+    }
+
+    /// #7140: post-`setup_complete` inline settlement atomically renames the
+    /// active inline generation claim to `inline-create-done:*` and returns
+    /// the updated API row in one round trip.
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_finish_inline_create_and_load_api_environment_marks_claim_done_and_loads_row() {
+        let fixture = QuotaFixture::new(2, 5).await;
+        let created = fixture
+            .create(&CreateEnvironmentBody::default())
+            .await
+            .unwrap();
+        let active_run =
+            crate::worker::activity_authority::inline_create_active_run_id(&created.id);
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::claim_inline_creating(
+                &fixture.pool,
+                &created.id,
+                &active_run,
+                1,
+                "dev-sandboxes",
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE environments SET state = 'running' WHERE id = $1")
+            .bind(&created.id)
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE sandbox_environment_backend \
+             SET setup_phase = 2, setup_complete = true WHERE environment_id = $1",
+        )
+        .bind(&created.id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+        let reloaded = finish_inline_create_and_load_api_environment(&fixture.pool, &authority)
+            .await
+            .unwrap()
+            .expect("environment row must be returned");
+        assert_eq!(reloaded.id, created.id);
+        assert_eq!(reloaded.state, "running");
+        assert!(reloaded.setup_complete);
+        assert_eq!(reloaded.operation_generation, 1);
+
+        let claim_run: String = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM environment_operation_generation_claims \
+             WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(&created.id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(claim_run, format!("inline-create-done:{}", created.id));
+
+        for sql in [
+            "DELETE FROM environment_lifecycle_journal WHERE environment_id = $1",
+            "DELETE FROM environment_logs WHERE environment_id = $1",
+            "DELETE FROM environment_operation_generation_claims WHERE environment_id = $1",
+            "DELETE FROM sandbox_environment_backend WHERE environment_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&created.id)
+                .execute(&fixture.pool)
+                .await
+                .unwrap();
+        }
         fixture.cleanup().await;
     }
 }

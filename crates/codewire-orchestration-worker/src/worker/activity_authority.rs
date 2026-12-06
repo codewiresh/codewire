@@ -255,17 +255,28 @@ impl ActivityAuthority {
         self.claim_run.as_deref()
     }
 
+    /// Returns `(generation, active_run_id, done_run_id)` when this authority
+    /// holds an active inline warm-create generation claim that needs to be
+    /// transitioned to `inline-create-done:*`.
+    pub fn inline_create_done_transition(&self) -> Option<(i64, &str, String)> {
+        let active = self.claim_run.as_deref()?;
+        if !active.starts_with(INLINE_CREATE_ACTIVE_PREFIX) {
+            return None;
+        }
+        Some((
+            self.operation_generation,
+            active,
+            inline_create_done_run_id(&self.environment_id),
+        ))
+    }
+
     /// Marks an inline warm-create generation claim finished so Temporal can
     /// take over the same generation on any later lifecycle action without
     /// bumping generation or replacing the Pod.
     pub async fn mark_inline_create_done(&self) -> anyhow::Result<()> {
-        let Some(active) = self.claim_run.as_deref() else {
+        let Some((generation, active, done)) = self.inline_create_done_transition() else {
             return Ok(());
         };
-        if !active.starts_with(INLINE_CREATE_ACTIVE_PREFIX) {
-            return Ok(());
-        }
-        let done = inline_create_done_run_id(&self.environment_id);
         sqlx::query(
             "UPDATE environment_operation_generation_claims
                 SET workflow_run_id = $4
@@ -274,7 +285,7 @@ impl ActivityAuthority {
                 AND workflow_run_id = $3",
         )
         .bind(&self.environment_id)
-        .bind(self.operation_generation)
+        .bind(generation)
         .bind(active)
         .bind(&done)
         .execute(&self.pool)

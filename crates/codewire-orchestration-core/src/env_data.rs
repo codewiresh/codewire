@@ -219,6 +219,14 @@ pub fn workspace_pvc_anchor(backend: &BackendRow) -> crate::sandbox::client::Wor
 }
 
 pub async fn load_backend_row(pool: &PgPool, env_id: &str) -> anyhow::Result<BackendRow> {
+    let mut conn = pool.acquire().await?;
+    load_backend_row_in(&mut conn, env_id).await
+}
+
+pub async fn load_backend_row_in(
+    connection: &mut sqlx::PgConnection,
+    env_id: &str,
+) -> anyhow::Result<BackendRow> {
     let row = sqlx::query(
         r#"SELECT namespace, COALESCE(sandbox_claim_name, '') AS claim_name,
                   COALESCE(sandbox_claim_uid, '') AS claim_uid,
@@ -230,7 +238,7 @@ pub async fn load_backend_row(pool: &PgPool, env_id: &str) -> anyhow::Result<Bac
            FROM sandbox_environment_backend WHERE environment_id = $1"#,
     )
     .bind(env_id)
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await?;
     Ok(BackendRow {
         namespace: row.try_get("namespace")?,

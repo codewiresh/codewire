@@ -120,6 +120,33 @@ pub(crate) async fn update_environment_sources_core(
     .await
 }
 
+/// Acquire the global user -> organization lock order for environment create,
+/// loading the active organization's quota/plan admission state in the same
+/// query as the organization row lock.
+pub(crate) async fn lock_create_owners_and_quota_state_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &AuthUser,
+    organization: &str,
+    lock_mode: crate::quota::OrgLockMode,
+) -> AppResult<crate::quota::OrgQuotaState> {
+    if !user.permits_organization(organization) {
+        return Err(AppError::Forbidden);
+    }
+    let active: bool =
+        sqlx::query_scalar("SELECT public.codewire_platform_lock_owner('user',$1::text)")
+            .bind(&user.user_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(database_error)?;
+    if !active {
+        return Err(not_found());
+    }
+    crate::quota::lock_active_org_quota_state_in(tx, organization, lock_mode)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(not_found)
+}
+
 /// Acquire the global user -> organization lock order before inserting/locking
 /// an environment. The organization UPDATE lock also composes confidential
 /// capacity admission without a SHARE-to-UPDATE lock-upgrade deadlock.
@@ -198,6 +225,48 @@ pub async fn admit_create_sources_in(
         return Err(stale());
     }
     admit_create_sources_locked_in(tx, profiles, user, organization, environment, body).await
+}
+
+/// Fast path for `insert_environment` when no project secrets or credential
+/// profile are selected: locks membership and runs every source/confirmation
+/// validation before the single-CTE insert that writes `environments` and
+/// `environment_access` together.
+pub(crate) async fn admit_plain_create_sources_before_insert_in(
+    tx: &mut Transaction<'_, Postgres>,
+    user: &AuthUser,
+    organization: &str,
+    body: &CreateEnvironmentBody,
+) -> AppResult<()> {
+    debug_assert!(
+        body.project_spec.secrets.project.is_empty() && body.project_spec.credentials.is_none(),
+        "plain create source fast path requires no project secrets or credential profile"
+    );
+    lock_membership_in(tx, user, organization).await?;
+    let selection = EnvironmentSourceSelection {
+        secrets: body.project_spec.secrets.clone(),
+        credentials: body.project_spec.credentials.clone(),
+        profile_revision: body.expected_profile_revision,
+    };
+    let spec = ProjectSpec {
+        secrets: selection.secrets.clone(),
+        credentials: selection.credentials.clone(),
+        ..Default::default()
+    };
+    spec.ensure_platform_compatible().map_err(|_| invalid())?;
+    if selection.profile_revision.is_some() {
+        return Err(invalid());
+    }
+    require_canonical(&selection)?;
+    require_ssh_key_for_ssh_repositories(&body.project_spec, None, false)?;
+    confirm_sources(
+        user,
+        &selection,
+        body.confirm_personal_secrets,
+        body.confirm_personal_credentials,
+    )?;
+    OwnerId::parse(&user.user_id).map_err(|_| AppError::Unauthorized)?;
+    OwnerId::parse(organization).map_err(|_| invalid())?;
+    Ok(())
 }
 
 /// Fast path for `insert_environment`, which has already acquired

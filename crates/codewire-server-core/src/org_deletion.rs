@@ -328,28 +328,36 @@ pub async fn release_organization_mutation_lease(
     pool: &PgPool,
     lease_id: &str,
 ) -> Result<OrganizationMutationLease, AppError> {
-    let mut tx = pool.begin().await.map_err(AppError::from)?;
-    let lease = lock_mutation_lease(&mut tx, lease_id).await?;
-    if lease.state == "active" {
-        sqlx::query(
-            r#"
-            UPDATE organization_mutation_leases
-            SET state = 'released', released_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND state = 'active'
-            "#,
-        )
-        .bind(lease_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
-    } else if lease.state != "released" {
-        return Err(mutation_lease_conflict(
-            "organization mutation lease requires reconciliation",
-        ));
+    if let Some(lease) = sqlx::query_as::<_, OrganizationMutationLease>(
+        r#"
+        UPDATE organization_mutation_leases
+        SET state = 'released', released_at = NOW(), updated_at = NOW()
+        WHERE id = $1 AND state = 'active'
+        RETURNING *
+        "#,
+    )
+    .bind(lease_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    {
+        return Ok(lease);
     }
-    let lease = load_mutation_lease(&mut tx, lease_id).await?;
-    tx.commit().await.map_err(AppError::from)?;
-    Ok(lease)
+
+    let lease = sqlx::query_as::<_, OrganizationMutationLease>(
+        r#"SELECT * FROM organization_mutation_leases WHERE id = $1"#,
+    )
+    .bind(lease_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(AppError::from)?
+    .ok_or_else(|| AppError::NotFound("organization mutation lease not found".into()))?;
+    if lease.state == "released" {
+        return Ok(lease);
+    }
+    Err(mutation_lease_conflict(
+        "organization mutation lease requires reconciliation",
+    ))
 }
 
 /// Preserve an ambiguous timeout/crash boundary for class-specific recovery.

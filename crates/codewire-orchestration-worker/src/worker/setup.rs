@@ -2422,20 +2422,26 @@ async fn run_setup(
     let after_create = handover.map(CreateHandover::runtime);
     tracing::info!(environment_id = env_id, "environment.setup received");
 
-    let binding_fut = async {
-        match handover {
-            Some(_) => super::workspace_binding::live_environment_binding(&ctx.pool, env_id)
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        }
+    // Reuse one pooled connection on the inline post-create fast path so 100-way
+    // bursts do not multiply pool demand 3x right before `setup_complete`.
+    let (env_res, backend_res, binding) = if handover.is_some() {
+        let mut conn = ctx.pool.acquire().await?;
+        let env_res = super::env_data::load_environment_in(&mut conn, env_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("load environment {env_id}: {e}"));
+        let backend_res = super::env_data::load_backend_row_in(&mut conn, env_id).await;
+        let binding = super::workspace_binding::live_environment_binding(&mut *conn, env_id)
+            .await
+            .ok()
+            .flatten();
+        (env_res, backend_res, binding)
+    } else {
+        let (env_res, backend_res) = tokio::join!(
+            load_environment(&ctx.pool, env_id),
+            load_backend_row(&ctx.pool, env_id),
+        );
+        (env_res, backend_res, None)
     };
-    let (env_res, backend_res, binding) = tokio::join!(
-        load_environment(&ctx.pool, env_id),
-        load_backend_row(&ctx.pool, env_id),
-        binding_fut,
-    );
     let env = env_res?;
     if setup_command_cancelled(&env.state, &env.desired_state) {
         tracing::info!(
