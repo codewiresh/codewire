@@ -41,7 +41,7 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     ! grep -RqsE '(archive|security|ports)\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d && \
     apt-get-with-retry install -y --no-install-recommends \
       bash build-essential ca-certificates curl file git htop iproute2 iptables jq locales man \
-      openssh-client postgresql-client python3 python3-pip sudo tmux unzip vim wget rsync && \
+      openssh-client postgresql-client python3 python3-pip python3-setuptools sudo tmux unzip vim wget rsync && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=fj-build --chmod=0755 /out/fj /usr/local/bin/fj
