@@ -663,9 +663,20 @@ pub(crate) async fn create_native_environment(
             environment
         }
         Err(status) => {
+            let failure_code = codewire_local_vmm::supervisor_client::operation_error_code(&status)
+                .map(str::to_owned);
             let (stage, error) =
                 create_hint::wait_failure(&progress, &request.name, status, &image);
-            let error = setup_logs::attach_failure_detail_from_env(error, &request.name, None);
+            let error = if stage.is_some() {
+                setup_logs::attach_failure_detail_from_env(
+                    error,
+                    &request.name,
+                    None,
+                    failure_code.as_deref(),
+                )
+            } else {
+                error
+            };
             return Err(
                 lifecycle::lifecycle_failure("create", &request.name, stage, error, false).await,
             );

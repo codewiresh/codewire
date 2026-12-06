@@ -6,7 +6,7 @@ This file holds the Linux steps that differ from the Mac's
 
 ## Where it stands
 
-Updated 2026-12-05.
+Updated 2026-12-06.
 
 | ID | Linux |
 | --- | --- |
@@ -14,7 +14,7 @@ Updated 2026-12-05.
 | `linux-vm-systemd` | observed on v0.4.58 (`a52f17f14c`, #6880); macOS `mac-vm-systemd` still pending macOS host |
 | `linux-vm-wasm-runner` | not yet observed |
 | `browser-wasm-playground` | not yet observed |
-| `linux-vm-setup-logs` | not yet observed (#5475) |
+| `linux-vm-setup-logs` | observed on Linux with signed runtime `5269a726bb9b` (#5475); macOS `mac-vm-setup-logs` still pending macOS host |
 
 ## `linux-vm-image-disk`: one shared image disk per image (#4646)
 
@@ -112,9 +112,18 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   - reading the stored `0600` setup log afterwards with `cw logs ENV --setup` (and `cw --local logs ENV --setup`) even after failed-create rollback;
   - verifying `runner-*.log` / `supervisor.log` still contain only closed codes and identifiers (no guest output);
   - verifying output larger than 64 KiB is truncated to the bounded 64 KiB tail.
-- **Driving it:** run `cw create --local <name> --install 'echo marker; exit 42'` in an isolated `CODEWIRE_NATIVE_STATE_ROOT`, then `cw logs <name> --setup`.
+- **Driving it:** run `cw create --local --name <name> --path-mode empty --yes --install 'echo marker; exit 42'` in an isolated scratch `HOME` / `CODEWIRE_NATIVE_STATE_ROOT`, then `cw logs <name> --setup`.
 - **Proof:**
-  - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup`;
+  - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup` as its next-step line (without duplicating it into the error sentence);
   - `cw logs <name> --setup` returns exit status `42` and the `marker` line;
   - setup log file is mode `0600` inside a mode `0700` `setup-logs/` directory and never appears in `logs/runner-*.log` or `logs/supervisor.log`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Linux `7.2.15-arch1-1 x86_64` (Cloud Hypervisor), 2026-12-06, in an isolated scratch `HOME` with signed local runtime `5269a726bb9b` and `ghcr.io/linuxcontainers/alpine:3.20` (`--no-docker`):
+    - **Base symptom on `cw v0.4.58`:** failing `install_command` captured the bounded setup log and printed the sanitized lines and exit status `42`, but duplicated the next-step hint inside the error sentence (`x Couldn't create fail-walk-1 at "Starting the VM": cw logs fail-walk-1 --setup: setup install_command exited with status 42`).
+    - **Fixed development `cw` (with signed runtime `5269a726bb9b`):**
+      - Failing `install_command` (`fail-walk-fix`, emitting `\033[31mcompiling-step\033[0m`, `stdout-marker-5475`, `stderr-marker-5475`, exit `42`): exited `1` with `x Couldn't create fail-walk-fix at "Starting the VM": setup install_command exited with status 42`, the sanitized `last lines of setup output:`, and `-> cw logs fail-walk-fix --setup` on its own line (no leaked next step in the sentence, no ANSI escapes).
+      - `cw logs fail-walk-fix --setup`, `cw --local logs fail-walk-fix --setup`, `NO_COLOR=1`, and `TERM=dumb` all exited `0` with `# local VM fail-walk-fix · install_command exited with status 42` and the three sanitized lines.
+      - File boundaries: `engine/setup-logs` mode `0700`, `failed-create-fail-walk-fix.log` mode `0600` (94 B); `logs/supervisor.log` and `logs/runner-failed-create-fail-walk-fix.log` contained only closed codes (`error_code=guest_start_failed detail=guest_workspace_failed guest_stage=workspace_failed`) and zero guest output.
+      - **> 64 KiB truncation (`fail-big-fix`, 3000 filler lines + `FINAL_TAIL_MARKER_5475`, exit `7`):** failed `cw create` printed the last 20 lines ending with `FINAL_TAIL_MARKER_5475` and `(truncated to last 64 KiB)`; `failed-create-fail-big-fix.log` was mode `0600` and capped at `65568` B (32 B header + 64 KiB payload); `cw logs fail-big-fix --setup` showed `(last 64 KiB; earlier output truncated)` ending in `FINAL_TAIL_MARKER_5475`.
+      - **Lifecycle replacement, unrelated-error guard, and exact-ID cleanup (`fail-walk-fix`, ID `809ddad0-8134-4759-aea1-6f94138f1864`):** subsequent successful create with `--install 'echo "ok-install-marker-5475"'` removed `failed-create-fail-walk-fix.log`, persisted `env-809ddad0-8134-4759-aea1-6f94138f1864.log` (55 B, mode `0600`, exit `0`), reported `already exists` cleanly on a duplicate create (`create_name_taken`), preserved the setup log across `cw --local stop` and `cw --local start`, and `cw --local rm --yes 809ddad0-8134-4759-aea1-6f94138f1864` removed both the VM and its `env-*.log` (`cw --local ls --output json` returned `[]`).
+    - **Not yet observed:** macOS `mac-vm-setup-logs` (pending a macOS host).

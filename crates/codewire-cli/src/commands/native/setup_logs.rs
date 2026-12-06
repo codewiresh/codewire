@@ -65,16 +65,45 @@ pub(crate) fn format_failure_detail(name: &str, record: &SetupLogRecord) -> anyh
     crate::error_report::with_next_step(anyhow::anyhow!(message), format!("cw logs {name} --setup"))
 }
 
-/// If a failed local setup log exists for `name` (or `environment_id`),
-/// replaces the opaque `guest_start_failed` / `create_guest_workspace_failed`
-/// message with the command's exit status, last lines of sanitized output, and
+/// Whether a local supervisor failure code may correspond to a failed guest
+/// `install_command` or `startup_script`. Unrelated failures (such as
+/// `create_name_taken`, registry errors, missing Docker tooling, or missing
+/// image disks) must never be replaced with a stale setup log from an earlier
+/// attempt.
+pub(crate) fn is_setup_log_failure_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "create_failed"
+                | "create_guest_start_failed"
+                | "create_guest_workspace_failed"
+                | "create_guest_setup_failed"
+                | "start_failed"
+                | "start_guest_start_failed"
+                | "start_guest_workspace_failed"
+                | "start_guest_setup_failed"
+                | "guest_start_failed"
+                | "guest_workspace_failed"
+                | "guest_setup_failed"
+        )
+    )
+}
+
+/// If `failure_code` matches a guest start/setup failure and a failed local
+/// setup log exists for `name` (or `environment_id`), replaces the opaque
+/// `guest_start_failed` / `create_guest_workspace_failed` message with the
+/// command's exit status, last lines of sanitized output, and
 /// `cw logs <name> --setup` next-step hint.
 pub(crate) fn attach_failure_detail(
     error: anyhow::Error,
     name: &str,
     config: &NativeRuntimeConfig,
     environment_id: Option<Uuid>,
+    failure_code: Option<&str>,
 ) -> anyhow::Error {
+    if !is_setup_log_failure_code(failure_code) {
+        return error;
+    }
     let record = find_setup_log(config, name, environment_id)
         .ok()
         .flatten()
@@ -91,11 +120,15 @@ pub(crate) fn attach_failure_detail_from_env(
     error: anyhow::Error,
     name: &str,
     environment_id: Option<Uuid>,
+    failure_code: Option<&str>,
 ) -> anyhow::Error {
+    if !is_setup_log_failure_code(failure_code) {
+        return error;
+    }
     let Ok(config) = super::native_runtime_config() else {
         return error;
     };
-    attach_failure_detail(error, name, &config, environment_id)
+    attach_failure_detail(error, name, &config, environment_id, failure_code)
 }
 
 /// Whether a failed-create setup log is retained locally for `name`.
@@ -235,8 +268,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        let err =
-            attach_failure_detail(anyhow::anyhow!("guest_start_failed"), "app", &config, None);
+        let err = attach_failure_detail(
+            anyhow::anyhow!("guest_start_failed"),
+            "app",
+            &config,
+            None,
+            Some("create_failed"),
+        );
         let rendered = crate::error_report::render(
             &err,
             crate::output::Style::new(false, crate::output::Charset::Unicode),
@@ -318,7 +356,151 @@ mod tests {
             "app",
             &config,
             Some(env_id),
+            Some("start_failed"),
         );
         assert_eq!(err.to_string(), "some other error");
+    }
+
+    #[tokio::test]
+    async fn failed_create_lifecycle_failure_keeps_next_step_out_of_sentence() {
+        let (_dir, config) = test_config();
+        let engine_dir = config.root.join("engine");
+        let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&engine_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&setup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let record = SetupLogRecord {
+            phase: SetupPhase::Install,
+            status: SetupExitStatus::Exited(42),
+            truncated: false,
+            output: b"\x1b[31mcompiling...\x1b[0m\nerror: missing-pkg\n".to_vec(),
+        };
+        let path = setup_dir.join(failed_create_setup_log_name("app").unwrap());
+        std::fs::write(&path, record.encode_file().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let err = attach_failure_detail(
+            anyhow::anyhow!("guest_start_failed"),
+            "app",
+            &config,
+            None,
+            Some("create_failed"),
+        );
+        let reported = super::super::lifecycle::lifecycle_failure(
+            "create",
+            "app",
+            Some("Starting the VM"),
+            err,
+            false,
+        )
+        .await;
+        let rendered = crate::error_report::render(
+            &reported,
+            crate::output::Style::new(false, crate::output::Charset::Unicode),
+        );
+        assert_eq!(
+            rendered,
+            concat!(
+                "✗ Couldn't create app at \"Starting the VM\": setup install_command exited with status 42\n",
+                "last lines of setup output:\n",
+                "  compiling...\n",
+                "  error: missing-pkg\n",
+                "→ cw logs app --setup\n",
+            )
+        );
+        assert!(
+            !rendered.contains('\x1b'),
+            "piped output must carry no ANSI escapes: {rendered:?}"
+        );
+        let ascii = crate::error_report::render(
+            &reported,
+            crate::output::Style::new(false, crate::output::Charset::Ascii),
+        );
+        assert!(ascii.starts_with(
+            "x Couldn't create app at \"Starting the VM\": setup install_command exited with status 42\n"
+        ));
+        assert!(ascii.ends_with("-> cw logs app --setup\n"));
+        assert!(!ascii.contains('\x1b'));
+    }
+
+    #[test]
+    fn unrelated_failure_codes_do_not_attach_stale_setup_log() {
+        let (_dir, config) = test_config();
+        let engine_dir = config.root.join("engine");
+        let setup_dir = engine_dir.join(SETUP_LOG_DIRECTORY);
+        std::fs::create_dir_all(&setup_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&engine_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&setup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let stale = SetupLogRecord {
+            phase: SetupPhase::Install,
+            status: SetupExitStatus::Exited(42),
+            truncated: false,
+            output: b"stale error\n".to_vec(),
+        };
+        let path = setup_dir.join(failed_create_setup_log_name("app").unwrap());
+        std::fs::write(&path, stale.encode_file().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        for unrelated in [
+            None,
+            Some("create_name_taken"),
+            Some("create_registry_transport"),
+            Some("create_guest_docker_tooling_missing"),
+            Some("create_vm_start_refused"),
+            Some("start_image_disk"),
+            Some("start_vm_start_refused"),
+        ] {
+            let err = attach_failure_detail(
+                anyhow::anyhow!("real failure"),
+                "app",
+                &config,
+                None,
+                unrelated,
+            );
+            assert_eq!(
+                err.to_string(),
+                "real failure",
+                "stale setup log must not hijack {unrelated:?}"
+            );
+        }
+
+        for matching in [
+            "create_failed",
+            "create_guest_start_failed",
+            "create_guest_workspace_failed",
+            "create_guest_setup_failed",
+            "start_failed",
+            "start_guest_start_failed",
+            "start_guest_workspace_failed",
+            "start_guest_setup_failed",
+        ] {
+            let err = attach_failure_detail(
+                anyhow::anyhow!("guest_start_failed"),
+                "app",
+                &config,
+                None,
+                Some(matching),
+            );
+            assert!(
+                format!("{err:#}").contains("setup install_command exited with status 42"),
+                "matching code {matching} should attach setup log"
+            );
+        }
     }
 }

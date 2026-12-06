@@ -328,12 +328,7 @@ pub(super) async fn lifecycle_failure(
         None => format!("{verb} {name}"),
     };
     if !inspect {
-        let step = crate::error_report::next_step(&error);
-        let wrapped = error.context(format!("couldn't {action}"));
-        return match step {
-            Some(step) => crate::error_report::with_next_step(wrapped, step),
-            None => wrapped,
-        };
+        return error.context(format!("couldn't {action}"));
     }
     let after = match native_client().await {
         Ok(mut client) => match client.get(name).await {
@@ -516,8 +511,19 @@ pub(super) async fn run_native_start(
             Ok((environment, runtime_move_of(&completed)))
         }
         Err(status) => {
+            let failure_code = codewire_local_vmm::supervisor_client::operation_error_code(&status)
+                .map(str::to_owned);
             let (stage, error) = wait_failure(progress, "start", name, status);
-            let error = super::setup_logs::attach_failure_detail_from_env(error, name, None);
+            let error = if stage.is_some() {
+                super::setup_logs::attach_failure_detail_from_env(
+                    error,
+                    name,
+                    None,
+                    failure_code.as_deref(),
+                )
+            } else {
+                error
+            };
             Err((stage, error))
         }
     })

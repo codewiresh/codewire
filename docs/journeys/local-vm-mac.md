@@ -562,7 +562,7 @@ Issues: #5475.
   - verifying `cw create --local` prints the exit status, the last lines of the failed command's output (sanitized for terminal control characters), and hints `cw logs ENV --setup`;
   - reading the stored `0600` setup log afterwards with `cw logs ENV --setup` (and `cw --local logs ENV --setup`) even after failed-create rollback;
   - verifying `runner-*.log` / `supervisor.log` still contain only closed codes and identifiers (no guest output).
-- **Driving it:** run `cw create --local <name> --install 'echo marker; exit 42'` in an isolated `.noindex` root, then `cw logs <name> --setup`.
+- **Driving it:** run `cw create --local --name <name> --path-mode empty --yes --install 'echo marker; exit 42'` in an isolated `.noindex` root, then `cw logs <name> --setup`.
 - **Proof:**
   - failed `cw create` prints exit status `42`, the `marker` line, and `cw logs <name> --setup`;
   - `cw logs <name> --setup` returns exit status `42` and the `marker` line;
