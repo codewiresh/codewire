@@ -19,8 +19,9 @@ use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Endpoint};
 
-use crate::runtime::RuntimeDriver;
+use crate::runtime::{MemberFacts, Placement, RuntimeDriver, RuntimeProbe};
 use crate::sandbox::template::{WORKSPACE_DAEMON_PORT, workspace_daemon_service_name};
+use crate::sandbox::{DIRECT_CLAIM_PREFIX, DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID};
 use crate::worker::workspace_binding::{DaemonNotBound, environment_daemon_credential};
 
 mod activity;
@@ -267,6 +268,140 @@ pub async fn stop_environment_daemon_session_for_worker(
         .ok_or_else(|| AppError::InternalMsg("environment daemon returned no session".into()))
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct RuntimePodRecord {
+    claim_name: String,
+    pod_name: String,
+    pod_ip: String,
+    pod_uid: String,
+    binding_pod_uid: String,
+}
+
+/// Ordered candidate endpoints for worker/runtime daemon RPCs: prefers a
+/// live-verified Pod IP so freshly created direct warm Sandboxes do not race
+/// ClusterIP Service endpoint propagation (#7238), then falls back to the
+/// cluster Service DNS name if no Pod IP was verified or dialing it fails.
+fn runtime_daemon_endpoints(
+    namespace: &str,
+    environment_id: &str,
+    verified_pod_ip: Option<&str>,
+) -> Vec<String> {
+    let cluster = cluster_daemon_endpoint(namespace, environment_id);
+    let mut endpoints = Vec::with_capacity(2);
+    if let Some(pod_endpoint) = verified_pod_ip.and_then(pod_daemon_endpoint) {
+        endpoints.push(pod_endpoint);
+    }
+    endpoints.push(cluster);
+    endpoints
+}
+
+/// Whether an observed direct warm-pool Pod matches the live bound backend row
+/// by UID, IP, readiness, service account, controller absence, pool label, and
+/// environment-id label (matching `api::proxy::direct_member_is_current`).
+fn direct_member_is_current(
+    env_id: &str,
+    pod_uid: &str,
+    pod_ip: &str,
+    member: &MemberFacts,
+) -> bool {
+    !pod_uid.is_empty()
+        && !pod_ip.is_empty()
+        && member.uid.as_deref() == Some(pod_uid)
+        && member.ip == pod_ip
+        && member.is_running()
+        && !member.terminating
+        && member.service_account.as_deref() == Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
+        && member.controllers.is_empty()
+        && member
+            .labels
+            .get(DIRECT_WARM_POOL_LABEL)
+            .is_some_and(|v| !v.is_empty())
+        && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
+}
+
+/// Whether a claim-backed Pod probe matches the live bound backend row by
+/// readiness, phase, name, UID, and IP (matching `api::proxy::runtime_is_current`
+/// plus UID verification against `sandbox_workspace_bindings`).
+fn runtime_probe_is_current(
+    backend_pod_name: &str,
+    backend_pod_uid: &str,
+    backend_pod_ip: &str,
+    probe: &RuntimeProbe,
+) -> bool {
+    probe.claim_exists
+        && probe.claim_ready
+        && probe.pod_exists
+        && probe.pod_phase == "Running"
+        && !probe.pod_name.is_empty()
+        && !probe.pod_uid.is_empty()
+        && !probe.pod_ip.is_empty()
+        && backend_pod_name == probe.pod_name
+        && backend_pod_uid == probe.pod_uid
+        && backend_pod_ip == probe.pod_ip
+}
+
+/// Live-verifies the recorded `(pod_name, pod_uid, pod_ip)` against Kubernetes
+/// and the active `sandbox_workspace_bindings` row before allowing a direct
+/// Pod IP dial. Any missing runtime driver, missing/mismatched live binding,
+/// or mismatched Kubernetes observation returns `None` so callers dial the
+/// cluster Service directly instead of risking a recycled Pod IP.
+async fn verify_live_pod_ip(
+    runtime: Option<&dyn RuntimeDriver>,
+    namespace: &str,
+    environment_id: &str,
+    record: &RuntimePodRecord,
+) -> Option<String> {
+    let runtime = runtime?;
+    if record.pod_name.is_empty()
+        || record.pod_uid.is_empty()
+        || record.pod_ip.is_empty()
+        || record.pod_uid != record.binding_pod_uid
+    {
+        return None;
+    }
+    let placement = Placement::new(namespace);
+    if record
+        .claim_name
+        .strip_prefix(DIRECT_CLAIM_PREFIX)
+        .is_some_and(|env_id| env_id == environment_id)
+    {
+        let member = runtime
+            .observe_member(&placement, &record.pod_name)
+            .await
+            .ok()??;
+        return direct_member_is_current(environment_id, &record.pod_uid, &record.pod_ip, &member)
+            .then_some(member.ip);
+    }
+    let probe = runtime.probe(&placement, environment_id).await.ok()?;
+    runtime_probe_is_current(&record.pod_name, &record.pod_uid, &record.pod_ip, &probe)
+        .then_some(probe.pod_ip)
+}
+
+async fn load_verified_runtime_pod_ip(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    namespace: &str,
+    environment_id: &str,
+) -> Option<String> {
+    let runtime = runtime?;
+    let record: RuntimePodRecord = sqlx::query_as(
+        "SELECT COALESCE(b.sandbox_claim_name, '') AS claim_name, \
+                COALESCE(b.pod_name, '') AS pod_name, \
+                COALESCE(b.pod_ip, '') AS pod_ip, \
+                COALESCE(b.pod_uid, '') AS pod_uid, \
+                COALESCE(sb.pod_uid, '') AS binding_pod_uid \
+           FROM sandbox_environment_backend b \
+           LEFT JOIN sandbox_workspace_bindings sb \
+             ON sb.environment_id = b.environment_id AND sb.released_at IS NULL \
+          WHERE b.environment_id = $1",
+    )
+    .bind(environment_id)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    verify_live_pod_ip(Some(runtime), namespace, environment_id, &record).await
+}
+
 pub async fn daemon_channel_for_runtime(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
@@ -274,15 +409,25 @@ pub async fn daemon_channel_for_runtime(
     namespace: &str,
     environment_id: &str,
 ) -> AppResult<(Channel, String)> {
-    daemon_channel_for_endpoint(
-        pool,
-        runtime,
-        session_secret,
-        environment_id,
-        cluster_daemon_endpoint(namespace, environment_id),
-        DaemonRequestBudget::Control,
-    )
-    .await
+    // Resolve the credential once up front so DaemonNotBound fails immediately
+    // without a second lookup and ClusterIP fallback reuses the same token.
+    let token = resolve_daemon_credential(pool, runtime, session_secret, environment_id).await?;
+    let verified_pod_ip =
+        load_verified_runtime_pod_ip(pool, runtime, namespace, environment_id).await;
+    let candidates =
+        runtime_daemon_endpoints(namespace, environment_id, verified_pod_ip.as_deref());
+    let last_index = candidates.len().saturating_sub(1);
+    for (index, endpoint) in candidates.into_iter().enumerate() {
+        match connect_daemon_endpoint(environment_id, endpoint, DaemonRequestBudget::Control).await
+        {
+            Ok(channel) => return Ok((channel, token)),
+            Err(AppError::Upstream(_)) if index < last_index => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(AppError::Upstream(
+        "environment daemon is unavailable".into(),
+    ))
 }
 
 /// A daemon client for an environment's bound Pod whose calls have no
@@ -324,18 +469,15 @@ pub fn cluster_daemon_endpoint(namespace: &str, environment_id: &str) -> String 
     )
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
-pub async fn daemon_channel_for_endpoint(
+async fn resolve_daemon_credential(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     session_secret: &str,
     environment_id: &str,
-    endpoint: String,
-    budget: DaemonRequestBudget,
-) -> AppResult<(Channel, String)> {
+) -> AppResult<String> {
     // The live binding decides the credential (design §7); never a name. An
     // unbound Pod gets the environment token only when it is a legacy Pod.
-    let token = environment_daemon_credential(pool, runtime, session_secret, environment_id)
+    environment_daemon_credential(pool, runtime, session_secret, environment_id)
         .await
         .map_err(|error| {
             if error.downcast_ref::<DaemonNotBound>().is_some() {
@@ -345,7 +487,14 @@ pub async fn daemon_channel_for_endpoint(
             }
             tracing::error!(environment_id, %error, "issue environment daemon credential failed");
             AppError::InternalMsg("failed to authorize environment daemon".into())
-        })?;
+        })
+}
+
+async fn connect_daemon_endpoint(
+    environment_id: &str,
+    endpoint: String,
+    budget: DaemonRequestBudget,
+) -> AppResult<Channel> {
     let channel = Endpoint::from_shared(endpoint.clone())
         .map_err(|error| {
             tracing::error!(environment_id, %endpoint, %error, "build daemon endpoint failed");
@@ -365,6 +514,20 @@ pub async fn daemon_channel_for_endpoint(
         tracing::warn!(environment_id, %endpoint, %error, "connect environment daemon failed");
         AppError::Upstream("environment daemon is unavailable".into())
     })?;
+    Ok(channel)
+}
+
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
+pub async fn daemon_channel_for_endpoint(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    environment_id: &str,
+    endpoint: String,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
+    let token = resolve_daemon_credential(pool, runtime, session_secret, environment_id).await?;
+    let channel = connect_daemon_endpoint(environment_id, endpoint, budget).await?;
     Ok((channel, token))
 }
 
@@ -536,5 +699,217 @@ pub fn daemon_session_error(error: tonic::Status) -> AppError {
             AppError::Upstream("environment session transport was lost".into())
         }
         _ => AppError::InternalMsg("environment session request failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::ControllerFact;
+    use crate::runtime::fake::FakeRuntimeDriver;
+
+    fn current_direct_record() -> RuntimePodRecord {
+        RuntimePodRecord {
+            claim_name: format!("{DIRECT_CLAIM_PREFIX}env-123"),
+            pod_name: "cw-dpool-pod-1".to_owned(),
+            pod_ip: "10.92.2.45".to_owned(),
+            pod_uid: "uid-live-1".to_owned(),
+            binding_pod_uid: "uid-live-1".to_owned(),
+        }
+    }
+
+    fn current_direct_member() -> MemberFacts {
+        MemberFacts {
+            name: Some("cw-dpool-pod-1".to_owned()),
+            namespace: Some("dev-sandboxes".to_owned()),
+            uid: Some("uid-live-1".to_owned()),
+            terminating: false,
+            service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
+            controllers: Vec::new(),
+            labels: BTreeMap::from([
+                (DIRECT_WARM_POOL_LABEL.to_owned(), "pool-a".to_owned()),
+                (LABEL_ENV_ID.to_owned(), "env-123".to_owned()),
+            ]),
+            annotations: BTreeMap::new(),
+            has_spec: false,
+            volumes: Vec::new(),
+            containers: Vec::new(),
+            init_containers: Vec::new(),
+            image_ids: Vec::new(),
+            ip: "10.92.2.45".to_owned(),
+            ips: vec!["10.92.2.45".to_owned()],
+            phase: Some("Running".to_owned()),
+            node_name: None,
+            spec_json: serde_json::Value::Null,
+        }
+    }
+
+    fn current_claim_record() -> RuntimePodRecord {
+        RuntimePodRecord {
+            claim_name: "sandbox-env-123".to_owned(),
+            pod_name: "sandbox-env-123-pod".to_owned(),
+            pod_ip: "10.92.2.88".to_owned(),
+            pod_uid: "uid-claim-1".to_owned(),
+            binding_pod_uid: "uid-claim-1".to_owned(),
+        }
+    }
+
+    fn current_claim_probe() -> RuntimeProbe {
+        RuntimeProbe {
+            claim_exists: true,
+            claim_ready: true,
+            pod_exists: true,
+            pod_phase: "Running".to_owned(),
+            pod_name: "sandbox-env-123-pod".to_owned(),
+            pod_uid: "uid-claim-1".to_owned(),
+            pod_ip: "10.92.2.88".to_owned(),
+            ..RuntimeProbe::default()
+        }
+    }
+
+    #[test]
+    fn runtime_daemon_endpoints_prefer_verified_pod_ip_with_cluster_service_fallback() {
+        let cluster = cluster_daemon_endpoint("dev-sandboxes", "env-123");
+        assert_eq!(
+            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("10.92.2.45")),
+            vec![
+                format!("http://10.92.2.45:{WORKSPACE_DAEMON_PORT}"),
+                cluster.clone(),
+            ]
+        );
+        assert_eq!(
+            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("fd00::7")),
+            vec![
+                format!("http://[fd00::7]:{WORKSPACE_DAEMON_PORT}"),
+                cluster.clone(),
+            ]
+        );
+        assert_eq!(
+            runtime_daemon_endpoints("dev-sandboxes", "env-123", None),
+            vec![cluster.clone()]
+        );
+        assert_eq!(
+            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("not-an-ip")),
+            vec![cluster]
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_live_pod_ip_accepts_verified_direct_member_and_rejects_unverified_or_mismatched()
+     {
+        let record = current_direct_record();
+
+        // Without a runtime driver, never trust a DB pod_ip unverified.
+        assert_eq!(
+            verify_live_pod_ip(None, "dev-sandboxes", "env-123", &record).await,
+            None
+        );
+
+        let valid = FakeRuntimeDriver {
+            member_facts: std::sync::Mutex::new(Some(current_direct_member())),
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
+            Some("10.92.2.45".to_owned())
+        );
+
+        // Missing or mismatched live workspace binding refuses direct Pod IP.
+        let mut stale_binding = record.clone();
+        stale_binding.binding_pod_uid = "uid-other".to_owned();
+        assert_eq!(
+            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
+            None
+        );
+        stale_binding.binding_pod_uid.clear();
+        assert_eq!(
+            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
+            None
+        );
+
+        // Recycled IP on another tenant's Pod (wrong UID, wrong env label, wrong IP, terminating,
+        // wrong SA, unexpected controller, or missing pool label) must never be dialed directly.
+        let mut wrong_uid = current_direct_member();
+        wrong_uid.uid = Some("uid-recycled".to_owned());
+        let mut wrong_ip = current_direct_member();
+        wrong_ip.ip = "10.92.2.99".to_owned();
+        let mut terminating = current_direct_member();
+        terminating.terminating = true;
+        let mut wrong_sa = current_direct_member();
+        wrong_sa.service_account = Some("other-sa".to_owned());
+        let mut owned = current_direct_member();
+        owned.controllers.push(ControllerFact {
+            api_version: "agents.x-k8s.io/v1beta1".to_owned(),
+            kind: "Sandbox".to_owned(),
+            name: "sb-1".to_owned(),
+            uid: "uid-live-1".to_owned(),
+        });
+        let mut no_pool_label = current_direct_member();
+        no_pool_label.labels.remove(DIRECT_WARM_POOL_LABEL);
+        let mut wrong_env = current_direct_member();
+        wrong_env
+            .labels
+            .insert(LABEL_ENV_ID.to_owned(), "env-other-tenant".to_owned());
+
+        for bad_member in [
+            wrong_uid,
+            wrong_ip,
+            terminating,
+            wrong_sa,
+            owned,
+            no_pool_label,
+            wrong_env,
+        ] {
+            let driver = FakeRuntimeDriver {
+                member_facts: std::sync::Mutex::new(Some(bad_member)),
+                ..FakeRuntimeDriver::default()
+            };
+            assert_eq!(
+                verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
+                None
+            );
+        }
+
+        // Kubernetes observe_member failure falls back to cluster Service (None).
+        let failing = FakeRuntimeDriver::default();
+        assert_eq!(
+            verify_live_pod_ip(Some(&failing), "dev-sandboxes", "env-123", &record).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_live_pod_ip_accepts_verified_claim_probe_and_rejects_mismatched() {
+        let record = current_claim_record();
+        let valid = FakeRuntimeDriver {
+            probe: current_claim_probe(),
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
+            Some("10.92.2.88".to_owned())
+        );
+
+        let mut wrong_uid = current_claim_probe();
+        wrong_uid.pod_uid = "uid-recycled".to_owned();
+        let mut wrong_ip = current_claim_probe();
+        wrong_ip.pod_ip = "10.92.2.99".to_owned();
+        let mut wrong_name = current_claim_probe();
+        wrong_name.pod_name = "sandbox-other".to_owned();
+        let mut not_ready = current_claim_probe();
+        not_ready.claim_ready = false;
+        let mut not_running = current_claim_probe();
+        not_running.pod_phase = "Pending".to_owned();
+
+        for bad_probe in [wrong_uid, wrong_ip, wrong_name, not_ready, not_running] {
+            let driver = FakeRuntimeDriver {
+                probe: bad_probe,
+                ..FakeRuntimeDriver::default()
+            };
+            assert_eq!(
+                verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
+                None
+            );
+        }
     }
 }
