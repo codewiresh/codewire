@@ -27,7 +27,7 @@ observed**.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
 | --- | --- | --- | --- |
-| `cred-github` | partly observed, 2026-11-24: Use under interception (#4001 comment 139398) and a failed check's log on a build of #6323 at b216d9758, under the default and `locked` policies (#5737 comment 139451); enrol, remove and the rest not yet observed | partly observed, 2026-11-24: enrol, and a failed check's log with `cw` from main at 7a380f3f9, under the default and `locked` policies (#5737 comment 140347); the rest not yet observed | partly observed on Dev, 2026-11-24 to 2026-11-29: Use under interception (#4001 comment 139127), a failed check's log at source 694706e71 and under `locked` (#5737 comments 139909 and 140296), and running-Sandbox connection changes (#6093: disconnect while running on source `deb79fc5e2`, 2026-11-24; reconnect while running and next-start client application on source `5f93780a58`, 2026-11-29); enrol, remove, live `refresh_failed`, same-Pod regain after disconnect, and the rest not yet observed |
+| `cred-github` | partly observed, 2026-11-24: Use under interception (#4001 comment 139398) and a failed check's log on a build of #6323 at b216d9758, under the default and `locked` policies (#5737 comment 139451); 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) in an isolated `file` store: device code screen, Ctrl-C cancel (`Login cancelled; no credential was changed`), and `github/` prefix refusal; completed enrol, remove and the rest not yet observed | partly observed, 2026-11-24: enrol, and a failed check's log with `cw` from main at 7a380f3f9, under the default and `locked` policies (#5737 comment 140347); the rest not yet observed | partly observed on Dev, 2026-11-24 to 2026-12-06: Use under interception (#4001 comment 139127), a failed check's log at source 694706e71 and under `locked` (#5737 comments 139909 and 140296), running-Sandbox connection changes (#6093: disconnect while running on source `deb79fc5e2`, 2026-11-24; reconnect while running and next-start client application on source `5f93780a58`, 2026-11-29), and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh`: `EnrollGithub` device code screen, `github/` prefix refusal, and Ctrl-C cancel with nothing saved (plus released `cw v0.4.59` loopback h2c verification of `CREDENTIAL_GITHUB_INSTALLATION_REQUIRED` with valid, missing and malformed `install_url`, and `cargo test -p codewire credentials::tests::github` 8/8 passing); live Dev approval on a real GitHub account without the Codewire GitHub App installed (#5479, blocked on human GitHub OAuth), completed enrol, remove, live `refresh_failed`, same-Pod regain after disconnect, and the rest not yet observed |
 | `cred-codex-sign-in` | not yet observed | not yet observed | not yet observed |
 | `cred-openai-key` | not yet observed | not yet observed | not yet observed |
 | `cred-anthropic-key` | not yet observed | not yet observed | not yet observed |
@@ -46,7 +46,7 @@ observed**.
 | `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, and main 8880d56e7, 2026-11-21 (a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone, 0700 and 0600; a root with nothing set uses Secret Service and says so first; the upgraded root, the 0644 refusal and a due refresh not yet observed) | the macOS file store; not part of this check | local stores only |
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
-| `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
+| `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286) and released `cw v0.4.59` (`551ffbdcce`), 2026-12-06 (#5446, #6286, #6929, #7052) in an isolated `file` store: unified 9-row `Which credential?` picker (`--local connect`, `connect --local`, `--local add`), 7-row `set` picker, Esc cancel, explicit `connect claude` screen, SSH import and paste; a completed sign-in through the picker not yet observed | not yet observed | partly observed on Dev, 2026-11-25 (#6286) and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh` (account with two saved credentials): identical 9-row `Which credential?` picker (`connect --cloud`, `--cloud connect`, `--cloud add`), identical 7-row `set` picker, Esc cancel with saved credentials, and explicit `connect claude` screen; a completed sign-in through the picker not yet observed |
 | `cred-github-notice` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `3d628e0000` (`#7175`, `promote-dev #98100` `55e8aa74`): `/settings/credentials/` renders in 16.7–26.2 ms `no-org` (med 19.7 ms) / 24.9–44.0 ms `with-org` (med 28.8 ms; `shell` 7.1–12.7 ms, `reads` 14.4–34.1 ms) with `Server-Timing` having no `github` phase, and cross-site / header-less / non-htmx requests to `/settings/credentials/_fragments/github-permissions` return 403 (earlier Dev 2026-11-22 also observed the deferred fragment running outside the page request in 406–524 ms with `outcome=ok`, and Production `v0.4.26` 2026-11-21 observed `GET /settings/credentials/` in 54 ms edge / 42.5 ms root span); pending-permission notice display itself not yet observed (needs an installation lacking required permissions) |
 | `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
 | `cred-host-bound-basic-git` | not yet observed | not yet observed | not yet observed |
@@ -261,7 +261,7 @@ only what differs.
 - **No App installation:** with the Codewire GitHub App installed on no
   account the approving GitHub login can use, both placements stop after the
   approval, save nothing, and say the same sentence (in the cloud after the
-  `enroll platform OAuth credential:` label, until #4631):
+  `Save the sign-in in your Codewire account:` label):
 
   ```text
   the Codewire GitHub App is not installed on any account this GitHub login can use; install it, choose the accounts and repositories, then connect again: https://github.com/apps/codewire-sh/installations/new
@@ -278,7 +278,37 @@ only what differs.
   Codewire server whose GitHub App settings are missing refuses before any
   code with "GitHub App authorization is not configured on this Codewire
   server; no platform credential was changed; ask an administrator to finish
-  the GitHub App setup" (#5303). Not yet observed.
+  the GitHub App setup" (#5303).
+  - Observed 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`, PGP- and
+    SHA-256-verified from `releases.codewire.sh/cw/v1/channels/stable.json`):
+    - Live Dev (`https://codewire-dev.sh`, Dev source `eb8ae62169`,
+      `codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via
+      `with-dev-personal-walk.sh` (synthetic account with no GitHub
+      connection): `cw credentials --cloud connect github --name
+      github/walk-5479` refused pre-challenge (`A credential's name can't start
+      with github/, which reads as a provider; choose another name`, exit 1);
+      `cw credentials --cloud connect github --name walk-5479-dev` in a PTY
+      opened the `EnrollGithub` stream and rendered `Connect GitHub as
+      walk-5479-dev, in your Codewire account`, `https://github.com/login/device`,
+      `Press c to copy the link`, `Enter this code:` with an 8-character device
+      code, and the waiting line; Ctrl-C exited 1 with zero credentials saved
+      (`cli_sign_in_ended=true`).
+    - Shipped `cw v0.4.59` binary against a loopback h2c ConnectRPC server
+      emitting `GithubDeviceChallenge` followed by `failed_precondition` with
+      `google.rpc.ErrorInfo` (`reason=CREDENTIAL_GITHUB_INSTALLATION_REQUIRED`,
+      `domain=codewire.sh`): rendered `x Save the sign-in in your Codewire
+      account: the Codewire GitHub App is not installed on any account this
+      GitHub login can use; install it, choose the accounts and repositories,
+      then connect again: https://github.com/apps/codewire-sh/installations/new`
+      for a valid `install_url`, and stripped the `: LINK` suffix when
+      `install_url` was omitted or untrusted (`https://evil.example/...`),
+      never printing `"acknowledgement is unknown"`. `cargo test -p codewire
+      credentials::tests::github` passed 8/8 (including exhaustive
+      classification of every `credential-service` mutation reason).
+    - Not yet observed on live Dev: completing the real GitHub OAuth device
+      approval on a human GitHub account that has no installation of the
+      Codewire GitHub App (synthetic Dev accounts never connect a real outside
+      GitHub account, and `codewire-e2e` already has the App installed).
 - **Ctrl-C:** pressed after approving the device code and before the save,
   it saves nothing and says so ("canceled; no credential was changed").
   Not yet observed.
@@ -1337,20 +1367,21 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
   nothing.
 - **Driving it:**
   - `add` or `connect` with no type. Expect the same picker from both, in
-    both placements: "Which credential?", with the eight offered rows from
+    both placements: "Which credential?", with the nine offered rows from
     `codewire_access::CREDENTIAL_TYPES` (hiding native `Claude (sign-in)` per
-    #6929 while keeping explicit `claude` accepted), label then detail, in this
-    order:
+    #6929 while keeping explicit `claude` accepted, and adding `Container
+    registry` per #7052), label then detail, in this order:
 
     ```text
-    Codex              sign in with your ChatGPT account
-    GitHub             sign in with your GitHub account
-    Claude (token)     your subscription; uses claude setup-token
-    Anthropic API key  paste a key from console.anthropic.com
-    OpenAI API key     paste a key from platform.openai.com
-    Gemini API key     paste a key from aistudio.google.com
-    Antigravity        sign in with Google for Antigravity
-    SSH key            generate one, or import an OpenSSH key file
+    Codex               sign in with your ChatGPT account
+    GitHub              sign in with your GitHub account
+    Claude (token)      your subscription; uses claude setup-token
+    Anthropic API key   paste a key from console.anthropic.com
+    OpenAI API key      paste a key from platform.openai.com
+    Gemini API key      paste a key from aistudio.google.com
+    Antigravity         sign in with Google for Antigravity
+    SSH key             generate one, or import an OpenSSH key file
+    Container registry  Docker Hub, GHCR, or a private OCI registry
     ```
 
   - Each row runs its own flow, whichever verb was typed: `GitHub` from
@@ -1369,9 +1400,10 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
     key file without a terminal`, then a `→` line naming
     `cw credentials generate ssh --name NAME` and `--key-file PATH`.
   - `--profile P set` with no slot. Expect "Which provider should this
-    profile use?" with `codex`, `openai`, `anthropic` (showing Claude and
-    Anthropic details so typing `claude` matches it), `gemini`, `antigravity`,
-    and `ssh`: every slot but GitHub's, which every profile includes.
+    profile use?" with `codex`, `openai`, `anthropic` (showing `Claude (token)
+    or Anthropic API key` so typing `claude` matches it), `gemini`,
+    `antigravity`, `ssh`, and `registry`: every slot but GitHub's, which every
+    profile includes.
   - `--profile P set claude NAME` and `--profile P unset claude` (both
     `--local` and `--cloud`) accept `claude` case-insensitively as an alias for
     the canonical `anthropic` slot; stored and wire entries stay `anthropic`
@@ -1408,8 +1440,29 @@ Issues: #6286 (one picker for `add` and `connect`, approved by the owner),
     account" with the device link and code, and Ctrl+C printed "Enrollment
     cancelled; inspect the credential by name before retrying because
     storage acknowledgement may be unknown".
-  - Not yet observed: a completed sign-in through the picker, a Mac, `set`,
-    and the pickers with credentials already saved.
+  - Linux, released `cw v0.4.59` (`551ffbdcce`), 2026-12-06, at a PTY in an
+    isolated `local_credential_store = "file"` root (#5446, #6286, #6929,
+    #7052): `--local connect`, `connect --local`, and `--local add` each showed
+    the exact 9-row `"Which credential?"` picker above (`Codex`, `GitHub`,
+    `Claude (token)`, `Anthropic API key`, `OpenAI API key`, `Gemini API key`,
+    `Antigravity`, `SSH key`, `Container registry`); `--local --profile
+    walk5446 set` showed the exact 7-row `"Which provider should this profile
+    use?"` picker (`codex`, `openai`, `anthropic` with detail `Claude (token)
+    or Anthropic API key`, `gemini`, `antigravity`, `ssh`, `registry`); Esc
+    printed `✗ Canceled; nothing selected` (exit 1); explicit `--local connect
+    claude --name walk-5446-local` stayed accepted and rendered the Claude
+    sign-in link and paste prompt.
+  - Dev, released `cw v0.4.59` (`551ffbdcce`), 2026-12-06, against Dev source
+    `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via
+    `with-dev-personal-walk.sh` (account already holding two saved API keys):
+    `connect --cloud`, `--cloud connect`, and `--cloud add` each showed the
+    identical 9-row `"Which credential?"` picker with nothing hidden; `--cloud
+    --profile personal-walk-default set` showed the identical 7-row `set`
+    picker; Esc printed `✗ Canceled; nothing selected` (exit 1) without
+    mutating saved credentials; explicit `--cloud connect claude --name
+    walk-5446-claude` rendered the Claude sign-in link and paste prompt
+    (`cli_sign_in_ended=true`).
+  - Not yet observed: a completed sign-in through the picker and a Mac.
 
 ## 16. `cred-github-notice`: GitHub's pending permissions, on the dashboard's Credentials page
 
