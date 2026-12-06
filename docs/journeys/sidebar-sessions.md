@@ -13,7 +13,7 @@ running surface.
 
 ## Where the journey stands
 
-Updated 2026-12-04. Written first; every step is **not yet observed**.
+Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb`); `sidebar-sessions-osc-7577-daemon` (awaiting a post-#7191 signed `pod-runtime` pin after `v0.4.60`), Kind, Production, and the remaining rows are **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Updated 2026-12-04. Written first; every step is **not yet observed**.
 | `sidebar-sessions-mobile` | not yet observed | not yet observed | not yet observed |
 | `sidebar-sessions-osc-7501` | not yet observed | not yet observed | not yet observed |
 | `sidebar-sessions-osc-7577-daemon` | not yet observed | not yet observed | not yet observed |
-| `sidebar-sessions-osc-7577-cli` | not yet observed | not yet observed | not yet observed |
+| `sidebar-sessions-osc-7577-cli` | not yet observed | observed 2026-12-06 (`434fbf03fb`) | not yet observed |
 
 ## `sidebar-sessions-desktop`: Desktop sidebar sessions, pill chrome, tabs and alignment
 
@@ -104,7 +104,7 @@ Updated 2026-12-04. Written first; every step is **not yet observed**.
   - invalid MAC, wrong PID, and disallowed command/flag attempts are refused and leave no stored resume command;
   - `OSC7577_TOKEN` never appears in daemon logs, audit logs, or RPC payloads.
 - **Gotchas:** Hibernate already preserves live memory; test OSC 7577 specifically across a cold Stop + Start or daemon restart where live PTY processes exit.
-- **Observed:** not yet observed.
+- **Observed:** not yet observed (awaiting a post-#7191 signed `pod-runtime` pin in `deployments/k8s/orchestration/pod-runtime-image.digest` after `v0.4.60`; Dev `434fbf03fb` still pins `364623533c` / #7129). End-to-end token isolation, standard OSC 7577 MAC verification, forged/disallowed refusal, `clear=1` withdrawal, and restart restoration are covered locally by `crates/codewire-daemon/src/durable_session/osc7577_tests.rs` (#7191).
 
 ## `sidebar-sessions-osc-7577-cli`: `cw` OSC 7577 emission inside Rex / Herdr
 
@@ -121,4 +121,25 @@ Updated 2026-12-04. Written first; every step is **not yet observed**.
   - emitted OSC 7577 record passes MAC verification and re-attaches the same durable session after a Rex restart;
   - clean detach emits the clear sequence and leaves no stale resume command.
 - **Gotchas:** never include secrets or bearer tokens in the emitted `argv`; only canonical environment and session identifiers.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Observed on Dev, 2026-12-06, Dev running source `434fbf03fb`
+    (`codewire/deploy` `4c90c7086d`, `promote-dev` #98300, built `cw` carrying
+    #7191 `93d0f5e88c`, inside Rex `0.1.0-snapshot.2775` panes, synthetic Dev
+    smoke identity; evidence on #7039):
+    - **`cw attach <env> --session s4-attach` in Rex (`OSC7577_TOKEN` set):**
+      Rex `program_status` reported `app="cw"`, `state="idle"`, `msg="cloud"`,
+      and Rex `program_resume_records` verified the MAC and reported
+      `chosen: true` with `command: ["cw", "attach", "<env>", "--session", "s4-attach"]`
+      (zero credentials or tokens in `argv`). Clean `Ctrl-B d` detach emitted
+      signed `clear=1` and cleared `program_resume_records` to `[]`.
+    - **`cw run --in <env> --name r1-cli --tty` in Rex (`OSC7577_TOKEN` set):**
+      Rex `program_status` and `program_resume_records` (`chosen: true`,
+      `command: ["cw", "attach", "<env>", "--session", "r1-cli"]`) both updated
+      live while running; clean remote exit cleared `program_resume_records` to
+      `[]`.
+    - **`OSC7577_TOKEN` unset (PTY wrapper with `REX_BLOCK` set):** `cw attach`
+      exited `0`, emitted OSC 7501 status, and emitted zero OSC 7577 sequences.
+    - **Cleanup:** scratch Dev Sandbox `bff0f110-aa5c-41e7-b301-81170c97d7e8`
+      deleted via `cw --cloud rm --yes` and confirmed absent from `cw --cloud ls`;
+      all scratch Rex sessions closed.
+  - Kind and Production: not yet observed.
