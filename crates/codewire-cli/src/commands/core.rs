@@ -496,13 +496,22 @@ pub(crate) fn ended_by_stop(environment: &Environment, shown: &str) -> Option<an
     if !stopping {
         return None;
     }
-    let idle_stop = (environment.stop_reason.as_deref() == Some("idle"))
-        .then_some(environment.idle_stop_seconds);
+    let detail = refusal::detail_from_environment(environment);
+    let state = match detail {
+        refusal::StateDetail::Hibernating(_) => codewire_client::EnvironmentState::Stopping,
+        _ => codewire_client::EnvironmentState::Stopped,
+    };
+    let detail = match detail {
+        refusal::StateDetail::None if environment.stop_reason.as_deref() == Some("idle") => {
+            refusal::StateDetail::IdleStop(environment.idle_stop_seconds)
+        }
+        other => other,
+    };
     refusal::state_error(
         platform_address(environment),
         &terminal_text(shown),
-        Some(codewire_client::EnvironmentState::Stopped),
-        idle_stop,
+        Some(state),
+        detail,
     )
 }
 
@@ -568,19 +577,22 @@ async fn explain_local_not_running(
             _ => return error,
         },
     };
-    let state = native_environment(&name)
-        .await
-        .ok()
-        .flatten()
+    let local = native_environment(&name).await.ok().flatten();
+    let state = local
+        .as_ref()
         .and_then(|environment| refusal::local_state(environment.state));
-    refusal::explain_local(error, &terminal_text(&name), state)
+    let detail = local
+        .as_ref()
+        .map_or(refusal::StateDetail::None, refusal::detail_from_local);
+    refusal::explain_local(error, &terminal_text(&name), state, detail)
 }
 
 /// `error` from reaching a cloud environment, or, when the environment is
-/// not running, what its state means and what to do, in the one wording
-/// [`refusal::state_error`] gives. A running environment, or one whose
-/// state can't be read, keeps `error`, unless the server had refused it as
-/// not running. `given` is the name the user typed, else the environment's.
+/// not running (or is hibernating), what its state means and what to do, in
+/// the one wording [`refusal::state_error`] gives. A running environment, or
+/// one whose state can't be read, keeps `error`, unless the server had refused
+/// it as not running. `given` is the name the user typed, else the
+/// environment's.
 pub(crate) async fn explain_by_state(
     client: &codewire_client::CodewireClient,
     org_id: &str,
@@ -595,7 +607,7 @@ pub(crate) async fn explain_by_state(
         (
             given.unwrap_or(&environment.name),
             environment.state.as_known(),
-            (environment.stop_reason == "idle").then_some(environment.idle_stop_seconds),
+            refusal::detail_from_proto(environment),
             environment.host.as_option().map(|host| host.name.as_str()),
         )
     });
@@ -609,9 +621,9 @@ fn platform_address(environment: &Environment) -> crate::commands::lifecycle_out
     )
 }
 
-/// Refuses a cloud environment that is stopped, naming the command that
-/// starts it. A hibernated sandbox restores on access, so it is allowed.
-/// Any other state is left to the connection.
+/// Refuses a cloud environment that is stopped or hibernating, naming the
+/// command that starts it. A hibernated sandbox restores on access, so it is
+/// allowed. Any other state is left to the connection.
 pub(crate) fn ensure_cloud_connectable(
     environment: &Environment,
     shown: &str,
@@ -619,18 +631,20 @@ pub(crate) fn ensure_cloud_connectable(
     if environment.hibernated() {
         return Ok(());
     }
+    let detail = refusal::detail_from_environment(environment);
     let state = match environment.state.as_str() {
         "stopped" => codewire_client::EnvironmentState::Stopped,
         "stopping" => codewire_client::EnvironmentState::Stopping,
+        "running" if matches!(detail, refusal::StateDetail::Hibernating(_)) => {
+            codewire_client::EnvironmentState::Running
+        }
         _ => return Ok(()),
     };
-    let idle_stop = (environment.stop_reason.as_deref() == Some("idle"))
-        .then_some(environment.idle_stop_seconds);
     refusal::state_error(
         platform_address(environment),
         &terminal_text(shown),
         Some(state),
-        idle_stop,
+        detail,
     )
     .map_or(Ok(()), Err)
 }

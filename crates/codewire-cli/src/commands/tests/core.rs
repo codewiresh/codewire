@@ -2558,6 +2558,20 @@ fn a_stopped_cloud_environment_is_refused_with_the_command_that_starts_it() {
     let mut hibernated = test_environment("env-1", Some("walk"), "stopped");
     hibernated.hibernated_at = Some("2026-11-27T12:00:00Z".to_owned());
     assert!(ensure_cloud_connectable(&hibernated, "walk").is_ok());
+
+    // A hibernating sandbox reports hibernate copy directing to `cw start` (#6927).
+    let mut hibernating = test_environment("env-1", Some("walk"), "stopping");
+    hibernating.desired_state = "stopped".to_owned();
+    hibernating.stop_reason = Some("hibernate_user".to_owned());
+    let err = ensure_cloud_connectable(&hibernating, "walk").unwrap_err();
+    let step = err.downcast_ref::<crate::error_report::NextStep>();
+    assert_eq!(
+        (err.root_cause().to_string(), step.map(ToString::to_string)),
+        (
+            "cloud environment walk is hibernating; restore it once it has hibernated".to_owned(),
+            Some("cw --cloud start walk".to_owned()),
+        )
+    );
 }
 
 /// `cw shell --stdio`, ssh's ProxyCommand, ends when an idle stop takes the
@@ -2608,6 +2622,34 @@ fn an_ssh_connection_a_stop_ended_says_why_as_cw_shell_does() {
         ..test_environment("env-1", Some("walk"), "running")
     };
     assert_eq!(said(&running), None);
+
+    // An SSH connection ended by hibernate reports hibernate copy (#6927).
+    let hibernating = Environment {
+        desired_state: "stopped".to_owned(),
+        stop_reason: Some("hibernate_user".to_owned()),
+        ..test_environment("env-1", Some("walk"), "stopping")
+    };
+    assert_eq!(
+        said(&hibernating),
+        Some((
+            "cloud environment walk is hibernating; restore it once it has hibernated".to_owned(),
+            Some("cw --cloud start walk".to_owned()),
+        ))
+    );
+    let hibernated = Environment {
+        desired_state: "stopped".to_owned(),
+        stop_reason: Some("hibernate_user".to_owned()),
+        hibernated_at: Some("2026-12-01T20:11:00Z".to_owned()),
+        hibernate_reason: Some("user".to_owned()),
+        ..test_environment("env-1", Some("walk"), "stopped")
+    };
+    assert_eq!(
+        said(&hibernated),
+        Some((
+            "cloud environment walk is hibernated; processes and files are saved".to_owned(),
+            Some("cw --cloud start walk".to_owned()),
+        ))
+    );
 }
 
 /// `cw shell --stdio` says a connection was lost once the server has been

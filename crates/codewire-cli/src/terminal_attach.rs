@@ -229,13 +229,45 @@ impl WindowSizeWatch {
 }
 
 /// Modes a session's program may leave set when it exits or is detached
-/// mid-frame: attributes, a hidden cursor, autowrap, cursor and keypad
-/// application modes, mouse and focus reporting, bracketed paste, and the
-/// kitty and modifyOtherKeys keyboard protocols. Each resets to the default.
-const SESSION_MODE_RESET: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1l\x1b>\
+/// mid-frame: scroll margins, attributes, a hidden cursor, autowrap, cursor
+/// and keypad application modes, mouse and focus reporting, bracketed paste,
+/// and the kitty and modifyOtherKeys keyboard protocols. Each resets to the
+/// default. DECSC/DECRC (`\x1b7`/`\x1b8`) around DECSTBM (`\x1b[r`) keeps the
+/// cursor position while clearing any TUI scroll region (e.g. tmux panes), and
+/// `\x1b[0m` follows `\x1b8` so saved SGR attributes never leak.
+const SESSION_MODE_RESET: &[u8] = b"\x1b7\x1b[r\x1b8\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1l\x1b>\
 \x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[<u\x1b[>4m";
 const ALTERNATE_SCREEN_ENTER: [&[u8]; 3] = [b"\x1b[?1049h", b"\x1b[?1047h", b"\x1b[?47h"];
 const ALTERNATE_SCREEN_LEAVE: [&[u8]; 3] = [b"\x1b[?1049l", b"\x1b[?1047l", b"\x1b[?47l"];
+
+/// Formats a CLI diagnostic line emitted during or right after an attached
+/// session (such as `[cw] connection lost; reconnecting to the same shell`).
+///
+/// At a terminal, moves to a fresh line, resets SGR attributes and autowrap,
+/// and clears the entire line (`\x1b[2K`) before printing so output never
+/// truncates or collides with a guest TUI status bar (e.g. `tmux`, #6927).
+/// When stderr is not a terminal, emits plain text with no ANSI escapes.
+pub(crate) fn format_terminal_notice(line: &str, terminal: bool) -> String {
+    if terminal {
+        format!("\r\n\x1b[0m\x1b[?7h\x1b[2K{line}\r\n")
+    } else {
+        format!("{line}\n")
+    }
+}
+
+/// Writes a formatted session diagnostic notice to `writer` and flushes it.
+pub(crate) fn write_terminal_notice(writer: &mut impl std::io::Write, line: &str, terminal: bool) {
+    let formatted = format_terminal_notice(line, terminal);
+    let _ = writer.write_all(formatted.as_bytes());
+    let _ = writer.flush();
+}
+
+/// Prints a session diagnostic notice to stderr, resetting and clearing the
+/// current line when stderr is a terminal (#6927).
+pub(crate) fn eprint_terminal_notice(line: &str) {
+    let terminal = std::io::stderr().is_terminal();
+    eprint!("{}", format_terminal_notice(line, terminal));
+}
 
 /// Gives the terminal back from an attached session's program, as tmux does
 /// on detach: leaves its alternate screen, resets the modes it set, erases
@@ -289,6 +321,11 @@ impl SessionScreen {
         self.tail = window.split_off(window.len() - keep);
     }
 
+    /// Whether any output has been observed since the last release.
+    pub(crate) fn drawn(&self) -> bool {
+        self.drawn
+    }
+
     /// Whether the program holds the alternate screen, as its output since
     /// the last release says.
     pub(crate) fn alternate(&self) -> bool {
@@ -313,15 +350,18 @@ impl SessionScreen {
         bytes
     }
 
-    pub(crate) fn release(&mut self) {
-        use std::io::Write as _;
+    pub(crate) fn release_to(&mut self, writer: &mut impl std::io::Write) {
         let bytes = self.release_bytes();
         if bytes.is_empty() {
             return;
         }
+        let _ = writer.write_all(&bytes);
+        let _ = writer.flush();
+    }
+
+    pub(crate) fn release(&mut self) {
         let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(&bytes);
-        let _ = stdout.flush();
+        self.release_to(&mut stdout);
     }
 }
 
@@ -462,6 +502,52 @@ mod tests {
 
         screen.observe(b"\x1b[?1049l\x1b[?47h");
         assert!(screen.release_bytes().starts_with(b"\x1b[?1049l"));
+    }
+
+    #[test]
+    fn a_session_screen_resets_scroll_margins_before_clearing_and_formats_notices_cleanly() {
+        let mut screen = SessionScreen::new(true);
+        // Guest tmux enters alternate screen and installs a pane scroll region
+        // above its bottom status bar.
+        screen.observe(b"\x1b[?1049h\x1b[1;23r\x1b[24;1H\"codewire\" 20:11 01-Dec-26");
+        assert!(screen.drawn());
+        assert!(screen.alternate());
+
+        let mut restored = Vec::new();
+        screen.release_to(&mut restored);
+        assert!(restored.starts_with(b"\x1b[?1049l"), "{restored:?}");
+        assert!(
+            restored
+                .windows(b"\x1b7\x1b[r\x1b8\x1b[0m".len())
+                .any(|window| window == b"\x1b7\x1b[r\x1b8\x1b[0m"),
+            "scroll region must be reset without clobbering cursor or leaking SGR: {restored:?}"
+        );
+        assert!(restored.ends_with(b"\x1b[J\r\n"), "{restored:?}");
+        assert!(!screen.drawn());
+        assert!(!screen.alternate());
+
+        // Interactive stderr notices start on a fresh cleared line with SGR
+        // and autowrap reset; piped stderr emits plain text with no escapes.
+        let mut tty = Vec::new();
+        write_terminal_notice(
+            &mut tty,
+            "[cw] connection lost; reconnecting to the same shell",
+            true,
+        );
+        assert_eq!(
+            String::from_utf8(tty).unwrap(),
+            "\r\n\x1b[0m\x1b[?7h\x1b[2K[cw] connection lost; reconnecting to the same shell\r\n"
+        );
+        let mut piped = Vec::new();
+        write_terminal_notice(
+            &mut piped,
+            "[cw] connection lost; reconnecting to the same shell",
+            false,
+        );
+        assert_eq!(
+            String::from_utf8(piped).unwrap(),
+            "[cw] connection lost; reconnecting to the same shell\n"
+        );
     }
 
     #[tokio::test]

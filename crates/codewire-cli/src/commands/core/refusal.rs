@@ -87,6 +87,136 @@ pub(crate) fn local_state(state: i32) -> Option<EnvironmentState> {
     })
 }
 
+/// Why an environment is hibernating or hibernated (#6647, #6927).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HibernateReason {
+    User,
+    Idle { idle_seconds: i32 },
+    Maintenance,
+}
+
+impl HibernateReason {
+    fn from_hibernated(reason: &str, idle_seconds: i32) -> Self {
+        match reason {
+            "idle" => Self::Idle { idle_seconds },
+            "maintenance" => Self::Maintenance,
+            _ => Self::User,
+        }
+    }
+
+    fn from_stop_reason(stop_reason: &str, hibernate_reason: &str) -> Self {
+        match stop_reason {
+            "hibernate_idle" => Self::Idle { idle_seconds: 0 },
+            "hibernate_maintenance" => Self::Maintenance,
+            "hibernate_user" => Self::User,
+            _ => Self::from_hibernated(hibernate_reason, 0),
+        }
+    }
+}
+
+/// Extra stop or hibernate context carried alongside [`EnvironmentState`] for
+/// [`state_error`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StateDetail {
+    /// Ordinary stop or non-stop state.
+    #[default]
+    None,
+    /// Stopped itself after being idle for this many seconds (#3384).
+    IdleStop(i32),
+    /// Currently transitioning into hibernate (`stop_reason` is a hibernate
+    /// reason, or `hibernated_at` was just written before `state` flipped to
+    /// `stopped`; #6927, #7010).
+    Hibernating(HibernateReason),
+    /// Stopped and hibernated (`hibernated_at` is set; #6647).
+    Hibernated(HibernateReason),
+}
+
+/// Whether `stop_reason` belongs to a hibernate transition rather than an
+/// ordinary stop (#6647, #6927).
+pub(crate) fn is_hibernate_stop_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "hibernate_user" | "hibernate_idle" | "hibernate_maintenance"
+    )
+}
+
+/// Extracts stop/hibernate detail from a Connect `Environment` response.
+pub(crate) fn detail_from_proto(environment: &codewire_client::Environment) -> StateDetail {
+    let state = environment.state.as_known();
+    let desired_stopped =
+        environment.desired_state.as_known() == Some(codewire_client::DesiredState::Stopped);
+    let hibernated = environment.hibernated_at.as_option().is_some();
+    if state == Some(EnvironmentState::Stopped) {
+        if hibernated {
+            return StateDetail::Hibernated(HibernateReason::from_hibernated(
+                &environment.hibernate_reason,
+                environment.idle_hibernate_seconds,
+            ));
+        }
+        if environment.stop_reason == "idle" {
+            return StateDetail::IdleStop(environment.idle_stop_seconds);
+        }
+        return StateDetail::None;
+    }
+    let stopping_like = state == Some(EnvironmentState::Stopping)
+        || (state == Some(EnvironmentState::Running) && desired_stopped);
+    if stopping_like && (is_hibernate_stop_reason(&environment.stop_reason) || hibernated) {
+        return StateDetail::Hibernating(HibernateReason::from_stop_reason(
+            &environment.stop_reason,
+            &environment.hibernate_reason,
+        ));
+    }
+    StateDetail::None
+}
+
+/// Extracts stop/hibernate detail from a CLI presentation [`crate::presentation::Environment`].
+pub(crate) fn detail_from_environment(
+    environment: &crate::presentation::Environment,
+) -> StateDetail {
+    let stop_reason = environment.stop_reason.as_deref().unwrap_or_default();
+    let hibernate_reason = environment.hibernate_reason.as_deref().unwrap_or_default();
+    if environment.hibernated() {
+        return StateDetail::Hibernated(HibernateReason::from_hibernated(
+            hibernate_reason,
+            environment.idle_hibernate_seconds,
+        ));
+    }
+    if environment.state == "stopped" {
+        if stop_reason == "idle" {
+            return StateDetail::IdleStop(environment.idle_stop_seconds);
+        }
+        return StateDetail::None;
+    }
+    let stopping_like = environment.state == "stopping"
+        || (environment.state == "running" && environment.desired_state == "stopped");
+    if stopping_like
+        && (is_hibernate_stop_reason(stop_reason) || environment.hibernated_at.is_some())
+    {
+        return StateDetail::Hibernating(HibernateReason::from_stop_reason(
+            stop_reason,
+            hibernate_reason,
+        ));
+    }
+    StateDetail::None
+}
+
+/// Extracts stop/hibernate detail from a local VMM `Environment`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn detail_from_local(
+    environment: &codewire_local_vmm::control::v1::Environment,
+) -> StateDetail {
+    if local_state(environment.state) == Some(EnvironmentState::Stopped)
+        && environment.hibernated_at_unix_ms > 0
+    {
+        let idle_seconds = i32::try_from(environment.idle_hibernate_seconds).unwrap_or(0);
+        return StateDetail::Hibernated(HibernateReason::from_hibernated(
+            &environment.hibernate_reason,
+            idle_seconds,
+        ));
+    }
+    StateDetail::None
+}
+
 /// `error`, or, when a local VM refused it because it isn't running, what
 /// its `state` means and what to do, in [`state_error`]'s words. `state` is
 /// `None` when it couldn't be read.
@@ -94,24 +224,65 @@ pub(crate) fn explain_local(
     error: anyhow::Error,
     name: &str,
     state: Option<EnvironmentState>,
+    detail: StateDetail,
 ) -> anyhow::Error {
     if !is_local_refusal(&error) {
         return error;
     }
-    state_error(VmLocation::Local, name, state, None).unwrap_or(error)
+    state_error(VmLocation::Local, name, state, detail).unwrap_or(error)
+}
+
+fn hibernating_message(environment: &str, name: &str, reason: HibernateReason) -> String {
+    match reason {
+        HibernateReason::Idle { .. } => {
+            format!(
+                "{environment} {name} is hibernating after being idle; restore it once it has hibernated"
+            )
+        }
+        HibernateReason::Maintenance => {
+            format!(
+                "{environment} {name} is hibernating for maintenance; restore it once maintenance finishes"
+            )
+        }
+        HibernateReason::User => {
+            format!("{environment} {name} is hibernating; restore it once it has hibernated")
+        }
+    }
+}
+
+fn hibernated_message(environment: &str, name: &str, reason: HibernateReason) -> String {
+    match reason {
+        HibernateReason::Idle { idle_seconds } if idle_seconds > 0 => format!(
+            "{environment} {name} is hibernated after {} idle; processes and files are saved",
+            codewire_project::idle_stop_words(idle_seconds)
+        ),
+        HibernateReason::Idle { .. } => {
+            format!(
+                "{environment} {name} is hibernated after being idle; processes and files are saved"
+            )
+        }
+        HibernateReason::Maintenance => {
+            format!(
+                "{environment} {name} is hibernated for maintenance; processes and files are saved"
+            )
+        }
+        HibernateReason::User => {
+            format!("{environment} {name} is hibernated; processes and files are saved")
+        }
+    }
 }
 
 /// What to say when a command couldn't reach environment `name` at
-/// `location` in `state`: `None` when it is running, so the command's own
-/// error stands; with no state, that it isn't running and where to look.
-/// `idle_stop` is its timeout when it stopped itself for being idle
-/// (#3384). The command that helps is the error's next step, printed on its
-/// own `→` line. Both placements say it in these words.
+/// `location` in `state`: `None` when it is running (unless hibernating), so
+/// the command's own error stands; with no state, that it isn't running and
+/// where to look. `detail` carries idle-stop or hibernate context (#3384,
+/// #6647, #6927). The command that helps is the error's next step, printed on
+/// its own `→` line. Both placements say it in these words.
 pub(crate) fn state_error(
     location: impl Into<Address>,
     name: &str,
     state: Option<EnvironmentState>,
-    idle_stop: Option<i32>,
+    detail: StateDetail,
 ) -> Option<anyhow::Error> {
     let address = location.into();
     let start = address.command("start", name);
@@ -121,39 +292,47 @@ pub(crate) fn state_error(
         Address::Placement(VmLocation::Cloud) => "cloud environment",
         Address::OnHost => "environment",
     };
-    let (message, step) = match state {
-        Some(EnvironmentState::Running) => return None,
-        Some(EnvironmentState::Stopped) => match idle_stop {
-            Some(seconds) => (
-                format!(
-                    "{environment} {name}: {}",
-                    codewire_project::idle_stop_reason(seconds)
-                ),
-                start,
+    let (message, step) = match (state, detail) {
+        (
+            Some(EnvironmentState::Running | EnvironmentState::Stopping),
+            StateDetail::Hibernating(reason),
+        ) => (hibernating_message(environment, name, reason), start),
+        (Some(EnvironmentState::Running), _) => return None,
+        (Some(EnvironmentState::Stopped), StateDetail::Hibernated(reason)) => {
+            (hibernated_message(environment, name, reason), start)
+        }
+        (Some(EnvironmentState::Stopped), StateDetail::IdleStop(seconds)) => (
+            format!(
+                "{environment} {name}: {}",
+                codewire_project::idle_stop_reason(seconds)
             ),
-            None => (format!("{environment} {name} is stopped"), start),
-        },
-        Some(EnvironmentState::Stopping) => (
+            start,
+        ),
+        (Some(EnvironmentState::Stopped), _) => (format!("{environment} {name} is stopped"), start),
+        (Some(EnvironmentState::Stopping), _) => (
             format!("{environment} {name} is stopping; start it once it has stopped"),
             info,
         ),
-        Some(
-            EnvironmentState::Pending
-            | EnvironmentState::PendingBuild
-            | EnvironmentState::Building
-            | EnvironmentState::PullingSnapshot
-            | EnvironmentState::Creating
-            | EnvironmentState::Starting
-            | EnvironmentState::Restoring
-            | EnvironmentState::Resizing,
+        (
+            Some(
+                EnvironmentState::Pending
+                | EnvironmentState::PendingBuild
+                | EnvironmentState::Building
+                | EnvironmentState::PullingSnapshot
+                | EnvironmentState::Creating
+                | EnvironmentState::Starting
+                | EnvironmentState::Restoring
+                | EnvironmentState::Resizing,
+            ),
+            _,
         ) => (
             format!("{environment} {name} is still starting; try again once it is running"),
             info,
         ),
-        Some(EnvironmentState::BuildFailed | EnvironmentState::Error) => {
+        (Some(EnvironmentState::BuildFailed | EnvironmentState::Error), _) => {
             (format!("{environment} {name} failed"), info)
         }
-        Some(EnvironmentState::Destroying | EnvironmentState::Destroyed) => {
+        (Some(EnvironmentState::Destroying | EnvironmentState::Destroyed), _) => {
             return Some(anyhow::anyhow!("the {environment} {name} is being removed"));
         }
         _ => (format!("{environment} {name} isn't running"), info),
@@ -187,35 +366,35 @@ pub(crate) fn coordinator_answer(error: &anyhow::Error) -> Option<anyhow::Error>
     .then(|| crate::environment_client::display_client_error(refused.clone().into()))
 }
 
-/// What a lookup found of a platform environment: its name, state, idle
-/// timeout when it stopped itself, and the host it runs on.
+/// What a lookup found of a platform environment: its name, state, stop or
+/// hibernate detail, and the host it runs on.
 pub(crate) type Found<'a> = (
     &'a str,
     Option<EnvironmentState>,
-    Option<i32>,
+    StateDetail,
     Option<&'a str>,
 );
 
 /// `error` from reaching a platform environment, explained by what the lookup
-/// `found` (its name, state, idle timeout and host), or `None` when the
-/// lookup failed. A running
-/// environment keeps `error`. A failed lookup keeps it too, unless the server
-/// had refused it as not running; then `fallback` names it.
+/// `found` (its name, state, stop/hibernate detail and host), or `None` when
+/// the lookup failed. A running environment (unless hibernating) keeps `error`.
+/// A failed lookup keeps it too, unless the server had refused it as not
+/// running; then `fallback` names it.
 pub(crate) fn explain(
     error: anyhow::Error,
     fallback: &str,
     found: Option<Found<'_>>,
 ) -> anyhow::Error {
-    let (name, state, idle_stop, host) = match found {
+    let (name, state, detail, host) = match found {
         Some(found) => found,
-        None if is_refusal(&error) => (fallback, None, None, None),
+        None if is_refusal(&error) => (fallback, None, StateDetail::None, None),
         None => return error,
     };
     state_error(
         Address::platform(host),
         &crate::commands::progress::terminal_text(name),
         state,
-        idle_stop,
+        detail,
     )
     .unwrap_or(error)
 }
@@ -300,7 +479,12 @@ mod tests {
     #[test]
     fn a_lookup_explains_the_failure_or_leaves_it() {
         let connect = || anyhow::anyhow!("no SSH host key is recorded for the environment yet");
-        let stopped = Some(("walk", Some(EnvironmentState::Stopped), None, None));
+        let stopped = Some((
+            "walk",
+            Some(EnvironmentState::Stopped),
+            StateDetail::None,
+            None,
+        ));
         assert_eq!(
             said(&explain(connect(), "env-1", stopped)),
             says(
@@ -308,7 +492,12 @@ mod tests {
                 Some("cw --cloud start walk")
             )
         );
-        let running = Some(("walk", Some(EnvironmentState::Running), None, None));
+        let running = Some((
+            "walk",
+            Some(EnvironmentState::Running),
+            StateDetail::None,
+            None,
+        ));
         assert_eq!(
             said(&explain(connect(), "env-1", running)),
             says("no SSH host key is recorded for the environment yet", None),
@@ -330,7 +519,12 @@ mod tests {
         );
         // An environment on a host is no cloud environment, and `cw` finds
         // it with no placement flag (#6397).
-        let on_host = Some(("walk", Some(EnvironmentState::Stopped), None, Some("h4")));
+        let on_host = Some((
+            "walk",
+            Some(EnvironmentState::Stopped),
+            StateDetail::None,
+            Some("h4"),
+        ));
         assert_eq!(
             said(&explain(connect(), "env-1", on_host)),
             says("environment walk is stopped", Some("cw start walk"))
@@ -341,13 +535,215 @@ mod tests {
     /// timeout (#3384).
     #[test]
     fn an_idle_stop_says_it_stopped_itself_and_how_to_start_it() {
-        let idle = Some(("walk", Some(EnvironmentState::Stopped), Some(21_600), None));
+        let idle = Some((
+            "walk",
+            Some(EnvironmentState::Stopped),
+            StateDetail::IdleStop(21_600),
+            None,
+        ));
         assert_eq!(
             said(&explain(anyhow::anyhow!("not running"), "env-1", idle)),
             says(
                 "cloud environment walk: Stopped itself after 6 hours idle (CPU under 10%, no \
                  traffic or input). Files are kept.",
                 Some("cw --cloud start walk")
+            )
+        );
+    }
+
+    /// Regression for #6927: disconnecting during or after `cw hibernate`
+    /// reports accurate hibernate copy directing the user to restore with
+    /// `cw start`, instead of saying `is stopping; start it once it has stopped`.
+    #[test]
+    fn hibernate_transitions_and_hibernated_environments_report_hibernate_copy() {
+        let explain_proto = |env: &codewire_client::Environment| {
+            let found = Some((
+                env.name.as_str(),
+                env.state.as_known(),
+                detail_from_proto(env),
+                env.host.as_option().map(|host| host.name.as_str()),
+            ));
+            let refused = typed(ClientError::new(ErrorCode::FailedPrecondition, NOT_RUNNING));
+            said(&explain(refused, &env.name, found))
+        };
+
+        // Hibernating in progress (`state = stopping`, `stop_reason = hibernate_user`).
+        let stopping_hibernate = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&stopping_hibernate),
+            says(
+                "cloud environment cw-hib-demo is hibernating; restore it once it has hibernated",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Early hibernate request window (`state = running`, `desired_state = stopped`,
+        // `stop_reason = hibernate_user`).
+        let requested_hibernate = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Running.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&requested_hibernate),
+            says(
+                "cloud environment cw-hib-demo is hibernating; restore it once it has hibernated",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Idle and maintenance hibernate transitions.
+        let idle_hibernating = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_idle".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&idle_hibernating),
+            says(
+                "cloud environment cw-hib-demo is hibernating after being idle; restore it once it has hibernated",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        let maint_hibernating = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_maintenance".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&maint_hibernating),
+            says(
+                "cloud environment cw-hib-demo is hibernating for maintenance; restore it once maintenance finishes",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Atomic mark window (#7010): `hibernated_at` already written while `state = stopping`.
+        let atomic_mark = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            hibernated_at: Some(codewire_client::Timestamp {
+                seconds: 1_764_300_000,
+                nanos: 0,
+                ..Default::default()
+            })
+            .into(),
+            hibernate_reason: "user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&atomic_mark),
+            says(
+                "cloud environment cw-hib-demo is hibernating; restore it once it has hibernated",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Settled hibernated state (`state = stopped`, `hibernated_at` present).
+        let hibernated_user = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_user".into(),
+            hibernated_at: Some(codewire_client::Timestamp {
+                seconds: 1_764_300_000,
+                nanos: 0,
+                ..Default::default()
+            })
+            .into(),
+            hibernate_reason: "user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&hibernated_user),
+            says(
+                "cloud environment cw-hib-demo is hibernated; processes and files are saved",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        let hibernated_idle = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            hibernated_at: Some(codewire_client::Timestamp {
+                seconds: 1_764_300_000,
+                nanos: 0,
+                ..Default::default()
+            })
+            .into(),
+            hibernate_reason: "idle".into(),
+            idle_hibernate_seconds: 21_600,
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&hibernated_idle),
+            says(
+                "cloud environment cw-hib-demo is hibernated after 6 hours idle; processes and files are saved",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Hibernate that failed and completed as a plain stop (`hibernated_at = None`,
+        // `state = stopped`) still says `is stopped` rather than falsely claiming hibernated.
+        let plain_fallback = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopped.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "hibernate_user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&plain_fallback),
+            says(
+                "cloud environment cw-hib-demo is stopped",
+                Some("cw --cloud start cw-hib-demo")
+            )
+        );
+
+        // Ordinary stopping (non-hibernate) keeps existing copy and `info` next step.
+        let ordinary_stopping = codewire_client::Environment {
+            name: "cw-hib-demo".into(),
+            state: EnvironmentState::Stopping.into(),
+            desired_state: codewire_client::DesiredState::Stopped.into(),
+            stop_reason: "user".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            explain_proto(&ordinary_stopping),
+            says(
+                "cloud environment cw-hib-demo is stopping; start it once it has stopped",
+                Some("cw --cloud info cw-hib-demo")
+            )
+        );
+
+        // On an enrolled host, next step omits `--cloud`.
+        let on_host_found = Some((
+            stopping_hibernate.name.as_str(),
+            stopping_hibernate.state.as_known(),
+            detail_from_proto(&stopping_hibernate),
+            Some("h4"),
+        ));
+        let refused = typed(ClientError::new(ErrorCode::FailedPrecondition, NOT_RUNNING));
+        assert_eq!(
+            said(&explain(refused, &stopping_hibernate.name, on_host_found)),
+            says(
+                "environment cw-hib-demo is hibernating; restore it once it has hibernated",
+                Some("cw start cw-hib-demo")
             )
         );
     }
@@ -369,7 +765,8 @@ mod tests {
             said(&explain_local(
                 refused(),
                 "walk",
-                Some(EnvironmentState::Stopped)
+                Some(EnvironmentState::Stopped),
+                StateDetail::None,
             )),
             says(
                 "local environment walk is stopped",
@@ -377,7 +774,19 @@ mod tests {
             )
         );
         assert_eq!(
-            said(&explain_local(refused(), "walk", None)),
+            said(&explain_local(
+                refused(),
+                "walk",
+                Some(EnvironmentState::Stopped),
+                StateDetail::Hibernated(HibernateReason::User),
+            )),
+            says(
+                "local environment walk is hibernated; processes and files are saved",
+                Some("cw --local start walk")
+            )
+        );
+        assert_eq!(
+            said(&explain_local(refused(), "walk", None, StateDetail::None)),
             says(
                 "local environment walk isn't running",
                 Some("cw --local info walk")
@@ -389,7 +798,12 @@ mod tests {
         ));
         assert!(is_local_refusal(&client));
         // A running VM, or another refusal, keeps its own error.
-        let running = explain_local(refused(), "walk", Some(EnvironmentState::Running));
+        let running = explain_local(
+            refused(),
+            "walk",
+            Some(EnvironmentState::Running),
+            StateDetail::None,
+        );
         assert!(is_local_refusal(&running));
         assert_eq!(said(&running).1, None);
         let other = || {
@@ -398,7 +812,12 @@ mod tests {
             ))
         };
         assert!(!is_local_refusal(&other()));
-        let kept = explain_local(other(), "walk", Some(EnvironmentState::Stopped));
+        let kept = explain_local(
+            other(),
+            "walk",
+            Some(EnvironmentState::Stopped),
+            StateDetail::None,
+        );
         assert_eq!(said(&kept), said(&other()));
     }
 
@@ -424,7 +843,7 @@ mod tests {
     #[test]
     fn each_state_says_what_it_means_and_only_stopped_is_told_to_start() {
         let state = |state| {
-            state_error(VmLocation::Cloud, "walk", state, None)
+            state_error(VmLocation::Cloud, "walk", state, StateDetail::None)
                 .as_ref()
                 .map(said)
         };

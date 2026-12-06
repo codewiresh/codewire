@@ -115,7 +115,8 @@ pub(super) async fn stopped_environment_sessions(
         }
         let name = crate::progress::terminal_text(&target.name);
         let state = refusal::local_state(environment.state);
-        return refusal::state_error(crate::output::VmLocation::Local, &name, state, None);
+        let detail = refusal::detail_from_local(&environment);
+        return refusal::state_error(crate::output::VmLocation::Local, &name, state, detail);
     }
     let _ = target;
     None

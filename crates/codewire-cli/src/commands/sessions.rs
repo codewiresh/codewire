@@ -2199,7 +2199,10 @@ async fn after_failed_attach(
 ) -> anyhow::Result<()> {
     let ask = || restart::ask_environment(hosted.client, hosted.org_id, hosted.environment_id);
     if restart::failed_for_restart(&ask, &error).await {
-        eprintln!("[cw] {} is restarting; waiting for it", hosted.name);
+        crate::terminal_attach::eprint_terminal_notice(&format!(
+            "[cw] {} is restarting; waiting for it",
+            hosted.name
+        ));
         restart::wait_for_restart(&ask)
             .await
             .map_err(super::tailnet_shell::display_hosted_shell_error)?;

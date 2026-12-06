@@ -13,7 +13,8 @@
 //! The connection logic is `codewire_client::hosted_shell`, shared with the
 //! other clients (#3825); this is its terminal.
 
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use codewire_client::hosted_shell::{
@@ -27,7 +28,8 @@ use tokio::io::AsyncWriteExt as _;
 use super::platform_commands::display_client_error;
 use super::sessions::{login_shell_command, login_shell_env, via_line};
 use crate::terminal_attach::{
-    RawModeGuard, TerminalInput, WindowSizeWatch, terminal_input, terminal_size,
+    RawModeGuard, SessionScreen, TerminalInput, WindowSizeWatch, eprint_terminal_notice,
+    terminal_input, terminal_size, write_terminal_notice,
 };
 
 /// An attachment that lasted this long was a working connection, so the next
@@ -93,7 +95,7 @@ impl ReconnectPacing {
             return None;
         }
         if self.attempt == 0 {
-            eprintln!("[cw] connection lost; reconnecting to the same session");
+            eprint_terminal_notice("[cw] connection lost; reconnecting to the same session");
         }
         self.attempt += 1;
         Some(Duration::from_millis(250 * u64::from(self.attempt.min(8))))
@@ -117,8 +119,13 @@ enum PathTaken {
 
 impl PathLine {
     pub(crate) fn print(&mut self, via: &Via) {
+        let reattached = self.printed.is_some();
         if let Some(line) = self.next(via) {
-            eprintln!("{line}");
+            if reattached {
+                eprint_terminal_notice(&line);
+            } else {
+                eprintln!("{line}");
+            }
         }
     }
 
@@ -159,18 +166,18 @@ pub(crate) async fn run(
         columns,
         rows,
     };
-    hosted_shell::run(
-        client,
-        org_id,
-        environment_id,
-        launch,
-        &mut ProcessTerminal {
-            interactive,
-            path_line: PathLine::default(),
-        },
-    )
-    .await
-    .map_err(display_hosted_shell_error)
+    let mut terminal = ProcessTerminal::new(
+        interactive,
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    );
+    let result = hosted_shell::run(client, org_id, environment_id, launch, &mut terminal)
+        .await
+        .map_err(display_hosted_shell_error);
+    // Restore alternate screen and terminal modes before returning so any `✗`
+    // error rendered by the caller lands on a clean normal-screen line (#6927).
+    terminal.release_screen();
+    result
 }
 
 /// A hosted shell's failure, worded as `cw` words the server's answers.
@@ -182,10 +189,94 @@ pub(crate) fn display_hosted_shell_error(error: HostedShellError) -> anyhow::Err
 }
 
 /// This process's terminal: raw mode while attached, keys from stdin, size
-/// changes, and output to stdout; notices go to stderr.
+/// changes, and output to stdout; notices go to stderr. Tracks [`SessionScreen`]
+/// across reattachments so leaving the shell restores alternate-screen and TUI
+/// modes cleanly before diagnostics print (#6927).
 struct ProcessTerminal {
     interactive: bool,
+    stderr_is_terminal: bool,
     path_line: PathLine,
+    screen: Arc<Mutex<SessionScreen>>,
+}
+
+impl ProcessTerminal {
+    fn new(interactive: bool, stdout_is_terminal: bool, stderr_is_terminal: bool) -> Self {
+        Self {
+            interactive,
+            stderr_is_terminal,
+            path_line: PathLine::default(),
+            screen: Arc::new(Mutex::new(SessionScreen::new(stdout_is_terminal))),
+        }
+    }
+
+    fn release_screen(&mut self) {
+        self.screen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release();
+    }
+
+    #[cfg(test)]
+    fn release_screen_to(&mut self, writer: &mut impl Write) {
+        self.screen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release_to(writer);
+    }
+
+    fn emit_notice(&mut self, notice: ShellNotice, stderr: &mut impl Write) {
+        let drawn = self
+            .screen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drawn();
+        match notice {
+            ShellNotice::Attached(via) => {
+                if let Some(line) = self.path_line.next(&via) {
+                    if drawn {
+                        write_terminal_notice(stderr, &line, self.stderr_is_terminal);
+                    } else {
+                        let _ = writeln!(stderr, "{line}");
+                        let _ = stderr.flush();
+                    }
+                }
+            }
+            ShellNotice::Reconnecting => {
+                write_terminal_notice(
+                    stderr,
+                    "[cw] connection lost; reconnecting to the same shell",
+                    self.stderr_is_terminal,
+                );
+            }
+            ShellNotice::Restarting => {
+                write_terminal_notice(
+                    stderr,
+                    "[cw] the environment is restarting; waiting for it",
+                    self.stderr_is_terminal,
+                );
+            }
+            ShellNotice::Input(InputNotice::Resent(keys)) => {
+                write_terminal_notice(
+                    stderr,
+                    &format!("[cw] resent {keys} key(s) typed during the drop"),
+                    self.stderr_is_terminal,
+                );
+            }
+            ShellNotice::Input(InputNotice::Lost(keys)) => {
+                write_terminal_notice(
+                    stderr,
+                    &format!("[cw] {keys} key(s) typed during the drop were lost"),
+                    self.stderr_is_terminal,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTerminal {
+    fn drop(&mut self) {
+        self.release_screen();
+    }
 }
 
 impl ShellTerminal for ProcessTerminal {
@@ -202,26 +293,16 @@ impl ShellTerminal for ProcessTerminal {
         Ok(AttachedTerminal {
             keys: ProcessKeys { _raw: raw, stdin },
             sizes,
-            output: ProcessOutput(tokio::io::stdout()),
+            output: ProcessOutput {
+                stdout: tokio::io::stdout(),
+                screen: Arc::clone(&self.screen),
+            },
         })
     }
 
     fn notice(&mut self, notice: ShellNotice) {
-        match notice {
-            ShellNotice::Attached(via) => self.path_line.print(&via),
-            ShellNotice::Reconnecting => {
-                eprintln!("[cw] connection lost; reconnecting to the same shell");
-            }
-            ShellNotice::Restarting => {
-                eprintln!("[cw] the environment is restarting; waiting for it");
-            }
-            ShellNotice::Input(InputNotice::Resent(keys)) => {
-                eprintln!("[cw] resent {keys} key(s) typed during the drop");
-            }
-            ShellNotice::Input(InputNotice::Lost(keys)) => {
-                eprintln!("[cw] {keys} key(s) typed during the drop were lost");
-            }
-        }
+        let mut stderr = std::io::stderr();
+        self.emit_notice(notice, &mut stderr);
     }
 }
 
@@ -251,12 +332,19 @@ impl TerminalSizes for WindowSizeWatch {
     }
 }
 
-struct ProcessOutput(tokio::io::Stdout);
+struct ProcessOutput {
+    stdout: tokio::io::Stdout,
+    screen: Arc<Mutex<SessionScreen>>,
+}
 
 impl TerminalOutput for ProcessOutput {
     async fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
-        self.0.write_all(data).await?;
-        self.0.flush().await
+        self.screen
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe(data);
+        self.stdout.write_all(data).await?;
+        self.stdout.flush().await
     }
 }
 
@@ -373,5 +461,109 @@ mod tests {
         idle.attached_at = Some(Instant::now() - RECONNECT_STAYED_UP);
         assert!(idle.lost(42).is_some());
         assert!(idle.dropped_at.is_some_and(|at| at > long_ago));
+    }
+
+    /// Regression for #6927: disconnecting from a guest `tmux` alternate-screen
+    /// session must clear and reset the line before `[cw]` reconnect notices
+    /// and leave the alternate screen before `✗` diagnostics are rendered.
+    #[test]
+    fn disconnect_from_alternate_screen_clears_reconnect_line_and_restores_before_error() {
+        use codewire_client::tailnet_session::TailnetPathReport;
+
+        let mut terminal = ProcessTerminal::new(true, true, true);
+        let mut stderr = Vec::new();
+
+        // Initial path line lands cleanly before any guest output is drawn.
+        terminal.emit_notice(
+            ShellNotice::Attached(Via::Tailnet(Some(TailnetPathReport {
+                path: TailnetPath::DirectUdp,
+                reason: None,
+            }))),
+            &mut stderr,
+        );
+        assert_eq!(
+            String::from_utf8(stderr.clone()).unwrap(),
+            "  via direct UDP\n"
+        );
+        stderr.clear();
+
+        // Guest tmux enters alternate screen and draws a status bar line.
+        terminal.screen.lock().unwrap().observe(
+            b"\x1b[?1049h\x1b[1;23r\x1b[24;1H\x1b[30;42m[0] 0:bash* \"codewire\" 20:11 01-Dec-26",
+        );
+        assert!(terminal.screen.lock().unwrap().alternate());
+
+        // Reconnect notice clears and resets the current line so it never
+        // truncates or collides with the tmux status bar, while keeping the
+        // alternate screen active in case the network reconnects.
+        terminal.emit_notice(ShellNotice::Reconnecting, &mut stderr);
+        assert_eq!(
+            String::from_utf8(stderr.clone()).unwrap(),
+            "\r\n\x1b[0m\x1b[?7h\x1b[2K[cw] connection lost; reconnecting to the same shell\r\n"
+        );
+        assert!(
+            terminal.screen.lock().unwrap().alternate(),
+            "transient reconnect keeps the alternate screen until the shell exits"
+        );
+        stderr.clear();
+
+        // Path change after output was drawn also clears the line cleanly.
+        terminal.emit_notice(
+            ShellNotice::Attached(Via::Api {
+                tailnet_unavailable: "timed out".into(),
+            }),
+            &mut stderr,
+        );
+        let api_notice = String::from_utf8(stderr.clone()).unwrap();
+        assert!(
+            api_notice.starts_with("\r\n\x1b[0m\x1b[?7h\x1b[2K  via "),
+            "{api_notice:?}"
+        );
+        assert!(api_notice.ends_with("\r\n"), "{api_notice:?}");
+        stderr.clear();
+
+        // Input and restart notices reset/clear the line cleanly too.
+        terminal.emit_notice(ShellNotice::Restarting, &mut stderr);
+        terminal.emit_notice(ShellNotice::Input(InputNotice::Resent(3)), &mut stderr);
+        terminal.emit_notice(ShellNotice::Input(InputNotice::Lost(2)), &mut stderr);
+        let notices = String::from_utf8(stderr).unwrap();
+        assert_eq!(
+            notices,
+            "\r\n\x1b[0m\x1b[?7h\x1b[2K[cw] the environment is restarting; waiting for it\r\n\
+             \r\n\x1b[0m\x1b[?7h\x1b[2K[cw] resent 3 key(s) typed during the drop\r\n\
+             \r\n\x1b[0m\x1b[?7h\x1b[2K[cw] 2 key(s) typed during the drop were lost\r\n"
+        );
+
+        // Exiting on hibernate releases the alternate screen and resets modes
+        // before the caller renders the `✗` error report.
+        let mut stdout = Vec::new();
+        terminal.release_screen_to(&mut stdout);
+        assert!(
+            stdout.starts_with(b"\x1b[?1049l"),
+            "must exit alternate screen before error output: {stdout:?}"
+        );
+        assert!(stdout.ends_with(b"\x1b[J\r\n"), "{stdout:?}");
+
+        // Release is idempotent (subsequent Drop writes nothing).
+        let mut second = Vec::new();
+        terminal.release_screen_to(&mut second);
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn non_terminal_stderr_notices_emit_no_ansi_escapes() {
+        let mut terminal = ProcessTerminal::new(false, false, false);
+        terminal.screen.lock().unwrap().observe(b"\x1b[?1049hframe");
+
+        let mut stderr = Vec::new();
+        terminal.emit_notice(ShellNotice::Reconnecting, &mut stderr);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "[cw] connection lost; reconnecting to the same shell\n"
+        );
+
+        let mut stdout = Vec::new();
+        terminal.release_screen_to(&mut stdout);
+        assert!(stdout.is_empty(), "non-tty stdout emits no screen reset");
     }
 }
