@@ -75,6 +75,24 @@ pub(in crate::routes) struct OAuthCallbackQuery {
     state: String,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    org: String,
+}
+
+fn resolve_selected_org(headers: &HeaderMap, query_org: &str) -> String {
+    if !query_org.is_empty() {
+        query_org.to_owned()
+    } else {
+        read_cookie(headers, "codewire_current_org").unwrap_or_default()
+    }
+}
+
+fn assistant_channels_permitted(view: &crate::view::DashboardView, selected_slug: &str) -> bool {
+    if !selected_slug.is_empty() {
+        view.selected_organization_assistant_channels
+    } else {
+        view.organizations.iter().any(|org| org.assistant_channels)
+    }
 }
 
 async fn require_assistant_channels_enabled(
@@ -83,7 +101,8 @@ async fn require_assistant_channels_enabled(
     query: &QueryParameters,
 ) -> Option<Response> {
     let continuation = super::page_path(query);
-    let view = match personal_settings_shell_view(state, headers, &query.org).await {
+    let selected_slug = resolve_selected_org(headers, &query.org);
+    let view = match personal_settings_shell_view(state, headers, &selected_slug).await {
         Ok(view) => view,
         Err(WebError::Unauthorized) => return Some(login_redirect(&continuation, headers)),
         Err(WebError::TwoFactorRequired) => {
@@ -91,7 +110,7 @@ async fn require_assistant_channels_enabled(
         }
         Err(error) => return Some(error_page(error)),
     };
-    if !view.selected_organization_assistant_channels {
+    if !assistant_channels_permitted(&view, &selected_slug) {
         return Some(
             (
                 StatusCode::FORBIDDEN,
@@ -285,7 +304,10 @@ pub(in crate::routes) async fn gmail_callback_action(
     headers: HeaderMap,
     Query(cb): Query<OAuthCallbackQuery>,
 ) -> Response {
-    let query = QueryParameters::default();
+    let query = QueryParameters {
+        org: cb.org,
+        ..Default::default()
+    };
     if let Some(mut response) = require_assistant_channels_enabled(&state, &headers, &query).await {
         apply_oauth_security_headers(&mut response);
         return response;
@@ -371,7 +393,10 @@ pub(in crate::routes) async fn slack_callback_action(
     headers: HeaderMap,
     Query(cb): Query<OAuthCallbackQuery>,
 ) -> Response {
-    let query = QueryParameters::default();
+    let query = QueryParameters {
+        org: cb.org,
+        ..Default::default()
+    };
     if let Some(mut response) = require_assistant_channels_enabled(&state, &headers, &query).await {
         apply_oauth_security_headers(&mut response);
         return response;
@@ -452,7 +477,10 @@ pub(in crate::routes) async fn notion_callback_action(
     headers: HeaderMap,
     Query(cb): Query<OAuthCallbackQuery>,
 ) -> Response {
-    let query = QueryParameters::default();
+    let query = QueryParameters {
+        org: cb.org,
+        ..Default::default()
+    };
     if let Some(mut response) = require_assistant_channels_enabled(&state, &headers, &query).await {
         apply_oauth_security_headers(&mut response);
         return response;
@@ -707,5 +735,54 @@ mod tests {
             super::super::feedback::approved_message("notion-connected"),
             "Notion connected."
         );
+    }
+
+    #[test]
+    fn oauth_callback_preserves_org_from_query_or_cookie() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("codewire_current_org=noel"),
+        );
+        assert_eq!(super::resolve_selected_org(&headers, "acme"), "acme");
+        assert_eq!(super::resolve_selected_org(&headers, ""), "noel");
+        assert_eq!(super::resolve_selected_org(&HeaderMap::new(), ""), "");
+
+        let enabled_view = crate::view::DashboardView {
+            selected_organization_assistant_channels: true,
+            ..Default::default()
+        };
+        assert!(super::assistant_channels_permitted(&enabled_view, "noel"));
+
+        let disabled_selected = crate::view::DashboardView {
+            selected_organization_assistant_channels: false,
+            organizations: vec![crate::view::OrganizationRow {
+                id: "org-1".into(),
+                name: "Noel".into(),
+                slug: "noel".into(),
+                role: "Owner",
+                can_admin: true,
+                billing_plan: "pro".into(),
+                url: "/noel/".into(),
+                joined: String::new(),
+                only_owner: false,
+                agent_chat: false,
+                automations: false,
+                gvisor_environments: false,
+                cloud_activation_pending: false,
+                assistant_channels: true,
+                tailscale: false,
+            }],
+            ..Default::default()
+        };
+        // Explicit org with flag off stays refused.
+        assert!(!super::assistant_channels_permitted(
+            &disabled_selected,
+            "other"
+        ));
+        // No org selected falls back to checking the caller's organizations.
+        assert!(super::assistant_channels_permitted(&disabled_selected, ""));
     }
 }
