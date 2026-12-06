@@ -20,7 +20,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 use tonic::Status;
 
+use crate::auth_rotation::DaemonAuth;
 use crate::credential_bridge::CredentialBridge;
+use crate::hibernate::{Hibernate, PendingRestore};
 
 /// How long after answering the daemon waits before it asks for the pause,
 /// so the answer reaches the worker before the workload freezes.
@@ -59,6 +61,12 @@ pub trait SuspendPlatform: Send + Sync + 'static {
     /// Asks the Pod's runtime to pause the VM: `true` for `ok`, `false` for
     /// `no`.
     fn ask_pause(&self) -> Pending<'_, io::Result<bool>>;
+    /// Asks the Pod's runtime to pause the VM and capture a live Cloud
+    /// Hypervisor `vm.snapshot` while paused (#7242). Defaults to plain
+    /// [`Self::ask_pause`] when unsupported.
+    fn ask_snapshot_pause(&self) -> Pending<'_, io::Result<bool>> {
+        self.ask_pause()
+    }
     /// Tells orchestration the Sandbox is running again.
     fn report_wake(&self) -> Pending<'_, ()>;
 }
@@ -165,7 +173,52 @@ impl Suspend {
     /// under way. Refused outright when this daemon is outside the workload
     /// the runtime freezes, since only a frozen daemon dials nothing between
     /// the resume and the delivery of the tokens renewed meanwhile.
+    #[cfg(test)]
     pub(crate) async fn begin(&self, bridge: &CredentialBridge) -> Result<bool, Status> {
+        self.begin_inner(bridge, None, false).await
+    }
+
+    /// RPC entrypoint for `DaemonService/Suspend`: optionally requests a live
+    /// Cloud Hypervisor `vm.snapshot` while paused (`capture_memory`), and
+    /// hands off straight into `hibernate.rebind_from_snapshot_restore` if the
+    /// VM wakes inside a newly restored snapshot fork Pod (#7242).
+    pub(crate) async fn begin_from_rpc(
+        &self,
+        auth: &DaemonAuth,
+        bridge: &CredentialBridge,
+        hibernate: Option<Arc<Hibernate>>,
+        capture_memory: bool,
+    ) -> Result<bool, Status> {
+        let restore = hibernate.map(|hibernate| SnapshotRestoreContext {
+            hibernate,
+            auth: auth.clone(),
+        });
+        self.begin_inner(bridge, restore, capture_memory).await
+    }
+}
+
+/// Handles `DaemonService/Suspend` with optional live snapshot checkpoint
+/// capture and post-restore fork re-bind handoff (#7242).
+pub(crate) async fn rpc(
+    suspend: Option<&Suspend>,
+    auth: &DaemonAuth,
+    bridge: &CredentialBridge,
+    hibernate: &Option<Arc<Hibernate>>,
+    capture_memory: bool,
+) -> Result<bool, Status> {
+    let suspend = suspend.ok_or_else(|| Status::unimplemented("this daemon can't suspend"))?;
+    suspend
+        .begin_from_rpc(auth, bridge, hibernate.clone(), capture_memory)
+        .await
+}
+
+impl Suspend {
+    async fn begin_inner(
+        &self,
+        bridge: &CredentialBridge,
+        restore: Option<SnapshotRestoreContext>,
+        capture_memory: bool,
+    ) -> Result<bool, Status> {
         if !in_frozen_workload(&self.own_cgroups) {
             return Err(Status::failed_precondition(
                 "this daemon is not in the workload a pause freezes",
@@ -181,26 +234,47 @@ impl Suspend {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&signal));
         self.platform.hold();
         bridge.hold().await;
-        tokio::spawn(run(
-            Arc::clone(&self.platform),
-            bridge.clone(),
-            Arc::clone(&self.suspending),
-            Arc::clone(&self.active_wake),
+        tokio::spawn(run(SuspendRun {
+            platform: Arc::clone(&self.platform),
+            bridge: bridge.clone(),
+            suspending: Arc::clone(&self.suspending),
+            active_wake: Arc::clone(&self.active_wake),
             signal,
-            self.wall_clock,
-        ));
+            wall_clock: self.wall_clock,
+            restore,
+            capture_memory,
+        }));
         Ok(true)
     }
 }
 
-async fn run(
+struct SnapshotRestoreContext {
+    hibernate: Arc<Hibernate>,
+    auth: DaemonAuth,
+}
+
+struct SuspendRun {
     platform: Arc<dyn SuspendPlatform>,
     bridge: CredentialBridge,
     suspending: Arc<AtomicBool>,
     active_wake: Arc<Mutex<Option<Arc<WakeSignal>>>>,
     signal: Arc<WakeSignal>,
     wall_clock: fn() -> SystemTime,
-) {
+    restore: Option<SnapshotRestoreContext>,
+    capture_memory: bool,
+}
+
+async fn run(ctx: SuspendRun) {
+    let SuspendRun {
+        platform,
+        bridge,
+        suspending,
+        active_wake,
+        signal,
+        wall_clock,
+        restore,
+        capture_memory,
+    } = ctx;
     let cancelled_before_pause = tokio::select! {
         () = tokio::time::sleep(ANSWER_LEAD) => signal.is_woken(),
         () = signal.notified() => true,
@@ -213,25 +287,52 @@ async fn run(
         // runs again, so the time before the pause is read before asking: read
         // after the answer, it already follows the resume and shows no gap.
         let before = wall_clock();
-        let paused = match platform.ask_pause().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(error = %error, "the suspend request to the runtime failed");
-                false
-            }
-        };
-        if paused {
-            wait_for_wake(wall_clock, before, &signal).await;
+        let paused = request_pause(&*platform, restore.as_ref(), capture_memory).await;
+        if paused
+            && matches!(
+                check_pending_restore(restore.as_ref()),
+                Ok(PendingRestore::None)
+            )
+        {
+            wait_for_wake(wall_clock, before, &signal, restore.as_ref()).await;
         }
         paused
     };
-    platform.release();
-    bridge.release().await;
-    // Orchestration marked `suspended_at` as soon as `Suspend` returned
-    // `accepted`, so a suspend cancelled during `ANSWER_LEAD` must still
-    // report the wake to clear that mark promptly.
-    if paused || cancelled_before_pause {
-        platform.report_wake().await;
+    match check_pending_restore(restore.as_ref()) {
+        Ok(PendingRestore::Pending) => {
+            if let Some(restore) = restore {
+                // Guest PID 1 wrote newer restore settings before thawing `/workload`:
+                // this VM woke inside a newly restored snapshot fork Pod. Keep
+                // PlatformQuiet and CredentialBridge held, skip `report_wake`, and run
+                // the full post-restore re-bind sequence immediately (#7242).
+                restore
+                    .hibernate
+                    .rebind_from_snapshot_restore(&restore.auth, &bridge)
+                    .await;
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                "could not inspect restore settings after suspend wake; failing closed"
+            );
+            if let Some(restore) = restore {
+                restore
+                    .hibernate
+                    .fail_closed_restore_check(&restore.auth, &bridge)
+                    .await;
+            }
+        }
+        Ok(PendingRestore::None) => {
+            platform.release();
+            bridge.release().await;
+            // Orchestration marked `suspended_at` as soon as `Suspend` returned
+            // `accepted`, so a suspend cancelled during `ANSWER_LEAD` must still
+            // report the wake to clear that mark promptly.
+            if paused || cancelled_before_pause {
+                platform.report_wake().await;
+            }
+        }
     }
     *active_wake
         .lock()
@@ -239,10 +340,68 @@ async fn run(
     suspending.store(false, Ordering::SeqCst);
 }
 
+fn check_pending_restore(
+    restore: Option<&SnapshotRestoreContext>,
+) -> Result<PendingRestore, String> {
+    match restore {
+        Some(ctx) => ctx.hibernate.check_pending_restore(),
+        None => Ok(PendingRestore::None),
+    }
+}
+
+fn restore_pending_or_errored(restore: Option<&SnapshotRestoreContext>) -> bool {
+    !matches!(check_pending_restore(restore), Ok(PendingRestore::None))
+}
+
+async fn request_pause(
+    platform: &dyn SuspendPlatform,
+    restore: Option<&SnapshotRestoreContext>,
+    capture_memory: bool,
+) -> bool {
+    if capture_memory {
+        match platform.ask_snapshot_pause().await {
+            Ok(true) => return true,
+            Ok(false) => {
+                if restore_pending_or_errored(restore) {
+                    return false;
+                }
+                tracing::info!(
+                    "runtime declined live snapshot pause; falling back to plain suspend"
+                );
+            }
+            Err(error) => {
+                if restore_pending_or_errored(restore) {
+                    return false;
+                }
+                tracing::warn!(
+                    error = %error,
+                    "live snapshot pause request failed; falling back to plain suspend"
+                );
+            }
+        }
+    }
+    match platform.ask_pause().await {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            tracing::warn!(error = %error, "the suspend request to the runtime failed");
+            false
+        }
+    }
+}
+
 /// Returns at the first tick after a wall-clock gap since `last`, as soon as
-/// authenticated daemon traffic arrives via `signal`, or after [`QUIET_TICKS`]
-/// ticks without either.
-async fn wait_for_wake(wall_clock: fn() -> SystemTime, mut last: SystemTime, signal: &WakeSignal) {
+/// authenticated daemon traffic arrives via `signal`, as soon as guest PID 1
+/// signals a post-restore wake (or restore settings fail to read), or after
+/// [`QUIET_TICKS`] ticks without any.
+async fn wait_for_wake(
+    wall_clock: fn() -> SystemTime,
+    mut last: SystemTime,
+    signal: &WakeSignal,
+    restore: Option<&SnapshotRestoreContext>,
+) {
+    if restore_pending_or_errored(restore) {
+        return;
+    }
     if signal.is_woken() {
         tracing::info!("the VM resumed (daemon activity)");
         return;
@@ -257,6 +416,9 @@ async fn wait_for_wake(wall_clock: fn() -> SystemTime, mut last: SystemTime, sig
                 tracing::info!("the VM resumed (daemon activity)");
                 return;
             }
+        }
+        if restore_pending_or_errored(restore) {
+            return;
         }
         let now = wall_clock();
         let gap = now.duration_since(last).unwrap_or_default();

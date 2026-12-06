@@ -30,9 +30,9 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | ID | What | Dev | Production |
 | --- | --- | --- | --- |
 | `snap-capture` | a snapshot of a stopped cloud sandbox, and its refusals | observed 2026-11-13 with `v0.4.17` (#4370); the zero-credit refusal observed 2026-11-13 (#4379) | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); the refusals not yet observed |
-| `snap-capture-live` | a live disk snapshot of a running `standard` cloud sandbox (active and VM-paused) (#7116) | not yet observed | not yet observed |
+| `snap-capture-live` | a live disk snapshot (with Cloud Hypervisor memory checkpoint on intercepted active `standard` sandboxes) of a running `standard` cloud sandbox (#7116, #7242) | not yet observed | not yet observed |
 | `snap-manage` | `cw --cloud snapshot ls`, `inspect` and `rm` | observed 2026-11-13 with `v0.4.17` (#4370); a second `rm` refused (#4717) not yet observed | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
-| `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
+| `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` (including live Cloud Hypervisor `--restore` and cold-boot fallback on `standard`, #7242) | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked; live CH `--restore` and fallback (#7242) not yet observed | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); live CH `--restore` (#7242) not yet observed |
 | `snap-fork-node-down` | a fork while the snapshot's node is unavailable | not yet observed (#4371) | not yet observed |
 | `snap-local` | `cw snapshot create`, `ls`, `inspect` and `rm` on a local VM (Linux or a Mac) | does not apply; a local VM observed on a pre-merge build (#3525) and on a Mac with the v0.4.22 candidate; `create` and `rm` with v0.4.22 on Linux and on a Mac | does not apply |
 | `snap-local-fork` | `cw create --local --snapshot`, one fork and `--count N` | does not apply; a local VM observed on a pre-merge build (#3525); one fork on a Mac with the v0.4.22 candidate; with v0.4.22, one fork on Linux and `--count 2` on Linux and on a Mac | does not apply |
@@ -154,30 +154,51 @@ Issues: #4370 (hosted snapshots on Production; forks landed in #3754), #4379
 
 ## `snap-capture-live`: a live disk snapshot of a running `standard` cloud sandbox
 
-Issue: #7116.
+Issues: #7116, #7242.
 
 - **Entry points:** `cw --cloud snapshot create ENV [--name NAME]` and
   `SnapshotService/CreateSnapshot` on a running non-confidential `standard`
   Sandbox (active or already VM-paused).
 - **States to exercise:**
   - an active running `standard` sandbox: guest writes are quiesced (workload
-    frozen, guest filesystems flushed via `syncfs`, vCPUs paused), the raw CSI
-    `VolumeSnapshot` is taken, and the VM resumes immediately afterwards without
-    stopping the sandbox or killing in-guest processes; `suspended_at` remains
-    unset; delivered sign-ins are stripped in the isolated `--standard-vm`
-    clearing Pod before the snapshot turns `ready`;
+    frozen, guest filesystems flushed via `syncfs`, vCPUs paused); on an
+    intercepted source where no real provider tokens ever entered the VM
+    (#4002), `pod-runtime` also captures a sealed Cloud Hypervisor `vm.snapshot`
+    into `/state/runtime/vms/<vm>/checkpoints/snapshot` with sibling
+    `/state/runtime/snapshot-checkpoint/{record.json,generation}` and emits a
+    host-observed `vm-snapshot-record {"event":"captured",...}` line; the raw
+    CSI `VolumeSnapshot` is taken, and the VM resumes immediately afterwards
+    without stopping the sandbox or killing in-guest processes (deleting the
+    temporary checkpoint files from the source PVC on wake so thin-LVM blocks
+    are reclaimed); `suspended_at` remains unset;
+  - clearing on an intercepted live checkpoint (`--standard-vm-live-checkpoint`):
+    verifies `state.raw` symlink-safety without mutating ext4/jbd2 (keeping
+    memory and disk consistent), strips any hibernate artifacts, and verifies
+    checkpoint SHA-256 digests and size before the snapshot turns `ready`;
+  - clearing on a stopped, already-paused, non-intercepted, or capture-fallback
+    `standard` snapshot (`--standard-vm`): runs the full offline `e2fsck`,
+    delivered-login and environment-tree scrub, free-block hole punch, and
+    strips all checkpoint/hibernate directories;
   - an already VM-paused (`suspended_at` set) `standard` sandbox: host-observed
     pause state is verified, the raw snapshot is captured without waking the
     VM, and `suspended_at` remains set;
   - a raw capture failure or timeout on an active running `standard` sandbox:
-    the VM is always resumed/thawed in the guaranteed cleanup path so the source
-    sandbox is never left stuck;
+    the VM is always resumed/thawed in the guaranteed cleanup path (cleaning up
+    temporary checkpoint files on wake) so the source sandbox is never left
+    stuck;
   - a running non-`standard` sandbox: refused with `invalid_state`
     ("environment must be stopped to snapshot it");
   - a confidential sandbox: refused with `snapshots_unavailable`;
   - a fork created from the live snapshot (`cw --cloud create --snapshot`):
-    boots cleanly with files written before capture intact and no leaked
-    credentials.
+    restores live VM memory and disks via Cloud Hypervisor `--restore` when the
+    shape, `pod-runtime` digest, VMM sha256, and image disk match — reseeding
+    guest RNG, stepping guest clock, wiping old daemon credential and SSH host
+    keys before thaw, binding as the fork's own `environment_id` and Pod UID,
+    rotating SSH host key, tailnet keys, and credential bridge epoch, clearing
+    Codewire placeholder logins on environment change, keeping `7777`/`2222`
+    closed until `rebind-ok`, and deleting the memory file from the fork's PVC
+    after re-bind — or cleanly falls back to cold boot from `state.raw` on any
+    mismatch (not yet observed).
 - **Driving it:**
 
   ```sh
@@ -274,7 +295,15 @@ Issue: #7116.
   - zero credit: a fork is a create, so the create's credit refusal applies
     (#4379);
   - one create in a `--count` series fails: `cw` names the forks it already
-    made ("Already created: …").
+    made ("Already created: …");
+  - a fork of a live `standard` snapshot with a compatible Cloud Hypervisor
+    checkpoint (#7242): restores live memory + disks via `--restore` and
+    `rebind_after_restore` with fresh RNG, SSH host key, tailnet keys,
+    credential bridge epoch, and `environment_id`, deleting the memory file on
+    completion (including `--count N` multi-fork fanout, each fork consuming
+    its own cloned PVC's one-shot generation guard); on any shape, VMM,
+    runtime-digest, or image-disk mismatch, deletes the checkpoint and falls
+    back cleanly to cold boot from `state.raw` (not yet observed).
 - **Driving it:**
 
   ```sh

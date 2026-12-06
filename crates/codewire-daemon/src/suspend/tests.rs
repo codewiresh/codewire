@@ -301,7 +301,9 @@ const TOKEN: &str = "suspend-test-daemon-token";
 fn suspend_request(
     token: Option<&str>,
 ) -> tonic::Request<codewire_daemon_proto::daemon::v1::SuspendRequest> {
-    let mut request = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {});
+    let mut request = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: false,
+    });
     if let Some(token) = token {
         request.metadata_mut().insert(
             codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
@@ -473,4 +475,431 @@ async fn authenticated_get_health_wakes_in_flight_suspend_while_unauthenticated_
             .unwrap();
         run_for(Duration::from_millis(10)).await;
     }
+}
+
+struct SnapshotFakeSuspend {
+    calls: Mutex<Vec<&'static str>>,
+    snapshot_answer: Answer,
+    fallback_answer: Answer,
+    trigger_restore_on_pause: Option<Arc<AtomicBool>>,
+}
+
+impl SnapshotFakeSuspend {
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SuspendPlatform for SnapshotFakeSuspend {
+    fn hold(&self) {
+        self.calls.lock().unwrap().push("hold");
+    }
+
+    fn release(&self) {
+        self.calls.lock().unwrap().push("release");
+    }
+
+    fn ask_pause(&self) -> Pending<'_, io::Result<bool>> {
+        self.calls.lock().unwrap().push("ask-pause");
+        let answer = self.fallback_answer;
+        Box::pin(async move {
+            match answer {
+                Answer::Ok | Answer::OkPausedAtOnce => Ok(true),
+                Answer::No => Ok(false),
+                Answer::Fails => Err(io::Error::other("plain suspend failed")),
+            }
+        })
+    }
+
+    fn ask_snapshot_pause(&self) -> Pending<'_, io::Result<bool>> {
+        self.calls.lock().unwrap().push("ask-snapshot");
+        let answer = self.snapshot_answer;
+        let trigger = self.trigger_restore_on_pause.clone();
+        Box::pin(async move {
+            if let Some(flag) = trigger {
+                // Simulate guest PID 1 writing newer RestoreSettings before
+                // thawing `/workload` inside a restored snapshot fork Pod.
+                flag.store(true, Ordering::SeqCst);
+            }
+            match answer {
+                Answer::Ok | Answer::OkPausedAtOnce => Ok(true),
+                Answer::No => Ok(false),
+                Answer::Fails => Err(io::Error::other("snapshot pause unsupported")),
+            }
+        })
+    }
+
+    fn report_wake(&self) -> Pending<'_, ()> {
+        self.calls.lock().unwrap().push("report-wake");
+        Box::pin(async {})
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FakeRestoreCheck {
+    None,
+    Pending,
+    Error(&'static str),
+}
+
+struct SnapshotFakeHibernate {
+    restore_check: Arc<Mutex<FakeRestoreCheck>>,
+    calls: Mutex<Vec<&'static str>>,
+    rebind_result: Result<(String, uuid::Uuid), &'static str>,
+}
+
+impl crate::hibernate::HibernatePlatform for SnapshotFakeHibernate {
+    fn hold_for_hibernate(&self) {
+        self.calls.lock().unwrap().push("hib-hold");
+    }
+
+    fn release_on_refusal(&self) {
+        self.calls.lock().unwrap().push("hib-release-refusal");
+    }
+
+    fn ask_hibernate(&self) -> crate::hibernate::Pending<'_, io::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn wait_for_restore_and_rebind(
+        &self,
+    ) -> crate::hibernate::Pending<'_, Result<crate::hibernate::ReboundIdentity, String>> {
+        self.calls.lock().unwrap().push("rebind");
+        let result = self.rebind_result.clone();
+        Box::pin(async move {
+            let (new_token, env_id) = result.map_err(str::to_owned)?;
+            let token = crate::DaemonAuthToken::new(&new_token).unwrap();
+            Ok(crate::hibernate::ReboundIdentity {
+                daemon_credential: token,
+                environment_id: env_id,
+                operation_generation: 1,
+            })
+        })
+    }
+
+    fn on_rebind_serving(&self) -> crate::hibernate::Pending<'_, ()> {
+        self.calls.lock().unwrap().push("rebind-ok");
+        Box::pin(async {})
+    }
+
+    fn check_pending_restore(&self) -> Result<crate::hibernate::PendingRestore, String> {
+        match *self.restore_check.lock().unwrap() {
+            FakeRestoreCheck::None => Ok(crate::hibernate::PendingRestore::None),
+            FakeRestoreCheck::Pending => Ok(crate::hibernate::PendingRestore::Pending),
+            FakeRestoreCheck::Error(msg) => Err(msg.to_owned()),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_memory_suspend_triggers_fork_rebind_and_rotates_daemon_credential_without_report_wake()
+ {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let restore_check = Arc::new(Mutex::new(FakeRestoreCheck::None));
+    let pending_restore = Arc::new(AtomicBool::new(false));
+    let suspend_platform = Arc::new(SnapshotFakeSuspend {
+        calls: Mutex::new(Vec::new()),
+        snapshot_answer: Answer::Ok,
+        fallback_answer: Answer::Ok,
+        trigger_restore_on_pause: Some(Arc::clone(&pending_restore)),
+    });
+    let fork_env_id = uuid::Uuid::new_v4();
+    let fork_token = "fork-rebound-daemon-token";
+    let hibernate_platform = Arc::new(SnapshotFakeHibernate {
+        restore_check: Arc::clone(&restore_check),
+        calls: Mutex::new(Vec::new()),
+        rebind_result: Ok((fork_token.to_owned(), fork_env_id)),
+    });
+    // Use a wrapper that maps the legacy AtomicBool trigger onto FakeRestoreCheck::Pending.
+    struct TriggeringHibernate {
+        flag: Arc<AtomicBool>,
+        inner: Arc<SnapshotFakeHibernate>,
+    }
+    impl crate::hibernate::HibernatePlatform for TriggeringHibernate {
+        fn hold_for_hibernate(&self) {
+            self.inner.hold_for_hibernate();
+        }
+        fn release_on_refusal(&self) {
+            self.inner.release_on_refusal();
+        }
+        fn ask_hibernate(&self) -> crate::hibernate::Pending<'_, io::Result<bool>> {
+            self.inner.ask_hibernate()
+        }
+        fn wait_for_restore_and_rebind(
+            &self,
+        ) -> crate::hibernate::Pending<'_, Result<crate::hibernate::ReboundIdentity, String>>
+        {
+            self.inner.wait_for_restore_and_rebind()
+        }
+        fn on_rebind_serving(&self) -> crate::hibernate::Pending<'_, ()> {
+            self.inner.on_rebind_serving()
+        }
+        fn check_pending_restore(&self) -> Result<crate::hibernate::PendingRestore, String> {
+            if self.flag.load(Ordering::SeqCst) {
+                Ok(crate::hibernate::PendingRestore::Pending)
+            } else {
+                self.inner.check_pending_restore()
+            }
+        }
+    }
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path())
+        .with_suspend_for_test(
+            Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+                .with_own_cgroups(cgroups.path()),
+        )
+        .with_hibernate_for_test(
+            crate::hibernate::Hibernate::new(Arc::new(TriggeringHibernate {
+                flag: pending_restore,
+                inner: Arc::clone(&hibernate_platform),
+            }))
+            .with_own_cgroups(cgroups.path()),
+        );
+
+    let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: true,
+    });
+    req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+    run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+
+    // Must NOT release source's platform quiet or call source's report_wake!
+    assert_eq!(suspend_platform.calls(), ["hold", "ask-snapshot"]);
+    assert_eq!(
+        hibernate_platform.calls.lock().unwrap().as_slice(),
+        ["hib-hold", "rebind", "rebind-ok"]
+    );
+    // Source Pod's credential is rejected; fork Pod's credential is accepted.
+    assert_eq!(
+        daemon
+            .get_health(health_request(Some(TOKEN)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    daemon
+        .get_health(health_request(Some(fork_token)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn suspend_wake_fails_closed_on_restore_check_error() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let suspend_platform = Arc::new(SnapshotFakeSuspend {
+        calls: Mutex::new(Vec::new()),
+        snapshot_answer: Answer::Ok,
+        fallback_answer: Answer::Ok,
+        trigger_restore_on_pause: None,
+    });
+    let hibernate_platform = Arc::new(SnapshotFakeHibernate {
+        restore_check: Arc::new(Mutex::new(FakeRestoreCheck::Error(
+            "parse restore settings file: invalid JSON",
+        ))),
+        calls: Mutex::new(Vec::new()),
+        rebind_result: Ok(("unused-token".to_owned(), uuid::Uuid::new_v4())),
+    });
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path())
+        .with_suspend_for_test(
+            Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+                .with_own_cgroups(cgroups.path()),
+        )
+        .with_hibernate_for_test(
+            crate::hibernate::Hibernate::new(
+                Arc::clone(&hibernate_platform) as Arc<dyn crate::hibernate::HibernatePlatform>
+            )
+            .with_own_cgroups(cgroups.path()),
+        );
+
+    let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: true,
+    });
+    req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+    run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+
+    // Must fail closed: never release PlatformQuiet, never call report_wake,
+    // hold hibernate, and wipe the source daemon credential.
+    assert_eq!(suspend_platform.calls(), ["hold", "ask-snapshot"]);
+    assert_eq!(
+        hibernate_platform.calls.lock().unwrap().as_slice(),
+        ["hib-hold"]
+    );
+    // While closed after begin_hosted_rebind, the daemon refuses all RPCs with Unavailable.
+    assert_eq!(
+        daemon
+            .get_health(health_request(Some(TOKEN)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn suspend_wake_leaves_daemon_closed_when_snapshot_rebind_fails() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let suspend_platform = Arc::new(SnapshotFakeSuspend {
+        calls: Mutex::new(Vec::new()),
+        snapshot_answer: Answer::Ok,
+        fallback_answer: Answer::Ok,
+        trigger_restore_on_pause: None,
+    });
+    let hibernate_platform = Arc::new(SnapshotFakeHibernate {
+        restore_check: Arc::new(Mutex::new(FakeRestoreCheck::Pending)),
+        calls: Mutex::new(Vec::new()),
+        rebind_result: Err("bind workspace refused"),
+    });
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path())
+        .with_suspend_for_test(
+            Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+                .with_own_cgroups(cgroups.path()),
+        )
+        .with_hibernate_for_test(
+            crate::hibernate::Hibernate::new(
+                Arc::clone(&hibernate_platform) as Arc<dyn crate::hibernate::HibernatePlatform>
+            )
+            .with_own_cgroups(cgroups.path()),
+        );
+
+    let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: true,
+    });
+    req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+    run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+
+    // Must remain closed without calling release, report_wake, or rebind-ok.
+    assert_eq!(suspend_platform.calls(), ["hold", "ask-snapshot"]);
+    assert_eq!(
+        hibernate_platform.calls.lock().unwrap().as_slice(),
+        ["hib-hold", "rebind"]
+    );
+    assert_eq!(
+        daemon
+            .get_health(health_request(Some(TOKEN)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_pause_does_not_call_ask_pause_when_restore_is_pending_or_errored() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    for check in [
+        FakeRestoreCheck::Pending,
+        FakeRestoreCheck::Error("corrupt restore settings"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let suspend_platform = Arc::new(SnapshotFakeSuspend {
+            calls: Mutex::new(Vec::new()),
+            snapshot_answer: Answer::Fails,
+            fallback_answer: Answer::Ok,
+            trigger_restore_on_pause: None,
+        });
+        let fork_token = "fork-after-snapshot-eof-token";
+        let hibernate_platform = Arc::new(SnapshotFakeHibernate {
+            restore_check: Arc::new(Mutex::new(check.clone())),
+            calls: Mutex::new(Vec::new()),
+            rebind_result: Ok((fork_token.to_owned(), uuid::Uuid::new_v4())),
+        });
+        let cgroups = own_cgroups("/workload/workspace");
+        let daemon = service(temp.path())
+            .with_suspend_for_test(
+                Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+                    .with_own_cgroups(cgroups.path()),
+            )
+            .with_hibernate_for_test(
+                crate::hibernate::Hibernate::new(
+                    Arc::clone(&hibernate_platform) as Arc<dyn crate::hibernate::HibernatePlatform>
+                )
+                .with_own_cgroups(cgroups.path()),
+            );
+
+        let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+            capture_memory: true,
+        });
+        req.metadata_mut().insert(
+            codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+            TOKEN.parse().unwrap(),
+        );
+        assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+        run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+
+        // Must NOT fall back to plain ask_pause when a restore is pending or errored.
+        assert_eq!(suspend_platform.calls(), ["hold", "ask-snapshot"]);
+        match check {
+            FakeRestoreCheck::Pending => {
+                assert_eq!(
+                    hibernate_platform.calls.lock().unwrap().as_slice(),
+                    ["hib-hold", "rebind", "rebind-ok"]
+                );
+            }
+            FakeRestoreCheck::Error(_) => {
+                assert_eq!(
+                    hibernate_platform.calls.lock().unwrap().as_slice(),
+                    ["hib-hold"]
+                );
+            }
+            FakeRestoreCheck::None => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn capture_memory_suspend_falls_back_to_plain_suspend_when_runtime_declines_snapshot() {
+    use codewire_daemon_proto::daemon::v1::daemon_service_server::DaemonService as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let suspend_platform = Arc::new(SnapshotFakeSuspend {
+        calls: Mutex::new(Vec::new()),
+        snapshot_answer: Answer::Fails,
+        fallback_answer: Answer::Ok,
+        trigger_restore_on_pause: None,
+    });
+    let cgroups = own_cgroups("/workload/workspace");
+    let daemon = service(temp.path()).with_suspend_for_test(
+        Suspend::new(Arc::clone(&suspend_platform) as Arc<dyn SuspendPlatform>)
+            .with_own_cgroups(cgroups.path()),
+    );
+
+    let mut req = tonic::Request::new(codewire_daemon_proto::daemon::v1::SuspendRequest {
+        capture_memory: true,
+    });
+    req.metadata_mut().insert(
+        codewire_daemon_proto::DAEMON_AUTH_TOKEN_HEADER,
+        TOKEN.parse().unwrap(),
+    );
+    assert!(daemon.suspend(req).await.unwrap().into_inner().accepted);
+
+    run_for(ANSWER_LEAD + Duration::from_millis(50)).await;
+    assert_eq!(
+        suspend_platform.calls(),
+        ["hold", "ask-snapshot", "ask-pause"]
+    );
 }

@@ -558,8 +558,12 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
             }
         });
         if standard_guest {
+            let suspend_binding = std::sync::Arc::new(std::sync::Mutex::new(client.clone()));
             codewire_daemon::suspend::install(std::sync::Arc::new(
-                crate::hosted_suspend::HostedSuspend::new(quiet.clone(), client.clone()),
+                crate::hosted_suspend::HostedSuspend::new(
+                    quiet.clone(),
+                    std::sync::Arc::clone(&suspend_binding),
+                ),
             ));
             codewire_daemon::hibernate::install(std::sync::Arc::new(
                 crate::hosted_hibernate::HostedHibernate::new(
@@ -578,6 +582,9 @@ async fn serve_bound(serve: BoundServe) -> anyhow::Result<()> {
                         derp_extra_roots,
                         egress: egress_handle,
                         identity_tokens: identity_tokens.clone(),
+                        home_root: daemon_config.home_root.clone(),
+                        workspace_root: daemon_config.workspace_root.clone(),
+                        suspend_binding,
                     },
                     crate::hosted_hibernate::AccessTask::new(access_shutdown, access_join),
                 ),

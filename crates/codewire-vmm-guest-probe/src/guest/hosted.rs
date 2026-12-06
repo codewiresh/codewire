@@ -53,6 +53,11 @@ const RESTORE_SETTINGS_NAME: &str = "settings.json";
 const DAEMON_RUN_SUBDIR: &CStr = c"daemon";
 const CREDENTIAL_FILE_NAME: &CStr = c"credential";
 const ACCESS_READY_FILE_NAME: &CStr = c"access-ready";
+/// Prefix of per-generation Ed25519 SSH host keys written by
+/// `codewire_workspace_access::daemon_access::HostKeyStore`. Removed before
+/// thaw so a snapshot fork at `operation_generation == 1` can never reuse the
+/// source sandbox's SSH host key (#7242).
+const SSH_HOST_KEY_PREFIX: &[u8] = b"ssh_host_ed25519_g";
 /// The file name both token directories hold, as the Kata Pod's do.
 const TOKEN_NAME: &str = "token";
 /// Where a Kata Pod's init puts `cw`, and where the daemon's launch
@@ -211,6 +216,7 @@ impl HostedState {
                 .context("remove the old daemon credential before thaw")?;
             unlink_at_if_present(&daemon_dir, ACCESS_READY_FILE_NAME)
                 .context("remove the old access-ready marker before thaw")?;
+            unlink_host_keys_at(&daemon_dir).context("remove old SSH host keys before thaw")?;
         }
         received.restore = RestorePhase::AwaitingSettings { generation };
         Ok(())
@@ -617,6 +623,26 @@ fn unlink_at_if_present(dir: &OwnedFd, name: &CStr) -> Result<()> {
         return Ok(());
     }
     Err(error.into())
+}
+
+/// Removes every `ssh_host_ed25519_g*` entry directly inside `daemon_dir`
+/// without following symlinks, so a restored hibernate or snapshot fork always
+/// generates a fresh SSH host key after RNG reseed (#7242).
+fn unlink_host_keys_at(daemon_dir: &OwnedFd) -> Result<()> {
+    let mut keys = Vec::new();
+    let mut dir = rustix::fs::Dir::read_from(daemon_dir)
+        .context("list hosted daemon run directory for SSH host keys")?;
+    for entry in &mut dir {
+        let entry = entry.context("read hosted daemon run directory entry")?;
+        let name = entry.file_name();
+        if name.to_bytes().starts_with(SSH_HOST_KEY_PREFIX) {
+            keys.push(name.to_owned());
+        }
+    }
+    for key in &keys {
+        unlink_at_if_present(daemon_dir, key)?;
+    }
+    Ok(())
 }
 
 /// Returns `Ok(true)` only when `fstatat(..., AT_SYMLINK_NOFOLLOW)` reports
@@ -1267,9 +1293,11 @@ mod tests {
         // Simulate bound daemon credential and access-ready files on the old Pod.
         let credential = credential_path(&layout);
         let access_ready = access_ready_path(&layout);
+        let old_host_key = layout.run_dir.join("daemon/ssh_host_ed25519_g1");
         fs::create_dir_all(credential.parent().unwrap()).unwrap();
         fs::write(&credential, b"old-daemon-hmac").unwrap();
         fs::write(&access_ready, b"ready\n").unwrap();
+        fs::write(&old_host_key, b"old-source-ssh-host-key").unwrap();
 
         // Step 0: begin_restore locks the guest out of Idle before IDENTITY moves.
         state.begin_restore();
@@ -1297,6 +1325,7 @@ mod tests {
         state.prepare_restore(2).unwrap();
         assert!(!credential.exists());
         assert!(!access_ready.exists());
+        assert!(!old_host_key.exists());
         // Cannot thaw before RestoreSettings and Tokens arrive.
         assert!(state.admit_thaw().is_err());
 

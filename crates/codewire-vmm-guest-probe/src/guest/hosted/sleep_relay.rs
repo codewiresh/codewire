@@ -6,8 +6,8 @@
 //! each caller's `SO_PEERCRED` PID against root-namespace `/proc/<pid>/cgroup`
 //! (`freezer:/workload`), answers `check-frozen\n` locally (`ok\n`/`no\n`)
 //! without dialing the host, and forwards only the fixed sleep-control
-//! requests (`suspend\n`, `hibernate\n`, `rebind-ok\n`, `bound\n`) to
-//! [`HOSTED_SUSPEND_VSOCK_PORT`].
+//! requests (`suspend\n`, `snapshot\n`, `hibernate\n`, `rebind-ok\n`,
+//! `bound\n`) to [`HOSTED_SUSPEND_VSOCK_PORT`].
 
 use std::fs;
 use std::io;
@@ -24,9 +24,9 @@ use super::create_owned_dir;
 use crate::guest::lchown;
 use crate::hosted_control::{
     HOSTED_BOUND_REQUEST, HOSTED_CHECK_FROZEN_REQUEST, HOSTED_HIBERNATE_REQUEST,
-    HOSTED_REBIND_COMPLETE_REQUEST, HOSTED_SLEEP_MAX_REQUEST_LEN, HOSTED_SUSPEND_ACCEPTED,
-    HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST,
-    HOSTED_SUSPEND_VSOCK_PORT,
+    HOSTED_REBIND_COMPLETE_REQUEST, HOSTED_SLEEP_MAX_REQUEST_LEN, HOSTED_SNAPSHOT_PAUSE_REQUEST,
+    HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED,
+    HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT,
 };
 
 /// Guest-side directory holding the sleep-control relay socket, owned by the
@@ -172,10 +172,10 @@ enum SleepCommand {
 
 /// Reads a single newline-terminated command bounded by
 /// [`HOSTED_SLEEP_MAX_REQUEST_LEN`] and returns the exact static command
-/// variant if it is in the fixed 5-command allowlist (`check-frozen\n`,
-/// `suspend\n`, `hibernate\n`, `rebind-ok\n`, `bound\n`). Returns `None` for
-/// any unknown, incomplete, or overlong input so the relay never dials the host
-/// on untrusted input.
+/// variant if it is in the fixed 6-command allowlist (`check-frozen\n`,
+/// `suspend\n`, `snapshot\n`, `hibernate\n`, `rebind-ok\n`, `bound\n`).
+/// Returns `None` for any unknown, incomplete, or overlong input so the relay
+/// never dials the host on untrusted input.
 async fn read_allowed_sleep_request<C>(client: &mut C) -> io::Result<Option<SleepCommand>>
 where
     C: AsyncRead + Unpin,
@@ -202,6 +202,8 @@ where
         Some(SleepCommand::CheckFrozen)
     } else if line == HOSTED_SUSPEND_REQUEST {
         Some(SleepCommand::Forward(HOSTED_SUSPEND_REQUEST))
+    } else if line == HOSTED_SNAPSHOT_PAUSE_REQUEST {
+        Some(SleepCommand::Forward(HOSTED_SNAPSHOT_PAUSE_REQUEST))
     } else if line == HOSTED_HIBERNATE_REQUEST {
         Some(SleepCommand::Forward(HOSTED_HIBERNATE_REQUEST))
     } else if line == HOSTED_REBIND_COMPLETE_REQUEST {
@@ -283,8 +285,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let commands: [&[u8]; 4] = [
+        let commands: [&[u8]; 5] = [
             HOSTED_SUSPEND_REQUEST,
+            HOSTED_SNAPSHOT_PAUSE_REQUEST,
             HOSTED_HIBERNATE_REQUEST,
             HOSTED_REBIND_COMPLETE_REQUEST,
             HOSTED_BOUND_REQUEST,

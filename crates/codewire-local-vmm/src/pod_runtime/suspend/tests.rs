@@ -10,6 +10,7 @@ const BOUND: Duration = Duration::from_secs(5);
 struct FakeVm {
     calls: Arc<Mutex<Vec<String>>>,
     fail_freeze: bool,
+    fail_snapshot: bool,
 }
 
 impl FakeVm {
@@ -29,6 +30,45 @@ impl PausableVm for FakeVm {
         }
         self.note("pause".to_owned());
         Ok(())
+    }
+
+    async fn capture_snapshot_while_paused(
+        &self,
+        operation: Uuid,
+    ) -> Result<RestoreBoot, PodRuntimeError> {
+        self.note("snapshot".to_owned());
+        if self.fail_snapshot {
+            return Err(PodRuntimeError::GuestFailed(
+                "vm.snapshot failed".to_owned(),
+            ));
+        }
+        Ok(RestoreBoot {
+            checkpoint_id: operation,
+            source_environment_id: super::super::POD_VM_ID,
+            config_sha256: "a".repeat(64),
+            state_sha256: "b".repeat(64),
+            memory_bytes: 8192,
+            setup_disk_bytes: None,
+            vmm_sha256: "c".repeat(64),
+            source_generation: 7,
+            skill_snapshot_sha256: None,
+            environment_projection_sha256: None,
+            managed_credential_clients: Default::default(),
+            docker: false,
+            cw_runtime_catalog_generation: None,
+            daemon_vsock_port: 7777,
+            intercept: false,
+            image_disk: Some(crate::runner::CheckpointImageDisk {
+                image_disk_id: "1".repeat(64),
+                build_id: "2".repeat(32),
+            }),
+            bound_secrets: Default::default(),
+            state_identity: None,
+        })
+    }
+
+    fn clear_snapshot_files(&self) {
+        self.note("clear-snapshot".to_owned());
     }
 
     async fn resume(&self) -> Result<(), PodRuntimeError> {
@@ -788,4 +828,191 @@ async fn inbound_bytes_on_an_already_open_published_connection_wake_a_suspended_
 
     daemon_serving.abort();
     guest.abort();
+}
+
+fn snapshot_settings(digest: Option<&str>) -> PodSettings {
+    PodSettings {
+        vcpus: 2,
+        memory_mib: 1024,
+        state_disk_bytes: 20 * 1024 * 1024 * 1024,
+        root_disk_bytes: super::super::DEFAULT_ROOT_DISK_BYTES,
+        docker_disk_bytes: None,
+        workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
+        image_source: super::super::PodImageSource::ImageDisk {
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+        },
+        platform_peers: Vec::new(),
+        udp_peers: Vec::new(),
+        vm_state: super::super::VmState::Existing,
+        egress_mode: super::super::EgressMode::Broker,
+        workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
+        restore_generation: None,
+        runtime_image_digest: digest.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn snapshot_request_captures_record_while_paused_and_cleans_up_on_wake() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (vm, current, records) = parts();
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let emit_lines = Arc::clone(&lines);
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(move |line| emit_lines.lock().unwrap().push(line.to_owned())),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(suspender.is_paused().await);
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("record.json")
+            .is_file()
+    );
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("generation")
+            .is_file()
+    );
+    let emitted = lines.lock().unwrap().clone();
+    assert_eq!(emitted.len(), 1);
+    assert!(
+        emitted[0].starts_with(snapshot_checkpoint::SNAPSHOT_RECORD_MARKER),
+        "{}",
+        emitted[0]
+    );
+    assert!(
+        emitted[0].contains("\"event\":\"captured\""),
+        "{}",
+        emitted[0]
+    );
+
+    // Waking resumes the VM and deletes temporary snapshot checkpoint artifacts
+    // from the source PVC so thin-LVM blocks are reclaimed immediately.
+    assert!(suspender.wake().await.unwrap());
+    assert!(!suspender.is_paused().await);
+    assert!(
+        !engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .exists()
+    );
+    assert_eq!(
+        vm.calls(),
+        ["pause", "snapshot", "resume", "thaw", "clear-snapshot"]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_capture_failure_leaves_vm_paused_and_emits_failure_record() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut vm, current, records) = parts();
+    vm.fail_snapshot = true;
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let emit_lines = Arc::clone(&lines);
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(move |line| emit_lines.lock().unwrap().push(line.to_owned())),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(
+        suspender.is_paused().await,
+        "VM must stay paused for disk-only fallback when vm.snapshot fails"
+    );
+    assert!(
+        !engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .exists()
+    );
+    let emitted = lines.lock().unwrap().clone();
+    assert_eq!(emitted.len(), 1);
+    assert!(
+        emitted[0].contains("\"event\":\"capture-failed\""),
+        "{}",
+        emitted[0]
+    );
+
+    // Waking after a failed/timed-out capture retries `clear-snapshot` after
+    // `resume` so any late Cloud Hypervisor staging writes are reclaimed.
+    assert!(suspender.wake().await.unwrap());
+    assert_eq!(
+        vm.calls(),
+        [
+            "pause",
+            "snapshot",
+            "clear-snapshot",
+            "resume",
+            "thaw",
+            "clear-snapshot"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn snapshot_request_is_refused_when_hibernate_is_armed_or_digest_missing() {
+    let (vm, current, records) = parts();
+    let suspender = suspender(&vm, &current, &records);
+    // Without snapshot capture context, `snapshot\n` is refused cleanly.
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"no\n"
+    );
+    assert!(!suspender.is_paused().await);
+
+    // When hibernate is armed, `snapshot\n` is refused even with a valid context.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender = suspender.with_snapshot_capture(SnapshotCaptureContext {
+        engine_root: engine,
+        settings: snapshot_settings(Some(&digest)),
+        image_disk_id: "1".repeat(64),
+        build_id: "2".repeat(32),
+        vmm_sha256: "c".repeat(64),
+        runtime_image_digest: digest,
+        emit_line: Box::new(|_| {}),
+    });
+    let armed = HibernateControl::normal();
+    assert!(armed.arm());
+    assert_eq!(
+        ask_with_hibernate(&suspender, &armed, None, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"no\n"
+    );
+    assert!(!suspender.is_paused().await);
 }

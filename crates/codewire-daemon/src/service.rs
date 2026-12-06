@@ -366,11 +366,10 @@ impl DaemonService for DaemonServiceImpl {
     ) -> Result<Response<v1::SuspendResponse>, Status> {
         self.authorize_without_waking(&request)?;
         self.require_guest()?;
-        let suspend = self
-            .suspend
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("this daemon can't suspend"))?;
-        let accepted = suspend.begin(&self.credential_bridge).await?;
+        let cap = request.into_inner().capture_memory;
+        let h = &self.hibernate;
+        let s = self.suspend.as_deref();
+        let accepted = crate::suspend::rpc(s, &self.auth, &self.credential_bridge, h, cap).await?;
         Ok(Response::new(v1::SuspendResponse { accepted }))
     }
 

@@ -937,6 +937,11 @@ pub(crate) const CHECKPOINT_OUT_PREFIX: &str = "out-";
 /// `checkpoints/in`: the VM checkpoint this boot restored from, which its
 /// memory stays mapped from while the VMM runs.
 pub(crate) const CHECKPOINT_IN: &str = "in";
+/// `checkpoints/snapshot`: a live snapshot's sealed VMM memory and device
+/// state captured while the source VM stays paused (#7242). Kept separate from
+/// `in` so hibernate and live snapshot capture never collide; deleted on wake
+/// from the source PVC, and moved to `in` on a fork's cloned PVC at restore.
+pub(crate) const CHECKPOINT_SNAPSHOT: &str = "snapshot";
 /// The files the VMM writes for one VM checkpoint: Cloud Hypervisor's, or the
 /// macOS helper's configuration and saved state (#4654).
 #[cfg(target_os = "linux")]
@@ -956,8 +961,8 @@ pub(crate) const CHECKPOINT_VMM_TREE_FILES: [&str; 3] = [
 ];
 const CHECKPOINT_TREE_LIMIT: usize = 16;
 
-/// The names in a checkpoints directory, each `in` or `out-<uuid>`; anything
-/// else is an unexpected object.
+/// The names in a checkpoints directory, each `in`, `snapshot`, or
+/// `out-<uuid>`; anything else is an unexpected object.
 pub(crate) fn checkpoint_tree_names(checkpoints: &PrivateRoot) -> Result<Vec<String>, StateError> {
     let mut names = Vec::new();
     for entry in fs::read_dir(checkpoints.path()).map_err(|source| StateError::Io {
@@ -979,6 +984,7 @@ pub(crate) fn checkpoint_tree_names(checkpoints: &PrivateRoot) -> Result<Vec<Str
             continue;
         }
         let valid = name == CHECKPOINT_IN
+            || name == CHECKPOINT_SNAPSHOT
             || name
                 .strip_prefix(CHECKPOINT_OUT_PREFIX)
                 .and_then(|operation| Uuid::parse_str(operation).ok())
@@ -1000,10 +1006,10 @@ pub(crate) fn checkpoint_tree_names(checkpoints: &PrivateRoot) -> Result<Vec<Str
 }
 
 /// Remove one checkpoint tree by its exact layout, never following a link:
-/// `in` holds the VMM's files; `out-<operation>` holds them under `vmm/`,
-/// with the disks under `disks/` and the root under `root/<generation>/`.
-/// An unexpected object fails the removal and stays for the orphan
-/// inventory.
+/// `in` and `snapshot` hold the VMM's files directly; `out-<operation>` holds
+/// them under `vmm/`, with the disks under `disks/` and the root under
+/// `root/<generation>/`. An unexpected object fails the removal and stays for
+/// the orphan inventory.
 pub(crate) fn remove_checkpoint_tree(
     checkpoints: &PrivateRoot,
     name: &str,
@@ -1011,7 +1017,7 @@ pub(crate) fn remove_checkpoint_tree(
     let Some(tree) = optional_private_directory(checkpoints, Path::new(name))? else {
         return Ok(());
     };
-    if name == CHECKPOINT_IN {
+    if name == CHECKPOINT_IN || name == CHECKPOINT_SNAPSHOT {
         remove_checkpoint_files(&tree, &CHECKPOINT_VMM_TREE_FILES)?;
         // A restore's empty stand-in for the captured boot's setup disk.
         remove_checkpoint_files(&tree, &["setup.raw"])?;

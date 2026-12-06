@@ -413,7 +413,12 @@ message RefreshWorkspaceAccessRequest {}
 
 message RefreshWorkspaceAccessResponse {}
 
-message SuspendRequest {}
+message SuspendRequest {
+  // When true, asks pod-runtime to capture a sealed Cloud Hypervisor
+  // vm.snapshot into checkpoints/snapshot while paused (#7242). Older daemons
+  // and runtimes ignore or refuse it and fall back to a plain pause.
+  bool capture_memory = 1;
+}
 
 message SuspendResponse {
   // False while a suspend is already under way.

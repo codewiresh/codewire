@@ -1,0 +1,290 @@
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+use sha2::{Digest as _, Sha256};
+
+use super::*;
+use crate::pod_runtime::{DEFAULT_ROOT_DISK_BYTES, EgressMode, PodImageSource, VmState};
+use crate::runner::{CheckpointImageDisk, RestoreBoot};
+use crate::state::CHECKPOINT_VMM_FILES;
+
+const DIGEST_A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DIGEST_B: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn sample_settings(runtime_digest: Option<&str>) -> PodSettings {
+    PodSettings {
+        vcpus: 2,
+        memory_mib: 4096,
+        state_disk_bytes: 20 * 1024 * 1024 * 1024,
+        root_disk_bytes: DEFAULT_ROOT_DISK_BYTES,
+        docker_disk_bytes: None,
+        workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
+        image_source: PodImageSource::ImageDisk {
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+        },
+        platform_peers: Vec::new(),
+        udp_peers: Vec::new(),
+        vm_state: VmState::Existing,
+        egress_mode: EgressMode::Broker,
+        workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
+        restore_generation: Some(3),
+        runtime_image_digest: runtime_digest.map(str::to_owned),
+    }
+}
+
+fn write_fake_snapshot(
+    engine_root: &Path,
+    settings: &PodSettings,
+    restore_generation: u64,
+    vmm_sha: &str,
+    runtime_digest: &str,
+) -> HibernateRecord {
+    let checkpoints = vm_checkpoints_dir(engine_root);
+    fs::create_dir_all(&checkpoints).unwrap();
+    fs::set_permissions(&checkpoints, fs::Permissions::from_mode(0o700)).unwrap();
+    let snap = checkpoints.join(CHECKPOINT_SNAPSHOT);
+    fs::create_dir_all(&snap).unwrap();
+    fs::set_permissions(&snap, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let config = b"{\"cpus\":2}";
+    let state = b"{\"vcpus\":2}";
+    let memory = vec![0x42_u8; 8192];
+    fs::write(snap.join("config.json"), config).unwrap();
+    fs::write(snap.join("state.json"), state).unwrap();
+    fs::write(snap.join("memory-ranges"), &memory).unwrap();
+    for name in CHECKPOINT_VMM_FILES {
+        fs::set_permissions(snap.join(name), fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let PodImageSource::ImageDisk {
+        image_disk_id,
+        build_id,
+    } = &settings.image_source
+    else {
+        unreachable!();
+    };
+    let restore = RestoreBoot {
+        checkpoint_id: uuid::Uuid::new_v4(),
+        source_environment_id: super::super::POD_VM_ID,
+        config_sha256: format!("{:x}", Sha256::digest(config)),
+        state_sha256: format!("{:x}", Sha256::digest(state)),
+        memory_bytes: u64::try_from(memory.len()).unwrap(),
+        setup_disk_bytes: None,
+        vmm_sha256: vmm_sha.to_owned(),
+        source_generation: restore_generation,
+        skill_snapshot_sha256: None,
+        environment_projection_sha256: None,
+        managed_credential_clients: Default::default(),
+        docker: false,
+        cw_runtime_catalog_generation: None,
+        daemon_vsock_port: 7777,
+        intercept: false,
+        image_disk: Some(CheckpointImageDisk {
+            image_disk_id: image_disk_id.clone(),
+            build_id: build_id.clone(),
+        }),
+        bound_secrets: Default::default(),
+        state_identity: None,
+    };
+    let record = hibernate::build_record(
+        settings,
+        image_disk_id,
+        build_id,
+        restore_generation,
+        vmm_sha.to_owned(),
+        runtime_digest.to_owned(),
+        restore,
+    );
+    write_snapshot_record(engine_root, &record).unwrap();
+    record
+}
+
+#[test]
+fn admit_snapshot_restore_stages_checkpoint_and_enforces_one_shot_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+    let written = write_fake_snapshot(&engine, &settings, 3, &vmm_sha, DIGEST_A);
+    let ckpt_ino = fs::metadata(vm_checkpoints_dir(&engine)).unwrap().ino();
+
+    let (kind, admitted) = admit_pending_restore(
+        &engine,
+        &settings,
+        RestoreAdmission {
+            image_disk_id: &"1".repeat(64),
+            build_id: &"2".repeat(32),
+            root_generation: "root-gen",
+            expected_generation: 3,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .expect("matching snapshot checkpoint must admit");
+    assert_eq!(kind, RestoreKind::Snapshot);
+    assert_eq!(admitted, written);
+    // Moved atomically from checkpoints/snapshot -> checkpoints/in.
+    assert!(vm_checkpoints_dir(&engine).join(CHECKPOINT_IN).is_dir());
+    assert!(
+        !vm_checkpoints_dir(&engine)
+            .join(CHECKPOINT_SNAPSHOT)
+            .exists()
+    );
+    // Generation guard consumed BEFORE VMM starts.
+    assert!(
+        !engine
+            .join(SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("generation")
+            .exists()
+    );
+    // checkpoints/ inode preserved for Landlock.
+    assert_eq!(
+        fs::metadata(vm_checkpoints_dir(&engine)).unwrap().ino(),
+        ckpt_ino
+    );
+
+    // Second restore attempt on the same PVC fails closed and cleans up.
+    let err = admit_pending_restore(
+        &engine,
+        &settings,
+        RestoreAdmission {
+            image_disk_id: &"1".repeat(64),
+            build_id: &"2".repeat(32),
+            root_generation: "root-gen",
+            expected_generation: 3,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        (RestoreKind::Snapshot, FallbackReason::GenerationConsumed)
+    );
+    assert!(!engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).exists());
+    assert!(!vm_checkpoints_dir(&engine).join(CHECKPOINT_IN).exists());
+}
+
+#[test]
+fn snapshot_restore_falls_back_cleanly_on_digest_or_shape_mismatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+    write_fake_snapshot(&engine, &settings, 3, &vmm_sha, DIGEST_A);
+
+    // Runtime digest mismatch triggers clean fallback and deletes artifacts.
+    let newer = sample_settings(Some(DIGEST_B));
+    let err = admit_pending_restore(
+        &engine,
+        &newer,
+        RestoreAdmission {
+            image_disk_id: &"1".repeat(64),
+            build_id: &"2".repeat(32),
+            root_generation: "root-gen",
+            expected_generation: 3,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        (
+            RestoreKind::Snapshot,
+            FallbackReason::RuntimeImageDigestMismatch
+        )
+    );
+    assert!(!engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).exists());
+    assert!(
+        !vm_checkpoints_dir(&engine)
+            .join(CHECKPOINT_SNAPSHOT)
+            .exists()
+    );
+
+    // vCPU shape mismatch triggers VmConfigMismatch.
+    write_fake_snapshot(&engine, &settings, 3, &vmm_sha, DIGEST_A);
+    let mut bigger = sample_settings(Some(DIGEST_A));
+    bigger.vcpus = 4;
+    let err = admit_pending_restore(
+        &engine,
+        &bigger,
+        RestoreAdmission {
+            image_disk_id: &"1".repeat(64),
+            build_id: &"2".repeat(32),
+            root_generation: "root-gen",
+            expected_generation: 3,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        (RestoreKind::Snapshot, FallbackReason::VmConfigMismatch)
+    );
+}
+
+#[test]
+fn clear_snapshot_artifacts_preserves_checkpoints_inode_and_refuses_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+    write_fake_snapshot(&engine, &settings, 3, &vmm_sha, DIGEST_A);
+
+    let ckpt_dir = vm_checkpoints_dir(&engine);
+    let ckpt_in = ckpt_dir.join(CHECKPOINT_IN);
+    fs::create_dir(&ckpt_in).unwrap();
+    fs::write(ckpt_in.join("keep"), b"hibernate").unwrap();
+    let ckpt_ino = fs::metadata(&ckpt_dir).unwrap().ino();
+
+    clear_snapshot_artifacts(&engine);
+    assert!(!engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).exists());
+    assert!(!ckpt_dir.join(CHECKPOINT_SNAPSHOT).exists());
+    assert_eq!(fs::metadata(&ckpt_dir).unwrap().ino(), ckpt_ino);
+    // Unrelated hibernate `checkpoints/in` stays intact during snapshot wake cleanup.
+    assert!(ckpt_in.join("keep").exists());
+
+    // A symlink at snapshot-checkpoint is never followed.
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    let victim = outside.join("victim");
+    fs::write(&victim, b"safe").unwrap();
+    symlink(&outside, engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME)).unwrap();
+    clear_snapshot_artifacts(&engine);
+    assert_eq!(fs::read(&victim).unwrap(), b"safe");
+
+    // A symlinked `checkpoints` directory itself is never traversed.
+    let outside_ckpts = dir.path().join("outside-ckpts");
+    let outside_snap = outside_ckpts.join(CHECKPOINT_SNAPSHOT);
+    fs::create_dir_all(&outside_snap).unwrap();
+    let outside_victim = outside_snap.join("config.json");
+    fs::write(&outside_victim, b"untouched").unwrap();
+    fs::remove_dir_all(&ckpt_dir).unwrap();
+    symlink(&outside_ckpts, &ckpt_dir).unwrap();
+    clear_snapshot_artifacts(&engine);
+    assert_eq!(fs::read(&outside_victim).unwrap(), b"untouched");
+}
+
+#[test]
+fn captured_record_line_carries_host_marker_and_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let record = write_fake_snapshot(&engine, &settings, 3, &"c".repeat(64), DIGEST_A);
+    let line = format_captured_line(&record);
+    let json_str = line
+        .strip_prefix(SNAPSHOT_RECORD_MARKER)
+        .expect("host marker prefix");
+    let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+    assert_eq!(parsed["event"], "captured");
+    assert_eq!(parsed["restore_generation"], 3);
+    assert_eq!(parsed["config_sha256"], record.config_sha256);
+    assert_eq!(parsed["state_sha256"], record.state_sha256);
+    assert_eq!(parsed["memory_bytes"], record.memory_bytes);
+}

@@ -46,6 +46,7 @@ mod hibernate;
 mod hosted;
 mod oci_pull;
 mod settings;
+mod snapshot_checkpoint;
 mod suspend;
 mod tailnet;
 #[cfg(test)]
@@ -278,65 +279,29 @@ pub async fn run_with_tailnet(
 
     let storage_generation = storage_generation_for_image(&image)?;
 
-    if let Some(expected_gen) = settings.restore_generation {
-        let vmm_sha = runner.vmm_identity().1;
-        match hibernate::admit_hibernate_restore(
-            &engine_root,
+    if let Some(result) = try_restore_pending(
+        RestoreAttempt {
+            runner: &runner,
+            engine_root: &engine_root,
             settings,
-            image.image_disk_id(),
-            image.build_id_hex(),
-            &storage_generation,
-            expected_gen,
-            &vmm_sha,
-        ) {
-            Ok(record) => {
-                let phase = std::time::Instant::now();
-                let restore_request = boot_request(
-                    settings,
-                    paths,
-                    &engine_root,
-                    &image,
-                    catalog.clone(),
-                    Some(record.to_restore_boot()),
-                    host_tailnet.is_some(),
-                )?;
-                let request_ms = phase.elapsed().as_millis();
-                let timings = BootTimings {
-                    started,
-                    runner_ms,
-                    image_ms,
-                    cw_runtime_ms,
-                    request_ms,
-                };
-                match restore_and_wait(
-                    &runner,
-                    &engine_root,
-                    restore_request,
-                    expected_gen,
-                    settings,
-                    &image,
-                    paths,
-                    timings,
-                    host_tailnet.as_ref(),
-                    stop.as_mut(),
-                )
-                .await
-                {
-                    RestoreOutcome::Finished(result) => return result,
-                    RestoreOutcome::Fallback(reason) => {
-                        hibernate::clear_hibernate_artifacts(&engine_root);
-                        eprintln!("{}", hibernate::format_fallback_line(expected_gen, reason));
-                    }
-                }
-            }
-            Err(reason) => {
-                hibernate::clear_hibernate_artifacts(&engine_root);
-                eprintln!("{}", hibernate::format_fallback_line(expected_gen, reason));
-            }
-        }
-    } else {
-        // Cold boot: remove any leftover hibernate files from a prior boot.
-        hibernate::clear_hibernate_artifacts(&engine_root);
+            image: &image,
+            storage_generation: &storage_generation,
+            catalog: &catalog,
+            paths,
+            timings: BootTimings {
+                started,
+                runner_ms,
+                image_ms,
+                cw_runtime_ms,
+                request_ms: 0,
+            },
+            host_tailnet: host_tailnet.as_ref(),
+        },
+        stop.as_mut(),
+    )
+    .await
+    {
+        return result;
     }
 
     let phase = std::time::Instant::now();
@@ -686,14 +651,139 @@ enum RestoreOutcome {
     Fallback(hibernate::FallbackReason),
 }
 
-/// Attempts to restore a hibernated VM (`docs/dev/SANDBOX-SLEEP.md`, #6647):
+enum RebindWaitOutcome {
+    Rebound,
+    Stopped,
+    Failed(&'static str),
+}
+
+struct RestoreAttempt<'a> {
+    runner: &'a CloudHypervisorRunner,
+    engine_root: &'a Path,
+    settings: &'a PodSettings,
+    image: &'a AdmittedImage,
+    storage_generation: &'a str,
+    catalog: &'a str,
+    paths: &'a PodPaths,
+    timings: BootTimings,
+    host_tailnet: Option<&'a tailnet::HostTailnetRuntime<'a>>,
+}
+
+/// Attempts to admit and restore a pending hibernate or live-snapshot
+/// checkpoint when `settings.restore_generation` is set. Returns `Some(result)`
+/// if the Pod ran to completion (or exited with an error) under restore, or
+/// `None` when cold boot should proceed (including after clean fallback).
+async fn try_restore_pending(
+    mut attempt: RestoreAttempt<'_>,
+    mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+) -> Option<Result<(), PodRuntimeError>> {
+    let Some(expected_gen) = attempt.settings.restore_generation else {
+        // Cold boot: remove any leftover hibernate or snapshot checkpoint files.
+        snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
+        return None;
+    };
+    let vmm_sha = attempt.runner.vmm_identity().1;
+    let (restore_kind, record) = match snapshot_checkpoint::admit_pending_restore(
+        attempt.engine_root,
+        attempt.settings,
+        snapshot_checkpoint::RestoreAdmission {
+            image_disk_id: attempt.image.image_disk_id(),
+            build_id: attempt.image.build_id_hex(),
+            root_generation: attempt.storage_generation,
+            expected_generation: expected_gen,
+            current_vmm_sha256: &vmm_sha,
+        },
+    ) {
+        Ok(admitted) => admitted,
+        Err((restore_kind, reason)) => {
+            snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
+            eprintln!(
+                "{}",
+                restore_kind.format_fallback_line(expected_gen, reason)
+            );
+            return None;
+        }
+    };
+    let phase = std::time::Instant::now();
+    let restore_request = match boot_request(
+        attempt.settings,
+        attempt.paths,
+        attempt.engine_root,
+        attempt.image,
+        attempt.catalog.to_owned(),
+        Some(record.to_restore_boot()),
+        attempt.host_tailnet.is_some(),
+    ) {
+        Ok(request) => request,
+        Err(error) => return Some(Err(error)),
+    };
+    attempt.timings.request_ms = phase.elapsed().as_millis();
+    match restore_and_wait(
+        attempt.runner,
+        attempt.engine_root,
+        restore_request,
+        restore_kind,
+        expected_gen,
+        attempt.settings,
+        attempt.image,
+        attempt.paths,
+        attempt.timings,
+        attempt.host_tailnet,
+        stop.as_mut(),
+    )
+    .await
+    {
+        RestoreOutcome::Finished(result) => Some(result),
+        RestoreOutcome::Fallback(reason) => {
+            snapshot_checkpoint::clear_all_restore_artifacts(attempt.engine_root);
+            eprintln!(
+                "{}",
+                restore_kind.format_fallback_line(expected_gen, reason)
+            );
+            None
+        }
+    }
+}
+
+async fn wait_for_rebind_signal(
+    hibernate_control: &hibernate::HibernateControl,
+    running: &mut crate::runner::RunningVm,
+    stop: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
+) -> RebindWaitOutcome {
+    let rebind_deadline = tokio::time::Instant::now() + REBIND_TIMEOUT;
+    loop {
+        tokio::select! {
+            () = hibernate_control.wait_for_rebind() => return RebindWaitOutcome::Rebound,
+            () = stop.as_mut() => return RebindWaitOutcome::Stopped,
+            () = tokio::time::sleep_until(rebind_deadline) => {
+                return RebindWaitOutcome::Failed("timed out waiting for restored daemon re-bind");
+            }
+            () = tokio::time::sleep(EXIT_POLL) => {
+                match running.try_exit() {
+                    Ok(ExitClass::StillRunning) => {}
+                    Ok(exit) => {
+                        eprintln!("standard runtime: restored VM exited before re-bind: {exit:?}");
+                        return RebindWaitOutcome::Failed("restored VM exited before re-bind");
+                    }
+                    Err(error) => {
+                        eprintln!("standard runtime: restored VM exit poll failed: {error}");
+                        return RebindWaitOutcome::Failed("restored VM exit poll failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Attempts to restore a hibernated or live-snapshot-checkpointed VM
+/// (`docs/dev/SANDBOX-SLEEP.md`, #6647, #7242):
 /// 1. Starts VMM from `checkpoints/in`, delivers `RestoreSettings` + `Tokens`
 ///    while `/workload` is frozen, then thaws `/workload`.
 /// 2. Keeps Pod TCP ports `7777` & `2222` closed and `daemon/ready` absent
 ///    until the restored daemon signals `rebind-ok\n` over vsock `7784`.
 /// 3. On `rebind-ok\n`, deletes the memory file & metadata, opens `7777` and
-///    `2222`, marks Ready, emits `vm-hibernate-record {"event":"restored"}`,
-///    and enters the steady-state run loop.
+///    `2222`, marks Ready, emits the matching host restore record, and enters
+///    the steady-state run loop.
 /// 4. On any restore or re-bind failure, terminates the VMM cleanly and
 ///    returns `RestoreOutcome::Fallback` so the caller cold-boots from disks.
 #[allow(clippy::too_many_arguments)]
@@ -701,6 +791,7 @@ async fn restore_and_wait(
     runner: &CloudHypervisorRunner,
     engine_root: &Path,
     request: CreateVmRequest,
+    restore_kind: snapshot_checkpoint::RestoreKind,
     restore_generation: u64,
     settings: &PodSettings,
     image: &AdmittedImage,
@@ -710,7 +801,8 @@ async fn restore_and_wait(
     mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> RestoreOutcome {
     eprintln!(
-        "standard runtime: restoring hibernated VM (generation {restore_generation}) over image disk {} (build {})",
+        "standard runtime: restoring {} VM (generation {restore_generation}) over image disk {} (build {})",
+        restore_kind.label(),
         image.image_disk_id(),
         image.build_id_hex()
     );
@@ -737,7 +829,10 @@ async fn restore_and_wait(
     {
         Ok(prepared) => prepared,
         Err(error) => {
-            eprintln!("standard runtime: hibernate restore prepare failed: {error}");
+            eprintln!(
+                "standard runtime: {} restore prepare failed: {error}",
+                restore_kind.label()
+            );
             return RestoreOutcome::Fallback(hibernate::FallbackReason::RestoreFailed);
         }
     };
@@ -747,21 +842,33 @@ async fn restore_and_wait(
     {
         Ok(running) => running,
         Err(error) => {
-            eprintln!("standard runtime: hibernate restore start failed: {error}");
+            eprintln!(
+                "standard runtime: {} restore start failed: {error}",
+                restore_kind.label()
+            );
             return RestoreOutcome::Fallback(hibernate::FallbackReason::RestoreFailed);
         }
     };
-    let suspender = Arc::new(suspend::Suspender::new(
-        running.suspend_control(),
-        running.generation(),
-        tokens,
-        {
-            let hosted = paths.hosted.clone();
-            let mode = settings.egress_mode;
-            Box::new(move || hosted::read_tokens(&hosted, mode))
-        },
-        Box::new(|record| eprintln!("{}", record.line())),
-    ));
+    let vmm_sha = runner.vmm_identity().1;
+    let suspender = Arc::new(
+        suspend::Suspender::new(
+            running.suspend_control(vmm_sha.clone()),
+            running.generation(),
+            tokens,
+            {
+                let hosted = paths.hosted.clone();
+                let mode = settings.egress_mode;
+                Box::new(move || hosted::read_tokens(&hosted, mode))
+            },
+            Box::new(|record| eprintln!("{}", record.line())),
+        )
+        .with_snapshot_capture(snapshot_capture_context(
+            engine_root,
+            settings,
+            image,
+            vmm_sha,
+        )),
+    );
     let hibernate_control = Arc::new(hibernate::HibernateControl::awaiting_rebind());
     let executable = match std::env::current_exe().and_then(fs::canonicalize) {
         Ok(path) => path,
@@ -797,49 +904,28 @@ async fn restore_and_wait(
     }
 
     // Wait for `rebind-ok\n` while keeping Pod ports 7777 & 2222 closed.
-    let rebind_deadline = tokio::time::Instant::now() + REBIND_TIMEOUT;
-    let rebound = loop {
-        tokio::select! {
-            () = hibernate_control.wait_for_rebind() => break Ok(true),
-            () = &mut stop => {
-                // Pod deleted while still restoring: abort cleanly.
-                for task in control_tasks {
-                    task.abort();
-                }
-                let _ = running.stop_discarding_guest_state().await;
-                return RestoreOutcome::Finished(Ok(()));
+    match wait_for_rebind_signal(&hibernate_control, &mut running, &mut stop).await {
+        RebindWaitOutcome::Rebound => {}
+        RebindWaitOutcome::Stopped => {
+            for task in control_tasks {
+                task.abort();
             }
-            () = tokio::time::sleep_until(rebind_deadline) => {
-                break Err("timed out waiting for restored daemon re-bind");
-            }
-            () = tokio::time::sleep(EXIT_POLL) => {
-                match running.try_exit() {
-                    Ok(ExitClass::StillRunning) => {}
-                    Ok(exit) => {
-                        eprintln!("standard runtime: restored VM exited before re-bind: {exit:?}");
-                        break Err("restored VM exited before re-bind");
-                    }
-                    Err(error) => {
-                        eprintln!("standard runtime: restored VM exit poll failed: {error}");
-                        break Err("restored VM exit poll failed");
-                    }
-                }
-            }
+            let _ = running.stop_discarding_guest_state().await;
+            return RestoreOutcome::Finished(Ok(()));
         }
-    };
-
-    if let Err(reason) = rebound {
-        eprintln!("standard runtime: {reason}; falling back to cold boot");
-        for task in control_tasks {
-            task.abort();
+        RebindWaitOutcome::Failed(reason) => {
+            eprintln!("standard runtime: {reason}; falling back to cold boot");
+            for task in control_tasks {
+                task.abort();
+            }
+            let _ = running.stop_discarding_guest_state().await;
+            return RestoreOutcome::Fallback(hibernate::FallbackReason::RebindFailed);
         }
-        let _ = running.stop_discarding_guest_state().await;
-        return RestoreOutcome::Fallback(hibernate::FallbackReason::RebindFailed);
     }
 
     // Re-bind succeeded: delete memory file & metadata BEFORE opening ports
     // and marking Ready (`docs/dev/SANDBOX-SLEEP.md`, "After a restore").
-    hibernate::clear_hibernate_artifacts(engine_root);
+    snapshot_checkpoint::clear_all_restore_artifacts(engine_root);
     let published_tasks = match hosted::open_published_ports(
         &running.paths().vsock_socket,
         Arc::clone(&suspender),
@@ -875,7 +961,7 @@ async fn restore_and_wait(
             notify,
         )
     });
-    eprintln!("{}", hibernate::format_restored_line(restore_generation));
+    eprintln!("{}", restore_kind.format_restored_line(restore_generation));
     eprintln!(
         "standard runtime: restored VM is serving after {} ms (total_ms={})",
         booting.elapsed().as_millis(),
@@ -946,17 +1032,26 @@ async fn boot_and_wait(
     let handover_ms = phase.elapsed().as_millis();
     // Suspend (#5529) & hibernate (#6647): pauses/wakes, hibernate arming, and
     // from here on every token delivery, which it holds while the VM is paused.
-    let suspender = Arc::new(suspend::Suspender::new(
-        running.suspend_control(),
-        running.generation(),
-        tokens,
-        {
-            let hosted = paths.hosted.clone();
-            let mode = settings.egress_mode;
-            Box::new(move || hosted::read_tokens(&hosted, mode))
-        },
-        Box::new(|record| eprintln!("{}", record.line())),
-    ));
+    let vmm_sha = runner.vmm_identity().1;
+    let suspender = Arc::new(
+        suspend::Suspender::new(
+            running.suspend_control(vmm_sha.clone()),
+            running.generation(),
+            tokens,
+            {
+                let hosted = paths.hosted.clone();
+                let mode = settings.egress_mode;
+                Box::new(move || hosted::read_tokens(&hosted, mode))
+            },
+            Box::new(|record| eprintln!("{}", record.line())),
+        )
+        .with_snapshot_capture(snapshot_capture_context(
+            engine_root,
+            settings,
+            image,
+            vmm_sha,
+        )),
+    );
     let hibernate_control = Arc::new(hibernate::HibernateControl::normal());
     let executable = fs::canonicalize(std::env::current_exe()?)?;
     let phase = std::time::Instant::now();
@@ -1195,6 +1290,23 @@ async fn perform_hibernate(
         task.abort();
     }
     result
+}
+
+fn snapshot_capture_context(
+    engine_root: &Path,
+    settings: &PodSettings,
+    image: &AdmittedImage,
+    vmm_sha256: String,
+) -> suspend::SnapshotCaptureContext {
+    suspend::SnapshotCaptureContext {
+        engine_root: engine_root.to_owned(),
+        settings: settings.clone(),
+        image_disk_id: image.image_disk_id().to_owned(),
+        build_id: image.build_id_hex().to_owned(),
+        vmm_sha256,
+        runtime_image_digest: settings.runtime_image_digest.clone().unwrap_or_default(),
+        emit_line: Box::new(|line| eprintln!("{line}")),
+    }
 }
 
 fn ensure_private_dir(path: &Path) -> Result<PathBuf, PodRuntimeError> {

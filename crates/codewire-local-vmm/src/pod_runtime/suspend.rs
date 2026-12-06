@@ -13,22 +13,25 @@
 //! [`STATE_RECORD_INTERVAL`]; billing reads both.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_BOUND_REQUEST, HOSTED_HIBERNATE_REQUEST, HOSTED_REBIND_COMPLETE_REQUEST,
-    HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE, HOSTED_SUSPEND_REFUSED,
-    HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT, HostedMessage, HostedTokens,
+    HOSTED_SNAPSHOT_PAUSE_REQUEST, HOSTED_SUSPEND_ACCEPTED, HOSTED_SUSPEND_EXCHANGE,
+    HOSTED_SUSPEND_REFUSED, HOSTED_SUSPEND_REQUEST, HOSTED_SUSPEND_VSOCK_PORT, HostedMessage,
+    HostedTokens,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use uuid::Uuid;
 
-use super::PodRuntimeError;
-use super::hibernate::HibernateControl;
+use super::hibernate::{self, HibernateControl};
+use super::snapshot_checkpoint;
+use super::{PodRuntimeError, PodSettings};
+use crate::runner::RestoreBoot;
 
 /// What starts this runtime's record of a pause or resume. Guest output
 /// reaches the Pod log only escaped and prefixed with
@@ -58,6 +61,15 @@ pub(super) trait PausableVm: Send + Sync + 'static {
         &self,
         operation: Uuid,
     ) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
+    fn capture_snapshot_while_paused(
+        &self,
+        _operation: Uuid,
+    ) -> impl Future<Output = Result<RestoreBoot, PodRuntimeError>> + Send {
+        std::future::ready(Err(PodRuntimeError::GuestFailed(
+            "live snapshot checkpoint capture is not enabled".to_owned(),
+        )))
+    }
+    fn clear_snapshot_files(&self) {}
     fn resume(&self) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn thaw(&self, operation: Uuid) -> impl Future<Output = Result<(), PodRuntimeError>> + Send;
     fn deliver_tokens(
@@ -69,6 +81,17 @@ pub(super) trait PausableVm: Send + Sync + 'static {
 impl PausableVm for crate::runner::SuspendControl {
     async fn freeze_and_pause(&self, operation: Uuid) -> Result<(), PodRuntimeError> {
         Ok(Self::freeze_and_pause(self, operation).await?)
+    }
+
+    async fn capture_snapshot_while_paused(
+        &self,
+        operation: Uuid,
+    ) -> Result<RestoreBoot, PodRuntimeError> {
+        Ok(Self::capture_snapshot_while_paused(self, operation).await?)
+    }
+
+    fn clear_snapshot_files(&self) {
+        Self::clear_snapshot_files(self);
     }
 
     async fn resume(&self) -> Result<(), PodRuntimeError> {
@@ -156,14 +179,29 @@ impl Record {
 
 type ReadTokens = Box<dyn Fn() -> Result<HostedTokens, PodRuntimeError> + Send + Sync>;
 type RecordSink = Box<dyn Fn(&Record) + Send + Sync>;
+type SnapshotLineSink = Box<dyn Fn(&str) + Send + Sync>;
 
-/// A boot's suspend state. One lock serializes every pause, wake and token
-/// delivery, so a wake can't come between a pause's answer and the pause.
+/// Immutable per-boot metadata needed to capture and seal a live snapshot
+/// checkpoint while the VM stays paused (#7242).
+pub(super) struct SnapshotCaptureContext {
+    pub(super) engine_root: PathBuf,
+    pub(super) settings: PodSettings,
+    pub(super) image_disk_id: String,
+    pub(super) build_id: String,
+    pub(super) vmm_sha256: String,
+    pub(super) runtime_image_digest: String,
+    pub(super) emit_line: SnapshotLineSink,
+}
+
+/// A boot's suspend state. One lock serializes every pause, live snapshot
+/// capture, wake, and token delivery, so a wake can't come between a pause's
+/// answer and the pause or while `vm.snapshot` is still writing.
 pub(super) struct Suspender<V> {
     vm: V,
     generation: u64,
     read_tokens: ReadTokens,
     record: RecordSink,
+    snapshot_capture: Option<SnapshotCaptureContext>,
     /// True while a pause is in progress or active; lets `wake()` skip the
     /// mutex on hot inbound reads while the VM is running.
     paused: AtomicBool,
@@ -173,6 +211,9 @@ pub(super) struct Suspender<V> {
 struct State {
     /// The operation of the pause in force, while the VM is paused.
     paused: Option<Uuid>,
+    /// Whether this pause captured (or attempted) a live snapshot checkpoint
+    /// whose temporary files on the source PVC must be deleted on wake.
+    snapshot_artifacts_present: bool,
     /// The tokens the guest last applied.
     delivered: HostedTokens,
     sequence: u64,
@@ -195,15 +236,22 @@ impl<V: PausableVm> Suspender<V> {
             generation,
             read_tokens,
             record,
+            snapshot_capture: None,
             paused: AtomicBool::new(false),
             state: tokio::sync::Mutex::new(State {
                 paused: None,
+                snapshot_artifacts_present: false,
                 delivered,
                 sequence: 0,
                 since_unix_ms: now_unix_ms(),
                 state_written: None,
             }),
         }
+    }
+
+    pub(super) fn with_snapshot_capture(mut self, context: SnapshotCaptureContext) -> Self {
+        self.snapshot_capture = Some(context);
+        self
     }
 
     #[cfg(test)]
@@ -242,9 +290,102 @@ impl<V: PausableVm> Suspender<V> {
         Ok(true)
     }
 
+    /// Answers a guest's `snapshot\n` request, freezes & pauses the VM, and
+    /// captures a sealed live Cloud Hypervisor `vm.snapshot` into
+    /// `checkpoints/snapshot` + `snapshot-checkpoint/{record.json,generation}`
+    /// while holding the pause mutex (#7242).
+    ///
+    /// Emits `vm-snapshot-record` BEFORE `vm-pause-record {"event":"paused"}`
+    /// so orchestration sees both durable artifacts and the host log line as
+    /// soon as the fresh pause is observed. If `vm.snapshot` fails or times
+    /// out, cleans up partial files and leaves the VM paused so disk-only live
+    /// snapshot still succeeds cleanly.
+    pub(super) async fn suspend_and_snapshot<F>(
+        &self,
+        answer: impl FnOnce(bool) -> F,
+    ) -> Result<bool, PodRuntimeError>
+    where
+        F: Future<Output = ()>,
+    {
+        let mut state = self.state.lock().await;
+        let snapshot_ctx = if state.paused.is_none() {
+            self.snapshot_capture
+                .as_ref()
+                .filter(|ctx| hibernate::is_valid_runtime_image_digest(&ctx.runtime_image_digest))
+        } else {
+            None
+        };
+        let Some(ctx) = snapshot_ctx else {
+            answer(false).await;
+            return Ok(false);
+        };
+        self.paused.store(true, Ordering::Release);
+        answer(true).await;
+        let operation = Uuid::new_v4();
+        if let Err(error) = self.vm.freeze_and_pause(operation).await {
+            self.paused.store(false, Ordering::Release);
+            return Err(error);
+        }
+        state.paused = Some(operation);
+        // Leave `snapshot_artifacts_present = true` even when capture fails or
+        // times out so `wake()` retries cleanup after `vm.resume()` in case
+        // Cloud Hypervisor was still flushing `checkpoints/out-<op>/vmm`.
+        state.snapshot_artifacts_present = true;
+        let timeout = hibernate::hibernate_timeout(ctx.settings.memory_mib);
+        match tokio::time::timeout(timeout, self.vm.capture_snapshot_while_paused(operation)).await
+        {
+            Ok(Ok(restore_boot)) => {
+                let record = hibernate::build_record(
+                    &ctx.settings,
+                    &ctx.image_disk_id,
+                    &ctx.build_id,
+                    self.generation,
+                    ctx.vmm_sha256.clone(),
+                    ctx.runtime_image_digest.clone(),
+                    restore_boot,
+                );
+                match snapshot_checkpoint::write_snapshot_record(&ctx.engine_root, &record) {
+                    Ok(()) => {
+                        (ctx.emit_line)(&snapshot_checkpoint::format_captured_line(&record));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "standard runtime: failed to write snapshot checkpoint record: {error}"
+                        );
+                        snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
+                        self.vm.clear_snapshot_files();
+                        (ctx.emit_line)(&snapshot_checkpoint::format_capture_failed_line(
+                            "record-write-failed",
+                        ));
+                    }
+                }
+            }
+            Ok(Err(error)) => {
+                eprintln!("standard runtime: live snapshot checkpoint capture failed: {error}");
+                snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
+                self.vm.clear_snapshot_files();
+                (ctx.emit_line)(&snapshot_checkpoint::format_capture_failed_line(
+                    "capture-failed",
+                ));
+            }
+            Err(_) => {
+                eprintln!("standard runtime: live snapshot checkpoint capture timed out");
+                snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
+                self.vm.clear_snapshot_files();
+                (ctx.emit_line)(&snapshot_checkpoint::format_capture_failed_line(
+                    "capture-timed-out",
+                ));
+            }
+        }
+        self.note(&mut state, PauseEvent::Paused);
+        Ok(true)
+    }
+
     /// Wakes a paused VM: resumes its vCPUs, delivers any token renewed since
-    /// the pause while the workload is still frozen, then thaws it. A VM that
-    /// isn't paused is left alone. Returns whether it woke.
+    /// the pause while the workload is still frozen, then thaws it. Removes
+    /// any temporary live-snapshot checkpoint files from the source PVC so
+    /// thin-LVM blocks are reclaimed immediately. A VM that isn't paused is
+    /// left alone. Returns whether it woke.
     pub(super) async fn wake(&self) -> Result<bool, PodRuntimeError> {
         if !self.paused.load(Ordering::Acquire) {
             return Ok(false);
@@ -254,14 +395,22 @@ impl<V: PausableVm> Suspender<V> {
             self.paused.store(false, Ordering::Release);
             return Ok(false);
         };
+        let clear_snapshot = state.snapshot_artifacts_present;
         self.vm.resume().await?;
         state.paused = None;
+        state.snapshot_artifacts_present = false;
         self.note(&mut state, PauseEvent::Resumed);
         // The workload thaws whatever the delivery did; a failed delivery is
         // this wake's error, as a failed refresh is the running loop's.
         let delivered = self.deliver_if_renewed(&mut state).await;
         let thawed = self.vm.thaw(operation).await;
         self.paused.store(false, Ordering::Release);
+        if clear_snapshot {
+            if let Some(ctx) = self.snapshot_capture.as_ref() {
+                snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
+            }
+            self.vm.clear_snapshot_files();
+        }
         thawed?;
         delivered.map(|()| true)
     }
@@ -340,9 +489,9 @@ pub(super) async fn stop_awake<V: PausableVm, T>(
     stop.await
 }
 
-/// Listens for the guest's suspend, hibernate, restore re-bind completion, and
-/// bind-completion (`bound\n`) requests on vsock 7784 until the Pod ends
-/// (#5529, #6647, #6836).
+/// Listens for the guest's suspend, live snapshot pause (`snapshot\n`),
+/// hibernate, restore re-bind completion, and bind-completion (`bound\n`)
+/// requests on vsock 7784 until the Pod ends (#5529, #6647, #6836, #7242).
 pub(super) fn listen<V: PausableVm>(
     vsock_socket: &Path,
     suspender: Arc<Suspender<V>>,
@@ -400,6 +549,9 @@ where
 
 /// Reads one newline-terminated request line (at most 16 bytes):
 /// - `suspend\n`: pauses the VM (refused if hibernate is already armed).
+/// - `snapshot\n`: pauses the VM and captures a live Cloud Hypervisor
+///   `vm.snapshot` into `checkpoints/snapshot` (refused if hibernate is armed
+///   or runtime digest is absent).
 /// - `hibernate\n`: arms hibernate-on-SIGTERM (at most once; non-billing).
 /// - `rebind-ok\n`: signals post-restore re-bind complete (at most once, only
 ///   while actively restoring), and notifies `bound_notify` when present.
@@ -427,6 +579,18 @@ where
         }
         return suspender
             .suspend(|accepted| async move {
+                write_control_reply(&mut stream, accepted).await;
+            })
+            .await
+            .map(drop);
+    }
+    if line.as_slice() == HOSTED_SNAPSHOT_PAUSE_REQUEST {
+        if hibernate.is_armed() {
+            write_control_reply(&mut stream, false).await;
+            return Ok(());
+        }
+        return suspender
+            .suspend_and_snapshot(|accepted| async move {
                 write_control_reply(&mut stream, accepted).await;
             })
             .await

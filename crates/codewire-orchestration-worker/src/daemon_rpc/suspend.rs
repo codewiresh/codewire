@@ -34,7 +34,12 @@ pub async fn environment_daemon_suspend_for_worker(
             .await?;
     let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
     match client
-        .suspend(authorize(v1::SuspendRequest {}, &token)?)
+        .suspend(authorize(
+            v1::SuspendRequest {
+                capture_memory: false,
+            },
+            &token,
+        )?)
         .await
     {
         Ok(response) if response.get_ref().accepted => Ok(DaemonSuspend::Accepted),

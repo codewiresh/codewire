@@ -13,6 +13,8 @@
 mod sleep;
 #[cfg(target_os = "linux")]
 pub use sleep::Hibernation;
+#[cfg(target_os = "linux")]
+pub(super) use sleep::build_hibernate_restore;
 #[cfg(target_os = "macos")]
 mod vz;
 #[cfg(target_os = "macos")]

@@ -191,7 +191,7 @@ impl CloudHypervisorRunner {
     }
 }
 
-fn build_hibernate_restore(
+pub(in crate::runner) fn build_hibernate_restore(
     input: &Path,
     request: &CreateVmRequest,
     operation_id: Uuid,

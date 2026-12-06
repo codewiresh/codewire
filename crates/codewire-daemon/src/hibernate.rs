@@ -54,6 +54,17 @@ pub struct ReboundIdentity {
     pub operation_generation: u64,
 }
 
+/// Non-blocking result of inspecting guest PID 1's restore settings file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRestore {
+    /// No restore settings file exists yet, or its `restore_generation` is no
+    /// newer than the last restore already observed by this daemon.
+    None,
+    /// Guest PID 1 published a strictly newer `restore_generation` before
+    /// thawing `/workload`: this VM woke inside a restored Pod.
+    Pending,
+}
+
 /// What a hibernate and post-restore re-bind need from the hosted daemon's
 /// process: its access listeners/tailnet, the Pod's runtime, and binding.
 pub trait HibernatePlatform: Send + Sync + 'static {
@@ -79,6 +90,19 @@ pub trait HibernatePlatform: Send + Sync + 'static {
     /// serving with the new Pod's authority, so Pod ports open and the memory
     /// file is deleted.
     fn on_rebind_serving(&self) -> Pending<'_, ()>;
+
+    /// Non-blocking check whether guest PID 1 has already published a strictly
+    /// newer `/run/codewire-hosted/restore/settings.json` before thawing
+    /// `/workload` (#7242). Used by [`crate::suspend`] on wake so a snapshot
+    /// fork transitions straight into post-restore re-bind without releasing
+    /// the source's platform connections or reporting a wake.
+    ///
+    /// Returns `Ok(PendingRestore::None)` only when the file is absent
+    /// (`NotFound`) or its generation is `<= last_seen`; returns `Err` on any
+    /// non-`NotFound` I/O error or malformed JSON so the caller fails closed.
+    fn check_pending_restore(&self) -> Result<PendingRestore, String> {
+        Ok(PendingRestore::None)
+    }
 }
 
 static INSTALLED: OnceLock<Arc<dyn HibernatePlatform>> = OnceLock::new();
@@ -123,6 +147,58 @@ impl Hibernate {
     pub(crate) fn with_answer_lead(mut self, lead: Duration) -> Self {
         self.answer_lead = lead;
         self
+    }
+
+    /// Checks whether guest PID 1 published newer restore settings before
+    /// thawing `/workload` (proving this VM restored into a new Pod from a
+    /// live snapshot checkpoint, #7242). Any non-`NotFound` I/O error or
+    /// malformed JSON returns `Err` so the caller fails closed.
+    pub(crate) fn check_pending_restore(&self) -> Result<PendingRestore, String> {
+        self.platform.check_pending_restore()
+    }
+
+    /// Fails closed when restore-settings inspection errors on wake from
+    /// `Suspend`: keeps platform connections and the credential bridge held,
+    /// wipes the source Pod's daemon credential, severs pre-snapshot
+    /// connections, and leaves the daemon closed (#3046 / #4002 / #7242).
+    pub(crate) async fn fail_closed_restore_check(
+        &self,
+        auth: &DaemonAuth,
+        bridge: &CredentialBridge,
+    ) {
+        self.hibernating.store(true, Ordering::SeqCst);
+        self.platform.hold_for_hibernate();
+        bridge.hold().await;
+        auth.begin_hosted_rebind();
+        auth.end_pre_hibernate_connections();
+    }
+
+    /// Runs the full post-restore re-bind sequence when a `Suspend`-paused VM
+    /// wakes inside a new Pod restored from a live snapshot checkpoint (#7242):
+    /// holds/clears platform tokens, synchronously wipes the source Pod's
+    /// daemon credential and severs pre-snapshot connections, re-binds via
+    /// `BindWorkspace` as the fork's new environment/Pod, rotates the
+    /// credential bridge, installs the new daemon credential, and signals
+    /// `rebind-ok`.
+    pub(crate) async fn rebind_from_snapshot_restore(
+        &self,
+        auth: &DaemonAuth,
+        bridge: &CredentialBridge,
+    ) {
+        if self.hibernating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.platform.hold_for_hibernate();
+        bridge.hold().await;
+        auth.begin_hosted_rebind();
+        auth.end_pre_hibernate_connections();
+        complete_rebind(
+            Arc::clone(&self.platform),
+            auth.clone(),
+            bridge.clone(),
+            Arc::clone(&self.hibernating),
+        )
+        .await;
     }
 
     /// Arms hibernate-on-SIGTERM in the Pod's runtime and prepares this
@@ -193,7 +269,15 @@ async fn run_rebind(
 ) {
     tokio::time::sleep(answer_lead).await;
     auth.end_pre_hibernate_connections();
+    complete_rebind(platform, auth, bridge, hibernating).await;
+}
 
+async fn complete_rebind(
+    platform: Arc<dyn HibernatePlatform>,
+    auth: DaemonAuth,
+    bridge: CredentialBridge,
+    hibernating: Arc<AtomicBool>,
+) {
     let rebound = match platform.wait_for_restore_and_rebind().await {
         Ok(rebound) => rebound,
         Err(error) => {

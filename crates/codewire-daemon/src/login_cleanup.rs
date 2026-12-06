@@ -175,14 +175,30 @@ pub(crate) fn clear_logins_on_environment_change(
     }
 }
 
-/// What a hosted daemon runs once bound, before any login writer starts.
+/// What a hosted daemon runs once bound (or after a snapshot-fork re-bind),
+/// before any login writer starts.
 #[cfg(target_os = "linux")]
 pub fn clear_logins_for_bound_environment(config: &crate::Config, environment_id: uuid::Uuid) {
-    let codex = CodexHome::default();
-    let claude = ClaudeHome::new(&config.home_root, &config.workspace_root);
-    let antigravity = AntigravityHome::new(&config.home_root);
-    clear_logins_on_environment_change(
+    clear_logins_for_bound_environment_roots(
         &config.home_root,
+        &config.workspace_root,
+        environment_id,
+    );
+}
+
+/// [`clear_logins_for_bound_environment`] over explicit home and workspace
+/// roots, used both at initial bind and during post-restore re-bind (#7242).
+#[cfg(target_os = "linux")]
+pub fn clear_logins_for_bound_environment_roots(
+    home_root: &std::path::Path,
+    workspace_root: &std::path::Path,
+    environment_id: uuid::Uuid,
+) {
+    let codex = CodexHome::default();
+    let claude = ClaudeHome::new(home_root, workspace_root);
+    let antigravity = AntigravityHome::new(home_root);
+    clear_logins_on_environment_change(
+        home_root,
         &environment_id.hyphenated().to_string(),
         None,
         || clear_logins(&codex, &claude).and(clear_antigravity_login(&antigravity)),

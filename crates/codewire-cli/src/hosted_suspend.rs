@@ -2,7 +2,7 @@
 //! `docs/dev/IDLE-STOP.md`, "Suspend"): the platform connections it holds
 //! closed, and the pause it asks the Pod's runtime for over vsock.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use codewire_daemon::suspend::{Pending, SuspendPlatform};
 use codewire_workspace_access::quiet::PlatformQuiet;
@@ -60,11 +60,11 @@ pub(crate) fn pause_while_unbound()
 
 pub(crate) struct HostedSuspend {
     quiet: PlatformQuiet,
-    binding: Arc<BindingClient>,
+    binding: Arc<Mutex<Arc<BindingClient>>>,
 }
 
 impl HostedSuspend {
-    pub(crate) fn new(quiet: PlatformQuiet, binding: Arc<BindingClient>) -> Self {
+    pub(crate) fn new(quiet: PlatformQuiet, binding: Arc<Mutex<Arc<BindingClient>>>) -> Self {
         Self { quiet, binding }
     }
 }
@@ -82,14 +82,23 @@ impl SuspendPlatform for HostedSuspend {
         Box::pin(codewire_vmm_guest_probe::hosted_control::request_suspend())
     }
 
+    fn ask_snapshot_pause(&self) -> Pending<'_, std::io::Result<bool>> {
+        Box::pin(codewire_vmm_guest_probe::hosted_control::request_snapshot_pause())
+    }
+
     fn report_wake(&self) -> Pending<'_, ()> {
         Box::pin(async {
             tracing::info!("the sandbox resumed from a suspend");
+            let binding = self
+                .binding
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             // Liveness moves a resumed Sandbox whose daemon reported no wake
             // within 60 s to error, so a failed report is tried again well
             // inside that.
             for attempt in 1..=WAKE_REPORT_ATTEMPTS {
-                match self.binding.report_wake().await {
+                match binding.report_wake().await {
                     Ok(()) => return,
                     Err(error) => {
                         tracing::warn!(attempt, error = ?error, "the wake report failed");

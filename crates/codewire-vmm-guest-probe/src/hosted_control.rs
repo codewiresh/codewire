@@ -60,6 +60,10 @@ pub const HOSTED_LOG_MAX_LINE: usize = 4_096;
 /// to be paused: nothing it sends resumes it.
 pub const HOSTED_SUSPEND_VSOCK_PORT: u32 = 7_784;
 pub const HOSTED_SUSPEND_REQUEST: &[u8; 8] = b"suspend\n";
+/// Pauses the VM and captures a sealed live Cloud Hypervisor `vm.snapshot`
+/// under `/state/runtime/vms/<vm>/checkpoints/snapshot` alongside
+/// `/state/runtime/snapshot-checkpoint/{record.json,generation}` (#7242).
+pub const HOSTED_SNAPSHOT_PAUSE_REQUEST: &[u8; 9] = b"snapshot\n";
 /// Arms hibernate-on-SIGTERM in `pod-runtime` (`docs/dev/SANDBOX-SLEEP.md`, #6647).
 pub const HOSTED_HIBERNATE_REQUEST: &[u8; 10] = b"hibernate\n";
 /// Sent by a restored hosted daemon after its new `BindWorkspace` succeeds
@@ -170,6 +174,13 @@ async fn request_suspend_at(socket_path: &std::path::Path) -> std::io::Result<bo
 #[cfg(target_os = "linux")]
 pub async fn request_suspend() -> std::io::Result<bool> {
     send_sleep_request(HOSTED_SUSPEND_REQUEST).await
+}
+
+/// Asks the Pod's runtime to freeze, pause, and capture a live Cloud Hypervisor
+/// `vm.snapshot` for an intercepted `standard` Sandbox snapshot (#7242).
+#[cfg(target_os = "linux")]
+pub async fn request_snapshot_pause() -> std::io::Result<bool> {
+    send_sleep_request(HOSTED_SNAPSHOT_PAUSE_REQUEST).await
 }
 
 /// Asks the Pod's runtime to arm hibernate on the next SIGTERM (#6647).

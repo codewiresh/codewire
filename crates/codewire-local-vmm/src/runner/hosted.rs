@@ -18,9 +18,13 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{RunnerError, RunningVm};
+use super::{CreateVmRequest, RestoreBoot, RunnerError, RunningVm};
 use crate::ch_api::ChApiClient;
+use crate::host::path::PrivateRoot;
 use crate::hybrid_vsock::{HybridVsockError, connect_hybrid_vsock};
+use crate::state::{
+    CHECKPOINT_OUT_PREFIX, CHECKPOINT_SNAPSHOT, checkpoint_tree_names, remove_checkpoint_tree,
+};
 
 /// One exchange: the guest's hello, the message and its reply.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,23 +57,40 @@ impl RunningVm {
         .await
     }
 
-    /// What a standard Pod's runtime needs to suspend and wake this boot
-    /// from tasks that don't own it (#5529): the VMM's API, the guest's
-    /// checkpoint hook and hosted control, and this boot's identity.
-    pub fn suspend_control(&self) -> SuspendControl {
+    /// What a standard Pod's runtime needs to suspend, capture a live snapshot
+    /// checkpoint while paused, and wake this boot from tasks that don't own
+    /// it (#5529, #7242): the VMM's API, the guest's checkpoint hook and hosted
+    /// control, and this boot's identity.
+    pub fn suspend_control(&self, vmm_sha256: String) -> SuspendControl {
+        let setup_disk_bytes = self
+            .setup_disk
+            .as_ref()
+            .map(|setup| setup.file.size)
+            .or_else(|| {
+                self.request
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.setup_disk_bytes)
+            });
         SuspendControl {
             api: self.api.clone(),
             socket: self.paths().vsock_socket.clone(),
             token: self.token.clone(),
             vm_id: self.vm_id(),
             generation: self.generation(),
+            checkpoints_dir: self.paths().checkpoints_dir.clone(),
+            request: Box::new(self.request.clone()),
+            setup_disk_bytes,
+            docker: self.docker_disk.is_some(),
+            vmm_sha256,
         }
     }
 }
 
-/// A boot's suspend and wake (#5529), held apart from its [`RunningVm`] so the
-/// Pod runtime's listeners can wake it. Every call is the host's: the guest
-/// can ask for a pause, never for a resume.
+/// A boot's suspend, live snapshot checkpoint capture, and wake (#5529, #7242),
+/// held apart from its [`RunningVm`] so the Pod runtime's listeners can pause,
+/// snapshot, and wake it. Every call is the host's: the guest can ask for a
+/// pause or snapshot-pause, never for a resume.
 #[derive(Clone)]
 pub struct SuspendControl {
     api: ChApiClient,
@@ -77,6 +98,11 @@ pub struct SuspendControl {
     token: Zeroizing<String>,
     vm_id: Uuid,
     generation: u64,
+    checkpoints_dir: PathBuf,
+    request: Box<CreateVmRequest>,
+    setup_disk_bytes: Option<u64>,
+    docker: bool,
+    vmm_sha256: String,
 }
 
 impl SuspendControl {
@@ -95,6 +121,90 @@ impl SuspendControl {
             return Err(error.into());
         }
         Ok(())
+    }
+
+    /// Captures a sealed Cloud Hypervisor `vm.snapshot` into
+    /// `checkpoints/snapshot` while the VM is already frozen and paused
+    /// (#7242), without stopping or resuming the VMM. Preserves the
+    /// `checkpoints/` directory inode so Landlock rules remain intact.
+    pub async fn capture_snapshot_while_paused(
+        &self,
+        operation: Uuid,
+    ) -> Result<RestoreBoot, RunnerError> {
+        let checkpoints = PrivateRoot::open(&self.checkpoints_dir)?;
+        for name in checkpoint_tree_names(&checkpoints)? {
+            if name == CHECKPOINT_SNAPSHOT || name.starts_with(CHECKPOINT_OUT_PREFIX) {
+                remove_checkpoint_tree(&checkpoints, &name)?;
+            }
+        }
+        let out_name = format!("{CHECKPOINT_OUT_PREFIX}{operation}");
+        let out = checkpoints.create_dir(Path::new(&out_name), 0o700)?;
+        let vmm = PrivateRoot::open(&out)?.create_dir(Path::new("vmm"), 0o700)?;
+        let timeout = super::checkpoint::snapshot_timeout(self.request.memory_mib);
+        if let Err(error) = self.api.snapshot(&vmm, timeout).await {
+            // Best effort cleanup; the VM stays paused for disk-only capture.
+            let _ = remove_checkpoint_tree(&checkpoints, &out_name);
+            return Err(error.into());
+        }
+        let memory_bytes = match super::checkpoint::seal_vmm_files(&vmm, self.request.memory_mib) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // Best effort cleanup of incomplete snapshot staging files.
+                let _ = remove_checkpoint_tree(&checkpoints, &out_name);
+                return Err(error);
+            }
+        };
+        if let Err(error) = PrivateRoot::open(&out).and_then(|out_root| {
+            out_root.move_private_directory_to(
+                Path::new("vmm"),
+                &checkpoints,
+                Path::new(CHECKPOINT_SNAPSHOT),
+            )
+        }) {
+            // Best effort cleanup of staging and partial destination trees.
+            let _ = remove_checkpoint_tree(&checkpoints, &out_name);
+            let _ = remove_checkpoint_tree(&checkpoints, CHECKPOINT_SNAPSHOT);
+            return Err(error.into());
+        }
+        if let Err(error) = remove_checkpoint_tree(&checkpoints, &out_name) {
+            // Best effort cleanup of already-moved snapshot destination tree.
+            let _ = remove_checkpoint_tree(&checkpoints, CHECKPOINT_SNAPSHOT);
+            return Err(error.into());
+        }
+        let snapshot_dir = checkpoints.path().join(CHECKPOINT_SNAPSHOT);
+        match super::checkpoint::build_hibernate_restore(
+            &snapshot_dir,
+            &self.request,
+            operation,
+            memory_bytes,
+            self.setup_disk_bytes,
+            self.docker,
+            self.vmm_sha256.clone(),
+        ) {
+            Ok(restore) => Ok(restore),
+            Err(error) => {
+                // Best effort cleanup if building metadata failed.
+                let _ = remove_checkpoint_tree(&checkpoints, CHECKPOINT_SNAPSHOT);
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes `checkpoints/snapshot` and any staging `checkpoints/out-*`
+    /// directories while keeping `checkpoints/` itself in place for Landlock.
+    pub fn clear_snapshot_files(&self) {
+        let Ok(checkpoints) = PrivateRoot::open(&self.checkpoints_dir) else {
+            return;
+        };
+        let Ok(names) = checkpoint_tree_names(&checkpoints) else {
+            return;
+        };
+        for name in names {
+            if name == CHECKPOINT_SNAPSHOT || name.starts_with(CHECKPOINT_OUT_PREFIX) {
+                // Best effort: cleanup runs on wake or after failure.
+                let _ = remove_checkpoint_tree(&checkpoints, &name);
+            }
+        }
     }
 
     /// Resumes every vCPU. The workload stays frozen until [`Self::thaw`].

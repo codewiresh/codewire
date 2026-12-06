@@ -109,6 +109,29 @@ impl HostKeyStore {
         write_owner_only(&path, encoded.as_bytes())
     }
 
+    /// Removes every stored per-generation SSH host key (`ssh_host_ed25519_g*`)
+    /// so a restored hibernate or snapshot fork generates a fresh host key
+    /// even when its binding generation equals the source's (#7242).
+    pub fn remove_all(&self) -> io::Result<()> {
+        let entries = match fs::read_dir(&self.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(HOST_KEY_PREFIX) {
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn path(&self, generation: u64) -> PathBuf {
         self.directory
             .join(format!("{HOST_KEY_PREFIX}{generation}"))

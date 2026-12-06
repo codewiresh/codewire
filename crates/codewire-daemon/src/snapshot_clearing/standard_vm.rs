@@ -20,6 +20,9 @@ use codewire_ext4_scrub::{SystemTools, Tools, e2fsck, punch_unreadable_blocks};
 use super::block::{BlockClearingError, clear_logins_at};
 use super::{ClearingReport, LoginKind};
 
+mod live_checkpoint;
+pub use live_checkpoint::verify_live_checkpoint_standard_vm_volume;
+
 /// Relative path from the `standard` PVC root to the VM's persistent state disk
 /// (`POD_VM_ID` in `crates/codewire-local-vmm/src/pod_runtime.rs`).
 const STATE_DISK_COMPONENTS: [&str; 5] = [
@@ -57,13 +60,14 @@ const STATE_DISK_ENVIRONMENT_BOUND_TREES: [&[&str]; 4] = [
     &["codewire", "cw-runtime"],
 ];
 
-/// Host-side hibernate artifacts on a `standard` Sandbox's PVC that a product
-/// snapshot or fork must never keep (`docs/dev/SANDBOX-SLEEP.md`, #6647):
-/// - `runtime/vms/<POD_VM_ID>/checkpoints` holds the VMM memory image
-///   (`memory-ranges`, `config.json`, `state.json`, and any staging tree).
-/// - `runtime/hibernate` holds the sibling hibernate metadata record and
-///   one-shot generation guard.
-const STANDARD_VM_HOST_HIBERNATE_TREES: [&[&str]; 2] = [
+/// Host-side hibernate and live-snapshot checkpoint artifacts on a `standard`
+/// Sandbox's PVC that a disk-only snapshot or fork must never keep
+/// (`docs/dev/SANDBOX-SLEEP.md`, #6647, #7242):
+/// - `runtime/vms/<POD_VM_ID>/checkpoints` holds VMM memory images
+///   (`in/`, `snapshot/`, and any staging tree).
+/// - `runtime/hibernate` holds hibernate metadata and its generation guard.
+/// - `runtime/snapshot-checkpoint` holds live-snapshot checkpoint metadata.
+const STANDARD_VM_HOST_HIBERNATE_TREES: [&[&str]; 3] = [
     &[
         "runtime",
         "vms",
@@ -71,6 +75,7 @@ const STANDARD_VM_HOST_HIBERNATE_TREES: [&[&str]; 2] = [
         "checkpoints",
     ],
     &["runtime", "hibernate"],
+    &["runtime", "snapshot-checkpoint"],
 ];
 
 /// Clear the nested ext4 `state.raw` image on a `standard` Sandbox's mounted
@@ -174,262 +179,4 @@ fn sync_path(path: &Path) -> Result<(), BlockClearingError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
-    use std::process::Command;
-
-    use codewire_ext4_scrub::files::{self, Lookup};
-
-    use super::*;
-
-    const TOKEN: &str = "synthetic-standard-vm-clearing-token";
-
-    fn codex_login() -> String {
-        format!(
-            r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"{TOKEN}","refresh_token":"codewire-managed-no-refresh-token"}}}}"#
-        )
-    }
-
-    fn claude_login() -> String {
-        let nonce = "0123456789abcdef0123456789abcdef";
-        format!(
-            r#"{{"claudeAiOauth":{{"accessToken":"{TOKEN}","refreshToken":"codewire-managed-no-refresh-token-{nonce}"}},"mcpOAuth":{{"kept":"no"}}}}"#
-        )
-    }
-
-    fn antigravity_login() -> String {
-        let marker = crate::delivered_logins::antigravity::ANTIGRAVITY_MANAGED_REFRESH_TOKEN;
-        format!(
-            r#"{{"auth_method":"consumer","token":{{"access_token":"{TOKEN}","refresh_token":"{marker}"}}}}"#
-        )
-    }
-
-    fn tool(name: &str) -> PathBuf {
-        ["/usr/sbin", "/usr/bin", "/sbin"]
-            .iter()
-            .map(|directory| Path::new(directory).join(name))
-            .find(|path| path.is_file())
-            .unwrap_or_else(|| panic!("{name} for standard VM clearing tests"))
-    }
-
-    fn make_standard_pvc_with_state_disk(scratch: &Path) -> PathBuf {
-        let disks_dir = scratch.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/disks");
-        fs::create_dir_all(&disks_dir).unwrap();
-        let disk = disks_dir.join("state.raw");
-        File::create(&disk)
-            .unwrap()
-            .set_len(32 * 1024 * 1024)
-            .unwrap();
-        let status = Command::new(tool("mkfs.ext4"))
-            .args(["-q", "-F", "-b", "4096", "-E", "nodiscard"])
-            .arg(&disk)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        fs::set_permissions(&disk, fs::Permissions::from_mode(0o600)).unwrap();
-        disk
-    }
-
-    fn debugfs_setup(disk: &Path, request: &str) {
-        let output = Command::new(tool("debugfs"))
-            .args(["-w", "-R", request])
-            .arg(disk)
-            .env_clear()
-            .env("LC_ALL", "C")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{request}: {:?}", output);
-    }
-
-    fn plant(disk: &Path, scratch: &Path, destination: &str, contents: &str) {
-        let host = scratch.join("planted");
-        fs::write(&host, contents).unwrap();
-        debugfs_setup(
-            disk,
-            &format!("write {} {destination}", host.to_str().unwrap()),
-        );
-        fs::remove_file(host).unwrap();
-    }
-
-    fn holds_token(disk: &Path) -> bool {
-        fs::read(disk)
-            .unwrap()
-            .windows(TOKEN.len())
-            .any(|window| window == TOKEN.as_bytes())
-    }
-
-    #[tokio::test]
-    async fn clears_delivered_logins_and_environment_trees_inside_standard_state_raw() {
-        let scratch = tempfile::tempdir().unwrap();
-        let pvc = scratch.path().join("pvc");
-        fs::create_dir(&pvc).unwrap();
-        let disk = make_standard_pvc_with_state_disk(&pvc);
-
-        for dir in [
-            "agent-homes",
-            "agent-homes/codex",
-            "home",
-            "home/.codex",
-            "home/.claude",
-            "home/.gemini",
-            "home/.gemini/antigravity-cli",
-            "home/.codewire",
-            "home/.codewire/daemon",
-            "home/.codewire/daemon/sessions",
-            "home/.codewire/tmp",
-            "home/.local",
-            "home/.local/state",
-            "home/.local/state/codewire",
-            "home/.local/state/codewire/platform-managed-agents-v1",
-            "codewire",
-            "codewire/cw-runtime",
-        ] {
-            debugfs_setup(&disk, &format!("mkdir {dir}"));
-        }
-
-        plant(
-            &disk,
-            scratch.path(),
-            "agent-homes/codex/auth.json",
-            &codex_login(),
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.codex/auth.json",
-            &codex_login(),
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.claude/.credentials.json",
-            &claude_login(),
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.gemini/antigravity-cli/antigravity-oauth-token",
-            &antigravity_login(),
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.codewire/daemon/sessions/s1.log",
-            "session-data",
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.local/state/codewire/platform-managed-agents-v1/book",
-            "agent-book",
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "home/.codewire/tmp/scratch",
-            "tmp-data",
-        );
-        plant(
-            &disk,
-            scratch.path(),
-            "codewire/cw-runtime/selected",
-            "env-1",
-        );
-        plant(&disk, scratch.path(), "home/keep.txt", "user-work-kept");
-
-        assert!(holds_token(&disk));
-        let before = fs::metadata(&disk).unwrap();
-
-        let report = clear_standard_vm_volume(&pvc).await.unwrap();
-        assert_eq!(report.logins_removed, 4);
-        assert_eq!(report.trees_removed, 4);
-        assert!(
-            !holds_token(&disk),
-            "token bytes must not remain anywhere in state.raw after clearing and punching"
-        );
-
-        let kept = files::read_file(&SystemTools, &disk, &["home"], "keep.txt")
-            .await
-            .unwrap();
-        assert_eq!(kept, b"user-work-kept");
-        assert!(matches!(
-            files::lookup_directory(&SystemTools, &disk, &["codewire", "cw-runtime"])
-                .await
-                .unwrap(),
-            Lookup::Absent
-        ));
-
-        let after = fs::metadata(&disk).unwrap();
-        assert_eq!(before.ino(), after.ino());
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before.mode(), after.mode());
-    }
-
-    #[tokio::test]
-    async fn refuses_missing_or_symlinked_standard_state_disk() {
-        let scratch = tempfile::tempdir().unwrap();
-        let empty = scratch.path().join("empty");
-        fs::create_dir(&empty).unwrap();
-        assert!(matches!(
-            clear_standard_vm_volume(&empty).await,
-            Err(BlockClearingError::Undecided(_))
-        ));
-
-        let linked = scratch.path().join("linked");
-        let disks_dir = linked.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/disks");
-        fs::create_dir_all(&disks_dir).unwrap();
-        let real = scratch.path().join("elsewhere.raw");
-        fs::write(&real, b"not-in-pvc").unwrap();
-        symlink(&real, disks_dir.join("state.raw")).unwrap();
-        assert!(matches!(
-            clear_standard_vm_volume(&linked).await,
-            Err(BlockClearingError::Undecided(_))
-        ));
-    }
-
-    /// `docs/dev/SANDBOX-SLEEP.md` (#6647): product snapshots and forks never
-    /// keep a hibernate memory file or metadata record, and symlinks planted on
-    /// those paths fail closed without touching their target.
-    #[tokio::test]
-    async fn removes_hibernate_memory_files_and_refuses_symlinks() {
-        let scratch = tempfile::tempdir().unwrap();
-        let pvc = scratch.path().join("pvc");
-        fs::create_dir(&pvc).unwrap();
-        let _disk = make_standard_pvc_with_state_disk(&pvc);
-
-        // Plant sealed (0400) VMM memory files and sibling hibernate metadata.
-        let ckpt_in = pvc.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/checkpoints/in");
-        fs::create_dir_all(&ckpt_in).unwrap();
-        for name in ["config.json", "state.json", "memory-ranges"] {
-            let path = ckpt_in.join(name);
-            fs::write(&path, b"hibernated-ram-and-state").unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
-        }
-        let hib_dir = pvc.join("runtime/hibernate");
-        fs::create_dir_all(&hib_dir).unwrap();
-        fs::write(hib_dir.join("record.json"), b"{\"generation\":2}").unwrap();
-        fs::write(hib_dir.join("generation"), b"2\n").unwrap();
-
-        let report = clear_standard_vm_volume(&pvc).await.unwrap();
-        assert_eq!(report.trees_removed, 2);
-        assert!(
-            !pvc.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/checkpoints")
-                .exists()
-        );
-        assert!(!hib_dir.exists());
-
-        // A symlink at checkpoints or hibernate fails closed and never touches its target.
-        let outside = scratch.path().join("outside-keep");
-        fs::create_dir(&outside).unwrap();
-        let victim = outside.join("keep.txt");
-        fs::write(&victim, b"untouched").unwrap();
-        symlink(&outside, &hib_dir).unwrap();
-        assert!(matches!(
-            clear_standard_vm_volume(&pvc).await,
-            Err(BlockClearingError::Undecided(_))
-        ));
-        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
-    }
-}
+mod tests;

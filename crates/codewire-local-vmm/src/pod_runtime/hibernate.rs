@@ -125,7 +125,7 @@ impl HibernateRecord {
     }
 }
 
-fn vm_checkpoints_dir(engine_root: &Path) -> PathBuf {
+pub(super) fn vm_checkpoints_dir(engine_root: &Path) -> PathBuf {
     engine_root
         .join("vms")
         .join(POD_VM_ID.to_string())
@@ -205,7 +205,7 @@ pub(super) fn format_hibernate_failed_line(reason: &str) -> String {
     format!("{HIBERNATE_RECORD_MARKER}{payload}")
 }
 
-fn now_unix_ms() -> u128 {
+pub(super) fn now_unix_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis())
@@ -235,8 +235,18 @@ pub(super) fn write_hibernate_record(
     engine_root: &Path,
     record: &HibernateRecord,
 ) -> Result<(), PodRuntimeError> {
+    write_record_in(engine_root, HIBERNATE_DIR_NAME, record)
+}
+
+/// Writes `record.json` and the external one-shot `generation` guard durably
+/// under `engine_root/<dir_name>/` (0700 directory, 0600 files).
+pub(super) fn write_record_in(
+    engine_root: &Path,
+    dir_name: &str,
+    record: &HibernateRecord,
+) -> Result<(), PodRuntimeError> {
     let root = PrivateRoot::open(engine_root)?;
-    let dir = root.path().join(HIBERNATE_DIR_NAME);
+    let dir = root.path().join(dir_name);
     match fs::create_dir(&dir) {
         Ok(()) => fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -273,8 +283,43 @@ fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
+}
+
+/// Removes a host-owned directory tree without following symlinks.
+pub(super) fn clear_dir_nofollow(path: &Path, label: &str) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            if let Err(error) = fs::remove_dir_all(path) {
+                eprintln!(
+                    "standard runtime: could not clear {label} directory {}: {error}",
+                    path.display()
+                );
+            }
+        }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            eprintln!(
+                "standard runtime: refusing to follow symlink at {}",
+                path.display()
+            );
+        }
+        Ok(_) => {
+            if let Err(error) = fs::remove_file(path) {
+                eprintln!(
+                    "standard runtime: could not remove unexpected {label} file {}: {error}",
+                    path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!(
+                "standard runtime: could not inspect {}: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 /// Removes all host-side hibernate artifacts (`engine_root/hibernate/` and every
@@ -287,38 +332,7 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 /// `paths.checkpoints_dir`, so deleting the directory itself would break any
 /// subsequent hibernate on the restored VM.
 pub(super) fn clear_hibernate_artifacts(engine_root: &Path) {
-    let hib_dir = engine_root.join(HIBERNATE_DIR_NAME);
-    match fs::symlink_metadata(&hib_dir) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            if let Err(error) = fs::remove_dir_all(&hib_dir) {
-                eprintln!(
-                    "standard runtime: could not clear hibernate directory {}: {error}",
-                    hib_dir.display()
-                );
-            }
-        }
-        Ok(meta) if meta.file_type().is_symlink() => {
-            eprintln!(
-                "standard runtime: refusing to follow symlink at {}",
-                hib_dir.display()
-            );
-        }
-        Ok(_) => {
-            if let Err(error) = fs::remove_file(&hib_dir) {
-                eprintln!(
-                    "standard runtime: could not remove unexpected hibernate file {}: {error}",
-                    hib_dir.display()
-                );
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            eprintln!(
-                "standard runtime: could not inspect {}: {error}",
-                hib_dir.display()
-            );
-        }
-    }
+    clear_dir_nofollow(&engine_root.join(HIBERNATE_DIR_NAME), "hibernate");
 
     let vm_checkpoints = vm_checkpoints_dir(engine_root);
     match fs::symlink_metadata(&vm_checkpoints) {
@@ -466,7 +480,36 @@ fn admit_hibernate_restore_inner(
     expected_generation: u64,
     current_vmm_sha256: &str,
 ) -> Result<HibernateRecord, FallbackReason> {
-    let hib_dir = engine_root.join(HIBERNATE_DIR_NAME);
+    admit_record_in(
+        engine_root,
+        HIBERNATE_DIR_NAME,
+        CHECKPOINT_IN,
+        settings,
+        super::snapshot_checkpoint::RestoreAdmission {
+            image_disk_id,
+            build_id,
+            root_generation,
+            expected_generation,
+            current_vmm_sha256,
+        },
+    )
+}
+
+pub(super) fn admit_record_in(
+    engine_root: &Path,
+    record_dir_name: &str,
+    checkpoint_subdir: &str,
+    settings: &PodSettings,
+    admission: super::snapshot_checkpoint::RestoreAdmission<'_>,
+) -> Result<HibernateRecord, FallbackReason> {
+    let super::snapshot_checkpoint::RestoreAdmission {
+        image_disk_id,
+        build_id,
+        root_generation,
+        expected_generation,
+        current_vmm_sha256,
+    } = admission;
+    let hib_dir = engine_root.join(record_dir_name);
     let Ok(hib_root) = PrivateRoot::open(&hib_dir) else {
         return Err(FallbackReason::GenerationConsumed);
     };
@@ -539,9 +582,9 @@ fn admit_hibernate_restore_inner(
         return Err(FallbackReason::VmConfigMismatch);
     }
 
-    // Verify the VMM checkpoint files under checkpoints/in exist as regular
+    // Verify the VMM checkpoint files under checkpoints/<subdir> exist as regular
     // files (not symlinks), match recorded config/state SHA-256 and memory size.
-    let ckpt_in = vm_checkpoints_dir(engine_root).join(CHECKPOINT_IN);
+    let ckpt_in = vm_checkpoints_dir(engine_root).join(checkpoint_subdir);
     let Ok(ckpt_root) = PrivateRoot::open(&ckpt_in) else {
         return Err(FallbackReason::DamagedMemoryFile);
     };
