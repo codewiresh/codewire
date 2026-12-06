@@ -37,6 +37,9 @@ test("assigned preview URL copies exactly and clipboard denial has a manual fall
   const dialog = page.getByRole("dialog", { name: "Ports · Example Sandbox", exact: true });
   const url = "https://web-5d1db-example.preview.example.test";
   await expect(dialog.getByRole("link", { name: "Open preview", exact: true })).toHaveAttribute("href", url);
+  await expect(dialog.locator(".cw-port-row")).toContainText("Members of team reach this port");
+  await expect(dialog).toContainText("Unpublished ports are reached by no one.");
+  await expect(dialog).toContainText("cw network connect Example Sandbox 3000");
   await dialog.getByRole("button", { name: "Copy URL", exact: true }).click();
   await expect(dialog.locator("[data-preview-copy-status]")).toHaveText("Preview URL copied.");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(url);

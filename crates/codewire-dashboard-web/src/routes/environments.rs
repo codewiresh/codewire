@@ -1770,6 +1770,7 @@ async fn render_port_dialog(
     let panel = EnvironmentPortPanelView {
         environment_id: environment.id,
         environment_name: environment.name,
+        mesh_network: environment.mesh_network,
         ports,
         port: port.chars().take(16).collect(),
         label: label.chars().take(128).collect(),
@@ -2017,12 +2018,18 @@ async fn build_page(
             .find(|environment| {
                 environment.id == query.ports && environment.confidential_actions_allowed
             })
-            .map(|environment| (environment.id.clone(), environment.name.clone()))
+            .map(|environment| {
+                (
+                    environment.id.clone(),
+                    environment.name.clone(),
+                    environment.mesh_network.clone(),
+                )
+            })
     } else {
         None
     };
     let port_panel = match port_panel {
-        Some((environment_id, environment_name)) => Some(EnvironmentPortPanelView {
+        Some((environment_id, environment_name, mesh_network)) => Some(EnvironmentPortPanelView {
             ports: environment_connect::ports(
                 state,
                 cookie.clone(),
@@ -2032,6 +2039,7 @@ async fn build_page(
             .await?,
             environment_id,
             environment_name,
+            mesh_network,
             port: String::new(),
             label: String::new(),
             access: "creator".to_owned(),
@@ -2695,6 +2703,7 @@ pub(super) fn environments_path(slug: &str) -> String {
 mod tests {
     mod inventory_columns;
     mod journey;
+    mod mesh_network;
     use super::*;
     use crate::templates::EnvironmentCreateFormTemplate;
     use askama::Template as _;
@@ -3120,6 +3129,7 @@ mod tests {
         let panel = EnvironmentPortPanelView {
             environment_id: "5d1db799-4300-4ab3-b957-efb980760542".into(),
             environment_name: "Example".into(),
+            mesh_network: None,
             ports: vec![crate::view::EnvironmentPortRow {
                 id: "port-id".into(),
                 port: 3000,
@@ -3518,6 +3528,7 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                mesh_network: None,
                 tailscale: None,
                 credential_attention: Vec::new(),
             }],
@@ -3621,6 +3632,7 @@ mod tests {
             ports: Vec::new(),
             sources: None,
             network_policy: String::new(),
+            mesh_network: None,
             tailscale: None,
             credential_attention: Vec::new(),
         }
@@ -4047,7 +4059,7 @@ mod tests {
         }
         assert_eq!(
             crate::assets::TERMINAL_READINESS_SCRIPT_PATH,
-            "/assets/codewire/terminal-readiness-v7.js"
+            "/assets/codewire/terminal-readiness-v8.js"
         );
         assert_eq!(
             page_error("setup-running"),

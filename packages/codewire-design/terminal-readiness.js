@@ -123,7 +123,7 @@
     // Ask for setupRunning, status, terminals and lifecycle explicitly: the
     // server omits them for pages that predate them, whose closed-shape check
     // would otherwise reject the response.
-    const url = `/${encodeURIComponent(slug)}/${environmentId}/_fragments/terminal-readiness?fields=workspace`;
+    const url = `/${encodeURIComponent(slug)}/${environmentId}/_fragments/terminal-readiness?fields=mesh`;
     const heading = document.querySelector("[data-sandbox-observation]");
     const observesDetail = heading?.dataset.sandboxEnvironmentId === environmentId;
     // Strip one-shot ?message= from the URL so reload/Back never replays it (#7010).
@@ -399,6 +399,21 @@
         wasRunningUnpaused = value.running === true && sleepMode === "" && lifecycleFlow === "idle" && !ending;
         heading.querySelector("[data-sandbox-last-event]").textContent = detail.lastEvent;
         document.querySelectorAll("[data-sandbox-resources]").forEach((node) => { node.textContent = detail.resources; });
+        if (Object.hasOwn(value, "meshNetwork")) {
+          document.querySelectorAll("[data-sandbox-mesh-network]").forEach((node) => {
+            if (typeof value.meshNetwork === "string" && value.meshNetwork.length > 0) {
+              if (node.textContent !== value.meshNetwork || node.children.length > 0) {
+                node.textContent = value.meshNetwork;
+              }
+            } else if (!node.querySelector('a[href="/docs/agents/mesh"]')) {
+              const link = document.createElement("a");
+              link.className = "cw-link-button";
+              link.href = "/docs/agents/mesh";
+              link.textContent = "Mesh Networks";
+              node.replaceChildren(document.createTextNode("Not on a Mesh Network · "), link);
+            }
+          });
+        }
         heading.querySelectorAll("[data-sandbox-lifetime]").forEach((node) => { showDeadline(node, detail); });
         // Never overwrite a draft while the Resize dialog is open or focused.
         // Its no-script form sits in <noscript>, so it is never here (#4542).
@@ -609,12 +624,14 @@
         const value = JSON.parse(text);
         // A server from before setupRunning omits it; that reads as false, so
         // Resize behaves as before and the server's refusal covers setup.
-        if (!P.closed(value, ["environmentId", "running", "setupComplete", "detail"], ["setupRunning", "notice", "setupFailed", "lifecycle"])
+        if (!P.closed(value, ["environmentId", "running", "setupComplete", "detail"], ["setupRunning", "notice", "setupFailed", "lifecycle", "meshNetwork"])
           || value.environmentId !== environmentId || typeof value.running !== "boolean"
           || typeof value.setupComplete !== "boolean"
           || ["setupRunning", "setupFailed"].some((key) => Object.hasOwn(value, key) && typeof value[key] !== "boolean")
           || (Object.hasOwn(value, "notice") && !validNotice(value.notice))
           || (Object.hasOwn(value, "lifecycle") && !validLifecycle(value.lifecycle))
+          || (Object.hasOwn(value, "meshNetwork") && value.meshNetwork !== null
+            && (typeof value.meshNetwork !== "string" || value.meshNetwork.length > 256))
           || !validDetail(value.detail)) throw new Error("Invalid readiness");
         if (version === epoch && !paused && !document.hidden && root.isConnected) { settled = everSettled = true; report(true, value); }
       } catch {

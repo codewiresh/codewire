@@ -305,7 +305,10 @@ pub(crate) async fn check_members(
 }
 
 /// Records `report` for `pod_uid`, which the caller confirmed is the
-/// environment's live binding. False when the environment joins no network.
+/// environment's live binding, and notifies `environment_changes` at commit
+/// whenever status, failure, or bound Pod changed so open Sandbox pages
+/// refresh from the live stream without polling (#5115). False when the
+/// environment joins no network.
 pub async fn report_attachment(
     pool: &PgPool,
     environment_id: &str,
@@ -317,17 +320,37 @@ pub async fn report_attachment(
         AttachmentReport::Revoked => ("revoked", ""),
         AttachmentReport::Failed(reason) => ("failed", reason),
     };
-    let updated = sqlx::query(
-        r#"UPDATE environment_mesh_attachments
-              SET status = $2, failure = $3, status_pod_uid = $4, status_changed_at = now()
-            WHERE environment_id = $1"#,
+    let updated: Option<(bool,)> = sqlx::query_as(
+        r#"WITH prev AS (
+               SELECT environment_id, status, failure, status_pod_uid
+                 FROM environment_mesh_attachments
+                WHERE environment_id = $1
+                  FOR UPDATE
+           ),
+           upd AS (
+               UPDATE environment_mesh_attachments m
+                  SET status = $2, failure = $3, status_pod_uid = $4, status_changed_at = now()
+                 FROM prev
+                WHERE m.environment_id = prev.environment_id
+            RETURNING m.org_id, m.environment_id,
+                      (prev.status IS DISTINCT FROM m.status
+                       OR prev.failure IS DISTINCT FROM m.failure
+                       OR prev.status_pod_uid IS DISTINCT FROM m.status_pod_uid) AS changed
+           ),
+           notify AS (
+               SELECT pg_catalog.pg_notify('environment_changes', org_id || ':' || environment_id)
+                 FROM upd
+                WHERE changed
+           )
+           SELECT changed
+             FROM upd
+             LEFT JOIN notify ON true"#,
     )
     .bind(environment_id)
     .bind(status)
     .bind(failure)
     .bind(pod_uid)
-    .execute(pool)
-    .await?
-    .rows_affected();
-    Ok(updated == 1)
+    .fetch_optional(pool)
+    .await?;
+    Ok(updated.is_some())
 }

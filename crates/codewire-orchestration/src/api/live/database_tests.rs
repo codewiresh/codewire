@@ -386,3 +386,113 @@ async fn db_sandbox_resize_and_session_notices_respect_visibility() -> anyhow::R
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_mesh_attachment_changes_emit_sandbox_live_events() -> anyhow::Result<()> {
+    use crate::environment_mesh::{
+        Attachment, AttachmentReport, insert_attachment, report_attachment,
+    };
+
+    const ORG: &str = "mesh-live-org";
+    const ENV: &str = "mesh-live-env";
+    const USER: &str = "mesh-live-user";
+    const POD: &str = "33333333-3333-4333-8333-333333333333";
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.organization(ORG).await?;
+        db.user(USER).await?;
+        member(&db, USER, ORG).await?;
+        sqlx::raw_sql(
+            "INSERT INTO environments (id, org_id, created_by, preset_id, name, type, state, \
+               desired_state, visibility, project_spec) \
+             VALUES ('mesh-live-env', 'mesh-live-org', 'mesh-live-user', NULL, 'mesh-box', \
+               'sandbox', 'running', 'started', 'private', \
+               '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb);",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let mut tx = db.pool.begin().await?;
+        insert_attachment(
+            &mut tx,
+            ENV,
+            &Attachment {
+                org_id: ORG.to_owned(),
+                network_id: "team".to_owned(),
+                node_name: "mesh-box".to_owned(),
+            },
+            USER,
+        )
+        .await?;
+        tx.commit().await?;
+
+        let notifications =
+            LiveNotifications::new(MAX_WATCHES_PER_ACCOUNT, MAX_WATCHES_PER_PROCESS);
+        let mut probe = notifications.signals.subscribe();
+        let listener = spawn_live_listener(db.pool.clone(), notifications.clone());
+        loop {
+            match tokio::time::timeout(HANG, probe.recv()).await?? {
+                LiveSignal::Resync => break,
+                _ => continue,
+            }
+        }
+
+        let mut watch = open_live_watch(&db.pool, &notifications, &session(USER)).await?;
+        anyhow::ensure!(tokio::time::timeout(HANG, watch.recv()).await? == Some(LiveEvent::Resync));
+
+        let expected = LiveEvent::Sandbox {
+            org: ORG.into(),
+            environment: ENV.into(),
+        };
+
+        const POD_B: &str = "44444444-4444-4444-8444-444444444444";
+
+        anyhow::ensure!(report_attachment(&db.pool, ENV, POD, AttachmentReport::Attached).await?);
+        anyhow::ensure!(next_change(&mut watch).await? == expected);
+
+        // Repeat report for the same pod and status stays quiet.
+        anyhow::ensure!(report_attachment(&db.pool, ENV, POD, AttachmentReport::Attached).await?);
+        notify(&db, ORG).await?;
+        anyhow::ensure!(
+            next_change(&mut watch).await? == LiveEvent::Credit { org: ORG.into() },
+            "repeat attachment report must not emit a duplicate sandbox event"
+        );
+
+        // New Pod reporting attached notifies so the page leaves joining state.
+        anyhow::ensure!(report_attachment(&db.pool, ENV, POD_B, AttachmentReport::Attached).await?);
+        anyhow::ensure!(next_change(&mut watch).await? == expected);
+
+        anyhow::ensure!(
+            report_attachment(
+                &db.pool,
+                ENV,
+                POD_B,
+                AttachmentReport::Failed("mesh_unreachable"),
+            )
+            .await?
+        );
+        anyhow::ensure!(next_change(&mut watch).await? == expected);
+
+        // Failure reason change notifies.
+        anyhow::ensure!(
+            report_attachment(
+                &db.pool,
+                ENV,
+                POD_B,
+                AttachmentReport::Failed("not_a_member"),
+            )
+            .await?
+        );
+        anyhow::ensure!(next_change(&mut watch).await? == expected);
+
+        anyhow::ensure!(report_attachment(&db.pool, ENV, POD_B, AttachmentReport::Revoked).await?);
+        anyhow::ensure!(next_change(&mut watch).await? == expected);
+
+        listener.abort();
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

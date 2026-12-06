@@ -313,6 +313,7 @@ mod tests {
                 ports: Vec::new(),
                 sources: None,
                 network_policy: String::new(),
+                mesh_network: None,
                 tailscale: None,
                 credential_attention: Vec::new(),
             }

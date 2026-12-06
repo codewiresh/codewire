@@ -20,15 +20,17 @@ async function transport(page: Page) {
     launches: 0, stops: 0, lists: 0, readinessReads: 0, launchFailure: "", stopFailure: "", listStatus: 200, listError: "sign-in-required", listGate: Promise.resolve(), launchGate: Promise.resolve(),
     statusGate: Promise.resolve(), statusAvailable: true, running: true, setupComplete: true, detail: null as Detail | null,
     setupFailed: false, notice: null as Record<string, unknown> | null,
-    lifecycle: null as Record<string, unknown> | null };
-  // Only the opted-in readiness request is answered with setupRunning and lifecycle.
-  await page.route("**/_fragments/terminal-readiness?fields=workspace", async (route) => {
+    lifecycle: null as Record<string, unknown> | null,
+    meshNetwork: undefined as string | null | undefined };
+  // Only the opted-in readiness request is answered with setupRunning, lifecycle, and meshNetwork.
+  await page.route("**/_fragments/terminal-readiness?fields=mesh", async (route) => {
     state.readinessReads += 1;
     await state.statusGate;
     await route.fulfill({ status: state.statusAvailable ? 200 : 503, json: {
       environmentId: environment, running: state.running, setupComplete: state.setupComplete,
       setupRunning: state.running && !state.setupComplete && !state.setupFailed, setupFailed: state.setupFailed,
       ...(state.notice ? { notice: state.notice } : {}),
+      ...(state.meshNetwork !== undefined ? { meshNetwork: state.meshNetwork } : {}),
       lifecycle: state.lifecycle ?? {
         stateLabel: state.detail?.state === "destroying" ? "deleting…" : state.detail?.state === "destroyed" ? "deleted" : (state.detail?.state ?? (state.running ? "running" : "stopped")),
         suspended: false, hibernated: false,
@@ -3218,6 +3220,7 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
     "Credential profile",
     "Secrets",
     "Network policy",
+    "Mesh Network",
     "Created",
     "Running time",
     "Rate",
@@ -3229,6 +3232,7 @@ test("Sandbox info card opens on title hover or focus and matches the More actio
     "Work",
     "backend-api · Personal",
     "open",
+    "team · attached",
     "just now",
     "6m",
     "$0.07287/h",
@@ -6361,4 +6365,61 @@ test("Reopening an Agent Chat session via deep link restores all user text messa
   await expect(assistantTurns.nth(1).locator(".cw-agent-prose")).toHaveText("Both screenshots match.");
   await expect(assistantTurns.nth(2).locator(".cw-agent-prose")).toHaveText("Shipped!");
   await expect.poll(() => previewRequests.includes(`${att1Id}.png`) && previewRequests.includes(`${att2Id}.png`)).toBe(true);
+});
+
+// #5115 (`mesh-sandbox-network`): the Mesh Network line in Sandbox details shows
+// attached, joining, every failure reason, revoked, and detached states, and
+// updates in place from `codewire:live:sandbox` with zero polling.
+test("Sandbox details Mesh Network line updates live across attachment states without reload", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const state = await transport(page);
+  state.meshNetwork = "team · attached";
+
+  await page.goto(`${origin}/reference/fixtures/terminal-tabs.html`);
+  await settleStartup(page);
+
+  const meshLines = page.locator("[data-sandbox-mesh-network]");
+  await expect(meshLines).toHaveCount(2);
+  await expect(meshLines).toHaveText(["team · attached", "team · attached"]);
+
+  const readsBefore = state.readinessReads;
+  await page.waitForTimeout(300);
+  expect(state.readinessReads).toBe(readsBefore);
+
+  const states = [
+    "team · joining",
+    "team · not joined: Mesh is unreachable; it retries",
+    "team · not joined: the network does not exist",
+    "team · not joined: its creator is not a member of the network",
+    "team · not joined: another node in the network has its name",
+    "team · not joined: Mesh refused it",
+    "team · revoked by a network owner",
+  ];
+  for (const label of states) {
+    state.meshNetwork = label;
+    await page.evaluate((envId) => {
+      document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
+    }, environment);
+    await expect(meshLines).toHaveText([label, label]);
+  }
+
+  state.meshNetwork = null;
+  await page.evaluate((envId) => {
+    document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: { environment: envId } }));
+  }, environment);
+  await expect(meshLines).toHaveText([
+    "Not on a Mesh Network · Mesh Networks",
+    "Not on a Mesh Network · Mesh Networks",
+  ]);
+  await page.locator(".cw-workspace-title h1 > button.cw-workspace-title-trigger").click();
+  const cardLink = page.locator("#sandbox-details-card [data-sandbox-mesh-network]").getByRole("link", { name: "Mesh Networks", exact: true });
+  await expect(cardLink).toBeVisible();
+  await expect(cardLink).toHaveAttribute("href", "/docs/agents/mesh");
+  await page.keyboard.press("Escape");
+
+  await page.locator("[data-sandbox-menu] > summary").click();
+  const menuLink = page.locator("[data-sandbox-menu] [data-sandbox-mesh-network]").getByRole("link", { name: "Mesh Networks", exact: true });
+  await expect(menuLink).toBeVisible();
+  await expect(menuLink).toHaveAttribute("href", "/docs/agents/mesh");
 });

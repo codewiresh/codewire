@@ -11,6 +11,7 @@ use std::fmt;
 mod account_access;
 mod environment_display;
 mod invitation;
+mod mesh_network;
 mod profile_delivery;
 
 pub(crate) use account_access::{
@@ -19,6 +20,7 @@ pub(crate) use account_access::{
 pub(crate) use invitation::{
     InvitationOpenSubmission, InvitationPageView, InvitationState, InvitationView,
 };
+pub(crate) use mesh_network::EnvironmentMeshNetworkView;
 pub(crate) use profile_delivery::{ProfileDeliveryView, edit_reach};
 
 #[derive(Default, Deserialize)]
@@ -1302,6 +1304,9 @@ pub(crate) struct EnvironmentRow {
     /// Selected network policy name (`open`, `web`, `locked`, or custom policy
     /// name), or empty when platform network policies are off.
     pub(crate) network_policy: String,
+    /// Hosted Mesh Network attachment and state (`Environment.network`,
+    /// `network_state`, `network_failure`, #5115).
+    pub(crate) mesh_network: Option<EnvironmentMeshNetworkView>,
     /// Managed userspace Tailscale state (#5741), if configured.
     pub(crate) tailscale: Option<crate::tailscale_connect::EnvironmentTailscaleView>,
     /// Capabilities of the bound profile revision whose credential needs the
@@ -2355,6 +2360,7 @@ fn workspace_mount_suffix(value: &str) -> &str {
 pub(crate) struct EnvironmentPortPanelView {
     pub(crate) environment_id: String,
     pub(crate) environment_name: String,
+    pub(crate) mesh_network: Option<EnvironmentMeshNetworkView>,
     pub(crate) ports: Vec<EnvironmentPortRow>,
     pub(crate) port: String,
     pub(crate) label: String,

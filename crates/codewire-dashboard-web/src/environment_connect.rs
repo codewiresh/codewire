@@ -1162,6 +1162,11 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
                 }
             })
             .unwrap_or_default(),
+        mesh_network: crate::view::EnvironmentMeshNetworkView::from_proto(
+            &environment.network,
+            environment.network_state,
+            environment.network_failure,
+        ),
         tailscale: environment
             .tailscale
             .as_option()

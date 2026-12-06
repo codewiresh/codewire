@@ -113,7 +113,8 @@ Issue: #3350.
 
 Issue: #5115.
 
-- **Entry points:** the details menu on a Sandbox's page; its Ports dialog.
+- **Entry points:** the Sandbox details card (title popover and More actions
+  menu) on a Sandbox's page; its Edit Sandbox → Ports dialog.
 - **States to exercise:** a Sandbox on no Mesh Network; one joining; one
   joined; one not joined for each failure (`mesh_unreachable`,
   `network_not_found`, `not_a_member`, `node_name_taken`, any other refusal);
@@ -134,7 +135,9 @@ Issue: #5115.
   - a revoke changes the open page without a reload, from a live event, and
     the page makes no request without one.
 - **Gotchas:** a Sandbox stays on the Mesh Network it was created on; the
-  page offers no way to move it.
+  page offers no way to move it. Until #5118 lands the organization Mesh
+  Networks page, the "Mesh Networks" link on a detached Sandbox points to
+  `/docs/agents/mesh`.
 - **Observed:** not yet observed.
 
 ## `mesh-networks-page`: an organization's Mesh Networks in the dashboard

@@ -1496,7 +1496,7 @@ export async function runDevUxWalkthrough(page: Page, options: {
     const sandboxMenu = await workspaceMenu(page, "More actions");
     const menuDetails = sandboxMenu.locator(".cw-workspace-details");
     await expect(menuDetails.locator(".cw-menu-heading")).toHaveCount(0);
-    for (const label of ["Preset", "Resources", "Credential profile", "Secrets", "Network policy", "Created", "Running time", "ID"]) {
+    for (const label of ["Preset", "Resources", "Credential profile", "Secrets", "Network policy", "Mesh Network", "Created", "Running time", "ID"]) {
       await expect(menuDetails.locator("dt").filter({ hasText: label })).toHaveCount(1);
     }
     const items = sandboxMenu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");

@@ -36,6 +36,11 @@ struct Readiness {
     /// (#6818). Sent only to pages requesting `fields=lifecycle`.
     #[serde(skip_serializing_if = "Option::is_none")]
     lifecycle: Option<LifecycleState>,
+    /// Plain-words Mesh Network line for Sandbox details (`#5115`). Sent only
+    /// to pages requesting `fields=mesh` so pre-deploy tabs keep their exact
+    /// closed JSON schema. `Some(None)` serializes as `null` (not on a Mesh Network).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mesh_network: Option<Option<String>>,
     detail: Detail,
 }
 
@@ -85,6 +90,8 @@ enum ReadinessFields {
     Lifecycle,
     /// `fields=workspace` adds unified sleep/stopping transition fields (#7010).
     Workspace,
+    /// `fields=mesh` adds the Sandbox's Mesh Network attachment line (#5115).
+    Mesh,
 }
 
 /// Lifecycle eligibility is presentation, never mutation authorization. Each
@@ -126,6 +133,7 @@ impl Readiness {
                     | ReadinessFields::Terminals
                     | ReadinessFields::Lifecycle
                     | ReadinessFields::Workspace
+                    | ReadinessFields::Mesh
             )
         );
         let terminals = matches!(
@@ -134,13 +142,18 @@ impl Readiness {
                 ReadinessFields::Terminals
                     | ReadinessFields::Lifecycle
                     | ReadinessFields::Workspace
+                    | ReadinessFields::Mesh
             )
         );
         let lifecycle = matches!(
             fields,
-            Some(ReadinessFields::Lifecycle | ReadinessFields::Workspace)
+            Some(ReadinessFields::Lifecycle | ReadinessFields::Workspace | ReadinessFields::Mesh)
         );
-        let workspace = fields == Some(ReadinessFields::Workspace);
+        let workspace = matches!(
+            fields,
+            Some(ReadinessFields::Workspace | ReadinessFields::Mesh)
+        );
+        let mesh = fields == Some(ReadinessFields::Mesh);
         let notice = status.then(|| {
             let mut notice = row.notice();
             if !lifecycle && notice.action == "resume" {
@@ -188,6 +201,7 @@ impl Readiness {
             }),
             waking: workspace.then_some(row.waking()),
         });
+        let mesh_network = mesh.then(|| row.mesh_network_readiness());
         Self {
             environment_id: row.id.clone(),
             running: row.state == "running" && row.confidential_actions_allowed,
@@ -196,6 +210,7 @@ impl Readiness {
             notice,
             setup_failed: terminals.then_some(!row.setup_failure.is_empty()),
             lifecycle: lifecycle_state,
+            mesh_network,
             detail: Detail {
                 state: row.state,
                 desired_state: row.desired_state,
@@ -765,5 +780,69 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_stop["notice"]["kind"], "banner");
         assert_eq!(legacy_stop["notice"]["graphic"], "");
+    }
+
+    #[test]
+    fn mesh_fields_expose_mesh_network_while_keeping_workspace_schema_compatible() {
+        use axum::http::Uri;
+        use codewire_proto::codewire::v1::{NetworkAttachmentFailure, NetworkAttachmentState};
+
+        let base = "https://dashboard.invalid/org/id/_fragments/terminal-readiness";
+        let query = Query::<ReadinessQuery>::try_from_uri(
+            &format!("{base}?fields=mesh").parse::<Uri>().unwrap(),
+        )
+        .map(|Query(query)| query.fields);
+        assert!(query.unwrap() == Some(ReadinessFields::Mesh));
+
+        let max_network = "n".repeat(128);
+        let attached_env = || {
+            environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Running.into(),
+                desired_state: DesiredState::Started.into(),
+                setup_complete: true,
+                network: max_network.clone(),
+                network_state: NetworkAttachmentState::Failed.into(),
+                network_failure: NetworkAttachmentFailure::NotAMember.into(),
+                ..Default::default()
+            })
+        };
+        let mesh = serde_json::to_value(Readiness::new(
+            attached_env(),
+            true,
+            DesiredState::Started as i32,
+            Some(ReadinessFields::Mesh),
+        ))
+        .unwrap();
+        assert_eq!(
+            mesh["meshNetwork"],
+            format!("{max_network} · not joined: its creator is not a member of the network")
+        );
+        assert!(serde_json::to_vec(&mesh).unwrap().len() <= 2048);
+
+        let detached = serde_json::to_value(Readiness::new(
+            environment_connect::environment_row(Environment {
+                id: "00000000-0000-4000-8000-000000000001".into(),
+                state: EnvironmentState::Running.into(),
+                desired_state: DesiredState::Started.into(),
+                setup_complete: true,
+                ..Default::default()
+            }),
+            true,
+            DesiredState::Started as i32,
+            Some(ReadinessFields::Mesh),
+        ))
+        .unwrap();
+        assert!(detached["meshNetwork"].is_null());
+
+        // Pre-deploy tabs asking for `fields=workspace` omit `meshNetwork`.
+        let workspace = serde_json::to_value(Readiness::new(
+            attached_env(),
+            true,
+            DesiredState::Started as i32,
+            Some(ReadinessFields::Workspace),
+        ))
+        .unwrap();
+        assert!(workspace.get("meshNetwork").is_none());
     }
 }
