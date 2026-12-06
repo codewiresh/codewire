@@ -474,13 +474,11 @@ async fn run_connected(
     ));
     let store = authorities.credential_store(pool.clone());
     // Unbound Pods' interception CAs are forgotten once their Pod leaves the
-    // cluster; only with a sandbox namespace configured (#5030).
-    let interception_sweep = config::interception_namespace(&config.sandbox_namespace).map(|_| {
-        Arc::new(crate::interception::InterceptionCaSweep::new(
-            store.clone(),
-            crate::interception::KubernetesPods::new(client.clone()),
-        ))
-    });
+    // cluster (#5030, #4002).
+    let interception_sweep = Some(Arc::new(crate::interception::InterceptionCaSweep::new(
+        store.clone(),
+        crate::interception::KubernetesPods::new(client.clone()),
+    )));
     // Idle rotating OAuth credentials are refreshed by this same process,
     // through the same journal, transport and App owner as on-demand refresh.
     let keepalive = config.oauth_keepalive.map(|keepalive| {
@@ -513,35 +511,21 @@ async fn run_connected(
             .map_err(|_| RuntimeError::Configuration("GitHub App authorization owner"))?,
         None => bridge,
     };
-    let bridge = hosted_epochs(
-        bridge,
-        config.hosted_placeholders,
-        config.credential_uses,
-        &pool,
-    )
-    .await?;
+    let bridge = hosted_epochs(bridge, config.credential_uses, &pool).await?;
     let bridge = ssh::configure(bridge, &config.runtime_directory)?;
-    // Without a sandbox namespace no Pod can be checked, so the interception
-    // CAs' methods answer UNAVAILABLE (#4001).
-    let bridge = match config::interception_namespace(&config.sandbox_namespace) {
-        Some(namespace) => {
-            tracing::info!(
-                namespace,
-                hosted_placeholders = config.hosted_placeholders,
-                "interception CAs wired"
-            );
-            bridge
-                .with_interception_cas(Arc::new(crate::interception::PlatformInterceptionCas::new(
-                    crate::interception::SandboxPods::new(
-                        crate::interception::KubernetesPods::new(client.clone()),
-                        namespace.to_owned(),
-                    ),
-                    store.clone(),
-                )))
-                .map_err(|_| RuntimeError::Configuration("interception CAs"))?
-        }
-        None => bridge,
-    };
+    tracing::info!(
+        namespace = %config.sandbox_namespace,
+        "interception CAs wired"
+    );
+    let bridge = bridge
+        .with_interception_cas(Arc::new(crate::interception::PlatformInterceptionCas::new(
+            crate::interception::SandboxPods::new(
+                crate::interception::KubernetesPods::new(client.clone()),
+                config.sandbox_namespace,
+            ),
+            store.clone(),
+        )))
+        .map_err(|_| RuntimeError::Configuration("interception CAs"))?;
     // Revoking a credential also asks its provider, each over a transport
     // that admits only that one request (#4717); GitHub's needs the App.
     let revocation = RevocationTransports {
@@ -645,11 +629,10 @@ async fn run_connected(
 }
 
 /// What hosted epochs get beyond their leases: their environment's
-/// placeholders (#4001), when turned on, and their credential uses reported
-/// for the Sandbox audit log (#6189), when orchestration's address is set.
+/// placeholders (#4001, #4002), and their credential uses reported for the
+/// Sandbox audit log (#6189) when orchestration's address is set.
 async fn hosted_epochs<A, U>(
     bridge: PlatformCredentialBridgeService<A, U>,
-    hosted_placeholders: bool,
     credential_uses: Option<credential_uses::OrchestrationAudit>,
     pool: &PgPool,
 ) -> Result<PlatformCredentialBridgeService<A, U>, RuntimeError>
@@ -657,14 +640,7 @@ where
     A: PlatformBridgeAuthenticator + 'static,
     U: BrokerUpstreamTransport + Clone + 'static,
 {
-    let bridge = if hosted_placeholders {
-        placeholder_keys_granted(pool).await?;
-        bridge
-            .with_hosted_placeholders()
-            .map_err(|_| RuntimeError::Configuration("hosted placeholders"))?
-    } else {
-        bridge
-    };
+    placeholder_keys_granted(pool).await?;
     let Some(audit) = credential_uses else {
         return Ok(bridge);
     };

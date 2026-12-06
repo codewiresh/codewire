@@ -942,10 +942,10 @@ async fn dead_pooled_database_connection_fails_at_most_one_statement() -> Result
     Ok(())
 }
 
-/// With hosted placeholders on, startup requires SELECT and INSERT on the
-/// placeholder key table: either alone is refused (#4001). The real
-/// restricted login of a migrated, isolated database, as the Kind ACL guard's
-/// test uses, starts with both.
+/// Startup always requires SELECT and INSERT on the placeholder key table:
+/// either alone is refused (#4001, #4002). The real restricted login of a
+/// migrated, isolated database, as the Kind ACL guard's test uses, starts with
+/// both.
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn hosted_placeholders_require_select_and_insert_on_the_key_table() -> Result<()> {

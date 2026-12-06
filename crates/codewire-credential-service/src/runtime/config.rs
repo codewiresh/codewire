@@ -64,11 +64,9 @@ pub struct CredentialServiceConfig {
     /// This service's own namespace, from the downward API: the server
     /// namespace it shares with orchestration, the only credential relay.
     pub(super) relay_namespace: String,
-    /// Whether hosted leases carry their environment's placeholder (#4001).
-    pub(super) hosted_placeholders: bool,
     /// The namespace hosted Sandbox Pods run in, which the interception CA
-    /// check and sweep read Pods from (#5030). `None` leaves both off.
-    pub(super) sandbox_namespace: Option<String>,
+    /// check and sweep read Pods from (#5030, #4002).
+    pub(super) sandbox_namespace: String,
     /// Where credential uses are reported (#6189); `None` reports none.
     pub(super) credential_uses: Option<super::credential_uses::OrchestrationAudit>,
     /// The database pool's cap ([`DATABASE_MAX_CONNECTIONS`]).
@@ -275,7 +273,7 @@ impl CredentialServiceConfig {
         let slack_oauth = slack_oauth_config(&lookup, &public_origin)?;
         let notion_oauth = notion_oauth_config(&lookup, &public_origin)?;
         let reserved_hosts = reserved_hosts_config(&lookup, &public_origin)?;
-        let config = Self {
+        Ok(Self {
             database_url,
             public_listen,
             public_origin,
@@ -285,7 +283,6 @@ impl CredentialServiceConfig {
             runtime_directory: path("CREDENTIAL_RUNTIME_DIR")?,
             keks,
             oauth_keepalive: oauth_keepalive_config(&lookup)?,
-            hosted_placeholders: hosted_placeholders_config(&lookup)?,
             relay_namespace,
             sandbox_namespace: sandbox_namespace(&lookup)?,
             credential_uses: super::credential_uses::config(&lookup)?,
@@ -295,23 +292,8 @@ impl CredentialServiceConfig {
             slack_oauth,
             notion_oauth,
             reserved_hosts,
-        };
-        // Hosted placeholders serve intercepted Sandboxes, whose admission
-        // needs the interception CAs; without them every intercepted
-        // admission fails closed (#4001, Dev 2026-11-23). Refuse to start
-        // instead, on the same condition the runtime wires them by.
-        if config.hosted_placeholders && interception_namespace(&config.sandbox_namespace).is_none()
-        {
-            return Err(RuntimeError::Configuration(SANDBOX_NAMESPACE));
-        }
-        Ok(config)
+        })
     }
-}
-
-/// The sandbox namespace the interception CAs and their sweep are wired
-/// with; `None` wires neither. Startup and the runtime's wiring both read it.
-pub(super) fn interception_namespace(sandbox_namespace: &Option<String>) -> Option<&str> {
-    sandbox_namespace.as_deref()
 }
 
 const LOCAL_BOOT_SEAL_MOUNT: &str = "CREDENTIAL_LOCAL_BOOT_SEAL_TRANSIT_MOUNT";
@@ -363,37 +345,18 @@ fn local_boot_seal_config(
     }
 }
 
-const HOSTED_PLACEHOLDERS: &str = "CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED";
-
-/// Hosted placeholders (#4001): off unless
-/// `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED=true`. A present value must be
-/// exact, so a typo stops startup instead of silently leaving it off.
-pub(super) fn hosted_placeholders_config(
-    lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Result<bool, RuntimeError> {
-    match lookup(HOSTED_PLACEHOLDERS).map(OsString::into_string) {
-        None => Ok(false),
-        Some(Ok(value)) if value == "true" => Ok(true),
-        Some(Ok(value)) if value == "false" => Ok(false),
-        Some(_) => Err(RuntimeError::Configuration(HOSTED_PLACEHOLDERS)),
-    }
-}
-
 const SANDBOX_NAMESPACE: &str = "CREDENTIAL_SANDBOX_NAMESPACE";
 
-/// The sandbox namespace when set: a Kubernetes namespace name, from this
-/// service's own configuration, never from a request.
+/// The sandbox namespace hosted Sandboxes run in: a required Kubernetes
+/// namespace name, from this service's own configuration, never from a
+/// request. Hosted placeholders are always on (#4002), and every intercepted
+/// admission requires the interception CAs and sweep wired to this namespace.
 pub(super) fn sandbox_namespace(
     lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Result<Option<String>, RuntimeError> {
-    let Some(value) = lookup(SANDBOX_NAMESPACE) else {
-        return Ok(None);
-    };
-    value
-        .into_string()
-        .ok()
+) -> Result<String, RuntimeError> {
+    lookup(SANDBOX_NAMESPACE)
+        .and_then(|value| value.into_string().ok())
         .filter(|namespace| crate::objects::valid_name(namespace, true))
-        .map(Some)
         .ok_or(RuntimeError::Configuration(SANDBOX_NAMESPACE))
 }
 
@@ -765,6 +728,7 @@ mod tests {
             ),
             ("CREDENTIAL_BAO_EXPECTED_CLUSTER_ID", "synthetic-cluster"),
             ("POD_NAMESPACE", "codewire-server"),
+            (SANDBOX_NAMESPACE, "prod-sandboxes"),
         ]
         .into_iter()
         .map(|(key, value)| (key, value.into()))
@@ -808,22 +772,25 @@ mod tests {
         }
     }
 
-    /// The interception CA's sandbox namespace is optional, and a namespace
-    /// name when set (#5030).
+    /// The interception CA's sandbox namespace is required and must be a valid
+    /// Kubernetes namespace name (#5030, #4002).
     #[test]
-    fn the_sandbox_namespace_is_optional_and_a_namespace_name() {
+    fn the_sandbox_namespace_is_required_and_a_namespace_name() {
         let config =
             CredentialServiceConfig::from_lookup(|name| inputs().get(name).cloned()).unwrap();
-        assert_eq!(config.sandbox_namespace, None);
+        assert_eq!(config.sandbox_namespace, "prod-sandboxes");
+        let mut missing = inputs();
+        missing.remove(SANDBOX_NAMESPACE);
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| missing.get(name).cloned()).err(),
+            Some(RuntimeError::Configuration(SANDBOX_NAMESPACE))
+        );
         let mut values = inputs();
-        values.insert(SANDBOX_NAMESPACE, "prod-sandboxes".into());
-        let config =
-            CredentialServiceConfig::from_lookup(|name| values.get(name).cloned()).unwrap();
-        assert_eq!(config.sandbox_namespace.as_deref(), Some("prod-sandboxes"));
         for malformed in ["", "Sandboxes", "a.b", "-sandboxes", "sandboxes-"] {
             values.insert(SANDBOX_NAMESPACE, malformed.into());
-            assert!(
-                CredentialServiceConfig::from_lookup(|name| values.get(name).cloned()).is_err(),
+            assert_eq!(
+                CredentialServiceConfig::from_lookup(|name| values.get(name).cloned()).err(),
+                Some(RuntimeError::Configuration(SANDBOX_NAMESPACE)),
                 "sandbox namespace {malformed:?} was accepted"
             );
         }
@@ -1028,63 +995,6 @@ mod tests {
                 "without {alone}"
             );
         }
-    }
-
-    #[test]
-    fn hosted_placeholders_are_off_by_default_and_the_switch_is_exact() {
-        let config =
-            CredentialServiceConfig::from_lookup(|name| inputs().get(name).cloned()).unwrap();
-        assert!(!config.hosted_placeholders);
-        let with = |value: &str| {
-            let mut values = inputs();
-            values.insert(HOSTED_PLACEHOLDERS, value.into());
-            CredentialServiceConfig::from_lookup(move |name| values.get(name).cloned())
-        };
-        assert!(!with("false").unwrap().hosted_placeholders);
-        for typo in ["TRUE", "1", "on", ""] {
-            assert!(matches!(
-                with(typo),
-                Err(RuntimeError::Configuration(HOSTED_PLACEHOLDERS))
-            ));
-        }
-    }
-
-    /// Hosted placeholders start only with the interception CAs wired: on
-    /// with a sandbox namespace, it starts and wires them for that namespace;
-    /// without one, startup refuses, naming the missing setting (#4001, Dev
-    /// 2026-11-23). A namespace alone, placeholders off, still starts.
-    #[test]
-    fn hosted_placeholders_start_only_with_the_interception_cas_wired() {
-        let with = |pairs: &[(&'static str, &str)]| {
-            let mut values = inputs();
-            for (name, value) in pairs {
-                values.insert(name, (*value).into());
-            }
-            CredentialServiceConfig::from_lookup(move |name| values.get(name).cloned())
-        };
-        let both = with(&[
-            (HOSTED_PLACEHOLDERS, "true"),
-            (SANDBOX_NAMESPACE, "dev-sandboxes"),
-        ])
-        .unwrap();
-        assert!(both.hosted_placeholders);
-        assert_eq!(
-            interception_namespace(&both.sandbox_namespace),
-            Some("dev-sandboxes")
-        );
-        assert!(matches!(
-            with(&[(HOSTED_PLACEHOLDERS, "true")]),
-            Err(RuntimeError::Configuration(SANDBOX_NAMESPACE))
-        ));
-        let namespace_only = with(&[(SANDBOX_NAMESPACE, "dev-sandboxes")]).unwrap();
-        assert!(!namespace_only.hosted_placeholders);
-        assert_eq!(
-            interception_namespace(&namespace_only.sandbox_namespace),
-            Some("dev-sandboxes")
-        );
-        let neither = with(&[]).unwrap();
-        assert!(!neither.hosted_placeholders);
-        assert_eq!(interception_namespace(&neither.sandbox_namespace), None);
     }
 
     #[test]

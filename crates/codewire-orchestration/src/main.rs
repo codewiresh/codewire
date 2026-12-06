@@ -812,10 +812,12 @@ async fn main() -> anyhow::Result<()> {
     let credit_enforcement =
         codewire_server_core::credit_enforcement::CreditEnforcement::from_env()?;
     let idle_stop = worker::idle_stop::IdleStop::from_env()?;
-    // Read once: the relay and EgressService share one front-door registry,
-    // which exists only while hosted interception is on (#4001).
-    let front_doors = egress_settings
-        .interception
+    // Read once: the relay and EgressService share one front-door registry
+    // whenever broker-mode Sandboxes are served (#4001, #4002).
+    let front_doors = sandbox_cfg
+        .hosted_egress
+        .broker
+        .is_some()
         .then(Arc::<codewire_orchestration::front_door::FrontDoorEpochs>::default);
     // One process-wide hub each: a binding this process records wakes its own
     // parked `BindWorkspace` at once, a host key it records wakes its own

@@ -75,11 +75,12 @@ pub fn service_state(
     );
     let attestation: Arc<dyn RuntimeAttestation> = runtime;
     // An intercepting sandbox's admission carries its CA certificate, which
-    // only the credential service can make (#4001). A Pod whose trust record
-    // carries a CA still gets it after the switch goes off (#6200), so the
+    // only the credential service can make (#4001, #4002). Every broker-mode
+    // Sandbox intercepts when hosted egress is on; a Pod whose trust record
+    // carries a CA still gets it when hosted egress is off (#6200), so the
     // source exists wherever the credential runtime does.
     let interception_cas = match credential_broker {
-        None if settings.interception => {
+        None if settings.enabled => {
             anyhow::bail!("hosted interception needs the platform credential runtime")
         }
         None => None,
@@ -105,8 +106,8 @@ pub fn service_state(
         // No deployment sets a platform allow (see `settings::PLATFORM_ALLOWS`).
         platform: Vec::new(),
         interception: {
-            assignment::check_interception_bindings(settings.interception)?;
-            settings.interception
+            assignment::check_interception_bindings(settings.enabled)?;
+            settings.enabled
         },
         starts: Default::default(),
         front_doors,
@@ -261,10 +262,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn on_without_a_runtime_or_a_namespace_fails_startup() {
-        let on = || settings::EgressSettings {
-            enabled: true,
-            interception: false,
+    async fn on_without_a_runtime_namespace_or_credential_broker_fails_startup() {
+        let on = || settings::EgressSettings { enabled: true };
+        let with_broker = || ServiceInputs {
+            front_doors: None,
+            credential_broker: Some("https://credentials.codewire.test".into()),
+            network_policies: true,
         };
         assert!(
             service_state(
@@ -274,7 +277,7 @@ mod tests {
                 pool(),
                 "dev",
                 "sb",
-                ServiceInputs::default()
+                with_broker()
             )
             .is_err()
         );
@@ -300,10 +303,13 @@ mod tests {
                 pool(),
                 " ",
                 "sb",
-                ServiceInputs::default(),
+                with_broker(),
             )
             .is_err()
         );
+        // Hosted egress always intercepts broker-mode Sandboxes (#4002), and
+        // an intercepting admission carries a CA only the credential service
+        // can make, so hosted egress needs the platform credential runtime.
         assert!(
             service_state(
                 Some(on()),
@@ -314,39 +320,16 @@ mod tests {
                 "sb",
                 ServiceInputs::default(),
             )
-            .unwrap()
-            .is_some_and(|state| !state.interception && state.interception_cas.is_none())
-        );
-        let intercepting = || settings::EgressSettings {
-            enabled: true,
-            interception: true,
-        };
-        // An intercepting admission carries a CA only the credential service
-        // can make, so interception needs its runtime.
-        assert!(
-            service_state(
-                Some(intercepting()),
-                Some(runtime.clone()),
-                "postgres://unused",
-                pool(),
-                "dev",
-                "sb",
-                ServiceInputs::default(),
-            )
             .is_err()
         );
         let state = service_state(
-            Some(intercepting()),
+            Some(on()),
             Some(runtime.clone()),
             "postgres://unused",
             pool(),
             "dev",
             "sb",
-            ServiceInputs {
-                front_doors: None,
-                credential_broker: Some("https://credentials.codewire.test".into()),
-                network_policies: true,
-            },
+            with_broker(),
         )
         .unwrap()
         .unwrap();
@@ -354,9 +337,10 @@ mod tests {
         assert!(state.interception_cas.is_some());
         // The store's switch reaches the assignment (#6120).
         assert!(state.network_policies);
-        // Off, a Pod whose trust record carries a CA still gets it (#6200).
+        // With hosted egress off (#6070), a Pod whose trust record carries a
+        // CA still gets it (#6200).
         let off = service_state(
-            Some(on()),
+            Some(settings::EgressSettings::default()),
             Some(runtime),
             "postgres://unused",
             pool(),

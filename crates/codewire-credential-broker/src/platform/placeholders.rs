@@ -200,10 +200,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     /// the `github` slot has one only while GitHub's hosts are bound.
     /// Admission reads it once. A grant evaluation that fails, or a key that
     /// cannot be read or created, refuses the admission, so a Sandbox never
-    /// gets part of a set. A service whose hosted placeholders are off, which
-    /// its deployment must never pair with interception, projects none (the
-    /// bridge logs that): the Sandbox then has no Anthropic bearer, never a
-    /// real credential.
+    /// gets part of a set.
     pub(crate) async fn projected_placeholders(
         &self,
     ) -> Result<ProjectedPlaceholders, BrokerLeaseError> {

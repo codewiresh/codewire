@@ -160,8 +160,7 @@ impl Hosted {
             Arc::clone(&f.store),
             profiles(f.pool.clone(), builtin_provider_catalog()),
             provider.clone(),
-        )
-        .with_hosted_placeholders()?;
+        );
         let stop_listener = CancellationToken::new();
         let stop = stop_listener.clone();
         let generated = service.clone().into_server();

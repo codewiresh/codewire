@@ -562,8 +562,10 @@ async fn completed_response(
 }
 
 /// Each admitted hosted epoch evaluates authority at admission and gets its
-/// own empty material cache: the first proxied request of every epoch unwraps,
-/// and no request in that epoch resolves runtime authority again.
+/// own empty material and placeholder caches: the first proxied request of
+/// every epoch unwraps once for the credential and once for the environment's
+/// placeholder key, later requests reuse both without unwrapping, and no
+/// request in that epoch resolves runtime authority again.
 #[tokio::test]
 #[ignore = "requires isolated synthetic PostgreSQL via TEST_DATABASE_URL"]
 async fn each_admitted_epoch_evaluates_authority_once_and_starts_with_a_cold_material_cache()
@@ -624,8 +626,9 @@ async fn each_admitted_epoch_evaluates_authority_once_and_starts_with_a_cold_mat
                 input.send(frame).await?;
                 completed_response(&mut output, &request_id).await?;
                 ensure!(
-                    unwraps() == initial + epoch,
-                    "epoch {epoch} request {request}: expected one unwrap per epoch"
+                    unwraps() == initial + epoch * 2,
+                    "epoch {epoch} request {request}: expected two unwraps per epoch (credential + placeholder key), got {}",
+                    unwraps() - initial
                 );
                 ensure!(
                     fixture.authority.calls() == resolves + 2,

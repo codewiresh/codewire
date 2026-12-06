@@ -104,9 +104,6 @@ pub const PLATFORM_CREDENTIAL_BRIDGE_CAPABILITIES: &[&str] = &[
     codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM,
 ];
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often an intercepted epoch admitted with hosted placeholders off is
-/// logged, at most: a misconfiguration, not an event per Sandbox.
-const PLACEHOLDERS_OFF_LOG_INTERVAL: Duration = Duration::from_secs(600);
 const RESPONSE_BUFFER: usize = 32;
 
 /// Closed failures from the trusted process-local identity boundary.
@@ -185,12 +182,10 @@ struct ServiceState<A, U> {
     profiles: PlatformAccessProfileStore,
     upstream: U,
     github_app_authorization: Option<Arc<GitHubAppAuthorizationOwner>>,
-    /// Whether a hosted epoch's leases carry their environment's placeholder
-    /// (#4001). Off unless the credential service's setting turns it on.
-    hosted_placeholders: bool,
-    /// When an intercepted epoch was last logged as admitted with hosted
-    /// placeholders off.
-    placeholders_off_logged: Mutex<Option<Instant>>,
+    /// Test-only seam for DB-free unit fixtures whose lazy pool is closed so
+    /// intercepted epochs can open without querying grants.
+    #[cfg(test)]
+    skip_hosted_placeholders: bool,
     permits: Arc<Semaphore>,
     stream_capacity: usize,
     leases: LeaseBudget,
@@ -261,8 +256,8 @@ where
                 profiles,
                 upstream,
                 github_app_authorization: None,
-                hosted_placeholders: false,
-                placeholders_off_logged: Mutex::new(None),
+                #[cfg(test)]
+                skip_hosted_placeholders: false,
                 permits: Arc::new(Semaphore::new(streams)),
                 stream_capacity: streams,
                 leases: LeaseBudget::new(leases),
@@ -308,6 +303,16 @@ where
         Arc::get_mut(&mut self.state)
             .expect("set before cloning or serving")
             .front_door_idle = idle;
+        self
+    }
+
+    /// DB-free unit tests open intercepted epochs against a closed pool to
+    /// exercise handle, stream and header invariants without grant queries.
+    #[cfg(test)]
+    fn without_hosted_placeholders_for_db_free_tests(mut self) -> Self {
+        Arc::get_mut(&mut self.state)
+            .expect("set before cloning or serving")
+            .skip_hosted_placeholders = true;
         self
     }
 
@@ -358,19 +363,6 @@ where
             return Err(PlatformRuntimeError::Denied);
         }
         state.interception = Some(Arc::new(interception::Interception::new(cas)));
-        Ok(self)
-    }
-
-    /// Give each hosted epoch's leases their environment's placeholder
-    /// (#4001; docs/dev/SECRETS-AND-CREDENTIALS.md, "Per-environment
-    /// placeholders"). Explicit process composition only, before cloning or
-    /// serving; an owner-local epoch never gets one.
-    pub fn with_hosted_placeholders(mut self) -> Result<Self, PlatformRuntimeError> {
-        let state = Arc::get_mut(&mut self.state).ok_or(PlatformRuntimeError::Denied)?;
-        if state.shutdown.is_cancelled() {
-            return Err(PlatformRuntimeError::Denied);
-        }
-        state.hosted_placeholders = true;
         Ok(self)
     }
 
@@ -826,14 +818,14 @@ where
         // A hosted epoch reuses one authority decision for at most a minute;
         // an owner-local delegation epoch keeps full per-request checks.
         let hosted = matches!(provider.session.identity, RuntimeIdentity::Hosted { .. });
+        #[cfg(test)]
+        let hosted_placeholders = !self.state.skip_hosted_placeholders;
+        #[cfg(not(test))]
+        let hosted_placeholders = true;
         let provider = PlatformBrokerLeaseProvider {
             decision: hosted.then(EpochDecision::new),
-            placeholders: lease_placeholders(
-                hosted,
-                self.state.hosted_placeholders,
-                delegated_front_door,
-            )
-            .then(EpochPlaceholders::default),
+            placeholders: ((hosted && hosted_placeholders) || delegated_front_door)
+                .then(EpochPlaceholders::default),
             uses: epoch_uses(self.state.credential_uses.as_ref(), &provider.session),
             ..provider
         };
@@ -881,9 +873,6 @@ where
                 .epoch_projection_config()
                 .await
                 .map_err(runtime_status)?;
-            if intercepted && !self.state.hosted_placeholders {
-                self.log_placeholders_off();
-            }
             let (projected, bound, registry, bound_creds) = if intercepted {
                 (
                     Some(
@@ -998,28 +987,6 @@ where
             registry_credentials,
             bound_credentials,
         })
-    }
-}
-
-impl<A, U> PlatformCredentialBridgeService<A, U> {
-    /// An intercepted epoch admitted while this service derives no hosted
-    /// placeholders projects none (#4001): logged at most once per
-    /// [`PLACEHOLDERS_OFF_LOG_INTERVAL`], naming the setting that is off.
-    fn log_placeholders_off(&self) {
-        let mut logged = self
-            .state
-            .placeholders_off_logged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = Instant::now();
-        if logged.is_some_and(|at| now.duration_since(at) < PLACEHOLDERS_OFF_LOG_INTERVAL) {
-            return;
-        }
-        *logged = Some(now);
-        tracing::error!(
-            setting = "CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED",
-            "intercepted Sandboxes project no placeholders: turn on CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED with hosted interception"
-        );
     }
 }
 
@@ -1213,9 +1180,8 @@ where
                         let authority = self.state.authenticator.authenticate(&metadata).await?;
                         // Read only on the relay-authenticated stream, after its
                         // authentication; anything but one exact value refuses the epoch.
-                        let is_intercepted =
-                            self::intercepted(&metadata, self.state.hosted_placeholders)
-                                .ok_or(PlatformBridgeAuthenticationError::Denied)?;
+                        let is_intercepted = self::intercepted(&metadata)
+                            .ok_or(PlatformBridgeAuthenticationError::Denied)?;
                         said.store(is_intercepted, Ordering::Release);
                         tracing::Span::current().record("intercepted", is_intercepted);
                         Ok((authority, input))
@@ -1369,17 +1335,12 @@ fn seals_placeholders(scope: Option<&FrontDoorScope>) -> bool {
     scope.is_some()
 }
 
-/// Whether an epoch's leases carry placeholders: a hosted epoch's while this
-/// service's hosted placeholders are on (#4001), and a delegation epoch's
-/// whose Open declared a front door (#4909), whatever that switch says. A
-/// broker paired with a front door seals only placeholder logins, so a
-/// delegation epoch without them would refuse every login.
-pub(super) fn lease_placeholders(
-    hosted: bool,
-    hosted_placeholders: bool,
-    delegated_front_door: bool,
-) -> bool {
-    (hosted && hosted_placeholders) || delegated_front_door
+/// Whether an epoch's leases carry placeholders: every hosted epoch (#4001,
+/// #4002), and every delegation epoch whose Open declared a front door
+/// (#4909).
+#[cfg(test)]
+pub(super) fn lease_placeholders(hosted: bool, delegated_front_door: bool) -> bool {
+    hosted || delegated_front_door
 }
 
 /// Whether an admitted epoch can be joined by a front door, and in which
@@ -1608,21 +1569,14 @@ fn insert_placeholders(
     Ok(())
 }
 
-/// Whether the relay says this epoch's Pod is intercepted (#4001): exactly
-/// one value, `true` or `false`. `None` for a repeated or other value, which
-/// refuses the epoch, so no relay fault can serve a front door beside a real
-/// login, or a real login to an intercepted Pod. A missing value is a relay
-/// older than this header, mid-rollout or after orchestration alone rolled
-/// back: while this service's hosted placeholders are off it can serve no
-/// intercepted epoch anyway, so the epoch is not intercepted; with them on,
-/// it is refused.
-fn intercepted(metadata: &tonic::metadata::MetadataMap, hosted_placeholders: bool) -> Option<bool> {
+/// Whether the relay says this epoch's Pod is intercepted (#4001, #4002):
+/// exactly one value, `true` or `false`. Missing, repeated, or any other value
+/// refuses the epoch so no relay fault can misclassify an epoch.
+fn intercepted(metadata: &tonic::metadata::MetadataMap) -> Option<bool> {
     let mut values = metadata
         .get_all(codewire_daemon_proto::CREDENTIAL_BRIDGE_INTERCEPTED_HEADER)
         .iter();
-    let Some(value) = values.next() else {
-        return (!hosted_placeholders).then_some(false);
-    };
+    let value = values.next()?;
     if values.next().is_some() {
         return None;
     }

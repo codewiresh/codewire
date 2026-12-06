@@ -159,7 +159,7 @@ async fn a_delegation_serves_one_front_door_stream_at_a_time() {
 /// never joins as a hosted binding: each claim searches its own scope.
 #[tokio::test]
 async fn hosted_and_delegated_handles_never_cross_scopes() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_hosted_input, hosted) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -308,17 +308,13 @@ fn every_joinable_scope_seals_placeholders() {
 /// A delegation epoch whose Open declared a front door is paired, so it
 /// seals only placeholder logins; its leases must carry placeholders, or
 /// every login is refused `no_placeholder_beside_front_door` (#4909, Dev
-/// 2026-11-22). Hosted epochs keep following the hosted switch, and an
+/// 2026-11-22). Every hosted epoch always leases placeholders (#4002), and an
 /// undeclared delegation carries none.
 #[test]
 fn a_delegation_that_declared_a_front_door_leases_placeholders() {
     use super::super::lease_placeholders;
-    for hosted_switch in [false, true] {
-        assert!(lease_placeholders(false, hosted_switch, true));
-        assert!(!lease_placeholders(false, hosted_switch, false));
-        assert_eq!(
-            lease_placeholders(true, hosted_switch, false),
-            hosted_switch
-        );
-    }
+    assert!(lease_placeholders(false, true));
+    assert!(!lease_placeholders(false, false));
+    assert!(lease_placeholders(true, false));
+    assert!(lease_placeholders(true, true));
 }

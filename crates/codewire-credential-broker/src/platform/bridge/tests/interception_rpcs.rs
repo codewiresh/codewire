@@ -165,7 +165,7 @@ async fn a_leaf_request_before_its_binding_has_an_epoch_is_unavailable_to_retry(
 
 #[tokio::test]
 async fn a_leaf_request_needs_its_bindings_live_epoch_handle_and_takes_no_stream() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     // Only an intercepted epoch has a handle (#4001).
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
@@ -221,7 +221,7 @@ async fn a_leaf_request_speaks_for_the_workspace_pod_never_the_relay() {
 
 #[tokio::test]
 async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_active_clients() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let anthropic =
         codewire_access::ManagedCredentialClients::from_profile_slots(["anthropic"]).unwrap();
     let none = codewire_access::ManagedCredentialClients::default();

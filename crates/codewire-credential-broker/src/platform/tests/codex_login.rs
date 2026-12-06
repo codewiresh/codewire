@@ -848,17 +848,11 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
             rotated: rotated.clone(),
             held: None,
         };
-        for (intercepted, hosted_placeholders) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for intercepted in [false, true] {
             let adapter = f.second().await?.1;
             let adapter = Adapter {
-                placeholders: crate::platform::bridge::lease_placeholders(
-                    true,
-                    hosted_placeholders,
-                    false,
-                )
-                .then(EpochPlaceholders::default),
+                placeholders: crate::platform::bridge::lease_placeholders(true, false)
+                    .then(EpochPlaceholders::default),
                 ..adapter
             };
             let broker = OpenAiBroker::new(adapter, provider.clone())?;
@@ -873,23 +867,21 @@ async fn a_hosted_login_follows_the_stored_decision_whatever_either_switch_says(
                 recipient_public_key: recipient.public_key().to_vec(),
                 deadline_unix_ms: unix_now()? * 1_000 + 25_000,
             };
-            let case = format!("intercepted={intercepted} placeholders={hosted_placeholders}");
+            let case = format!("intercepted={intercepted}");
             let sealed = match broker.codex_login(request.clone()).await {
                 Ok(sealed) => sealed,
-                Err(crate::BrokerRequestError::Denied) if !intercepted || !hosted_placeholders => {
-                    if !intercepted {
-                        ensure!(
-                            provider.exchanges.load(Ordering::SeqCst) == 0,
-                            "{case}: a not-intercepted hosted login must not refresh"
-                        );
-                    }
+                Err(crate::BrokerRequestError::Denied) if !intercepted => {
+                    ensure!(
+                        provider.exchanges.load(Ordering::SeqCst) == 0,
+                        "{case}: a not-intercepted hosted login must not refresh"
+                    );
                     continue;
                 }
                 Err(error) => anyhow::bail!("{case}: {error:?}"),
             };
             ensure!(
-                intercepted && hosted_placeholders,
-                "{case}: only an intercepted Pod with placeholders may get a login"
+                intercepted,
+                "{case}: only an intercepted Pod may get a placeholder login"
             );
             let opened = recipient.open_codex_login(
                 &sealed,

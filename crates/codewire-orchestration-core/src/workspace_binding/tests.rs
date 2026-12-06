@@ -1068,10 +1068,10 @@ async fn a_bound_pod_gets_its_saved_project_defaults_and_git_author() {
     assert!(response.defaults.as_option().is_none());
 }
 
-// Hosted interception (#4001) is sent only for a broker-mode sandbox of a
-// deployment that turned it on: it runs in cw-egress's front door.
+// Hosted interception (#4001, #4002) is always on for a broker-mode sandbox
+// and never for a direct sandbox: interception runs in cw-egress's front door.
 #[tokio::test]
-async fn interception_is_sent_only_for_a_broker_mode_sandbox_with_it_on() {
+async fn interception_is_sent_for_every_broker_mode_sandbox_and_never_direct() {
     let broker_pod = || {
         let mut pod = workspace_pod();
         pod.metadata.labels.as_mut().unwrap().insert(
@@ -1082,15 +1082,9 @@ async fn interception_is_sent_only_for_a_broker_mode_sandbox_with_it_on() {
     };
     let cluster = |pod| FakeCluster::new(valid_review(), vec![Some(pod)], vec![Some(sandbox())]);
     let bound = || FakeStore::bound(WorkspaceCredentialScope::Pod);
-    let off = fixture(cluster(broker_pod()), bound());
-    assert!(!off.bind(20).await.unwrap().interception);
-    let on = fixture_with(cluster(broker_pod()), bound(), |state| {
-        state.with_interception(true)
-    });
-    assert!(on.bind(20).await.unwrap().interception);
-    let direct = fixture_with(cluster(workspace_pod()), bound(), |state| {
-        state.with_interception(true)
-    });
+    let broker = fixture(cluster(broker_pod()), bound());
+    assert!(broker.bind(20).await.unwrap().interception);
+    let direct = fixture(cluster(workspace_pod()), bound());
     assert!(!direct.bind(20).await.unwrap().interception);
 }
 
@@ -1156,9 +1150,10 @@ async fn with_hosted_egress_on_a_direct_vm_pod_is_refused_its_bind() {
     assert_eq!(bind(pod("runc", false, false), true).await, Ok(()));
 }
 
-/// The Pod's first bind decides and stores its interception; a rebind after
-/// the switch changes keeps what was stored, either way, so the switch takes
-/// effect only at the Pod's next start (#4001, cw-security 2026-11-19).
+/// A rebind keeps the interception decision already stored for the Pod
+/// (#4001, #4002, cw-security 2026-11-19): a pre-cutover broker Pod stored as
+/// `false` stays `false` until it is replaced, and one stored as `true` stays
+/// `true`.
 #[tokio::test]
 async fn a_rebind_keeps_the_interception_its_first_bind_stored() {
     let broker_pod = || {
@@ -1176,26 +1171,28 @@ async fn a_rebind_keeps_the_interception_its_first_bind_stored() {
             vec![Some(sandbox())],
         )
     };
-    let binding = || Ok(Some(binding(WorkspaceCredentialScope::Pod)));
-    for first in [true, false] {
-        let store = FakeStore::returning(vec![binding(), binding()]);
-        let before = fixture_with(cluster(), store.clone(), |state| {
-            state.with_interception(first)
-        });
-        assert_eq!(before.bind(20).await.unwrap().interception, first);
-        let after = fixture_with(cluster(), store, |state| state.with_interception(!first));
+    for stored in [true, false] {
+        let mut live = binding(WorkspaceCredentialScope::Pod);
+        live.interception = Some(stored);
+        let store = FakeStore::returning(vec![Ok(Some(live))]);
+        store
+            .interception
+            .lock()
+            .unwrap()
+            .insert(POD_UID.into(), stored);
+        let rebind = fixture(cluster(), store);
         assert_eq!(
-            after.bind(20).await.unwrap().interception,
-            first,
-            "first {first}"
+            rebind.bind(20).await.unwrap().interception,
+            stored,
+            "stored {stored}"
         );
     }
 }
 
 /// The first bind follows the trust the Pod's first admission recorded
-/// (#6200): a warm member admitted with no CA before the switch went on is
-/// stored as not intercepted when it is claimed after, and one admitted with
-/// a CA stays so.
+/// (#6200): a warm member admitted with no CA before the cutover is stored as
+/// not intercepted when it is claimed after, and one admitted with a CA stays
+/// so.
 #[tokio::test]
 async fn the_first_bind_follows_the_trust_its_first_admission_recorded() {
     let broker_pod = || {
@@ -1220,11 +1217,9 @@ async fn the_first_bind_follows_the_trust_its_first_admission_recorded() {
             .lock()
             .unwrap()
             .insert(POD_UID.into(), admitted_with_ca);
-        let on = fixture_with(cluster(), store.clone(), |state| {
-            state.with_interception(true)
-        });
+        let bound = fixture(cluster(), store.clone());
         assert_eq!(
-            on.bind(20).await.unwrap().interception,
+            bound.bind(20).await.unwrap().interception,
             admitted_with_ca,
             "admitted with a CA: {admitted_with_ca}"
         );
@@ -1245,20 +1240,12 @@ async fn an_intercepted_first_bind_needs_every_name_from_the_pods_own_front_door
         );
         pod
     };
-    let cluster = || {
-        FakeCluster::new(
-            valid_review(),
-            vec![Some(broker_pod())],
-            vec![Some(sandbox())],
-        )
-    };
-    let bind = |store: Arc<FakeStore>, interception: bool| async move {
-        fixture_with(cluster(), store, |state| {
-            state.with_interception(interception)
-        })
-        .bind(20)
-        .await
-        .map(|response| response.interception)
+    let bind = |pod, store: Arc<FakeStore>| async move {
+        let cluster = FakeCluster::new(valid_review(), vec![Some(pod)], vec![Some(sandbox())]);
+        fixture(cluster, store)
+            .bind(20)
+            .await
+            .map(|response| response.interception)
     };
     // The binding selects GitHub: a front door without GitHub's routes, as
     // one built before them, refuses it.
@@ -1272,7 +1259,7 @@ async fn an_intercepted_first_bind_needs_every_name_from_the_pods_own_front_door
         .hosts
         .retain(|name| !name.contains("github.com"));
     assert_eq!(
-        bind(without_github.clone(), true).await,
+        bind(broker_pod(), without_github.clone()).await,
         Err(BindError::FailedPrecondition)
     );
     assert!(
@@ -1288,18 +1275,22 @@ async fn an_intercepted_first_bind_needs_every_name_from_the_pods_own_front_door
     let unreported = FakeStore::bound(WorkspaceCredentialScope::Pod);
     *unreported.front_door_hosts.lock().unwrap() = None;
     assert_eq!(
-        bind(unreported.clone(), true).await,
+        bind(broker_pod(), unreported.clone()).await,
         Err(BindError::Unavailable)
     );
     assert!(unreported.interception.lock().unwrap().is_empty());
     assert_eq!(*unreported.unserved.lock().unwrap(), None);
-    // With interception off nothing is intercepted, so nothing is refused.
-    let off = FakeStore::bound(WorkspaceCredentialScope::Pod);
-    *off.front_door_hosts.lock().unwrap() = None;
-    assert_eq!(bind(off, false).await, Ok(false));
+    // A non-broker Pod is not intercepted, so no front-door report is required.
+    let direct = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    *direct.front_door_hosts.lock().unwrap() = None;
+    assert_eq!(bind(workspace_pod(), direct).await, Ok(false));
     // Every name served: intercepted.
     assert_eq!(
-        bind(FakeStore::bound(WorkspaceCredentialScope::Pod), true).await,
+        bind(
+            broker_pod(),
+            FakeStore::bound(WorkspaceCredentialScope::Pod)
+        )
+        .await,
         Ok(true)
     );
 }
@@ -1342,17 +1333,20 @@ fn store_with(
     store
 }
 
-/// The first bind of a broker-mode Pod over `store`, under a deployment that
-/// reserves `api.reserved.example`, and with interception on or off.
-async fn first_bind(store: Arc<FakeStore>, interception: bool) -> Result<bool, BindError> {
+/// The first bind of a Pod (broker-mode when `broker` is true, direct
+/// otherwise) over `store`, under a deployment that reserves
+/// `api.reserved.example`.
+async fn first_bind(store: Arc<FakeStore>, broker: bool) -> Result<bool, BindError> {
     let mut pod = workspace_pod();
-    pod.metadata.labels.as_mut().unwrap().insert(
-        crate::egress::admission::EGRESS_MODE_LABEL.into(),
-        crate::egress::admission::EGRESS_MODE_BROKER.into(),
-    );
+    if broker {
+        pod.metadata.labels.as_mut().unwrap().insert(
+            crate::egress::admission::EGRESS_MODE_LABEL.into(),
+            crate::egress::admission::EGRESS_MODE_BROKER.into(),
+        );
+    }
     let cluster = FakeCluster::new(valid_review(), vec![Some(pod)], vec![Some(sandbox())]);
     fixture_with(cluster, store, |state| {
-        state.with_interception(interception).with_reserved_hosts(
+        state.with_reserved_hosts(
             codewire_access::ReservedHosts::new(["api.reserved.example"]).unwrap(),
         )
     })

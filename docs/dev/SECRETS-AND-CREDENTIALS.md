@@ -94,11 +94,11 @@ is now their one home, and `AGENTS.md` points here.
     intercept (`crates/codewire-local-vmm/src/supervisor/egress_intercept.rs`);
     the `egress-intercept` file containing `off` is a temporary one-release
     rollback until #4002 removes it.
-  - **Hosted Sandboxes (#4000–#4002):** built and shipped behind
-    `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` on orchestration paired with
-    `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` on the credential service (both
-    `false` by default in the binaries and base manifests; `true` on Dev;
-    still `false` on Production pending its rollout).
+  - **Hosted Sandboxes (#4000–#4002):** always on for every broker-mode
+    Sandbox; the temporary `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
+    `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` rollout switches are retired.
+    Pre-cutover Pods whose stored binding recorded `interception = false` stay
+    not intercepted until they are replaced, and receive no agent logins.
   - **The agent's own token refresh** (#3999 plan change 7). When the
     environment's Anthropic slot holds a Claude sign-in, the front door also
     terminates Claude's token host, `platform.claude.com`. On it, only
@@ -2482,13 +2482,13 @@ provider, and every request under its managed base path is forwarded:
 | OpenAI API key slot (`OPENAI_BASE_URL`) | `/_codewire/openai/v1` | `https://api.openai.com/v1` |
 | Codex (its managed provider) | `/v1` | `https://api.openai.com/v1`, or `https://chatgpt.com/backend-api/codex` for a ChatGPT login |
 
-These base-URL routes remain active on non-intercepted environments (hosted
-Sandboxes where `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` is off, such as
-Production today, and local VMs started with the temporary `egress-intercept`
-`off` rollback) and for OpenAI API keys. On every intercepted environment
-(local VMs by default under #3999, and hosted Sandboxes where hosted
-interception is on under #4001, including Dev), the TLS front door replaces
-the agent base-URL routes so an agent talks to its provider's real host. See
+These base-URL routes remain active on non-intercepted environments (pre-cutover
+hosted Sandboxes whose stored binding recorded `interception = false`, direct
+hosted Sandboxes when hosted egress is off, and local VMs started with the
+temporary `egress-intercept` `off` rollback) and for OpenAI API keys. On every
+intercepted environment (local VMs by default under #3999, and every broker-mode
+hosted Sandbox under #4001–#4002), the TLS front door replaces the agent
+base-URL routes so an agent talks to its provider's real host. See
 [Invariants](#invariants).
 
 Any `GET`, `HEAD`, `POST`, `PUT`, `PATCH` or `DELETE`, any path below the base
@@ -2905,15 +2905,12 @@ below).
     (`NotFound`, `ProviderUnavailable` or `CorruptRecord`), and labels the
     request's timing line (`placeholder`), never with the row or a provider's
     error.
-  - Off by default in the credential service binary (`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`
-    is optional and defaults to `false`, accepting only `true` or `false`;
-    enabled on Dev paired with `CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true`,
-    still off on Production): while it is `false`, hosted leases carry no
-    placeholders, and no key is created or read. With it on, the service refuses
-    to start unless its login holds `SELECT` and `INSERT` on the table and
-    `CREDENTIAL_SANDBOX_NAMESPACE` is set. An owner-local epoch's leases carry
-    one only when its delegation declared a front door, under the owner-local
-    key below, whatever this switch says.
+  - Always enabled in the credential service (#4002): every hosted epoch's
+    leases carry their environment's placeholders, and startup refuses to run
+    unless the credential service's database login holds `SELECT` and `INSERT`
+    on `platform_placeholder_keys` and `CREDENTIAL_SANDBOX_NAMESPACE` is set.
+    An owner-local epoch's leases carry a placeholder only when its delegation
+    declared a front door, under the owner-local key below.
 
 - **A local VM on a platform profile (#4909, #6191).** It has no row in
   `environments`, so it has no hosted key. Its leases derive under a key
@@ -3195,15 +3192,11 @@ of the credential service that opens placeholder keys derives it and passes
 only that key into the projection; no credential-material key authority
 and no credential reaches the application-secret path, so what that path
 holds can't compute a credential's placeholder. A test holds that the two
-keys give different placeholders for the same input. Hosted, the key
-exists only while hosted placeholders are on
-(`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`). Orchestration, which takes the
-binding, can't see that setting, so a deployment turns on host-bound
-secrets (`CODEWIRE_HOST_BOUND_SECRETS_ENABLED`) only where hosted
-placeholders are on. Where they are off, a bound secret is refused by name
-at projection, logged with its key and the reason, and never projected
-raw. The same holds in a local VM whose platform source declared no front
-door. This needs no grant beyond the binding columns below.
+keys give different placeholders for the same input. Hosted, the environment's
+placeholder key is always derived (#4002); in a local VM whose platform source
+declared no front door, a bound secret is refused by name at projection, logged
+with its key and the reason, and never projected raw. This needs no grant
+beyond the binding columns below.
 
 **Projection.** Values are already read at each launch, not at create
 (an `EnvironmentProjectionRequest`, rechecked against the selection digest). For a bound
@@ -4140,13 +4133,11 @@ through a relay in two placements: a hosted Sandbox, and a local VM on a
 platform profile. Both use one mechanism: a second stream that joins a relay
 epoch already admitted, by that epoch's handle, never a second way in.
 
-**Hosted (#4001).** `EgressService.FrontDoorSession` is the hosted TLS front
-door's way into the credential broker, beside a Sandbox's loopback ingress.
-It is served only while hosted interception is on
-(`CODEWIRE_HOSTED_INTERCEPTION_ENABLED`, which needs hosted egress on);
-otherwise it answers `UNIMPLEMENTED` to an authenticated caller, and no relay
-epoch takes a session. Its only client is `cw-egress` (**The client**
-below):
+**Hosted (#4001, #4002).** `EgressService.FrontDoorSession` is the hosted TLS
+front door's way into the credential broker, beside a Sandbox's loopback
+ingress. It is served whenever hosted broker egress is configured; otherwise it
+answers `UNIMPLEMENTED` to an authenticated caller, and no relay epoch takes a
+session. Its only client is `cw-egress` (**The client** below):
 
 - **Who opens it:** only `cw-egress`, with its own projected token (audience
   `codewire.internal.egress-node.v1`, its ServiceAccount and namespace), for
@@ -4456,50 +4447,34 @@ routes, across epochs as well. It does so as follows:
   the bridge's frame limit, an envelope that can't be parsed, or a second
   `Ready`, which has no id to answer. Every other refusal is per id.
 
-### Hosted interception (#4001)
+### Hosted interception (#4001, #4002)
 
-With hosted interception on, a hosted Sandbox's agent credentials go through
-the proxy as a local VM's do with its front door, and the Sandbox holds no
-real token (owner, 2026-11-19, #4001). It is a deployment switch,
-`CODEWIRE_HOSTED_INTERCEPTION_ENABLED` on orchestration (paired with
-`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` on the credential service): `false` by
-default in the binaries and base manifests (`deployments/k8s/base/config.env`,
-`deployments/helm/codewire/values.yaml`), `true` on Dev, and still `false` on
-Production pending its rollout. It takes effect at a Sandbox's next start, never during its life. Each Pod first
-gets a trust record, written once by whichever comes first, its first egress
-admission or its first bind: whether its guest trusts an interception CA,
-which is the switch at that moment and the Pod being a broker-mode Sandbox.
-Every admission of the Pod gives it a CA exactly when its record says so,
-whatever the switch says by then, so the guest's trust never changes during
-its life (#5006). Orchestration then decides interception once, at the Pod's
-first bind (the record, the switch still on, and the Pod being a broker-mode
-Sandbox), and stores it on the binding (#6200; observed on Dev with the switch on,
-2026-11-24). The bind, every rebind
-and every credential relay epoch of that Pod read the stored decision, and
-so does orchestration's egress service for the Pod's interception CA, its
-assignment's host bindings and its leaves, so none can disagree
-(cw-security, 2026-11-19, #4001). A Pod stored as
-intercepted stays so if the switch is later turned off: its epochs still
-serve the front door, and anything it lacks refuses, never falling back to
-the loopback credentials. A Pod stored as not intercepted stays so if the
-switch is later turned on, until it is replaced. Pods bound before the
-decision was stored count as not intercepted, which they were. A Pod with no
-stored decision has no credential epoch. While the switch is off, the
-credential relay stores "not intercepted" for such a Pod with the same
-write-once, since the bind would decide the same; that covers a Pod an older
-orchestration bound during a rollout, whose daemon binds only once per start.
-With the switch on, only the bind decides, since only the bind sees the Pod:
-such a Pod's egress admission is then refused too, so it fails closed until
-it is replaced. An unbound warm member has no decision yet, and its trust
-record decides its CA. So a member created before the switch went on and
-claimed after it, whose guest trusts no CA, is stored as not intercepted and
-runs as before until it is replaced; one created with a CA and claimed after
-the switch went off is stored as not intercepted, and its guest trusts a CA
-under which nothing is ever signed. A Sandbox's next start is a new Pod with
-a new record, so it follows the switch then. A record is never changed, and
-is deleted only when the API server's complete list of Pods confirms its Pod
-is gone. That list is of the sandbox namespace, the one namespace where
-admission and the bind accept a Pod, so a live Pod is always on it.
+Hosted interception is always on for broker-mode Sandboxes (#4002): a hosted
+Sandbox's agent credentials go through the front door as a local VM's do, and
+the Sandbox holds no real token (owner, 2026-11-19 and 2026-11-21, #4001,
+#4002). The temporary `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
+`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` rollout switches are retired. Each
+broker-mode Pod first gets a trust record, written once by whichever comes
+first, its first egress admission or its first bind: whether its guest trusts
+an interception CA. Every admission of the Pod gives it a CA exactly when its
+record says so, so the guest's trust never changes during its life (#5006).
+Orchestration then decides interception once, at the Pod's first bind (the
+record and the Pod being a broker-mode Sandbox), and stores it on the binding
+(#6200; observed on Dev, 2026-11-24). Every new broker-mode Sandbox stores
+`true`; direct (non-broker) Sandboxes store `false`. The stored column stays so
+pre-cutover Pods keep their decision until they are replaced. The bind, every
+rebind and every credential relay epoch of that Pod read the stored decision,
+and so does orchestration's egress service for the Pod's interception CA, its
+assignment's host bindings and its leaves, so none can disagree (cw-security,
+2026-11-19, #4001). A Pod stored as not intercepted stays so until it is
+replaced and gets no agent logins (#4002). A Pod with no stored decision has no
+credential epoch, and while hosted egress is on its egress admission is refused
+until a first bind decides or it is replaced. An unbound warm member has no
+decision yet, and its trust record decides its CA. A Sandbox's next start is a
+new Pod with a new record. A record is never changed, and is deleted only when
+the API server's complete list of Pods confirms its Pod is gone. That list is
+of the sandbox namespace, the one namespace where admission and the bind accept
+a Pod, so a live Pod is always on it.
 
 - **The path.** The Sandbox's egress broker in `cw-egress` sends each agent
   host on 443 to the Sandbox's front door. The front door decrypts with a leaf
@@ -4609,8 +4584,7 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   epoch's admission and never apart from it (cw-security, 2026-11-19,
   #4001). A grant evaluation that fails, or a placeholder key the
   credential service can't read, refuses the admission, so no Open is sent
-  at all; a credential service whose hosted placeholders are off projects
-  none. The admission's response carries the set to orchestration's relay
+  at all. The admission's response carries the set to orchestration's relay
   in one header value, `x-codewire-credential-bridge-placeholders`, only
   for an epoch the relay said is intercepted; the relay copies it into the
   daemon's `CredentialBridgeOpen.placeholders` whole, or leaves the epoch
@@ -4631,8 +4605,7 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   swapping one credential for another in the same slot keeps already-running
   processes working on their next request, while unsetting a slot leaves its
   placeholder refused with 403 `no_credential_selected`.
-  With no placeholder (none granted, or hosted
-  placeholders off), it projects no Anthropic bearer at all, never the
+  With no placeholder granted, it projects no Anthropic bearer at all, never the
   loopback routes. Before it serves, the daemon installs
   its first egress session's trust (#6072): the CA alone at
   `/codewire/run/egress-trust/ca.pem`, and the container's own system
@@ -4650,12 +4623,8 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   turns interception on has its earlier real login file removed.
 - **The relay says it on every epoch.** Orchestration's relay sends the
   binding's stored decision as `x-codewire-credential-bridge-intercepted`,
-  exactly `true` or `false`; a repeated or other value refuses the epoch. A
-  missing one comes from a relay older than the header, while a deploy rolls
-  the credential service before orchestration or orchestration alone is
-  rolled back. While the credential service's hosted placeholders are off
-  (`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`) it reads as `false`, so such a
-  deploy changes nothing; with them on, it refuses the epoch.
+  exactly `true` or `false`; a missing, repeated or other value refuses the
+  epoch (#4001, #4002).
 - **No real sign-in in a hosted Sandbox** (#4002). A hosted epoch never
   delivers the sign-in's own tokens. One whose Pod is stored as not
   intercepted delivers no Claude, Codex or Antigravity login at all (it is
@@ -4731,19 +4700,15 @@ admission and the bind accept a Pod, so a live Pod is always on it.
   start is a new Pod, whose first bind is checked as above. Not covered yet:
   a host the `bound` credential kind names (#5043) isn't checked against the
   report.
-- **Off is the base default.** With the switch off (the default in base
-  manifests and on Production until its rollout), every hosted path uses the
-  loopback routes as before, except that no real sign-in is delivered (#4002).
 
-**Shipped status.** Hosted interception (#4001) is built and running on Dev
-(`CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true` paired with
-`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED=true`), while Production keeps both
-switches at their `false` base defaults pending rollout: the front-door stream
-joining an admitted epoch (#4934), `EgressService.FrontDoorSession` (#4906),
+**Shipped status.** Hosted interception (#4001) is always on for broker-mode
+Sandboxes (#4002; the temporary `CODEWIRE_HOSTED_INTERCEPTION_ENABLED` and
+`CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED` switches are retired): the front-door
+stream joining an admitted epoch (#4934), `EgressService.FrontDoorSession` (#4906),
 the per-Pod CA and its admission to the guest's trust frame (#5051, #5603), the
-placeholder keys and their failed-read refusal (#5017, #5087), the bindings,
-the switch and the stored decision with delivery following the front door
-(#5013, #5023, #5496), the relay session and its router (#5021, #5439, #5056),
+placeholder keys and their failed-read refusal (#5017, #5087), the bindings
+and stored decision with delivery following the front door (#5013, #5023, #5496),
+the relay session and its router (#5021, #5439, #5056),
 the credential service's CA ensure, leaf signing and sweep (#5170, #5071), the
 idle end (#5125), `cw-egress` asking for its front doors' leaves (#5669), the
 Open's placeholders with the daemon's projection of them (#5530), one
@@ -4800,8 +4765,9 @@ signer outage (#5032).
   is opened only to sign a leaf, and only for an attached row whose Pod UID
   and environment match what the Pod's relay epoch authenticated.
   Orchestration asks only for a Pod whose trust record carries a CA, the
-  record its first admission or first bind wrote (#6200). A Pod stored as not intercepted gets no CA, and a bound Pod with no
-  stored decision is refused while the switch is on.
+  record its first admission or first bind wrote (#6200). A Pod stored as not
+  intercepted gets no CA, and a bound Pod with no stored decision is refused
+  while hosted egress is on.
 - **Leaves** are signed for a public key the front door sends, for the hosts
   the signer passes: exact DNS names, or one `*.<suffix>` for a suffix in
   Codewire's interceptable-host table, which covers one label only. The
@@ -4822,12 +4788,11 @@ signer outage (#5032).
   first sweep that found the Pod absent. Absent means only a definite
   not-found, or another UID at that name. An API error, timeout or refusal
   neither starts nor advances that clock, because a wrongly forgotten CA
-  strands a live Sandbox's interception (cw-test-health, #5030). Without
-  `CREDENTIAL_SANDBOX_NAMESPACE`, the check refuses as unavailable and no sweep
-  runs, so the credential service refuses to start with hosted placeholders on
-  and no sandbox namespace: every intercepted admission would fail closed
-  (#4001). The credential service's role can insert and read rows, but delete
-  none.
+  strands a live Sandbox's interception (cw-test-health, #5030). Because hosted
+  placeholders are always on (#4002), the credential service refuses to start
+  without `CREDENTIAL_SANDBOX_NAMESPACE`: every intercepted admission would
+  otherwise fail closed (#4001). The credential service's role can insert and
+  read rows, but delete none.
 - **Never logged:** no key, envelope or leaf key appears in a log or an error.
 
 ### Hosted interception leaves
@@ -5613,10 +5578,6 @@ Optional credential-service inputs, absent by default:
   default 604800.
 - `CREDENTIAL_OAUTH_KEEPALIVE_ANTIGRAVITY_AGE_SECONDS`: 60 to 7776000 (90 days);
   default 2592000.
-- `CREDENTIAL_HOSTED_PLACEHOLDERS_ENABLED`: `true` or `false` (default in the
-  binary; `true` on Dev paired with `CODEWIRE_HOSTED_INTERCEPTION_ENABLED=true`,
-  still `false` on Production); see
-  [Per-environment placeholders](#per-environment-placeholders).
 
 A present value must be a plain decimal in range, even when disabled; anything
 else stops startup. Short values are for local observation only. The Kind

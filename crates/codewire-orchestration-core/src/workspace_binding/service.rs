@@ -136,8 +136,6 @@ pub struct WorkspaceBindingState {
     disco_admission: Arc<dyn DiscoKeyAdmission>,
     max_wait: Duration,
     requery_interval: Duration,
-    /// The deployment's hosted interception setting (#4001).
-    interception: bool,
     /// Sandbox identity minting; `None` while identity is off.
     identity: Option<Arc<IdentityMinting>>,
     /// The deployment's hosted egress switch (#4000).
@@ -199,7 +197,6 @@ impl WorkspaceBindingState {
             disco_admission: Arc::new(HttpDiscoKeyAdmission::default()),
             max_wait: MAX_BIND_WAIT,
             requery_interval: BINDING_REQUERY_INTERVAL,
-            interception: false,
             identity: None,
             hosted_egress: false,
             reserved: codewire_access::ReservedHosts::default(),
@@ -254,18 +251,9 @@ impl WorkspaceBindingState {
         self
     }
 
-    /// Turns hosted interception on for broker-mode sandboxes (#4001): the
-    /// deployment's `CODEWIRE_HOSTED_INTERCEPTION_ENABLED`.
-    pub fn with_interception(mut self, interception: bool) -> Self {
-        self.interception = interception;
-        self
-    }
-
-    /// The deployment's hosted egress settings: [`Self::with_hosted_egress`]
-    /// and [`Self::with_interception`] from the one value read at startup.
+    /// The deployment's hosted egress settings read at startup.
     pub fn with_egress(self, settings: crate::egress::settings::EgressSettings) -> Self {
         self.with_hosted_egress(settings.enabled)
-            .with_interception(settings.interception)
     }
 
     /// With hosted egress on, a Pod on a VM runtime without broker mode is
@@ -628,7 +616,7 @@ impl WorkspaceBindingState {
         // reads so host-key and interception wakeups fire without waiting on
         // the Sandbox PATCH round trip.
         let runtime = self.runtime()?;
-        let proposed = intercepted(self.interception, &member);
+        let proposed = intercepted(&member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
         let first_bind = binding.interception.is_none();
         let is_direct = authorize::is_direct_warm_pod(&member);
@@ -1418,18 +1406,17 @@ fn still_valid(identity: &VerifiedPodIdentity) -> Result<(), BindError> {
     Ok(())
 }
 
-/// Whether this sandbox's agents are intercepted (#4001): the deployment has
-/// it on and the Pod is a broker-mode sandbox. Interception runs in cw-egress's
+/// Whether this sandbox's agents are intercepted (#4001, #4002): every
+/// broker-mode sandbox intercepts by default. Interception runs in cw-egress's
 /// front door, so a sandbox whose egress does not go through cw-egress never
-/// gets it, whatever the setting says. Decided at the Pod's first bind only;
-/// the binding stores it for the Pod's life.
-fn intercepted(enabled: bool, member: &MemberFacts) -> bool {
-    enabled
-        && member
-            .labels
-            .get(crate::egress::admission::EGRESS_MODE_LABEL)
-            .map(String::as_str)
-            == Some(crate::egress::admission::EGRESS_MODE_BROKER)
+/// gets it. Decided at the Pod's first bind only; the binding stores it for
+/// the Pod's life.
+fn intercepted(member: &MemberFacts) -> bool {
+    member
+        .labels
+        .get(crate::egress::admission::EGRESS_MODE_LABEL)
+        .map(String::as_str)
+        == Some(crate::egress::admission::EGRESS_MODE_BROKER)
 }
 
 fn respond(

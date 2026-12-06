@@ -51,7 +51,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn an_admitted_epoch_carries_one_handle_that_never_appears_in_its_frames() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (input, response) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -80,7 +80,7 @@ async fn an_admitted_epoch_carries_one_handle_that_never_appears_in_its_frames()
 
 #[tokio::test]
 async fn a_front_door_stream_with_the_epochs_handle_joins_and_lists_its_operations() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -109,7 +109,7 @@ async fn a_front_door_stream_with_the_epochs_handle_joins_and_lists_its_operatio
 
 #[tokio::test]
 async fn the_relay_identity_is_checked_before_the_handle_is_read() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -132,7 +132,7 @@ async fn the_relay_identity_is_checked_before_the_handle_is_read() {
 
 #[tokio::test]
 async fn a_missing_malformed_or_unknown_handle_is_denied() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -146,7 +146,7 @@ async fn a_missing_malformed_or_unknown_handle_is_denied() {
 
 #[tokio::test]
 async fn an_ended_epochs_handle_is_denied() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -160,7 +160,7 @@ async fn an_ended_epochs_handle_is_denied() {
 
 #[tokio::test]
 async fn another_bindings_handle_is_denied() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -180,7 +180,7 @@ async fn another_bindings_handle_is_denied() {
 
 #[tokio::test]
 async fn an_epoch_serves_one_front_door_stream_and_takes_the_next_once_it_ends() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -241,7 +241,7 @@ async fn an_idle_joined_stream_ends_and_returns_its_slot() {
 /// hosted refusal, before any lease, and no upstream is called.
 #[tokio::test]
 async fn a_hosted_front_door_request_without_the_placeholder_is_refused_and_never_sent() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_epoch_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -324,10 +324,10 @@ fn placeholder_values(
 
 /// An intercepted epoch's response carries its projected placeholders in
 /// exactly one value, for the relay alone (#4001); one that isn't carries
-/// none. This fixture's service derives none, so the value is empty.
+/// none.
 #[tokio::test]
 async fn an_intercepted_epoch_carries_one_placeholders_value_and_another_none() {
-    let fixture = Fixture::new().await;
+    let fixture = Fixture::db_free_intercepted().await;
     let (_intercepted_input, intercepted) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -354,12 +354,12 @@ fn the_placeholders_value_is_sensitive() {
     assert!(!format!("{metadata:?}").contains(codewire_access::known_answer::PLACEHOLDER));
 }
 
-/// With hosted placeholders on, an intercepted epoch whose grants can't be
-/// evaluated is refused rather than admitted with part of a set or none; an
-/// epoch that isn't intercepted derives nothing and is admitted.
+/// An intercepted epoch whose grants can't be evaluated is refused rather than
+/// admitted with part of a set or none; an epoch that isn't intercepted
+/// derives nothing and is admitted (#4001, #4002).
 #[tokio::test]
 async fn an_intercepted_epoch_whose_placeholders_cant_be_derived_is_refused() {
-    let fixture = Fixture::with_hosted_placeholders().await;
+    let fixture = Fixture::new().await;
     let (_input, intercepted) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &["true"])
         .await;
@@ -397,28 +397,11 @@ async fn a_repeated_or_other_interception_header_refuses_the_epoch() {
     assert_eq!(fixture.service.streams_in_use(), 0);
 }
 
-/// A relay older than the header sends none (#4001). While hosted
-/// placeholders are off, the service could serve no intercepted epoch
-/// anyway, so the epoch is admitted as not intercepted, with no handle: a
-/// deploy that rolls the credential service first changes nothing. With
-/// them on, a missing header refuses the epoch.
+/// A missing interception header always refuses the epoch (#4002); the relay
+/// must state `true` or `false` explicitly.
 #[tokio::test]
-async fn a_missing_interception_header_is_not_intercepted_only_while_placeholders_are_off() {
+async fn a_missing_interception_header_refuses_the_epoch() {
     let fixture = Fixture::new().await;
-    let (_input, epoch) = fixture
-        .open_as(Some("synthetic-allow"), fixture.ready(), &[])
-        .await;
-    let epoch = epoch.unwrap();
-    assert_eq!(
-        epoch
-            .metadata()
-            .get_all_bin(CREDENTIAL_BRIDGE_EPOCH_HANDLE_HEADER)
-            .iter()
-            .count(),
-        0
-    );
-
-    let fixture = Fixture::with_hosted_placeholders().await;
     let (_input, epoch) = fixture
         .open_as(Some("synthetic-allow"), fixture.ready(), &[])
         .await;

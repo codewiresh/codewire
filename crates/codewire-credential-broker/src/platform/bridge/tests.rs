@@ -214,9 +214,9 @@ impl Fixture {
         Self::build(streams, leases, FRONT_DOOR_IDLE, false).await
     }
 
-    /// The production limits, with hosted placeholders on (#4001). Its
-    /// database is closed, so no grant can be evaluated.
-    async fn with_hosted_placeholders() -> Self {
+    /// DB-free unit fixture whose intercepted epochs skip grant queries against
+    /// the closed pool, for testing handle, stream, and header invariants.
+    async fn db_free_intercepted() -> Self {
         Self::build(
             PLATFORM_CREDENTIAL_BRIDGE_MAX_STREAMS,
             PLATFORM_CREDENTIAL_BRIDGE_MAX_LEASES,
@@ -227,13 +227,13 @@ impl Fixture {
     }
 
     /// The production limits, with joined front-door streams idling out
-    /// after `idle`.
+    /// after `idle` and DB-free intercepted epoch admission.
     async fn idling_after(idle: std::time::Duration) -> Self {
         Self::build(
             PLATFORM_CREDENTIAL_BRIDGE_MAX_STREAMS,
             PLATFORM_CREDENTIAL_BRIDGE_MAX_LEASES,
             idle,
-            false,
+            true,
         )
         .await
     }
@@ -242,7 +242,7 @@ impl Fixture {
         streams: usize,
         leases: usize,
         idle: std::time::Duration,
-        hosted_placeholders: bool,
+        skip_hosted_placeholders: bool,
     ) -> Self {
         let pool = PgPoolOptions::new()
             .connect_lazy("postgresql://synthetic:synthetic@127.0.0.1:1/synthetic")
@@ -303,8 +303,8 @@ impl Fixture {
         .with_front_door_idle(idle)
         .with_interception_cas(cas.clone())
         .unwrap();
-        let service = if hosted_placeholders {
-            service.with_hosted_placeholders().unwrap()
+        let service = if skip_hosted_placeholders {
+            service.without_hosted_placeholders_for_db_free_tests()
         } else {
             service
         };
