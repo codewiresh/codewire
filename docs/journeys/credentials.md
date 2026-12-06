@@ -39,7 +39,7 @@ observed**.
 | `cred-sign-in-screen` | partly observed, #4885 at aea6abdb8, 2026-11-16 (steps 1 and 2 for Claude and Codex at a pty; GitHub, `cw login`, piped, `TERM=dumb` and SSH not yet observed) | not yet observed | not yet observed |
 | `profile-revisions` | not yet observed | not yet observed | not yet observed |
 | `profile-default` | not yet observed | not yet observed | not yet observed |
-| `profile-edit-live` | not yet observed | not yet observed | observed on Dev, 2026-11-29, Dev source `7f5f85da80` (`#6781` + `#6787`, `codewire/deploy` `cec03f42`): live personal profile edits (`set anthropic` key A→B, `unset anthropic`, live add `claude_sign_in`, live in-place `claude_sign_in` swap) hot-sync into the running Sandbox with zero restarts; `cw --cloud exec` and `cw --cloud run` succeed immediately after every edit (no `environment launch denied or expired`); slot-only `cwp1_` placeholder stays identical across swaps and a single persistent `claude` stream-json PID completes turn 1 and turn 2 seamlessly across the live OAuth swap; stopped Sandbox boots cleanly on the latest revision (#6736). Plain secret edits, edit-impact/direct-delivery prompts (#6339), and org profiles (#6354) not yet observed |
+| `profile-edit-live` | not yet observed | not yet observed | observed on Dev, 2026-11-29 (`7f5f85da80`, `#6781` + `#6787`, `codewire/deploy` `cec03f42`) and 2026-12-06 (`codewire/deploy` `d8b19e86`, `cw` from `3dc841f282`, via `with-dev-personal-walk.sh --browser-sessions 1`, `#6339` + `#6798`): live personal profile edits (`set anthropic` key A→B, `unset anthropic`, dashboard `set` A, live add/swap `claude_sign_in`) hot-sync with zero restarts and identical slot-only `cwp1_` placeholder (persistent `claude` stream-json PID completes Turn 1 and Turn 2 across OAuth swap; stale placeholder after `unset` refused `403` `codewire-refusal: no_credential_selected`); plain user secret live add/update/rename/delete (`--user-secrets platform`) take effect on the next `cw --cloud exec` with unchanged `operation_generation=1` and `boot_id`; CLI `set`/`unset` and dashboard `/settings/credentials/` status banner report exact reach (`Applied to 1 running environment. 1 stopped one gets it when it starts.`); `cw --cloud audit --kind credentials` records per-Sandbox `detached`/`attached` events on the running Sandbox only (`events: []` on stopped); stopped Sandbox boots cleanly on the latest revision (#6736). Live Dev direct-delivery confirmation prompt (needs real Claude/Codex sign-in; verified in unit/SSR tests), admin-only `audit_logs` (`access_profile.updated`) live query, and org profiles (#6354) not yet observed |
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
@@ -1711,8 +1711,77 @@ audit logging).
       running `unset anthropic` while stopped, and starting it again booted
       cleanly with `~/.claude/.credentials.json` absent and
       `ANTHROPIC_AUTH_TOKEN` unset.
-    - **Not yet observed:** plain secret edits, edit-impact / direct-delivery
-      prompts (#6339), organization profiles (#6354), and local VMs.
+    - **Not yet observed (on 2026-11-29):** plain secret edits, edit-impact /
+      direct-delivery prompts (#6339), organization profiles (#6354), and local
+      VMs.
+  - Hosted Sandbox on Dev, 2026-12-06, `codewire/deploy` `d8b19e86`, `cw`
+    built from `3dc841f282`, via `with-dev-personal-walk.sh --browser-sessions 1`
+    as synthetic `personal-walk`, with one running Sandbox
+    (`walk6339-20261206t100326z-652fb4-run`, `--user-secrets platform`), one
+    stopped Sandbox (`walk6339-20261206t100326z-652fb4-stop`), a scratch
+    non-default personal profile, two synthetic canary Anthropic API keys
+    (`key-a`, `key-b`), and scratch plain user secrets (all scratch Sandboxes,
+    profile, credentials, and secrets deleted by exact id/key afterwards and
+    verified empty; recorded on #6339):
+    - **Plain secret live edits (`--user-secrets platform`, zero restart):**
+      on the running Sandbox (`operation_generation=1`, `boot_id` and PID 1
+      unchanged throughout, slot-only `cwp1_` placeholder `sha256[:12]=af9d26b2d969`
+      unchanged): initial secret `A` (v1), live add `B`, live update `A`
+      (v1→v2), live rename `B`→`B2`, and live delete `A` and `B2` all took
+      effect immediately on the very next `cw --cloud exec` (verified by
+      SHA-256 inside the Sandbox without printing raw values).
+    - **Edit-impact reach copy on CLI (`set` and `unset`) + `#6798` monotonic
+      `403 no_credential_selected`:** with 1 running and 1 stopped Sandbox
+      bound to the profile:
+      - `cw credentials --cloud --profile id:… set anthropic id:…` (rev 1→2,
+        `key-a`→`key-b`) printed:
+        `+ <key-b> is now in profile "<profile>"` followed by
+        `Applied to 1 running environment. 1 stopped one gets it when it starts.`
+        (`profile_revision=2`, `operation_generation=1`, placeholder unchanged,
+        persistent worker PID 160 kept reaching Anthropic with `401 invalid
+        x-api-key`).
+      - `cw credentials --cloud --profile id:… unset anthropic` (rev 2→3)
+        printed:
+        `+ Profile "<profile>" no longer has a credential for anthropic`
+        followed by
+        `Applied to 1 running environment. 1 stopped one gets it when it starts.`
+        (`profile_revision=3`, `operation_generation=1`, next `cw --cloud exec`
+        saw `ANTHROPIC_AUTH_TOKEN` cleared len 0, and PID 160's next request
+        with the stale rev-1 placeholder received **`HTTP 403`** with
+        `codewire-refusal: no_credential_selected`, confirming `#6798`
+        monotonic lifetime interception live on Dev).
+    - **Dashboard live profile edit & status banner:** submitting
+      `POST /settings/credentials/_actions/profiles/update` (rev 3→4, restoring
+      `key-a`) returned `303 /settings/credentials/?message=profile-updated-1-0-1`
+      and rendered `role="status"`:
+      `Profile updated. Applied to 1 running environment. 1 stopped one gets it when it starts.`;
+      the running Sandbox advanced to `profile_revision=4` (`operation_generation=1`,
+      same `boot_id`/PID 1) and re-projected the same 48-char `cwp1_`
+      placeholder (`sha256[:12]=af9d26b2d969`).
+    - **Per-Sandbox audit log (`sandbox_audit_events`):**
+      `cw --cloud audit <RUN_ENV_ID> --kind credentials` (text and `--output
+      json`) recorded all 4 live events in exact order (`detached` `key-a` +
+      `attached` `key-b` for CLI `set`, `detached` `key-b` for CLI `unset`,
+      `attached` `key-a` for dashboard `set`, with actor email/id/role,
+      provider `anthropic`, exact display names, and zero secret material).
+      The stopped Sandbox recorded `"events": []`.
+    - **Copy notes flagged on #6339:** shipped CLI and dashboard use the
+      uniform `edit_reach` wording from `docs/dev/SECRETS-AND-CREDENTIALS.md`
+      (`"environments"`, same reach line for `set` and `unset`) rather than
+      #6339's initial draft (`"Sandboxes"` / separate `unset` warning /
+      per-Sandbox last-changed timestamp), and
+      `crates/codewire-dashboard-web/templates/environment-source-fields.html`
+      still carries pre-hot-sync help text (`"Existing Sandboxes keep their
+      bound revision until updated."`).
+    - **Not yet observed:** live Dev direct-delivery confirmation prompt
+      (`DIRECT_DELIVERY_CONFIRMATION_REQUIRED`, which requires a real
+      `claude_sign_in` or Codex `oauth` credential prohibited on synthetic
+      `personal-walk`; verified in `codewire-orchestration`, `codewire-cli`,
+      and `codewire-dashboard-web` unit tests plus SSR fixture
+      `settings-credentials-profile-sign-in.html`), live admin query of
+      `audit_logs` (`access_profile.updated`, verified in
+      `access_profiles_edits`), organization profiles (#6354), and Linux/Mac
+      local VMs.
 
 ## 18. `cred-creator-departed`: a Sandbox whose creator left, was removed or was disabled
 
