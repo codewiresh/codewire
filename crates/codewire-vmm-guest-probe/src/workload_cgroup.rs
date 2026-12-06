@@ -7,7 +7,8 @@
 //! network agent and the progress server) stay outside it, so freezing
 //! `workload` stops every workload task while those services keep running.
 //! A VM checkpoint freezes it before the VM pauses and thaws it after the
-//! resume hook has re-keyed the guest.
+//! resume hook has re-keyed the guest. The same cgroup carries the workload's
+//! one ceiling on processes, with a smaller share on its `docker` child.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -25,6 +26,8 @@ pub(crate) const WORKSPACE_CGROUPS_PATH: &str = "/workload/workspace";
 pub(crate) const DOCKERD_CGROUP: &str = "workload/dockerd";
 /// dockerd's `--cgroup-parent` for every Docker container.
 pub(crate) const DOCKER_CGROUP_PARENT: &str = "/workload/docker";
+/// That cgroup, relative to the private hierarchy's root.
+const DOCKER_CGROUP: &str = "workload/docker";
 /// How long a freeze may take before it is abandoned and thawed. A task in
 /// uninterruptible I/O can hold a cgroup in `FREEZING`.
 #[allow(dead_code)] // The checkpoint hook is its first caller.
@@ -35,6 +38,20 @@ const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const STATE_FILE: &str = "freezer.state";
 const PROCS_FILE: &str = "cgroup.procs";
+const PIDS_MAX_FILE: &str = "pids.max";
+/// The most processes and threads the whole workload may hold (#5384), so a
+/// workload that forks without end is refused by the guest and cannot starve
+/// the guest services outside it. The spec is `docs/dev/LINUX-LOCAL-VMS.md`,
+/// "Limits inside a VM".
+pub(crate) const WORKLOAD_PIDS_MAX: u32 = 4096;
+/// The most of those every Docker container may hold together, so a
+/// container that forks without end leaves the workspace room to stop it.
+pub(crate) const DOCKER_PIDS_MAX: u32 = 1536;
+
+const _: () = {
+    assert!(DOCKER_PIDS_MAX > 0);
+    assert!(DOCKER_PIDS_MAX < WORKLOAD_PIDS_MAX);
+};
 
 /// The cgroup v1 freezer's three states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +72,44 @@ impl FreezerState {
     }
 }
 
+/// Checks that a read-back `pids.max` value matches `ceiling`.
+fn verify_process_ceiling_value(path: &Path, observed: &str, ceiling: u32) -> Result<()> {
+    let expected = ceiling.to_string();
+    let trimmed = observed.trim_end_matches('\n');
+    ensure!(
+        trimmed == expected,
+        "the process ceiling {} stayed {trimmed:?} instead of {expected:?}",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Sets the most processes and threads `cgroup` and everything under it may
+/// hold. A kernel that did not take the value would leave them unbounded, and
+/// the guest does not start a workspace on that.
+fn set_process_ceiling(cgroup: &Path, ceiling: u32) -> Result<()> {
+    ensure!(ceiling > 0, "process ceiling must be non-zero");
+    let path = cgroup.join(PIDS_MAX_FILE);
+    let metadata = fs::symlink_metadata(&path)
+        .with_context(|| format!("inspect process ceiling {}", path.display()))?;
+    ensure!(
+        metadata.file_type().is_file(),
+        "process ceiling path {} is not a regular file",
+        path.display()
+    );
+    let mut file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("open process ceiling {}", path.display()))?;
+    file.write_all(format!("{ceiling}\n").as_bytes())
+        .with_context(|| format!("set the process ceiling {}", path.display()))?;
+    drop(file);
+    let set = fs::read_to_string(&path)
+        .with_context(|| format!("read the process ceiling {}", path.display()))?;
+    verify_process_ceiling_value(&path, &set, ceiling)
+}
+
 /// The workload cgroup inside one mounted cgroup v1 hierarchy.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkloadCgroup {
@@ -62,13 +117,20 @@ pub(crate) struct WorkloadCgroup {
 }
 
 impl WorkloadCgroup {
-    /// Creates `workload` and its `dockerd` child under `hierarchy` and checks
-    /// that the freezer controls them.
+    /// Creates `workload` and its `dockerd` and `docker` children under
+    /// `hierarchy`, checks that the freezer and pids controllers govern them,
+    /// and sets the workload's ceiling on processes (shared by every cgroup
+    /// under it) and the Docker containers' share of it.
     pub(crate) fn create(hierarchy: &Path) -> Result<Self> {
         let workload = Self {
             directory: hierarchy.join(WORKLOAD_CGROUP),
         };
-        for directory in [workload.directory.clone(), hierarchy.join(DOCKERD_CGROUP)] {
+        let docker = hierarchy.join(DOCKER_CGROUP);
+        for directory in [
+            workload.directory.clone(),
+            hierarchy.join(DOCKERD_CGROUP),
+            docker.clone(),
+        ] {
             match fs::create_dir(&directory) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -84,7 +146,7 @@ impl WorkloadCgroup {
                 "workload cgroup path is not a directory"
             );
         }
-        for required in [STATE_FILE, PROCS_FILE] {
+        for required in [STATE_FILE, PROCS_FILE, PIDS_MAX_FILE] {
             let path = workload.directory.join(required);
             let metadata = fs::symlink_metadata(&path)
                 .with_context(|| format!("inspect workload cgroup file {}", path.display()))?;
@@ -97,6 +159,8 @@ impl WorkloadCgroup {
             workload.state()? == FreezerState::Thawed,
             "a new workload cgroup must start thawed"
         );
+        set_process_ceiling(&workload.directory, WORKLOAD_PIDS_MAX)?;
+        set_process_ceiling(&docker, DOCKER_PIDS_MAX)?;
         Ok(workload)
     }
 
@@ -194,12 +258,96 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         // A real hierarchy gives every new cgroup its control files; a plain
         // directory needs them written first.
-        for cgroup in [WORKLOAD_CGROUP, DOCKERD_CGROUP] {
+        for cgroup in [WORKLOAD_CGROUP, DOCKERD_CGROUP, DOCKER_CGROUP] {
             fs::create_dir_all(directory.path().join(cgroup)).unwrap();
             fs::write(directory.path().join(cgroup).join(STATE_FILE), "THAWED\n").unwrap();
             fs::write(directory.path().join(cgroup).join(PROCS_FILE), "").unwrap();
+            fs::write(directory.path().join(cgroup).join(PIDS_MAX_FILE), "max\n").unwrap();
         }
         directory
+    }
+
+    /// The whole workload gets its ceiling as the cgroup is made, Docker
+    /// containers get their share, and a hierarchy without the process
+    /// controller is refused without creating control files.
+    #[test]
+    fn create_sets_the_workloads_process_ceiling() {
+        let directory = hierarchy();
+        WorkloadCgroup::create(directory.path()).unwrap();
+        let workload = directory.path().join(WORKLOAD_CGROUP);
+        let docker = directory.path().join(DOCKER_CGROUP);
+        assert_eq!(
+            fs::read_to_string(workload.join(PIDS_MAX_FILE)).unwrap(),
+            "4096\n"
+        );
+        // Docker's containers get a share that leaves the workspace room;
+        // dockerd's own cgroup keeps the kernel's default and counts only
+        // against the whole.
+        assert_eq!(
+            fs::read_to_string(docker.join(PIDS_MAX_FILE)).unwrap(),
+            "1536\n"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join(DOCKERD_CGROUP).join(PIDS_MAX_FILE)).unwrap(),
+            "max\n"
+        );
+        const { assert!(DOCKER_PIDS_MAX < WORKLOAD_PIDS_MAX) };
+
+        // Recreating over an existing longer ceiling truncates cleanly.
+        fs::write(docker.join(PIDS_MAX_FILE), "9999999\n").unwrap();
+        WorkloadCgroup::create(directory.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(docker.join(PIDS_MAX_FILE)).unwrap(),
+            "1536\n"
+        );
+
+        // Missing docker/pids.max is refused and must not create a plain file.
+        fs::remove_file(docker.join(PIDS_MAX_FILE)).unwrap();
+        let error = WorkloadCgroup::create(directory.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("pids.max"), "{error:#}");
+        assert!(!docker.join(PIDS_MAX_FILE).exists());
+
+        // Missing workload/pids.max is refused.
+        fs::remove_file(workload.join(PIDS_MAX_FILE)).unwrap();
+        let error = WorkloadCgroup::create(directory.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("pids.max"), "{error:#}");
+    }
+
+    #[test]
+    fn process_ceiling_rejects_symlinks_zero_and_readback_mismatch() {
+        let directory = hierarchy();
+        let docker_pids = directory.path().join(DOCKER_CGROUP).join(PIDS_MAX_FILE);
+        let decoy = directory.path().join("decoy");
+        fs::write(&decoy, "max\n").unwrap();
+        fs::remove_file(&docker_pids).unwrap();
+        std::os::unix::fs::symlink(&decoy, &docker_pids).unwrap();
+        let error = WorkloadCgroup::create(directory.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read_to_string(&decoy).unwrap(), "max\n");
+
+        // A directory in place of pids.max is refused too.
+        fs::remove_file(&docker_pids).unwrap();
+        fs::create_dir(&docker_pids).unwrap();
+        let error = WorkloadCgroup::create(directory.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("not a regular file"),
+            "{error:#}"
+        );
+
+        let zero_err = set_process_ceiling(&directory.path().join(WORKLOAD_CGROUP), 0).unwrap_err();
+        assert!(format!("{zero_err:#}").contains("non-zero"), "{zero_err:#}");
+
+        let mismatch_err =
+            verify_process_ceiling_value(Path::new("/workload/pids.max"), "max\n", 4096)
+                .unwrap_err();
+        assert!(
+            format!("{mismatch_err:#}").contains("stayed \"max\" instead of \"4096\""),
+            "{mismatch_err:#}"
+        );
+        verify_process_ceiling_value(Path::new("/workload/pids.max"), "4096\n", 4096).unwrap();
     }
 
     #[test]
@@ -208,6 +356,8 @@ mod tests {
             assert!(path.starts_with(&format!("/{WORKLOAD_CGROUP}/")), "{path}");
         }
         assert!(DOCKERD_CGROUP.starts_with(&format!("{WORKLOAD_CGROUP}/")));
+        assert!(DOCKER_CGROUP.starts_with(&format!("{WORKLOAD_CGROUP}/")));
+        assert_eq!(DOCKER_CGROUP_PARENT, format!("/{DOCKER_CGROUP}"));
         assert_eq!(
             WorkloadCgroup::dockerd_procs(Path::new("/sys/fs/cgroup/codewire")),
             Path::new("/sys/fs/cgroup/codewire/workload/dockerd/cgroup.procs")

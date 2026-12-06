@@ -3043,8 +3043,9 @@ fn mount_workspace_cgroups() -> Result<()> {
         );
     }
     // The workspace container, dockerd and every Docker container run under
-    // this one parent, so a VM checkpoint can freeze the whole workload while
-    // Codewire's own guest services keep running.
+    // this one parent, so a VM checkpoint can freeze the whole workload and
+    // the guest enforces the workload's process ceiling (#5384) while
+    // Codewire's own guest services stay outside it and keep running.
     crate::workload_cgroup::WorkloadCgroup::create(Path::new(CGROUP_HIERARCHY_PATH))?;
     Ok(())
 }

@@ -867,12 +867,16 @@ without end leaves the workspace room to stop it.
 - A container at Docker's ceiling is stopped from the workspace as usual:
   `cw exec --in NAME -- docker kill CONTAINER`.
 - While the whole workload is at its ceiling, which a program in the
-  workspace itself can reach, nothing new can start in it. That includes a
-  `cw exec` or a new shell: they fail at once, saying that no process could
-  be started, not with a timeout or a lost VM. They work again once
-  processes end, and `cw --local restart NAME` clears it at once.
-- The guest counts each refusal in the workload's `pids.events` files. The
-  workspace does not see them; a privileged container that mounts the
+  workspace itself can reach, no new process can fork inside it. Because the
+  guest daemon sits outside `/workload`, `cw exec` still connects at once
+  (a single non-forking command can attach via `runc exec`), while any
+  command or shell that forks fails at once (`Cannot fork` / `Resource
+  temporarily unavailable`), not with a timeout or a lost VM. Forking works
+  again once processes end, and `cw --local restart NAME` clears it at once.
+- The guest counts each refusal in the leaf cgroup's `pids.events` file
+  (`/workload/workspace/pids.events` for the workspace, and
+  `/workload/docker/<container-id>/pids.events` while a container exists).
+  The workspace does not see them; a privileged container that mounts the
   guest's cgroup hierarchy can read them, which is how the journey checks
   the count.
 
@@ -882,12 +886,14 @@ can change the guest's cgroups. They are the same for every VM size and on
 Linux and macOS hosts, and the numbers are provisional until the headroom is
 measured; an idle workload with one container holds about 50.
 
-**Not yet built** (#5384). Today nothing bounds the workload's processes: on
-v0.4.22, in a 2 vCPU, 4 GiB VM, a program that forked sleeping children had
-about 6,400 alive when `cw exec` stopped answering, and the VM turned `error`
-(`guest_shutdown`). `cw --local restart` recovered it and the workspace
-survived. The journey step is `local-vm-fork-burst` in
-`docs/journeys/local-vm-limits.md`.
+Observed on a Linux host (x86_64, KVM), 2026-12-06 (#5384); macOS is not
+yet observed. Before this change nothing bounded the workload's processes:
+on v0.4.22, in a 2 vCPU, 4 GiB VM, a program that forked sleeping children
+had about 6,400 alive when `cw exec` stopped answering, and the VM turned
+`error` (`guest_shutdown`). `cw --local restart` recovered it and the
+workspace survived. The journey step is `local-vm-fork-burst` in
+`docs/journeys/local-vm-limits.md`. Hosted Kata guest PID ceilings and the
+outer Pod replacement fuse in #5384 are tracked separately.
 
 ## Troubleshooting
 

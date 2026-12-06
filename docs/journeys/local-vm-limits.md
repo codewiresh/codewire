@@ -10,11 +10,11 @@ with Docker on, the workload may become root through `sudo`, and with
 
 ## Where it stands
 
-Updated 2026-11-19.
+Updated 2026-12-06.
 
 | ID | Linux host | Mac |
 | --- | --- | --- |
-| `local-vm-fork-burst` | not yet observed; failure observed on v0.4.22, 2026-11-18 (#5384) | not yet observed |
+| `local-vm-fork-burst` | observed on Linux (x86_64, KVM), 2026-12-06 (#5384); failure observed on v0.4.22, 2026-11-18 | not yet observed |
 | `local-vm-sudo` | observed in a session, 2026-11-19 (#5464) | observed in a session, 2026-11-19 (#5464) |
 
 ## `local-vm-fork-burst`: a fork burst is refused and the VM stays up
@@ -35,8 +35,9 @@ Updated 2026-11-19.
      to 8,192 children that each sleep 30 seconds, stops at the first
      `OSError`, and prints how many children it made and that error's
      `errno`.
-  3. While the children sleep: `cw ls --local`, and
-     `cw exec --in burst -- true`.
+  3. While the children sleep (holding the 4,096 ceiling): `cw ls --local`,
+     and a command that forks inside the workspace such as
+     `cw exec --in burst -- sh -c '/bin/echo hi'`.
   4. After they end: `cw exec --in burst -- echo after`.
   5. The same program in a container that outlives it:
      `cw exec --in burst -- docker run -d --name fork
@@ -48,31 +49,41 @@ Updated 2026-11-19.
      --user 0 ghcr.io/codewiresh/workspace sh -c 'mount -t cgroup none /mnt
      && cat /mnt/workload/pids.max /mnt/workload/docker/pids.max && grep .
      /mnt/workload/pids.events /mnt/workload/workspace/pids.events
-     /mnt/workload/docker/pids.events'`.
+     /mnt/workload/docker/pids.events /mnt/workload/docker/*/pids.events'`.
   8. Step 2 again, and while the children sleep, `cw --local restart
      burst`, then `cw exec --in burst -- echo restarted`.
 - **Proof:**
   - step 2 prints fewer than 4,096 children and `errno` 11 (`EAGAIN`), and
     exits by itself;
-  - step 3: `cw ls --local` shows `running`, and the `cw exec` fails at
-    once saying that no process could be started, not with a timeout or a
-    lost VM;
+  - step 3: `cw ls --local` shows `running`, and the forking `cw exec` fails
+    at once (`Cannot fork` / `Resource temporarily unavailable`), not with a
+    timeout or a lost VM;
   - step 4 prints `after`; a file written to the workspace before step 2 is
     unchanged;
   - step 5's log shows fewer than 1,536 children and `errno` 11;
   - step 6 succeeds, and `docker ps` then lists no `fork`;
-  - step 7 prints `4096` and `1536`, then each file's `max` count: the
-    counts add up to more than zero after step 2, and to more again after
-    step 5 (which of the three files counts a refusal depends on the guest
-    kernel, so the proof is their sum);
+  - step 7 prints `4096` and `1536`, then each file's `max` count:
+    `/mnt/workload/workspace/pids.events` is greater than zero after step 2,
+    and a container's `/mnt/workload/docker/<container-id>/pids.events` is
+    greater than zero after step 5 while that container still exists;
   - step 8 prints `restarted`.
 - **Gotchas:**
   - The children must outlive the burst, or the count never reaches the
     ceiling: 30 seconds of sleep is enough for 8,192 forks.
+  - Because `codewire-daemon` runs outside `/workload`, `runc exec` attaches
+    a single non-forking command (such as `true`) even at 4,096; Linux's
+    cgroup `pids` controller refuses `fork`/`clone`, not `cgroup.procs`
+    attach. Use a command that forks in step 3.
   - The ceilings count threads too, so a workspace already running a
     language server or a build starts nearer to them.
+  - On cgroup v1, `pids.events` records refusals on the leaf cgroup of the
+    task that called `fork()`. A Docker container's refusal is counted in
+    `/mnt/workload/docker/<container-id>/pids.events` and disappears once
+    the container is killed and removed; to read it in step 7, inspect while
+    the container is still alive after its burst's children have ended.
   - The first `docker run` pulls the image, which takes a few minutes;
-    pull it before step 5 so the burst is not waiting on it.
+    pull it before step 5 so the burst is not waiting on it (a smaller
+    Python image such as `python:3-alpine` exercises the same cgroup path).
   - Step 7 needs `--user 0`: the image's own user cannot mount.
 - **Observed:**
   - Linux, v0.4.22, 2026-11-18 (#5384): failure observed, the symptom this
@@ -80,7 +91,31 @@ Updated 2026-11-19.
     `cw exec` stopped answering; the VM turned `error` (`guest_shutdown`);
     `cw --local restart` recovered it in about 4 seconds and the workspace
     survived.
-  - The steps as written: not yet observed (#5384).
+  - Linux (x86_64, KVM), 2026-12-06 (#5384, built from `feat/5384-pid-ceiling`
+    above `ee064e01c8` with rebuilt static-musl `codewire-vmm-guest-probe`
+    initramfs and `cw` in an isolated scratch root, using `python:3-alpine`
+    for nested Docker steps): every proof held. Baseline inspection showed
+    `pids.max` `4096` (`/workload`) and `1536` (`/workload/docker`) with
+    idle `pids.current` `50` (`16` workspace, `32` dockerd, `2` docker). A
+    non-privileged container ran in `/workload/docker/<id>` and was refused
+    `mount -t cgroup` (`permission denied`). Step 2 hit `4064`–`4069`
+    children with `errno` 11 (`EAGAIN`) and exited by itself. While pinned
+    at 4,096, `cw ls --local` stayed `running`, `cw exec -- sh -c
+    '/bin/echo hi'` failed in 89 ms (`sh: 1: Cannot fork`), `cw exec --
+    python3 -c 'import os; os.fork()'` failed in 96 ms (`BlockingIOError:
+    [Errno 11] Resource temporarily unavailable`), and non-forking `cw exec
+    -- true` still attached in 164 ms. After children ended, `echo after`
+    and the persistent `/workspace/canary.txt` succeeded. In nested Docker,
+    a detached container hit `1535` children with `errno` 11, blocked a
+    second `docker run` (`Resource temporarily unavailable`), and was
+    stopped from the workspace with `docker kill fork` (`docker ps -a`
+    empty). Privileged cgroup inspection reported `4096` and `1536`,
+    `/mnt/workload/workspace/pids.events: max 1` after a single burst (`max
+    521` after the pinned burst), and `/mnt/workload/docker/<id>/pids.events:
+    max 1` while the post-burst container remained alive. Step 8 restarted
+    the VM while at the 4,096 ceiling in 13.5 s, printed `restarted`, and
+    kept the workspace canary intact. Hosted Kata guest PID ceilings and
+    the outer Pod replacement fuse in #5384 are tracked separately.
 
 ## `local-vm-sudo`: passwordless sudo works with Docker on, and not with `--no-docker`
 
