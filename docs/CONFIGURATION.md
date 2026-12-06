@@ -837,7 +837,8 @@ carry nothing, and no span holds a size.
 Whether or not tracing is on, the dashboard answers every signed-in `GET` page
 with `Server-Timing: total;dur=MS`, the milliseconds this server took from the
 request to its response (#5206). A page that marks its own phases keeps them
-beside it: the credentials page adds `shell`, `reads` and `github`. A request
+beside it: the credentials page adds `shell` and `reads` (never `github`, since
+the GitHub permission check runs in a deferred fragment after load). A request
 with no session cookie gets no header, so a sign-in form never shows how long a
 lookup took. The browser's network panel shows it under Timing, so the
 server's share of a slow page reads apart from the network's.

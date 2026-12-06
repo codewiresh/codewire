@@ -47,7 +47,7 @@ observed**.
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286): the one picker from `add` and `connect`, an SSH import and a paste; a completed sign-in, `set` and Esc with credentials saved not yet observed | not yet observed | partly observed on Dev, the same build and date, as the personal-walk identity (#6286): as on Linux |
-| `cred-github-notice` | not applicable | not applicable | not yet observed (dashboard) |
+| `cred-github-notice` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `3d628e0000` (`#7175`, `promote-dev #98100` `55e8aa74`): `/settings/credentials/` renders in 16.7–26.2 ms `no-org` (med 19.7 ms) / 24.9–44.0 ms `with-org` (med 28.8 ms; `shell` 7.1–12.7 ms, `reads` 14.4–34.1 ms) with `Server-Timing` having no `github` phase, and cross-site / header-less / non-htmx requests to `/settings/credentials/_fragments/github-permissions` return 403 (earlier Dev 2026-11-22 also observed the deferred fragment running outside the page request in 406–524 ms with `outcome=ok`, and Production `v0.4.26` 2026-11-21 observed `GET /settings/credentials/` in 54 ms edge / 42.5 ms root span); pending-permission notice display itself not yet observed (needs an installation lacking required permissions) |
 | `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
 | `cred-host-bound-basic-git` | not yet observed | not yet observed | not yet observed |
 | `cred-first-run` | observed, main at `1b6dcccbf7` (#7150 `d2b77ca471`), 2026-12-06 (#4937): fresh scratch `HOME` signed-out and isolated local `file`-store flows (steps 1–7, PTY store picker, `--output json`, piped, `NO_COLOR=1`, and `TERM=dumb` ANSI-free) | not yet observed | observed on Dev, 2026-12-06, `cw` from main at `1b6dcccbf7` (#7150 `d2b77ca471`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (empty cloud as `invitee` and populated cloud + synthetic CRUD as `personal-walk`, steps 1–2 and 5–7, #4937) |
@@ -1461,7 +1461,22 @@ appears after the page has loaded.
   without one can prove everything but the notice itself. The fragment is a GET
   that can cause GitHub to renew a token, which is acceptable only because of
   the same-origin refusal.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `3d628e0000`
+  (`#7175`, `promote-dev #98100` `55e8aa74`), as `personal-walk`:
+  - `GET /settings/credentials/` returned 200 in 16.7–26.2 ms `no-org` (med
+    19.7 ms) and 24.9–44.0 ms `with-org` (med 28.8 ms; `shell` 7.1–12.7 ms,
+    `reads` 14.4–34.1 ms), well under 500 ms with no `github` phase in
+    `Server-Timing`.
+  - Cross-site (`Sec-Fetch-Site: cross-site`), header-less, and
+    `Sec-Fetch-Site: same-origin` without `HX-Request` requests to
+    `/settings/credentials/_fragments/github-permissions` all returned 403.
+  - Earlier observations: Production `v0.4.26` (2026-11-21) served
+    `GET /settings/credentials/` in 54 ms at the edge (42.5 ms root span), and
+    Dev (2026-11-22) observed the deferred fragment running outside the page
+    request (`github_pending_permissions` 406–524 ms, `outcome=ok`).
+  - Not yet observed: the pending-permission notice itself ("GitHub is waiting
+    for you to accept Codewire's updated permissions on ACCOUNT"), which needs
+    a real GitHub App installation lacking required permissions.
 
 ## 17. `profile-edit-live`: a profile edit reaches a running agent
 
