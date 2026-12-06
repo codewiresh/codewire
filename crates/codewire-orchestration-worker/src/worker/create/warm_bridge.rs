@@ -156,8 +156,12 @@ pub(super) async fn ensure_access_objects_for_environment(
     authority: &ActivityAuthority,
     states: &[&str],
 ) -> anyhow::Result<()> {
-    let (image_ref, template_base) =
-        super::load_environment_template_config(&ctx.pool, env).await?;
+    let (image_ref, template_base) = super::load_environment_template_config_for_runtime(
+        &ctx.pool,
+        ctx.sandbox_cfg.standard_runtime.as_ref(),
+        env,
+    )
+    .await?;
     let intent = super::environment_rendering_intent(
         &image_ref,
         &template_base,

@@ -24,7 +24,7 @@ use crate::worker::create::direct_warm::{
 use crate::worker::create::inline_warm::InlineWarmSeed;
 use crate::worker::create::{
     CreateHandover, environment_rendering_intent, handle_environment_create_before_setup_inline,
-    load_environment_template_config, pool_route,
+    load_environment_template_config_for_runtime, pool_route,
 };
 use crate::worker::env_data::{EnvironmentRow, load_environment_for_candidate_generation};
 use crate::worker::setup::{SetupAfterCreate, handle_environment_setup_after_create_inline};
@@ -144,7 +144,12 @@ async fn try_inline_warm_create_inner(
             return InlineWarmOutcome::NotCandidate;
         }
     };
-    let (image_ref, template_base) = match load_environment_template_config(&wctx.pool, &row).await
+    let (image_ref, template_base) = match load_environment_template_config_for_runtime(
+        &wctx.pool,
+        wctx.sandbox_cfg.standard_runtime.as_ref(),
+        &row,
+    )
+    .await
     {
         Ok(cfg) => cfg,
         Err(error) => {

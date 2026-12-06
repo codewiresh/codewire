@@ -65,8 +65,8 @@ pub use rendering_intent::environment_rendering_intent;
 mod start_failure_text;
 mod template_config;
 pub use template_config::{
-    image_template_config, load_environment_template_config, normalize_image_ref,
-    sanitize_image_name,
+    image_template_config, image_template_config_for_runtime, load_environment_template_config,
+    load_environment_template_config_for_runtime, normalize_image_ref, sanitize_image_name,
 };
 mod warm_bridge;
 mod warm_finish;
@@ -521,7 +521,12 @@ pub(super) async fn load_environment_rendering_intent(
     env: &EnvironmentRow,
     operation_generation: i64,
 ) -> anyhow::Result<RenderingIntent> {
-    let (image, base) = load_environment_template_config(&ctx.pool, env).await?;
+    let (image, base) = load_environment_template_config_for_runtime(
+        &ctx.pool,
+        ctx.sandbox_cfg.standard_runtime.as_ref(),
+        env,
+    )
+    .await?;
     let intent = environment_rendering_intent(&image, &base, env, operation_generation)?;
     ctx.require_runtime()?.check_rendering(&intent)?;
     Ok(intent)
@@ -1211,7 +1216,13 @@ async fn run_environment_create(
                         )
                     } else {
                         let (image_ref, template_base) =
-                            match load_environment_template_config(&ctx.pool, &env).await {
+                            match load_environment_template_config_for_runtime(
+                                &ctx.pool,
+                                ctx.sandbox_cfg.standard_runtime.as_ref(),
+                                &env,
+                            )
+                            .await
+                            {
                                 Ok(v) => v,
                                 Err(e) => {
                                     emit_create_log(

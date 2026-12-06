@@ -9,6 +9,7 @@
 
 use sqlx::PgPool;
 
+use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardRuntime};
 use crate::worker::env_data::EnvironmentRow;
 
 /// Mirrors `normalizeImageRef`. The short workspace names, the public
@@ -74,7 +75,33 @@ pub(crate) async fn load_sandbox_template_config(
 /// Derive `(image_ref, template_base)` from an environment's canonical
 /// `project_spec.image` when no preset row is attached.
 pub fn image_template_config(image: &str) -> Option<(String, String)> {
-    let image_ref = normalize_image_ref(image);
+    image_template_config_for_runtime(image, None)
+}
+
+/// Derive `(image_ref, template_base)` from an environment's canonical
+/// `project_spec.image`, preserving the configured `standard` disk's digest
+/// when `standard_runtime` serves a published dm-verity disk matching `image`
+/// by manifest digest (`StandardRuntime::disk_for`).
+///
+/// Without this, bumping `codewire_workspace_image::DIGEST` moves the active
+/// disk's `workspace_image` into `PREVIOUS_DIGESTS`, causing
+/// [`normalize_image_ref`] to rewrite it to the newer digest before a matching
+/// disk is pinned in deployment config — breaking warm-pool matching and cold
+/// `standard` boots.
+pub fn image_template_config_for_runtime(
+    image: &str,
+    standard_runtime: Option<&StandardRuntime>,
+) -> Option<(String, String)> {
+    let trimmed = image.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let image_ref =
+        if let Some(disk) = standard_runtime.and_then(|runtime| runtime.disk_for(trimmed)) {
+            disk.workspace_image().to_owned()
+        } else {
+            normalize_image_ref(trimmed)
+        };
     if image_ref.is_empty() {
         return None;
     }
@@ -82,15 +109,33 @@ pub fn image_template_config(image: &str) -> Option<(String, String)> {
     Some((image_ref, template_base))
 }
 
-/// Resolve `(image_ref, template_base)` for a Sandbox environment.
+/// Resolve `(image_ref, template_base)` for a Sandbox environment without
+/// `standard` disk preservation.
 pub async fn load_environment_template_config(
     pool: &PgPool,
+    env: &EnvironmentRow,
+) -> anyhow::Result<(String, String)> {
+    load_environment_template_config_for_runtime(pool, None, env).await
+}
+
+/// Resolve `(image_ref, template_base)` for a Sandbox environment, preserving
+/// a configured `standard` disk's workspace digest for `standard`-profile
+/// environments even after `codewire_workspace_image::DIGEST` advances ahead
+/// of the deployment's pinned `workspace_disks`.
+pub async fn load_environment_template_config_for_runtime(
+    pool: &PgPool,
+    standard_runtime: Option<&StandardRuntime>,
     env: &EnvironmentRow,
 ) -> anyhow::Result<(String, String)> {
     if let Some(preset_id) = env.preset_id.as_deref().filter(|id| !id.is_empty()) {
         return load_sandbox_template_config(pool, preset_id).await;
     }
-    image_template_config(&env.project_spec.image).ok_or_else(|| {
+    let profile = env.runtime_profile.trim();
+    let active_standard = (env.isolation_tier == "standard"
+        && (profile.is_empty() || profile == RUNTIME_PROFILE_STANDARD))
+        .then_some(standard_runtime)
+        .flatten();
+    image_template_config_for_runtime(&env.project_spec.image, active_standard).ok_or_else(|| {
         anyhow::anyhow!(
             "environment {} has neither preset_id nor project_spec.image",
             env.id
@@ -101,6 +146,7 @@ pub async fn load_environment_template_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
 
     #[test]
     fn image_template_config_derives_normalized_image_and_sanitized_base() {
@@ -124,5 +170,46 @@ mod tests {
     fn image_template_config_returns_none_for_blank_image() {
         assert_eq!(image_template_config(""), None);
         assert_eq!(image_template_config("   "), None);
+    }
+
+    #[test]
+    fn image_template_config_for_runtime_preserves_previous_canonical_digest_backed_by_standard_disk()
+     {
+        let prev_digest = codewire_server_core::runtime_images::workspace_image::PREVIOUS_DIGESTS
+            .first()
+            .expect("previous workspace digest");
+        let configured_repo = crate::sandbox::runtime_images::configured().workspace_repository();
+        let disk_workspace = format!("{configured_repo}@{prev_digest}");
+        let public_prev = format!("ghcr.io/codewiresh/workspace@{prev_digest}");
+        let runtime = StandardRuntime::from_config(
+            "registry.example.test/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &[WorkspaceDiskConfig {
+                workspace_image: disk_workspace.clone(),
+                disk_image: "registry.example.test/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
+                verity_root_hash: "a".repeat(64),
+                verity_salt: "b".repeat(32),
+            }],
+        )
+        .expect("standard runtime");
+
+        // Without standard_runtime, a previous canonical digest normalizes up
+        // to the latest pin.rs digest.
+        let (normalized, _) =
+            image_template_config_for_runtime(&disk_workspace, None).expect("normalized");
+        assert_eq!(
+            normalized,
+            crate::sandbox::canonical_workspace_runtime_image()
+        );
+
+        // With standard_runtime serving a disk for prev_digest, both the
+        // deployment repository ref and the public GHCR ref resolve to the
+        // configured disk's workspace_image instead of rewriting past it.
+        let (preserved, _) =
+            image_template_config_for_runtime(&disk_workspace, Some(&runtime)).expect("preserved");
+        assert_eq!(preserved, disk_workspace);
+
+        let (from_public, _) = image_template_config_for_runtime(&public_prev, Some(&runtime))
+            .expect("preserved from public ref");
+        assert_eq!(from_public, disk_workspace);
     }
 }

@@ -237,8 +237,12 @@ async fn ensure_access_stack_for_env(
     authority: &ActivityAuthority,
 ) -> anyhow::Result<()> {
     let env = load_environment(&ctx.pool, env_id).await?;
-    let (image_ref, template_base) =
-        super::create::load_environment_template_config(&ctx.pool, &env).await?;
+    let (image_ref, template_base) = super::create::load_environment_template_config_for_runtime(
+        &ctx.pool,
+        ctx.sandbox_cfg.standard_runtime.as_ref(),
+        &env,
+    )
+    .await?;
     let intent = environment_rendering_intent(
         &image_ref,
         &template_base,
@@ -274,6 +278,7 @@ async fn ensure_access_stack_for_env(
 /// discover environment-owned resources when that hint is unavailable.
 async fn destroy_template_hint(
     pool: &PgPool,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
     preset_id: Option<&str>,
     image: &str,
     env_id: &str,
@@ -290,8 +295,10 @@ async fn destroy_template_hint(
             config.map(|(image, base)| environment_per_env_template_name(&image, &base, env_id))
         );
     }
-    Ok(super::create::image_template_config(image)
-        .map(|(image, base)| environment_per_env_template_name(&image, &base, env_id)))
+    Ok(
+        super::create::image_template_config_for_runtime(image, standard_runtime)
+            .map(|(image, base)| environment_per_env_template_name(&image, &base, env_id)),
+    )
 }
 
 /// Mirrors `HandleEnvironmentStop`.
@@ -1317,6 +1324,9 @@ pub async fn handle_environment_destroy(
 
     let per_environment_template = destroy_template_hint(
         &ctx.pool,
+        (env.isolation_tier == "standard")
+            .then_some(ctx.sandbox_cfg.standard_runtime.as_ref())
+            .flatten(),
         env.preset_id.as_deref(),
         &env.project_spec.image,
         env_id,
@@ -1630,11 +1640,12 @@ mod tests {
         let pool = PgPool::connect(&std::env::var("TEST_DATABASE_URL")?).await?;
         let preset = format!("destroy-hint-{}", uuid::Uuid::new_v4());
         assert_eq!(
-            destroy_template_hint(&pool, None, "", "env-test").await?,
+            destroy_template_hint(&pool, None, None, "", "env-test").await?,
             None
         );
         assert_eq!(
-            destroy_template_hint(&pool, None, "example.test/workspace:test", "env-test").await?,
+            destroy_template_hint(&pool, None, None, "example.test/workspace:test", "env-test")
+                .await?,
             Some(environment_per_env_template_name(
                 "example.test/workspace:test",
                 "workspace-test",
@@ -1642,7 +1653,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
+            destroy_template_hint(&pool, None, Some(&preset), "", "env-test").await?,
             None
         );
         sqlx::query(
@@ -1653,7 +1664,7 @@ mod tests {
         sqlx::query("INSERT INTO sandbox_template_config (preset_id, image_ref, sandbox_template_name) VALUES ($1, 'example.test/workspace:test', 'workspace-test')")
             .bind(&preset).execute(&pool).await?;
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
+            destroy_template_hint(&pool, None, Some(&preset), "", "env-test").await?,
             Some(environment_per_env_template_name(
                 "example.test/workspace:test",
                 "workspace-test",
@@ -1665,7 +1676,7 @@ mod tests {
             .execute(&pool)
             .await?;
         assert_eq!(
-            destroy_template_hint(&pool, Some(&preset), "", "env-test").await?,
+            destroy_template_hint(&pool, None, Some(&preset), "", "env-test").await?,
             None
         );
         sqlx::query("DELETE FROM environment_presets WHERE id = $1")
@@ -1674,7 +1685,7 @@ mod tests {
             .await?;
         pool.close().await;
         assert!(
-            destroy_template_hint(&pool, Some(&preset), "", "env-test")
+            destroy_template_hint(&pool, None, Some(&preset), "", "env-test")
                 .await
                 .is_err()
         );
