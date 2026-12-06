@@ -32,22 +32,24 @@ pub(crate) use gvisor::{
 };
 #[cfg(test)]
 pub(crate) use hosted_egress::EGRESS_TOKEN_VOLUME as HOSTED_EGRESS_TOKEN_VOLUME;
-pub(crate) use hosted_egress::{
+pub use hosted_egress::{
     DEVNET_VOLUME as HOSTED_EGRESS_DEVNET_VOLUME,
     FENCE_REVISION_ANNOTATION as HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
     TUN_INIT_COMMAND as HOSTED_EGRESS_TUN_COMMAND,
-    TUN_INIT_CONTAINER as HOSTED_EGRESS_TUN_CONTAINER, devnet_mount as hosted_egress_devnet_mount,
-    devnet_volume as hosted_egress_devnet_volume, egress_token_mount as hosted_egress_token_mount,
+    TUN_INIT_CONTAINER as HOSTED_EGRESS_TUN_CONTAINER,
+};
+pub(crate) use hosted_egress::{
+    devnet_mount as hosted_egress_devnet_mount, devnet_volume as hosted_egress_devnet_volume,
+    egress_token_mount as hosted_egress_token_mount,
 };
 mod naming;
 mod network;
 mod runtime_policy;
 mod standard;
-pub use standard::workspace_pvc_target_gib_for_image_source;
+pub use standard::TERMINATION_GRACE_SECONDS as STANDARD_TERMINATION_GRACE_SECONDS;
 #[cfg(test)]
-pub(crate) use standard::{
-    TERMINATION_GRACE_SECONDS as STANDARD_TERMINATION_GRACE_SECONDS, workspace_pvc_target_gib,
-};
+use standard::workspace_pvc_target_gib;
+pub use standard::workspace_pvc_target_gib_for_image_source;
 mod workspace;
 mod workspace_flush;
 
@@ -273,7 +275,7 @@ pub const WORKSPACE_KEEPALIVE_COMMAND: [&str; 2] = ["sleep", "infinity"];
 
 /// Inputs for rendering one environment-scoped sandbox template.
 #[derive(Clone, Default)]
-#[cfg_attr(test, derive(PartialEq))]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialEq))]
 pub struct TemplateOpts {
     pub name: String,
     pub image: String,

@@ -713,7 +713,7 @@ resolve_archive_scope() {
 
   if [[ "$selection" == *'|database|'* ]]; then
     for package in codewire-billing codewire-credential-service codewire-mesh \
-        codewire-orchestration codewire-orchestration-core codewire-platform-credentials \
+        codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials \
         codewire-server-core; do
       add_archive_pkg "$package"
     done
@@ -779,7 +779,7 @@ emit_slim_default_archives() {
   fi
   local -a db_pkgs=(
     codewire-billing codewire-credential-service codewire-mesh
-    codewire-orchestration codewire-orchestration-core codewire-platform-credentials
+    codewire-orchestration codewire-orchestration-core codewire-orchestration-worker codewire-platform-credentials
     codewire-server-core
   )
   if [[ "$selection" == *'|database|'* ]] && (( ${#db_pkgs[@]} < full_count )); then

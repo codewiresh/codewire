@@ -64,7 +64,7 @@ pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
 /// Bounds normal power-off (45 s) and SIGTERM hibernation across the full
 /// `standard` memory range (up to 64 GiB: 306 s hibernate budget plus kubelet
 /// teardown margin).
-pub(crate) const TERMINATION_GRACE_SECONDS: i64 = 360;
+pub const TERMINATION_GRACE_SECONDS: i64 = 360;
 const IMAGE_DISK_VOLUME: &str = "image-disk";
 /// The share of the Sandbox's volume its filesystem keeps for itself, which
 /// the VM process cannot use: it is not root, so ext4's reserved blocks are

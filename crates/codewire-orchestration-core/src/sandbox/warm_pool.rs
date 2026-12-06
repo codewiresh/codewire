@@ -689,6 +689,39 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn controller_copy(rendered: &Value) -> Value {
+    fn walk(value: &mut Value, path: &str) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, field| !(key == "value" && field.as_str() == Some("")));
+                for (key, field) in fields.iter_mut() {
+                    walk(field, &format!("{path}/{key}"));
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter_mut().enumerate() {
+                    walk(item, &format!("{path}/{index}"));
+                }
+            }
+            Value::String(text) if path.contains("/resources/") => {
+                let canonical = match text.as_str() {
+                    "1000m" => "1",
+                    "2000m" => "2",
+                    "4096Mi" => "4Gi",
+                    "8192Mi" => "8Gi",
+                    other => other,
+                };
+                *text = canonical.to_owned();
+            }
+            _ => {}
+        }
+    }
+    let mut copy = rendered.clone();
+    walk(&mut copy, "");
+    copy
+}
+
 #[cfg(test)]
 #[path = "warm_pool_tests.rs"]
 pub(crate) mod tests;

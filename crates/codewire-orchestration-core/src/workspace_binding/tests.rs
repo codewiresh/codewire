@@ -36,11 +36,11 @@ use super::store::{
     MeshIssueOutcome,
 };
 use super::{app, workspace_binding_router};
-use crate::runtime_transport::{PeerRelayTransport, RuntimeTransportZone, TRANSPORT_ZONE_LABEL};
-use crate::sandbox::{LABEL_ENV_ID, LABEL_TYPE};
-use crate::worker::environment_auth::{
+use crate::environment_auth::{
     SCOPE_DAEMON, WorkspaceCredentialScope, issue_token, issue_workspace_daemon_credential,
 };
+use crate::runtime_transport::{PeerRelayTransport, RuntimeTransportZone, TRANSPORT_ZONE_LABEL};
+use crate::sandbox::{LABEL_ENV_ID, LABEL_TYPE};
 
 const NAMESPACE: &str = "sandboxes";
 const POD_NAME: &str = "sandbox-workspace-1";
@@ -2684,7 +2684,7 @@ async fn each_method_has_the_smallest_body_limit_that_fits_it() {
 #[tokio::test]
 async fn the_listener_serves_http1_over_the_internal_tls_identity_only() {
     use codewire_server_core::bounded_http1::serve_bounded_http1_upgraded_until;
-    let host = crate::worker::create::workspace_binding_tls_host("dev");
+    let host = crate::worker_config::workspace_binding_tls_host("dev");
     let pki = codewire_tls::test_support::SyntheticPki::new(&host);
     let fixture = fixture(
         FakeCluster::valid(),

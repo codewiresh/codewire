@@ -7,10 +7,12 @@
 
 pub mod audit;
 pub mod confidential_storage;
+pub mod credential_relay_client;
 pub mod credentials;
-pub mod daemon_rpc;
 pub mod drain;
 pub mod egress;
+pub mod env_data;
+pub mod environment_auth;
 pub mod environment_mesh;
 pub mod errors;
 pub mod front_door;
@@ -18,7 +20,6 @@ pub mod hibernate_records;
 pub mod host_operations;
 pub mod identity;
 pub mod lease_owner;
-pub mod lifecycle;
 pub mod log_notifications;
 pub mod network_policies;
 pub mod openbao;
@@ -33,14 +34,13 @@ pub mod sandbox;
 pub mod sleep_lock;
 pub mod start_metrics;
 pub mod tailscale_connections;
-pub mod temporal;
 /// Isolated-database fixtures shared by the crate's ignored database tests.
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../codewire-platform-credentials/tests/support/mod.rs"]
 pub(crate) mod test_database_support;
 /// The sandbox rendering goldens and their bless mode.
-#[cfg(test)]
-pub(crate) mod test_golden;
-pub mod worker;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_golden;
+pub mod worker_config;
 pub mod workspace_binding;

@@ -18,9 +18,21 @@ use uuid::Uuid;
 
 use super::store::BindingStoreUnavailable;
 use crate::egress::assignment::Intercept;
-use crate::lifecycle::{
-    BOUND_HOST_CONFLICT_ERROR_CODE, BOUND_HOST_RESERVED_ERROR_CODE, TOO_MANY_BOUND_HOSTS_ERROR_CODE,
-};
+
+/// `environments.error_code` of a create whose selection holds a host-bound
+/// secret sent to a host the deployment has reserved since it was bound
+/// (#4003). Its `error_reason` names the host and the key.
+pub const BOUND_HOST_RESERVED_ERROR_CODE: &str = "bound_host_reserved";
+
+/// `environments.error_code` of a create whose selection has two values naming
+/// one host: two host-bound secrets, or one and a selected credential (#4003).
+/// Its `error_reason` names the host and both.
+pub const BOUND_HOST_CONFLICT_ERROR_CODE: &str = "bound_host_conflict";
+
+/// `environments.error_code` of a create whose selected bound secrets name
+/// more hosts than one environment carries (#4003). Its `error_reason` names
+/// the keys.
+pub const TOO_MANY_BOUND_HOSTS_ERROR_CODE: &str = "too_many_bound_hosts";
 
 /// What a refusal says of a selected credential that names a bound host: its
 /// hosts are the platform's own, so no key or credential name is needed.
@@ -29,7 +41,7 @@ const SELECTED_CREDENTIAL: &str = "a selected credential";
 /// Why a first bind was refused for its bound secrets. The sentence names
 /// the hosts and the keys, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum BoundSecretsRefusal {
+pub enum BoundSecretsRefusal {
     /// A bound secret names a host the deployment has reserved since it was
     /// bound: one of its own names is never served a secret.
     #[error("{host}, which {key} is sent to, is one of this deployment's own names")]
@@ -139,7 +151,7 @@ struct SecretRow {
 /// can't be read, and recording none in their place would let a secret
 /// bound now be projected raw once it is made plain. A bound row that
 /// doesn't read back is a broken store.
-pub(crate) async fn selected(
+pub async fn selected(
     pool: &PgPool,
     environment_id: &str,
     digest: Option<&str>,
@@ -156,7 +168,7 @@ pub(crate) async fn selected(
         BindingStoreUnavailable
     };
     let digest = digest_bytes(digest).ok_or_else(|| unreadable("digest_malformed"))?;
-    let environment = crate::worker::env_data::load_environment(pool, environment_id)
+    let environment = crate::env_data::load_environment(pool, environment_id)
         .await
         .map_err(|error| {
             tracing::warn!(%error, environment_id, "first-bind secret selection read failed");
@@ -229,9 +241,6 @@ fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
     Some(bytes)
 }
 
-#[cfg(test)]
-#[path = "bound_secrets/database_tests.rs"]
-mod database_tests;
 #[cfg(test)]
 #[path = "bound_secrets/tests.rs"]
 mod tests;

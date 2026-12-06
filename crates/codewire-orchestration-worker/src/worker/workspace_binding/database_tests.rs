@@ -1975,8 +1975,7 @@ fn pool_born(
         |sandbox| {
             let labels = sandbox["spec"]["podTemplate"]["metadata"]["labels"].clone();
             // As the controller stores it: canonical quantities, no empty values.
-            sandbox["spec"] =
-                crate::sandbox::warm_pool::tests::controller_copy(rendering)["spec"].clone();
+            sandbox["spec"] = crate::sandbox::warm_pool::controller_copy(rendering)["spec"].clone();
             for (key, value) in labels.as_object().unwrap() {
                 sandbox["spec"]["podTemplate"]["metadata"]["labels"][key] = value.clone();
             }
@@ -1989,8 +1988,8 @@ fn pool_born(
         // A member's Pod is its Sandbox's template as the controller stored
         // it, plus the workspace claim it mounts: the rendering's containers,
         // security contexts, volumes and revision marker, exactly.
-        let mut spec = crate::sandbox::warm_pool::tests::controller_copy(rendering)["spec"]
-            ["podTemplate"]["spec"]
+        let mut spec = crate::sandbox::warm_pool::controller_copy(rendering)["spec"]["podTemplate"]
+            ["spec"]
             .clone();
         spec["volumes"].as_array_mut().unwrap().push(json!({
             "name": "workspace",

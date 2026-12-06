@@ -17,7 +17,7 @@ use crate::sandbox::template::{
     RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_GVISOR,
     RUNTIME_PROFILE_STANDARD, StandardRuntime, is_commodity_runtime_class, runtime_profile_of,
 };
-use crate::worker::create::SandboxWorkerCfg;
+use crate::worker_config::SandboxWorkerCfg;
 
 /// The standard runtime this deployment makes available: its runtime image
 /// and image disk are configured, and hosted egress, its VM's only network,

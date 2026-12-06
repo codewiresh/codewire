@@ -634,7 +634,7 @@ fn a_standard_record_never_adopts_a_commodity_pool_member() {
     let member_template =
         crate::sandbox::template::render_sandbox_template("cw-sandboxes", &systemd_member);
     assert_eq!(
-        crate::worker::workspace_binding::checks::pool_member_isolated(
+        crate::workspace_binding::checks::pool_member_isolated(
             &{
                 let mut spec = member_template["spec"]["podTemplate"]["spec"].clone();
                 spec["volumes"]

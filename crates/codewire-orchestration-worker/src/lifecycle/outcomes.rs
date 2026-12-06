@@ -40,20 +40,9 @@ pub const CONTAINER_START_FAILED_ERROR_CODE: &str = "container_start_failed";
 /// every host its selection needs (#6290). Its `error_reason` names them.
 pub const FRONT_DOOR_HOSTS_UNSERVED_ERROR_CODE: &str = "front_door_hosts_unserved";
 
-/// `environments.error_code` of a create whose selection holds a host-bound
-/// secret sent to a host the deployment has reserved since it was bound
-/// (#4003). Its `error_reason` names the host and the key.
-pub const BOUND_HOST_RESERVED_ERROR_CODE: &str = "bound_host_reserved";
-
-/// `environments.error_code` of a create whose selection has two values naming
-/// one host: two host-bound secrets, or one and a selected credential (#4003).
-/// Its `error_reason` names the host and both.
-pub const BOUND_HOST_CONFLICT_ERROR_CODE: &str = "bound_host_conflict";
-
-/// `environments.error_code` of a create whose selected bound secrets name
-/// more hosts than one environment carries (#4003). Its `error_reason` names
-/// the keys.
-pub const TOO_MANY_BOUND_HOSTS_ERROR_CODE: &str = "too_many_bound_hosts";
+pub use crate::workspace_binding::bound_secrets::{
+    BOUND_HOST_CONFLICT_ERROR_CODE, BOUND_HOST_RESERVED_ERROR_CODE, TOO_MANY_BOUND_HOSTS_ERROR_CODE,
+};
 
 /// Why the platform ended a create that never ran, which nothing retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

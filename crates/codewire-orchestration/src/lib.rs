@@ -14,12 +14,13 @@ pub mod connect;
 
 pub(crate) use codewire_orchestration_core::repository_mount;
 pub use codewire_orchestration_core::{
-    audit, confidential_storage, credentials, daemon_rpc, drain, egress, environment_mesh, errors,
-    front_door, hibernate_records, host_operations, identity, lease_owner, lifecycle,
-    log_notifications, network_policies, pause_records, quota, resize_metrics, resize_model,
-    runtime, runtime_transport, sandbox, sleep_lock, start_metrics, tailscale_connections,
-    temporal, worker, workspace_binding,
+    audit, confidential_storage, credential_relay_client, credentials, drain, egress, env_data,
+    environment_auth, environment_mesh, errors, front_door, hibernate_records, host_operations,
+    identity, lease_owner, log_notifications, network_policies, pause_records, quota,
+    resize_metrics, resize_model, runtime, runtime_transport, sandbox, sleep_lock, start_metrics,
+    tailscale_connections, worker_config, workspace_binding,
 };
+pub use codewire_orchestration_worker::{daemon_rpc, lifecycle, temporal, worker};
 
 /// Isolated-database fixtures shared by the crate's ignored database tests.
 #[cfg(test)]

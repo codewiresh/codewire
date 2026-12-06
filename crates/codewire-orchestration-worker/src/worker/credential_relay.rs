@@ -51,8 +51,8 @@ mod front_door;
 
 use budget::{EnvironmentBudget, Limits};
 use connection::DaemonTarget;
-pub(crate) use connection::inject_broker_trace_metadata;
-pub(crate) use epoch::read_relay_token;
+pub use connection::inject_broker_trace_metadata;
+pub use epoch::read_relay_token;
 use epoch::{BrokerEndpoint, EpochConfig};
 
 /// Between passes over the live bindings.
@@ -66,9 +66,7 @@ const MAX_RELAYS: i64 = 4096;
 const NOTIFICATION_BUFFER: usize = 1024;
 /// Before listening again after the notification connection failed.
 const LISTENER_RETRY: Duration = Duration::from_secs(1);
-/// The public broker trust mounted from `codewire-credential-broker-roots`.
-pub const CREDENTIAL_RELAY_BROKER_ROOTS_FILE: &str =
-    "/run/codewire-credentials/broker-roots/ca.crt";
+pub use crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE;
 
 /// What every relay of this orchestration process presents.
 struct RelayConfig {

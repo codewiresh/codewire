@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use tokio::sync::broadcast;
 
-pub(crate) const ENVIRONMENT_LOGS_CHANNEL: &str = "environment_logs";
+pub const ENVIRONMENT_LOGS_CHANNEL: &str = "environment_logs";
 /// Live follows one account may hold at once across this process: CLI
 /// starts, `cw logs ENV --setup --follow` and dashboard setup views together.
 pub const MAX_LIVE_FOLLOWS_PER_ACCOUNT: usize = 8;

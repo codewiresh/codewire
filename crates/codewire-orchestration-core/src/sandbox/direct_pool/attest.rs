@@ -13,14 +13,14 @@ use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::Value;
 
 use super::store::WarmPoolSlotRow;
+use crate::environment_auth::WorkspaceCredentialScope;
 use crate::runtime::kubernetes::observation::member_facts;
 use crate::runtime::{MemberFacts, RuntimeFacts};
 use crate::sandbox::client::WorkspacePvc;
 use crate::sandbox::template::TemplateOpts;
 use crate::sandbox::warm_pool::{POOL_REVISION_ANNOTATION, POOL_REVISION_ENV};
 use crate::sandbox::{DIRECT_WARM_POOL_LABEL, LABEL_TYPE};
-use crate::worker::environment_auth::WorkspaceCredentialScope;
-use crate::worker::workspace_binding::checks::{
+use crate::workspace_binding::checks::{
     credential_scope, images_match, pool_member_isolated, volume_matches,
 };
 
@@ -39,7 +39,7 @@ const TERMINAL_WAITING_REASONS: [&str; 6] = [
 /// Build the `RuntimeFacts` view of a rendered warm-pool template so
 /// [`images_match`] compares live Pod container specs and node `imageID`
 /// digests against the exact pool rendering.
-pub(crate) fn expected_runtime_facts_from_template(template: &Value) -> RuntimeFacts {
+pub fn expected_runtime_facts_from_template(template: &Value) -> RuntimeFacts {
     RuntimeFacts {
         api_version: None,
         kind: None,
@@ -60,7 +60,7 @@ pub(crate) fn expected_runtime_facts_from_template(template: &Value) -> RuntimeF
 }
 
 /// Whether `pod` reports `phase == "Running"` and condition `Ready == "True"`.
-pub(crate) fn pod_is_ready(pod: &Pod) -> bool {
+pub fn pod_is_ready(pod: &Pod) -> bool {
     let Some(status) = pod.status.as_ref() else {
         return false;
     };
@@ -76,7 +76,7 @@ pub(crate) fn pod_is_ready(pod: &Pod) -> bool {
 }
 
 /// Whether `pod` has entered a terminal failure or unrecoverable image/config wait.
-pub(crate) fn pod_terminally_failed(pod: &Pod) -> bool {
+pub fn pod_terminally_failed(pod: &Pod) -> bool {
     let Some(status) = pod.status.as_ref() else {
         return false;
     };
@@ -231,7 +231,7 @@ pub(crate) fn attest_unclaimed_direct_member(
 
 /// Shared security checks enforced both on unclaimed warm-Pod promotion and on
 /// Start-from-stopped recreation of a direct warm-Pod.
-pub(crate) fn attest_direct_member_security(
+pub fn attest_direct_member_security(
     member: &MemberFacts,
     expected_runtime: &RuntimeFacts,
     pool_opts: &TemplateOpts,
@@ -272,7 +272,7 @@ pub(crate) fn attest_direct_member_security(
 
 /// Verify a direct warm-Pod's 1:1 workspace PVC is live, bound, unowned, and
 /// matches the recorded name and UID.
-pub(crate) fn attest_bound_direct_pvc(
+pub fn attest_bound_direct_pvc(
     pvc: &PersistentVolumeClaim,
     expected_name: &str,
     expected_uid: &str,
@@ -301,7 +301,7 @@ pub(crate) fn attest_bound_direct_pvc(
     Ok(())
 }
 
-pub(crate) fn workspace_has_exact_pool_revision_env(
+pub fn workspace_has_exact_pool_revision_env(
     member: &MemberFacts,
     expected_revision: &str,
 ) -> bool {

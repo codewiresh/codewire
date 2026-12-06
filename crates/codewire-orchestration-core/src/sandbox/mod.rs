@@ -156,7 +156,7 @@ pub fn environment_pod_selector(env_id: &str) -> BTreeMap<String, String> {
 
 pub const LABEL_OPERATION_GENERATION: &str = "codewire.sh/environment-operation-generation";
 
-pub(crate) fn runtime_identity_labels(
+pub fn runtime_identity_labels(
     environment_id: &str,
     organization_id: &str,
     generation: i64,

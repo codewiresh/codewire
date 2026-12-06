@@ -795,6 +795,8 @@ database_build_orchestration() {
   TEST_DATABASE_URL="$DATABASE_URL_RUST" \
     cargo test --locked -p codewire-orchestration-core --lib --no-run
   TEST_DATABASE_URL="$DATABASE_URL_RUST" \
+    cargo test --locked -p codewire-orchestration-worker --lib --no-run
+  TEST_DATABASE_URL="$DATABASE_URL_RUST" \
     cargo test --locked -p codewire-orchestration --lib --test access_profiles \
       --test credentials --test environment_external_cleanup --test environment_sources --no-run
 }
@@ -1078,7 +1080,7 @@ database_lane_orchestration() {
 
   counted_suite "stopped sandbox notice matrix" sandbox-stopped-notice \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::sandbox_stopped_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1141,7 +1143,7 @@ database_lane_orchestration_workspaces() {
 
   counted_suite "workspace binding recorder matrix" workspace-binding-recorder \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::workspace_binding::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1198,7 +1200,7 @@ database_lane_orchestration_hosts() {
 
   counted_suite "host lifecycle: create, start, stop and destroy through a fake host" host-lifecycle \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::host_lifecycle::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 }
@@ -1272,20 +1274,20 @@ database_lane_orchestration_access() {
 
   counted_suite "billing session bind matrix" billing-session-bind \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::billing_sessions::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   # #5529: a standard Sandbox's session splits at its pause records.
   counted_suite "billing session pause splits" billing-session-pauses \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::billing_sessions::pauses::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "credential relay target matrix" credential-relay-targets \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::credential_relay::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1323,7 +1325,7 @@ database_lane_orchestration_access() {
 
   counted_suite "hosted snapshot worker matrix" hosted-snapshots-worker \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::snapshots::tests::db_' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1335,7 +1337,7 @@ database_lane_orchestration_access() {
 
   counted_suite "orchestration activity fencing matrix" orchestration-activity-fencing \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::activity_authority::tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1343,13 +1345,13 @@ database_lane_orchestration_access() {
   # own claimed lease, and only that one.
   counted_suite "post-start error exit releases its own claim" post-start-claim-release \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::setup::post_start::tests::db_' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "environment setup lease matrix" environment-setup-lease \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::setup_lease::tests::db_' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1357,7 +1359,7 @@ database_lane_orchestration_access() {
   # left, and only that one.
   counted_suite "stale claimed setup owner release" stale-claimed-setup-owner \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::setup_lease::stale_claim::tests::db_' \
       -- --ignored --nocapture --test-threads=1
 }
@@ -1473,7 +1475,7 @@ database_lane_orchestration_admin() {
 
   counted_suite "credit exhausted stop matrix" credit-exhausted-stop \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::credit_stop::tests::db_' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1533,8 +1535,8 @@ database_lane_orchestration_admin() {
 
   counted_suite "first-bind bound secrets" first-bind-bound-secrets \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
-      'workspace_binding::bound_secrets::database_tests::' \
+    cargo test --locked -p codewire-orchestration-worker --lib \
+      'worker::postgres_secrets::bound_secrets_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "sandbox identity issuer orgs matrix" sandbox-identity-issuer-orgs \
@@ -1617,7 +1619,7 @@ database_lane_orchestration_admin() {
 
   counted_suite "sandbox identity mint row retention" sandbox-identity-mint-retention \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::identity_mints::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1667,13 +1669,13 @@ database_lane_orchestration_workers() {
 
   counted_suite "environment destroy template hint matrix" environment-destroy-template-hint \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       worker::lifecycle::tests::destroy_template_hint_allows_missing_creation_config_but_not_database_failure \
       -- --ignored --exact --nocapture
 
   counted_suite "environment projection capture matrix" environment-projection-capture \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::create::projection_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1697,13 +1699,13 @@ database_lane_orchestration_workers() {
 
   counted_suite "abandoned lease sweep matrix" abandoned-lease-sweep \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::abandoned_leases::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "stop reason matrix" stop-reason \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::stop_reason_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1715,13 +1717,13 @@ database_lane_orchestration_workers() {
 
   counted_suite "idle stop setting" idle-stop-setting \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::idle_stop_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "stuck-state sweep" stuck-state-sweep \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::stuck_environments_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1733,49 +1735,49 @@ database_lane_orchestration_workers() {
 
   counted_suite "no capacity outcome matrix" no-capacity-outcome \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::create::no_capacity_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "warm Pod start marks matrix" warm-pod-start-marks \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::create::pod_marks_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "terminal Pod replacement order matrix" terminal-pod-replacement-order \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::create::replacement_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "running row after mark_running" running-row-after-mark-running \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::create::running_row_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "confidential activation slot matrix" confidential-activation-slots \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::confidential_slots::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "organization tenant secret teardown matrix" organization-tenant-secret-teardown \
     DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-orchestration-core --lib \
+    cargo test -p codewire-orchestration-worker --lib \
       'worker::tenant_secret_teardown::tests::db_' \
       -- --nocapture
 
   counted_suite "encrypted tenant secret store matrix" encrypted-tenant-secret-store \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test -p codewire-orchestration-core --lib \
+    cargo test -p codewire-orchestration-worker --lib \
       'worker::postgres_secrets::tests::' \
       -- --ignored --nocapture --test-threads=1
 
   counted_suite "secret binding store matrix" secret-binding-store \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::postgres_secrets::binding::database_tests::' \
       -- --ignored --nocapture --test-threads=1
 
@@ -1787,7 +1789,7 @@ database_lane_orchestration_workers() {
 
   counted_suite "leader handover when a replica drains" leader-drain-handover \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
-    cargo test --locked -p codewire-orchestration-core --lib \
+    cargo test --locked -p codewire-orchestration-worker --lib \
       'worker::loops::leader_database_tests::' \
       -- --ignored --nocapture --test-threads=1
 

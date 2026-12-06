@@ -22,12 +22,12 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use prometheus::{IntCounterVec, IntGauge, Opts};
-use prometheus::{register_int_counter_vec, register_int_gauge};
+use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 use tokio::sync::watch;
 
 use super::WorkerContext;
-use super::create::{SandboxWorkerCfg, render_configured_warm_pool_for_profile};
+#[cfg(test)]
+use super::create::SandboxWorkerCfg;
 use super::image_cache::ImageCacheConfig;
 use super::loops::Leadership;
 use crate::runtime::{Placement, PoolPass, RuntimeDriver, WantedPool, WantedPools};
@@ -35,7 +35,10 @@ use crate::sandbox::direct_pool::{
     direct_warm_pool_enabled,
     reconciler::{DirectPoolReconcilerState, reconcile_once as reconcile_direct_pools_once},
 };
-use crate::sandbox::runtime_config::DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
+pub use crate::worker_config::{
+    MAX_NODE_PERCENT_ENV, Startup, WarmPoolConfig, parse_max_node_percent, startup,
+    warm_pool_config_valid_metric as config_valid_metric,
+};
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 /// Faster reconcile cadence when `CODEWIRE_DIRECT_WARM_POOL=true` so leased
@@ -53,8 +56,6 @@ fn direct_pool_refill_notify() -> &'static tokio::sync::Notify {
 pub(crate) fn notify_direct_pool_refill() {
     direct_pool_refill_notify().notify_one();
 }
-pub const MAX_NODE_PERCENT_ENV: &str = "SANDBOX_WARM_POOL_MAX_NODE_PERCENT";
-const DEFAULT_MAX_NODE_PERCENT: u8 = DEFAULT_WARM_POOL_MAX_NODE_PERCENT;
 /// How long a starting replica waits for its own revision's pools before it
 /// reports ready anyway, so a release never stalls on a pool (#3572).
 pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
@@ -62,112 +63,6 @@ pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
 /// its pools. Past it, the start is treated as not rotating, so a slow API
 /// never holds a start that has nothing to warm.
 const ROTATION_CHECK_BOUND: Duration = Duration::from_secs(15);
-
-pub(crate) fn parse_max_node_percent(value: &str) -> anyhow::Result<u8> {
-    if value.is_empty() {
-        return Ok(DEFAULT_MAX_NODE_PERCENT);
-    }
-    let percent = value.parse::<u8>().ok();
-    anyhow::ensure!(
-        value.bytes().all(|byte| byte.is_ascii_digit())
-            && percent.is_some_and(|percent| (1..=100).contains(&percent)),
-        "{MAX_NODE_PERCENT_ENV} must be a whole number from 1 to 100"
-    );
-    Ok(percent.expect("the percentage was validated"))
-}
-
-/// What this replica reconciles toward, and where.
-#[derive(Clone, Debug)]
-pub struct WarmPoolConfig {
-    pub placement: Placement,
-    pub wanted: WantedPools,
-}
-
-/// What the loop does at startup.
-#[derive(Debug)]
-pub enum Startup {
-    /// No shape configured: no Kubernetes access at all.
-    Inert,
-    Reconcile(WarmPoolConfig),
-}
-
-/// Decide startup. No shape configured is inert. A configured value that is
-/// invalid, or that any renderer refusal rejects, never leaves existing pools
-/// unmanaged: the reconciler runs with no desired pool, so each existing one
-/// is drained and removed once unreferenced (review L7), still only on a
-/// capable controller.
-pub fn startup(cfg: &SandboxWorkerCfg, image_cache: anyhow::Result<Option<String>>) -> Startup {
-    if !cfg.has_warm_pools_configured() {
-        return Startup::Inert;
-    }
-    match image_cache.and_then(|namespace| WarmPoolConfig::from_cfg(cfg, namespace)) {
-        Ok(Some(config)) => Startup::Reconcile(config),
-        Ok(None) => Startup::Inert,
-        Err(error) => {
-            config_valid_metric().set(0);
-            tracing::error!(error = %format!("{error:#}"), "warm pools: invalid configuration; draining every existing pool");
-            let namespace = cfg.sandbox_namespace.trim();
-            if namespace.is_empty() {
-                return Startup::Inert;
-            }
-            Startup::Reconcile(WarmPoolConfig {
-                placement: Placement::new(namespace),
-                wanted: WantedPools {
-                    pools: Vec::new(),
-                    max_host_percent: DEFAULT_MAX_NODE_PERCENT,
-                    image_cache_namespace: None,
-                    draining: true,
-                },
-            })
-        }
-    }
-}
-
-impl WarmPoolConfig {
-    /// `Ok(None)` when no shape is configured. Every configured shape renders
-    /// through C1's identity-free renderer, so a missing binding listener, a
-    /// confidential or unmanaged runtime, or an unpinned image outside a
-    /// diagnostic cluster refuses the whole configuration.
-    pub fn from_cfg(
-        cfg: &SandboxWorkerCfg,
-        image_cache_namespace: Option<String>,
-    ) -> anyhow::Result<Option<Self>> {
-        let Some(resolved) = cfg.configured_warm_pools()? else {
-            return Ok(None);
-        };
-        let max_node_percent = resolved.max_node_percent;
-        let namespace = cfg.sandbox_namespace.trim();
-        anyhow::ensure!(!namespace.is_empty(), "sandbox namespace is not configured");
-        let pools = resolved
-            .pools
-            .into_iter()
-            .map(|entry| {
-                // Rendered once here only to refuse a configuration that
-                // cannot render; the driver renders what it keeps.
-                render_configured_warm_pool_for_profile(
-                    cfg,
-                    entry.configured.shape,
-                    entry.configured.members,
-                    entry.profile.as_deref(),
-                )?;
-                Ok(WantedPool {
-                    configured: entry.configured,
-                    profile: entry.profile,
-                    allow_unpinned_images: cfg.allow_diagnostic_runtime,
-                })
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Some(Self {
-            placement: Placement::new(namespace),
-            wanted: WantedPools {
-                pools,
-                max_host_percent: max_node_percent,
-                image_cache_namespace,
-                draining: false,
-            },
-        }))
-    }
-}
 
 /// Leader-gated; runs until the process exits. Inert without configuration.
 pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Leadership>) {
@@ -489,17 +384,6 @@ impl From<PoolPass> for PassResult {
 }
 
 static RECONCILES: OnceLock<IntCounterVec> = OnceLock::new();
-static CONFIG_VALID: OnceLock<IntGauge> = OnceLock::new();
-
-fn config_valid_metric() -> &'static IntGauge {
-    CONFIG_VALID.get_or_init(|| {
-        register_int_gauge!(
-            "codewire_warm_pool_config_valid",
-            "0 when warm-pool configuration is invalid and every existing pool drains."
-        )
-        .expect("warm pool config metric registration must be unique")
-    })
-}
 
 fn record_result(result: PassResult) {
     RECONCILES

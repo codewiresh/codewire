@@ -47,15 +47,13 @@ use super::store::{
     MeshAttachmentReport, MeshIssueOutcome, TailscaleStatusReport, WorkspaceTailscaleTarget,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
+use crate::environment_auth::{WorkspaceCredentialScope, issue_workspace_daemon_credential};
 use crate::environment_mesh::{
     ENROLLMENT_LIFETIME_SECS, enrollment_code_sha256, generate_enrollment_code,
 };
 use crate::identity::mint::IdentityMinting;
 use crate::runtime::{MemberFacts, Placement, RuntimeDriver, RuntimeFacts};
 use crate::runtime_transport::RuntimeTransportZone;
-use crate::worker::environment_auth::{
-    WorkspaceCredentialScope, issue_workspace_daemon_credential,
-};
 
 mod identity;
 mod sandbox_api;

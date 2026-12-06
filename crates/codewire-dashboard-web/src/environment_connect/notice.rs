@@ -360,7 +360,7 @@ mod tests {
     fn failed_steps_match_the_step_list_and_the_worker() {
         const PAGE: &str = include_str!("../../../../packages/codewire-design/setup-progress.js");
         const WORKER: &str =
-            include_str!("../../../codewire-orchestration-core/src/worker/setup.rs");
+            include_str!("../../../codewire-orchestration-worker/src/worker/setup.rs");
         let body = PAGE
             .split("const SETUP_PHASES = new Map([")
             .nth(1)

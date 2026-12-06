@@ -7,12 +7,13 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use codewire_access::{StoredBinding, StoredPresentation};
+use codewire_access::{FirstBindSecret, ReservedHosts, StoredBinding, StoredPresentation};
 use codewire_protected_store::secret_envelope::TestKekProvider;
+use uuid::Uuid;
 
-use super::*;
 use crate::test_database_support::TestDatabase;
 use crate::worker::postgres_secrets::{BindingWrite, PostgresSecretStore};
+use crate::workspace_binding::bound_secrets::selected;
 use crate::workspace_binding::store::{BindingStore, PgBindingStore};
 
 const CREATOR: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";

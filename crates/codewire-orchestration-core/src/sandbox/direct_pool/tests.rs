@@ -472,7 +472,7 @@ fn attest_warming_slot_accepts_valid_runc_and_gvisor_and_rejects_security_tamper
 
 #[test]
 fn gvisor_isolation_rejects_egress_tunnel_tampering_and_renamed_or_mixed_egress_jwt() {
-    use crate::worker::workspace_binding::checks::pool_member_isolated;
+    use crate::workspace_binding::checks::pool_member_isolated;
 
     let (_slot, pod, _pvc, _expected_runtime, opts) =
         ready_direct_slot_fixture(RUNTIME_PROFILE_GVISOR);

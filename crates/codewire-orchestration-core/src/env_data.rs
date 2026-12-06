@@ -104,7 +104,7 @@ pub async fn load_environment_in(
 /// Locks `environments` `FOR UPDATE` and loads the full [`EnvironmentRow`] in
 /// one round trip. Caller must already hold the generation claim lock in the
 /// same transaction.
-pub(crate) async fn load_environment_for_update_in(
+pub async fn load_environment_for_update_in(
     connection: &mut sqlx::PgConnection,
     env_id: &str,
 ) -> anyhow::Result<Option<EnvironmentRow>> {
@@ -118,7 +118,7 @@ pub(crate) async fn load_environment_for_update_in(
 /// Locks `environments` `FOR NO KEY UPDATE` and loads the full
 /// [`EnvironmentRow`] in one round trip for external-mutation guards. Caller
 /// must already hold the generation claim lock in the same transaction.
-pub(crate) async fn load_environment_for_no_key_update_in(
+pub async fn load_environment_for_no_key_update_in(
     connection: &mut sqlx::PgConnection,
     env_id: &str,
 ) -> anyhow::Result<Option<EnvironmentRow>> {

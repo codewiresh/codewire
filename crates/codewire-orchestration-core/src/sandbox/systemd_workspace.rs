@@ -288,6 +288,34 @@ pub struct BringUp<'a> {
     pub runtime_profile: &'a str,
 }
 
+/// The systemd workspaces to stop: being brought up, and refused now on the
+/// profile each recorded, by the deployment or, where that profile needs it,
+/// by their organization's opt-in.
+pub async fn refused_environment_ids(
+    pool: &sqlx::PgPool,
+    images: &RuntimeImages,
+) -> sqlx::Result<Vec<String>> {
+    let rows: Vec<(String, String, String, String, bool)> = sqlx::query_as(
+        r#"SELECT e.id, COALESCE(e.project_spec->>'image', ''), e.isolation_tier,
+                  e.runtime_profile, o.systemd_environments_enabled
+             FROM environments e
+             JOIN organizations o ON o.id = e.org_id
+            WHERE e.systemd_workspace
+              AND e.desired_state = 'started'
+              AND e.state IN ('pending', 'creating', 'starting')
+            ORDER BY e.id"#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, image, isolation_tier, recorded, opted_in)| {
+            bring_up_refusal(images, image, isolation_tier, recorded, *opted_in).is_some()
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
 #[cfg(test)]
 mod database_tests;
 #[cfg(test)]

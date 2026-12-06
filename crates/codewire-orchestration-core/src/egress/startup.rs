@@ -11,7 +11,7 @@ use super::settings::EgressSettings;
 use crate::sandbox::template::{
     RUNTIME_PROFILE_STANDARD, STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV, StandardRuntime,
 };
-use crate::worker::create::SandboxWorkerCfg;
+use crate::worker_config::SandboxWorkerCfg;
 
 /// Read hosted egress and the standard runtime into `cfg`, start the gateway
 /// check while the broker settings are read, and count the broker Sandboxes

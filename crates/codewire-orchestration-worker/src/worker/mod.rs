@@ -21,9 +21,9 @@ pub mod create;
 pub mod credential_relay;
 pub mod credit_stop;
 pub mod egress_reapply;
-pub mod env_data;
+pub use crate::env_data;
 pub mod env_log;
-pub mod environment_auth;
+pub use crate::environment_auth;
 #[cfg(feature = "kind-e2e")]
 pub mod fencing_evidence;
 pub(crate) mod host_lifecycle;

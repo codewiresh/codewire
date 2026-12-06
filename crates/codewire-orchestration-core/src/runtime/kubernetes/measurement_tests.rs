@@ -20,7 +20,7 @@ use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
 };
 use crate::sandbox::{ClaimOpts, shadow_warm_pool_name};
-use crate::worker::create::SandboxWorkerCfg;
+use crate::worker_config::SandboxWorkerCfg;
 
 const ENVIRONMENT: &str = "3d6bb495-efac-419f-bf3a-91696e7c7ca4";
 

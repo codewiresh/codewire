@@ -179,8 +179,8 @@ pub async fn start(client: kube::Client, service: GatewayService) -> anyhow::Res
 
 /// For tests that render broker-mode templates: a gateway found at its
 /// configured address just now.
-#[cfg(test)]
-pub(crate) fn assume_verified() {
+#[cfg(any(test, feature = "test-support"))]
+pub fn assume_verified() {
     let _ = SERVICE.set(GatewayService {
         namespace: "envoy-gateway-system".into(),
         name: "envoy-codewire-public".into(),

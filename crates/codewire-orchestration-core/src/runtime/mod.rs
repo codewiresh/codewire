@@ -1304,7 +1304,7 @@ impl<
 {
 }
 
-pub(crate) async fn within_workspace_deadline<T>(
+pub async fn within_workspace_deadline<T>(
     deadline: tokio::time::Instant,
     future: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {

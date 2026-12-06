@@ -15,7 +15,8 @@ A `(bin)` marker means the crate produces a service/app binary.
 | ----------------------- | -------------------------------------------------------------------------------- | -------- |
 | `codewire-server-core`  | Shared backend chassis: HTTP scaffold, auth, error envelope, tracing, DB/NATS helpers. | AGPL-3.0-only |
 | `codewire-idp`          | OIDC provider service (bin) — wires `codewire-oidc` to Postgres and the session/org model. | AGPL-3.0-only |
-| `codewire-orchestration-core`| Orchestration base library: workers, sandbox lifecycle, egress, audit, credentials, and domain helpers. | AGPL-3.0-only |
+| `codewire-orchestration-core`| Orchestration base library: sandbox, runtime, egress, workspace binding, identity, audit, and domain helpers. | AGPL-3.0-only |
+| `codewire-orchestration-worker`| Orchestration worker library: lifecycle, Temporal workflows/activities, daemon RPC, and background workers. | AGPL-3.0-only |
 | `codewire-orchestration`| Environment lifecycle HTTP/Connect API, Temporal worker wiring, and service binary (bin).    | AGPL-3.0-only |
 | `codewire-billing`      | Billing service (bin): catalog, plans, Stripe webhooks.                          | AGPL-3.0-only |
 | `codewire-coordinator`  | Generated Connect coordinate service (bin): peer/session fan-out.                 | AGPL-3.0-only |

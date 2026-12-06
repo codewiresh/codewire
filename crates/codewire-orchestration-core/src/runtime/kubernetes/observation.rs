@@ -44,7 +44,7 @@ fn controllers(owners: Option<&Vec<OwnerReference>>) -> Vec<ControllerFact> {
         .collect()
 }
 
-pub(crate) fn member_facts(pod: &Pod) -> anyhow::Result<MemberFacts> {
+pub fn member_facts(pod: &Pod) -> anyhow::Result<MemberFacts> {
     let spec = pod.spec.as_ref();
     let status = pod.status.as_ref();
     Ok(MemberFacts {
@@ -116,7 +116,7 @@ pub(crate) fn member_facts(pod: &Pod) -> anyhow::Result<MemberFacts> {
     })
 }
 
-pub(crate) fn runtime_facts(sandbox: &DynamicObject) -> anyhow::Result<RuntimeFacts> {
+pub fn runtime_facts(sandbox: &DynamicObject) -> anyhow::Result<RuntimeFacts> {
     let types = sandbox.types.as_ref();
     Ok(RuntimeFacts {
         api_version: types.map(|types| types.api_version.clone()),

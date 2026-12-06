@@ -2075,28 +2075,7 @@ impl SetupOps for WorkerSetupOps<'_> {
 }
 
 /// Mirrors `resolveGitField`.
-pub(crate) fn resolve_git_field(
-    git_name: Option<&str>,
-    account_name: Option<&str>,
-    email: &str,
-) -> String {
-    if let Some(n) = git_name
-        && !n.is_empty()
-    {
-        return n.to_string();
-    }
-    if let Some(n) = account_name
-        && !n.is_empty()
-    {
-        return n.to_string();
-    }
-    if let Some(idx) = email.find('@')
-        && idx > 0
-    {
-        return email[..idx].to_string();
-    }
-    email.to_string()
-}
+pub(crate) use crate::workspace_binding::store::resolve_git_field;
 
 /// Wait until the environment has no member at all, under any name, then for
 /// any exec still attached to the old incarnation to have ended.

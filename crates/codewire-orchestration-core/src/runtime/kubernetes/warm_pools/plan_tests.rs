@@ -14,8 +14,8 @@ use crate::sandbox::image_cache::{CacheState, DesiredSet, RenderConfig, merge, r
 use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
 };
-use crate::worker::create::SandboxWorkerCfg;
-use crate::worker::warm_pool::WarmPoolConfig;
+use crate::worker_config::SandboxWorkerCfg;
+use crate::worker_config::WarmPoolConfig;
 
 const NAMESPACE: &str = "dev-sandboxes";
 const NOW: i64 = 1_790_000_000;

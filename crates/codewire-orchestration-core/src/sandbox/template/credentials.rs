@@ -70,8 +70,8 @@ impl CredentialRuntimeTemplateConfig {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn synthetic(namespace: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn synthetic(namespace: &str) -> Self {
         Self::from_lookup(namespace, |name| {
             INPUTS
                 .iter()

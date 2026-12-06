@@ -181,7 +181,7 @@ pub(super) fn runtime_member(sandbox: &DynamicObject) -> RuntimeMember {
 }
 
 /// What is known of a Sandbox from its metadata alone.
-pub(crate) fn unread_member(sandbox: &DynamicObject) -> RuntimeMember {
+pub fn unread_member(sandbox: &DynamicObject) -> RuntimeMember {
     let name = sandbox.metadata.name.clone().unwrap_or_default();
     RuntimeMember {
         namespace: sandbox.metadata.namespace.clone().unwrap_or_default(),

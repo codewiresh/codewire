@@ -16,7 +16,7 @@ pub(crate) const SANDBOX_NAME_HASH_LABEL: &str = "agents.x-k8s.io/sandbox-name-h
 
 /// The fork's `NameHash`: FNV-1a 32 of the object name as 8 lowercase hex
 /// digits.
-pub(crate) fn sandbox_name_hash(name: &str) -> String {
+pub fn sandbox_name_hash(name: &str) -> String {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.bytes() {
         hash ^= u32::from(byte);
@@ -73,8 +73,8 @@ impl RuntimeIdentityObservation {
         &self.sandbox_uid
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test(sandbox_uid: &str, pod_name: &str, pod_uid: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(sandbox_uid: &str, pod_name: &str, pod_uid: &str) -> Self {
         Self {
             sandbox_uid: sandbox_uid.to_owned(),
             pod: WorkspacePodIdentity {

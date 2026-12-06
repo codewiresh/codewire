@@ -197,7 +197,7 @@ archive_scope_case pr-narrow pull_request \
   '-p codewire-cli -p codewire-cli-bin'
 archive_scope_case pr-database pull_request \
   '|valid:v3|rust|rust_pkg_codewire_billing|database|complete|' \
-  '-p codewire-billing -p codewire-credential-service -p codewire-mesh -p codewire-orchestration -p codewire-orchestration-core -p codewire-platform-credentials -p codewire-server-core'
+  '-p codewire-billing -p codewire-credential-service -p codewire-mesh -p codewire-orchestration -p codewire-orchestration-core -p codewire-orchestration-worker -p codewire-platform-credentials -p codewire-server-core'
 archive_scope_case pr-services pull_request \
   '|valid:v3|rust|rust_pkg_codewire_idp|service_idp|service_nats|service_orchestration|complete|' \
   '-p codewire-cli-bin -p codewire-coordinator -p codewire-idp -p codewire-mesh -p codewire-server-core'

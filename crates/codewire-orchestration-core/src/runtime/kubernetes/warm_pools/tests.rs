@@ -12,8 +12,8 @@ use super::*;
 use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
 };
-use crate::worker::create::SandboxWorkerCfg;
-use crate::worker::warm_pool::WarmPoolConfig;
+use crate::worker_config::SandboxWorkerCfg;
+use crate::worker_config::WarmPoolConfig;
 
 /// The configuration's wanted pools as a driver configured as Dev renders
 /// them.

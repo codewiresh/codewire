@@ -15,18 +15,18 @@ use super::HostedEgressTemplate;
 
 /// The fence revision the Pod was created under (infra#1822), read back by
 /// admission and status.
-pub(crate) const FENCE_REVISION_ANNOTATION: &str = "codewire.sh/egress-fence-revision";
+pub const FENCE_REVISION_ANNOTATION: &str = "codewire.sh/egress-fence-revision";
 /// The workspace's egress token volume, the second Pod-bound token beside the
 /// binding's.
 pub(crate) const EGRESS_TOKEN_VOLUME: &str = "workspace-egress-identity";
-pub(crate) const TUN_INIT_CONTAINER: &str = "hosted-egress-tun";
+pub const TUN_INIT_CONTAINER: &str = "hosted-egress-tun";
 /// The TUN device's volume. A Kata container has no `/dev/net/tun`, so the
 /// TUN init makes the node here and the daemon opens it. Memory-backed only:
 /// a disk-backed emptyDir is the node's filesystem shared into the VM, and a
 /// device node must never be written there. Mounted at exactly
 /// [`DEVNET_MOUNT_PATH`] by the TUN init and the workspace container only
 /// (`docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md`, "Hosted Egress Setup").
-pub(crate) const DEVNET_VOLUME: &str = "egress-devnet";
+pub const DEVNET_VOLUME: &str = "egress-devnet";
 pub(crate) const DEVNET_MOUNT_PATH: &str = "/dev/net";
 pub(crate) const DEVNET_SIZE_LIMIT: &str = "1Mi";
 /// The netstack's resolver: the TUN's gateway address.
@@ -36,7 +36,7 @@ pub(crate) const NETSTACK_RESOLVER: &str = "192.0.2.1";
 /// volume: in emptyDir mode the workspace can write that copy, and a re-run
 /// privileged init would execute it. Admission holds a pool member to this
 /// command (`pool_member_isolated`).
-pub(crate) const TUN_INIT_COMMAND: [&str; 4] = [
+pub const TUN_INIT_COMMAND: [&str; 4] = [
     "/usr/local/bin/cw",
     "__hosted-egress-tun",
     "--owner-uid",

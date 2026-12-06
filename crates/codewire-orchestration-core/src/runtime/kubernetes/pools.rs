@@ -43,7 +43,7 @@ pub(super) async fn pool_state(
 /// The pool and its template are Codewire's, not terminating, at this
 /// replica's revision, the template's spec is this replica's rendering
 /// (review L5), and the pool holds members.
-pub(crate) fn live_pool_current(
+pub fn live_pool_current(
     pool: Option<&DynamicObject>,
     template: Option<&DynamicObject>,
     objects: &WarmPoolObjects,
@@ -79,7 +79,7 @@ pub(crate) fn live_pool_current(
 /// Every unclaimed, non-terminating member booted from `revision`: its Pod
 /// spec carries exactly that marker (review M1). The controller could adopt
 /// any of them.
-pub(crate) fn members_current(members: &[DynamicObject], revision: &str) -> bool {
+pub fn members_current(members: &[DynamicObject], revision: &str) -> bool {
     members
         .iter()
         .filter(|member| member.metadata.deletion_timestamp.is_none())

@@ -25,9 +25,9 @@ use tower::{ServiceExt, service_fn};
 
 use super::*;
 use crate::egress::admission::{EGRESS_MODE_BROKER, EGRESS_MODE_LABEL};
+use crate::environment_auth::WorkspaceCredentialScope;
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::sandbox::{LABEL_ENV_ID, LABEL_TYPE};
-use crate::worker::environment_auth::WorkspaceCredentialScope;
 use crate::workspace_binding::store::{BindingStoreUnavailable, LiveBinding};
 
 mod front_door;

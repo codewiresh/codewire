@@ -1081,3 +1081,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "postgres_secrets/bound_secrets_database_tests.rs"]
+mod bound_secrets_database_tests;

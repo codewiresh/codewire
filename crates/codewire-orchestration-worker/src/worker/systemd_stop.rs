@@ -6,40 +6,9 @@
 //! did not ask for, which liveness marks `starting` when it first sees it. A
 //! running systemd workspace is left running until its next bring-up.
 
-use sqlx::PgPool;
-
 use super::WorkerContext;
 use crate::lifecycle::{PgLifecycleStore, Service, StopReason};
-use crate::sandbox::runtime_images::RuntimeImages;
-use crate::sandbox::systemd_workspace::bring_up_refusal;
-
-/// The systemd workspaces to stop: being brought up, and refused now on the
-/// profile each recorded, by the deployment or, where that profile needs it,
-/// by their organization's opt-in.
-pub async fn refused_environment_ids(
-    pool: &PgPool,
-    images: &RuntimeImages,
-) -> sqlx::Result<Vec<String>> {
-    let rows: Vec<(String, String, String, String, bool)> = sqlx::query_as(
-        r#"SELECT e.id, COALESCE(e.project_spec->>'image', ''), e.isolation_tier,
-                  e.runtime_profile, o.systemd_environments_enabled
-             FROM environments e
-             JOIN organizations o ON o.id = e.org_id
-            WHERE e.systemd_workspace
-              AND e.desired_state = 'started'
-              AND e.state IN ('pending', 'creating', 'starting')
-            ORDER BY e.id"#,
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, image, isolation_tier, recorded, opted_in)| {
-            bring_up_refusal(images, image, isolation_tier, recorded, *opted_in).is_some()
-        })
-        .map(|(id, ..)| id)
-        .collect())
-}
+pub use crate::sandbox::systemd_workspace::refused_environment_ids;
 
 pub(super) async fn stop_refused_systemd_workspaces(ctx: &WorkerContext) {
     let ids = match refused_environment_ids(&ctx.pool, crate::sandbox::runtime_images::configured())

@@ -37,8 +37,8 @@ impl VerifiedChain {
     }
 
     /// A chain no read verified, for tests that script a driver.
-    #[cfg(test)]
-    pub(crate) fn for_test(runtime_uid: &str, member_name: &str, member_uid: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(runtime_uid: &str, member_name: &str, member_uid: &str) -> Self {
         Self::new(
             RuntimeIdentityObservation::for_test(runtime_uid, member_name, member_uid),
             String::new(),
@@ -209,7 +209,7 @@ pub struct RuntimeObservation {
 impl RuntimeObservation {
     /// Whether this observation carries a Pod resourceVersion that
     /// `wait_member_change` can watch from directly.
-    pub(crate) fn has_member_revision(&self) -> bool {
+    pub fn has_member_revision(&self) -> bool {
         !self.member_revision.is_empty()
     }
 }

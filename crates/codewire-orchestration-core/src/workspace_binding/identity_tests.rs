@@ -18,10 +18,10 @@ use super::tests::{
     ENVIRONMENT_ID, FakeCluster, FakeStore, Fixture, OTHER_PEER, PEER, fixture_with, valid_bearer,
 };
 use super::{app, workspace_binding_router};
+use crate::environment_auth::WorkspaceCredentialScope;
 use crate::identity::MintingSwitch;
 use crate::identity::mint::tests::{self as mint, AUDIENCE, FakeSigner, ORG, claims};
 use crate::identity::mint::{IdentityMinting, MintLimits, MintRefusal};
-use crate::worker::environment_auth::WorkspaceCredentialScope;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 

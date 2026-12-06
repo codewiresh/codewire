@@ -15,7 +15,7 @@ use codewire_tls::ClientTlsEndpoint;
 use tonic::metadata::MetadataValue;
 use zeroize::Zeroizing;
 
-use crate::worker::credential_relay::read_relay_token;
+use crate::credential_relay_client::read_relay_token;
 
 /// The longest the credential service may take; an admission waits for it.
 const ENSURE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -73,7 +73,7 @@ impl InterceptionCaSource for RelayInterceptionCas {
                 pod_name: pod_name.to_owned(),
             });
             request.metadata_mut().insert("authorization", bearer);
-            crate::worker::credential_relay::inject_broker_trace_metadata(request.metadata_mut());
+            crate::credential_relay_client::inject_broker_trace_metadata(request.metadata_mut());
             CredentialBrokerServiceClient::new(channel)
                 .ensure_interception_ca(request)
                 .await

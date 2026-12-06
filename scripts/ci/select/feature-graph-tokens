@@ -15,5 +15,6 @@ rust_pkg_codewire_daemon
 rust_pkg_codewire_oidc
 rust_pkg_codewire_orchestration
 rust_pkg_codewire_orchestration_core
+rust_pkg_codewire_orchestration_worker
 rust_pkg_codewire_protected_store
 rust_pkg_codewire_server_core

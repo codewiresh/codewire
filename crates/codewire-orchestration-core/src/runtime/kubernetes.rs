@@ -5,10 +5,10 @@
 mod attestation;
 mod confidential_hosts;
 mod evidence;
-pub(crate) mod members;
-pub(crate) mod observation;
+pub mod members;
+pub mod observation;
 mod own_mode;
-pub(crate) mod pools;
+pub mod pools;
 pub mod rendering;
 mod suspension;
 pub(crate) mod warm_pool_cache;

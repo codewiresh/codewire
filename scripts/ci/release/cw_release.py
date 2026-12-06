@@ -107,6 +107,7 @@ NON_CLI_EXCLUDED_CRATES = (
     "crates/codewire-oidc",
     "crates/codewire-orchestration",
     "crates/codewire-orchestration-core",
+    "crates/codewire-orchestration-worker",
     "crates/codewire-types",
     "crates/codewire-udp-relay",
     "crates/codewire-workspace-hack",

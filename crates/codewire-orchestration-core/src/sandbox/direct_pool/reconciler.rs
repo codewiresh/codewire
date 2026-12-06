@@ -31,7 +31,7 @@ use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts
 use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, TemplateOpts};
 use crate::sandbox::warm_pool::shape_label;
 use crate::sandbox::{DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID};
-use crate::worker::create::SandboxWorkerCfg;
+use crate::worker_config::SandboxWorkerCfg;
 
 /// Maximum new direct warm-Pod slots created per reconcile pass.
 const MAX_CREATES_PER_PASS: usize = 16;

@@ -20,7 +20,6 @@ use codewire_daemon_proto::codewire::bridge::v1;
 use codewire_tls::ClientTlsEndpoint;
 use prost::Message as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_stream::Stream;
@@ -64,7 +63,6 @@ const EXPIRY_MAX_DIGITS: usize = 20;
 /// Frames queued toward the broker; their bytes are bounded separately.
 const FRAME_BUFFER: usize = 32;
 const WORKSPACE_AUTHORIZATION: &str = codewire_daemon::client::HOSTED_WORKSPACE_AUTHORIZATION;
-const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 /// What every epoch of one environment's relay presents.
 #[derive(Clone)]
@@ -1018,32 +1016,7 @@ async fn run_epoch_on(
     result
 }
 
-fn canonical_token(token: &[u8]) -> bool {
-    !token.is_empty()
-        && token.len() <= MAX_TOKEN_BYTES
-        && token
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-}
-
-/// Orchestration's projected relay token, reread for every epoch so kubelet's
-/// rotation reaches the next admission.
-pub(crate) async fn read_relay_token(path: &std::path::Path) -> Result<Zeroizing<String>, ()> {
-    let file = tokio::fs::File::open(path).await.map_err(|_| ())?;
-    let metadata = file.metadata().await.map_err(|_| ())?;
-    if !metadata.is_file() || metadata.len() > MAX_TOKEN_BYTES as u64 {
-        return Err(());
-    }
-    let mut token = Zeroizing::new(String::with_capacity(2048));
-    file.take((MAX_TOKEN_BYTES + 1) as u64)
-        .read_to_string(&mut token)
-        .await
-        .map_err(|_| ())?;
-    if !canonical_token(token.as_bytes()) {
-        return Err(());
-    }
-    Ok(token)
-}
+pub use crate::credential_relay_client::read_relay_token;
 
 /// The relay's bearer and the daemon's workspace token, both sensitive.
 fn credential_metadata(

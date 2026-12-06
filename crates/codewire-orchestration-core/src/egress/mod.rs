@@ -87,7 +87,7 @@ pub fn service_state(
             broker: codewire_tls::ClientTlsEndpoint::new(
                 origin,
                 std::path::PathBuf::from(
-                    crate::worker::credential_relay::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
+                    crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
                 ),
             )?,
             relay_token: std::path::PathBuf::from(

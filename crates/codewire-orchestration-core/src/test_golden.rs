@@ -42,7 +42,7 @@ fn blessing() -> bool {
 /// Fails unless `actual` equals the golden `name`; with
 /// `CODEWIRE_BLESS_GOLDENS=1`, rewrites the golden to `actual` instead.
 #[track_caller]
-pub(crate) fn assert_golden(name: &str, actual: &Value) {
+pub fn assert_golden(name: &str, actual: &Value) {
     compare_or_bless(&path(name), actual, blessing());
 }
 

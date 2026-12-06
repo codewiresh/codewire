@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use codewire_access::FirstBindSecret;
 
 pub use crate::egress::front_door_hosts::FrontDoorReport;
-use crate::worker::environment_auth::WorkspaceCredentialScope;
+use crate::environment_auth::WorkspaceCredentialScope;
 
 /// Notification channel the binding recorder publishes Pod UIDs on.
 pub const WORKSPACE_BINDINGS_CHANNEL: &str = "workspace_bindings";
@@ -381,8 +381,8 @@ impl PgBindingStore {
         Ok(Self { pool })
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_pool(pool: PgPool) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
 }
@@ -1041,17 +1041,36 @@ fn bind_defaults(
         Some(value) => serde_json::from_value(value).ok()?,
     };
     let git = email.map(|email| {
-        let name = crate::worker::setup::resolve_git_field(
-            git_name.as_deref(),
-            account_name.as_deref(),
-            &email,
-        );
+        let name = resolve_git_field(git_name.as_deref(), account_name.as_deref(), &email);
         let email = git_email
             .filter(|git_email| !git_email.is_empty())
             .unwrap_or(email);
         (email, name)
     });
     Some(BindDefaults { environment, git })
+}
+
+pub fn resolve_git_field(
+    git_name: Option<&str>,
+    account_name: Option<&str>,
+    email: &str,
+) -> String {
+    if let Some(n) = git_name
+        && !n.is_empty()
+    {
+        return n.to_string();
+    }
+    if let Some(n) = account_name
+        && !n.is_empty()
+    {
+        return n.to_string();
+    }
+    if let Some(idx) = email.find('@')
+        && idx > 0
+    {
+        return email[..idx].to_string();
+    }
+    email.to_string()
 }
 
 /// Fan-out from the one process-wide listener to the waiter for a Pod UID.
@@ -1070,7 +1089,7 @@ pub type HostKeyNotifications = BindingNotifications;
 pub type InterceptionNotifications = BindingNotifications;
 
 impl BindingNotifications {
-    pub(crate) fn subscribe(self: &Arc<Self>, pod_uid: &str) -> BindingSubscription {
+    pub fn subscribe(self: &Arc<Self>, pod_uid: &str) -> BindingSubscription {
         let notify = self
             .waiters
             .lock()
@@ -1115,14 +1134,14 @@ impl BindingNotifications {
     }
 }
 
-pub(crate) struct BindingSubscription {
+pub struct BindingSubscription {
     notifications: Arc<BindingNotifications>,
     pod_uid: String,
     notify: Arc<Notify>,
 }
 
 impl BindingSubscription {
-    pub(crate) async fn notified(&self) {
+    pub async fn notified(&self) {
         self.notify.notified().await;
     }
 

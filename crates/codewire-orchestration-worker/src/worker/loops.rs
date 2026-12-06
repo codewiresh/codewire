@@ -142,7 +142,7 @@ pub fn start_loops(
                 let ctx = ctx.clone();
                 let leadership = leadership.clone();
                 tokio::spawn(async move {
-                    crate::audit::audit_log_loop(ctx, leadership).await;
+                    audit_log_loop(ctx, leadership).await;
                 });
             }
             // #6750: driven in main.rs with ApiState under the returned Leadership.
@@ -163,6 +163,39 @@ pub fn start_loops(
     }
     tracing::info!(count = loops.len(), "worker loops started");
     Some(leadership)
+}
+
+/// How often finished audit folds and sessions move into the events.
+const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// How often audit partitions are made ahead and old events expire.
+const AUDIT_EXPIRE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The leader's upkeep of the Sandbox audit log (#6189).
+pub(crate) async fn audit_log_loop(ctx: Arc<WorkerContext>, leadership: Arc<Leadership>) {
+    if let Err(error) = crate::audit::store::ensure_partitions(&ctx.pool).await {
+        tracing::warn!(%error, "audit log: making partitions failed");
+    }
+    let mut flush = tokio::time::interval(AUDIT_FLUSH_INTERVAL);
+    let mut expire = tokio::time::interval(AUDIT_EXPIRE_INTERVAL);
+    loop {
+        tokio::select! {
+            _ = flush.tick() => {
+                let Some(_pass) = leadership.pass() else { continue };
+                if let Err(error) = crate::audit::store::flush(&ctx.pool, crate::lease_owner::INCARNATION_GRACE).await {
+                    tracing::warn!(%error, "audit log: flush failed");
+                }
+            }
+            _ = expire.tick() => {
+                let Some(_pass) = leadership.pass() else { continue };
+                if let Err(error) = crate::audit::store::ensure_partitions(&ctx.pool).await {
+                    tracing::warn!(%error, "audit log: making partitions failed");
+                }
+                if let Err(error) = crate::audit::store::expire(&ctx.pool, crate::audit::RETENTION).await {
+                    tracing::warn!(%error, "audit log: expiry failed");
+                }
+            }
+        }
+    }
 }
 
 /// Mirrors `runLeaderLoop`/`holdLock`: a dedicated connection holds

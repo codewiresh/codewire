@@ -161,7 +161,7 @@ impl KubernetesRenderConfig {
     /// The runtime `intent` renders on: the profile its create recorded
     /// (`environments.runtime_profile`, #5602), never the deployment's
     /// current default or `standard` disk, so neither moves it on a restart.
-    pub(crate) fn intent_runtime_spec(&self, intent: &RenderingIntent) -> RuntimeProfileSpec {
+    pub fn intent_runtime_spec(&self, intent: &RenderingIntent) -> RuntimeProfileSpec {
         let spec = self.runtime_spec(intent.isolation);
         // Confidential and gVisor stay on their own recorded profiles (0056/0082 checks).
         if matches!(
@@ -588,7 +588,7 @@ impl KubernetesRenderConfig {
     /// environment identity: images, runtime, resources, storage, transport
     /// and the identity mode. Every field is listed, so a new one must be
     /// placed on one side or the other.
-    pub(crate) fn shape(
+    pub fn shape(
         &self,
         image_ref: &str,
         runtime_spec: &RuntimeProfileSpec,

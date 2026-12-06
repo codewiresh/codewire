@@ -45,12 +45,10 @@ use crate::start_metrics::{CreateMilestone, StartPath, StartProfile};
 
 /// Environments examined per pass.
 const BACKFILL_BATCH: i64 = 16;
-/// Name of the projected binding-token volume a binding-mode Pod mounts.
-pub const WORKSPACE_BINDING_VOLUME: &str = "workspace-binding-identity";
-const DAEMON_AUTH_TOKEN_ENV: &str = "CODEWIRE_DAEMON_AUTH_TOKEN";
-const GENERATION_ENV: &str = "CODEWIRE_ENVIRONMENT_OPERATION_GENERATION";
-const PROJECTION_SHA256_ENV: &str = "CODEWIRE_ENVIRONMENT_PROJECTION_SHA256";
-const MANAGED_CLIENTS_ENV: &str = codewire_access::MANAGED_CREDENTIAL_CLIENTS_ENV;
+pub use crate::workspace_binding::{
+    CapturedBootstrap, DAEMON_AUTH_TOKEN_ENV, GENERATION_ENV, MANAGED_CLIENTS_ENV,
+    PROJECTION_SHA256_ENV, WORKSPACE_BINDING_VOLUME, checks,
+};
 const RUNNING: [&str; 1] = ["running"];
 
 // ------------------------------------------------------------ telemetry
@@ -294,15 +292,6 @@ pub(crate) async fn write_first_workspace_pvc(
 }
 
 // ---------------------------------------------------------- live checks
-
-/// The operation generation, projection digest and canonical managed
-/// clients a binding captures.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CapturedBootstrap {
-    pub operation_generation: i64,
-    pub projection_selection_sha256: Option<String>,
-    pub managed_credential_clients: String,
-}
 
 /// A binding-mode Pod: the same environment row the template options use.
 pub fn pod_scope_capture(env: &EnvironmentRow) -> Option<CapturedBootstrap> {
@@ -1825,7 +1814,6 @@ mod bootstrap;
 pub(crate) use bootstrap::workspace_bootstrap_current;
 #[cfg(test)]
 pub(crate) use bootstrap::{BootstrapCheck, binding_bootstrap_check, binding_bootstrap_current};
-pub(crate) mod checks;
 pub(crate) mod fast_bind;
 #[cfg(test)]
 pub(crate) use fast_bind::bind_before_ready;

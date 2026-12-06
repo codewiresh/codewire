@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use super::{
     CapturedBootstrap, DAEMON_AUTH_TOKEN_ENV, GENERATION_ENV, MANAGED_CLIENTS_ENV,
-    PROJECTION_SHA256_ENV, WORKSPACE_BINDING_VOLUME, WorkspaceCredentialScope,
+    PROJECTION_SHA256_ENV, WORKSPACE_BINDING_VOLUME,
 };
+use crate::environment_auth::WorkspaceCredentialScope;
 use crate::runtime::{ContainerFact, MemberFacts, RuntimeFacts};
 use crate::sandbox::LABEL_OPERATION_GENERATION;
 use crate::sandbox::client::WorkspacePvc;
@@ -19,7 +20,7 @@ use crate::sandbox::client::WorkspacePvc;
 /// Which credential an incarnation was rendered with (design §5.5). A
 /// binding-mode one mounts the binding token; a legacy one carries the
 /// environment token in its `workspace` container. Both or neither is refused.
-pub(crate) fn credential_scope(member: &MemberFacts) -> Option<WorkspaceCredentialScope> {
+pub fn credential_scope(member: &MemberFacts) -> Option<WorkspaceCredentialScope> {
     if !member.has_spec {
         return None;
     }
@@ -70,7 +71,7 @@ fn literal_env<'a>(container: &'a ContainerFact, name: &str) -> Result<Option<&'
 /// the record matches what the broker reads from it today. One rendered
 /// without a projection carries no generation variable; its converged
 /// generation label stands in.
-pub(crate) fn environment_scope_capture(member: &MemberFacts) -> Option<CapturedBootstrap> {
+pub fn environment_scope_capture(member: &MemberFacts) -> Option<CapturedBootstrap> {
     let container = workspace_container(member)?;
     let generation = match literal_env(container, GENERATION_ENV).ok()? {
         Some(value) => value.parse::<i64>().ok()?,
@@ -144,7 +145,7 @@ fn status_digest(image_id: &str) -> &str {
 /// Design §5.3: every container and init-container image equals the owning
 /// runtime's template, and each digest-pinned reference matches the digest
 /// the node reports for that container.
-pub(crate) fn images_match(runtime: &RuntimeFacts, member: &MemberFacts) -> bool {
+pub fn images_match(runtime: &RuntimeFacts, member: &MemberFacts) -> bool {
     if !member.has_spec {
         return false;
     }
@@ -175,7 +176,7 @@ pub(crate) fn images_match(runtime: &RuntimeFacts, member: &MemberFacts) -> bool
 
 /// Design §5.2 on a re-read incarnation: the observed UID, not terminating,
 /// the sandbox service account, and the observed runtime as its controller.
-pub(crate) fn member_still_observed(member: &MemberFacts, uid: &str, runtime_uid: &str) -> bool {
+pub fn member_still_observed(member: &MemberFacts, uid: &str, runtime_uid: &str) -> bool {
     member.uid.as_deref() == Some(uid)
         && !member.terminating
         && member.service_account.as_deref() == Some(SANDBOX_SERVICE_ACCOUNT)
@@ -199,7 +200,7 @@ fn workspace_volume_claim(member: &MemberFacts) -> Option<&str> {
 
 /// Design §5.4: the incarnation mounts exactly the resolved volume, which is
 /// bound, or no workspace volume at all for a volume-less environment.
-pub(crate) fn volume_matches(member: &MemberFacts, pvc: &WorkspacePvc) -> bool {
+pub fn volume_matches(member: &MemberFacts, pvc: &WorkspacePvc) -> bool {
     match pvc {
         WorkspacePvc::VolumeLess => workspace_volume_claim(member).is_none(),
         WorkspacePvc::Claim { name, bound, .. } => {
@@ -448,7 +449,7 @@ fn pool_member_volumes<'a>(
 /// first bind whatever the driver says of its pool. Every property here is
 /// one the pool rendering sets and that matters for isolation; anything it
 /// does not know is refused. `Err` names the first path that differs.
-pub(crate) fn pool_member_isolated(
+pub fn pool_member_isolated(
     spec: &Value,
     opts: &crate::sandbox::template::TemplateOpts,
 ) -> Result<(), String> {

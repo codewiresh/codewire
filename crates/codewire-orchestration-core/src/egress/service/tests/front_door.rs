@@ -12,10 +12,10 @@ use tonic::Status;
 use uuid::Uuid;
 
 use super::*;
+use crate::environment_auth::WorkspaceCredentialScope;
 use crate::front_door::{
     self as registry, BindingKey, EpochRequest, FrontDoorEpochs, Join, Joined, Registration,
 };
-use crate::worker::environment_auth::WorkspaceCredentialScope;
 use codewire_daemon_proto::codewire::bridge::v1;
 use prost::Message as _;
 

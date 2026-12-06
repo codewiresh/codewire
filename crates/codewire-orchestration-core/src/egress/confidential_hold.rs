@@ -23,7 +23,7 @@ use axum::http::StatusCode;
 use codewire_server_core::AppError;
 
 use crate::runtime::Isolation;
-use crate::worker::create::SandboxWorkerCfg;
+use crate::worker_config::SandboxWorkerCfg;
 
 /// A confidential environment refused while hosted egress is on. The message
 /// is what the user reads.

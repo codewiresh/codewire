@@ -22,20 +22,7 @@ use zeroize::Zeroizing;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Write the current span's W3C trace context into gRPC metadata for
-/// orchestration's private TLS calls to the credential service
-/// (docs/CONFIGURATION.md, "Tracing"). Never called for an external address.
-pub(crate) fn inject_broker_trace_metadata(metadata: &mut tonic::metadata::MetadataMap) {
-    let mut headers = axum::http::HeaderMap::new();
-    codewire_server_core::obs::inject_http_headers(&mut headers);
-    for name in ["traceparent", "tracestate"] {
-        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok())
-            && let Ok(parsed) = tonic::metadata::MetadataValue::try_from(value)
-        {
-            metadata.insert(name, parsed);
-        }
-    }
-}
+pub use crate::credential_relay_client::inject_broker_trace_metadata;
 
 /// The bound Pod's daemon and the credential of exactly that Pod.
 #[derive(Clone)]

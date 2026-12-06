@@ -8,7 +8,7 @@ use codewire_daemon_proto::{
     WORKSPACE_BINDING_TOKEN_EXPIRATION_SECONDS, WORKSPACE_BINDING_TOKEN_MOUNT_PATH,
 };
 // The binding recorder recognizes a Pod-scope Pod by this exact volume.
-use crate::worker::workspace_binding::WORKSPACE_BINDING_VOLUME;
+use crate::workspace_binding::WORKSPACE_BINDING_VOLUME;
 
 use super::credentials;
 use super::runtime_policy::RUNTIME_PROFILE_CONFIDENTIAL;

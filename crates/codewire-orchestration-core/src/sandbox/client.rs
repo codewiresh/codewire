@@ -197,8 +197,8 @@ pub struct WorkspaceSandboxIdentity {
 
 impl WorkspaceSandboxIdentity {
     /// A suspended Sandbox as tests name it.
-    #[cfg(test)]
-    pub(crate) fn synthetic(name: &str, uid: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn synthetic(name: &str, uid: &str) -> Self {
         Self {
             name: name.into(),
             uid: uid.into(),
@@ -379,7 +379,7 @@ mod start_failure;
 pub use start_failure::{ContainerStartFailed, NoCapacity, SchedulingRefusalKind};
 #[path = "client/workspace_binding.rs"]
 mod workspace_binding;
-pub(crate) use workspace_binding::sandbox_name_hash;
+pub use workspace_binding::sandbox_name_hash;
 
 #[path = "client/egress_migration.rs"]
 mod egress_migration;

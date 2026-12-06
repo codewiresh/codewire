@@ -161,7 +161,7 @@ async fn db_after_the_opt_in_goes_off_only_a_bring_up_is_stopped() -> Result<()>
 
         opt_in(pool, true).await?;
         ensure!(
-            crate::worker::systemd_stop::refused_environment_ids(pool, &images)
+            crate::sandbox::systemd_workspace::refused_environment_ids(pool, &images)
                 .await?
                 .is_empty()
         );
@@ -169,7 +169,8 @@ async fn db_after_the_opt_in_goes_off_only_a_bring_up_is_stopped() -> Result<()>
         // The flag goes off: a restart or replacement under way is stopped,
         // and the running one keeps running until its next bring-up.
         opt_in(pool, false).await?;
-        let refused = crate::worker::systemd_stop::refused_environment_ids(pool, &images).await?;
+        let refused =
+            crate::sandbox::systemd_workspace::refused_environment_ids(pool, &images).await?;
         ensure!(
             refused == ["systemd-creating", "systemd-starting"],
             "{refused:?}"
@@ -197,7 +198,8 @@ async fn db_after_the_opt_in_goes_off_only_a_bring_up_is_stopped() -> Result<()>
             "commodity",
         )
         .await?;
-        let refused = crate::worker::systemd_stop::refused_environment_ids(pool, &images).await?;
+        let refused =
+            crate::sandbox::systemd_workspace::refused_environment_ids(pool, &images).await?;
         ensure!(
             refused == ["commodity-starting", "systemd-creating", "systemd-starting"],
             "{refused:?}"
@@ -235,9 +237,11 @@ async fn db_after_the_opt_in_goes_off_only_a_bring_up_is_stopped() -> Result<()>
         )
         .await?;
         opt_in(pool, true).await?;
-        let refused =
-            crate::worker::systemd_stop::refused_environment_ids(pool, &RuntimeImages::example())
-                .await?;
+        let refused = crate::sandbox::systemd_workspace::refused_environment_ids(
+            pool,
+            &RuntimeImages::example(),
+        )
+        .await?;
         ensure!(
             refused == ["systemd-creating", "systemd-starting"],
             "{refused:?}"

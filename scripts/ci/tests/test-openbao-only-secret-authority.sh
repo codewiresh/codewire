@@ -119,6 +119,7 @@ done
 if rg -n \
   'TENANT_SECRET_(STORE|KEK_PROVIDER|KEYRING)|LocalSecretStore|tenant-secret-operator|tenant_secret_control|local_secrets|KekProviderKind::Keyring' \
   crates/codewire-orchestration/src crates/codewire-orchestration-core/src \
+  crates/codewire-orchestration-worker/src \
   crates/codewire-protected-store/src \
   deployments; then
   printf 'retired tenant-secret runtime choice remains active\n' >&2
@@ -147,7 +148,8 @@ for retired_copy in \
 done
 if rg -n \
   '(crate|super)(::super)*::(secret_envelope|openbao_workload_identity)|mod (secret_envelope|openbao_workload_identity);' \
-  crates/codewire-orchestration/src crates/codewire-orchestration-core/src; then
+  crates/codewire-orchestration/src crates/codewire-orchestration-core/src \
+  crates/codewire-orchestration-worker/src; then
   printf 'orchestration must consume protected-store primitives directly\n' >&2
   exit 1
 fi

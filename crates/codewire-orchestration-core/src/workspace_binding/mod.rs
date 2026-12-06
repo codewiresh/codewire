@@ -25,13 +25,29 @@ mod access;
 pub(crate) mod authorize;
 #[cfg(test)]
 mod authorize_reference;
-mod bound_secrets;
+pub mod bound_secrets;
+pub mod checks;
 mod disco_admission;
 pub mod limits;
 mod metrics;
 mod self_check;
 mod service;
-pub(crate) mod store;
+pub mod store;
+
+/// Name of the projected binding-token volume a binding-mode Pod mounts.
+pub const WORKSPACE_BINDING_VOLUME: &str = "workspace-binding-identity";
+pub const DAEMON_AUTH_TOKEN_ENV: &str = "CODEWIRE_DAEMON_AUTH_TOKEN";
+pub const GENERATION_ENV: &str = "CODEWIRE_ENVIRONMENT_OPERATION_GENERATION";
+pub const PROJECTION_SHA256_ENV: &str = "CODEWIRE_ENVIRONMENT_PROJECTION_SHA256";
+pub const MANAGED_CLIENTS_ENV: &str = codewire_access::MANAGED_CREDENTIAL_CLIENTS_ENV;
+
+/// Bootstrap inputs captured from the environment row for binding checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedBootstrap {
+    pub operation_generation: i64,
+    pub projection_selection_sha256: Option<String>,
+    pub managed_credential_clients: String,
+}
 
 use std::time::Duration;
 
@@ -42,7 +58,7 @@ pub use access::{
     AccessSettings, HttpRelayAllocator, RelayAllocator, RelayAllocatorTls, public_coordinator_url,
     valid_host_key,
 };
-pub(crate) use authorize::canonical_uid;
+pub use authorize::canonical_uid;
 pub use disco_admission::{
     AdmissionUnavailable, DiscoKeyAdmission, DiscoKeySeen, HttpDiscoKeyAdmission,
 };

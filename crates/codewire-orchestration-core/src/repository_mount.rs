@@ -32,7 +32,7 @@ impl std::error::Error for RepositoryMountError {}
 /// canonical `ProjectSpec`, but the setup boundary never does. That keeps a
 /// missing or stale wire value from changing the target of the worker's
 /// destructive pre-clone removal.
-pub(crate) fn canonical_repository_mount(
+pub fn canonical_repository_mount(
     repo_url: &str,
     mount_path: &str,
 ) -> Result<String, RepositoryMountError> {

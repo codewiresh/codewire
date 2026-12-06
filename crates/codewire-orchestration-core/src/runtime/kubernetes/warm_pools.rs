@@ -90,7 +90,7 @@ const WARM_UP_POLL: Duration = Duration::from_secs(2);
 /// SandboxWarmPool pairs, and the share of the smallest runtime node they may
 /// reserve together.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RenderedPools {
+pub struct RenderedPools {
     pub pools: Vec<DesiredPool>,
     pub max_node_percent: u8,
     pub image_cache_namespace: Option<String>,
@@ -99,7 +99,7 @@ pub(crate) struct RenderedPools {
 
 /// Render one wanted pool, exactly as configuration rendered it before
 /// #3628 PR 5c.
-pub(crate) fn render_pool(
+pub fn render_pool(
     config: &KubernetesRenderConfig,
     namespace: &str,
     wanted: &WantedPool,
@@ -129,7 +129,7 @@ pub(crate) fn render_pool_from(
 }
 
 /// Render every wanted pool, in their order.
-pub(crate) fn render(
+pub fn render(
     config: &KubernetesRenderConfig,
     namespace: &str,
     wanted: &WantedPools,
@@ -162,7 +162,7 @@ pub(crate) fn images(wanted: &RenderedPools) -> Vec<&str> {
 /// The RuntimeClasses the pools render, once each, in configuration order.
 /// They share this replica's runtime profile; a commodity pool's class is its
 /// memory tier's.
-pub(crate) fn runtime_classes(wanted: &RenderedPools) -> Vec<&str> {
+pub fn runtime_classes(wanted: &RenderedPools) -> Vec<&str> {
     let mut classes: Vec<&str> = Vec::new();
     for pool in &wanted.pools {
         let class = pool

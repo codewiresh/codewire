@@ -15,7 +15,7 @@ const SLEEP_LOCK_TIMEOUT_MS: u64 = 10_000;
 /// SQL advisory-lock namespace held while an environment is quiesced or
 /// transitioning sleep state so background callers such as `credential_relay`
 /// skip dialing port 7777 without mutating `environments.suspended_at` (#7116).
-pub(crate) const QUIESCE_ADVISORY_LOCK_PREFIX: &str = "codewire_env_quiesce:";
+pub const QUIESCE_ADVISORY_LOCK_PREFIX: &str = "codewire_env_quiesce:";
 
 /// Per-environment in-process sleep mutex registry so concurrent requests on
 /// the same replica serialize in memory without occupying extra DB connections.

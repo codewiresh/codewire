@@ -23,7 +23,7 @@ use tower::service_fn;
 
 use super::service::{BindError, WorkspaceBindingState};
 use super::store::{BindingNotifications, BindingStore, BindingStoreUnavailable, LiveBinding};
-use crate::worker::environment_auth::WorkspaceCredentialScope;
+use crate::environment_auth::WorkspaceCredentialScope;
 
 const NAMESPACE: &str = "sandboxes";
 const SECRET: &str = "synthetic-session-secret";

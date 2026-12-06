@@ -18,7 +18,7 @@ use crate::sandbox::{EXTENSIONS_API_VERSION, LABEL_ENV_ID, LABEL_TYPE};
 const SANDBOX_API_VERSION: &str = "agents.x-k8s.io/v1beta1";
 
 /// A canonical, lowercase, non-nil Kubernetes UID.
-pub(crate) fn canonical_uid(value: &str) -> bool {
+pub fn canonical_uid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|uid| !uid.is_nil() && uid.to_string() == value)
 }
 
@@ -62,8 +62,7 @@ pub(super) fn direct_bound_pod(
         && label(member, LABEL_ENV_ID) == Some(binding.environment_id.as_str())
         && binding.claim_uid == identity.pod_uid()
         && binding.sandbox_uid == identity.pod_uid()
-        && binding.credential_scope
-            == crate::worker::environment_auth::WorkspaceCredentialScope::Pod
+        && binding.credential_scope == crate::environment_auth::WorkspaceCredentialScope::Pod
 }
 
 /// §4.4: the live Pod is the reviewed incarnation of a running,

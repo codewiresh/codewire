@@ -3543,7 +3543,7 @@ mod tests {
         assert!(
             workspace_volume(
                 &template,
-                crate::worker::workspace_binding::WORKSPACE_BINDING_VOLUME
+                crate::workspace_binding::WORKSPACE_BINDING_VOLUME
             )
             .is_some()
         );

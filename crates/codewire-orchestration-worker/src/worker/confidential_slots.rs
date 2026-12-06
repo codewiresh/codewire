@@ -28,12 +28,9 @@ use super::env_log::emit_authoritative_environment_log_for_states;
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::template::CONFIDENTIAL_WORKSPACE_READY_TIMEOUT;
 
-/// How many confidential activations may run at once on one host
-/// (`CONFIDENTIAL_ACTIVATIONS_PER_HOST`).
-pub const ACTIVATIONS_PER_HOST_ENV: &str = "CONFIDENTIAL_ACTIVATIONS_PER_HOST";
-/// Until measured otherwise, one at a time per host.
-pub const DEFAULT_ACTIVATIONS_PER_HOST: u32 = 1;
-const MAX_ACTIVATIONS_PER_HOST: u32 = 16;
+pub use crate::worker_config::{
+    ACTIVATIONS_PER_HOST_ENV, DEFAULT_ACTIVATIONS_PER_HOST, activations_per_host,
+};
 
 /// How long an activation waits for a slot before it fails. Waiting is not
 /// readiness: the member's own readiness deadline starts after the slot.
@@ -44,18 +41,6 @@ const POLL: Duration = Duration::from_secs(5);
 const LEASE_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// An environment in any other state holds no slot; its row is swept.
 const ACTIVE_STATES: [&str; 4] = ["pending", "creating", "starting", "running"];
-
-/// [`ACTIVATIONS_PER_HOST_ENV`] as configured: unset is the default, and
-/// anything but 1 to 16 stops orchestration rather than guessing.
-pub fn activations_per_host(value: Option<&str>) -> u32 {
-    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
-        return DEFAULT_ACTIVATIONS_PER_HOST;
-    };
-    match value.parse::<u32>() {
-        Ok(per_host) if (1..=MAX_ACTIVATIONS_PER_HOST).contains(&per_host) => per_host,
-        _ => panic!("{ACTIVATIONS_PER_HOST_ENV} must be 1 to {MAX_ACTIVATIONS_PER_HOST}"),
-    }
-}
 
 /// How many activations may run at once, cluster-wide: `per_host` with one
 /// confidential host (or none counted), and 1 with several or an unknown

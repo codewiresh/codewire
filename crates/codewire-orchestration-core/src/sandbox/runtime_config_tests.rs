@@ -12,8 +12,8 @@ use crate::sandbox::template::{
     CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, GatewayPeer,
     HostedEgressTemplate, TemplateOpts, render_sandbox_template,
 };
-use crate::worker::create::SandboxWorkerCfg;
-use crate::worker::warm_pool::{Startup, WarmPoolConfig, startup};
+use crate::worker_config::SandboxWorkerCfg;
+use crate::worker_config::{Startup, WarmPoolConfig, startup};
 
 const RUNTIME_IMAGE: &str = "registry.example.invalid/codewire/pod-runtime@sha256:9473fa96bd2649ccd795d707d13fc2c2ed7794ab6d0b06da2ad8ec964373856a";
 const SYSTEMD_WORKSPACE_IMAGE: &str = "registry.example.invalid/codewire/workspace-systemd@sha256:6020ce5f068051e4cb18ffb30eadff9ef9e5a6a13a48c7ed74302a006980be63";

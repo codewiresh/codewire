@@ -44,6 +44,7 @@ members = [
     "crates/codewire-oidc",
     "crates/codewire-orchestration",
     "crates/codewire-orchestration-core",
+    "crates/codewire-orchestration-worker",
     "crates/codewire-proto",
     "crates/codewire-prost-debug-redact",
     "crates/codewire-server-core",
@@ -81,6 +82,7 @@ codewire-workspace-image = { path = "crates/codewire-workspace-image" }
 codewire-server-core = { path = "crates/codewire-server-core" }
 codewire-oidc = { path = "crates/codewire-oidc" }
 codewire-orchestration-core = { path = "crates/codewire-orchestration-core" }
+codewire-orchestration-worker = { path = "crates/codewire-orchestration-worker" }
 codewire-daemon-proto = { path = "crates/codewire-daemon-proto" }
 # default-features = false so server crates can consume the generated
 # message/service types without the Connect HTTP client stack; test/client
