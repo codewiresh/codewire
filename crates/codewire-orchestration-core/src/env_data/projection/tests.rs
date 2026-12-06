@@ -544,3 +544,26 @@ fn a_selected_github_repository_uses_the_creators_connection_without_a_profile()
             .contains(codewire_access::ManagedCredentialClient::GitHub)
     );
 }
+
+#[test]
+fn bound_only_profile_keeps_selection_and_excludes_bound_slots_in_query() {
+    assert_eq!(
+        ENVIRONMENT_QUERY
+            .matches("entry.capability_slot NOT LIKE 'bound/%'")
+            .count(),
+        2,
+        "both profile_slots and profile_slots_overflow must exclude bound/<id> entries"
+    );
+    let (project, mut captured) = selected_profile();
+    captured.profile_slots.clear();
+    captured.github_connected = false;
+    let selected = captured
+        .selection(&project, "synthetic-org", 7)
+        .unwrap()
+        .expect("bound-only profile still produces a platform projection selection");
+    assert_eq!(selected.profile, Some((PROFILE.into(), 3)));
+    assert_eq!(
+        captured.managed_credential_clients(&project).unwrap(),
+        codewire_access::ManagedCredentialClients::default()
+    );
+}

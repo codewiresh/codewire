@@ -48,8 +48,8 @@ observed**.
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286) and released `cw v0.4.59` (`551ffbdcce`), 2026-12-06 (#5446, #6286, #6929, #7052) in an isolated `file` store: unified 9-row `Which credential?` picker (`--local connect`, `connect --local`, `--local add`), 7-row `set` picker, Esc cancel, explicit `connect claude` screen, SSH import and paste; a completed sign-in through the picker not yet observed | not yet observed | partly observed on Dev, 2026-11-25 (#6286) and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh` (account with two saved credentials): identical 9-row `Which credential?` picker (`connect --cloud`, `--cloud connect`, `--cloud add`), identical 7-row `set` picker, Esc cancel with saved credentials, and explicit `connect claude` screen; a completed sign-in through the picker not yet observed |
 | `cred-github-notice` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `3d628e0000` (`#7175`, `promote-dev #98100` `55e8aa74`): `/settings/credentials/` renders in 16.7–26.2 ms `no-org` (med 19.7 ms) / 24.9–44.0 ms `with-org` (med 28.8 ms; `shell` 7.1–12.7 ms, `reads` 14.4–34.1 ms) with `Server-Timing` having no `github` phase, and cross-site / header-less / non-htmx requests to `/settings/credentials/_fragments/github-permissions` return 403 (earlier Dev 2026-11-22 also observed the deferred fragment running outside the page request in 406–524 ms with `outcome=ok`, and Production `v0.4.26` 2026-11-21 observed `GET /settings/credentials/` in 54 ms edge / 42.5 ms root span); pending-permission notice display itself not yet observed (needs an installation lacking required permissions) |
-| `cred-host-bound-header` | not yet observed | not yet observed | not yet observed |
-| `cred-host-bound-basic-git` | not yet observed | not yet observed | not yet observed |
+| `cred-host-bound-header` | not yet observed | not yet observed | partly observed on Dev, 2026-12-06, Dev source `dc4bf30ba9` (`codewire/deploy` `cb013616`, carrying #7166 `4824185014`), via `with-dev-personal-walk.sh`: enrollment refusals (wildcard host, `api.anthropic.com`, `codewire-dev.sh`, `Host` header, `--basic --env-var`), `add bound`, `list --output json` metadata (zero canary bytes), forge pair (`header` + `basic`) selection, and duplicate-host refusal passed; Sandbox create failed with `sandbox claim missing during creating` (`ENVIRONMENT_QUERY` returned `bound/<id>` slots — diagnosed & fixed) and `identity.codewire-dev.sh` passed enrollment (`CODEWIRE_BOUND_HOST_RESERVED_NAMES` not yet patched onto `credential-service` in `codewire/deploy`); live Sandbox swap/redaction/refusal/rotate/revoke pending fix rollout |
+| `cred-host-bound-basic-git` | not yet observed | not yet observed | partly observed on Dev, 2026-12-06, Dev source `dc4bf30ba9` (`codewire/deploy` `cb013616`, carrying #7166 `4824185014`), via `with-dev-personal-walk.sh`: `add bound --basic --username walk-git-bot`, `list --output json` metadata, and same-host forge pair selection beside a `header` credential passed; Sandbox create blocked by `ENVIRONMENT_QUERY` including `bound/<id>` slots (diagnosed & fixed); live Sandbox Basic swap/Git helper/clone pending fix rollout |
 | `cred-first-run` | observed, main at `1b6dcccbf7` (#7150 `d2b77ca471`), 2026-12-06 (#4937): fresh scratch `HOME` signed-out and isolated local `file`-store flows (steps 1–7, PTY store picker, `--output json`, piped, `NO_COLOR=1`, and `TERM=dumb` ANSI-free) | not yet observed | observed on Dev, 2026-12-06, `cw` from main at `1b6dcccbf7` (#7150 `d2b77ca471`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (empty cloud as `invitee` and populated cloud + synthetic CRUD as `personal-walk`, steps 1–2 and 5–7, #4937) |
 
 ## Before the walk
@@ -2220,7 +2220,43 @@ Proposed, not yet shipped (#5043). Written first. The rules are in
 - **Gotchas:** compare SHA-256 digests only; never print the canary. Changing a
   profile's bound hosts takes effect on a restart locally or a replacement Pod
   hosted, never by mutating a live front door.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `dc4bf30ba9`
+  (`codewire/deploy` `cb013616`, carrying #7166 `4824185014`, `cw 0.1.0` from
+  `d527f7bb68`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (all
+  scratch resources cleaned up with 0 leftovers):
+  - **Passed:**
+    - enrollment refused wildcard host (`*.vendor.example.com`), reserved
+      provider host (`api.anthropic.com`), deployment origin host
+      (`codewire-dev.sh`), reserved header (`Host`), and `--basic --env-var`;
+    - `cw credentials --cloud add bound` enrolled synthetic `header` Bearer
+      (`echo-walk.codewire-dev.sh`, `--prefix vt_`,
+      `--env-var WALK_VENDOR_TOKEN`) and `X-Api-Key` / `--scheme none`
+      (`example.com`) credentials without printing canary bytes;
+    - `cw credentials --cloud list --output json` returned canonical
+      `bound_binding` metadata with zero canary bytes;
+    - `cw credentials --cloud --profile <name> set bound` accepted the forge
+      pair (`header` + `basic` on `echo-walk.codewire-dev.sh`) and a second
+      bound host (`example.com`), and refused a second conflicting `header`
+      credential on `echo-walk.codewire-dev.sh`.
+  - **Failed on `dc4bf30ba9` (two bugs diagnosed):**
+    - `cw --cloud create --profile id:<profile>` failed 2/2 with
+      `sandbox claim missing during creating` (while `--no-profile` succeeded
+      in 486 ms) because `ENVIRONMENT_QUERY` in
+      `crates/codewire-orchestration-core/src/env_data/projection.rs` selected
+      `bound/<credential_id>` entries into `profile_slots`, causing
+      `ManagedCredentialClients::from_profile_slots` and
+      `platform_projection_reserved_keys` to fail projection validation before
+      creating a `SandboxClaim`.
+    - `identity.codewire-dev.sh` was accepted at `credential-service`
+      enrollment because `CODEWIRE_BOUND_HOST_RESERVED_NAMES` in
+      `codewire/deploy` is currently patched onto `orchestration`
+      (`orchestration-origin-patch.yaml`), not yet onto `credential-service`
+      (`codewire-dev.sh` was refused at enrollment via
+      `CREDENTIAL_PUBLIC_ORIGIN`).
+  - **Not yet observed:** hosted Sandbox projection, swap, `/echo` redaction,
+    runtime refusals, rotation, and revocation (pending `ENVIRONMENT_QUERY`
+    fix rollout on Dev), plus Linux local VM, macOS local VM, and `locked`
+    network policy.
 
 ## 23. `cred-host-bound-basic-git`: clone a private repository from a non-GitHub forge over HTTPS through the front door
 
@@ -2288,4 +2324,16 @@ Proposed, not yet shipped (#5043). Written first. The rules are in
   `codewire.yaml` `known_hosts` pins, not this credential. Use a short-lived,
   scoped test repository token for the walk and revoke and delete it
   immediately afterwards.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `dc4bf30ba9`
+  (`codewire/deploy` `cb013616`, carrying #7166 `4824185014`, `cw 0.1.0` from
+  `d527f7bb68`), via `scripts/runtime/dev/with-dev-personal-walk.sh`:
+  - **Passed:** `cw credentials --cloud add bound --host
+    echo-walk.codewire-dev.sh --basic --username walk-git-bot`, `list --output
+    json` canonical `bound_binding` metadata, and selecting the `basic`
+    credential in one profile alongside a `header` credential on the same host
+    without `bound_host_conflict`.
+  - **Blocked on `dc4bf30ba9`:** Sandbox creation hit the same
+    `ENVIRONMENT_QUERY` `bound/<credential_id>` `profile_slots` bug recorded
+    under `cred-host-bound-header` above; live Sandbox Git credential helper,
+    Basic swap, cross-presentation refusal, revocation, and local VMs are not
+    yet observed pending fix rollout.

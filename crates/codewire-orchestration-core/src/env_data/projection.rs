@@ -44,6 +44,7 @@ macro_rules! environment_query_sql {
                    SELECT entry.capability_slot AS slot
                    FROM platform_access_profile_entries AS entry
                    WHERE entry.profile_id = b.profile_id AND entry.revision = b.profile_revision
+                     AND entry.capability_slot NOT LIKE 'bound/%'
                    UNION ALL
                    SELECT 'github' WHERE p.user_id IS NOT NULL
                ) AS selected
@@ -54,6 +55,7 @@ macro_rules! environment_query_sql {
                    SELECT entry.capability_slot
                    FROM platform_access_profile_entries AS entry
                    WHERE entry.profile_id = b.profile_id AND entry.revision = b.profile_revision
+                     AND entry.capability_slot NOT LIKE 'bound/%'
                    UNION ALL
                    SELECT 'github' WHERE p.user_id IS NOT NULL
                ) AS selected

@@ -162,3 +162,92 @@ async fn db_a_fork_keeps_its_sources_groups_only_when_an_admin_makes_it() -> any
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_load_environment_accepts_profile_with_bound_credential_entries() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.organization("bound-org").await?;
+        member(&db, "bound-user", "bound-org", "owner").await?;
+        let profile_id = "98657d60-ce77-40c7-897c-6323b52e3a96";
+        let cred_id = "38db317c-0ffa-4647-9007-ec024a4b06fe";
+        let env_id = "1fe828e0-b2ca-43ea-bad0-6af35c592f68";
+        sqlx::query(
+            "INSERT INTO platform_credentials \
+             (id, user_id, provider, authentication_kind, display_name, status, \
+              revocation_generation, material_generation, bound_binding) \
+             VALUES ($1, 'bound-user', 'bound', 'access_token', 'vendor-api', 'active', 1, 1, \
+              '{\"hosts\":[\"api.vendor.example.com\"],\"presentation\":{\"kind\":\"header\",\"headers\":[\"Authorization\"],\"scheme\":\"Bearer\"}}'::jsonb)",
+        )
+        .bind(cred_id)
+        .execute(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profiles (id, user_id, name, current_revision) \
+             VALUES ($1, 'bound-user', 'bound-only', 1)",
+        )
+        .bind(profile_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profile_revisions (profile_id, revision) VALUES ($1, 1)",
+        )
+        .bind(profile_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profile_entries \
+             (profile_id, revision, capability_slot, credential_id) \
+             VALUES ($1, 1, $2, $3)",
+        )
+        .bind(profile_id)
+        .bind(format!("bound/{cred_id}"))
+        .bind(cred_id)
+        .execute(&db.pool)
+        .await?;
+        let project_spec = serde_json::json!({
+            "schema_version": 1,
+            "working_directory": "/workspace",
+            "credentials": { "profile": format!("platform:id:{profile_id}") }
+        });
+        sqlx::query(
+            "INSERT INTO environments \
+             (id, org_id, created_by, type, name, state, desired_state, project_spec, \
+              environment_operation_generation) \
+             VALUES ($1, 'bound-org', 'bound-user', 'sandbox', 'bound-env', 'pending', 'started', \
+              $2, 1)",
+        )
+        .bind(env_id)
+        .bind(project_spec)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_environment_access_bindings \
+             (environment_id, profile_id, profile_revision) VALUES ($1, $2, 1)",
+        )
+        .bind(env_id)
+        .bind(profile_id)
+        .execute(&db.pool)
+        .await?;
+
+        let row = crate::worker::env_data::load_environment(&db.pool, env_id).await?;
+        let selected = row
+            .projection_selection
+            .map_err(|_| anyhow::anyhow!("projection_selection failed for bound/<id> profile"))?
+            .ok_or_else(|| anyhow::anyhow!("expected projection_selection for bound/<id> profile"))?;
+        anyhow::ensure!(selected.profile == Some((profile_id.to_owned(), 1)));
+        let clients = row
+            .managed_credential_clients
+            .map_err(|_| anyhow::anyhow!("managed_credential_clients failed for bound/<id> profile"))?;
+        anyhow::ensure!(clients == codewire_access::ManagedCredentialClients::default());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
