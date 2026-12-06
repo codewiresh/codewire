@@ -735,3 +735,26 @@ async fn verify_direct_policy(
         .find(|p| p.name == DIRECT_WARM_POOL_NETWORK_POLICY)
         .is_some_and(|p| p.facts == expected))
 }
+
+/// Runs one terminal destroy-cleanup external step without holding an open
+/// Postgres transaction across K8s deletes or absence waits. `desired_state =
+/// 'destroyed'` is monotonic and terminal, so verifying authority up front and
+/// polling while in flight preserves fencing while keeping the DB pool free
+/// under burst teardowns.
+pub(crate) async fn run_destroy_external_step<F, T>(
+    authority: &ActivityAuthority,
+    future: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    authority
+        .ensure_for_states(super::DESTROY_CLEANUP_MUTATION_STATES)
+        .await?;
+    authority
+        .run_while_authoritative_for_states_after_commit(
+            super::DESTROY_CLEANUP_MUTATION_STATES,
+            future,
+        )
+        .await
+}

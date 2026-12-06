@@ -426,21 +426,33 @@ async fn commit_binding_and_prove(
     // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
     wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
-    // Prove workspace SSH access directly on the bound Pod IP. TX2 just verified
-    // authority, so defer the first background authority poll by one interval.
+    // Prove workspace SSH access directly on the bound Pod IP while overlapping
+    // the deferred `cw-daemon-<env>` ClusterIP Service creation for fresh slots
+    // so it finishes during VM thaw and is guaranteed present before `running`.
+    // TX2 just verified authority, so defer the first background authority poll.
+    let runtime = ctx.require_runtime()?;
+    let daemon_svc_fut = async {
+        if leased.resumed {
+            Ok(())
+        } else {
+            await_external_mutation(runtime.ensure_daemon_service_for_create(placement, intent))
+                .await
+        }
+    };
+    let host_keys = RecordedHostKeys(&ctx.pool);
     let gateway_started = std::time::Instant::now();
-    let proven_pod_uid = authority
-        .run_while_authoritative_for_states_after_commit(
-            CREATE_MUTATION_STATES,
-            readiness_wait(front_door_hosts::prove_access_fast(
+    let (proven_pod_uid, ()) = authority
+        .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
+            let prove_fut = readiness_wait(front_door_hosts::prove_access_fast(
                 ctx,
                 placement,
                 env_id,
                 ready_timeout_for_environment(&ctx.sandbox_cfg, &locked_env),
-                &RecordedHostKeys(&ctx.pool),
+                &host_keys,
                 Some(bound_pod_rx),
-            )),
-        )
+            ));
+            tokio::try_join!(prove_fut, daemon_svc_fut)
+        })
         .await?;
     let gateway_elapsed = gateway_started.elapsed();
     let daemon_read = DaemonRead::spawn_at(ctx, &slot.namespace, env_id, Some(&slot.pod_ip));
@@ -667,10 +679,12 @@ async fn patch_direct_pod_identity(
     Ok(())
 }
 
-/// Ensures the access stack for a direct warm-Pod slot: freshly leased slots
-/// use the 1-RTT `ensure_access_for_create` cache path, while resumed slots
-/// use `ensure_access` so an already-created `cw-udp-<env>` Service keeps its
-/// allocated UDP port rather than pulling a different cached port (#6925).
+/// Ensures the pre-bind access stack for a direct warm-Pod slot: freshly leased
+/// slots create only the bind-required direct-UDP Service and broker
+/// NetworkPolicy before TX2 (overlapping `cw-daemon-<env>` ClusterIP Service
+/// with `bound -> access_ready`), while resumed slots use full `ensure_access`
+/// so an already-created `cw-udp-<env>` Service keeps its allocated UDP port
+/// (#6925).
 async fn ensure_direct_slot_access(
     runtime: &dyn crate::runtime::RuntimeAccess,
     placement: &Placement,
@@ -680,7 +694,9 @@ async fn ensure_direct_slot_access(
     if resumed {
         runtime.ensure_access(placement, intent).await
     } else {
-        runtime.ensure_access_for_create(placement, intent).await
+        runtime
+            .ensure_pre_bind_access_for_create(placement, intent)
+            .await
     }
 }
 
@@ -735,7 +751,7 @@ mod tests {
 
         assert_eq!(
             *runtime.ensure_access_calls.lock().unwrap(),
-            vec!["ensure_access_for_create", "ensure_access"]
+            vec!["ensure_pre_bind_access_for_create", "ensure_access"]
         );
     }
 }

@@ -1160,3 +1160,71 @@ async fn run_while_authoritative_for_states_after_commit_defers_first_poll() {
         .expect("future finishing before AUTHORITY_POLL_INTERVAL must not poll Postgres at t = 0");
     assert_eq!(value, "proven");
 }
+
+/// Verifies terminal destroy external cleanup does not hold a Postgres row
+/// lock or transaction open while K8s teardown runs, yet refuses stale or
+/// non-destroying states with `AuthorityLost`.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn run_destroy_external_step_releases_db_lock_and_enforces_fencing() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    let env_id = seed_environment(&pool).await;
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'destroying', desired_state = 'destroyed',
+                environment_operation_generation = 0
+          WHERE id = $1",
+    )
+    .bind(&env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let generation = ActivityAuthority::claim(&pool, &env_id, "run-destroy", 10)
+        .await
+        .unwrap();
+    let authority = ActivityAuthority::capture(&pool, &env_id, generation)
+        .await
+        .unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let auth_clone = authority.clone();
+    let task = tokio::spawn(async move {
+        crate::worker::lifecycle::direct::run_destroy_external_step(&auth_clone, async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            Ok::<_, anyhow::Error>("torn-down")
+        })
+        .await
+    });
+
+    entered_rx.await.unwrap();
+    // Competing FOR UPDATE NOWAIT must succeed immediately because no DB
+    // transaction is pinned across the external teardown future.
+    let mut competing = pool.begin().await.unwrap();
+    let row_id: String =
+        sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(&env_id)
+            .fetch_one(&mut *competing)
+            .await
+            .expect("destroy external step must not hold an open Postgres lock");
+    assert_eq!(row_id, env_id);
+    competing.rollback().await.unwrap();
+
+    release_tx.send(()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap(), "torn-down");
+
+    // A stale generation is still refused up front with AuthorityLost.
+    let _new_gen = ActivityAuthority::claim(&pool, &env_id, "run-destroy-2", 20)
+        .await
+        .unwrap();
+    let err = crate::worker::lifecycle::direct::run_destroy_external_step(&authority, async {
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .unwrap_err();
+    assert!(is_authority_lost(&err));
+}

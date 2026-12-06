@@ -952,6 +952,38 @@ impl RuntimeAccess for FakeRuntimeDriver {
         anyhow::bail!("not scripted")
     }
 
+    async fn ensure_pre_bind_access_for_create(
+        &self,
+        placement: &Placement,
+        _intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.ensure_access_calls
+            .lock()
+            .unwrap()
+            .push("ensure_pre_bind_access_for_create");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn ensure_daemon_service_for_create(
+        &self,
+        placement: &Placement,
+        _intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.ensure_access_calls
+            .lock()
+            .unwrap()
+            .push("ensure_daemon_service_for_create");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
     async fn reapply_broker_policy(
         &self,
         placement: &Placement,

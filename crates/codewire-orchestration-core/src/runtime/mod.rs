@@ -1153,6 +1153,30 @@ pub trait RuntimeAccess: Send + Sync {
         self.ensure_access(placement, intent).await
     }
 
+    /// Direct warm-Pod pre-bind access path: ensures the direct-UDP Service and
+    /// per-environment broker NetworkPolicy required before `BindWorkspace` /
+    /// `Admit`, deferring the `cw-daemon-<env>` ClusterIP Service to
+    /// [`Self::ensure_daemon_service_for_create`] in parallel with
+    /// `bound -> access_ready`.
+    async fn ensure_pre_bind_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        self.ensure_access_for_create(placement, intent).await
+    }
+
+    /// Completes the `cw-daemon-<env>` ClusterIP Service deferred by
+    /// [`Self::ensure_pre_bind_access_for_create`]. Awaited before the create
+    /// commits `running`.
+    async fn ensure_daemon_service_for_create(
+        &self,
+        _placement: &Placement,
+        _intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     async fn delete_access(
         &self,
         placement: &Placement,

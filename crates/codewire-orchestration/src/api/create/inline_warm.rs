@@ -34,6 +34,10 @@ use crate::worker::{JobPayload, WorkerContext};
 /// Temporal so `POST /environments` never blocks on a slow cluster or cold
 /// fallback.
 const INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(5);
+/// Direct warm-Pod creates already lease a live pre-attested Pod in TX1; giving
+/// them a slightly wider inline budget avoids aborting nearly-finished creates
+/// under 100-way burst load and dumping redundant work onto Temporal.
+const DIRECT_INLINE_WARM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Result of attempting the inline warm-create fast path after
 /// `insert_environment`.
@@ -235,7 +239,7 @@ async fn try_inline_warm_create_inner(
 
     let result = if let Some(target) = &direct_target {
         tokio::time::timeout(
-            INLINE_WARM_TIMEOUT,
+            DIRECT_INLINE_WARM_TIMEOUT,
             start_direct_inline_create(wctx, &authority, &row, &intent, target),
         )
         .await

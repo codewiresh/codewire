@@ -4,7 +4,7 @@
 //! `Create` action runs create + setup inline (D3: the env-setup NATS
 //! publish is retired, so the recovery path chains setup itself).
 
-mod direct;
+pub(crate) mod direct;
 mod hibernate;
 
 use std::collections::BTreeSet;
@@ -1353,22 +1353,21 @@ pub async fn handle_environment_destroy(
         {
             continue;
         }
-        if let Err(error) = authority
-            .run_external_mutation(
-                DESTROY_CLEANUP_MUTATION_STATES,
-                runtime.tear_down(
-                    &placement,
-                    &RuntimeTeardown {
-                        environment_id: env_id,
-                        known_member: known_sandbox_name,
-                        per_environment_template: per_environment_template.as_deref(),
-                        prove_confidential_storage_absent: env.isolation_tier == "confidential",
-                        recorded_volume_uid: recorded_pvc_uid.as_deref(),
-                        timeout: DELETED_TIMEOUT,
-                    },
-                ),
-            )
-            .await
+        if let Err(error) = direct::run_destroy_external_step(
+            authority,
+            runtime.tear_down(
+                &placement,
+                &RuntimeTeardown {
+                    environment_id: env_id,
+                    known_member: known_sandbox_name,
+                    per_environment_template: per_environment_template.as_deref(),
+                    prove_confidential_storage_absent: env.isolation_tier == "confidential",
+                    recorded_volume_uid: recorded_pvc_uid.as_deref(),
+                    timeout: DELETED_TIMEOUT,
+                },
+            ),
+        )
+        .await
         {
             record_environment_error(&svc, authority, env_id, &format!("{error:#}")).await?;
             return Err(anyhow::anyhow!(
@@ -1403,12 +1402,13 @@ pub async fn handle_environment_destroy(
             record_environment_error(&svc, authority, env_id, &format!("{error:#}")).await?;
             return Err(error);
         };
-        if let Err(error) = authority
-            .run_external_mutation(
-                DESTROY_CLEANUP_MUTATION_STATES,
+        if let Err(error) = direct::run_destroy_external_step(
+            authority,
+            super::activity_authority::await_external_mutation(
                 storage.delete_after_storage_absent(env_id),
-            )
-            .await
+            ),
+        )
+        .await
         {
             record_environment_error(&svc, authority, env_id, &format!("key deletion: {error:#}"))
                 .await?;

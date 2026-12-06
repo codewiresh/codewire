@@ -333,16 +333,12 @@ pub(crate) async fn refresh_pool(
     Ok(())
 }
 
-/// Ensures the access stack for a brand-new create, allocating its direct-UDP
-/// LoadBalancer port from `cache` when fresh so `ensure_access_stack` executes
-/// as one parallel K8s round-trip instead of `GET`+`LIST`+`POST` (#6790).
-pub(crate) async fn ensure_create_access(
+async fn resolve_create_access_opts(
     cache: &Arc<WarmPoolCache>,
-    client: &kube::Client,
+    sandboxes: &SandboxClient,
     namespace: &str,
     mut rendering: TemplateOpts,
-) -> anyhow::Result<()> {
-    let sandboxes = SandboxClient::new(client.clone(), namespace);
+) -> anyhow::Result<TemplateOpts> {
     if rendering.direct_udp_lb_enabled && rendering.direct_udp_lb_port == 0 {
         let lb_ip = rendering.direct_udp_lb_ip.trim().to_owned();
         if !lb_ip.is_empty() {
@@ -372,7 +368,34 @@ pub(crate) async fn ensure_create_access(
             }
         }
     }
+    Ok(rendering)
+}
+
+/// Ensures the access stack for a brand-new create, allocating its direct-UDP
+/// LoadBalancer port from `cache` when fresh so `ensure_access_stack` executes
+/// as one parallel K8s round-trip instead of `GET`+`LIST`+`POST` (#6790).
+pub(crate) async fn ensure_create_access(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    namespace: &str,
+    rendering: TemplateOpts,
+) -> anyhow::Result<()> {
+    let sandboxes = SandboxClient::new(client.clone(), namespace);
+    let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
     sandboxes.ensure_access_stack(&rendering).await
+}
+
+/// Ensures only the bind-required direct-UDP Service and broker NetworkPolicy
+/// before `BindWorkspace` on a direct warm create.
+pub(crate) async fn ensure_pre_bind_create_access(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    namespace: &str,
+    rendering: TemplateOpts,
+) -> anyhow::Result<()> {
+    let sandboxes = SandboxClient::new(client.clone(), namespace);
+    let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
+    sandboxes.ensure_pre_bind_access_stack(&rendering).await
 }
 
 /// A live, Ready member Sandbox.

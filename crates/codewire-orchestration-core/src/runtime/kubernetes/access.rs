@@ -1,0 +1,272 @@
+//! [`RuntimeAccess`] implementation for [`KubernetesDriver`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use k8s_openapi::api::core::v1::Pod;
+use kube::api::{Api, LogParams};
+
+use super::super::{
+    BoundPodHint, ClaimReadiness, ExecTarget, MemberEvidence, Placement, RenderingIntent,
+    RuntimeAccess, RuntimeExec, RuntimeStream,
+};
+use super::{KubernetesDriver, WORKSPACE_DAEMON_PORT, evidence, warm_pool_cache};
+use crate::sandbox::host_keys::HostKeyStore;
+use crate::sandbox::sidecar::WORKSPACE_SSH_PORT;
+
+#[async_trait]
+impl RuntimeAccess for KubernetesDriver {
+    async fn member_evidence(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+    ) -> Option<MemberEvidence> {
+        evidence::member(&self.client, &placement.namespace, member_name).await
+    }
+
+    async fn member_address(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<String> {
+        self.sandbox_client(placement)
+            .get_pod_ip(environment_id)
+            .await
+    }
+
+    async fn ensure_access(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render_existing(placement, intent).await?;
+        self.sandbox_client(placement)
+            .ensure_access_stack(&rendering)
+            .await
+    }
+
+    async fn ensure_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render(intent)?;
+        warm_pool_cache::ensure_create_access(
+            &self.warm_pool_cache,
+            &self.client,
+            &placement.namespace,
+            rendering,
+        )
+        .await
+    }
+
+    async fn ensure_pre_bind_access_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render(intent)?;
+        warm_pool_cache::ensure_pre_bind_create_access(
+            &self.warm_pool_cache,
+            &self.client,
+            &placement.namespace,
+            rendering,
+        )
+        .await
+    }
+
+    async fn ensure_daemon_service_for_create(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<()> {
+        let rendering = self.render(intent)?;
+        self.sandbox_client(placement)
+            .ensure_workspace_daemon_service(&rendering)
+            .await
+    }
+
+    async fn reapply_broker_policy(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+    ) -> anyhow::Result<crate::egress::reapply::PolicyReapply> {
+        self.reapply_policy(placement, intent).await
+    }
+
+    async fn delete_access(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .delete_access_stack(environment_id)
+            .await?;
+        self.warm_pool_cache
+            .invalidate_direct_udp_ports(&placement.namespace);
+        Ok(())
+    }
+
+    async fn wait_access_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .wait_for_workspace_access_ready(environment_id, timeout, host_keys)
+            .await
+    }
+
+    async fn prove_access(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<String> {
+        self.sandbox_client(placement)
+            .prove_workspace_access(environment_id, timeout, host_keys)
+            .await
+    }
+
+    async fn prove_access_fast(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        timeout: Duration,
+        host_keys: &dyn HostKeyStore,
+        host_key_notifications: Option<Arc<crate::workspace_binding::HostKeyNotifications>>,
+        bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<BoundPodHint>>>,
+    ) -> anyhow::Result<String> {
+        self.sandbox_client(placement)
+            .prove_workspace_access_fast(
+                environment_id,
+                timeout,
+                host_keys,
+                host_key_notifications,
+                bound_pod_hint,
+            )
+            .await
+    }
+
+    async fn ssh_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        host_keys: &dyn HostKeyStore,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .check_sidecar_ready(environment_id, WORKSPACE_SSH_PORT, host_keys)
+            .await
+    }
+
+    async fn start_exec(
+        &self,
+        placement: &Placement,
+        target: &ExecTarget<'_>,
+        command: &[String],
+        work_dir: &str,
+        env: &BTreeMap<String, String>,
+    ) -> anyhow::Result<RuntimeExec> {
+        let client = self.sandbox_client(placement);
+        // Only a deployment that offers `standard` (by default or per-organization,
+        // #6333) has Pods whose workspace container sits outside their VM.
+        if self.rendering.may_have_standard_pods()
+            && client.is_standard_pod(target.member_name).await?
+        {
+            let credential = target.daemon_credential.ok_or_else(|| {
+                anyhow::anyhow!("workspace exec: no daemon credential for the Pod")
+            })?;
+            return client
+                .start_daemon_exec_on_pod(target.member_name, credential, command, work_dir, env)
+                .await;
+        }
+        client
+            .start_workspace_exec_on_pod(target.member_name, command, work_dir, env)
+            .await
+    }
+
+    async fn claim_readiness(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<ClaimReadiness> {
+        let (exists, ready, reason) = self
+            .sandbox_client(placement)
+            .get_sandbox_claim_ready_status(environment_id)
+            .await?;
+        Ok(match (exists, ready) {
+            (false, _) => ClaimReadiness::Absent,
+            (true, true) => ClaimReadiness::Ready,
+            (true, false) => ClaimReadiness::NotReady { reason },
+        })
+    }
+
+    async fn workspace_logs(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        tail_lines: i64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
+        let logs = pods
+            .logs(
+                member_name,
+                &LogParams {
+                    container: Some("workspace".into()),
+                    tail_lines: Some(tail_lines),
+                    timestamps: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(logs.into_bytes())
+    }
+
+    async fn runtime_log_since(
+        &self,
+        placement: &Placement,
+        member_name: &str,
+        since: std::time::Duration,
+        limit_bytes: i64,
+    ) -> anyhow::Result<Vec<u8>> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &placement.namespace);
+        let logs = pods
+            .logs(
+                member_name,
+                &LogParams {
+                    container: Some("workspace".into()),
+                    since_seconds: Some(i64::try_from(since.as_secs()).unwrap_or(i64::MAX)),
+                    limit_bytes: Some(limit_bytes),
+                    timestamps: true,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(logs.into_bytes())
+    }
+
+    async fn ssh_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        self.sandbox_client(placement)
+            .workspace_ssh_stream(environment_id, WORKSPACE_SSH_PORT)
+            .await
+    }
+
+    async fn daemon_stream(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+    ) -> anyhow::Result<RuntimeStream> {
+        self.sandbox_client(placement)
+            .port_forward_stream(environment_id, WORKSPACE_DAEMON_PORT)
+            .await
+    }
+}
