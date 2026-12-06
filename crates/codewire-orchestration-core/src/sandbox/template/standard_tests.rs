@@ -321,7 +321,7 @@ fn standard_environment_and_pool_templates_both_run_broker_mode_inside_the_vm() 
 }
 
 #[test]
-fn a_standard_workspace_boots_systemd_exactly_when_its_disk_holds_the_systemd_image() {
+fn a_standard_workspace_boots_systemd_for_unified_workspace_and_legacy_systemd_disks() {
     use crate::sandbox::runtime_images::RuntimeImages;
 
     const SYSTEMD_REPOSITORY: &str = "registry.example.invalid/codewire/workspace-systemd";
@@ -343,10 +343,22 @@ fn a_standard_workspace_boots_systemd_exactly_when_its_disk_holds_the_systemd_im
         .with_systemd_workspace_repository(SYSTEMD_REPOSITORY)
         .unwrap();
     let systemd_image = format!("{SYSTEMD_REPOSITORY}@sha256:{}", "7".repeat(64));
+    let public_workspace = format!("ghcr.io/codewiresh/workspace@sha256:{}", "7".repeat(64));
+    let custom_image = format!(
+        "registry.example.invalid/codewire/custom-base@sha256:{}",
+        "7".repeat(64)
+    );
+    // Unified `workspace` and legacy `workspace-systemd` disks both boot
+    // systemd, whether or not the legacy systemd env var is set.
+    assert_eq!(init(WORKSPACE_IMAGE, &RuntimeImages::example()), "systemd");
+    assert_eq!(
+        init(&public_workspace, &RuntimeImages::example()),
+        "systemd"
+    );
     assert_eq!(init(&systemd_image, &offered), "systemd");
-    // Any other image, or a deployment that names no systemd repository.
-    assert_eq!(init(WORKSPACE_IMAGE, &offered), "image");
-    assert_eq!(init(&systemd_image, &RuntimeImages::example()), "image");
+    assert_eq!(init(&systemd_image, &RuntimeImages::example()), "systemd");
+    // Unrelated or lookalike repositories stay on `image` mode.
+    assert_eq!(init(&custom_image, &offered), "image");
     let lookalike = format!("{SYSTEMD_REPOSITORY}-old@sha256:{}", "7".repeat(64));
     assert_eq!(init(&lookalike, &offered), "image");
 }

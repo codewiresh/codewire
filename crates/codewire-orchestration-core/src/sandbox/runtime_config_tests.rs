@@ -17,7 +17,7 @@ use crate::worker::warm_pool::{Startup, WarmPoolConfig, startup};
 
 const RUNTIME_IMAGE: &str = "registry.example.invalid/codewire/pod-runtime@sha256:9473fa96bd2649ccd795d707d13fc2c2ed7794ab6d0b06da2ad8ec964373856a";
 const SYSTEMD_WORKSPACE_IMAGE: &str = "registry.example.invalid/codewire/workspace-systemd@sha256:6020ce5f068051e4cb18ffb30eadff9ef9e5a6a13a48c7ed74302a006980be63";
-const PLAIN_WORKSPACE_IMAGE: &str = "registry.example.invalid/codewire/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+const PLAIN_WORKSPACE_IMAGE: &str = "registry.example.invalid/codewire/custom-base@sha256:1111111111111111111111111111111111111111111111111111111111111111";
 const SYSTEMD_DISK_IMAGE: &str = "registry.example.invalid/codewire/workspace-disk@sha256:e554fdfa9f22e92b4c62fb94a2d0072fe90c15e05685614f2955e60e5018319c";
 const PLAIN_DISK_IMAGE: &str = "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222";
 const ROOT_HASH_A: &str = "20f98356de402cd9d494bd851b207f0f8b4f71407710b995f8aabb0320c21d13";
@@ -728,4 +728,36 @@ fn standard_allow_arbitrary_images_defaults_false_and_parses_true() {
     assert!(enabled_rt.allows_arbitrary_images());
     assert!(enabled_rt.uses_oci_pull("ubuntu:24.04"));
     assert!(!enabled_rt.uses_oci_pull(SYSTEMD_WORKSPACE_IMAGE));
+}
+
+#[test]
+fn unified_workspace_disk_boots_systemd_without_legacy_systemd_repository_env() {
+    let unified_workspace = format!(
+        "registry.example.invalid/codewire/workspace@sha256:{}",
+        "9".repeat(64)
+    );
+    let config = SandboxRuntimeConfig::parse_json(
+        &json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "workspace_disks": [{
+                    "workspace_image": unified_workspace,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // RuntimeImages::example() leaves CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY unset.
+    let runtime = config
+        .standard_runtime(&RuntimeImages::example())
+        .unwrap()
+        .unwrap();
+    assert!(runtime.boots_systemd());
+    assert_eq!(runtime.workspace_init(), "systemd");
+    assert_eq!(runtime.workspace_image(), unified_workspace);
 }

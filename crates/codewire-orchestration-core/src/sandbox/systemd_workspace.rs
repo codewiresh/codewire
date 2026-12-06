@@ -68,17 +68,28 @@ const ORGANIZATION_NOT_FOUND: Refusal = Refusal {
     detail: "organization not found",
 };
 
-/// The deployment's checks for a systemd workspace with `image`: the
-/// repository is set, the image is pinned from it, the runtime profile its
-/// Pod renders on ([`super::template::runtime_profile_of`]) is `commodity` or
-/// `standard`, and the environment is not confidential.
+fn image_kind(images: &RuntimeImages, image: &str, runtime_profile: &str) -> SystemdWorkspaceImage {
+    if runtime_profile.trim() == RUNTIME_PROFILE_STANDARD {
+        images.standard_systemd_workspace(image)
+    } else {
+        images.systemd_workspace(image)
+    }
+}
+
+/// The deployment's checks for a systemd workspace with `image`: on
+/// `standard`, the image is pinned from the unified workspace repository (or a
+/// legacy `workspace-systemd` repository); on `commodity`, the legacy systemd
+/// repository is configured and the image is pinned from it. The runtime
+/// profile its Pod renders on ([`super::template::runtime_profile_of`]) is
+/// `commodity` or `standard`, and the environment is not confidential or
+/// gVisor.
 pub fn deployment_refusal(
     images: &RuntimeImages,
     image: &str,
     isolation_tier: &str,
     runtime_profile: &str,
 ) -> Option<Refusal> {
-    match images.systemd_workspace(image) {
+    match image_kind(images, image, runtime_profile) {
         SystemdWorkspaceImage::No => Some(NOT_OFFERED),
         SystemdWorkspaceImage::Unpinned => Some(UNPINNED),
         SystemdWorkspaceImage::Pinned if isolation_tier == "confidential" => Some(CONFIDENTIAL),
@@ -116,17 +127,18 @@ pub fn bring_up_refusal(
         .or_else(|| (needs_opt_in(runtime_profile) && !opted_in).then_some(NOT_ENABLED))
 }
 
-/// Whether a create of `image` makes a systemd workspace. It is one exactly
-/// when the image names the configured repository; such a create is refused
-/// unless every deployment check holds. Every later Pod renders from this
-/// answer as the environment records it, never from the image again.
+/// Whether a create of `image` makes a systemd workspace. On `standard` that
+/// covers the unified workspace repository as well as legacy
+/// `workspace-systemd`; on `commodity` it requires the configured legacy
+/// repository. Every later Pod renders from this answer as the environment
+/// records it, never from the image again.
 pub fn kind_at_create(
     images: &RuntimeImages,
     image: &str,
     isolation_tier: &str,
     runtime_profile: &str,
 ) -> Result<bool, Refusal> {
-    if images.systemd_workspace(image) == SystemdWorkspaceImage::No {
+    if image_kind(images, image, runtime_profile) == SystemdWorkspaceImage::No {
         return Ok(false);
     }
     match deployment_refusal(images, image, isolation_tier, runtime_profile) {
@@ -320,7 +332,13 @@ mod tests {
                 "{profile:?}"
             );
         }
-        // With no repository set, no image is one.
+        // With no legacy repository set, `commodity` creates are plain, while
+        // `standard` accepts both unified `workspace` and legacy
+        // `workspace-systemd` digests.
+        let unified = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "0123456789abcdef".repeat(4)
+        );
         assert_eq!(
             kind_at_create(
                 &RuntimeImages::example(),
@@ -328,6 +346,35 @@ mod tests {
                 "standard",
                 "commodity"
             ),
+            Ok(false)
+        );
+        assert_eq!(
+            kind_at_create(&RuntimeImages::example(), &unified, "standard", "commodity"),
+            Ok(false)
+        );
+        assert_eq!(
+            kind_at_create(&RuntimeImages::example(), &unified, "standard", "standard"),
+            Ok(true)
+        );
+        assert_eq!(
+            kind_at_create(&RuntimeImages::example(), &pinned(), "standard", "standard"),
+            Ok(true)
+        );
+        assert_eq!(
+            kind_at_create(&RuntimeImages::example(), &unified, "standard", "runc"),
+            Ok(false)
+        );
+        assert_eq!(
+            kind_at_create(
+                &RuntimeImages::example(),
+                &unified,
+                "confidential",
+                "confidential"
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            kind_at_create(&RuntimeImages::example(), &unified, "gvisor", "gvisor"),
             Ok(false)
         );
     }
@@ -406,10 +453,41 @@ mod tests {
                 .map(|refusal| refusal.code),
             Some("systemd_workspace_confidential")
         );
+        // On `standard`, both unified `workspace` and legacy `workspace-systemd`
+        // digests pass even when `CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY`
+        // is unset, while unrelated images are still refused.
+        let unified = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "0123456789abcdef".repeat(4)
+        );
+        let unrelated = format!(
+            "registry.example.invalid/codewire/other@sha256:{}",
+            "0123456789abcdef".repeat(4)
+        );
+        assert_eq!(
+            bring_up_refusal(
+                &RuntimeImages::example(),
+                &unified,
+                "standard",
+                "standard",
+                false
+            ),
+            None
+        );
         assert_eq!(
             bring_up_refusal(
                 &RuntimeImages::example(),
                 &pinned(),
+                "standard",
+                "standard",
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            bring_up_refusal(
+                &RuntimeImages::example(),
+                &unrelated,
                 "standard",
                 "standard",
                 false

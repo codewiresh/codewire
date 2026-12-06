@@ -272,20 +272,22 @@ workspace container itself. So none of the above is rendered there:
   no change to the cluster's admission for that shape. A `standard` Sandbox
   rendered before the setting existed lacks it, so its next Pod is refused;
   such a Sandbox is recreated.
-- **The disk decides it.** A `standard` deployment boots one published disk
-  (`SANDBOX_STANDARD_IMAGE_DISK`), and a disk is the kind of the image it was
-  built from, by the same rule as a `commodity` create: `systemd` when that
-  image is a digest-pinned image of
-  `CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY`, `image` otherwise,
-  including when the repository is unset. orchestration reads it once at
-  startup and renders it on every `standard` Pod.
+- **The disk decides it.** A `standard` deployment boots its published disk
+  (`SANDBOX_RUNTIME_CONFIG_JSON` `standard.workspace_disks`, or legacy
+  `SANDBOX_STANDARD_IMAGE_DISK`), and a disk boots `systemd` when the image it
+  was built from is a digest-pinned image of
+  `CODEWIRE_WORKSPACE_IMAGE_REPOSITORY` (or its public mirror,
+  `ghcr.io/codewiresh/workspace`, since `images/workspace/Dockerfile` ships
+  systemd directly, #6734) or of a retired legacy `workspace-systemd`
+  repository, and `image` otherwise. Orchestration reads it once at startup
+  and renders `CODEWIRE_WORKSPACE_INIT` on every `standard` Pod, without
+  requiring `CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY`.
 - **systemd is the default on `standard`.** A `standard` deployment's
-  default disk is built from the workspace-systemd image, so every `standard`
-  workspace boots systemd. There is no organization opt-in on `standard`: the
-  opt-in exists because the `commodity` shape loosens the Pod, and the
-  `standard` Pod is not loosened. A deployment switches only once its runtime
-  boots systemd; until then its disk is built from the workspace image and
-  renders `image`.
+  default disk is built from the unified `workspace` image (and existing
+  legacy `workspace-systemd` disks and database rows remain accepted on
+  `standard` during retirement), so every `standard` workspace boots systemd.
+  There is no organization opt-in on `standard`: the opt-in exists because the
+  `commodity` shape loosens the Pod, and the `standard` Pod is not loosened.
 - **The record and the checks are the same as on `commodity`.** A create of
   the disk's image records the environment as a systemd workspace
   ("When an environment is a systemd workspace"), and every bring-up checks

@@ -295,13 +295,13 @@ impl StandardRuntime {
     }
 
     /// This runtime, booting systemd for every disk built from a
-    /// digest-pinned image of the systemd workspace repository: a disk is the
-    /// kind of the image it holds, by the rule a `commodity` create follows
-    /// (docs/dev/SYSTEMD-WORKSPACE.md, "On the `standard` profile").
+    /// digest-pinned image of the unified workspace repository (or a legacy
+    /// `workspace-systemd` repository; docs/dev/SYSTEMD-WORKSPACE.md, "On the
+    /// `standard` profile").
     pub fn with_systemd_repository(mut self, images: &RuntimeImages) -> Self {
         for disk in &mut self.workspace_disks {
-            disk.boots_systemd =
-                images.systemd_workspace(&disk.workspace_image) == SystemdWorkspaceImage::Pinned;
+            disk.boots_systemd = images.standard_systemd_workspace(&disk.workspace_image)
+                == SystemdWorkspaceImage::Pinned;
         }
         self
     }

@@ -416,11 +416,11 @@ Target, not shipped (#5529). The contract is
   8. With `idle_suspend` off, run `cw suspend std-s`, verify `cw ls` reads `suspended` and a second `cw suspend std-s` exits 0 ("already suspended") without waking the VM; run `cw resume std-s`, verify `cw ls` reads `running`, the `sleep` PID is unchanged, and a second `cw resume std-s` exits 0 ("already running"). Verify `cw suspend` on a `commodity` or stopped sandbox and `cw resume` on a stopped sandbox are each refused with a clear next step.
 - **Proof:** the state transitions in `cw ls` and the API, the wake times, the `sleep`'s PID unchanged across the pause, the clock difference, the operator's Pod reads (Ready, the same Pod UID, no restart), the billing record's suspended seconds taken from the supervisor's pause record, and #6367's four checks.
 
-## `standard-systemd`: a `standard` sandbox on a `workspace-systemd` disk boots systemd as container PID 1
+## `standard-systemd`: a `standard` sandbox on the unified `workspace` disk boots systemd as container PID 1
 
-Contract: [`docs/dev/SYSTEMD-WORKSPACE.md`](../dev/SYSTEMD-WORKSPACE.md), "On the `standard` profile" (#5638, #5602).
+Contract: [`docs/dev/SYSTEMD-WORKSPACE.md`](../dev/SYSTEMD-WORKSPACE.md), "On the `standard` profile" (#5638, #5602, #6734).
 
-- **Entry points:** `cw --cloud create` on a `standard` deployment whose `SANDBOX_STANDARD_IMAGE_DISK` is built from `workspace-systemd`, with `CODEWIRE_WORKSPACE_INIT=systemd`.
+- **Entry points:** `cw --cloud create` on a `standard` deployment whose `standard.workspace_disks` entry is built from the unified `workspace` image (or a legacy `workspace-systemd` disk during retirement), with `CODEWIRE_WORKSPACE_INIT=systemd`.
 - **States to exercise:** boot with no failed units; `systemctl --user` user manager and persistent user unit across stop/start; guest Docker with `docker.service` masked; `codewire-daemon.service` masked and `127.0.0.1:17777` unbindable; `CAP_SYS_ADMIN` dropped and `AF_VSOCK` refused by seccomp (for both user and `sudo`); clean stop via `SIGRTMIN+3`.
 - **Driving it:**
   1. `cw --cloud create --name std-sd`, then `cw exec --in std-sd -- sh -c 'cat /proc/1/comm; systemctl is-system-running; systemctl --failed --no-legend | wc -l; stat -fc %T /sys/fs/cgroup'`.

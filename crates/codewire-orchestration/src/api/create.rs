@@ -551,14 +551,16 @@ pub(super) struct RecordedRuntime {
 
 /// Resolve the normalized image a create stores: on a hosted, standard-tier
 /// create whose deployment default profile is `standard` over a systemd disk,
-/// the canonical default workspace image resolves to that disk's systemd
-/// workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`, "On the `standard`
-/// profile").
+/// the canonical default workspace image — as well as a retired legacy
+/// `workspace-systemd` reference that no configured disk still serves —
+/// resolves to that disk's workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`,
+/// "On the `standard` profile").
 ///
 /// For snapshot forks (`source_snapshot_systemd = Some(is_systemd)`), a fork
 /// of a plain workspace (`Some(false)`) never rewrites to a systemd image,
 /// whereas a fork of a systemd workspace (`Some(true)`) resolves the canonical
-/// workspace alias to the deployment's systemd disk image (#7133).
+/// workspace alias (and any retired legacy `workspace-systemd` image) to the
+/// deployment's active `standard` workspace disk image (#7133).
 pub(crate) fn resolve_create_workspace_image(
     image_ref: &str,
     cfg: &SandboxWorkerCfg,
@@ -567,10 +569,17 @@ pub(crate) fn resolve_create_workspace_image(
     source_snapshot_systemd: Option<bool>,
 ) -> String {
     let normalized = normalize_image_ref(image_ref);
+    let legacy_systemd_upgrade = crate::sandbox::runtime_images::configured()
+        .is_legacy_systemd_workspace_image(&normalized)
+        && !cfg
+            .standard_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.boots_from_disk(&normalized));
     if isolation_tier == "standard"
         && !placed_on_host
         && source_snapshot_systemd != Some(false)
-        && crate::sandbox::is_canonical_workspace_runtime_image(&normalized)
+        && (crate::sandbox::is_canonical_workspace_runtime_image(&normalized)
+            || legacy_systemd_upgrade)
     {
         let wanted = crate::sandbox::standard_move::wanted_profile(cfg);
         return crate::sandbox::template::default_workspace_image(
@@ -2686,8 +2695,7 @@ credentials: {profile: user/work}
             canonical
         );
         // A systemd snapshot fork with the canonical workspace alias resolves to the
-        // pinned systemd disk image and passes deployment_refusal (#7133), whereas an
-        // unresolved canonical alias is refused as systemd_workspace_not_offered.
+        // pinned systemd disk image and passes deployment_refusal (#7133).
         let resolved_fork_image = resolve_create_workspace_image(
             "workspace",
             &standard_cfg,
@@ -2704,6 +2712,9 @@ credentials: {profile: user/work}
             ),
             None
         );
+        // A plain snapshot fork keeps canonical `workspace`; on `commodity`
+        // that is still refused as `systemd_workspace_not_offered`, while on
+        // `standard` the unified `workspace` image is admitted.
         let unresolved_plain_image = resolve_create_workspace_image(
             "workspace",
             &standard_cfg,
@@ -2711,15 +2722,90 @@ credentials: {profile: user/work}
             false,
             Some(false),
         );
+        assert_eq!(unresolved_plain_image, canonical);
+        assert_eq!(
+            crate::sandbox::systemd_workspace::deployment_refusal(
+                &images,
+                &unresolved_plain_image,
+                "standard",
+                RUNTIME_PROFILE_COMMODITY,
+            )
+            .map(|refusal| refusal.code),
+            Some("systemd_workspace_not_offered")
+        );
         assert_eq!(
             crate::sandbox::systemd_workspace::deployment_refusal(
                 &images,
                 &unresolved_plain_image,
                 "standard",
                 RUNTIME_PROFILE_STANDARD,
-            )
-            .map(|refusal| refusal.code),
-            Some("systemd_workspace_not_offered")
+            ),
+            None
+        );
+
+        // Once the `standard` disk moves onto the unified `workspace` image,
+        // canonical creates, systemd snapshot forks, and retired
+        // `workspace-systemd` references all resolve to the unified disk image
+        // without needing the legacy env var, while `commodity` keeps the
+        // legacy image unchanged.
+        let unified_disk_image = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "9".repeat(64)
+        );
+        let unified_rt = StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 {unified_disk_image}"
+            ),
+        )
+        .unwrap()
+        .map(|rt| rt.with_systemd_repository(&RuntimeImages::example()));
+        let unified_standard_cfg = SandboxWorkerCfg {
+            runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+            standard_runtime: unified_rt.clone(),
+            ..SandboxWorkerCfg::default()
+        };
+        for (input, fork) in [
+            ("workspace", None),
+            ("workspace", Some(true)),
+            (SYSTEMD_IMAGE, None),
+            (SYSTEMD_IMAGE, Some(true)),
+        ] {
+            let resolved = resolve_create_workspace_image(
+                input,
+                &unified_standard_cfg,
+                "standard",
+                false,
+                fork,
+            );
+            assert_eq!(resolved, unified_disk_image, "{input} {fork:?}");
+            assert_eq!(
+                crate::sandbox::systemd_workspace::deployment_refusal(
+                    &RuntimeImages::example(),
+                    &resolved,
+                    "standard",
+                    RUNTIME_PROFILE_STANDARD,
+                ),
+                None
+            );
+        }
+        let unified_commodity_cfg = SandboxWorkerCfg {
+            runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+            standard_runtime: unified_rt,
+            ..SandboxWorkerCfg::default()
+        };
+        assert_eq!(
+            resolve_create_workspace_image(
+                SYSTEMD_IMAGE,
+                &unified_commodity_cfg,
+                "standard",
+                false,
+                None
+            ),
+            SYSTEMD_IMAGE
         );
     }
 

@@ -31,6 +31,30 @@ pub const CONFIGURATION_REFERENCE: &str = "docs/CONFIGURATION.md";
 pub const APPROVED_REGISTRY_PATTERN: &str =
     "^[a-z0-9]+([.-][a-z0-9]+)*(:[0-9]+)?(/[a-z0-9]+([._-][a-z0-9]+)*)*/$";
 
+/// Legacy public mirror of the retired separate `workspace-systemd` image.
+const LEGACY_PUBLIC_SYSTEMD_WORKSPACE_REPOSITORY: &str = "ghcr.io/codewiresh/workspace-systemd";
+
+/// How `image_ref` relates to `repository`: exact digest pin, unpinned
+/// reference of that repository, or a different repository.
+fn match_pinned_repository(repository: &str, image_ref: &str) -> SystemdWorkspaceImage {
+    let Some(rest) = image_ref.strip_prefix(repository) else {
+        return SystemdWorkspaceImage::No;
+    };
+    match rest.strip_prefix("@sha256:") {
+        Some(digest)
+            if digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            SystemdWorkspaceImage::Pinned
+        }
+        Some(_) => SystemdWorkspaceImage::Unpinned,
+        None if rest.is_empty() || rest.starts_with(':') => SystemdWorkspaceImage::Unpinned,
+        None => SystemdWorkspaceImage::No,
+    }
+}
+
 /// The deployment's runtime image configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeImages {
@@ -136,28 +160,54 @@ impl RuntimeImages {
         &self.approved_registries
     }
 
-    /// How `image_ref` relates to the systemd workspace repository.
+    /// How `image_ref` relates to the legacy `commodity` systemd workspace
+    /// repository (`CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY`).
     pub fn systemd_workspace(&self, image_ref: &str) -> SystemdWorkspaceImage {
-        let Some(rest) = self
-            .systemd_workspace_repository
+        self.systemd_workspace_repository
             .as_deref()
-            .and_then(|repository| image_ref.strip_prefix(repository))
-        else {
-            return SystemdWorkspaceImage::No;
-        };
-        match rest.strip_prefix("@sha256:") {
-            Some(digest)
-                if digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
-            {
-                SystemdWorkspaceImage::Pinned
+            .map_or(SystemdWorkspaceImage::No, |repository| {
+                match_pinned_repository(repository, image_ref)
+            })
+    }
+
+    /// How `image_ref` relates to a systemd-capable workspace repository on
+    /// the `standard` profile: the unified workspace repository (or its public
+    /// mirror), plus legacy `workspace-systemd` repositories so existing
+    /// `standard` disks, DB rows, and snapshots keep working during and after
+    /// retiring `CODEWIRE_SYSTEMD_WORKSPACE_IMAGE_REPOSITORY`.
+    pub fn standard_systemd_workspace(&self, image_ref: &str) -> SystemdWorkspaceImage {
+        let legacy_repo = format!("{}-systemd", self.workspace_repository);
+        let candidates = [
+            Some(self.workspace_repository.as_str()),
+            Some(workspace_image::PUBLIC_REPOSITORY),
+            self.systemd_workspace_repository.as_deref(),
+            Some(legacy_repo.as_str()),
+            Some(LEGACY_PUBLIC_SYSTEMD_WORKSPACE_REPOSITORY),
+        ];
+        for repository in candidates.into_iter().flatten() {
+            let matched = match_pinned_repository(repository, image_ref);
+            if matched != SystemdWorkspaceImage::No {
+                return matched;
             }
-            Some(_) => SystemdWorkspaceImage::Unpinned,
-            None if rest.is_empty() || rest.starts_with(':') => SystemdWorkspaceImage::Unpinned,
-            None => SystemdWorkspaceImage::No,
         }
+        SystemdWorkspaceImage::No
+    }
+
+    /// Whether `image_ref` names a digest-pinned image from the retired
+    /// `workspace-systemd` repository (explicitly configured or derived from
+    /// this deployment's workspace repository / public mirror).
+    pub fn is_legacy_systemd_workspace_image(&self, image_ref: &str) -> bool {
+        let legacy_repo = format!("{}-systemd", self.workspace_repository);
+        [
+            self.systemd_workspace_repository.as_deref(),
+            Some(legacy_repo.as_str()),
+            Some(LEGACY_PUBLIC_SYSTEMD_WORKSPACE_REPOSITORY),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|repository| {
+            match_pinned_repository(repository, image_ref) == SystemdWorkspaceImage::Pinned
+        })
     }
 
     /// Whether `image_ref` names the canonical workspace: the current digest,
@@ -363,6 +413,55 @@ mod tests {
                 "{error}"
             );
             assert!(error.ends_with(CONFIGURATION_REFERENCE), "{error}");
+        }
+    }
+
+    #[test]
+    fn standard_systemd_workspace_accepts_unified_workspace_and_legacy_workspace_systemd() {
+        let digest = "0123456789abcdef".repeat(4);
+        let unset = RuntimeImages::example();
+        let unified = format!("registry.example.invalid/codewire/workspace@sha256:{digest}");
+        let public_unified = format!("ghcr.io/codewiresh/workspace@sha256:{digest}");
+        let legacy = format!("registry.example.invalid/codewire/workspace-systemd@sha256:{digest}");
+        let public_legacy = format!("ghcr.io/codewiresh/workspace-systemd@sha256:{digest}");
+
+        for pinned in [&unified, &public_unified, &legacy, &public_legacy] {
+            assert_eq!(
+                unset.standard_systemd_workspace(pinned),
+                SystemdWorkspaceImage::Pinned,
+                "{pinned}"
+            );
+        }
+        assert!(!unset.is_legacy_systemd_workspace_image(&unified));
+        assert!(!unset.is_legacy_systemd_workspace_image(&public_unified));
+        assert!(unset.is_legacy_systemd_workspace_image(&legacy));
+        assert!(unset.is_legacy_systemd_workspace_image(&public_legacy));
+
+        for unpinned in [
+            "registry.example.invalid/codewire/workspace",
+            "registry.example.invalid/codewire/workspace:latest",
+            "registry.example.invalid/codewire/workspace-systemd:latest",
+            "ghcr.io/codewiresh/workspace:latest",
+            "registry.example.invalid/codewire/workspace@sha256:abc",
+        ] {
+            assert_eq!(
+                unset.standard_systemd_workspace(unpinned),
+                SystemdWorkspaceImage::Unpinned,
+                "{unpinned}"
+            );
+        }
+        for other in [
+            format!("registry.example.invalid/codewire/workspace-other@sha256:{digest}"),
+            format!("registry.example.invalid/codewire/workspace-systemd-old@sha256:{digest}"),
+            format!("registry.example.invalid/codewire/custom@sha256:{digest}"),
+            "python:3.12".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                unset.standard_systemd_workspace(&other),
+                SystemdWorkspaceImage::No,
+                "{other}"
+            );
         }
     }
 

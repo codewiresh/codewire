@@ -208,7 +208,32 @@ async fn db_after_the_opt_in_goes_off_only_a_bring_up_is_stopped() -> Result<()>
         .execute(pool)
         .await?;
 
-        // The deployment stops offering it, the flag on: the same.
+        // The deployment stops offering the legacy `commodity` repository, the
+        // flag on: `commodity` bring-ups are stopped, while `standard`
+        // bring-ups (both unified `workspace` and legacy `workspace-systemd`
+        // rows) keep working without the legacy env var.
+        let unified = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "0123456789abcdef".repeat(4)
+        );
+        recorded_environment(
+            pool,
+            "standard-legacy-starting",
+            "starting",
+            true,
+            &pinned(),
+            "standard",
+        )
+        .await?;
+        recorded_environment(
+            pool,
+            "standard-unified-starting",
+            "starting",
+            true,
+            &unified,
+            "standard",
+        )
+        .await?;
         opt_in(pool, true).await?;
         let refused =
             crate::worker::systemd_stop::refused_environment_ids(pool, &RuntimeImages::example())
