@@ -1104,11 +1104,12 @@ fi
 rm -rf "$work/http-out" "$work/http-state"
 mkdir -p "$work/http-out" "$work/http-state/store"
 python3 - "$work/http-state" >"$work/http-state/port" 2>"$work/http-state/server.log" <<'PY' &
-import hashlib, http.server, os, pathlib, socketserver, sys, threading, time
+import hashlib, http.server, os, pathlib, socketserver, sys, threading
 
 state = pathlib.Path(sys.argv[1])
 store = state / "store"
 lock = threading.Lock()
+overlap = threading.Event()
 active = 0
 peak = 0
 seen_507 = False
@@ -1126,6 +1127,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         digest = self.path.rsplit("/", 1)[-1]
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
+        # Only the multi-output archive leg emits .tar.zst; features/database
+        # emit uncompressed .tar, so tracking zstd magic isolates intra-leg
+        # upload concurrency from cross-leg overlap.
+        is_archive_output = body.startswith(b"\x28\xb5\x2f\xfd")
+        active_counted = False
         with lock:
             attempts += 1
             if not seen_507:
@@ -1133,9 +1139,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reject = True
             else:
                 reject = False
-                active += 1
-                if active > peak:
-                    peak = active
+                if is_archive_output:
+                    active += 1
+                    active_counted = True
+                    if active > peak:
+                        peak = active
+                    if active >= 2:
+                        overlap.set()
         if reject:
             self.send_response(507)
             self.send_header("Content-Length", "0")
@@ -1143,16 +1153,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         try:
-            time.sleep(0.3)
+            if is_archive_output:
+                # Hold until a second concurrent archive upload arrives so
+                # scheduler lag cannot serialize parallel uploads; bounded so a
+                # serialized regression still finishes and fails peak >= 2.
+                overlap.wait(timeout=5.0)
             assert hashlib.sha256(body).hexdigest() == digest
             (store / digest).write_bytes(body)
+            # Persist stats atomically BEFORE sending HTTP 201 so killing the
+            # server right after legs_build returns can never race write_text's
+            # truncation or miss the last handler's stats update.
+            with lock:
+                if active_counted:
+                    active -= 1
+                    active_counted = False
+                tmp = state / "stats.tmp"
+                tmp.write_text(f"peak={peak}\nattempts={attempts}\n")
+                os.replace(tmp, state / "stats")
             self.send_response(201)
             self.send_header("Content-Length", "0")
             self.end_headers()
         finally:
-            with lock:
-                active -= 1
-                (state / "stats").write_text(f"peak={peak}\nattempts={attempts}\n")
+            if active_counted:
+                with lock:
+                    active -= 1
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -1164,12 +1188,20 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 PY
 http_pid=$!
-for _ in $(seq 1 50); do
-  [ -s "$work/http-state/port" ] && break
+n=0
+while [ "$n" -lt 600 ]; do
+  grep -q '^[0-9][0-9]*$' "$work/http-state/port" 2>/dev/null && break
+  kill -0 "$http_pid" 2>/dev/null || break
+  n=$((n + 1))
   sleep 0.05
 done
-http_port="$(cat "$work/http-state/port")"
-[ -n "$http_port" ] || fail 'parallel-upload test HTTP server did not start'
+http_port="$(cat "$work/http-state/port" 2>/dev/null || true)"
+if ! printf '%s' "$http_port" | grep -q '^[0-9][0-9]*$'; then
+  [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
+  kill "$http_pid" 2>/dev/null || true
+  wait "$http_pid" 2>/dev/null || true
+  fail 'parallel-upload test HTTP server did not start'
+fi
 # Use legs_build with the fake HTTP archive store so leg_archive emits multiple
 # slim outputs and run_one_leg uploads them concurrently.
 if ! BUILD_ONCE_MAX_CONCURRENT_UPLOADS=3 \
@@ -1179,20 +1211,24 @@ if ! BUILD_ONCE_MAX_CONCURRENT_UPLOADS=3 \
      LEGS_BESIDE=features \
      legs_build ok; then
   kill "$http_pid" 2>/dev/null || true
+  wait "$http_pid" 2>/dev/null || true
+  [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
   cat "$work/legs.log" >&2
   fail 'parallel archive upload with 507 retry failed'
 fi
 kill "$http_pid" 2>/dev/null || true
 wait "$http_pid" 2>/dev/null || true
-peak="$(sed -n 's/^peak=//p' "$work/http-state/stats")"
-attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats")"
+peak="$(sed -n 's/^peak=//p' "$work/http-state/stats" 2>/dev/null || true)"
+attempts="$(sed -n 's/^attempts=//p' "$work/http-state/stats" 2>/dev/null || true)"
 [ -n "$peak" ] && (( peak >= 2 )) || {
-  cat "$work/http-state/stats" "$work/legs.log" >&2
-  fail 'multi-output archive leg did not upload outputs concurrently'
+  [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
+  cat "$work/http-state/stats" "$work/legs.log" >&2 || true
+  fail "multi-output archive leg did not upload outputs concurrently (peak=${peak:-empty} attempts=${attempts:-empty})"
 }
 [ -n "$attempts" ] && (( attempts >= 8 )) || {
-  cat "$work/http-state/stats" "$work/legs.log" >&2
-  fail 'upload_output did not retry HTTP 507'
+  [ -s "$work/http-state/server.log" ] && cat "$work/http-state/server.log" >&2
+  cat "$work/http-state/stats" "$work/legs.log" >&2 || true
+  fail "upload_output did not retry HTTP 507 (peak=${peak:-empty} attempts=${attempts:-empty})"
 }
 for name in archive archive_packages_1 archive_packages_2 archive_database archive_services; do
   digest="$(sha256sum "$work/legs-out/$name.tar.zst" | cut -d' ' -f1)"

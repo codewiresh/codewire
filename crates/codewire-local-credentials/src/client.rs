@@ -53,7 +53,9 @@ use crate::{
 };
 
 const MAX_RPC_MESSAGE_BYTES: usize = MAX_PROTECTED_VALUE_BYTES + 64 * 1024;
-const AUTHORITY_START_TIMEOUT: Duration = Duration::from_secs(10);
+/// Startup wait for a freshly spawned authority to initialize its store, bind
+/// its socket, and answer `GetAuthorityInfo` under host load.
+const AUTHORITY_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn valid_object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64)

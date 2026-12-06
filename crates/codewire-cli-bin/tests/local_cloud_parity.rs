@@ -209,8 +209,11 @@ async fn start_local_credential_authority(root: &Path, binary: &Path) -> OwnedCr
         root: root.to_path_buf(),
         _socket_cleanup: SocketDirCleanup { directory: sockets },
     };
-    let mut last_stderr = String::new();
-    for _ in 0..3 {
+    let mut last_failure = String::new();
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         let output = tokio::process::Command::new(binary)
             .env_clear()
             .env("HOME", root)
@@ -232,9 +235,9 @@ async fn start_local_credential_authority(root: &Path, binary: &Path) -> OwnedCr
         if output.status.success() {
             return owned;
         }
-        last_stderr = text(&output.stderr);
+        last_failure = format!("status={}: {}", output.status, text(&output.stderr));
     }
-    panic!("local credential authority did not become ready: {last_stderr}");
+    panic!("local credential authority did not become ready: {last_failure}");
 }
 
 /// Canonical path to the built `cw` binary. Nextest test archives may override

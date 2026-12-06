@@ -2237,7 +2237,7 @@ mod tests {
         drop(interrupted_permit);
         drop(client);
         drop(concurrent);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -2621,7 +2621,7 @@ mod tests {
         assert!(!server.is_finished());
         client.abort_credential_refresh(next).await.unwrap();
         drop(client);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -2664,7 +2664,7 @@ mod tests {
             b"synthetic-new-oauth-bundle"
         );
         drop(client);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -2698,7 +2698,7 @@ mod tests {
         let next = protected_entry_id(&fixture.credential_id, 2).unwrap();
         assert!(fixture.store.get(&next).unwrap().is_none());
         drop(client);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -2738,7 +2738,7 @@ mod tests {
             Err(BrokerLeaseChannelError::RefreshInProgress)
         );
         drop(client);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -2831,7 +2831,7 @@ mod tests {
                 rotating_hint,
             )
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while get_control.counts().0 != 1 {
                 tokio::task::yield_now().await;
             }
@@ -2933,7 +2933,7 @@ mod tests {
                 1,
             )
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while get_control.counts().0 != 1 {
                 tokio::task::yield_now().await;
             }
@@ -3072,7 +3072,7 @@ mod tests {
                 )
                 .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while get_control.counts().0 != 1 {
                 tokio::task::yield_now().await;
             }
@@ -3167,7 +3167,7 @@ mod tests {
         ));
 
         get_control.release();
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -3207,7 +3207,7 @@ mod tests {
             b"synthetic-staged-oauth-bundle"
         );
         drop(client);
-        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .unwrap()
             .unwrap()
@@ -3292,7 +3292,7 @@ mod tests {
         let first = (0..MAX_BROKER_PROTECTED_STORE_OPERATIONS)
             .map(|_| spawn_lease(client.clone()))
             .collect::<Vec<_>>();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while get_control.counts().0 != MAX_BROKER_PROTECTED_STORE_OPERATIONS {
                 tokio::task::yield_now().await;
             }

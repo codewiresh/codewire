@@ -269,7 +269,7 @@ impl AuthorityFeature {
     }
 }
 const AUTHORITY_SOCKET_FILE: &str = "authority.sock";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A call that may reach the protected store waits past the store's own
 /// bound (120 s for Secret Service, twice for a timed-out write and its
 /// rollback), so the authority's definite answer always arrives first
