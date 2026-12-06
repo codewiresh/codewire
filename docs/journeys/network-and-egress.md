@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-12-01. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-12-06. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -49,7 +49,7 @@ separately.
 | `agent-claude-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-github` | #3999 | no command yet | partly observed 2026-11-19, v0.4.24 (read only) | n/a | n/a |
 | `no-token-at-rest` | #3999 (#4897), #4001, #6194 | partly observed 2026-11-28, released v0.4.43 (shape scan on disks, VM checkpoint, logs and host state with synthetic Anthropic and OpenAI keys under interception, exit 0; real sign-ins not yet walked) | not yet observed | partly observed 2026-11-28, Dev source af17223b15 / f883f3a943, released v0.4.43 (shape scan on Sandbox filesystem, session logs, readable process `environ`/`cmdline` and streamed Dev cluster logs with synthetic Anthropic and OpenAI keys, exit 0; `--processes` as root blocked by dropped `CAP_SYS_PTRACE` and real sign-ins not yet walked) | not yet observed |
-| `agent-own-key` | #3999, #4001 | partly observed 2026-11-21, main e62d4d033 (`locked`: another key and no key refused, the placeholder served; an unselected provider's host refused under every policy, #5555) | no command yet | no command yet | no command yet |
+| `agent-own-key` | #3999, #4001, #5215 | partly observed 2026-11-21 (main e62d4d033: `locked` Anthropic swap & refusal, #5555), 2026-11-25 (main 2974028837: unselected host public CA, selection-change bind/unbind, `credential_conflict`), and 2026-12-06 (released v0.4.51 / 6b480610b3, post-#6481: `api.openai.com` stand-in `403 selected_credential_only`, own key/no-cred forwarded under `open` & `403 name_not_allowed` under `locked`, live custom policy allow/rm on running VM; `claude -p` under `locked` with real sign-in not yet walked) | no command yet | partly observed 2026-11-25 (Dev source 2974028837: selected/unselected host CA and selection change) and 2026-12-06 (Dev source 132d0f4a20, `codewire/deploy` `2bfc93b5`, post-#6478: `api.openai.com` front door refuses stand-in, own key and no-cred `403 selected_credential_only` while `OPENAI_BASE_URL` loopback swaps the synthetic key; #5215) | no command yet |
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
@@ -2118,15 +2118,15 @@ Issues: #3999, #4001.
   - **in a hosted Sandbox with interception on** (#5555), on a host a
     selected credential names, the user's own key and a request with no
     credential are both refused `selected_credential_only` with nothing
-    sent, under every policy, and the placeholder is served. Not yet
-    observed. For an OpenAI API key, whose key is served only by
-    `OPENAI_BASE_URL`'s loopback route, `api.openai.com` refuses every
-    request through the front door `selected_credential_only`, the
-    `codewire-managed` stand-in included (#5215). In a local VM the
-    stand-in, a Codewire value, is refused `selected_credential_only` with
-    nothing sent, and the user's own key or a request with no credential
-    follows the network policy: forwarded untouched where it allows
-    `api.openai.com`, `name_not_allowed` where it doesn't;
+    sent, under every policy, and the placeholder is served. For an OpenAI
+    API key, whose key is served only by `OPENAI_BASE_URL`'s loopback route,
+    `api.openai.com` refuses every request through the front door
+    `selected_credential_only`, the `codewire-managed` stand-in included
+    (#5215). In a local VM the stand-in, a Codewire value, is refused
+    `selected_credential_only` with nothing sent, and the user's own key or
+    a request with no credential follows the network policy: forwarded
+    untouched where it allows `api.openai.com`, `name_not_allowed` where it
+    doesn't;
   - **on a host nothing selected names** (#5215), nothing is bound: inside
     the environment the host's certificate is not issued by the front door's
     CA, and its chain verifies against the public roots with that CA left
@@ -2136,13 +2136,12 @@ Issues: #3999, #4001.
     reaches the provider untouched where the network policy allows its host,
     and is refused by the network policy, never `selected_credential_only`,
     where it does not. The selected provider beside it is still served
-    through the front door. Not yet observed;
+    through the front door;
   - **after a selection change** (#5215), the change restarts the local VM
     or replaces the hosted Pod. Once a credential is selected, its hosts
     are proxied and the own key on them is refused as above; once it is
     unselected, they are no longer bound and the own key follows the
-    policy again. No host is ever bound while nothing selected names it.
-    Not yet observed;
+    policy again. No host is ever bound while nothing selected names it;
   - after a policy edit, the next request follows the new policy: allowed
     once a rule allows the host, refused once it is removed.
 - **Gotchas:**
@@ -2155,28 +2154,87 @@ Issues: #3999, #4001.
   - A deny rule on an intercepted host refuses everything to it, the
     placeholder's own requests included. A policy that merely does not
     list the host still serves the placeholder's requests.
-- **Observed:** partly, on a Linux local VM, 2026-11-21, `cw` built from
-  main e62d4d033, with interception on, a private keyring and one synthetic
-  Anthropic API key selected; recorded on #5215. Under `locked`: the
-  placeholder's request reached Anthropic, which answered its own 401 for
-  the synthetic key; `curl` to `api.anthropic.com` with another key and
-  with no credential got 403 `Codewire-Refusal: name_not_allowed` in 16 and
-  13 ms, saying the network policy doesn't allow api.anthropic.com;
-  `example.com` did not resolve; a request to
-  `chatgpt.com/backend-api/wham/accounts/check` with another bearer got
-  403 `name_not_allowed` in 19 ms. Under a policy allowing
-  `api.anthropic.com:443` all three Anthropic requests were forwarded and
-  got Anthropic's own 401. Not as the proof reads: under a policy allowing
-  `chatgpt.com:443` and `*.chatgpt.com:443`, and under `open`, the
-  `chatgpt.com` request with another bearer got 403 `denied` with nothing
-  sent, since an environment with no Codex credential dials no ChatGPT host.
-  That is a gap against this proof, which fails closed, until #5215's
-  choice of when a provider's host is bound (#5555 comment 125437). The routed `*.chatgpt.com` branch is proven
-  by unit tests only and needs a real ChatGPT sign-in to walk. Not yet
-  observed: `claude -p` under `locked`,
-  the placeholder on a path the route does not serve, the placeholder
-  beside another header, a policy edit on a running VM, and the hosted
-  state, which waits for #4001's switch.
+- **Observed:**
+  - **Linux local VM (2026-11-21, main `e62d4d033`, #5215):** with
+    interception on, a private keyring, and one synthetic Anthropic API key
+    selected. Under `locked`: the placeholder's request reached Anthropic
+    (Anthropic's own 401 for the synthetic key); `curl` to
+    `api.anthropic.com` with another key and with no credential got 403
+    `Codewire-Refusal: name_not_allowed` in 16 and 13 ms; `example.com` did
+    not resolve. Under a policy allowing `api.anthropic.com:443`, all three
+    Anthropic requests were forwarded and got Anthropic's own 401.
+  - **Dev & Linux local VM selection/unselected-host walks (2026-11-25,
+    source `2974028837`, recorded on #5215):** with synthetic Anthropic and
+    OpenAI API keys (under `with-dev-personal-walk.sh` on Dev and
+    `local-smoke-isolation.sh` on Linux KVM). On both surfaces, with only
+    Anthropic selected, `api.anthropic.com` served a front-door CA leaf
+    (placeholder swapped to Anthropic's 401; placeholder beside `x-api-key`
+    got `400 credential_conflict` locally; own key and no credential got
+    `403 selected_credential_only` on Dev and followed policy locally),
+    while unselected `api.openai.com` served a public CA leaf (`Google Trust
+    Services WE1`), reached OpenAI untouched under `open` (401
+    `invalid_api_key`), and never connected under `locked`. After selecting
+    OpenAI and updating the environment, `api.openai.com` moved to the front
+    door's CA; after unselecting and updating again, it returned to the
+    public CA. Base symptom observed on `2974028837` before `#6478`/`#6481`:
+    while OpenAI was selected, requests to `https://api.openai.com/v1/...`
+    got a bare `403 denied` on both Dev and local VM.
+  - **Dev post-#6478 walk (2026-12-06, Dev source `132d0f4a20`,
+    `codewire/deploy` `2bfc93b5`, `cw v0.4.51`, #5215):** scratch Sandbox
+    `543d9f34-a679-474f-98f9-c1cba28932aa` under the synthetic personal-walk
+    identity with synthetic Anthropic and OpenAI API keys in one personal
+    profile (`OPENAI_API_KEY=codewire-managed`, `OPENAI_BASE_URL` set,
+    `ANTHROPIC_AUTH_TOKEN` `cwp1_` placeholder, zero canary leakage). Both
+    `api.openai.com:443` and `api.anthropic.com:443` served leaves from
+    `Codewire hosted egress CA`. On `api.openai.com`, `GET /v1/models` and
+    `POST /v1/chat/completions` with the stand-in, `GET /v1/models` with a
+    synthetic user-own key, and `GET /v1/models` with no credential all
+    returned `403 Codewire-Refusal: selected_credential_only` (replacing the
+    bare `403 denied` symptom from `2974028837`), while
+    `$OPENAI_BASE_URL/models` with the stand-in swapped the synthetic key
+    and received OpenAI's own `401 invalid_request_error`. On
+    `api.anthropic.com/v1/messages`, the placeholder swapped (`401
+    authentication_error`), and user's own key / no credential both returned
+    `403 selected_credential_only`. Sandbox, profile, and both synthetic
+    credentials were deleted by exact ID and confirmed absent from fresh
+    listings.
+  - **Linux local VM post-#6481 walk (2026-12-06, x86_64 KVM, released
+    `cw v0.4.51` / `6b480610b3`, runtime `270310f57e2e`, isolated via
+    `local-smoke-isolation.sh`, `event=egress_intercept generation=1
+    switch=on`, #5215):** synthetic Anthropic (`walk-a`) and OpenAI
+    (`walk-o`) API keys in local profile `walk`. `api.openai.com:443` served
+    a leaf from `Codewire environment egress CA` (`OPENAI_API_KEY` stand-in
+    and `OPENAI_BASE_URL` set, zero canary leakage).
+    - Under `open`: the `codewire-managed` stand-in was refused `403
+      Codewire-Refusal: selected_credential_only` across `Authorization:
+      Bearer`, `Authorization: bearer`, `x-api-key`, and `api-key` headers
+      (replacing the bare `403 denied` symptom from `2974028837`); user's
+      own key and no credential were forwarded untouched to OpenAI (`401
+      invalid_request_error`); `$OPENAI_BASE_URL/models` with the stand-in
+      swapped the synthetic key (`401 invalid_request_error`).
+    - Under `locked` (`cw --local update ... --policy locked --yes`):
+      `cw policy --local list` printed `locked  built-in · nothing, except
+      the model providers of credentials you selected`; `cw --local info`
+      printed `Network policy: locked` followed by `selected model
+      credentials still reach their providers`; on `api.openai.com`, the
+      stand-in returned `403 selected_credential_only`, and own key / no
+      credential returned `403 Codewire-Refusal: name_not_allowed`.
+    - Live policy edit on the running VM beyond built-ins (`cw policy
+      --local create walk-custom --from locked` and `cw --local update ...
+      --policy walk-custom --yes`): at `rev 1` (allows nothing), stand-in
+      returned `403 selected_credential_only` and own key / no credential
+      returned `403 name_not_allowed`; after live `cw policy --local allow
+      walk-custom api.openai.com:443` (`rev 2`, `Enforced now in:
+      walk5215-vm`), stand-in stayed `403 selected_credential_only` while
+      own key and no credential were forwarded untouched to OpenAI (`401
+      invalid_request_error`); after live `cw policy --local rm walk-custom
+      api.openai.com` (`rev 3`, `Enforced now in: walk5215-vm`), own key and
+      no credential returned to `403 name_not_allowed`. VM, scope, and
+      isolated root were removed cleanly afterward.
+  - **Not yet observed:** `claude -p` under `locked` (needs the owner's real
+    Claude sign-in), a placeholder on a path its route does not serve,
+    routed `*.chatgpt.com` with a real ChatGPT sign-in, macOS local VM, and
+    Production.
 
 ## `agent-fail-closed`: losing the front door never opens a direct path
 
