@@ -9,8 +9,28 @@ same steps on Production. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-22. Production does not enforce credit yet: it starts with
+Updated 2026-12-06. Production does not enforce credit yet: it starts with
 the first Production release after codewire/deploy#245.
+
+- **Dashboard Billing layout (#6350):** observed on Dev, 2026-12-06, Dev
+  source `6435ddca96` (`codewire/deploy` `4ed8fe60`, dashboard
+  `sha256:20871f7d9d67`), headless Chromium at `1440×900` and `390×844` across
+  synthetic Dev identities `personal-walk` (member of
+  `codewire-dev-personal-walk`), `e2e@codewire.sh` (owner of
+  `codewire-dev-e2e`), and `billing-rehearsal` (owner of Regular-rate-card
+  `codewire-dev-billing-rehearsal`): all rendered sections (**Payment
+  methods**, **Automatic top-up**, **Add credit**, **Invoices**, **Sandbox
+  Usage**, **Recent Activity**) and the Sandbox Usage stat grid rendered
+  boxless with 1 px header hairlines, zero `.cw-card` boxes, zero horizontal
+  overflow, and zero console/API/CSP errors; **Add card** opened with its
+  modal box (1 px border, 12 px radius), fit both viewports, and closed
+  cleanly without mutating data. Template/fixture audit also caught a
+  pre-existing `#6659` regression on active-plan organizations (`cw-stat-grid`
+  inside `cw-plan-card` missing `cw-stat-grid--plain`, drawing 3 boxed stat
+  cards): fixed in `organization-billing-stack.html` and verified in
+  `organization-billing.html` design-fixture tests at 1440 and 390 px; live
+  Dev observation on an active-plan organization not yet observed after
+  delivery.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -153,6 +173,12 @@ the first Production release after codewire/deploy#245.
       added." and was still there 15 s later, after the live refresh; the
       banner said the organization is out of credit;
     - recorded on #6502, comment 144350.
+  - Dev, `6435ddca96` (`codewire/deploy` `4ed8fe60`), 2026-12-06 (#6350):
+    boxless Billing layout and **Add card** dialog open/cancel verified at
+    `1440×900` and `390×844` as `e2e@codewire.sh` (`codewire-dev-e2e`) and
+    `billing-rehearsal` (`codewire-dev-billing-rehearsal`); zero `.cw-card`
+    boxes, zero horizontal overflow, zero console/API/CSP errors (read-only;
+    no card saved).
   - Production: not yet observed.
 
 ## 2. `billing-auto-top-up`: automatic top-up

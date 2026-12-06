@@ -12,6 +12,19 @@ surface proves nothing about another. The format is in [README.md](README.md).
 Updated 2026-12-06. Every step not listed as observed is **not yet
 observed**.
 
+- **Dashboard Settings → Credentials layout (#6350):** observed on Dev,
+  2026-12-06, Dev source `6435ddca96` (`codewire/deploy` `4ed8fe60`, dashboard
+  `sha256:20871f7d9d67`), headless Chromium at `1440×900` and `390×844` across
+  synthetic Dev identities `personal-walk` (`codewire-dev-personal-walk`),
+  `e2e@codewire.sh` (`codewire-dev-e2e`), and `billing-rehearsal`
+  (`codewire-dev-billing-rehearsal`): all three sections (**Credentials**,
+  **Profiles**, **Git commit identity**) rendered with space, typography, and
+  1 px header hairlines, zero `.cw-card` boxes, zero horizontal overflow, and
+  zero console/API/CSP errors; **Add credential** and **Create profile**
+  dialogs kept their modal box (1 px border, 12 px radius), fit both
+  viewports, and closed cleanly with zero mutating requests; row `•••` menus
+  opened and closed on `Escape` without overflow.
+
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
 | --- | --- | --- | --- |
 | `cred-github` | partly observed, 2026-11-24: Use under interception (#4001 comment 139398) and a failed check's log on a build of #6323 at b216d9758, under the default and `locked` policies (#5737 comment 139451); enrol, remove and the rest not yet observed | partly observed, 2026-11-24: enrol, and a failed check's log with `cw` from main at 7a380f3f9, under the default and `locked` policies (#5737 comment 140347); the rest not yet observed | partly observed on Dev, 2026-11-24 to 2026-11-29: Use under interception (#4001 comment 139127), a failed check's log at source 694706e71 and under `locked` (#5737 comments 139909 and 140296), and running-Sandbox connection changes (#6093: disconnect while running on source `deb79fc5e2`, 2026-11-24; reconnect while running and next-start client application on source `5f93780a58`, 2026-11-29); enrol, remove, live `refresh_failed`, same-Pod regain after disconnect, and the rest not yet observed |

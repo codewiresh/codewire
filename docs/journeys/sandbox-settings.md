@@ -21,7 +21,16 @@ saved settings on the resulting workspace.
 Repeat with a refused create and check that the error and entered values
 are still available in the modal.
 
-**Observed** · not yet observed.
+**Observed** · Dev 2026-12-06 (`https://codewire-dev.sh`, Dev source
+`6435ddca96`, `codewire/deploy` `4ed8fe60`, dashboard `sha256:20871f7d9d67`,
+#6350): read-only Presets page (`/<org>/presets/`) observed in headless
+Chromium at `1440×900` and `390×844` across synthetic Dev identities
+`personal-walk`, `e2e@codewire.sh`, and `billing-rehearsal` with zero
+`.cw-card` boxes, zero horizontal overflow, and zero console/API/CSP errors;
+for owners (`codewire-dev-e2e`, `codewire-dev-billing-rehearsal`), **Add
+Preset** opened the **Create Preset** modal with its box (1 px border, 12 px
+radius), fit both viewports, and closed cleanly without mutating data. Full
+`sandbox-settings-create` preset create/save/delete flow not yet observed.
 
 ## `sandbox-settings-create-layout`
 

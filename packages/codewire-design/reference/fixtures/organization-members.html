@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Organization members fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/organizations.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="../../organizations.js" defer></script>
+</head>
+<body class="cw-body" data-route="organization" data-dashboard-app>
+  <main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>example-org</span><span>/</span><strong>members</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-org-management-page"><div class="cw-org-management-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header>
+<nav class="cw-context-nav-links" aria-label="Organization navigation">
+  <h3 id="settings-personal-title" class="cw-section-label">Personal</h3>
+  <ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul>
+<h3 id="settings-organization-title" class="cw-section-label">Organization · Example organization</h3>
+<ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/example-org/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/example-org/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="/example-org/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="organization-members.html" aria-current="page">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul>
+</nav></aside><div class="cw-context-main">
+    <section id="organization-content" class="cw-org-content" aria-live="polite">
+      <header class="cw-page-header cw-page-header--stacked">
+        <div class="cw-page-header-row">
+          <h1 class="cw-page-title">Members</h1>
+          <button class="cw-button" type="button" data-dialog-open="invite-member" aria-haspopup="dialog" aria-controls="invite-member"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Invite Member</span></button>
+        </div>
+        <p class="cw-page-description">Membership, roles, assignments, and invitations.</p>
+      </header>
+
+      <section class="cw-section" aria-labelledby="members-title">
+        <div class="cw-section-header"><div><h2 id="members-title" class="cw-section-title">Members (2)</h2></div></div>
+        <div class="cw-list">
+          <div class="cw-list-row">
+            <div class="cw-person"><span class="cw-avatar" aria-hidden="true">A</span><div class="cw-person-copy"><strong>Ada Owner</strong><span>ada@example.test</span><div class="cw-person-assignments"><span class="cw-badge">Viewer</span><span class="cw-badge" data-tone="info">Developer</span></div></div></div>
+            <div class="cw-row-actions"><span class="cw-badge">Owner</span></div>
+          </div>
+          <div class="cw-list-row">
+            <div class="cw-person"><span class="cw-avatar" aria-hidden="true">S</span><div class="cw-person-copy"><strong>Synthetic Walk Member</strong><span>success+codewire-dev-personal-walk@simulator.amazonses.com</span><div class="cw-person-assignments"><span class="cw-badge">Viewer</span></div></div></div>
+            <div class="cw-row-actions">
+              <form class="cw-inline-form" method="post" action="#role">
+                <input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2">
+                <label class="cw-label" for="role-member-2">Role</label><select class="cw-select cw-select--small" id="role-member-2" name="role"><option value="member" selected>Member</option><option value="admin">Admin</option></select><button class="cw-button cw-button--outline cw-button--small" type="submit">Save</button>
+              </form>
+              <form method="post" action="#remove"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="user_id" value="member-2"><button class="cw-text-action cw-text-action--danger" type="submit" aria-label="Remove Synthetic Walk Member">Remove</button></form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="cw-section" aria-labelledby="invitations-title">
+        <div class="cw-section-header"><div><h2 id="invitations-title" class="cw-section-title">Pending Invitations (1)</h2></div></div>
+        <div class="cw-list">
+          <div class="cw-list-row">
+            <div class="cw-person"><span class="cw-avatar" aria-hidden="true">@</span><div class="cw-person-copy"><strong>success+codewire-dev-invitee-long-address@simulator.amazonses.com</strong><span>Invited by Ada Owner · Expires in 6 days</span></div></div>
+            <div class="cw-row-actions"><span class="cw-badge">Member</span><form method="post" action="#revoke"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="invitation_id" value="inv-1"><button class="cw-text-action cw-text-action--danger" type="submit" aria-label="Revoke invitation for invitee">Revoke</button></form></div>
+          </div>
+        </div>
+      </section>
+
+      <dialog class="cw-dialog cw-org-dialog" data-dialog id="invite-member" aria-labelledby="invite-title">
+        <header class="cw-dialog-header"><h2 id="invite-title">Invite Member</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header>
+        <form method="post" action="#invite">
+          <input type="hidden" name="_csrf" value="design-fixture-only">
+          <div class="cw-dialog-body cw-org-form">
+            <p>Send an invitation to join this organization.</p>
+            <div class="cw-org-invite-fields">
+              <div class="cw-field">
+                <label class="cw-label" for="invite-email">Email</label>
+                <input class="cw-input" id="invite-email" name="email" type="email" placeholder="colleague@example.com" maxlength="320" required>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="invite-role">Role</label>
+                <select class="cw-select" id="invite-role" name="role">
+                  <option value="member" selected>Member</option>
+                  <option value="admin">Admin</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <footer class="cw-dialog-actions"><button class="cw-button" type="submit">Send Invite</button></footer>
+        </form>
+      </dialog>
+    </section>
+  </div></div></div></main>
+</body>
+</html>

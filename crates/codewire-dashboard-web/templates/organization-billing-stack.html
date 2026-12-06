@@ -33,7 +33,7 @@
               <progress class="cw-plan-meter" max="100" value="{{ billing.allowance_percent }}">{{ billing.allowance_percent }}%</progress>
             </div>
             {% endif %}
-            <dl class="cw-stat-grid cw-stat-grid--three">
+            <dl class="cw-stat-grid cw-stat-grid--three cw-stat-grid--plain">
               {% if billing.has_allowance %}
               <div class="cw-stat"><dt>Allowance remaining</dt><dd>{{ billing.allowance_remaining }}</dd></div>
               {% else %}

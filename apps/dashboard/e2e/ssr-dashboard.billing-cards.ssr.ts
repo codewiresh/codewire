@@ -304,3 +304,36 @@ test("a bank's return cleans the address before any request and finishes with on
   const others = requests.filter((url) => !url.startsWith(origin!) && !url.startsWith("data:"));
   expect(others).toEqual([]);
 });
+
+test("Billing sections and stat grids draw no boxes in the content area (#6350)", { tag: "@mobile" }, async ({ page }) => {
+  await open(page);
+  const content = page.locator(".cw-context-main");
+  await expect(content.locator(".cw-card")).toHaveCount(0);
+
+  const boxedStats = await content.locator(".cw-stat").evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const s = getComputedStyle(node);
+      return {
+        text: node.textContent?.trim().slice(0, 40),
+        border: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth].some((v) => parseFloat(v) > 0),
+        fill: s.backgroundColor !== "rgba(0, 0, 0, 0)",
+        radius: parseFloat(s.borderTopLeftRadius) > 0,
+      };
+    }).filter((item) => item.border || item.fill || item.radius),
+  );
+  expect(boxedStats).toEqual([]);
+
+  const boxedSections = await content.locator(".cw-billing-stack > .cw-section").evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const s = getComputedStyle(node);
+      return {
+        text: node.textContent?.trim().slice(0, 40),
+        border: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth].some((v) => parseFloat(v) > 0),
+        fill: s.backgroundColor !== "rgba(0, 0, 0, 0)",
+        radius: parseFloat(s.borderTopLeftRadius) > 0,
+      };
+    }).filter((item) => item.border || item.fill || item.radius),
+  );
+  expect(boxedSections).toEqual([]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+});

@@ -950,6 +950,7 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
    card's header did; only the box goes. A row list under it ends on one. */
 .cw-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
   min-width: 0;
   padding-top: var(--space-6);

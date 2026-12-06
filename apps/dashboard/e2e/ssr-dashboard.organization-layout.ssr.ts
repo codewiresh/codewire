@@ -383,3 +383,54 @@ test("Settings navigation highlights the active tab with a rounded background pi
     }
   }
 });
+
+test("Members draws no content boxes and truncates long email addresses without horizontal overflow", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/organization-members.html`);
+
+  const content = page.locator("#organization-content");
+  await expect(content.getByRole("heading", { name: "Members", exact: true, level: 1 })).toBeVisible();
+  await expect(content.locator(".cw-card")).toHaveCount(0);
+
+  const layout = await page.evaluate(() => {
+    const contentEl = document.querySelector("#organization-content") as HTMLElement;
+    const vw = window.innerWidth;
+    const people = Array.from(contentEl.querySelectorAll(".cw-person")).map((el) => ({
+      right: el.getBoundingClientRect().right,
+      width: el.getBoundingClientRect().width,
+    }));
+    const sections = Array.from(contentEl.querySelectorAll(":scope > .cw-section")).map((sec) => {
+      const s = getComputedStyle(sec);
+      return {
+        border: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth].some((v) => parseFloat(v) > 0),
+        fill: s.backgroundColor !== "rgba(0, 0, 0, 0)",
+        radius: parseFloat(s.borderTopLeftRadius) > 0,
+      };
+    });
+    return {
+      vw,
+      rootOverflow: document.documentElement.scrollWidth - vw,
+      contentOverflow: contentEl.scrollWidth - contentEl.clientWidth,
+      maxPersonRight: Math.max(...people.map((p) => p.right)),
+      sections,
+    };
+  });
+  expect(layout.rootOverflow, "Members page must not overflow the viewport horizontally").toBeLessThanOrEqual(1);
+  expect(layout.contentOverflow, "#organization-content must not overflow horizontally").toBeLessThanOrEqual(1);
+  expect(layout.maxPersonRight, "Long member emails must truncate inside the viewport").toBeLessThanOrEqual(layout.vw + 1);
+  expect(layout.sections.filter((s) => s.border || s.fill || s.radius)).toEqual([]);
+
+  // Invite Member dialog keeps its box and closes cleanly.
+  await content.getByRole("button", { name: "Invite Member", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Invite Member", exact: true });
+  await expect(dialog).toBeVisible();
+  const dialogBox = await dialog.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return { border: parseFloat(s.borderTopWidth), radius: parseFloat(s.borderTopLeftRadius) };
+  });
+  expect(dialogBox.border).toBeGreaterThan(0);
+  expect(dialogBox.radius).toBeGreaterThan(0);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});

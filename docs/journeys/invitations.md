@@ -10,7 +10,7 @@ feature on Production. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-11-23. Invite, email, accept and remove are observed on Dev
+Updated 2026-12-06. Invite, email, accept and remove are observed on Dev
 (source 6c3651dcf), and leaving from `cw` on Dev (source 20f2f4b0a). A new
 invitee's sign-up by the link is observed on Dev up to its verification
 email being sent (source 1cf36b4f61). On
@@ -101,6 +101,28 @@ unverified-inviter refusal are observed on Kind (source 35bacfcbb).
   the invitation to the mail provider's success simulator, "Invitation email
   sent", listed pending, the duplicate refused, then revoked by id and listed
   revoked (#3847).
+  - **Dashboard Invitations and Members layout (#6350):** observed on Dev,
+    2026-12-06, Dev source `6435ddca96` (`codewire/deploy` `4ed8fe60`,
+    dashboard `sha256:20871f7d9d67`), headless Chromium at `1440×900` and
+    `390×844` across synthetic Dev identities `personal-walk`,
+    `e2e@codewire.sh`, and `billing-rehearsal`:
+    - `/settings/invitations/` rendered boxless with 1 px section header
+      hairlines, zero `.cw-card` boxes, zero horizontal overflow, and zero
+      console/API/CSP errors at both widths for all three accounts.
+    - `/<org>/members/` rendered boxless with 1 px section header hairlines,
+      zero `.cw-card` boxes, and zero console/API/CSP errors at both widths;
+      for owners (`codewire-dev-e2e`, `codewire-dev-billing-rehearsal`),
+      **Invite Member** opened with its modal box (1 px border, 12 px radius),
+      fit both viewports, and closed cleanly without sending a request.
+    - **Regression observed at base `6435ddca96`:** on
+      `codewire-dev-personal-walk/members/` at `390×844`, a 58-character
+      member email caused `+81 px` root / `+97 px` content horizontal overflow
+      because `.cw-section`, `.cw-org-content`, and `.cw-list` lacked
+      `grid-template-columns: minmax(0, 1fr)` and `.cw-person` lacked
+      `max-width: 100%` in the mobile column layout. Fixed in
+      `packages/codewire-design` and verified in the new
+      `organization-members.html` design-fixture test at 1440 and 390 px;
+      absence on live Dev pending merge and delivery.
 
 ## `invite-email`: the invitee receives the email
 

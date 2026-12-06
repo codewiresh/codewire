@@ -214,6 +214,38 @@
               <p class="cw-muted">No invoices yet.</p>
           </section>
         </div>
+
+    <h2 class="cw-section-label">An organization on a monthly plan</h2>
+    <div class="cw-billing-stack" id="billing-stack-plan">
+          <section class="cw-section cw-plan-card" aria-labelledby="plan-heading">
+            <header class="cw-plan-head">
+              <div class="cw-plan-title-row">
+                <h2 id="plan-heading">Pro</h2>
+                <span class="cw-badge" data-tone="success">Active</span>
+              </div>
+              <div class="cw-plan-actions">
+                <button class="cw-button cw-button--outline cw-button--small" type="button">Switch plan</button>
+                <button class="cw-button cw-button--outline cw-button--small" type="button">Manage in Stripe ↗</button>
+              </div>
+            </header>
+            <div class="cw-plan-summary">
+              <p>$40/month · Includes $100 monthly compute allowance · Renews Jan 1, 2027</p>
+              <p>Up to 10 concurrent cloud Sandboxes · 8 vCPU / 16 GiB RAM / 100 GiB disk · Up to 5 members</p>
+            </div>
+            <div class="cw-plan-meter-wrap">
+              <div class="cw-plan-meter-labels">
+                <span>Monthly compute allowance</span>
+                <span>$24.50 / $100.00 used</span>
+              </div>
+              <progress class="cw-plan-meter" max="100" value="25">25%</progress>
+            </div>
+            <dl class="cw-stat-grid cw-stat-grid--three cw-stat-grid--plain">
+              <div class="cw-stat"><dt>Allowance remaining</dt><dd>$75.50</dd></div>
+              <div class="cw-stat"><dt>Extra prepaid credit</dt><dd>$20.00</dd></div>
+              <div class="cw-stat"><dt>Auto top-up</dt><dd>On · $20</dd></div>
+            </dl>
+          </section>
+        </div>
     <dialog class="cw-dialog" id="add-card-dialog" data-dialog aria-labelledby="add-card-title">
       <form class="cw-card-form" method="dialog" data-card-form data-card-dialog>
         <header class="cw-dialog-header"><h2 id="add-card-title">Add card</h2></header>
