@@ -806,3 +806,93 @@ test("each credential row vertically centers its icon with its text, status and 
     expect(Math.abs(iconCenter - triggerCenter), `${name}: icon vs menu`).toBeLessThanOrEqual(1);
   }
 });
+
+test("container registry dialog has zero toggles and updates conditional fields automatically", { tag: "@mobile" }, async ({ page }) => {
+  await choose(page, "Add registry");
+  const reg = dialog(page, "Add container registry");
+  await expect(reg).toBeVisible();
+  // Zero <details> toggles anywhere in the container registry dialog.
+  await expect(reg.locator("details")).toHaveCount(0);
+
+  const preset = reg.getByLabel("Registry", { exact: true });
+  const customSection = reg.locator("[data-registry-custom-fields]");
+  const hosts = reg.locator("#registry-hosts");
+  const tokenEndpoint = reg.locator("#registry-token-endpoint");
+  const expiry = reg.locator("#registry-expiry");
+
+  // 1. Default Docker Hub state: custom fields hidden & disabled, expiry visible directly.
+  await expect(preset).toHaveValue("docker-hub");
+  await expect(preset).toBeFocused();
+  await expect(customSection).toBeHidden();
+  await expect(hosts).toBeDisabled();
+  await expect(tokenEndpoint).toBeDisabled();
+  await expect(hosts).not.toHaveAttribute("required", "");
+  await expect(reg.getByLabel("Docker Hub username", { exact: true })).toBeVisible();
+  await expect(reg.getByLabel("Access token", { exact: true })).toBeVisible();
+  await expect(reg).toContainText("Binds registry-1.docker.io and auth.docker.io automatically.");
+  await expect(expiry).toBeVisible();
+  await fits(page, reg);
+  await artifactScreenshot(page, "registry-dialog-docker-hub.png");
+
+  // 2. GHCR state: custom fields stay hidden & disabled, labels and hints adapt to GitHub.
+  await preset.selectOption("ghcr");
+  await expect(customSection).toBeHidden();
+  await expect(hosts).toBeDisabled();
+  await expect(tokenEndpoint).toBeDisabled();
+  await expect(reg.getByLabel("GitHub username", { exact: true })).toBeVisible();
+  await expect(reg.getByLabel("Personal access token", { exact: true })).toBeVisible();
+  await expect(reg).toContainText("Binds ghcr.io and its token endpoint automatically.");
+  await expect(reg).toContainText("Needs read:packages (and write:packages to push images).");
+  await fits(page, reg);
+  await artifactScreenshot(page, "registry-dialog-ghcr.png");
+
+  // 3. Custom private registry state: custom fields automatically appear, hosts required.
+  await preset.selectOption("custom");
+  await expect(customSection).toBeVisible();
+  await expect(hosts).toBeEnabled();
+  await expect(hosts).toHaveAttribute("required", "");
+  await expect(tokenEndpoint).toBeEnabled();
+  await expect(tokenEndpoint).not.toHaveAttribute("required", "");
+  await expect(reg.getByLabel("Username", { exact: true })).toBeVisible();
+  await expect(reg.getByLabel("Password or access token", { exact: true })).toBeVisible();
+  await expect(reg).toContainText("Enter your private registry hostname(s) and optional Bearer token endpoint.");
+  await fits(page, reg);
+  await artifactScreenshot(page, "registry-dialog-custom.png");
+
+  // 4. Switching back from Custom to Docker Hub disables hidden custom fields
+  // so stale custom values are never submitted or validated.
+  await hosts.fill("registry.example.com");
+  await tokenEndpoint.fill("https://auth.example.com/token");
+  await reg.locator("#registry-name").fill("my-docker-hub");
+  await reg.locator("#registry-username").fill("octocat");
+  await reg.locator("#registry-password").fill("synthetic-token-value");
+  await preset.selectOption("docker-hub");
+  await expect(customSection).toBeHidden();
+  await expect(hosts).toBeDisabled();
+  await expect(tokenEndpoint).toBeDisabled();
+  await expect(hosts).not.toHaveAttribute("required", "");
+  const submitted = await reg.locator("#add-registry-form").evaluate((form: HTMLFormElement) => ({
+    valid: form.checkValidity(),
+    keys: Array.from(new FormData(form).keys()),
+  }));
+  expect(submitted.valid).toBe(true);
+  expect(submitted.keys).not.toContain("registry_hosts");
+  expect(submitted.keys).not.toContain("token_endpoint");
+});
+
+test.describe("container registry dialog without JavaScript", () => {
+  test.use({ javaScriptEnabled: false });
+
+  test("keeps custom fields accessible and has zero toggles without JavaScript", async ({ page }) => {
+    const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+    test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+    await page.goto(`${origin}/reference/fixtures/settings-credentials.html`);
+    const reg = page.locator("#add-registry");
+    await expect(reg.locator("details")).toHaveCount(0);
+    await expect(reg.locator("[data-registry-custom-fields]")).not.toHaveAttribute("hidden", "");
+    await expect(reg.locator("#registry-hosts")).toBeEnabled();
+    await expect(reg.locator("#registry-hosts")).not.toHaveAttribute("required", "");
+    await expect(reg.locator("#registry-token-endpoint")).toBeEnabled();
+    await expect(reg.locator("#registry-expiry")).toHaveAttribute("type", "datetime-local");
+  });
+});

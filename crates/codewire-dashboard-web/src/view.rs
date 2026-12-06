@@ -696,10 +696,26 @@ pub(crate) struct CredentialSettingsView {
     /// The credential name a failed addition keeps for its reopened dialog.
     /// No secret field has a retained value; those always render empty.
     pub(crate) retained_name: String,
+    /// Non-secret fields kept when the Add container registry dialog reopens
+    /// after a validation or service rejection. The password/access token is
+    /// never stored here and always renders empty.
+    pub(crate) retained_registry: RetainedRegistryForm,
     /// The person's GitHub connection may have installations that have not yet
     /// granted what Codewire needs (#2712): the page asks for the notice after
     /// it has loaded, so GitHub never holds the page up (#5206).
     pub(crate) github_notice_deferred: bool,
+}
+
+/// Non-secret values retained across a rejected container registry submission.
+/// Deliberately omits the password/access token so write-only secret material
+/// can never enter a rendered page.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RetainedRegistryForm {
+    pub(crate) preset: String,
+    pub(crate) username: String,
+    pub(crate) registry_hosts: String,
+    pub(crate) token_endpoint: String,
+    pub(crate) expiration_utc: String,
 }
 
 /// One installation still short of the permissions Codewire needs: its login
@@ -715,6 +731,53 @@ impl CredentialSettingsView {
     pub(crate) fn retained_name_for(&self, dialog: &str) -> &str {
         if self.active_dialog == dialog {
             &self.retained_name
+        } else {
+            ""
+        }
+    }
+
+    /// Selected container registry preset for `#add-registry` (`docker-hub`,
+    /// `ghcr`, or `custom`), defaulting to `docker-hub`.
+    pub(crate) fn retained_registry_preset(&self) -> &str {
+        if self.active_dialog == "add-registry"
+            && matches!(
+                self.retained_registry.preset.as_str(),
+                "docker-hub" | "ghcr" | "custom"
+            )
+        {
+            &self.retained_registry.preset
+        } else {
+            "docker-hub"
+        }
+    }
+
+    pub(crate) fn retained_registry_username(&self) -> &str {
+        if self.active_dialog == "add-registry" {
+            &self.retained_registry.username
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_registry_hosts(&self) -> &str {
+        if self.active_dialog == "add-registry" {
+            &self.retained_registry.registry_hosts
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_registry_token_endpoint(&self) -> &str {
+        if self.active_dialog == "add-registry" {
+            &self.retained_registry.token_endpoint
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn retained_registry_expiration_utc(&self) -> &str {
+        if self.active_dialog == "add-registry" {
+            &self.retained_registry.expiration_utc
         } else {
             ""
         }
@@ -3491,6 +3554,7 @@ mod secret_debug_tests {
             message: String::new(),
             error: String::new(),
             retained_name: MARKER.into(),
+            retained_registry: RetainedRegistryForm::default(),
             github_notice_deferred: false,
         };
 

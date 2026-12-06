@@ -1416,6 +1416,138 @@ if (app) {
   });
 })();
 
+// Container registry credential form: automatically show/hide and
+// enable/disable custom registry fields and update contextual labels,
+// placeholders, and hints when switching presets.
+(() => {
+  "use strict";
+  const presets = {
+    "docker-hub": {
+      presetHelp: "Binds registry-1.docker.io and auth.docker.io automatically.",
+      namePlaceholder: "e.g. docker-hub-personal",
+      usernameLabel: "Docker Hub username",
+      usernamePlaceholder: "e.g. octocat",
+      passwordLabel: "Access token",
+      passwordPlaceholder: "dckr_pat_...",
+      passwordHelp: "Use a Docker Hub personal access token or account password.",
+    },
+    ghcr: {
+      presetHelp: "Binds ghcr.io and its token endpoint automatically.",
+      namePlaceholder: "e.g. ghcr-work",
+      usernameLabel: "GitHub username",
+      usernamePlaceholder: "e.g. octocat",
+      passwordLabel: "Personal access token",
+      passwordPlaceholder: "ghp_... or github_pat_...",
+      passwordHelp: "Needs read:packages (and write:packages to push images).",
+    },
+    custom: {
+      presetHelp: "Enter your private registry hostname(s) and optional Bearer token endpoint.",
+      namePlaceholder: "e.g. acme-registry",
+      usernameLabel: "Username",
+      usernamePlaceholder: "e.g. ci-bot",
+      passwordLabel: "Password or access token",
+      passwordPlaceholder: "Registry password or token",
+      passwordHelp: "Basic password or Bearer token for this registry.",
+    },
+  };
+  const hostsHelpCustom = "Comma-separated hostnames, no scheme or path.";
+  const initialized = new WeakSet();
+
+  const sync = (form) => {
+    const presetSelect = form.querySelector("[data-registry-preset]");
+    if (!(presetSelect instanceof HTMLSelectElement)) return;
+    const mode = Object.prototype.hasOwnProperty.call(presets, presetSelect.value)
+      ? presetSelect.value
+      : "docker-hub";
+    const copy = presets[mode];
+    const isCustom = mode === "custom";
+    form.dataset.registryMode = mode;
+
+    const customSection = form.querySelector("[data-registry-custom-fields]");
+    if (customSection instanceof HTMLElement) {
+      customSection.hidden = !isCustom;
+    }
+
+    const hosts = form.querySelector("[data-registry-hosts]");
+    if (hosts instanceof HTMLInputElement) {
+      hosts.disabled = !isCustom;
+      hosts.required = isCustom;
+    }
+    const hostsHelp = form.querySelector("[data-registry-hosts-help]");
+    if (hostsHelp instanceof HTMLElement) {
+      hostsHelp.textContent = hostsHelpCustom;
+    }
+
+    const tokenEndpoint = form.querySelector("[data-registry-token-endpoint]");
+    if (tokenEndpoint instanceof HTMLInputElement) {
+      tokenEndpoint.disabled = !isCustom;
+    }
+
+    const presetHelp = form.querySelector("[data-registry-preset-help]");
+    if (presetHelp instanceof HTMLElement) presetHelp.textContent = copy.presetHelp;
+
+    const nameInput = form.querySelector("[data-registry-name]");
+    if (nameInput instanceof HTMLInputElement) nameInput.placeholder = copy.namePlaceholder;
+
+    const usernameLabel = form.querySelector("[data-registry-username-label]");
+    if (usernameLabel instanceof HTMLElement) usernameLabel.textContent = copy.usernameLabel;
+
+    const usernameInput = form.querySelector("[data-registry-username]");
+    if (usernameInput instanceof HTMLInputElement) usernameInput.placeholder = copy.usernamePlaceholder;
+
+    const passwordLabel = form.querySelector("[data-registry-password-label]");
+    if (passwordLabel instanceof HTMLElement) passwordLabel.textContent = copy.passwordLabel;
+
+    const passwordInput = form.querySelector("[data-registry-password]");
+    if (passwordInput instanceof HTMLInputElement) passwordInput.placeholder = copy.passwordPlaceholder;
+
+    const passwordHelp = form.querySelector("[data-registry-password-help]");
+    if (passwordHelp instanceof HTMLElement) passwordHelp.textContent = copy.passwordHelp;
+  };
+
+  const resetDisabledCustomFields = (form) => {
+    form.querySelectorAll("[data-registry-hosts], [data-registry-token-endpoint]").forEach((field) => {
+      if (field instanceof HTMLInputElement && field.disabled) {
+        field.value = field.defaultValue;
+      }
+    });
+  };
+
+  const wire = (root) => {
+    root.querySelectorAll("form[data-registry-form]").forEach((form) => {
+      if (!(form instanceof HTMLFormElement) || initialized.has(form)) return;
+      initialized.add(form);
+      const presetSelect = form.querySelector("[data-registry-preset]");
+      if (presetSelect instanceof HTMLSelectElement) {
+        presetSelect.addEventListener("change", () => sync(form));
+      }
+      form.addEventListener("reset", () => queueMicrotask(() => sync(form)));
+      const dialog = form.closest("dialog[data-dialog]");
+      if (dialog instanceof HTMLDialogElement) {
+        dialog.addEventListener("codewire:dialog-open", () => sync(form));
+        dialog.addEventListener("codewire:discard-edits", () => {
+          queueMicrotask(() => {
+            form.querySelectorAll("[data-registry-hosts], [data-registry-token-endpoint]").forEach((field) => {
+              if (field instanceof HTMLInputElement) field.value = field.defaultValue;
+            });
+            sync(form);
+          });
+        });
+        dialog.addEventListener("close", () => {
+          resetDisabledCustomFields(form);
+          sync(form);
+        });
+      }
+      sync(form);
+    });
+  };
+
+  wire(document);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    if (event.target instanceof Element) wire(event.target);
+  });
+})();
+
 // Copy a command (data-copy-command, the text of its box's <code>) or an
 // agent prompt (data-copy-prompt, its data-copy-text). The button says it
 // worked with a check for a moment; where the Clipboard API is unavailable

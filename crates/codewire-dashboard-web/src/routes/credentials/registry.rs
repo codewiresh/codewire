@@ -3,15 +3,19 @@
 
 use axum::{Form, extract::State, http::HeaderMap, response::Response};
 use codewire_access::{
-    BoundHost, RegistryBinding, RegistryTokenEndpoint, ReservedHosts, StoredRegistryBinding,
-    registry_preset,
+    BindingError, BoundHost, RegistryBinding, RegistryBindingError, RegistryTokenEndpoint,
+    ReservedHosts, StoredRegistryBinding, registry_preset,
 };
 
 use super::{
-    CredentialQuery, addition_error, mutation_cookie, page_redirect, parse_expiration_utc,
-    reject_addition, valid_credential_name,
+    CredentialQuery, mutation_cookie, page_redirect, parse_expiration_utc, registry_addition_error,
+    reject_registry_addition, valid_credential_name,
 };
-use crate::{credentials_connect, state::AppState, view::CredentialRegistrySubmission};
+use crate::{
+    credentials_connect,
+    state::AppState,
+    view::{CredentialRegistrySubmission, RetainedRegistryForm},
+};
 
 pub(in crate::routes) async fn add_registry_action(
     State(state): State<AppState>,
@@ -26,22 +30,62 @@ pub(in crate::routes) async fn add_registry_action(
     };
     let name = form.name.trim();
     let username = form.username.trim();
+    let retained = retain_non_secret_fields(&form);
     let password = form.password.into_bytes();
-    let expiry = parse_expiration_utc(&form.expiration_utc);
-    let parsed = parse_registry_target(
+
+    if !valid_credential_name(name) {
+        return reject_registry_addition(
+            &state,
+            &headers,
+            &query,
+            dialog,
+            "registry-name-invalid",
+            name,
+            retained,
+        )
+        .await;
+    }
+    let target = match parse_registry_target(
         &form.preset,
         &form.registry_hosts,
         username,
         &form.token_endpoint,
-    );
-    if !valid_credential_name(name)
-        || RegistryBinding::validate_value(&password).is_err()
-        || expiry.is_err()
-        || parsed.is_err()
-    {
-        return reject_addition(&state, &headers, &query, dialog, "registry-invalid", name).await;
+    ) {
+        Ok(target) => target,
+        Err(error_code) => {
+            return reject_registry_addition(
+                &state, &headers, &query, dialog, error_code, name, retained,
+            )
+            .await;
+        }
+    };
+    if RegistryBinding::validate_value(&password).is_err() {
+        return reject_registry_addition(
+            &state,
+            &headers,
+            &query,
+            dialog,
+            "registry-password-invalid",
+            name,
+            retained,
+        )
+        .await;
     }
-    let target = parsed.expect("checked above");
+    let expiry = match parse_expiration_utc(&form.expiration_utc) {
+        Ok(expiry) => expiry,
+        Err(()) => {
+            return reject_registry_addition(
+                &state,
+                &headers,
+                &query,
+                dialog,
+                "registry-expiry-invalid",
+                name,
+                retained,
+            )
+            .await;
+        }
+    };
     match credentials_connect::add_registry(
         &state,
         cookie,
@@ -51,12 +95,49 @@ pub(in crate::routes) async fn add_registry_action(
         username.to_owned(),
         target.token_endpoint,
         password,
-        expiry.expect("checked above"),
+        expiry,
     )
     .await
     {
         Ok(()) => page_redirect("registry-added", false, &query, &headers),
-        Err(error) => addition_error(&state, &headers, &query, dialog, name, error.code).await,
+        Err(error) => {
+            registry_addition_error(&state, &headers, &query, dialog, name, retained, error.code)
+                .await
+        }
+    }
+}
+
+fn retain_bounded(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes && !trimmed.bytes().any(|byte| byte.is_ascii_control()) {
+        trimmed.to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn retain_non_secret_fields(form: &CredentialRegistrySubmission) -> RetainedRegistryForm {
+    let preset_key = form.preset.trim().to_ascii_lowercase();
+    let preset = match preset_key.as_str() {
+        "docker-hub" | "ghcr" | "custom" => preset_key,
+        "" => "custom".to_owned(),
+        _ => "docker-hub".to_owned(),
+    };
+    let is_custom = preset == "custom";
+    RetainedRegistryForm {
+        preset,
+        username: retain_bounded(&form.username, 256),
+        registry_hosts: if is_custom {
+            retain_bounded(&form.registry_hosts, 512)
+        } else {
+            String::new()
+        },
+        token_endpoint: if is_custom {
+            retain_bounded(&form.token_endpoint, 256)
+        } else {
+            String::new()
+        },
+        expiration_utc: retain_bounded(&form.expiration_utc, 32),
     }
 }
 
@@ -67,29 +148,57 @@ struct ParsedRegistryTarget {
     token_endpoint: Option<String>,
 }
 
+fn map_binding_error(error: &BindingError) -> &'static str {
+    match error {
+        BindingError::NoHosts => "registry-hosts-required",
+        BindingError::TooManyHosts => "registry-hosts-too-many",
+        BindingError::DuplicateHost(_) => "registry-host-duplicate",
+        BindingError::InvalidUsername | BindingError::BasicUserColon => "registry-username-invalid",
+        BindingError::InvalidValue => "registry-password-invalid",
+        BindingError::Wildcard(_)
+        | BindingError::IpAddress(_)
+        | BindingError::Port(_)
+        | BindingError::NotPublic(_)
+        | BindingError::InvalidHost(_)
+        | BindingError::ProviderHost(_)
+        | BindingError::DeploymentHost(_)
+        | BindingError::InvalidDeploymentName(_) => "registry-host-invalid",
+        BindingError::InvalidPreset => "registry-preset-invalid",
+        BindingError::RefusedHeader(_)
+        | BindingError::InvalidHeader(_)
+        | BindingError::TooManyHeaders
+        | BindingError::DuplicateHeader(_)
+        | BindingError::InvalidScheme
+        | BindingError::InvalidPrefix => "registry-invalid",
+    }
+}
+
+fn map_registry_binding_error(error: &RegistryBindingError) -> &'static str {
+    match error {
+        RegistryBindingError::Binding(binding) => map_binding_error(binding),
+        RegistryBindingError::InvalidTokenEndpoint => "registry-token-endpoint-invalid",
+        RegistryBindingError::TooManyTotalHosts => "registry-hosts-too-many",
+    }
+}
+
 fn parse_registry_target(
     preset_raw: &str,
     hosts_raw: &str,
     username: &str,
     token_endpoint_raw: &str,
-) -> Result<ParsedRegistryTarget, ()> {
+) -> Result<ParsedRegistryTarget, &'static str> {
     let reserved = ReservedHosts::default();
     let preset_key = preset_raw.trim().to_ascii_lowercase();
-    let custom_hosts: Vec<String> = hosts_raw
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    let token_endpoint = token_endpoint_raw.trim();
 
     match preset_key.as_str() {
         "docker-hub" | "ghcr" => {
-            if !custom_hosts.is_empty() || !token_endpoint.is_empty() {
-                return Err(());
-            }
-            let preset = registry_preset(&preset_key).ok_or(())?;
-            preset.binding(username).parse(&reserved).map_err(|_| ())?;
+            // Presets define their own registry hosts and token endpoint; any
+            // hidden or scriptless custom fields are ignored rather than rejected.
+            let preset = registry_preset(&preset_key).ok_or("registry-preset-invalid")?;
+            preset
+                .binding(username)
+                .parse(&reserved)
+                .map_err(|error| map_registry_binding_error(&error))?;
             Ok(ParsedRegistryTarget {
                 preset: Some(preset.name.to_owned()),
                 registry_hosts: Vec::new(),
@@ -97,24 +206,31 @@ fn parse_registry_target(
             })
         }
         "" | "custom" => {
+            let custom_hosts: Vec<String> = hosts_raw
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
             if custom_hosts.is_empty() {
-                return Err(());
+                return Err("registry-hosts-required");
             }
             let mut normalized = Vec::with_capacity(custom_hosts.len());
             for host in &custom_hosts {
                 normalized.push(
                     BoundHost::parse(host, &reserved)
-                        .map_err(|_| ())?
+                        .map_err(|error| map_binding_error(&error))?
                         .as_str()
                         .to_owned(),
                 );
             }
+            let token_endpoint = token_endpoint_raw.trim();
             let endpoint = if token_endpoint.is_empty() {
                 None
             } else {
                 Some(
                     RegistryTokenEndpoint::parse(token_endpoint, &reserved)
-                        .map_err(|_| ())?
+                        .map_err(|_| "registry-token-endpoint-invalid")?
                         .as_url(),
                 )
             };
@@ -124,14 +240,16 @@ fn parse_registry_target(
                 token_endpoint: endpoint.clone(),
                 preset: None,
             };
-            stored.parse(&reserved).map_err(|_| ())?;
+            stored
+                .parse(&reserved)
+                .map_err(|error| map_registry_binding_error(&error))?;
             Ok(ParsedRegistryTarget {
                 preset: None,
                 registry_hosts: normalized,
                 token_endpoint: endpoint,
             })
         }
-        _ => Err(()),
+        _ => Err("registry-preset-invalid"),
     }
 }
 
@@ -174,10 +292,64 @@ mod tests {
                 token_endpoint: Some("https://auth.example.com/token".to_owned()),
             }
         );
-        // Presets reject stray custom hosts; custom rejects loopback or empty hosts.
-        assert!(parse_registry_target("ghcr", "registry.example.com", "octocat", "").is_err());
-        assert!(parse_registry_target("custom", "", "octocat", "").is_err());
-        assert!(parse_registry_target("custom", "127.0.0.1", "octocat", "").is_err());
+        // Presets ignore stale/hidden custom hosts and token endpoints.
+        assert_eq!(
+            parse_registry_target(
+                "ghcr",
+                "registry.example.com",
+                "octocat",
+                "https://auth.example.com/token"
+            )
+            .unwrap(),
+            ParsedRegistryTarget {
+                preset: Some("ghcr".to_owned()),
+                registry_hosts: Vec::new(),
+                token_endpoint: None,
+            }
+        );
+        assert_eq!(
+            parse_registry_target("docker-hub", "127.0.0.1", "octocat", "not-a-url").unwrap(),
+            ParsedRegistryTarget {
+                preset: Some("docker-hub".to_owned()),
+                registry_hosts: Vec::new(),
+                token_endpoint: None,
+            }
+        );
+        // Specific actionable error codes for invalid inputs.
+        assert_eq!(
+            parse_registry_target("custom", "", "octocat", ""),
+            Err("registry-hosts-required")
+        );
+        assert_eq!(
+            parse_registry_target("custom", "127.0.0.1", "octocat", ""),
+            Err("registry-host-invalid")
+        );
+        assert_eq!(
+            parse_registry_target(
+                "custom",
+                "registry.example.com, registry.example.com",
+                "octocat",
+                ""
+            ),
+            Err("registry-host-duplicate")
+        );
+        assert_eq!(
+            parse_registry_target(
+                "custom",
+                "registry.example.com",
+                "octocat",
+                "http://insecure.example.com/token"
+            ),
+            Err("registry-token-endpoint-invalid")
+        );
+        assert_eq!(
+            parse_registry_target("docker-hub", "", "bad:user", ""),
+            Err("registry-username-invalid")
+        );
+        assert_eq!(
+            parse_registry_target("unknown-preset", "", "octocat", ""),
+            Err("registry-preset-invalid")
+        );
     }
 
     #[tokio::test]
@@ -225,6 +397,8 @@ mod tests {
                         let req = AddRegistryCredentialRequest::decode_from_slice(&body).unwrap();
                         assert_eq!(req.name, "ghcr-work");
                         assert_eq!(req.preset.as_deref(), Some("ghcr"));
+                        assert!(req.registry_hosts.is_empty());
+                        assert_eq!(req.token_endpoint, None);
                         assert_eq!(req.username, "octocat");
                         assert_eq!(req.password, SECRET_CANARY.as_bytes());
                         proto(
@@ -331,7 +505,9 @@ mod tests {
                 .any(|(path, _)| path.contains("AddRegistryCredential"))
         );
 
-        // 2. Valid GHCR preset submission succeeds and redirects with registry-added.
+        // 2. Valid GHCR preset submission succeeds even if stale custom fields
+        // were included (presets ignore hidden custom fields) and redirects with
+        // registry-added.
         let ok = client
             .post(&url)
             .headers(headers.clone())
@@ -340,6 +516,8 @@ mod tests {
                 ("preset", "ghcr"),
                 ("name", "ghcr-work"),
                 ("username", "octocat"),
+                ("registry_hosts", "stale.example.com"),
+                ("token_endpoint", "https://stale.example.com/token"),
                 ("password", SECRET_CANARY),
             ])
             .send()
@@ -354,16 +532,21 @@ mod tests {
             .unwrap();
         assert!(location.contains("message=registry-added"), "{location}");
 
-        // 3. Invalid custom host returns 422 in-place and NEVER echoes the submitted password.
+        // 3. Invalid custom host returns 422 in-place with specific error copy,
+        // retains all non-secret fields (preset, name, username, hosts,
+        // token_endpoint, expiration_utc), renders zero <details> toggles, and
+        // NEVER echoes the submitted password.
         let invalid = client
             .post(&url)
-            .headers(headers)
+            .headers(headers.clone())
             .form(&[
                 ("_csrf", csrf.as_str()),
                 ("preset", "custom"),
                 ("name", "bad-reg"),
                 ("registry_hosts", "127.0.0.1"),
-                ("username", "octocat"),
+                ("token_endpoint", "https://auth.example.com/token"),
+                ("username", "ci-bot"),
+                ("expiration_utc", "2099-05-01T12:00"),
                 ("password", SECRET_CANARY),
             ])
             .send()
@@ -371,11 +554,65 @@ mod tests {
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let html = invalid.text().await.unwrap();
+        assert!(
+            html.contains(
+                "Enter public registry hostnames without https://, paths, wildcards, ports, or IP addresses"
+            ),
+            "specific host validation error should be shown"
+        );
+        assert!(
+            html.contains(r#"data-registry-mode="custom""#),
+            "preset retained"
+        );
+        assert!(
+            html.contains(r#"<option value="custom" selected>"#),
+            "custom option selected"
+        );
         assert!(html.contains("bad-reg"), "name retained for correction");
+        assert!(html.contains("127.0.0.1"), "hosts retained for correction");
+        assert!(
+            html.contains("https://auth.example.com/token"),
+            "token endpoint retained for correction"
+        );
+        assert!(html.contains("ci-bot"), "username retained for correction");
+        assert!(
+            html.contains("2099-05-01T12:00"),
+            "expiration_utc retained for correction"
+        );
+        assert!(
+            !html.contains("Custom private registry settings"),
+            "no disclosure toggle in add-registry dialog"
+        );
         assert!(
             !html.contains(SECRET_CANARY),
             "password must never be echoed"
         );
+
+        // 4. Empty custom hosts returns specific hosts-required error and
+        // retains preset + non-secret fields.
+        let missing_hosts = client
+            .post(&url)
+            .headers(headers)
+            .form(&[
+                ("_csrf", csrf.as_str()),
+                ("preset", "custom"),
+                ("name", "acme-reg"),
+                ("registry_hosts", ""),
+                ("username", "ci-bot"),
+                ("password", SECRET_CANARY),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_hosts.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let missing_html = missing_hosts.text().await.unwrap();
+        assert!(
+            missing_html.contains("Enter at least one custom registry hostname"),
+            "specific missing-hosts error should be shown"
+        );
+        assert!(missing_html.contains("acme-reg"));
+        assert!(missing_html.contains("ci-bot"));
+        assert!(!missing_html.contains(SECRET_CANARY));
 
         dash_task.abort();
         api_task.abort();

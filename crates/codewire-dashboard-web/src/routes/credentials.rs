@@ -153,6 +153,8 @@ struct RejectedAddition<'a> {
     antigravity_sign_in: Option<antigravity_sign_in::CodeStep<'a>>,
     /// A profile edit's confirmation that it may deliver a sign-in (#6339).
     delivery: Option<crate::view::ProfileDeliveryView>,
+    /// Non-secret fields kept when the Add container registry dialog reopens.
+    retained_registry: Option<crate::view::RetainedRegistryForm>,
 }
 
 async fn render_page(
@@ -283,6 +285,10 @@ async fn render_page(
         message: profiles::message(message),
         error: approved_error(error).into(),
         retained_name: retained_name.into(),
+        retained_registry: rejected
+            .as_ref()
+            .and_then(|rejected| rejected.retained_registry.clone())
+            .unwrap_or_default(),
         github_notice_deferred: live && github_connected,
     };
     let mut response = with_csrf_cookie(
@@ -329,9 +335,71 @@ async fn reject_addition(
             sign_in: None,
             antigravity_sign_in: None,
             delivery: None,
+            retained_registry: None,
         }),
     )
     .await
+}
+
+/// Answer a rejected container registry addition in place, retaining its
+/// non-secret fields (preset, name, username, hosts, token endpoint, expiry)
+/// while never retaining the password or access token.
+async fn reject_registry_addition(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParameters,
+    dialog: &str,
+    error: &'static str,
+    name: &str,
+    retained_registry: crate::view::RetainedRegistryForm,
+) -> Response {
+    render_page(
+        state,
+        headers,
+        query,
+        Some(RejectedAddition {
+            dialog,
+            error,
+            name,
+            sign_in: None,
+            antigravity_sign_in: None,
+            delivery: None,
+            retained_registry: Some(retained_registry),
+        }),
+    )
+    .await
+}
+
+/// A registry addition the service answered with an error. Preserves non-secret
+/// form fields on definite rejections while redirecting on uncertain outcomes
+/// so a reload cannot resend a submission that may already have been saved.
+async fn registry_addition_error(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParameters,
+    dialog: &str,
+    name: &str,
+    retained_registry: crate::view::RetainedRegistryForm,
+    code: ErrorCode,
+) -> Response {
+    if code == ErrorCode::Unauthenticated {
+        return login_redirect(&page_path(query), headers);
+    }
+    match credential_error_code(code, false) {
+        error @ CREDENTIAL_UNCERTAIN => page_error_redirect(error, dialog, query, headers),
+        error => {
+            reject_registry_addition(
+                state,
+                headers,
+                query,
+                dialog,
+                error,
+                name,
+                retained_registry,
+            )
+            .await
+        }
+    }
 }
 
 /// An addition the service answered with an error. A definite rejection
@@ -1688,6 +1756,7 @@ mod tests {
             message: String::new(),
             error: error.into(),
             retained_name: retained_name.into(),
+            retained_registry: crate::view::RetainedRegistryForm::default(),
             github_notice_deferred: false,
         }
     }

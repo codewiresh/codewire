@@ -53,6 +53,34 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
         }
         "credential-invalid" => "The credential submission is invalid.",
         "registry-invalid" => "Check the registry preset or host, username, and password or token.",
+        "registry-preset-invalid" => {
+            "Choose Docker Hub, GitHub Container Registry, or Custom private registry."
+        }
+        "registry-name-invalid" => {
+            "Enter a credential name up to 256 characters with no control characters."
+        }
+        "registry-hosts-required" => {
+            "Enter at least one custom registry hostname, such as registry.example.com."
+        }
+        "registry-host-invalid" => {
+            "Enter public registry hostnames without https://, paths, wildcards, ports, or IP addresses (for example, registry.example.com)."
+        }
+        "registry-host-duplicate" => "Remove duplicate hostnames from Registry host(s).",
+        "registry-hosts-too-many" => {
+            "A registry credential can bind at most 16 hosts in total, including any separate token endpoint host."
+        }
+        "registry-token-endpoint-invalid" => {
+            "Token endpoint URL must be an exact https:// URL with a public host and path, such as https://auth.example.com/token."
+        }
+        "registry-username-invalid" => {
+            "Enter a username up to 64 characters using letters, numbers, or -._~ (no spaces or colons)."
+        }
+        "registry-password-invalid" => {
+            "Enter a password or access token using printable ASCII characters (up to 8 KiB)."
+        }
+        "registry-expiry-invalid" => {
+            "Enter an expiry date and time in the future (UTC), or leave it blank."
+        }
         "claude-token-invalid" => {
             "That doesn't look like a Claude token. Run claude setup-token and paste the whole token."
         }

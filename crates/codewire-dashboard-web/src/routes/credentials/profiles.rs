@@ -246,6 +246,7 @@ async fn ask(
         sign_in: None,
         antigravity_sign_in: None,
         delivery: Some(delivery),
+        retained_registry: None,
     };
     render_page(state, headers, query, Some(asked)).await
 }

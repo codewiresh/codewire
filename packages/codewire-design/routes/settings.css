@@ -91,6 +91,10 @@
 [data-dashboard-app] .cw-credential-dialog { width: min(var(--dialog-width), calc(100vw - var(--space-8))); }
 [data-dashboard-app] .cw-credential-dialog .cw-dialog-actions { flex-wrap: wrap; }
 [data-dashboard-app] .cw-credential-dialog .cw-dialog-actions .cw-button { white-space: normal; }
+[data-dashboard-app] .cw-registry-custom-fields { display: grid; gap: var(--space-5); }
+@media (scripting: enabled) {
+  [data-dashboard-app] .cw-registry-form:not([data-registry-mode="custom"]) [data-registry-custom-fields] { display: none; }
+}
 /* Two-factor dialogs: proof fields, the one-time QR code and setup key, and
    new recovery codes. */
 [data-dashboard-app] .cw-two-factor-dialog .cw-dialog-body { display: grid; gap: var(--space-3); }
