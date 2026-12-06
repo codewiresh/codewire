@@ -448,9 +448,19 @@ is refused with `snapshot_disk_too_small`, which gives the snapshot's size
 (`crates/codewire-orchestration/src/api/create.rs`), not configuration. The
 class's thin capacity must hold every pool member and live workspace at its
 size. A grown disk is expanded by the StorageClass's CSI driver, online when
-it can be and otherwise at the Pod replacement `cw resize` asks for; the DinD
-bootstrap then grows the Docker data image (`CODEWIRE_DOCKER_DATA_SIZE`, the
-disk less 2 GiB) online with `resize2fs` at the next Pod start.
+it can be and otherwise at the Pod replacement `cw resize` asks for; on
+`commodity`, the DinD bootstrap then grows the Docker data image
+(`CODEWIRE_DOCKER_DATA_SIZE`, the disk less 2 GiB) online with `resize2fs` at
+the next Pod start. On `standard`, orchestration sizes the VM's rootfs overlay
+disk (`CODEWIRE_VM_ROOT_DISK_MIB`) at `4,096 MiB` for disks below `24 GiB`
+(`8 GiB` minimum) and scales it monotonically at `352 MiB/GiB` from `24 GiB` up
+to a `32,768 MiB` cap (`17,120 MiB` at `60 GiB`, `32,768 MiB` at `120+ GiB`),
+splits the remaining usable volume (after ext4's 7% non-root reserve and
+`256 MiB` metadata margin) evenly between `CODEWIRE_VM_STATE_DISK_MIB`
+(`/workspace` + `/home/codewire`) and `CODEWIRE_VM_DOCKER_DISK_MIB` so the
+three sparse disks never overcommit the backing PVC, and `cw __pod-runtime`
+grows `root.raw`, `state.raw`, and `docker.raw` before cold boot on resize
+(#7118).
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|

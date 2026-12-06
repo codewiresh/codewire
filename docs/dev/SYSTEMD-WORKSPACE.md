@@ -410,10 +410,14 @@ the clean stop is best effort and the bound is the runtime's.
 
 **Docker.** A `standard` workspace's Docker is the guest's own `dockerd`,
 which runs outside the container on a Docker disk the runtime sizes from
-`CODEWIRE_VM_DOCKER_DISK_MIB`. orchestration sets it on every
-`standard` Pod, splitting the volume evenly with the state disk. A systemd
-workspace reaches that `dockerd` through the same socket a default workspace
-uses, and the image's `docker.service` is masked.
+`CODEWIRE_VM_DOCKER_DISK_MIB`. Orchestration reserves the scaled root overlay
+disk first (`CODEWIRE_VM_ROOT_DISK_MIB`: `4,096 MiB` below `24 GiB`, scaling
+monotonically at `352 MiB/GiB` from `24 GiB` up to a `32,768 MiB` cap, #7118)
+and splits the remaining usable volume room evenly between the state disk
+(`CODEWIRE_VM_STATE_DISK_MIB`) and the Docker disk so the three sparse disks
+never overcommit the backing PVC. A systemd workspace reaches that `dockerd`
+through the same socket a default workspace uses, and the image's
+`docker.service` is masked.
 
 ## What is loosened, and why it adds nothing
 

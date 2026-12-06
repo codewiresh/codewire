@@ -35,6 +35,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | observed 2026-12-06 (`cw v0.4.51`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and cold creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`, `#7147`); post-suspend `cw ssh` and external unauthenticated UDP probe not yet | observed 2026-12-06 (`cw v0.4.51`, `v0.4.59`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and async creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`); operator Service/NetworkPolicy read, post-suspend `cw ssh` and external unauthenticated UDP probe not yet |
+| `standard-root-disk` | not yet observed | not yet observed (orchestration half passed 2026-12-05 on `8061dce63a` stamping `CODEWIRE_VM_ROOT_DISK_MIB=17120` on 60 GiB; guest `df -m /` awaits signed `pod-runtime` pin `>= 82fd77bf53`, `#7118`) | not yet observed |
 
 ## Before the walk
 
@@ -683,3 +684,20 @@ Contract: [`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`](../dev/STANDARD-ARBITRAR
   4. Verify `cw resize` grows the PVC preserving the unbilled headroom, and `cw hibernate` + `cw start` restores against the sealed custom `image.raw`.
 - **Proof:** `runtimeClassName: standard` with zero image volumes, uid `1000` exec parity across glibc/musl/systemd images, zero re-pull on restart (`reusing sealed custom image disk`), and negative admission/SSRF refusals.
 - **Observed:** not yet observed (#6893, #6895).
+
+## `standard-root-disk`: the VM's rootfs overlay disk scales with requested Sandbox disk size
+
+Contract: `crates/codewire-orchestration-core/src/sandbox/template/standard.rs` (`root_disk_mib`), `crates/codewire-local-vmm/src/pod_runtime/settings.rs` (`CODEWIRE_VM_ROOT_DISK_MIB`), and [`docs/CONFIGURATION.md`](../CONFIGURATION.md) (#7118, #7125).
+
+- **Entry points:** `cw --cloud create --disk <GiB>` and `cw --cloud resize --disk <GiB>` on a `standard` deployment.
+- **States to exercise:**
+  - a `standard` sandbox at `>= 60 GiB` disk (such as `60 GiB` or default `120 GiB`): `CODEWIRE_VM_ROOT_DISK_MIB` is stamped at `17120` (`60 GiB`) or `32768` (`120 GiB`), and guest `df -m /` reports `>= 16,000 MiB` available;
+  - a minimum-size `standard` sandbox (`8 GiB`): validates and boots cleanly with `CODEWIRE_VM_ROOT_DISK_MIB=4096` and non-overlapping sparse budgets for `root.raw`, `state.raw`, and `docker.raw` (`root + state + docker <= usable_volume_mib`);
+  - a resize from a smaller disk (`< 24 GiB`, `4,096 MiB` root) to `60 GiB`: `cw __pod-runtime` grows `root.raw`, `state.raw`, and `docker.raw` before cold boot without shrinking any sparse disk or exceeding the PVC.
+- **Driving it:**
+  1. `cw --cloud create --name std-root-60 --isolation standard --disk 60`, then run `cw exec --in std-root-60 -- df -m /` and `cw exec --in std-root-60 -- lsblk`.
+  2. Operator reads the `std-root-60` Pod spec and confirms `CODEWIRE_VM_ROOT_DISK_MIB=17120` alongside `CODEWIRE_VM_STATE_DISK_MIB` and `CODEWIRE_VM_DOCKER_DISK_MIB` fitting inside the usable volume.
+  3. `cw --cloud create --name std-root-8 --isolation standard --disk 8`, then run `cw exec --in std-root-8 -- df -m / /workspace` and confirm clean boot with `CODEWIRE_VM_ROOT_DISK_MIB=4096`.
+  4. Remove both scratch sandboxes with `cw rm --yes`.
+- **Proof:** `df -m /` reports `>= 16,000 MiB` available on `std-root-60` (matching `vdc` ~`16.7G`), `std-root-8` boots cleanly with `4,096 MiB` root and non-overlapping sparse disk budgets, and both scratch sandboxes are deleted afterwards.
+- **Observed:** not yet observed end-to-end on Dev (#7118). Partial Dev check on 2026-12-05 (orchestration `8061dce63a`, pinned `pod-runtime` `sha256:1fbc96a8279f2ec6cc34c5a222c46bbd061b8813940ca9d64952e539ce4270db` built at `364623533c`, predating `#7125`): orchestration stamped `CODEWIRE_VM_ROOT_DISK_MIB=17120` onto a fresh `60 GiB` `standard` Pod, while inside the guest `df -m /` remained `3,920 MiB` available (`vdc = 4G`) until a signed `pod-runtime` image built at `>= 82fd77bf53` is pinned and re-walked on Dev.

@@ -54,7 +54,7 @@ flowchart LR
 
 ### Phase 2 — Workspace VM Boot (First Boot & Every Subsequent Start/Restore)
 
-- `pod-runtime` boots the normal `standard` workspace VM with `image.raw` attached read-only (`CWIMAGE1`), `root.raw` (4 GiB overlayfs upper), `state.raw`, and `docker.raw` (if enabled), passing a minimal `SetupImage::AttachFromDisk { build_id }` setup pack (containing `project.json` + `build_id`, **no** host-parsed `config.json`).
+- `pod-runtime` boots the normal `standard` workspace VM with `image.raw` attached read-only (`CWIMAGE1`), `root.raw` (overlayfs upper sized from `CODEWIRE_VM_ROOT_DISK_MIB`: 4,096 MiB below 24 GiB, scaling monotonically up to 32,768 MiB, #7118), `state.raw`, and `docker.raw` (if enabled), passing a minimal `SetupImage::AttachFromDisk { build_id }` setup pack (containing `project.json` + `build_id`, **no** host-parsed `config.json`).
 - Inside KVM, `guest-probe` mounts `/image` (`ro,noload,nosuid,nodev`), checks `/image/rootfs.complete` against `build_id`, reads `/image/config.json` inside the guest, derives `WorkspacePlan`, and boots the container.
 - Once `BindWorkspace` succeeds, orchestration patches `CODEWIRE_VM_STATE=existing`. Every later stop/start, resize, or hibernate restore finds the sealed `image.raw` on `/state/runtime/` and **skips Phase 1 entirely (~1.5 s cold boot)**, never re-pulling or drifting on mutable tags like `:latest`.
 
