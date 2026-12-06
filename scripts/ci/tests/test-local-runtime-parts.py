@@ -764,7 +764,7 @@ class SourcesTest(unittest.TestCase):
                 self.assertIn(pins["busybox"]["sha256"], script)
                 self.assertIn(pins["busybox"]["url"], script)
                 self.assertEqual(pins["busybox"]["url"], "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/"
-                                                         f"{arch}/busybox-static-1.37.0-r30.apk")
+                                                         f"{arch}/busybox-static-1.37.0-r31.apk")
                 self.assertEqual(pins["busybox"]["member"], "bin/busybox.static")
                 self.assertEqual(pins["runc"]["url"],
                                  f"https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.{runc}")
@@ -858,7 +858,7 @@ class SourcesTest(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(first)) as tar:
             members = tar.getmembers()
         self.assertEqual([member.name for member in members],
-                         [f"busybox-alpine-build-1.37.0-r30/{file}" for file in ("0001-a.patch", "APKBUILD",
+                         [f"busybox-alpine-build-1.37.0-r31/{file}" for file in ("0001-a.patch", "APKBUILD",
                                                                                  "busyboxconfig")])
         self.assertTrue(all(member.mode == 0o644 and member.mtime == 0 and member.uid == 0 for member in members))
 

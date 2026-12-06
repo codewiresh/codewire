@@ -45,10 +45,10 @@
   "initramfs_inputs": {
     "aarch64-unknown-linux-musl": {
       "busybox": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-static-1.37.0-r30.apk",
-        "sha256": "44c9abdfb970f398fa72c8382fe2d8808eea16beaf82daf6ac708b92f1b8659e",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/aarch64/busybox-static-1.37.0-r31.apk",
+        "sha256": "b947f70c16c0d8da399b353920749289aa4ecaa565aa40c87109d053d9320188",
         "member": "bin/busybox.static",
-        "member_sha256": "198f6f675a49ac734082e054b823d3e2e947180ca2f632852ae1c09e950fd676"
+        "member_sha256": "8fd942e4eb7271171409be6706ced768270bc8006676422e3f92614a3c191421"
       },
       "runc": {
         "url": "https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.arm64",
@@ -57,10 +57,10 @@
     },
     "x86_64-unknown-linux-musl": {
       "busybox": {
-        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r30.apk",
-        "sha256": "bb30365b954f531938a33de18173342185844828863121d7e821115d2f7f29c9",
+        "url": "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/busybox-static-1.37.0-r31.apk",
+        "sha256": "8f0e3a6bc31df93b2f6933ce0b33c880b818c2dff8eb06d3345d1c6e93f3ab59",
         "member": "bin/busybox.static",
-        "member_sha256": "82bbbabec12a985ae58810cfe975c3399264dc888aa592d8e460732bdd30a8dd"
+        "member_sha256": "861096954daffbc5ddf1014378eaed564f3a6b734d068f1bc92bbb9eb7ffbed9"
       },
       "runc": {
         "url": "https://github.com/opencontainers/runc/releases/download/v1.5.1/runc.amd64",
@@ -111,7 +111,7 @@
       "sha256": "3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4"
     },
     "busybox-alpine-build": {
-      "version": "1.37.0-r30",
+      "version": "1.37.0-r31",
       "license": "GPL-2.0-only",
       "note": "Alpine's patches and build configuration for the pinned busybox-static APK, as one tar",
       "aports": {
@@ -119,7 +119,7 @@
         "mirrors": [
           "https://raw.githubusercontent.com/alpinelinux/aports"
         ],
-        "commit": "1e823a60eb85606954b3a5af5f8e5bbd1ea680cf",
+        "commit": "8c52e01869b07e2731a88b5744d52829974d0fe9",
         "path": "main/busybox",
         "files": {
           "0001-awk-fix-handling-of-literal-backslashes-in-replaceme.patch": "522e48b25b320b854885419f3ee3a092bd58ad2ed111da87a57cafbc8420feae",
@@ -166,7 +166,7 @@
           "0033-lineedit-use-stdout-for-shell-history-builtin.patch": "61265873d32d0d0b12c429a736de6c949f0dbcd434e1ead1765bf3fd19cfc084",
           "0034-adduser-remove-preconfigured-GECOS-full-name-field.patch": "b1b62318d5b4550c2a4ae6cad74330bbb9159dacdd8f0617759311d9d977dbbf",
           "0035-cpio-map-F-to-file-long-option.patch": "6a65af49b8497220eb8ef502167d76bf12a30f7cf1a12eb620041e1efd0747b5",
-          "APKBUILD": "fb2323ac3121c6cd1122c42cabbd19ec28a29a1cf434a4c0759792c63a1c63a8",
+          "APKBUILD": "209db7555b9b8a1e96268bb386524705b46ef7bfa5a37a1e3ec0230fd93c1d3f",
           "acpid-poweroff.sh": "745a5f25dd586f7574f5867fdb3d9b0f7cda97224cadc7a178fc72e26b51b7e7",
           "acpid.initd": "e9a57d04084733e20b57c4f17e94e8d277ef42f2836f33d96be1250e9672b2a8",
           "acpid.logrotate": "d608a3b7715886b5735def0cc50a6359fd364fac2e0e0a459c588c04be471031",
@@ -183,7 +183,8 @@
           "dad.if-up": "2fd20d1bc67d9ee711990002b24f156635a73f56b8935b2f76592938817fa4e7",
           "default.script": "c7b39bba4d7f1ce05dbdeba7d2fd97b96a8c3c0c1ebc0259f641fb8e1c3827d2",
           "dnsd.initd": "4a2b86475c9a3e06729265093cfc71711575089472b68671fe59158999f829c3",
-          "httpd.initd": "834284a025ef92049ffb6b67264591de2da0e61b85226eb48bd2eead52dce860",
+          "httpd.confd": "7dfc9491d4ce0c25aa12785932bd83fc4ceba8c9ed58a5b0f0c4579e84c676ea",
+          "httpd.initd": "d29cd14891556fb491481f0e95721573b2ae30b3390b8076540b163c437a1b20",
           "inetd.initd": "bc35f55a9cb9930f5ffbde4cd93037b29a384b155a45a9bd1e1c7ea0a9139138",
           "klogd.confd": "f6cd63d6e5f384dcb01a4906c9a0b6c5923794380235dfe0d79b48a686b03c5d",
           "klogd.initd": "855bf399d4c689dcb8c67a1062e02f1f925297eb18e7ac6942219ab84330a547",
