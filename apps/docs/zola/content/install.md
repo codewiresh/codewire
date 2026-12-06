@@ -1,7 +1,7 @@
 ---
 title: Install and sign in
 description: Install cw on Linux, macOS, or Windows, set up local VMs or sign in, and uninstall.
-updated: 2026-12-05
+updated: 2026-12-06
 weight: 6
 aliases: ["/guides/update"]
 ---
@@ -70,6 +70,19 @@ Releases also generate WinGet (`Codewire.cw`) and Scoop (`cw.json`) manifests as
 cw completion --install          # zsh, bash or fish, from $SHELL
 eval "$(cw completion zsh)"      # or generate manually
 ```
+
+Tab completion asks `cw` dynamically as you press Tab, so it completes commands, flags and names:
+
+- **Environments** (`ENV` and `--in`, local and cloud, following `--local` and `--cloud`)
+- **Sessions** (`--session` on `attach`, `msg`, `logs`, `steer`, `interrupt` and session lifecycle commands)
+- **Credentials and credential profiles** (`cw credentials …`, `--profile`)
+- **Network policies** (`cw policy …`, `--policy`)
+- **Mesh networks and nodes** (`cw network …`)
+- **Presets** (`--preset`, `cw preset info`)
+- **Snapshots and VM checkpoints** (`cw snapshot …`, `cw checkpoint …`, `--snapshot`, `--checkpoint`)
+- **Organizations** (`--org`, `cw org …`)
+
+Completion offers names only (never secret values), never starts a stopped VM or prompts to sign in, and stays bounded so it never hangs your shell. Run `cw doctor` to verify completion is installed and matches your `cw` version.
 
 ## Sign in and set up
 

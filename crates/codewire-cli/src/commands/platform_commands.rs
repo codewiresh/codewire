@@ -1288,15 +1288,19 @@ pub(crate) fn doctor_completion_check() -> DoctorCheck {
     let Some(shell) = detect_completion_shell(shell_path.as_deref()) else {
         return doctor_check("completion", DoctorStatus::Warn, "unknown shell");
     };
-    let Some(path) = detect_installed_completion_path(shell) else {
-        return doctor_check(
-            "completion",
-            DoctorStatus::Warn,
-            format!("{} completion not installed", shell.name()),
-        );
-    };
-    let installed = fs::read_to_string(&path).unwrap_or_default();
-    crate::completion::file_check(shell, &path, &installed)
+    let installed: Vec<(PathBuf, String)> = completion_install_paths(shell)
+        .into_iter()
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let contents = fs::read_to_string(&path).unwrap_or_default();
+            (path, contents)
+        })
+        .collect();
+    let refs: Vec<(&Path, &str)> = installed
+        .iter()
+        .map(|(path, contents)| (path.as_path(), contents.as_str()))
+        .collect();
+    crate::completion::check_installed_files(shell, &refs)
 }
 
 pub(crate) fn doctor_platform_client(
@@ -1311,12 +1315,6 @@ pub(crate) fn doctor_platform_client(
     let config = config.with_user_agent(format!("codewire-cli/{CLI_VERSION}"))?;
     CodewireClient::with_http_token_provider(config, platform.token_provider()?, http)
         .map_err(Into::into)
-}
-
-pub(crate) fn detect_installed_completion_path(shell: CompletionShell) -> Option<PathBuf> {
-    completion_install_paths(shell)
-        .into_iter()
-        .find(|path| path.is_file())
 }
 
 pub(crate) fn completion_install_paths(shell: CompletionShell) -> Vec<PathBuf> {

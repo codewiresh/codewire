@@ -33,6 +33,11 @@ fn zsh_keeps_compdef_as_its_first_line() {
     let script = String::from_utf8(registration_script(CompletionShell::Zsh).unwrap()).unwrap();
     assert!(script.starts_with("#compdef cw\n"), "{script}");
     assert_eq!(written_by(&script), Some(CLI_VERSION));
+    assert!(
+        script.contains("function _clap_dynamic_completer_cw()")
+            && script.contains("if [[ \"${funcstack[1]:-}\" == \"_cw\" ]]; then"),
+        "autoloaded _cw must dispatch on the first Tab press:\n{script}"
+    );
 }
 
 #[test]
@@ -171,10 +176,24 @@ fn free_text_has_no_completer() {
 
 #[test]
 fn doctor_says_when_the_installed_completion_needs_a_reinstall() {
+    let missing = missing_file_check(CompletionShell::Zsh);
+    assert_eq!(missing.status, DoctorStatus::Warn);
+    assert!(
+        missing.detail.contains("not installed")
+            && missing.detail.contains("`cw completion --install`"),
+        "{}",
+        missing.detail
+    );
+
     let path = std::path::Path::new("/home/u/.zfunc/_cw");
     let current = String::from_utf8(registration_script(CompletionShell::Zsh).unwrap()).unwrap();
     let ok = file_check(CompletionShell::Zsh, path, &current);
     assert_eq!(ok.status, DoctorStatus::Ok, "{}", ok.detail);
+    assert!(
+        ok.detail.contains("installed") && ok.detail.contains("names"),
+        "{}",
+        ok.detail
+    );
 
     let older = current.replace(
         &format!("written by cw {CLI_VERSION}"),
@@ -197,6 +216,47 @@ fn doctor_says_when_the_installed_completion_needs_a_reinstall() {
             && static_script.detail.contains("`cw completion --install`"),
         "{}",
         static_script.detail
+    );
+
+    // When an unwritable system static script coexists with a user-installed
+    // dynamic file (`~/.zfunc/_cw`), doctor reports the user file instead of
+    // sticking on the old system static script.
+    let system_path = std::path::Path::new("/usr/local/share/zsh/site-functions/_cw");
+    let shadowed_ok = check_installed_files(
+        CompletionShell::Zsh,
+        &[(system_path, "#compdef cw\n_cw() {}\n"), (path, &current)],
+    );
+    assert_eq!(
+        shadowed_ok.status,
+        DoctorStatus::Ok,
+        "{}",
+        shadowed_ok.detail
+    );
+    assert!(
+        shadowed_ok.detail.contains(".zfunc/_cw"),
+        "{}",
+        shadowed_ok.detail
+    );
+
+    let shadowed_stale = check_installed_files(
+        CompletionShell::Zsh,
+        &[(system_path, "#compdef cw\n_cw() {}\n"), (path, &older)],
+    );
+    assert_eq!(shadowed_stale.status, DoctorStatus::Warn);
+    assert!(
+        shadowed_stale.detail.contains(".zfunc/_cw")
+            && shadowed_stale.detail.contains("written by cw 0.0.1"),
+        "{}",
+        shadowed_stale.detail
+    );
+
+    let empty = check_installed_files(CompletionShell::Zsh, &[]);
+    assert_eq!(empty.status, DoctorStatus::Warn);
+    assert!(
+        empty.detail.contains("not installed")
+            && empty.detail.contains("`cw completion --install`"),
+        "{}",
+        empty.detail
     );
 }
 

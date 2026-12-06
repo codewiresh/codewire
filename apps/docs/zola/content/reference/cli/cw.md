@@ -1,7 +1,7 @@
 ---
 title: cw itself
 description: version, install, upgrade, doctor, feedback, config and completion.
-updated: 2026-11-19
+updated: 2026-12-06
 weight: 8
 aliases: ["/cli/cw"]
 ---
@@ -231,8 +231,20 @@ cw completion --install
 ```
 
 Prints a completion script (zsh by default), or installs one for the shell in
-`$SHELL` (zsh, bash or fish). The shell asks `cw` as you press Tab, so `cw
-attach <Tab>` offers the names of your environments; it offers local ones
-from the VMs on this computer, and never starts anything or asks you to sign
-in. The script names the `cw` version that wrote it, and `cw doctor` says
-when to install it again.
+`$SHELL` (zsh, bash or fish). The shell asks `cw` dynamically as you press Tab
+to complete commands, flags and names:
+
+- environments (`ENV` and `--in`, local and cloud, following `--local` and `--cloud`)
+- sessions (`--session` for the environment on the line)
+- credentials and credential profiles (`cw credentials …`, `--profile`)
+- network policies (`cw policy …`, `--policy`)
+- mesh networks and nodes (`cw network …`)
+- presets (`--preset`, `cw preset info`)
+- snapshots and VM checkpoints (`cw snapshot …`, `cw checkpoint …`, `--snapshot`, `--checkpoint`)
+- organizations (`--org`, `cw org …`)
+
+Completion offers names only (never secret values), never starts a stopped VM or
+asks you to sign in, and stays bounded so it never hangs the shell. The
+installed script records the `cw` version that wrote it, and `cw doctor` reports
+whether completion is installed with names or needs `cw completion --install`
+again.

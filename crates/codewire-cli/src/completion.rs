@@ -167,6 +167,15 @@ pub(crate) fn registration_script(shell: CompletionShell) -> std::io::Result<Vec
         0
     };
     glue.splice(at..at, header);
+    if matches!(shell, CompletionShell::Zsh) {
+        // When zsh autoloads `_cw` from fpath via `#compdef cw`, the first Tab
+        // executes the file as `_cw` and only rebinds `compdef` for later Tabs;
+        // invoke the completer immediately so the first Tab works too, while
+        // keeping `eval "$(cw completion zsh)"` / `source` silent at startup.
+        glue.extend_from_slice(
+            b"\nif [[ \"${funcstack[1]:-}\" == \"_cw\" ]]; then\n    _clap_dynamic_completer_cw \"$@\"\nfi\n",
+        );
+    }
     Ok(glue)
 }
 
@@ -179,6 +188,44 @@ pub(crate) fn written_by(file: &str) -> Option<&str> {
     file.lines()
         .take(2)
         .find_map(|line| line.strip_prefix(HEADER_PREFIX))
+}
+
+/// Evaluates all existing completion candidate files for `shell`, preferring an
+/// up-to-date dynamic file over a stale dynamic file and a stale dynamic file
+/// over an older static script (for example, when a user-writable `~/.zfunc/_cw`
+/// overrides an unwritable system-wide static `_cw`).
+pub(crate) fn check_installed_files(
+    shell: CompletionShell,
+    files: &[(&Path, &str)],
+) -> DoctorCheck {
+    if let Some((path, contents)) = files
+        .iter()
+        .find(|(_, contents)| written_by(contents) == Some(CLI_VERSION))
+    {
+        return file_check(shell, path, contents);
+    }
+    if let Some((path, contents)) = files
+        .iter()
+        .find(|(_, contents)| written_by(contents).is_some())
+    {
+        return file_check(shell, path, contents);
+    }
+    match files.first() {
+        Some((path, contents)) => file_check(shell, path, contents),
+        None => missing_file_check(shell),
+    }
+}
+
+/// Reports completion status when no completion file is installed for `shell`.
+pub(crate) fn missing_file_check(shell: CompletionShell) -> DoctorCheck {
+    doctor_check(
+        "completion",
+        DoctorStatus::Warn,
+        format!(
+            "{} completion not installed; run `cw completion --install`",
+            shell.name()
+        ),
+    )
 }
 
 /// Older cw versions installed a static script that completes commands and
@@ -207,7 +254,11 @@ pub(crate) fn file_check(shell: CompletionShell, path: &Path, installed: &str) -
         Some(_) => doctor_check(
             "completion",
             DoctorStatus::Ok,
-            format!("{} at {}", shell.name(), path.display()),
+            format!(
+                "{} installed at {} (commands, flags and names)",
+                shell.name(),
+                path.display()
+            ),
         ),
     }
 }
