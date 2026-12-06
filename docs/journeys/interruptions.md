@@ -10,8 +10,9 @@ their own journeys. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-24. Observations stay in the journeys each row points to.
-None of the IDs this file owns is observed yet.
+Updated 2026-12-06. Observations stay in the journeys each row points to.
+Of the IDs this file owns, only `interrupt-release-keeps-pod` is partly
+observed on Dev; none of the others is observed yet.
 
 | Path | Survey rows | What the user sees today | Journey | Gap |
 | --- | --- | --- | --- | --- |
@@ -61,13 +62,51 @@ Issues: #6095, #6093, #6105.
   `cw shell --durable NAME` running a counter, and note the time. After
   the next delivery, run `cw --cloud info NAME`. Dev acceptance checks the
   standing projected continuity Sandbox
-  (`scripts/runtime/dev/ensure-continuity-sandbox.sh`, with `--org-secrets`)
-  before and after every delivery (#6095).
+  (`scripts/runtime/dev/ensure-continuity-sandbox.sh`, with `--org-secrets`,
+  and `scripts/runtime/dev/check-pod-continuity.sh` for before/after reads
+  and rehearsals) before and after every delivery (#6095).
 - **Proof:** `cw --cloud info` shows no unplanned restart after the noted
   time, and the counter kept counting through the delivery.
 - **Gotchas:** an orchestration rollout closes terminals with 1012 and
   reattaches them (`sandbox-rollout`); that is not a restart.
-- **Observed:** not yet observed.
+- **Observed:** partly, on Dev, 2026-12-06 (#6095):
+  - `promote-dev` run `98100` (deploy commit `55e8aa7434b09a4b3f58fadb9d96d150f496e371`,
+    exact source `3d628e000036d05729f25999321ce279757cf24e`, containing #7176
+    `93e1f40093`):
+    - job `738702` ("Read the continuity Sandbox before delivery") logged
+      `[dev-acceptance] pod-continuity before=observed` at `2026-12-06T07:33:24Z`;
+    - job `738703` ("Commit one complete dev release") checked out exact
+      source `3d628e000036d05729f25999321ce279757cf24e` and promoted
+      `55e8aa7434b09a4b3f58fadb9d96d150f496e371`;
+    - job `738704` ("Run exact-source Dev acceptance smokes") logged
+      `[dev-acceptance] pod-continuity held` at `2026-12-06T07:39:14Z` and
+      checked out exact source `3d628e000036d05729f25999321ce279757cf24e`.
+  - Read-only inspection of Dev's standing `acceptance-continuity` Sandbox
+    (`cw v0.4.51`, via `scripts/runtime/dev/with-dev-smoke-auth.sh`):
+    - `cw --cloud info acceptance-continuity --output json` reported
+      `state=running`, `idle_stop_seconds=0`, `ttl_seconds=null`,
+      `operation_generation=1`, `created_at=2026-11-24T04:56:37Z` (predating
+      #6965), and `source_selection.secrets={}` (organization secrets not yet
+      selected);
+    - `cw --cloud runtime info acceptance-continuity --output json` returned
+      a live Pod incarnation (`environmentGeneration=1`,
+      `bindingBoundAt=2026-12-03T12:27:54.322991Z`, non-empty `podUid`);
+    - `scripts/runtime/dev/check-pod-continuity.sh read acceptance-continuity`
+      failed closed with `{"unavailable":true}` because
+      `source_selection.secrets.organization` is not yet `true`.
+  - Automated contract and rehearsal checks on `93e1f40093`:
+    `scripts/runtime/tests/test-check-pod-continuity.sh` (end-to-end `held`
+    acceptance and `replaced` → `dev-pod-replaced` receipt refusal),
+    `scripts/ci/tests/test-verify-release-tag-receipt.sh`, and
+    `scripts/ci/tests/test-check-release-readiness.sh` (21 cases).
+  - **Not yet observed:** recreating Dev's standing `acceptance-continuity`
+    between deliveries with `scripts/runtime/dev/ensure-continuity-sandbox.sh`
+    so `--org-secrets` (`source_selection.secrets.organization == true`) is
+    live on Dev; a live Dev rehearsal with a deliberate bootstrap-input change
+    showing `promote-dev` failing with `pod-continuity replaced` and the
+    release receipt refusing with `dev-pod-replaced` (#6095); a
+    credential-profile Sandbox with a durable counter across a delivery; and
+    disconnecting the creator's GitHub connection while running (R9, #6093).
 
 ## `interrupt-daemon-restart`: an in-place daemon restart is recorded and shown
 
