@@ -110,7 +110,9 @@ impl Default for QuiesceConfig {
             pause_wait_timeout: Duration::from_secs(10),
             snapshot_pause_wait_timeout: Duration::from_secs(120),
             pause_poll_interval: Duration::from_millis(100),
-            wake_attempt_timeout: Duration::from_secs(5),
+            // Allow headroom when `pod-runtime` unlinks a multi-GiB snapshot
+            // checkpoint on LINSTOR during wake; normal wakes return immediately.
+            wake_attempt_timeout: Duration::from_secs(15),
             wake_max_attempts: 3,
             wake_retry_backoff: Duration::from_millis(150),
         }

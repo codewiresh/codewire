@@ -59,6 +59,8 @@ pub struct FakeRuntimeDriver {
     pub member_facts: Mutex<Option<MemberFacts>>,
     /// Each step of a capture's keep asked for, in order.
     pub snapshot_calls: Mutex<Vec<String>>,
+    /// Each `(stage, timeout)` passed to `wait_snapshot`, in order.
+    pub wait_snapshot_timeouts: Mutex<Vec<(CaptureStage, Duration)>>,
     /// What `volume` answers; unscripted, it fails.
     pub volume_identity: Mutex<Option<VolumeIdentity>>,
     /// When set, `snapshot_volume` fails with this message after recording the call.
@@ -836,12 +838,16 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         _placement: &Placement,
         snapshot_id: &str,
         stage: CaptureStage,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> anyhow::Result<String> {
         self.snapshot_calls
             .lock()
             .unwrap()
             .push(format!("wait {snapshot_id} {stage:?}"));
+        self.wait_snapshot_timeouts
+            .lock()
+            .unwrap()
+            .push((stage, timeout));
         if stage == CaptureStage::Raw {
             let gate = self.raw_wait_gate.lock().unwrap().take();
             if let Some((begun, release)) = gate {

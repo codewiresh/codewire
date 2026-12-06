@@ -1302,13 +1302,22 @@ async fn db_live_snapshot_checkpoint_requires_interception_and_host_captured_rec
             placement: &placement,
             class: "linstor-snap",
             snapshot_id: &seeded_ok.snapshot_id,
-            capture_timeout: Duration::from_secs(5),
+            capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
             quiesce_cfg: fast_quiesce_cfg(),
         },
     )
     .await
     .unwrap();
     assert_eq!(outcome, None);
+    let wait_timeouts = runtime_ok.wait_snapshot_timeouts.lock().unwrap().clone();
+    assert_eq!(wait_timeouts.len(), 1);
+    assert_eq!(wait_timeouts[0].0, CaptureStage::Raw);
+    assert!(
+        wait_timeouts[0].1 > EXTERNAL_MUTATION_TIMEOUT
+            && wait_timeouts[0].1 <= LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
+        "raw wait_snapshot timeout must not clamp to EXTERNAL_MUTATION_TIMEOUT: {:?}",
+        wait_timeouts[0].1
+    );
     assert_eq!(
         *runtime_ok.snapshot_calls.lock().unwrap(),
         vec![
@@ -1567,4 +1576,35 @@ async fn quiesce_source_disables_capture_memory_and_refuses_stale_snapshot_on_ba
             &"suspend sandboxes env-baseline-err capture_memory=false Accepted".to_owned()
         )
     );
+}
+
+#[test]
+fn raw_snapshot_wait_uses_remaining_capture_timeout_beyond_external_mutation_timeout() {
+    let after_vm_dump =
+        raw_snapshot_wait_timeout(LIVE_SNAPSHOT_CAPTURE_TIMEOUT, Duration::from_secs(37));
+    assert!(
+        after_vm_dump > EXTERNAL_MUTATION_TIMEOUT && after_vm_dump < LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
+        "expected remaining budget > {EXTERNAL_MUTATION_TIMEOUT:?}, got {after_vm_dump:?}"
+    );
+    assert_eq!(after_vm_dump, Duration::from_secs(143));
+    assert_eq!(
+        raw_snapshot_wait_timeout(LIVE_SNAPSHOT_CAPTURE_TIMEOUT, LIVE_SNAPSHOT_CAPTURE_TIMEOUT),
+        Duration::ZERO
+    );
+    assert_eq!(
+        raw_snapshot_wait_timeout(
+            LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
+            LIVE_SNAPSHOT_CAPTURE_TIMEOUT + Duration::from_secs(5),
+        ),
+        Duration::ZERO
+    );
+    // Worst-case pause wait still leaves more than EXTERNAL_MUTATION_TIMEOUT for CSI flush.
+    let quiesce_defaults = QuiesceConfig::default();
+    assert!(
+        raw_snapshot_wait_timeout(
+            LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
+            quiesce_defaults.snapshot_pause_wait_timeout,
+        ) > EXTERNAL_MUTATION_TIMEOUT
+    );
+    assert!(quiesce_defaults.wake_attempt_timeout >= Duration::from_secs(15));
 }

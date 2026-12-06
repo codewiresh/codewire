@@ -237,9 +237,9 @@ fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
 ///
 /// Returns a terminal failure code when the source can't be captured. The raw
 /// capture itself runs under [`LIVE_SNAPSHOT_CAPTURE_TIMEOUT`] because the row
-/// lock is held throughout (with CSI wait bounded by
-/// [`EXTERNAL_MUTATION_TIMEOUT`]); guaranteed resume runs outside that timeout
-/// so a slow CSI snapshot can never strand a paused VM.
+/// lock is held throughout, and the raw CSI `VolumeSnapshot` wait receives the
+/// remaining budget within that timeout; guaranteed resume runs outside that
+/// timeout so a slow CSI snapshot can never strand a paused VM.
 #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
 pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<Option<String>> {
     let runtime = ctx
@@ -400,6 +400,12 @@ struct RawCaptureOpts<'a> {
     quiesce_cfg: QuiesceConfig,
 }
 
+/// Remaining wait budget for raw CSI `VolumeSnapshot` readiness inside
+/// `capture_raw`'s outer `capture_timeout`.
+fn raw_snapshot_wait_timeout(capture_timeout: Duration, elapsed: Duration) -> Duration {
+    capture_timeout.saturating_sub(elapsed)
+}
+
 async fn capture_raw_locked(
     pool: &PgPool,
     runtime: &dyn RuntimeDriver,
@@ -409,6 +415,7 @@ async fn capture_raw_locked(
     resume_guard: &mut ResumeGuard,
     relay_notified: &mut bool,
 ) -> anyhow::Result<Option<String>> {
+    let capture_started = tokio::time::Instant::now();
     let mut tx = pool.begin().await?;
     if lock_capturing_for_update(&mut tx, opts.snapshot_id)
         .await?
@@ -493,14 +500,17 @@ async fn capture_raw_locked(
             opts.class,
         )
         .await?;
-    // The lock is held until the snapshot exists, so a start, stop,
-    // hibernate or destroy can't race the disk under it. Measured at ~1.2 s.
+    // The lock is held until the snapshot is ready, so a start, stop,
+    // hibernate or destroy can't race the disk under it. After a large dirty
+    // live `vm.snapshot` dump, CSI can take longer than
+    // `EXTERNAL_MUTATION_TIMEOUT` to flush and mark `readyToUse: true`, so pass
+    // the remaining `capture_timeout` budget rather than clamping to 30 s.
     runtime
         .wait_snapshot(
             opts.placement,
             opts.snapshot_id,
             CaptureStage::Raw,
-            opts.capture_timeout.min(EXTERNAL_MUTATION_TIMEOUT),
+            raw_snapshot_wait_timeout(opts.capture_timeout, capture_started.elapsed()),
         )
         .await?;
     let live_json = match create_outcome {
