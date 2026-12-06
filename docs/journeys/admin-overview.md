@@ -2,7 +2,7 @@
 
 This walk proves what a platform administrator reads on Admin → Overview
 (#5304), where the Sandboxes figure is the ones active now, never a lifetime
-count, and the month's cost is compute credit in euros (#5318), and on
+count, and the month's cost is compute credit in US dollars (#5318, #6659), and on
 Admin → Organizations (#6086), where each organization's Sandboxes are
 counted.
 The format is in [README.md](README.md).
@@ -46,10 +46,11 @@ Issue: #5318. Code: `monthly_usage` in
   few minutes, read each organization's Home ("This month") or `cw cost`, then
   open `/admin/`.
 - **Proof:**
-  - Monthly Cost is in euros, never dollars, and equals the sum of each
+  - Monthly Cost is in US dollars (`$`), never euros (`€`), and equals the sum of each
     organization's "This month". With one organization the two read the same.
   - CPU Hours and Memory GB-Hours are the month's running Sandboxes across
-    every organization, the sum of what `cw cost` prints for each.
+    every organization, the sum of what `cw cost` prints for each (paused and
+    hibernated stretches do not add vCPU or memory hours, #5529, #6647).
   - With no usage this month, all three read 0.
 - **Gotchas:**
   - Before #5318 the three cards summed a record that stopped being written

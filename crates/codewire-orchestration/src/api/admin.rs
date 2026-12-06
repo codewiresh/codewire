@@ -129,22 +129,27 @@ pub(crate) async fn monthly_usage(
     // billing's `month_usage_nano_eur`. A deleted organization's draw stays in
     // the ledger and counts.
     sqlx::query_as(
-            r#"WITH bounded AS (
-                   SELECT s.cpu_millicores, s.memory_mib,
-                          GREATEST(s.started_at, $1) AS bill_start,
-                          LEAST(COALESCE(s.ended_at, NOW()), $1 + interval '1 month') AS bill_end
-                   FROM sandbox_running_sessions s
-                   WHERE s.started_at < $1 + interval '1 month'
-                     AND COALESCE(s.ended_at, NOW()) > $1
-               )
-               SELECT
-                 COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * cpu_millicores / 1000.0), 0)::float8,
-                 COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * memory_mib / 1024.0), 0)::float8,
-                 (SELECT COALESCE(-SUM(amount_nano_eur), 0)::int8 FROM billing_credit_ledger
-                  WHERE entry_kind = 'usage' AND usage_ended_at >= $1)
-               FROM bounded
-               WHERE bill_end > bill_start"#,
-        )
+        r#"WITH bounded AS (
+               -- A paused or hibernated stretch keeps its disk and uses no vCPU
+               -- or memory (#5529, #6647), matching billing's `session_usage_sums`.
+               SELECT CASE WHEN s.rate_kind IN ('paused', 'hibernated') THEN 0 ELSE s.cpu_millicores END
+                          AS cpu_millicores,
+                      CASE WHEN s.rate_kind IN ('paused', 'hibernated') THEN 0 ELSE s.memory_mib END
+                          AS memory_mib,
+                      GREATEST(s.started_at, $1) AS bill_start,
+                      LEAST(COALESCE(s.ended_at, NOW()), $1 + interval '1 month') AS bill_end
+               FROM sandbox_running_sessions s
+               WHERE s.started_at < $1 + interval '1 month'
+                 AND COALESCE(s.ended_at, NOW()) > $1
+           )
+           SELECT
+             COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * cpu_millicores / 1000.0), 0)::float8,
+             COALESCE(SUM(EXTRACT(EPOCH FROM (bill_end - bill_start)) / 3600.0 * memory_mib / 1024.0), 0)::float8,
+             (SELECT COALESCE(-SUM(amount_nano_eur), 0)::int8 FROM billing_credit_ledger
+              WHERE entry_kind = 'usage' AND usage_ended_at >= $1)
+           FROM bounded
+           WHERE bill_end > bill_start"#,
+    )
         .bind(month_start)
         .fetch_one(pool)
         .await

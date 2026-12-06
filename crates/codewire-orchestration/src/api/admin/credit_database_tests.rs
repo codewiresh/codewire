@@ -322,12 +322,13 @@ async fn usage(pool: &PgPool, organization: &str, nano_eur: i64, ended_at: &str)
 }
 
 /// One 1 vCPU, 2 GiB session of a new Sandbox of `organization`, from
-/// `started_at` to `ended_at`.
+/// `started_at` to `ended_at`, with the given `rate_kind`.
 async fn session(
     pool: &PgPool,
     organization: &str,
     started_at: &str,
     ended_at: &str,
+    rate_kind: &str,
 ) -> Result<()> {
     let environment: String = sqlx::query_scalar(
         "INSERT INTO environments (id, org_id, created_by, type, preset_id, state, \
@@ -342,14 +343,15 @@ async fn session(
     sqlx::query(
         "INSERT INTO sandbox_running_sessions (environment_id, organization_id, runtime_uid, \
          runtime_name, runtime_namespace, cpu_millicores, memory_mib, disk_gib, started_at, \
-         last_observed_at, ended_at) \
+         last_observed_at, ended_at, rate_kind) \
          VALUES ($1, $2, gen_random_uuid()::text, 'sandbox', 'sandboxes', 1000, 2048, \
-         10, $3::timestamptz, $4::timestamptz, $4::timestamptz)",
+         10, $3::timestamptz, $4::timestamptz, $4::timestamptz, $5)",
     )
     .bind(environment)
     .bind(organization)
     .bind(started_at)
     .bind(ended_at)
+    .bind(rate_kind)
     .execute(pool)
     .await?;
     Ok(())
@@ -396,12 +398,51 @@ async fn db_the_month_figures_sum_every_organization_s_draw_and_sessions() -> Re
             ORGANIZATION,
             "2026-11-03T08:00:00Z",
             "2026-11-03T10:00:00Z",
+            "running",
         )
         .await?;
-        session(pool, OTHER, "2026-11-04T09:00:00Z", "2026-11-04T10:00:00Z").await?;
+        session(
+            pool,
+            OTHER,
+            "2026-11-04T09:00:00Z",
+            "2026-11-04T10:00:00Z",
+            "running",
+        )
+        .await?;
         // Only its hour inside the month counts.
-        session(pool, OTHER, "2026-10-31T23:00:00Z", "2026-11-01T01:00:00Z").await?;
-        session(pool, OTHER, "2026-10-30T00:00:00Z", "2026-10-30T05:00:00Z").await?;
+        session(
+            pool,
+            OTHER,
+            "2026-10-31T23:00:00Z",
+            "2026-11-01T01:00:00Z",
+            "running",
+        )
+        .await?;
+        session(
+            pool,
+            OTHER,
+            "2026-10-30T00:00:00Z",
+            "2026-10-30T05:00:00Z",
+            "running",
+        )
+        .await?;
+        // Paused and hibernated stretches keep disk and use no vCPU or memory (#5529, #6647).
+        session(
+            pool,
+            ORGANIZATION,
+            "2026-11-05T00:00:00Z",
+            "2026-11-05T02:00:00Z",
+            "paused",
+        )
+        .await?;
+        session(
+            pool,
+            OTHER,
+            "2026-11-06T00:00:00Z",
+            "2026-11-06T03:00:00Z",
+            "hibernated",
+        )
+        .await?;
 
         let (cpu_hours, memory_gb_hours, nano_eur) =
             monthly_usage(pool, month_start).await.map_err(app_error)?;
