@@ -51,13 +51,14 @@ chmod +x "$work/bin/supplychain"
 cat >"$work/bin/grype" <<'GRYPE'
 #!/usr/bin/env bash
 set -euo pipefail
-cfg="" vex="" mode="gate"
+cfg="" vex="" mode="gate" sbom_arg=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) cfg="$2"; shift 2 ;;
     --vex) vex="$2"; shift 2 ;;
     -o) mode="$2"; shift 2 ;;
-    --only-fixed|--fail-on|high|sbom:*)
+    sbom:*) sbom_arg="${1#sbom:}"; shift ;;
+    --only-fixed|--fail-on|high)
       [[ "$1" == "--fail-on" ]] && shift 2 || shift
       ;;
     *) shift ;;
@@ -67,6 +68,10 @@ done
 [[ "${GRYPE_DB_VALIDATE_BY_HASH_ON_START:-}" == "true" && "${GRYPE_DB_VALIDATE_AGE:-}" == "true" && "${GRYPE_DB_MAX_ALLOWED_BUILT_AGE:-}" == "120h" ]] || {
   echo "missing grype DB freshness env" >&2
   exit 15
+}
+[[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" && -n "${GRYPE_DB_CACHE_DIR:-}" ]] || {
+  echo "missing grype DB update-check/cache env" >&2
+  exit 17
 }
 [[ -z "${GRYPE_INJECTED_OVERRIDE:-}" ]] || { echo "caller GRYPE_* env leaked" >&2; exit 16; }
 
@@ -88,18 +93,40 @@ PY
 fi
 
 has_fixable="${STUB_HAS_FIXABLE:-1}"
+has_non_os="${STUB_HAS_NON_OS:-0}"
+sbom_has_non_os=0
+if [[ -n "$sbom_arg" && -f "$sbom_arg" ]]; then
+  if python3 - "$sbom_arg" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+for p in doc.get("packages", []):
+    if p.get("name") in ("linux-kernel", "golang.org/x/net"):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+  then
+    sbom_has_non_os=1
+  fi
+fi
+
 if [[ "$mode" == "json" ]]; then
-  python3 - "$has_fixable" "$suppressed" <<'PY'
+  python3 - "$has_fixable" "$suppressed" "$has_non_os" "$sbom_has_non_os" <<'PY'
 import json, sys
 has_fixable = sys.argv[1] == "1"
 suppressed = sys.argv[2] == "true"
+has_non_os = sys.argv[3] == "1" and sys.argv[4] == "1"
 fixable = {
     "vulnerability": {
         "id": "CVE-2025-15467",
         "severity": "Critical",
         "fix": {"state": "fixed", "versions": ["3.0.18-1~deb12u2"]},
     },
-    "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+    "artifact": {
+        "name": "openssl",
+        "type": "deb",
+        "version": "3.0.17-1~deb12u2",
+        "purl": "pkg:deb/debian/openssl@3.0.17-1~deb12u2?arch=amd64&distro=debian-12",
+    },
 }
 unfixed = {
     "vulnerability": {
@@ -107,7 +134,12 @@ unfixed = {
         "severity": "High",
         "fix": {"state": "not-fixed", "versions": []},
     },
-    "artifact": {"name": "openssl", "version": "3.0.17-1~deb12u2"},
+    "artifact": {
+        "name": "openssl",
+        "type": "deb",
+        "version": "3.0.17-1~deb12u2",
+        "purl": "pkg:deb/debian/openssl@3.0.17-1~deb12u2?arch=amd64&distro=debian-12",
+    },
 }
 matches = [unfixed]
 ignored = []
@@ -116,6 +148,32 @@ if has_fixable:
         ignored.append(fixable)
     else:
         matches.insert(0, fixable)
+if has_non_os:
+    matches.append({
+        "vulnerability": {
+            "id": "CVE-2026-98432",
+            "severity": "Critical",
+            "fix": {"state": "fixed", "versions": ["6.18.56"]},
+        },
+        "artifact": {
+            "name": "linux-kernel",
+            "type": "UnknownPackage",
+            "version": "6.18.48-codewire5",
+        },
+    })
+    matches.append({
+        "vulnerability": {
+            "id": "GO-2026-6612",
+            "severity": "Critical",
+            "fix": {"state": "fixed", "versions": ["0.60.0"]},
+        },
+        "artifact": {
+            "name": "golang.org/x/net",
+            "type": "go-module",
+            "version": "v0.55.0",
+            "purl": "pkg:golang/golang.org/x/net@v0.55.0",
+        },
+    })
 print(json.dumps({
     "descriptor": {"db": {"status": {"built": "2026-12-06T06:20:04Z"}}},
     "matches": matches,
@@ -125,12 +183,10 @@ PY
   exit 0
 fi
 
-# Gate mode (--only-fixed --fail-on high --vex ...) must also require update check.
-[[ "${GRYPE_DB_REQUIRE_UPDATE_CHECK:-}" == "true" && "${GRYPE_DB_AUTO_UPDATE:-}" == "true" ]] || {
-  echo "gate re-check missing update-check env" >&2
-  exit 17
-}
 if [[ "$has_fixable" == "1" && "$suppressed" != "true" ]]; then
+  exit 2
+fi
+if [[ "$has_non_os" == "1" && "$sbom_has_non_os" == "1" ]]; then
   exit 2
 fi
 exit 0
@@ -317,4 +373,73 @@ PATH="$work/bin-no-tools:/usr/bin:/bin" RUNNER_TEMP="$work/temp" \
 [[ "$(cat "$installer_log")" == "$work/temp/os-scan-tools" ]] ||
   fail "installer was not invoked with \$RUNNER_TEMP/os-scan-tools"
 
-echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High gate, unfixed listing, and OpenVEX expiry passed'
+# 9. Non-OS findings (bundled guest kernel binary + go-module) without any OS
+# fixable High/Critical: PASSES the OS-package gate via OS-only SBOM projection,
+# writes a verified pass receipt, and lists non-OS findings informationally in
+# JSON + GITHUB_STEP_SUMMARY.
+cat >"$work/mixed.spdx.json" <<'SBOM'
+{
+  "spdxVersion": "SPDX-2.3",
+  "SPDXID": "SPDXRef-DOCUMENT",
+  "packages": [
+    {
+      "name": "openssl",
+      "SPDXID": "SPDXRef-Package-deb-openssl",
+      "versionInfo": "3.0.18-1~deb12u2",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:deb/debian/openssl@3.0.18-1~deb12u2?arch=amd64&distro=debian-12"
+        }
+      ]
+    },
+    {
+      "name": "linux-kernel",
+      "SPDXID": "SPDXRef-Package-linux-kernel",
+      "versionInfo": "6.18.48-codewire5",
+      "externalRefs": []
+    },
+    {
+      "name": "golang.org/x/net",
+      "SPDXID": "SPDXRef-Package-go-net",
+      "versionInfo": "v0.55.0",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceType": "purl",
+          "referenceLocator": "pkg:golang/golang.org/x/net@v0.55.0"
+        }
+      ]
+    }
+  ]
+}
+SBOM
+mixed_summary="$work/mixed-summary.md"
+: >"$mixed_summary"
+STUB_SBOM_SOURCE="$work/mixed.spdx.json" STUB_HAS_FIXABLE=0 STUB_HAS_NON_OS=1 STUB_EXIT=3 \
+  GITHUB_STEP_SUMMARY="$mixed_summary" IMAGE_SCAN_TODAY=2026-12-06 \
+  scan pod-runtime "$digest" >"$work/mixed.out" 2>"$work/mixed.err" ||
+  fail "image with only non-OS findings failed the OS-package gate: $(<"$work/mixed.err")"
+[[ -f "$work/temp/os-scan-pod-runtime-pass.json" ]] ||
+  fail "pass receipt missing when only non-OS findings were present"
+python3 - "$work/temp/os-scan-pod-runtime-findings.json" <<'PY' || fail "non-OS informational findings mismatch"
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["fixable_high_or_critical"] == []
+pkgs = {row["package"] for row in data["non_os_informational"]}
+assert pkgs == {"linux-kernel", "golang.org/x/net"}, pkgs
+PY
+grep -Fq 'linux-kernel' "$mixed_summary" && grep -Fq 'golang.org/x/net' "$mixed_summary" ||
+  fail "non-OS findings were not summarized in GITHUB_STEP_SUMMARY"
+
+# 9b. Mixed SBOM that ALSO has a fixable OS-package High/Critical finding STILL FAILS.
+if STUB_SBOM_SOURCE="$work/mixed.spdx.json" STUB_HAS_FIXABLE=1 STUB_HAS_NON_OS=1 STUB_EXIT=3 \
+    IMAGE_SCAN_TODAY=2026-12-06 \
+    scan pod-runtime "$digest" >/dev/null 2>&1; then
+  fail "mixed SBOM with a fixable OS-package Critical finding unexpectedly passed"
+fi
+[[ ! -e "$work/temp/os-scan-pod-runtime-pass.json" ]] ||
+  fail "pass receipt remained after mixed-SBOM OS-package failure"
+
+echo '[test-scan-runtime-image-os] digest-only, pinned scanner, tool bootstrap, pass receipt, fixable-High OS gate, non-OS reporting, unfixed listing, and OpenVEX expiry passed'

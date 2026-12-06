@@ -2,20 +2,28 @@
 """OS-package image scan exceptions (OpenVEX) and findings report helper (#5402).
 
 Subcommands:
-  validate    Validate .supplychain/image-vulnerability-exceptions.json syntax
-              and field bounds (never fails on expired entries here; expiry is
-              enforced by repo_checks.py in PR/main CI and by stripping expired
-              entries in render-vex at scan time).
-  render-vex  Convert unexpired exceptions for one image family into an OpenVEX
-              v0.2.0 document scoped to matching package PURLs in the SPDX SBOM.
-              Expired entries are excluded so they fail the scan gate again.
+  validate            Validate .supplychain/image-vulnerability-exceptions.json
+                      syntax and field bounds (never fails on expired entries
+                      here; expiry is enforced by repo_checks.py in PR/main CI
+                      and by stripping expired entries in render-vex at scan
+                      time).
+  filter-os-sbom      Project a full SPDX SBOM down to OS packages (deb, apk,
+                      rpm, alpm, gentoo, and busybox) plus the container root
+                      so the blocking OS-package gate evaluates OS packages
+                      without failing on language dependencies or bundled guest
+                      VM kernel artifacts (#5402).
+  render-vex          Convert unexpired exceptions for one image family into an
+                      OpenVEX v0.2.0 document scoped to matching OS package
+                      PURLs in the SPDX SBOM. Expired entries are excluded so
+                      they fail the scan gate again.
   report              Parse Grype JSON output into a structured findings JSON
-                      file (fixable High/Critical, excepted, and unfixed), emit
-                      failure lines naming image/package/fixed version, and
-                      append a Markdown summary.
+                      file (fixable High/Critical OS packages, excepted OS
+                      packages, unfixed OS packages, and informational non-OS
+                      findings), emit failure lines naming image/package/fixed
+                      version, and append a Markdown summary.
   write-pass-receipt  Validate a passing findings report (zero fixable
-                      High/Critical, pinned scanner, fresh DB <= 120h) and
-                      write a pass receipt JSON for Cosign signing.
+                      High/Critical OS findings, pinned scanner, fresh DB
+                      <= 120h) and write a pass receipt JSON for Cosign signing.
   verify-pass-receipt Validate a pass receipt JSON against expected image,
                       family, scanner revision, and DB freshness (<= 120h).
   --self-test         Run deterministic offline self-tests.
@@ -76,6 +84,11 @@ SEVERITY_ORDER = {
     "Unknown": 5,
 }
 GATE_SEVERITIES = frozenset({"Critical", "High"})
+# OS package ecosystems gated by #5402. Language dependencies (go-module, npm,
+# python, rust-crate, etc.) and bundled non-OS guest kernel binaries without an
+# OS package manager PURL are reported as non_os_informational.
+OS_PURL_TYPES = frozenset({"deb", "apk", "rpm", "alpm", "gentoo"})
+OS_ARTIFACT_TYPES = frozenset({"deb", "apk", "rpm", "alpm", "portage"})
 MAX_DB_AGE_HOURS = 120
 MAX_DB_FUTURE_SKEW_MINUTES = 10
 SCANNER_REV_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -296,6 +309,110 @@ def purl_package_name(base_purl: str) -> str:
     return tail.split(":", 1)[-1] if ":" in tail and "/" not in base_purl else tail
 
 
+def purl_type(purl: str) -> str:
+    """Return the package type segment of a PURL (e.g. 'deb' from 'pkg:deb/...')."""
+    if not purl.startswith("pkg:"):
+        return ""
+    body = purl[4:]
+    return body.split("/", 1)[0].lower() if "/" in body else ""
+
+
+def is_os_purl(purl: str) -> bool:
+    """Return True if a PURL represents a container OS package."""
+    ptype = purl_type(purl)
+    if ptype in OS_PURL_TYPES:
+        return True
+    base = strip_purl_version(purl)
+    return base == "pkg:generic/busybox"
+
+
+def is_container_root_spdx_package(pkg: dict[str, Any]) -> bool:
+    """Return True if an SPDX package describes the container image itself."""
+    if pkg.get("primaryPackagePurpose") == "CONTAINER":
+        return True
+    spdx_id = str(pkg.get("SPDXID") or "")
+    if spdx_id.startswith("SPDXRef-DocumentRoot-"):
+        return True
+    for ref in pkg.get("externalRefs") or []:
+        if isinstance(ref, dict) and ref.get("referenceType") == "purl":
+            loc = ref.get("referenceLocator")
+            if isinstance(loc, str) and loc.startswith("pkg:oci/"):
+                return True
+    return False
+
+
+def is_os_spdx_package(pkg: dict[str, Any]) -> bool:
+    """Return True if an SPDX package carries an OS package PURL."""
+    for ref in pkg.get("externalRefs") or []:
+        if not isinstance(ref, dict) or ref.get("referenceType") != "purl":
+            continue
+        locator = ref.get("referenceLocator")
+        if isinstance(locator, str) and is_os_purl(locator):
+            return True
+    return False
+
+
+def filter_os_sbom(sbom: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+    """Project an SPDX SBOM down to container root + OS packages only.
+
+    Returns (filtered_sbom, os_package_count, non_os_package_count).
+    """
+    kept_packages: list[dict[str, Any]] = []
+    kept_ids: set[str] = set()
+    os_count = 0
+    non_os_count = 0
+
+    for pkg in sbom.get("packages") or []:
+        if not isinstance(pkg, dict):
+            continue
+        if is_container_root_spdx_package(pkg):
+            kept_packages.append(pkg)
+            if isinstance(pkg.get("SPDXID"), str):
+                kept_ids.add(pkg["SPDXID"])
+        elif is_os_spdx_package(pkg):
+            kept_packages.append(pkg)
+            os_count += 1
+            if isinstance(pkg.get("SPDXID"), str):
+                kept_ids.add(pkg["SPDXID"])
+        else:
+            non_os_count += 1
+
+    file_ids = {
+        str(f["SPDXID"])
+        for f in (sbom.get("files") or [])
+        if isinstance(f, dict) and isinstance(f.get("SPDXID"), str)
+    }
+    valid_ids = kept_ids | file_ids | {"SPDXRef-DOCUMENT", "NONE", "NOASSERTION"}
+
+    filtered = dict(sbom)
+    filtered["packages"] = kept_packages
+    if "relationships" in sbom and isinstance(sbom["relationships"], list):
+        filtered["relationships"] = [
+            rel
+            for rel in sbom["relationships"]
+            if isinstance(rel, dict)
+            and rel.get("spdxElementId") in valid_ids
+            and rel.get("relatedSpdxElement") in valid_ids
+        ]
+    return filtered, os_count, non_os_count
+
+
+def is_os_grype_artifact(artifact: dict[str, Any]) -> bool:
+    """Return True if a Grype match artifact is an OS package (fail-closed if untyped)."""
+    purl = str(artifact.get("purl") or "")
+    atype = str(artifact.get("type") or "")
+    if purl:
+        return is_os_purl(purl)
+    if atype:
+        if atype.lower() in OS_ARTIFACT_TYPES:
+            return True
+        if atype.lower() == "binary" and str(artifact.get("name") or "") == "busybox":
+            return True
+        return False
+    # Fail closed if neither type nor PURL is populated on the artifact.
+    return True
+
+
 def sbom_package_purls(sbom: dict[str, Any]) -> dict[str, list[str]]:
     """Map OS package names in an SPDX SBOM to sorted versionless PURLs."""
     mapping: dict[str, set[str]] = {}
@@ -307,7 +424,7 @@ def sbom_package_purls(sbom: dict[str, Any]) -> dict[str, list[str]]:
             if not isinstance(ref, dict) or ref.get("referenceType") != "purl":
                 continue
             locator = ref.get("referenceLocator")
-            if not isinstance(locator, str) or not locator.startswith("pkg:"):
+            if not isinstance(locator, str) or not is_os_purl(locator):
                 continue
             base = strip_purl_version(locator)
             names = {purl_package_name(base)}
@@ -374,9 +491,11 @@ def extract_finding(match: dict[str, Any]) -> dict[str, Any]:
         "vulnerability": str(vuln.get("id") or "unknown"),
         "severity": str(vuln.get("severity") or "Unknown"),
         "package": str(artifact.get("name") or "unknown"),
+        "package_type": str(artifact.get("type") or "unknown"),
         "installed_version": str(artifact.get("version") or "unknown"),
         "fix_state": str(fix.get("state") or "unknown"),
         "fixed_versions": versions,
+        "is_os_package": is_os_grype_artifact(artifact),
     }
 
 
@@ -402,15 +521,35 @@ def build_report(
     fixable_seen: set[tuple[str, str, str]] = set()
     unfixed_seen: set[tuple[str, str, str]] = set()
     excepted_seen: set[tuple[str, str, str]] = set()
+    non_os_seen: set[tuple[str, str, str, str]] = set()
 
     fixable_high_or_critical: list[dict[str, Any]] = []
     unfixed: list[dict[str, Any]] = []
     excepted: list[dict[str, Any]] = []
+    non_os_informational: list[dict[str, Any]] = []
 
     for match in grype_data.get("matches") or []:
         if not isinstance(match, dict):
             continue
         item = extract_finding(match)
+        if not item["is_os_package"]:
+            non_os_key = (
+                item["vulnerability"],
+                item["package_type"],
+                item["package"],
+                item["installed_version"],
+            )
+            if item["fix_state"] == "fixed" and item["severity"] in GATE_SEVERITIES and non_os_key not in non_os_seen:
+                non_os_seen.add(non_os_key)
+                non_os_informational.append({
+                    "vulnerability": item["vulnerability"],
+                    "severity": item["severity"],
+                    "package_type": item["package_type"],
+                    "package": item["package"],
+                    "installed_version": item["installed_version"],
+                    "fixed_versions": item["fixed_versions"],
+                })
+            continue
         dedupe_key = (item["vulnerability"], item["package"], item["installed_version"])
         if item["fix_state"] == "fixed":
             if item["severity"] in GATE_SEVERITIES and dedupe_key not in fixable_seen:
@@ -436,6 +575,8 @@ def build_report(
         if not isinstance(match, dict):
             continue
         item = extract_finding(match)
+        if not item["is_os_package"]:
+            continue
         dedupe_key = (item["vulnerability"], item["package"], item["installed_version"])
         if item["fix_state"] == "fixed" and item["severity"] in GATE_SEVERITIES and dedupe_key not in excepted_seen:
             excepted_seen.add(dedupe_key)
@@ -454,6 +595,7 @@ def build_report(
     fixable_high_or_critical.sort(key=sort_fn)
     excepted.sort(key=sort_fn)
     unfixed.sort(key=sort_fn)
+    non_os_informational.sort(key=sort_fn)
 
     return {
         "family": family,
@@ -463,6 +605,7 @@ def build_report(
         "fixable_high_or_critical": fixable_high_or_critical,
         "excepted": excepted,
         "unfixed": unfixed,
+        "non_os_informational": non_os_informational,
     }
 
 
@@ -472,6 +615,7 @@ def format_markdown_summary(report_data: dict[str, Any]) -> str:
     fixable = report_data["fixable_high_or_critical"]
     excepted = report_data["excepted"]
     unfixed = report_data["unfixed"]
+    non_os = report_data.get("non_os_informational") or []
     db_built = report_data.get("db_built") or "unknown"
 
     lines = [
@@ -479,13 +623,13 @@ def format_markdown_summary(report_data: dict[str, Any]) -> str:
         "",
         f"- Image: `{image}`",
         f"- Scanner: `{report_data['scanner_revision']}` (DB built: `{db_built}`)",
-        f"- Fixable High/Critical: **{len(fixable)}** | Excepted: **{len(excepted)}** | Unfixed (informational): **{len(unfixed)}**",
+        f"- Fixable High/Critical (OS): **{len(fixable)}** | Excepted: **{len(excepted)}** | Unfixed (OS, informational): **{len(unfixed)}** | Non-OS (informational): **{len(non_os)}**",
         "",
     ]
 
     if fixable:
         lines.extend([
-            "#### Fixable High / Critical findings (blocking)",
+            "#### Fixable High / Critical OS-package findings (blocking)",
             "",
             "| Severity | Vulnerability | Package | Installed | Fixed in |",
             "| --- | --- | --- | --- | --- |",
@@ -512,7 +656,7 @@ def format_markdown_summary(report_data: dict[str, Any]) -> str:
 
     if unfixed:
         lines.extend([
-            "#### Unfixed findings (informational, non-blocking)",
+            "#### Unfixed OS-package findings (informational, non-blocking)",
             "",
             "| Severity | Vulnerability | Package | Installed | State |",
             "| --- | --- | --- | --- | --- |",
@@ -520,6 +664,28 @@ def format_markdown_summary(report_data: dict[str, Any]) -> str:
         for row in unfixed:
             lines.append(
                 f"| {row['severity']} | {row['vulnerability']} | `{row['package']}` | `{row['installed_version']}` | `{row['fix_state']}` |"
+            )
+        lines.append("")
+
+    if non_os:
+        # Group non-OS findings by (package_type, package, installed_version) to
+        # keep GITHUB_STEP_SUMMARY readable even for large guest-kernel or
+        # developer-workspace tool inventories while full per-CVE rows remain in
+        # the uploaded JSON artifact.
+        grouped: dict[tuple[str, str, str], dict[str, int]] = {}
+        for row in non_os:
+            key = (row["package_type"], row["package"], row["installed_version"])
+            bucket = grouped.setdefault(key, {"Critical": 0, "High": 0})
+            bucket[row["severity"]] = bucket.get(row["severity"], 0) + 1
+        lines.extend([
+            "#### Non-OS fixable High / Critical findings (informational, out of OS-package gate scope)",
+            "",
+            "| Type | Package | Installed | Critical | High |",
+            "| --- | --- | --- | --- | --- |",
+        ])
+        for (ptype, pkg, ver), counts in sorted(grouped.items()):
+            lines.append(
+                f"| `{ptype}` | `{pkg}` | `{ver}` | {counts.get('Critical', 0)} | {counts.get('High', 0)} |"
             )
         lines.append("")
 
@@ -535,6 +701,22 @@ def cmd_validate(args: argparse.Namespace) -> int:
             print(f"[image-os-scan-policy] ERROR: {msg}", file=sys.stderr)
         return 1
     print(f"valid=true entries={len(entries)}")
+    return 0
+
+
+def cmd_filter_os_sbom(args: argparse.Namespace) -> int:
+    sbom = load_regular_json(Path(args.sbom), "SBOM")
+    if not isinstance(sbom, dict) or not str(sbom.get("spdxVersion", "")).startswith("SPDX-"):
+        print("[image-os-scan-policy] ERROR: SBOM is not an SPDX document", file=sys.stderr)
+        return 1
+    filtered, os_count, non_os_count = filter_os_sbom(sbom)
+    out_path = Path(args.output)
+    if out_path.is_symlink():
+        print(f"[image-os-scan-policy] ERROR: output path must not be a symlink: {out_path}", file=sys.stderr)
+        return 1
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(filtered, indent=2) + "\n", encoding="utf-8")
+    print(f"os_packages={os_count} non_os_packages={non_os_count}")
     return 0
 
 
@@ -617,7 +799,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         f"[scan-runtime-image-os] {args.family} ({args.image}): "
         f"fixable_high_or_critical={len(report_data['fixable_high_or_critical'])} "
         f"excepted={len(report_data['excepted'])} "
-        f"unfixed={len(report_data['unfixed'])}"
+        f"unfixed={len(report_data['unfixed'])} "
+        f"non_os_informational={len(report_data['non_os_informational'])}"
     )
 
     if args.summary:
@@ -708,6 +891,7 @@ def run_self_test() -> int:
             },
             {
                 "name": "zlib1g",
+                "SPDXID": "SPDXRef-Package-deb-zlib1g",
                 "versionInfo": "1:1.2.13.dfsg-1",
                 "externalRefs": [
                     {
@@ -717,8 +901,44 @@ def run_self_test() -> int:
                     }
                 ],
             },
+            {
+                "name": "linux-kernel",
+                "SPDXID": "SPDXRef-Package-linux-kernel",
+                "versionInfo": "6.18.48-codewire5",
+                "externalRefs": [],
+            },
+            {
+                "name": "golang.org/x/net",
+                "SPDXID": "SPDXRef-Package-go-net",
+                "versionInfo": "v0.55.0",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:golang/golang.org/x/net@v0.55.0",
+                    }
+                ],
+            },
+            {
+                "name": "busybox",
+                "SPDXID": "SPDXRef-Package-busybox",
+                "versionInfo": "1.36.1",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:generic/busybox@1.36.1",
+                    }
+                ],
+            },
         ],
     }
+
+    filtered_sbom, os_pkg_count, non_os_pkg_count = filter_os_sbom(sbom)
+    assert os_pkg_count == 3, f"expected 3 OS packages (openssl, zlib1g, busybox), got {os_pkg_count}"
+    assert non_os_pkg_count == 2, f"expected 2 non-OS packages (linux-kernel, golang.org/x/net), got {non_os_pkg_count}"
+    kept_names = {p["name"] for p in filtered_sbom["packages"]}
+    assert kept_names == {"openssl", "zlib1g", "busybox"}, kept_names
 
     entries_doc = {
         "schema_version": 1,
@@ -792,7 +1012,37 @@ def run_self_test() -> int:
                     "severity": "Medium",
                     "fix": {"state": "fixed", "versions": ["1.2.14"]},
                 },
-                "artifact": {"name": "zlib1g", "version": "1:1.2.13.dfsg-1"},
+                "artifact": {
+                    "name": "zlib1g",
+                    "type": "deb",
+                    "version": "1:1.2.13.dfsg-1",
+                    "purl": "pkg:deb/debian/zlib1g@1%3A1.2.13.dfsg-1?arch=amd64&distro=debian-12",
+                },
+            },
+            {
+                "vulnerability": {
+                    "id": "CVE-2026-98432",
+                    "severity": "Critical",
+                    "fix": {"state": "fixed", "versions": ["6.18.56"]},
+                },
+                "artifact": {
+                    "name": "linux-kernel",
+                    "type": "UnknownPackage",
+                    "version": "6.18.48-codewire5",
+                },
+            },
+            {
+                "vulnerability": {
+                    "id": "GO-2026-6612",
+                    "severity": "Critical",
+                    "fix": {"state": "fixed", "versions": ["0.60.0"]},
+                },
+                "artifact": {
+                    "name": "golang.org/x/net",
+                    "type": "go-module",
+                    "version": "v0.55.0",
+                    "purl": "pkg:golang/golang.org/x/net@v0.55.0",
+                },
             },
         ],
         "ignoredMatches": [
@@ -824,11 +1074,14 @@ def run_self_test() -> int:
     assert len(report["unfixed"]) == 1
     assert report["unfixed"][0]["vulnerability"] == "CVE-2026-107496"
     assert report["unfixed"][0]["fix_state"] == "not-fixed"
+    assert len(report["non_os_informational"]) == 2
+    assert {r["package"] for r in report["non_os_informational"]} == {"linux-kernel", "golang.org/x/net"}
 
     md = format_markdown_summary(report)
     assert "CVE-2025-99999" in md and "3.0.18-1~deb12u2" in md
     assert "CVE-2025-15467" in md and "2027-01-15" in md
     assert "CVE-2026-107496" in md and "not-fixed" in md
+    assert "linux-kernel" in md and "golang.org/x/net" in md
 
     with tempfile.TemporaryDirectory(prefix="image-os-scan-policy-test.") as tmp:
         tmp_path = Path(tmp)
@@ -931,6 +1184,11 @@ def main(argv: list[str] | None = None) -> int:
     validate_p.add_argument("--today")
     validate_p.add_argument("--fail-on-expired", action="store_true")
     validate_p.set_defaults(func=cmd_validate)
+
+    filter_p = subparsers.add_parser("filter-os-sbom")
+    filter_p.add_argument("--sbom", required=True)
+    filter_p.add_argument("--output", required=True)
+    filter_p.set_defaults(func=cmd_filter_os_sbom)
 
     vex_p = subparsers.add_parser("render-vex")
     vex_p.add_argument("--image", required=True)

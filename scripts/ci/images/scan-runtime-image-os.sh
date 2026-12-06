@@ -77,18 +77,27 @@ export GRYPE_DB_REQUIRE_UPDATE_CHECK=true GRYPE_DB_AUTO_UPDATE=true GRYPE_DB_MAX
 scan_rc=0
 supplychain image -only-fixed -fail-on high -sbom "$sbom_path" "$image" || scan_rc=$?
 
-# Render active (unexpired) OpenVEX exceptions for this image family, record
-# both fixable High/Critical and unfixed findings in JSON + step summary, and
-# re-evaluate the fixable-High gate with active unexpired exceptions when any
-# apply. Expired exceptions are stripped before OpenVEX rendering so they fail
-# the gate again. Fail closed if supplychain exited 0 without producing a
+# Render active (unexpired) OpenVEX exceptions for this image family, project
+# the SPDX SBOM to OS packages for the blocking OS-package gate (per #5402,
+# language dependencies and bundled guest VM kernel artifacts are reported
+# informationally rather than failing the OS-package gate), record structured
+# findings in JSON + step summary, and re-evaluate the fixable-High gate on OS
+# packages with active unexpired exceptions when any exceptions or non-OS
+# packages are present. Fail closed if supplychain exited 0 without producing a
 # validated SPDX SBOM or if Grype JSON reporting failed.
 report_written=false
 if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
+  os_sbom_path="$work/os-only.spdx.json"
+  filter_meta="$(python3 -I -B "$POLICY_HELPER" filter-os-sbom \
+    --sbom "$sbom_path" \
+    --output "$os_sbom_path")" || fail "could not project OS packages from SPDX SBOM"
+  non_os_packages="$(sed -nE 's/^os_packages=[0-9]+ non_os_packages=([0-9]+).*/\1/p' <<<"$filter_meta")"
+  [[ -n "$non_os_packages" ]] || fail "unexpected filter-os-sbom output: $filter_meta"
+
   vex_path="$work/exceptions.openvex.json"
   vex_meta="$(python3 -I -B "$POLICY_HELPER" render-vex \
     --image "$name" \
-    --sbom "$sbom_path" \
+    --sbom "$os_sbom_path" \
     --exceptions "$EXCEPTIONS_FILE" \
     --output "$vex_path" \
     "${today_args[@]}")" || fail "could not render OpenVEX exceptions"
@@ -101,22 +110,30 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   fi
 
   # Strip any caller-provided GRYPE_* variables so only this script's isolated
-  # empty config and database freshness rules apply.
+  # empty config and database freshness rules apply. Keep a job-scoped Grype DB
+  # cache under RUNNER_TEMP because supplychain does not populate ~/.cache/grype.
   unset_grype=()
   while IFS='=' read -r env_key _; do
     [[ "$env_key" == GRYPE_* ]] && unset_grype+=(-u "$env_key")
   done < <(env)
 
-  # Collect the complete findings breakdown (fixable High/Critical, excepted,
-  # and unfixed) from the exact SBOM with an isolated empty Grype config.
+  grype_db_cache="$runner_temp/os-scan-grype-db"
+  mkdir -p "$grype_db_cache"
+
+  # Collect the complete findings breakdown (OS fixable High/Critical, excepted,
+  # unfixed, and informational non-OS findings) from the exact SBOM with an
+  # isolated empty Grype config and fresh hash-verified vulnerability DB.
   grype_json="$work/grype.json"
+  grype_err="$work/grype-report.err"
   if env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
-      GRYPE_DB_AUTO_UPDATE=false \
+      GRYPE_DB_CACHE_DIR="$grype_db_cache" \
+      GRYPE_DB_AUTO_UPDATE=true \
+      GRYPE_DB_REQUIRE_UPDATE_CHECK=true \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
-      grype --config "$work/grype.yaml" "sbom:$sbom_path" "${grype_vex_args[@]}" -o json >"$grype_json" 2>/dev/null; then
+      grype --config "$work/grype.yaml" "sbom:$sbom_path" "${grype_vex_args[@]}" -o json >"$grype_json" 2>"$grype_err"; then
     summary_args=()
     if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
       summary_args=(--summary "$GITHUB_STEP_SUMMARY")
@@ -131,23 +148,27 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
       "${summary_args[@]}" \
       "${today_args[@]}" || fail "could not format OS-package scan findings report"
     report_written=true
+  else
+    printf '[scan-runtime-image-os] ERROR: grype JSON report failed for %s\n' "$name" >&2
+    cat "$grype_err" >&2 || true
   fi
 
-  # Re-evaluate the fixable-High/Critical gate with active unexpired OpenVEX
-  # statements when any exist for this image, preserving the full database
-  # freshness and update-check requirements so an operational DB failure can
-  # never be masked by an exception.
-  if [[ "$scan_rc" -ne 0 && "$statements" -gt 0 && -f "$vex_path" ]]; then
-    vex_rc=0
+  # Re-evaluate the fixable-High/Critical OS-package gate against the
+  # OS-package-only SBOM (with active unexpired OpenVEX statements when any
+  # apply), preserving full database freshness and update-check requirements so
+  # an operational DB failure can never be masked.
+  if [[ "$scan_rc" -ne 0 && ( "$statements" -gt 0 || "$non_os_packages" -gt 0 ) ]]; then
+    os_gate_rc=0
     env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
+      GRYPE_DB_CACHE_DIR="$grype_db_cache" \
       GRYPE_DB_AUTO_UPDATE=true \
       GRYPE_DB_REQUIRE_UPDATE_CHECK=true \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
-      grype --config "$work/grype.yaml" "sbom:$sbom_path" --only-fixed --fail-on high --vex "$vex_path" >/dev/null || vex_rc=$?
-    scan_rc="$vex_rc"
+      grype --config "$work/grype.yaml" "sbom:$os_sbom_path" --only-fixed --fail-on high "${grype_vex_args[@]}" >/dev/null || os_gate_rc=$?
+    scan_rc="$os_gate_rc"
   fi
 fi
 

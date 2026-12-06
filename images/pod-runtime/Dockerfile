@@ -3,7 +3,7 @@
 # scripts/ci/images/pod-runtime-context.py: a cw and the local VM runtime of
 # the same source, each checked against its digest. Admission pins this
 # image by digest, its entrypoint and its user; the Pod sets no command.
-FROM ubuntu:noble@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
+FROM ubuntu:noble@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 COPY --chown=0:0 cw /usr/local/bin/cw
 # The runtime keeps the modes the context gives it (0700 directories, 0500

@@ -163,7 +163,7 @@ fi
 readonly rust_channel
 readonly rust_build_digest='75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94'
 readonly rust_build_image="rust:${rust_channel}-bookworm@sha256:${rust_build_digest}"
-readonly debian_runtime_image='debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc'
+readonly debian_runtime_image='debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e'
 if [[ "$probe_images" == true ]]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo 'runtime image audit: --probe-images requires Docker' >&2
@@ -178,7 +178,7 @@ if [[ "$probe_images" == true ]]; then
   echo "runtime image audit: $dind_image and $debian_runtime_image provide every tool their containers run"
   exit 0
 fi
-readonly dashboard_runtime='gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f'
+readonly dashboard_runtime='gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea'
 readonly dashboard_dockerfile='apps/dashboard/Dockerfile'
 readonly rust_base_dockerfile='deployments/docker/rust-base.Dockerfile'
 readonly -a runtime_dockerfiles=(
