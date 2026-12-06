@@ -54,7 +54,7 @@ separately.
 | `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
 | `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736); joined front-door 120 s idle end and fresh-stream recovery observed 2026-12-01, Dev source `609828ede5` (#4963) | no command yet |
-| `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), and 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed) | not yet observed |
+| `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), and 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
 `policy-select` (select at create and update, and a live edit across two VMs).
@@ -2824,7 +2824,8 @@ Issue: #4000.
     network policy doesn't allow Codewire's API and prints a `→` next step
     naming the server host, without a bare connection error or timeout.
     Under a policy made from `locked` that allows the server host, the same
-    `cw` command succeeds (#5565; not yet observed);
+    `cw` command succeeds (#5565; observed on Dev 2026-12-06, below; SSH and
+    Mesh from outside not walked in that run);
   - a Sandbox whose lockdown is not applied when it starts reads
     `FAILED_CLOSED` with `failure_code` `lockdown_not_applied`, in the API
     and in `cw info`: at once when it is bound at admission, and once the
@@ -3004,3 +3005,54 @@ Issue: #4000.
     - **Not yet observed:** the same on a broker-mode standard Pod, and a
       guest present but answering nothing, which a Sandbox can't produce:
       it has no network-admin capability, even through sudo.
+  - on Dev, 2026-12-06, Dev source `0b06869b4d` (`cw-egress` ON, promoted via
+    codewire/deploy `b70785d8`), with `cw` built at `434fbf03fb` on the host
+    and in-sandbox `cw v0.0.0-main.364623533c94`, via
+    `scripts/runtime/dev/with-dev-personal-walk.sh` (member role) and
+    `scripts/runtime/dev/with-dev-smoke-auth.sh` (org owner role), for #5565:
+    - **Locked Sandbox & enforcement:** `cw --cloud create --no-file --name
+      w5565-20261206090526 --policy locked --ttl 30m` created Sandbox
+      `4d7c8358-c495-4be2-801f-a7be7b6414b5` in 419 ms; within 1 s
+      `cw --cloud info` read `NetworkPolicy: locked · enforced` and
+      `Egress: enforced` (`/etc/resolv.conf` had `nameserver 192.0.2.1`,
+      `CODEWIRE_SANDBOX_SERVER_URL=https://codewire-dev.sh`). An earlier
+      personal-walk Sandbox `w5565-20261206090136`
+      (`175fa2f2-014d-4167-85dc-049440bcdadd`) showed the same `locked`
+      refusal behavior and confirmed a plain org member is refused
+      `cw --cloud policy create`.
+    - **Inside `locked` Sandbox:** `cw ls` (`rc=1`, 8 ms) and
+      `cw --cloud ls` (`rc=1`, 8 ms) failed immediately without timing out,
+      printing `! Cloud environments could not be listed: this sandbox's
+      network policy doesn't allow Codewire's API, so cw can't reach it from
+      inside` and `→ allow codewire-dev.sh in a policy, or run cw from your
+      own machine`. Single-RPC commands `cw whoami` (`rc=1`, 7 ms),
+      `cw --cloud policy ls` (`rc=1`, 7 ms) and unauthenticated `cw login`
+      (`rc=1`, 8 ms) printed `✗ This sandbox's network policy doesn't allow
+      Codewire's API, so cw can't reach it from inside` with the same `→`
+      next step. Direct `curl` to `https://codewire-dev.sh/` (6 ms) and
+      `https://walk5565-probe.cwpreview.sh/` (47 ms) failed immediately with
+      `rc=6` (`Could not resolve host`).
+    - **Refusal log:** `cw --cloud policy log w5565-20261206090526` (text
+      and `--output json`) counted `codewire-dev.sh` (`dns`,
+      `name_not_allowed`, `locked`, count 12) and
+      `walk5565-probe.cwpreview.sh` (`dns`, `name_not_allowed`, `locked`,
+      count 2) and printed `-> cw --cloud policy create NAME --from locked
+      --allow codewire-dev.sh`; `cw --cloud info` showed `Refused: 14
+      requests in the last 7 days`.
+    - **Daemon paths (outside -> in):** `cw --cloud exec` and
+      `cw --cloud shell` (PTY) succeeded both while `locked` and after
+      switching policies. (SSH and Mesh from outside were not walked in this
+      run.)
+    - **Custom policy allowing `codewire-dev.sh`:** created policy
+      `w5565-allow-dev-20261206090526`
+      (`122b220d-86c3-459d-bb51-e927c52016d2`, rev 1) with `cw --cloud
+      policy create ... --from locked --allow codewire-dev.sh` and applied
+      it via `cw --cloud update w5565-20261206090526 --policy
+      w5565-allow-dev-20261206090526`. Within 1 s `cw --cloud info` showed
+      `NetworkPolicy: w5565-allow-dev-20261206090526 · rev 1 · enforces rev
+      1` and `Egress: enforced`. Inside the Sandbox, `cw ls` (`rc=0`,
+      1484 ms), `cw --cloud ls` (`rc=0`, 1543 ms) and `cw whoami` (`rc=0`,
+      187 ms) succeeded and listed `w5565-20261206090526`, while `curl
+      https://walk5565-probe.cwpreview.sh/` stayed refused immediately
+      (`rc=6`, 46 ms). All scratch Sandboxes and custom policies were
+      removed and verified absent.

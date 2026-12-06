@@ -1,7 +1,7 @@
 ---
 title: Egress policies
 description: Control which internet hosts and ports an environment can reach with built-in open, web, and locked policies or custom allowlists.
-updated: 2026-12-05
+updated: 2026-12-06
 weight: 5
 aliases: ["/networking/egress"]
 ---
@@ -38,7 +38,7 @@ cw create --cloud --name app --policy web-only
 cw --cloud policy ls
 ```
 
-Check enforcement on a sandbox with `cw info NAME`. Cloud policies are enforced only on deployments with hosted egress enabled (commands warn when it is off). Under `locked`, workloads inside a cloud sandbox also cannot reach Codewire's API (`codewire.sh`) or `*.cwpreview.sh`—allow `codewire.sh` in a custom policy if `cw` runs inside the sandbox (`cw shell`, SSH, previews, and Mesh from outside keep working).
+Check enforcement on a sandbox with `cw info NAME`. Cloud policies are enforced only on deployments with hosted egress enabled (commands warn when it is off). Under `locked`, workloads inside a cloud sandbox also cannot reach Codewire's API, dashboard (`codewire.sh`), or previews (`*.cwpreview.sh`)—allow `codewire.sh` in a custom policy if `cw` runs inside the sandbox (`cw shell`, `cw exec`, SSH, previews, and Mesh from outside keep working).
 <!-- tab -->
 ```sh
 cw --local policy create web-only \
