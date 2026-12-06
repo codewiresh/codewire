@@ -40,7 +40,7 @@ Updated 2026-12-06.
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
 | `sandbox-cp-download` | cw-workspace-mount | observed 2026-11-13 (#4394) | not yet observed |
 | `sandbox-rollout` | cw-rollout | observed 2026-11-13 (#4426) | not yet observed |
-| `sandbox-amp` | cw-integrations | not yet observed | not yet observed |
+| `sandbox-amp` | cw-integrations | observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); signed-in LLM turn not yet observed; second `amp update` still fails (#6554) | not yet observed |
 | `sandbox-amp-orb` | cw-integrations | not yet observed | not yet observed |
 
 ## Before the walk
@@ -1756,10 +1756,49 @@ Issue: #5049.
     newer or the same version, and it is still there after the stop and start.
   - **The refused option:** `--porcelain` exits 2 and names the one option
     the wrapper takes.
-- **Gotchas:** a home install without the wrapper (`npm install --global
-  @sourcegraph/amp`) skips `@ampcode/cli`'s postinstall and leaves a stub
-  that prints "Amp native binary not installed".
-- **Observed:** not yet observed.
+- **Gotchas:**
+  - A home install without the wrapper (`npm install --global
+    @sourcegraph/amp`) skips `@ampcode/cli`'s postinstall and leaves a stub
+    that prints "Amp native binary not installed".
+  - `amp -x` reads stdin if left open; under `cw run --no-tty`, wrap the
+    command with `</dev/null` (`sh -lc 'amp -x "..." </dev/null'`) or it exits
+    with `Error: Timeout while reading from stdin`.
+  - After the first update, `amp update` is the home copy's own updater. On
+    both Dev and a local Linux VM it fails even at the latest version:
+    `Error: could not check for updates: npm view @sourcegraph/amp@latest failed: exited with code 0`
+    (#6554), although `npm view @sourcegraph/amp@latest version` succeeds.
+- **Observed:**
+  - Dev, 2026-12-06 (`with-dev-personal-walk.sh`, `cw` v0.4.51, scratch
+    Sandbox `amp-walk-5037` created with `--no-profile`, removed afterwards):
+    fresh `/opt/codewire/agents/upgrade/amp` at pinned
+    `0.0.1794830433-g119204`; `--agent amp` refused with exit 2;
+    `amp update --porcelain` refused by the wrapper with exit 2; durable
+    `--tty --detach` session started, logged and stopped cleanly; unsigned
+    `amp -x` started Amp's device-code flow; synthetic `AMP_API_KEY` via
+    `cw run --env AMP_API_KEY` skipped device-code login and reached Amp's API
+    (`Error: Invalid or missing API key. Run 'amp login' to authenticate.`);
+    personal application secret (`cw secrets --cloud --user set AMP_API_KEY` +
+    `cw update --user-secrets platform`) injected `AMP_API_KEY` into the VM;
+    `amp update` installed `/home/codewire/.npm-global/bin/amp` at
+    `0.0.1796544052-gbc7ca7`, which persisted across `cw stop` and `cw start`;
+    a second `amp update` failed with #6554 while
+    `npm view @sourcegraph/amp@latest version` printed
+    `0.0.1796544052-gbc7ca7`; `--dangerously-allow-all` was accepted cleanly on
+    both the image version (`0.0.1794830433-g119204`) and latest
+    (`0.0.1796544052-gbc7ca7`) while an unknown option (`--bogus-flag-xyz`)
+    exited `1` with `error: unknown option`, and `amp --help` documented
+    `"amp.dangerouslyAllowAll": true` in `/home/codewire/.config/amp/settings.json`.
+    Evidence: #5037.
+  - Local VM (Linux), 2026-12-06 (isolated `HOME` and
+    `CODEWIRE_NATIVE_STATE_ROOT`, `cw` v0.4.51, runtime `270310f57e2e`,
+    scratch VM `amp-walk-5037` with `--path-mode empty`, removed afterwards):
+    the same fresh wrapper (`0.0.1794830433-g119204`), `--agent amp` refusal,
+    `--porcelain` exit 2, durable `--tty --detach` session, device-code flow,
+    `amp update` to `/home/codewire/.npm-global/bin/amp`
+    (`0.0.1796544052-gbc7ca7`), persistence across `cw --local stop`/`start`,
+    and second `amp update` reproducing #6554. Evidence: #5037.
+  - Live signed-in LLM turn (requires a user Amp account/key) and Production:
+    not yet observed.
 
 ## `sandbox-amp-orb`: a preset that meets Amp's orb image contract
 

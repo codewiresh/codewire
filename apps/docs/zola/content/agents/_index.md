@@ -27,7 +27,7 @@ cw wait --message MESSAGE_ID --timeout 10m
 | **Claude Code** | `cw run --agent claude` | `cw run claude` | `anthropic` slot (API key, token, or sign-in) | Interrupt only |
 | **Codex** | `cw run --agent codex` | `cw run codex` | `codex` slot (ChatGPT) or `openai` API key | Both (`cw steer`, `cw interrupt`) |
 | **Antigravity (`agy`)** | `cw run --agent agy` | `cw run agy` | `antigravity` slot (Google sign-in) or `gemini` API key | Interrupt |
-| **Gemini, Amp, Aider, Pi, others** | — | `cw run --in ENV --tty --detach -- gemini` | [Application secrets](@/secrets/application-secrets.md) | Terminal session |
+| **Gemini, [Amp](@/agents/amp.md), Aider, Pi, others** | — | `cw run --in ENV --tty --detach -- amp` | [Application secrets](@/secrets/application-secrets.md) (or in-VM sign-in) | Terminal session |
 
 Both `--model` and `--effort` (`low`, `medium`, `high`, `xhigh`, `max`) are optional. On trusted Linux hosts, `--agent noel --model PROVIDER/ID` is also supported.
 
@@ -61,3 +61,4 @@ Add `agents: [codex]` to give a skill to one agent only. If you edit a skill whi
 
 - [Messages, inbox & orchestration](@/agents/run.md): leads, workers, `cw msg`, `cw inbox`, steering, and resuming after stop.
 - [Mesh networks & your own machines](@/agents/mesh.md): connect agents across environments and remote Linux machines.
+- [Amp](@/agents/amp.md): run Sourcegraph Amp in a durable terminal session, sign in, and update it.

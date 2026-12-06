@@ -50,6 +50,12 @@ source = "content/agents/_index.md"
 output = "agents/index.html"
 
 [[routes]]
+canonical = "/docs/agents/amp"
+redirect_from = "/docs/agents/amp/"
+source = "content/agents/amp.md"
+output = "agents/amp/index.html"
+
+[[routes]]
 canonical = "/docs/agents/mesh"
 redirect_from = "/docs/agents/mesh/"
 source = "content/agents/mesh.md"
