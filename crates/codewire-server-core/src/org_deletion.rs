@@ -20,13 +20,18 @@ use uuid::Uuid;
 use crate::auth::AuthUser;
 use crate::error::AppError;
 
+mod admin;
 mod lease_admission;
 mod rows;
+pub use admin::{
+    OrganizationDeletionPlan, OrganizationDeletionState, begin_admin_organization_deletion_in,
+    organization_deletion_plan,
+};
 use lease_admission::admit_mutation_lease_in;
 
 const DELETION_REQUESTED_ACTION: &str = "org.deletion_requested";
 const DELETION_RETRY_REQUESTED_ACTION: &str = "org.deletion_retry_requested";
-const INITIAL_PHASE: &str = "write_fenced";
+pub(super) const INITIAL_PHASE: &str = "write_fenced";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrganizationDeletionPhase {
@@ -141,11 +146,11 @@ pub struct OrganizationDeletionOperation {
 }
 
 #[derive(Debug, FromRow)]
-struct LockedOrganization {
-    deletion_state: String,
-    deletion_generation: i64,
-    deletion_operation_id: Option<String>,
-    role: Option<String>,
+pub(super) struct LockedOrganization {
+    pub(super) deletion_state: String,
+    pub(super) deletion_generation: i64,
+    pub(super) deletion_operation_id: Option<String>,
+    pub(super) role: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -154,6 +159,8 @@ struct DeletionAuditMetadata<'a> {
     operation_id: &'a str,
     generation: i64,
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initiator: Option<&'static str>,
 }
 
 /// Admit one mutation before the deletion fence in a short transaction.
@@ -965,9 +972,15 @@ pub async fn begin_organization_deletion(
     if role != "owner" {
         return Err(AppError::Forbidden);
     }
-    let operation =
-        begin_locked_organization_deletion(&mut tx, org_id, &user.user_id, &locked, initial_phase)
-            .await?;
+    let operation = begin_locked_organization_deletion(
+        &mut tx,
+        org_id,
+        &user.user_id,
+        &locked,
+        initial_phase,
+        None,
+    )
+    .await?;
     tx.commit().await.map_err(AppError::from)?;
     Ok(operation)
 }
@@ -982,7 +995,7 @@ pub(crate) async fn begin_organization_deletion_in(
 ) -> Result<OrganizationDeletionOperation, AppError> {
     let initial_phase = require_safe_deletion_phase(INITIAL_PHASE)?;
     let locked = lock_organization_for_deletion(tx, org_id, requested_by).await?;
-    begin_locked_organization_deletion(tx, org_id, requested_by, &locked, initial_phase).await
+    begin_locked_organization_deletion(tx, org_id, requested_by, &locked, initial_phase, None).await
 }
 
 async fn lock_organization_for_deletion(
@@ -1013,12 +1026,13 @@ async fn lock_organization_for_deletion(
 
 /// Fence the locked organization and record its deletion operation. An
 /// organization already being deleted returns its current operation.
-async fn begin_locked_organization_deletion(
+pub(super) async fn begin_locked_organization_deletion(
     tx: &mut Transaction<'_, Postgres>,
     org_id: &str,
     requested_by: &str,
     locked: &LockedOrganization,
     initial_phase: &str,
+    initiator: Option<&'static str>,
 ) -> Result<OrganizationDeletionOperation, AppError> {
     if locked.deletion_state == "deleting" {
         let operation_id = locked.deletion_operation_id.clone().ok_or_else(|| {
@@ -1101,6 +1115,7 @@ async fn begin_locked_organization_deletion(
         operation_id: &operation_id,
         generation,
         state: "deleting",
+        initiator,
     })
     .map_err(|error| AppError::Internal(error.into()))?;
     sqlx::query(
@@ -1595,6 +1610,7 @@ pub async fn finalize_organization_deletion_database(
         operation_id,
         generation,
         state: "completed",
+        initiator: None,
     })
     .map_err(|error| AppError::Internal(error.into()))?;
     sqlx::query(
@@ -1721,7 +1737,7 @@ fn valid_failure_code(value: &str) -> bool {
     valid_safe_code(value)
 }
 
-fn require_safe_deletion_phase(value: &'static str) -> Result<&'static str, AppError> {
+pub(super) fn require_safe_deletion_phase(value: &'static str) -> Result<&'static str, AppError> {
     if valid_safe_code(value) {
         Ok(value)
     } else {
@@ -1740,24 +1756,4 @@ fn valid_safe_code(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{require_safe_deletion_phase, valid_failure_code};
-
-    #[test]
-    fn failure_codes_are_safe_value_blind_identifiers() {
-        assert!(valid_failure_code("temporal_start_failed"));
-        assert!(valid_failure_code("provider_503"));
-        assert!(!valid_failure_code(""));
-        assert!(!valid_failure_code("Stripe response: secret"));
-        assert!(!valid_failure_code(&"a".repeat(129)));
-    }
-
-    #[test]
-    fn deletion_phases_are_safe_value_blind_identifiers() {
-        assert_eq!(
-            require_safe_deletion_phase("write_fenced").unwrap(),
-            "write_fenced"
-        );
-        assert!(require_safe_deletion_phase("provider body: credential=secret").is_err());
-    }
-}
+mod tests;

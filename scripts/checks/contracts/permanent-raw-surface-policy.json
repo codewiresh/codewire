@@ -12,6 +12,8 @@
     "/api/admin/accounts/{user_id}/deletion-plan",
     "/api/admin/accounts/{user_id}/enabled",
     "/api/admin/accounts/{user_id}/resend-verification",
+    "/api/admin/organizations/{org_id}/delete",
+    "/api/admin/organizations/{org_id}/deletion-plan",
     "/api/auth/complete-onboarding",
     "/api/auth/forget-password",
     "/api/auth/get-session",

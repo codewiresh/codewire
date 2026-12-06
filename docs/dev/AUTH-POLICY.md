@@ -507,6 +507,25 @@ starts (`server-core/src/account_deletion.rs`), whoever asks (#4541):
   end, the organizations in the way and whether a deletion already runs.
   Admin → Manage account access offers "Delete account" on every row except
   the admin's own and other admins'.
+- **An admin deleting an organization.**
+  `POST /api/admin/organizations/{org_id}/delete` deletes any organization
+  through the same durable organization deletion pipeline that owners use
+  (`server-core/src/org_deletion/admin.rs`), without requiring membership in
+  the organization (#4541). It takes the organization's slug
+  (`confirm_slug`, compared case-insensitively server-side) and the admin's
+  password with a fresh second factor: the same cookie-only, exact-Origin
+  proof as admin account deletion. The proof locks the admin's row, then the
+  deletion locks the organization row, and in that transaction the actor must
+  still be an enabled admin. Any refusal rolls back the proof so the code
+  stays unspent. Each admin may ask for 10 organization deletions an hour
+  (`admin_organization_delete`), a fixed count no setting raises. Failed
+  proofs write `admin.organization.deletion_refused`; accepted requests write
+  `org.deletion_requested` (or `org.deletion_retry_requested`) with
+  `initiator: "admin"` and `admin.organization.deletion_requested` naming the
+  admin, organization, operation and proof kind. Before confirming, an admin
+  reads `GET /api/admin/organizations/{org_id}/deletion-plan`: the
+  organization's name, slug, member count, live Sandbox count and current
+  deletion state, naming no money.
 
 ## Account access revocation
 

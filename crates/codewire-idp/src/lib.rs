@@ -38,6 +38,7 @@ mod mail_limit;
 pub mod maintenance_email;
 pub mod oauth;
 pub mod operator_notice;
+pub mod organization_admin_delete;
 pub mod password_add;
 pub mod private_api;
 pub mod provisioning;

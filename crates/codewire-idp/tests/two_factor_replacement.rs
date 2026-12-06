@@ -6,6 +6,9 @@
 // A test reports failure by panicking, so it may unwrap.
 #![allow(clippy::unwrap_used)]
 
+#[path = "two_factor_replacement/organization_admin_delete.rs"]
+mod organization_admin_delete;
+
 use axum::http::{HeaderMap, Request};
 use axum::{Router, body::Body};
 use codewire_idp::auth_session::{

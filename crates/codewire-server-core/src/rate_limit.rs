@@ -86,6 +86,17 @@ pub const ADMIN_ACCOUNT_DELETE: Limit = Limit {
     per_user: true,
 };
 
+/// Organization deletions one admin may ask for in an hour (#4541). Not in
+/// [`LIMITS`], so no admin setting or override can raise it: it bounds what a
+/// stolen admin session can do.
+pub const ADMIN_ORGANIZATION_DELETE: Limit = Limit {
+    name: "admin_organization_delete",
+    key_prefix: "admin_organization_delete",
+    window_secs: 3_600,
+    default_max: 10,
+    per_user: true,
+};
+
 /// User tokens one user may exchange in an hour (#5688). `cw auth token` is
 /// run by hand or once per script start; a loop minting tokens is not a use.
 /// Not in [`LIMITS`]: no setting raises it.
