@@ -21,11 +21,17 @@ use super::super::template::{
     render_workspace_daemon_network_policy, render_workspace_daemon_service,
     workspace_daemon_network_policy_name, workspace_daemon_service_name,
 };
-use super::{SandboxClient, delete_dynamic, workspace_binding};
+use super::{SandboxClient, workspace_binding};
 
-/// Maximum concurrent paced Kubernetes mutations across a burst, leaving APF
-/// headroom for concurrent `TokenReview` and Pod reads from waking guests.
+/// Maximum concurrent paced pre-bind Kubernetes mutations across a burst,
+/// leaving APF headroom for concurrent `TokenReview` and Pod reads from waking
+/// guests.
 const K8S_MUTATION_MAX_IN_FLIGHT: usize = 64;
+/// Dedicated concurrency lane for post-bind access completion (`cw-daemon-<env>`
+/// Service and `cw-daemon-net-<env>` NetworkPolicy) so already-bound Sandboxes
+/// finishing `prove_access_fast` never starve in FIFO order behind newly
+/// arriving pre-bind mutations.
+const K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT: usize = 64;
 
 const K8S_429_RETRY_BASE_DELAYS: [Duration; 4] = [
     Duration::from_millis(50),
@@ -38,6 +44,11 @@ const K8S_429_JITTER_MAX_MS: u64 = 40;
 fn k8s_mutation_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(K8S_MUTATION_MAX_IN_FLIGHT)))
+}
+
+fn k8s_post_bind_mutation_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT)))
 }
 
 /// Whether `error` is a Kubernetes API `429 TooManyRequests` throttling status.
@@ -119,8 +130,9 @@ where
 }
 
 impl SandboxClient {
-    pub(super) async fn ensure_dynamic_create_first_paced(
+    async fn ensure_dynamic_create_first_on(
         &self,
+        semaphore: &Arc<Semaphore>,
         api: Api<DynamicObject>,
         name: &str,
         rendered: Value,
@@ -128,52 +140,85 @@ impl SandboxClient {
         let is_service = rendered.get("kind").and_then(Value::as_str) == Some("Service");
         let obj: DynamicObject = serde_json::from_value(rendered)?;
         let post_params = PostParams::default();
-        let existing =
-            match retry_paced_k8s_mutation("create", name, || api.create(&post_params, &obj)).await
-            {
-                Ok(_) => return Ok(()),
-                Err(kube::Error::Api(e)) if e.code == 409 => {
-                    retry_paced_k8s_mutation("get", name, || api.get(name))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("get {name}: {e}"))?
-                }
-                Err(e) => return Err(anyhow::anyhow!("create {name}: {e}")),
-            };
+        let existing = match retry_paced_k8s_mutation_with(
+            semaphore,
+            "create",
+            name,
+            &K8S_429_RETRY_BASE_DELAYS,
+            || api.create(&post_params, &obj),
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 409 => retry_paced_k8s_mutation_with(
+                semaphore,
+                "get",
+                name,
+                &K8S_429_RETRY_BASE_DELAYS,
+                || api.get(name),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("get {name}: {e}"))?,
+            Err(e) => return Err(anyhow::anyhow!("create {name}: {e}")),
+        };
         workspace_binding::replace_dynamic(api, name, obj, existing, is_service).await
     }
 
-    /// Ensures only the bind-required access objects for a direct warm create:
-    /// the direct-UDP LoadBalancer Service (read by `BindWorkspace::access_grant`)
-    /// and the per-environment broker-mode NetworkPolicy (required by egress
-    /// lockdown). The `cw-daemon-<env>` ClusterIP Service can then be created
-    /// in parallel with `bound -> access_ready` via
-    /// [`Self::ensure_workspace_daemon_service`].
+    pub(super) async fn ensure_dynamic_create_first_paced(
+        &self,
+        api: Api<DynamicObject>,
+        name: &str,
+        rendered: Value,
+    ) -> anyhow::Result<()> {
+        self.ensure_dynamic_create_first_on(k8s_mutation_semaphore(), api, name, rendered)
+            .await
+    }
+
+    /// Ensures only the bind-required direct-UDP LoadBalancer Service before
+    /// `BindWorkspace` on a fresh direct warm-Pod create (skipped altogether
+    /// when direct-UDP LB is disabled, avoiding a no-op `DELETE`). Direct warm
+    /// Pods are already governed by the pool-level `cw-direct-warm-pool`
+    /// NetworkPolicy covering egress and orchestration `7777`/`2222` ingress,
+    /// so `cw-daemon-<env>` and `cw-daemon-net-<env>` run overlapped with
+    /// `bound -> access_ready` via [`Self::ensure_post_bind_access_stack`].
     pub async fn ensure_pre_bind_access_stack(&self, opts: &TemplateOpts) -> anyhow::Result<()> {
         if opts.environment_id.trim().is_empty() {
             anyhow::bail!("ensure pre-bind access stack: environment_id is required");
         }
-        let direct_udp_service = async {
-            let opts = self.resolve_direct_udp_service_opts(opts).await?;
-            if let Some(service) = render_direct_udp_service(&self.namespace, &opts) {
-                self.ensure_dynamic_create_first(
-                    self.services(),
-                    &direct_udp_service_name(&opts.environment_id),
-                    service,
-                )
-                .await
-            } else {
-                delete_dynamic(
-                    &self.services(),
-                    &direct_udp_service_name(&opts.environment_id),
-                )
-                .await
-            }
-        };
+        let opts = self.resolve_direct_udp_service_opts(opts).await?;
+        if let Some(service) = render_direct_udp_service(&self.namespace, &opts) {
+            self.ensure_dynamic_create_first_paced(
+                self.services(),
+                &direct_udp_service_name(&opts.environment_id),
+                service,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Ensures the post-bind per-environment access objects (`cw-daemon-<env>`
+    /// ClusterIP Service and `cw-daemon-net-<env>` NetworkPolicy) on a
+    /// dedicated concurrency semaphore, overlapped with `bound -> access_ready`
+    /// and awaited before transitioning to `running`.
+    pub async fn ensure_post_bind_access_stack(&self, opts: &TemplateOpts) -> anyhow::Result<()> {
+        if opts.environment_id.trim().is_empty() {
+            anyhow::bail!("ensure post-bind access stack: environment_id is required");
+        }
+        let sem = k8s_post_bind_mutation_semaphore();
+        let daemon_service_name = workspace_daemon_service_name(&opts.environment_id);
+        let daemon_service = self.ensure_dynamic_create_first_on(
+            sem,
+            self.services(),
+            &daemon_service_name,
+            render_workspace_daemon_service(&self.namespace, opts),
+        );
         let network_policy = async {
             if opts.network_policy_management.is_empty()
                 || opts.network_policy_management == "Managed"
             {
-                self.ensure_dynamic_create_first(
+                self.ensure_dynamic_create_first_on(
+                    sem,
                     self.network_policies(),
                     &workspace_daemon_network_policy_name(&opts.environment_id),
                     render_workspace_daemon_network_policy(&self.namespace, opts),
@@ -183,24 +228,8 @@ impl SandboxClient {
                 Ok(())
             }
         };
-        tokio::try_join!(direct_udp_service, network_policy)?;
+        tokio::try_join!(daemon_service, network_policy)?;
         Ok(())
-    }
-
-    /// Ensures only the per-environment `cw-daemon-<env>` ClusterIP Service,
-    /// overlapped with `bound -> access_ready` on direct warm creates and
-    /// awaited before transitioning to `running`.
-    pub async fn ensure_workspace_daemon_service(&self, opts: &TemplateOpts) -> anyhow::Result<()> {
-        if opts.environment_id.trim().is_empty() {
-            anyhow::bail!("ensure workspace daemon service: environment_id is required");
-        }
-        let daemon_service_name = workspace_daemon_service_name(&opts.environment_id);
-        self.ensure_dynamic_create_first(
-            self.services(),
-            &daemon_service_name,
-            render_workspace_daemon_service(&self.namespace, opts),
-        )
-        .await
     }
 }
 
@@ -364,31 +393,48 @@ mod tests {
 
         client.ensure_pre_bind_access_stack(&opts).await.unwrap();
         let pre_bind = std::mem::take(&mut *created.lock().unwrap());
-        let pre_bind_set: std::collections::BTreeSet<_> = pre_bind.into_iter().collect();
         assert_eq!(
-            pre_bind_set,
+            pre_bind,
+            vec![(
+                "Service".to_owned(),
+                direct_udp_service_name(&opts.environment_id)
+            )],
+            "pre-bind access stack must create only direct-UDP Service before bind"
+        );
+
+        client.ensure_post_bind_access_stack(&opts).await.unwrap();
+        let post_bind: std::collections::BTreeSet<_> =
+            std::mem::take(&mut *created.lock().unwrap())
+                .into_iter()
+                .collect();
+        assert_eq!(
+            post_bind,
             std::collections::BTreeSet::from([
                 (
                     "Service".to_owned(),
-                    direct_udp_service_name(&opts.environment_id)
+                    workspace_daemon_service_name(&opts.environment_id),
                 ),
                 (
                     "NetworkPolicy".to_owned(),
                     workspace_daemon_network_policy_name(&opts.environment_id),
                 ),
             ]),
-            "pre-bind access stack must create direct-UDP Service and broker NetworkPolicy without ClusterIP daemon Service"
+            "post-bind access stack must create cw-daemon-<env> Service and NetworkPolicy"
         );
 
-        client.ensure_workspace_daemon_service(&opts).await.unwrap();
-        let post_bind = created.lock().unwrap().clone();
-        assert_eq!(
-            post_bind,
-            vec![(
-                "Service".to_owned(),
-                workspace_daemon_service_name(&opts.environment_id),
-            )],
-            "deferred daemon Service step must create only cw-daemon-<env>"
+        // Fresh create with direct-UDP disabled must perform zero K8s calls pre-bind.
+        let no_udp_opts = TemplateOpts {
+            environment_id: "1d214e0a-9808-49f9-9a69-9615faf820f7".to_owned(),
+            direct_udp_lb_enabled: false,
+            ..Default::default()
+        };
+        client
+            .ensure_pre_bind_access_stack(&no_udp_opts)
+            .await
+            .unwrap();
+        assert!(
+            created.lock().unwrap().is_empty(),
+            "pre-bind access stack with direct-UDP disabled must not issue K8s mutations"
         );
     }
 }

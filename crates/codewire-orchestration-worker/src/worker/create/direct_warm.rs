@@ -427,8 +427,9 @@ async fn commit_binding_and_prove(
     wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
     // Prove workspace SSH access directly on the bound Pod IP while overlapping
-    // the deferred `cw-daemon-<env>` ClusterIP Service creation for fresh slots
-    // so it finishes during VM thaw and is guaranteed present before `running`.
+    // the deferred `cw-daemon-<env>` Service and `cw-daemon-net-<env>`
+    // NetworkPolicy creation for fresh slots so both finish during VM thaw and
+    // are guaranteed present before `running`.
     // TX2 just verified authority, so defer the first background authority poll.
     let runtime = ctx.require_runtime()?;
     let daemon_svc_fut = async {

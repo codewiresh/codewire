@@ -64,6 +64,31 @@ pub const WARM_UP_BOUND: Duration = Duration::from_secs(3 * 60);
 /// never holds a start that has nothing to warm.
 const ROTATION_CHECK_BOUND: Duration = Duration::from_secs(15);
 
+/// Quiet period after a direct warm-pool lease notification before running a
+/// refill pass so replacement Pod/PVC creation does not contend with an active
+/// burst on kube-apiserver, bounded by [`DIRECT_REFILL_DEBOUNCE_MAX`].
+const DIRECT_REFILL_DEBOUNCE_QUIET: Duration = Duration::from_secs(2);
+const DIRECT_REFILL_DEBOUNCE_MAX: Duration = Duration::from_secs(5);
+
+async fn debounce_refill_notification(
+    refill: &tokio::sync::Notify,
+    quiet: Duration,
+    max_wait: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let step = quiet.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            _ = tokio::time::sleep(step) => return,
+            _ = refill.notified() => {}
+        }
+    }
+}
+
 /// Leader-gated; runs until the process exits. Inert without configuration.
 pub(crate) async fn warm_pool_loop(ctx: Arc<WorkerContext>, leadership: Arc<Leadership>) {
     let image_cache = ImageCacheConfig::from_env(&ctx.sandbox_cfg)
@@ -159,7 +184,14 @@ async fn run_direct_warm_pool_loop(
         let mut run_legacy_drain = false;
         tokio::select! {
             _ = ticker.tick() => {}
-            _ = refill.notified() => {}
+            _ = refill.notified() => {
+                debounce_refill_notification(
+                    refill,
+                    DIRECT_REFILL_DEBOUNCE_QUIET,
+                    DIRECT_REFILL_DEBOUNCE_MAX,
+                )
+                .await;
+            }
             _ = legacy_drain_ticker.tick() => {
                 run_legacy_drain = true;
             }

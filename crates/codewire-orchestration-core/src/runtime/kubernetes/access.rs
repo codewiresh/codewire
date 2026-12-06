@@ -84,7 +84,7 @@ impl RuntimeAccess for KubernetesDriver {
     ) -> anyhow::Result<()> {
         let rendering = self.render(intent)?;
         self.sandbox_client(placement)
-            .ensure_workspace_daemon_service(&rendering)
+            .ensure_post_bind_access_stack(&rendering)
             .await
     }
 
@@ -105,7 +105,7 @@ impl RuntimeAccess for KubernetesDriver {
             .delete_access_stack(environment_id)
             .await?;
         self.warm_pool_cache
-            .invalidate_direct_udp_ports(&placement.namespace);
+            .release_direct_udp_port(&placement.namespace, environment_id);
         Ok(())
     }
 
