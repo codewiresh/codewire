@@ -185,10 +185,15 @@
   };
 
   // Where Stripe sends the page back when the bank's check needs a full
-  // redirect: Billing, which finishes the SetupIntent Stripe names there.
-  const returnUrl = () => {
+  // redirect: Billing or onboarding Step 2, which finishes the SetupIntent
+  // Stripe names there (preserving any selected onboarding plan).
+  const returnUrl = (form) => {
     const url = new URL(window.location.pathname, window.location.origin);
     url.searchParams.set("card_return", "1");
+    const plan = form?.region?.querySelector("[data-card-plan-input]")?.value || "";
+    if (plan === "pro" || plan === "max" || plan === "payg") {
+      url.searchParams.set("plan", plan);
+    }
     return url.href;
   };
 
@@ -236,7 +241,7 @@
         }
         const { error, setupIntent } = await form.stripe.confirmSetup({
           elements: form.elements, clientSecret: begun.client_secret, redirect: "if_required",
-          confirmParams: { return_url: returnUrl() },
+          confirmParams: { return_url: returnUrl(form) },
         });
         if (error) {
           restoreModal();
@@ -373,8 +378,11 @@
   // stored at Begin, and only once.
   if (cardReturn) {
     const intent = returned.get("setup_intent") || "";
+    const plan = returned.get("plan") || "";
     if (returned.get("redirect_status") === "succeeded" && /^seti_[A-Za-z0-9]{1,64}$/.test(intent)) {
-      post(setup.dataset.cardFinish, { setup_intent: intent })
+      const finishFields = { setup_intent: intent };
+      if (plan === "pro" || plan === "max" || plan === "payg") finishFields.plan = plan;
+      post(setup.dataset.cardFinish, finishFields)
         .then((answer) => {
           const next = safeLocation(answer.location);
           window.location.assign(next || `${window.location.pathname}?error=unavailable`);

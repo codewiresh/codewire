@@ -111,6 +111,7 @@ const ORG_ID: &str = "org_id";
 const AUTO_TOP_UP: &str = "auto_top_up";
 const AUTO_TOP_UP_CENTS_KEY: &str = "auto_top_up_cents";
 const CREDIT_CENTS: &str = "credit_cents";
+const DEFER_SETTLEMENT: &str = "defer_settlement";
 const FINISHED_AT: &str = "finished_at";
 
 /// How long after Begin a card setup can be finished. A bank's check takes
@@ -230,10 +231,15 @@ pub async fn begin_card_setup(
             .map_err(OrganizationBillingMutationError::ambiguous)
     })
     .await?;
+    let defer_settlement = card_setup_defers_settlement(&state.pool, org_id, &user.user_id).await?;
+    let mut metadata = choices.metadata(org_id);
+    if defer_settlement {
+        metadata.insert(DEFER_SETTLEMENT.to_owned(), "true".to_owned());
+    }
     let intent = run_organization_billing_mutation(&state.pool, org_id, async {
         state
             .stripe
-            .create_card_setup_intent(&customer_id, choices.metadata(org_id))
+            .create_card_setup_intent(&customer_id, metadata)
             .await
             .map_err(OrganizationBillingMutationError::ambiguous)
     })
@@ -389,16 +395,13 @@ pub async fn finish_card_setup(
         choices.auto_top_up_cents,
     )
     .await?;
-    let waiting_activation: bool =
-        sqlx::query_scalar("SELECT cloud_activated_at IS NULL FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_optional(&state.pool)
-            .await?
-            .unwrap_or(false);
-    // While an organization is waiting for capacity activation, saving a card
-    // charges $0 today (docs/journeys/onboarding.md) — auto top-up settlement
-    // begins only after an administrator activates the account.
-    let settlement = if waiting_activation {
+    let defer_settlement = metadata_defers_settlement(intent.metadata.as_ref())
+        || card_setup_defers_settlement(&state.pool, org_id, &user.user_id).await?;
+    // While an organization or account is waiting for capacity activation (at
+    // Begin or Finish) or has a reserved pending plan, saving a card charges $0
+    // today (docs/journeys/onboarding.md) — auto top-up settlement begins only
+    // after activation and monthly allowance exhaustion.
+    let settlement = if defer_settlement {
         crate::credit::Settlement::NotEnforced
     } else {
         crate::credit::settle_organization(
@@ -455,6 +458,37 @@ fn finishable_choices(
     }
     CardChoices::from_metadata(metadata)
         .ok_or_else(|| AppError::Conflict("this card setup has no choices from its start".into()))
+}
+
+fn metadata_defers_settlement(
+    metadata: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
+    metadata
+        .and_then(|values| values.get(DEFER_SETTLEMENT))
+        .is_some_and(|value| value == "true")
+}
+
+/// Whether saving a card must defer immediate automatic top-up settlement:
+/// either the organization or calling account is waiting for cloud activation,
+/// or the organization has a reserved `pending_plan`.
+async fn card_setup_defers_settlement(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    user_id: &str,
+) -> AppResult<bool> {
+    let defer: Option<bool> = sqlx::query_scalar(
+        r#"SELECT o.cloud_activated_at IS NULL
+                  OR NULLIF(btrim(o.pending_plan), '') IS NOT NULL
+                  OR COALESCE(u.cloud_activated_at IS NULL, false)
+             FROM organizations o
+             LEFT JOIN users u ON u.id = $2
+            WHERE o.id = $1"#,
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(defer.unwrap_or(false))
 }
 
 /// The card a finished SetupIntent saved, when it is this organization's.

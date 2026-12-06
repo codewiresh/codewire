@@ -571,11 +571,14 @@ pub async fn billing_overview(
         .single()
         .expect("first of month is always valid");
     let usage = usage_sums(pool, org_id, month_start).await?;
+    let awaiting_plan_allowance =
+        matches!(effective.plan.as_str(), "pro" | "max") && allowance.granted_nano_usd == 0;
     let settlement_deferred = effective.cloud_activation_pending
         || effective
             .pending_plan
             .as_deref()
-            .is_some_and(|plan| !plan.trim().is_empty());
+            .is_some_and(|plan| !plan.trim().is_empty())
+        || awaiting_plan_allowance;
     let subscription_inactive = matches!(
         effective.status.as_str(),
         "incomplete" | "incomplete_expired" | "canceled" | "unpaid" | "paused"

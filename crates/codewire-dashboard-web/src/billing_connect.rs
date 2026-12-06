@@ -573,6 +573,7 @@ pub(crate) async fn billing_page(
         .unwrap_or_default();
 
     let plan_summary = plan_card_summary(&overview, &default_card);
+    let balance_empty = card_save_charges_immediately(&overview);
     let rates = overview.rates.into_option().unwrap_or_default();
     let usage_available = usage.is_some();
     let (current_month, hourly, usage_rows) = usage.map_or_else(
@@ -658,7 +659,7 @@ pub(crate) async fn billing_page(
         default_card,
         credit_balance: euro_text(overview.credit_balance_nano_eur),
         credit_negative: overview.credit_balance_nano_eur < 0,
-        balance_empty: overview.credit_balance_nano_eur <= 0,
+        balance_empty,
         runway,
         unmetered: overview.unmetered,
         cpu_rate: euro_text(rates.cpu_nano_eur_per_vcpu_hour),
@@ -1164,6 +1165,39 @@ fn plan_card_summary(overview: &GetBillingOverviewResponse, default_card: &str) 
         allowance_percent,
         auto_top_up_summary,
     }
+}
+
+/// Whether saving a card with automatic top-up enabled will charge immediately.
+/// Mirrors `codewire-billing`'s settlement deferral guards so the Billing page
+/// never displays "Save card and pay $20" when saving charges $0.
+fn card_save_charges_immediately(overview: &GetBillingOverviewResponse) -> bool {
+    if overview.unmetered || overview.cloud_activation_pending {
+        return false;
+    }
+    if !overview.pending_plan.trim().is_empty() {
+        return false;
+    }
+    let allowance_remaining = overview
+        .allowance_granted_nano_usd
+        .max(0)
+        .saturating_sub(overview.allowance_drawn_nano_usd.max(0));
+    if overview.credit_balance_nano_eur > 0 || allowance_remaining > 0 {
+        return false;
+    }
+    if overview.credit_balance_nano_eur == 0 {
+        let status = overview.status.trim().to_ascii_lowercase();
+        if matches!(
+            status.as_str(),
+            "incomplete" | "incomplete_expired" | "canceled" | "unpaid" | "paused"
+        ) {
+            return false;
+        }
+        let plan = overview.plan.trim().to_ascii_lowercase();
+        if matches!(plan.as_str(), "pro" | "max") && overview.allowance_granted_nano_usd <= 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `overview` shows the organization has already satisfied onboarding
@@ -1702,6 +1736,71 @@ mod tests {
             ["10", "20", "25", "50", "100"]
         );
         assert!(choices[2].selected);
+    }
+
+    #[test]
+    fn card_save_charges_immediately_defers_for_waiting_pending_plan_and_pro_allowance() {
+        let base = || GetBillingOverviewResponse {
+            billing_enabled: true,
+            credit_balance_nano_eur: 0,
+            ..Default::default()
+        };
+
+        // Waiting activation and reserved pending_plan never charge on card save.
+        assert!(!card_save_charges_immediately(
+            &GetBillingOverviewResponse {
+                cloud_activation_pending: true,
+                ..base()
+            }
+        ));
+        assert!(!card_save_charges_immediately(
+            &GetBillingOverviewResponse {
+                pending_plan: "pro".into(),
+                ..base()
+            }
+        ));
+
+        // Active Pro with remaining allowance or awaiting initial allowance does not charge.
+        assert!(!card_save_charges_immediately(
+            &GetBillingOverviewResponse {
+                plan: "pro".into(),
+                status: "active".into(),
+                allowance_granted_nano_usd: 100_000_000_000,
+                allowance_drawn_nano_usd: 10_000_000_000,
+                ..base()
+            }
+        ));
+        assert!(!card_save_charges_immediately(
+            &GetBillingOverviewResponse {
+                plan: "pro".into(),
+                status: "active".into(),
+                allowance_granted_nano_usd: 0,
+                ..base()
+            }
+        ));
+
+        // Incomplete Pro subscription at $0 does not charge.
+        assert!(!card_save_charges_immediately(
+            &GetBillingOverviewResponse {
+                plan: "pro".into(),
+                status: "incomplete".into(),
+                ..base()
+            }
+        ));
+
+        // Active PAYG at $0 or Pro with exhausted allowance and $0 credit DOES charge.
+        assert!(card_save_charges_immediately(&GetBillingOverviewResponse {
+            plan: "payg".into(),
+            status: "active".into(),
+            ..base()
+        }));
+        assert!(card_save_charges_immediately(&GetBillingOverviewResponse {
+            plan: "pro".into(),
+            status: "active".into(),
+            allowance_granted_nano_usd: 100_000_000_000,
+            allowance_drawn_nano_usd: 100_000_000_000,
+            ..base()
+        }));
     }
 
     #[test]

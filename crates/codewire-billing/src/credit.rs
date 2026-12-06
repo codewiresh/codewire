@@ -885,6 +885,13 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
              AND o.pending_plan IS NULL
              AND (b.balance_nano_eur < 0
                   OR COALESCE(os.status, '') NOT IN ('incomplete', 'incomplete_expired', 'canceled', 'unpaid', 'paused'))
+             AND (b.balance_nano_eur < 0
+                  OR o.billing_plan NOT IN ('pro', 'max')
+                  OR EXISTS (
+                      SELECT 1 FROM billing_plan_allowances a
+                      WHERE a.organization_id = o.id
+                        AND a.period_start <= now()
+                        AND a.period_end > now()))
              AND NOT EXISTS (
                  SELECT 1 FROM billing_plan_allowances a
                  WHERE a.organization_id = o.id
@@ -2436,8 +2443,8 @@ mod tests {
             .unwrap();
         assert!(!organizations_due(&pool).await.unwrap().contains(&org));
 
-        // 4. Active Pro org with remaining $100 allowance: excluded from due and
-        //    low-credit notices even if prepaid credit is $2 (< $5).
+        // 3b. Active Pro org awaiting initial cycle allowance: excluded from
+        //     organizations_due at $0 balance until the allowance row lands.
         sqlx::query(
             "UPDATE org_subscriptions SET status = 'active', updated_at = now() WHERE org_id = $1",
         )
@@ -2452,6 +2459,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        assert!(
+            !organizations_due(&pool).await.unwrap().contains(&org),
+            "active Pro org awaiting initial cycle allowance must be excluded from organizations_due"
+        );
+
+        // 4. Active Pro org with remaining $100 allowance: excluded from due and
+        //    low-credit notices even if prepaid credit is $2 (< $5).
         let now = Utc::now();
         crate::plan_subscriptions::grant_cycle_allowance(
             &pool,

@@ -1013,6 +1013,7 @@ pub(super) async fn payg_card_finish_action(
         "max" => "max",
         _ => "payg",
     };
+    let org_only = is_org_only_flow(&identity, &query.flow);
     if waiting_activation {
         if let Err(error) =
             billing_connect::reserve_plan(&state, cookie.clone(), org.id, chosen_plan.to_owned())
@@ -1029,6 +1030,22 @@ pub(super) async fn payg_card_finish_action(
                 "Card saved, but saving your plan choice failed. Please try again.",
             );
         }
+    } else if matches!(chosen_plan, "pro" | "max") {
+        // The account became activated while the waiting Pro/Max card modal was
+        // open: the card is saved with $0 charged, so return to the activated
+        // plan step with the chosen plan selected rather than activating PAYG.
+        let flow_suffix = if org_only { "&flow=org" } else { "" };
+        let location = format!(
+            "/{}/onboarding/plan?plan={chosen_plan}{flow_suffix}",
+            org.slug
+        );
+        return private_card_json(
+            StatusCode::OK,
+            CardSetupAnswer {
+                location,
+                ..Default::default()
+            },
+        );
     } else if let Err(error) =
         billing_connect::activate_payg_plan(&state, cookie.clone(), org.id).await
     {
@@ -1043,7 +1060,6 @@ pub(super) async fn payg_card_finish_action(
             "Card saved, but activating Pay as you go failed. Please try again.",
         );
     }
-    let org_only = is_org_only_flow(&identity, &query.flow);
     let location = next_after_plan_live(&state, &identity, cookie, &org.slug, org_only).await;
     crate::security::with_response_cookie(
         private_card_json(

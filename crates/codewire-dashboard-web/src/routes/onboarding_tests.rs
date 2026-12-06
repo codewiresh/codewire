@@ -1811,3 +1811,229 @@ async fn onboarding_inline_credential_actions_stay_inside_onboarding() {
     web.abort();
     mock.abort();
 }
+
+#[tokio::test]
+async fn onboarding_pro_card_finish_reserves_while_waiting_and_never_activates_payg_if_enabled_mid_modal()
+ {
+    use codewire_proto::codewire::console::v1::{
+        ActivatePaygPlanResponse, CardSetupSettlement, FinishCardSetupResponse, ReservePlanResponse,
+    };
+
+    let cloud_activated = Arc::new(AtomicBool::new(false));
+    let finish_calls = Arc::new(AtomicUsize::new(0));
+    let reserve_calls = Arc::new(AtomicUsize::new(0));
+    let activate_payg_calls = Arc::new(AtomicUsize::new(0));
+
+    let mock_activated = cloud_activated.clone();
+    let mock_finish = finish_calls.clone();
+    let mock_reserve = reserve_calls.clone();
+    let mock_payg = activate_payg_calls.clone();
+
+    let router = Router::new().fallback(any(move |uri: Uri| {
+        let mock_activated = mock_activated.clone();
+        let mock_finish = mock_finish.clone();
+        let mock_reserve = mock_reserve.clone();
+        let mock_payg = mock_payg.clone();
+        async move {
+            let path = uri.path();
+            let activated = mock_activated.load(Ordering::SeqCst);
+            if path == "/api/auth/get-session" {
+                let body = serde_json::json!({
+                    "user": {
+                        "id": "user-1",
+                        "email": "founder@example.test",
+                        "name": "Founder",
+                        "two_factor_enabled": false,
+                        "onboarding_completed": false,
+                        "cloud_activated": activated,
+                    }
+                });
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.to_string(),
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ListOrganizations") {
+                let bytes = ListOrganizationsResponse {
+                    organizations: vec![OrganizationMembership {
+                        organization: Some(Organization {
+                            id: "org-1".into(),
+                            name: "Example Org".into(),
+                            slug: "example-org".into(),
+                            cloud_activation_pending: !activated,
+                            ..Default::default()
+                        })
+                        .into(),
+                        role: OrgRole::Owner.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/FinishCardSetup") {
+                mock_finish.fetch_add(1, Ordering::SeqCst);
+                let bytes = FinishCardSetupResponse {
+                    settlement: CardSetupSettlement::NotEnforced.into(),
+                    auto_top_up_enabled: true,
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ReservePlan") {
+                mock_reserve.fetch_add(1, Ordering::SeqCst);
+                let bytes = ReservePlanResponse {
+                    pending_plan: "pro".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            if path.ends_with("/ActivatePaygPlan") {
+                mock_payg.fetch_add(1, Ordering::SeqCst);
+                let bytes = ActivatePaygPlanResponse {
+                    plan: "payg".into(),
+                    status: "active".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }));
+
+    let mock_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let mock_origin = format!("http://{}", mock_listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move {
+        axum::serve(mock_listener, router).await.unwrap();
+    });
+
+    let app = crate::app(crate::Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        runtime_mode: crate::RuntimeMode::CurrentThread,
+        public_origin: "https://app.example.test".into(),
+        api_origin: mock_origin.parse().unwrap(),
+        credential_origin: mock_origin.parse().unwrap(),
+        identity_origin_string: mock_origin.clone(),
+        browser_api_origin: "https://app.example.test".into(),
+        billing_origin: mock_origin.parse().unwrap(),
+        docs_root: Default::default(),
+        confidential_storage_enabled: false,
+        turnstile_site_key: String::new(),
+        github_app_slug: String::new(),
+        github_app_client_id: String::new(),
+        support_email: None,
+        updates_site: None,
+        analytics: None,
+    });
+    let web_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let web_origin = format!("http://{}", web_listener.local_addr().unwrap());
+    let web = tokio::spawn(async move {
+        axum::serve(web_listener, app).await.unwrap();
+    });
+
+    let csrf = new_csrf_token();
+    let cookie = format!("codewire.session_token=synthetic; codewire_ssr_csrf={csrf}");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. While waiting for cloud activation, saving a card for Pro calls
+    //    FinishCardSetup + ReservePlan and never ActivatePaygPlan.
+    let res = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/plan/_actions/payg-card-finish"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "_csrf={csrf}&setup_intent=seti_pro_wait_1&plan=pro"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(json["location"], "/example-org/onboarding/2fa");
+    assert_eq!(finish_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reserve_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(activate_payg_calls.load(Ordering::SeqCst), 0);
+
+    // 2. If an admin activates the account while the waiting Pro card modal is
+    //    open, FinishCardSetup still runs, ActivatePaygPlan is NEVER called,
+    //    and the browser returns to the activated plan step with Pro selected.
+    cloud_activated.store(true, Ordering::SeqCst);
+    let res = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/plan/_actions/payg-card-finish"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "_csrf={csrf}&setup_intent=seti_pro_race_2&plan=pro"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(json["location"], "/example-org/onboarding/plan?plan=pro");
+    assert_eq!(finish_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reserve_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(activate_payg_calls.load(Ordering::SeqCst), 0);
+
+    // 3. When activated and the user chose PAYG, ActivatePaygPlan runs normally.
+    let res = client
+        .post(format!(
+            "{web_origin}/example-org/onboarding/plan/_actions/payg-card-finish"
+        ))
+        .header(header::ORIGIN, "https://app.example.test")
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(format!(
+            "_csrf={csrf}&setup_intent=seti_payg_active_3&plan=payg"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let json: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(json["location"], "/example-org/onboarding/2fa");
+    assert_eq!(finish_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(activate_payg_calls.load(Ordering::SeqCst), 1);
+
+    web.abort();
+    mock.abort();
+}

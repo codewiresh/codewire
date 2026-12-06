@@ -1274,6 +1274,11 @@ async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top
         "active Pro org awaiting initial cycle allowance must not be charged $20: {:?}",
         harness.fake.lock().unwrap().charged
     );
+    let awaiting_overview = crate::overview::billing_overview(state, &user, org)
+        .await
+        .unwrap();
+    assert_eq!(awaiting_overview.credit.exhausted_at, None);
+    assert_eq!(awaiting_overview.credit.top_up_charging_cents, 0);
 
     // 4. Once Pro is active with its $100 monthly allowance, settling returns Funded
     //    with zero top-up charge.
@@ -1309,4 +1314,119 @@ async fn db_waiting_pro_onboarding_reserve_plan_and_activation_do_not_charge_top
     crate::credit_changes::settle(&deps, &only_org).await;
     assert_eq!(harness.fake.lock().unwrap().charged, [2000]);
     assert_eq!(balance_cents(&pool, org).await, 2000);
+}
+
+#[test]
+fn defer_settlement_metadata_flag_defaults_false_and_reads_true() {
+    assert!(!metadata_defers_settlement(None));
+    let mut metadata = TOP_UP.metadata("org_1");
+    assert!(!metadata_defers_settlement(Some(&metadata)));
+    metadata.insert(DEFER_SETTLEMENT.to_owned(), "false".to_owned());
+    assert!(!metadata_defers_settlement(Some(&metadata)));
+    metadata.insert(DEFER_SETTLEMENT.to_owned(), "true".to_owned());
+    assert!(metadata_defers_settlement(Some(&metadata)));
+}
+
+#[tokio::test]
+async fn db_card_setup_begun_while_waiting_does_not_charge_if_activated_before_finish() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let owner = seed(&pool, "owner").await;
+    sqlx::query("UPDATE users SET cloud_activated_at = NULL WHERE id = $1")
+        .bind(&owner.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE organizations SET cloud_activated_at = NULL WHERE id = $1")
+        .bind(&owner.organization_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let harness = Harness::enforcing(pool.clone(), &owner, CreditEnforcement::On).await;
+    let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
+
+    // Begin card setup while waiting for activation (Pro onboarding modal: $0 today).
+    let intent = begun(
+        &begin_card_setup(state, &user, org, TOP_UP, ADDRESS)
+            .await
+            .unwrap(),
+    );
+
+    // Admin enables the account and organization mid-3DS before Finish runs
+    // (and before reserve_plan has set pending_plan).
+    sqlx::query("UPDATE users SET cloud_activated_at = NOW() WHERE id = $1")
+        .bind(&owner.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE organizations SET cloud_activated_at = NOW() WHERE id = $1")
+        .bind(org)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let finished = finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert_eq!(finished.settlement, Settlement::NotEnforced);
+    assert!(
+        harness.fake.lock().unwrap().charged.is_empty(),
+        "card setup begun while waiting must not charge $20 if activated before finish: {:?}",
+        harness.fake.lock().unwrap().charged
+    );
+    assert_eq!(purchases(&pool, org).await, 0);
+    assert_eq!(balance_cents(&pool, org).await, 0);
+}
+
+#[tokio::test]
+async fn db_card_setup_with_unactivated_user_or_pending_plan_does_not_charge() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+
+    // Case 1: organization is activated, but calling user's cloud_activated_at IS NULL.
+    let paused_user = seed(&pool, "owner").await;
+    sqlx::query("UPDATE users SET cloud_activated_at = NULL WHERE id = $1")
+        .bind(&paused_user.user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let harness = Harness::enforcing(pool.clone(), &paused_user, CreditEnforcement::On).await;
+    let (state, user, org) = (
+        &harness.state,
+        paused_user.user(),
+        paused_user.organization_id.as_str(),
+    );
+    let intent = begun(
+        &begin_card_setup(state, &user, org, TOP_UP, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    let finished = finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert_eq!(finished.settlement, Settlement::NotEnforced);
+    assert!(harness.fake.lock().unwrap().charged.is_empty());
+    assert_eq!(purchases(&pool, org).await, 0);
+
+    // Case 2: organization already has pending_plan = 'pro' reserved.
+    let pending_owner = seed(&pool, "owner").await;
+    sqlx::query("UPDATE organizations SET pending_plan = 'pro' WHERE id = $1")
+        .bind(&pending_owner.organization_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let harness = Harness::enforcing(pool.clone(), &pending_owner, CreditEnforcement::On).await;
+    let (state, user, org) = (
+        &harness.state,
+        pending_owner.user(),
+        pending_owner.organization_id.as_str(),
+    );
+    let intent = begun(
+        &begin_card_setup(state, &user, org, TOP_UP, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    let finished = finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert_eq!(finished.settlement, Settlement::NotEnforced);
+    assert!(harness.fake.lock().unwrap().charged.is_empty());
+    assert_eq!(purchases(&pool, org).await, 0);
 }
