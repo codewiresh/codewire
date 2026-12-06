@@ -233,6 +233,7 @@ fn access_probe_path(waited: Duration) -> AccessProbePath {
 /// Accepts exactly the host key the environment's currently bound Pod
 /// recorded, carrying that Pod's UID so direct-IP hints can be verified
 /// against the host-key record.
+#[derive(Clone)]
 struct PinnedHostKey {
     pod_uid: Option<String>,
     key: russh::keys::PublicKey,
@@ -275,7 +276,8 @@ struct AccessProbe<'a> {
 }
 
 fn sidecar_ssh_config() -> Arc<russh::client::Config> {
-    Arc::new(russh::client::Config::default())
+    static CONFIG: std::sync::OnceLock<Arc<russh::client::Config>> = std::sync::OnceLock::new();
+    Arc::clone(CONFIG.get_or_init(|| Arc::new(russh::client::Config::default())))
 }
 
 impl SandboxClient {
@@ -420,6 +422,11 @@ impl SandboxClient {
         host_key_notifications: Option<Arc<crate::workspace_binding::HostKeyNotifications>>,
         bound_pod: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
     ) -> anyhow::Result<String> {
+        let has_live_bound_pod = bound_pod.as_ref().is_some_and(|rx| {
+            rx.borrow()
+                .as_ref()
+                .is_some_and(|hint| !hint.pod_uid.is_empty() && !hint.pod_ip.is_empty())
+        });
         // Subscribed before the first key read, so a key recorded in between
         // leaves a stored wakeup.
         let wakeups = AccessWakeups {
@@ -433,6 +440,14 @@ impl SandboxClient {
             connect_timeout: ACCESS_DIRECT_CONNECT_TIMEOUT,
             host_keys,
         };
+        // A pre-populated live BoundPodHint (direct warm-Pod slot) has no
+        // SandboxClaim to schedule or start; skipping the SandboxClaim refusal
+        // watchers avoids two guaranteed-404 kube-apiserver reads per create.
+        if has_live_bound_pod {
+            return self
+                .wait_for_workspace_access_ready_with(probe, timeout, wakeups)
+                .await;
+        }
         tokio::select! {
             proven = self.wait_for_workspace_access_ready_with(probe, timeout, wakeups) => proven,
             refusal = Box::pin(self.refused_for_no_capacity(env_id)) => Err(refusal.into()),
@@ -472,6 +487,7 @@ impl SandboxClient {
         // it never hides the key failure from the timeout's reason.
         let mut key = None;
         let mut transport = None;
+        let mut cached_host_key: Option<PinnedHostKey> = None;
         let started = tokio::time::Instant::now();
         let ready = tokio::time::timeout(timeout, async {
             loop {
@@ -479,7 +495,7 @@ impl SandboxClient {
                 let bound_pod = wakeups.bound_pod();
                 let attempt = tokio::time::timeout(
                     ACCESS_HANDSHAKE_TIMEOUT,
-                    self.pinned_key_exchange(probe, path, bound_pod.as_ref()),
+                    self.pinned_key_exchange(probe, path, bound_pod.as_ref(), &mut cached_host_key),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -491,6 +507,9 @@ impl SandboxClient {
                     Ok(pod_uid) => return pod_uid,
                     Err(failure) => failure,
                 };
+                if matches!(failure, ProbeFailure::Key(_)) {
+                    cached_host_key = None;
+                }
                 wakeups.pause(&failure).await;
                 match failure {
                     ProbeFailure::Key(error) => {
@@ -518,10 +537,24 @@ impl SandboxClient {
         probe: AccessProbe<'_>,
         path: AccessProbePath,
         bound_pod: Option<&crate::runtime::BoundPodHint>,
+        cached_host_key: &mut Option<PinnedHostKey>,
     ) -> Result<String, ProbeFailure> {
-        let pinned = PinnedHostKey::current(probe.env_id, probe.host_keys)
-            .await
-            .map_err(ProbeFailure::Key)?;
+        if let (Some(cached), Some(bound)) = (cached_host_key.as_ref(), bound_pod)
+            && !bound.pod_uid.is_empty()
+            && cached.pod_uid.as_deref() != Some(bound.pod_uid.as_str())
+        {
+            *cached_host_key = None;
+        }
+        let pinned = match cached_host_key.as_ref() {
+            Some(cached) => cached.clone(),
+            None => {
+                let fresh = PinnedHostKey::current(probe.env_id, probe.host_keys)
+                    .await
+                    .map_err(ProbeFailure::Key)?;
+                *cached_host_key = Some(fresh.clone());
+                fresh
+            }
+        };
         // The bind that just recorded this Pod named its address. Only take
         // the direct-IP hint when its UID matches the Pod that recorded the
         // pinned host key; otherwise fall through to the live Pod read.

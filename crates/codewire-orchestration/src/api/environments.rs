@@ -1028,19 +1028,16 @@ pub(crate) async fn take_user_rate_limit(
     user_id: &str,
     what: &str,
 ) -> AppResult<()> {
-    let decision = async {
-        let mut connection = pool.acquire().await?;
-        rate_limit::take_for_user(&mut connection, limit, user_id).await
-    }
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, limit = limit.name, "rate limit unavailable");
-        coded(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "rate_limit_unavailable",
-            "request limits are temporarily unavailable; try again shortly",
-        )
-    })?;
+    let decision = rate_limit::take_for_user_batched(pool, limit, user_id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, limit = limit.name, "rate limit unavailable");
+            coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rate_limit_unavailable",
+                "request limits are temporarily unavailable; try again shortly",
+            )
+        })?;
     if decision.allowed {
         Ok(())
     } else {

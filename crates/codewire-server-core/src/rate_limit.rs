@@ -12,6 +12,9 @@
 use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 
+mod batch;
+pub use batch::take_for_user_batched;
+
 /// A named limit: at most `default_max` requests per `window_secs`, counted
 /// under keys `<key_prefix>:<subject>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,12 +378,7 @@ pub async fn take_for_user(
     limit: &Limit,
     user_id: &str,
 ) -> Result<Decision, sqlx::Error> {
-    let max = max_in_force(&mut *connection, limit, Some(user_id)).await?;
-    let now = database_now(&mut *connection).await?;
-    counted(
-        limit,
-        consume(connection, &limit.key(user_id), limit.window_secs, max, now).await,
-    )
+    batch::take_one_for_user(connection, limit, user_id).await
 }
 
 /// Counts one request against a limit with no per-user count, such as the

@@ -37,10 +37,15 @@ async fn race_refusal<T>(
     ctx: &WorkerContext,
     placement: &Placement,
     env_id: &str,
+    bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
     wait: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
     let runtime = ctx.require_runtime()?;
-    race_refusal_with(wait, refused(runtime, &ctx.pool, placement, env_id)).await
+    race_refusal_with(
+        wait,
+        refused(runtime, &ctx.pool, placement, env_id, bound_pod_hint),
+    )
+    .await
 }
 
 async fn race_refusal_with<T>(
@@ -67,6 +72,7 @@ pub(in crate::worker) async fn wait_ready(
         ctx,
         placement,
         env_id,
+        None,
         runtime.wait_ready(placement, env_id, timeout),
     )
     .await
@@ -86,10 +92,12 @@ pub(in crate::worker) async fn prove_access_fast(
     bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
 ) -> anyhow::Result<String> {
     let runtime = ctx.require_runtime()?;
+    let refusal_hint = bound_pod_hint.clone();
     race_refusal(
         ctx,
         placement,
         env_id,
+        refusal_hint,
         runtime.prove_access_fast(
             placement,
             env_id,
@@ -117,28 +125,56 @@ pub(in crate::worker) async fn wait_access_ready(
         ctx,
         placement,
         env_id,
+        None,
         runtime.wait_access_ready(placement, env_id, timeout, host_keys),
     )
     .await
 }
 
+async fn refusal_pod_uid(
+    runtime: &dyn crate::runtime::RuntimeDriver,
+    placement: &Placement,
+    env_id: &str,
+    bound_pod_hint: Option<&tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
+) -> Option<String> {
+    if let Some(uid) = bound_pod_hint.and_then(|rx| {
+        rx.borrow()
+            .as_ref()
+            .map(|hint| hint.pod_uid.clone())
+            .filter(|uid| !uid.is_empty())
+    }) {
+        return Some(uid);
+    }
+    runtime
+        .current_member(placement, env_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|pod| pod.uid)
+}
+
 /// Ends once the Pod the environment's claim names now has a recorded
 /// refusal, and never otherwise. A read that fails is tried again; only the
-/// current Pod's own record counts, never an earlier Pod's.
+/// current Pod's own record counts, never an earlier Pod's. When a live
+/// `bound_pod_hint` already names the bound Pod's UID, read its refusal rows
+/// directly without issuing redundant kube-apiserver lookups.
 async fn refused(
     runtime: &dyn crate::runtime::RuntimeDriver,
     pool: &PgPool,
     placement: &Placement,
     env_id: &str,
+    bound_pod_hint: Option<tokio::sync::watch::Receiver<Option<crate::runtime::BoundPodHint>>>,
 ) -> anyhow::Error {
     loop {
-        if let Ok(Some(pod)) = runtime.current_member(placement, env_id).await {
-            if let Ok(Some(hosts)) = crate::egress::front_door_hosts::unserved(pool, &pod.uid).await
+        if let Some(pod_uid) =
+            refusal_pod_uid(runtime, placement, env_id, bound_pod_hint.as_ref()).await
+        {
+            if let Ok(Some(hosts)) = crate::egress::front_door_hosts::unserved(pool, &pod_uid).await
             {
                 return FrontDoorHostsUnserved { hosts }.into();
             }
             if let Ok(Some(refusal)) =
-                crate::egress::front_door_hosts::refusal(pool, &pod.uid).await
+                crate::egress::front_door_hosts::refusal(pool, &pod_uid).await
                 && let Some(refused) = bound_secrets_refused_from(refusal)
             {
                 return refused.into();
@@ -328,5 +364,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ok, "pod-uid");
+    }
+
+    #[tokio::test]
+    async fn refused_uses_bound_pod_hint_without_calling_current_member() {
+        let runtime = crate::runtime::fake::FakeRuntimeDriver::default();
+        let (_tx, bound_pod_hint) =
+            tokio::sync::watch::channel(Some(crate::runtime::BoundPodHint {
+                pod_name: "cw-dpool-test".to_owned(),
+                pod_uid: "pod-uid-hinted".to_owned(),
+                pod_ip: "10.244.0.10".to_owned(),
+            }));
+        let placement = Placement::new("dev-sandboxes");
+
+        // FakeRuntimeDriver::current_member returns an error ("not scripted"),
+        // so resolving `pod-uid-hinted` proves the hint bypassed the K8s read.
+        let uid = refusal_pod_uid(&runtime, &placement, "env-1", Some(&bound_pod_hint)).await;
+        assert_eq!(uid.as_deref(), Some("pod-uid-hinted"));
+
+        let fallback = refusal_pod_uid(&runtime, &placement, "env-1", None).await;
+        assert_eq!(fallback, None);
     }
 }

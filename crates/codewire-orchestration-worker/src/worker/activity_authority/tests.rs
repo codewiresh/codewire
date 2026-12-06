@@ -1136,3 +1136,27 @@ async fn claim_inline_creating_and_locked_env_reads_are_atomic_and_fenced() {
     assert!(is_authority_lost(&refused));
     tx.rollback().await.unwrap();
 }
+
+#[tokio::test]
+async fn run_while_authoritative_for_states_after_commit_defers_first_poll() {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+        .unwrap();
+    let authority = ActivityAuthority {
+        pool,
+        environment_id: "env-deferred".to_owned(),
+        desired_state: "started".to_owned(),
+        operation_generation: 1,
+        claim_run: None,
+    };
+
+    // Completes before AUTHORITY_POLL_INTERVAL without touching Postgres at t = 0.
+    let value = authority
+        .run_while_authoritative_for_states_after_commit(&["creating"], async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<_, anyhow::Error>("proven")
+        })
+        .await
+        .expect("future finishing before AUTHORITY_POLL_INTERVAL must not poll Postgres at t = 0");
+    assert_eq!(value, "proven");
+}

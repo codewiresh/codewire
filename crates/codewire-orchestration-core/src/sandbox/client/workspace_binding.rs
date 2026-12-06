@@ -866,6 +866,14 @@ impl SandboxClient {
     ) -> anyhow::Result<ProbeResult> {
         let claim = claim_name(env_id);
         let hint = hint_name.trim();
+        // Direct warm-Pod slots have no SandboxClaim or Sandbox CR; probe the
+        // Pod alone first to avoid two guaranteed-404 kube-apiserver reads.
+        if hint.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX) {
+            let hinted_pod = self.pods().get_opt(hint).await.ok().flatten();
+            if let Some(direct_probe) = self.probe_direct_warm_pod(env_id, hinted_pod).await? {
+                return Ok(direct_probe);
+            }
+        }
         let (claim_res, hinted_sb, mut hinted_pod) = if !hint.is_empty() {
             let sandboxes = self.sandboxes();
             let pods = self.pods();

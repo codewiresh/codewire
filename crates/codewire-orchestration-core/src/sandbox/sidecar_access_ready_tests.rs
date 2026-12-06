@@ -17,6 +17,7 @@ const TEST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 struct RecordedWithPod {
     pod_uid: String,
     key: String,
+    reads: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -25,6 +26,7 @@ impl HostKeyStore for RecordedWithPod {
         &self,
         _environment_id: &str,
     ) -> Result<Option<(i64, String)>, sqlx::Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(Some((1, self.key.clone())))
     }
 
@@ -32,6 +34,7 @@ impl HostKeyStore for RecordedWithPod {
         &self,
         _environment_id: &str,
     ) -> Result<Option<(i64, Option<String>, String)>, sqlx::Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(Some((1, Some(self.pod_uid.clone()), self.key.clone())))
     }
 }
@@ -109,9 +112,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
     });
 
     let client = unused_kube_client();
+    let host_key_reads = Arc::new(AtomicUsize::new(0));
     let host_keys = RecordedWithPod {
         pod_uid: POD_UID.to_owned(),
         key: key_openssh,
+        reads: Arc::clone(&host_key_reads),
     };
     let (_tx, bound_pod) = watch::channel(Some(BoundPodHint {
         pod_name: "workspace-standard".to_owned(),
@@ -141,6 +146,11 @@ async fn proxy_eof_before_guest_ssh_bind_retries_fast_instead_of_polling() {
     server.abort();
     assert_eq!(proven_uid, POD_UID);
     assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        host_key_reads.load(Ordering::SeqCst),
+        1,
+        "transport retries must reuse the cached pinned host key instead of re-querying Postgres"
+    );
     assert_eq!(
         auth_calls.load(Ordering::SeqCst),
         0,
@@ -204,9 +214,11 @@ async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
     });
 
     let client = unused_kube_client();
+    let wrong_key_reads = Arc::new(AtomicUsize::new(0));
     let host_keys = RecordedWithPod {
         pod_uid: POD_UID.to_owned(),
         key: host_key(21).public_key().to_openssh().unwrap(),
+        reads: Arc::clone(&wrong_key_reads),
     };
     let (_tx, bound_pod) = watch::channel(Some(BoundPodHint {
         pod_name: "workspace-standard".to_owned(),
@@ -234,6 +246,45 @@ async fn wrong_host_key_still_classifies_as_key_failure_and_refuses() {
         error.to_string().contains("recorded host key"),
         "timeout must preserve the recorded host key reason: {error}"
     );
+    assert!(
+        wrong_key_reads.load(Ordering::SeqCst) >= 2,
+        "key failures must invalidate the cached host key and re-read Postgres"
+    );
+}
+
+/// Direct warm-Pod creates pass a pre-populated live `BoundPodHint` and have
+/// no `SandboxClaim`; `prove_workspace_access_fast` must not issue kube-apiserver
+/// `SandboxClaim` refusal reads while waiting on the guest host key.
+#[tokio::test]
+async fn live_bound_pod_hint_skips_sandbox_claim_refusal_watchers() {
+    struct MissingHostKey;
+    #[async_trait::async_trait]
+    impl HostKeyStore for MissingHostKey {
+        async fn current_host_key(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Option<(i64, String)>, sqlx::Error> {
+            Ok(None)
+        }
+    }
+
+    let client = unused_kube_client();
+    let (_tx, bound_pod) = watch::channel(Some(BoundPodHint {
+        pod_name: "cw-dpool-test-abc".to_owned(),
+        pod_uid: POD_UID.to_owned(),
+        pod_ip: "127.0.0.1".to_owned(),
+    }));
+    let err = client
+        .prove_workspace_access_fast(
+            ENVIRONMENT,
+            Duration::from_millis(30),
+            &MissingHostKey,
+            None,
+            Some(bound_pod),
+        )
+        .await
+        .expect_err("missing host key must time out cleanly without kube-apiserver calls");
+    assert!(err.to_string().contains("timed out"), "{err}");
 }
 
 /// Fast transport retries start tight for the immediate post-bind startup

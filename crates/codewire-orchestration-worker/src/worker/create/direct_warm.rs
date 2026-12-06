@@ -13,7 +13,9 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, Patch, PatchParams};
 use tokio::sync::watch;
 
-use super::super::activity_authority::{ActivityAuthority, is_authority_lost};
+use super::super::activity_authority::{
+    ActivityAuthority, await_external_mutation, is_authority_lost,
+};
 use super::super::env_data::EnvironmentRow;
 use super::super::environment_auth::WorkspaceCredentialScope;
 use super::super::start_timing::{
@@ -26,13 +28,13 @@ use super::super::workspace_binding::{
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, DaemonRead,
-    ReconciledRuntime, SandboxWorkerCfg, elapsed_meta, emit_create_log, front_door_hosts,
-    observe_create_stage, pool_route, readiness_wait, ready_timeout_for_environment,
-    run_template_mutation, validate_template_metadata,
+    ReconciledRuntime, SandboxWorkerCfg, elapsed_meta, front_door_hosts, observe_create_stage,
+    pool_route, readiness_wait, ready_timeout_for_environment, validate_template_metadata,
 };
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools;
 use crate::runtime::{BoundPodHint, Placement, RenderingIntent};
+use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
     direct_claim_name, direct_warm_pool_enabled, identity_label_json_patch,
     store::{
@@ -134,8 +136,11 @@ pub async fn try_direct_warm_create(
         return Ok(None);
     };
 
-    // Single template-mutation fence around both 1-RTT K8s calls so they run
-    // truly in parallel without self-serializing on Postgres FOR NO KEY UPDATE.
+    // TX1 already verified authority, template metadata, and recorded backend
+    // anchors for this leased slot. Run the two K8s calls without holding an
+    // open Postgres transaction so 100-way bursts never pin the DB pool across
+    // kube-apiserver latency or 429 retries; TX2 re-fences authority and
+    // template metadata before committing the binding and cleans up on loss.
     let placement = Placement::new(&leased.slot.namespace);
     let patch_body = identity_label_json_patch(
         &leased.slot.pod_uid,
@@ -146,7 +151,7 @@ pub async fn try_direct_warm_create(
     let slot_ns = leased.slot.namespace.clone();
     let slot_pod_name = leased.slot.pod_name.clone();
     let already_stamped = leased.already_stamped;
-    run_template_mutation(authority, intent, CREATE_MUTATION_STATES, async {
+    await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {
                 Ok(())
@@ -160,18 +165,19 @@ pub async fn try_direct_warm_create(
     })
     .await?;
 
-    let (proven_pod_uid, daemon_read) = commit_binding_and_prove(
-        ctx,
+    let (proven_pod_uid, gateway_elapsed, daemon_read) =
+        commit_binding_and_prove(ctx, authority, &placement, intent, &leased, profile).await?;
+
+    finalize_direct_create(
         authority,
-        &placement,
-        &leased.slot,
-        leased.initial_bootstrap,
+        leased.slot,
+        proven_pod_uid,
+        gateway_elapsed,
+        daemon_read,
         env_id,
         profile,
     )
-    .await?;
-
-    finalize_direct_create(authority, leased.slot, proven_pod_uid, daemon_read, env_id).await
+    .await
 }
 
 struct LeasedDirectSlot {
@@ -340,18 +346,44 @@ async fn commit_binding_and_prove(
     ctx: &WorkerContext,
     authority: &ActivityAuthority,
     placement: &Placement,
-    slot: &WarmPoolSlotRow,
-    initial_bootstrap: CapturedBootstrap,
-    env_id: &str,
+    intent: &RenderingIntent,
+    leased: &LeasedDirectSlot,
     profile: StartProfile,
-) -> anyhow::Result<(String, DaemonRead)> {
-    // TX2: Commit Pod-scoped workspace binding and wake parked BindWorkspace.
+) -> anyhow::Result<(String, Duration, DaemonRead)> {
+    let slot = &leased.slot;
+    let env_id = intent.identity.environment_id.as_str();
+    // TX2: Re-fence authority and template metadata (since K8s mutations ran
+    // without holding a DB transaction), commit Pod-scoped workspace binding,
+    // and wake parked BindWorkspace.
     let bind_started = std::time::Instant::now();
     let mut tx = authority.pool().begin().await?;
-    let locked_env = authority
+    let locked_env = match authority
         .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
-        .await?;
-    let captured = pod_scope_capture(&locked_env).unwrap_or(initial_bootstrap);
+        .await
+        .and_then(|env| {
+            validate_template_metadata(&env, intent)?;
+            Ok(env)
+        }) {
+        Ok(env) => env,
+        Err(error) => {
+            // Best-effort rollback before cleaning up any access objects created
+            // during the unlocked K8s phase if a racing destroy took over.
+            let _ = tx.rollback().await;
+            if is_authority_lost(&error)
+                && let Ok(runtime) = ctx.require_runtime()
+                && let Err(cleanup_err) = runtime.delete_access(placement, env_id).await
+            {
+                tracing::warn!(
+                    env = env_id,
+                    error = %cleanup_err,
+                    "direct warm create lost authority before bind; access cleanup failed"
+                );
+            }
+            return Err(error);
+        }
+    };
+    let captured =
+        pod_scope_capture(&locked_env).unwrap_or_else(|| leased.initial_bootstrap.clone());
     let record = BindingRecord {
         environment_id: env_id.to_owned(),
         organization_id: locked_env.org_id.clone(),
@@ -394,10 +426,11 @@ async fn commit_binding_and_prove(
     // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
     wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
-    // Prove workspace SSH access directly on the bound Pod IP.
+    // Prove workspace SSH access directly on the bound Pod IP. TX2 just verified
+    // authority, so defer the first background authority poll by one interval.
     let gateway_started = std::time::Instant::now();
     let proven_pod_uid = authority
-        .run_while_authoritative_for_states(
+        .run_while_authoritative_for_states_after_commit(
             CREATE_MUTATION_STATES,
             readiness_wait(front_door_hosts::prove_access_fast(
                 ctx,
@@ -410,21 +443,28 @@ async fn commit_binding_and_prove(
         )
         .await?;
     let gateway_elapsed = gateway_started.elapsed();
-
     let daemon_read = DaemonRead::spawn_at(ctx, &slot.namespace, env_id, Some(&slot.pod_ip));
-    let accepted = since_accepted(&ctx.pool, env_id).await;
-    let gateway_meta = Some(serde_json::json!({
-        "duration_ms": duration_ms(gateway_elapsed),
-        "namespace": slot.namespace,
-    }));
-    emit_create_log(
-        authority,
-        "access_ready",
-        "completed",
-        "",
-        with_since_accepted(gateway_meta, accepted),
-    )
-    .await?;
+    Ok((proven_pod_uid, gateway_elapsed, daemon_read))
+}
+
+async fn finalize_direct_create(
+    authority: &ActivityAuthority,
+    slot: WarmPoolSlotRow,
+    proven_pod_uid: String,
+    gateway_elapsed: Duration,
+    daemon_read: DaemonRead,
+    env_id: &str,
+    profile: StartProfile,
+) -> anyhow::Result<Option<CreateHandover>> {
+    let claim_name = direct_claim_name(env_id);
+    let claim_uid = slot.pod_uid.clone();
+    // Overlap daemon readiness RPC with accepted-time read, then commit
+    // access_ready + store_backend + creating -> running + mark_started +
+    // daemon_ready + publish_setup in one fenced transaction (TX3).
+    let (daemon, accepted) = tokio::join!(
+        daemon_read.finish(),
+        since_accepted(authority.pool(), env_id),
+    );
     observe_create_stage(
         StartStage::AccessReady,
         StartPath::Warm,
@@ -440,21 +480,13 @@ async fn commit_binding_and_prove(
             since,
         );
     }
-    Ok((proven_pod_uid, daemon_read))
-}
-
-async fn finalize_direct_create(
-    authority: &ActivityAuthority,
-    slot: WarmPoolSlotRow,
-    proven_pod_uid: String,
-    daemon_read: DaemonRead,
-    env_id: &str,
-) -> anyhow::Result<Option<CreateHandover>> {
-    let claim_name = direct_claim_name(env_id);
-    let claim_uid = slot.pod_uid.clone();
-    // TX3: Collect daemon status and commit store_backend + creating -> running
-    // + mark_started + daemon_ready + publish_setup in one fenced transaction.
-    let daemon = daemon_read.finish().await;
+    let gateway_meta = with_since_accepted(
+        Some(serde_json::json!({
+            "duration_ms": duration_ms(gateway_elapsed),
+            "namespace": slot.namespace,
+        })),
+        accepted,
+    );
     let mut defaults_generation = None;
     let mut daemon_ready = false;
     let mut daemon_msg_meta = None;
@@ -498,23 +530,27 @@ async fn finalize_direct_create(
     let started_meta = serde_json::json!({ "kind": "started_at" });
     let mut log_ids = vec![
         uuid::Uuid::new_v4().simple().to_string(),
+        uuid::Uuid::new_v4().simple().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().simple().to_string(),
     ];
     let mut log_phases = vec![
+        "access_ready",
         "store_backend",
         "lifecycle_transition",
         "lifecycle_checkpoint",
         "mark_running",
     ];
     let mut log_messages = vec![
+        String::new(),
         "Backend updated".to_owned(),
         "state transition creating -> running".to_owned(),
         "started timestamp recorded".to_owned(),
         "Sandbox running".to_owned(),
     ];
     let mut log_metadatas = vec![
+        gateway_meta,
         None,
         Some(transition_meta.clone()),
         Some(started_meta.clone()),
@@ -611,60 +647,6 @@ async fn finalize_direct_create(
     }))
 }
 
-const PATCH_429_RETRY_BASE_DELAYS: [Duration; 3] = [
-    Duration::from_millis(50),
-    Duration::from_millis(150),
-    Duration::from_millis(350),
-];
-const PATCH_429_JITTER_MAX_MS: u64 = 40;
-
-fn is_k8s_too_many_requests(error: &kube::Error) -> bool {
-    matches!(error, kube::Error::Api(resp) if resp.code == 429)
-}
-
-fn jittered_retry_delay(base: Duration, attempt: usize) -> Duration {
-    if base.is_zero() {
-        return Duration::ZERO;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::from(d.subsec_nanos()));
-    let jitter_ms =
-        nanos.wrapping_add((attempt as u64).wrapping_mul(17)) % (PATCH_429_JITTER_MAX_MS + 1);
-    base + Duration::from_millis(jitter_ms)
-}
-
-async fn retry_k8s_too_many_requests<T, F, Fut>(
-    pod_name: &str,
-    base_delays: &[Duration],
-    mut op: F,
-) -> Result<T, kube::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, kube::Error>>,
-{
-    let mut attempt = 0;
-    loop {
-        match op().await {
-            Ok(value) => return Ok(value),
-            Err(error) if is_k8s_too_many_requests(&error) && attempt < base_delays.len() => {
-                let delay = jittered_retry_delay(base_delays[attempt], attempt);
-                attempt += 1;
-                tracing::warn!(
-                    pod = pod_name,
-                    attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    "direct warm-Pod identity patch received 429 TooManyRequests; retrying"
-                );
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 async fn patch_direct_pod_identity(
     kube: &kube::Client,
     namespace: &str,
@@ -677,7 +659,7 @@ async fn patch_direct_pod_identity(
         serde_json::from_value(patch.clone())
             .map_err(|error| anyhow::anyhow!("decode direct warm-Pod JSON patch: {error}"))?,
     );
-    retry_k8s_too_many_requests(pod_name, &PATCH_429_RETRY_BASE_DELAYS, || {
+    retry_paced_k8s_mutation("patch_pod_identity", pod_name, || {
         pods.patch(pod_name, &patch_params, &patch)
     })
     .await
@@ -755,69 +737,5 @@ mod tests {
             *runtime.ensure_access_calls.lock().unwrap(),
             vec!["ensure_access_for_create", "ensure_access"]
         );
-    }
-
-    fn k8s_api_error(code: u16, reason: &str) -> kube::Error {
-        kube::Error::Api(
-            kube::core::Status {
-                metadata: Default::default(),
-                status: Some(kube::core::response::StatusSummary::Failure),
-                message: format!("status {code}"),
-                reason: reason.to_owned(),
-                details: None,
-                code,
-            }
-            .boxed(),
-        )
-    }
-
-    #[tokio::test]
-    async fn patch_identity_retries_transient_429_and_succeeds() {
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let delays = [Duration::ZERO; 3];
-        let result = retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
-            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            async move {
-                if n < 2 {
-                    Err(k8s_api_error(429, "TooManyRequests"))
-                } else {
-                    Ok("patched")
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(result.unwrap(), "patched");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn patch_identity_does_not_retry_non_429_errors() {
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let delays = [Duration::ZERO; 3];
-        let result: Result<(), kube::Error> =
-            retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Err(k8s_api_error(409, "Conflict")) }
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn patch_identity_stops_after_bounded_429_retries() {
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let delays = [Duration::ZERO; 3];
-        let result: Result<(), kube::Error> =
-            retry_k8s_too_many_requests("cw-dpool-test", &delays, || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Err(k8s_api_error(429, "TooManyRequests")) }
-            })
-            .await;
-
-        assert!(is_k8s_too_many_requests(&result.unwrap_err()));
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 }

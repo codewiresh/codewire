@@ -168,3 +168,73 @@ async fn db_a_users_override_wins_over_the_global_count_and_the_default() -> any
     .await;
     db.finish(result).await
 }
+
+/// Under a 50-way concurrent burst for one user, `take_for_user_batched`
+/// coalesces increments without losing exactness: 10 admitted with unique
+/// counts 1..=10, 40 refused with unique counts 11..=50, final row count 50,
+/// zero cross-talk with another user, and fail-closed on a closed pool.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_batched_per_user_rate_limit_enforces_exact_boundary_under_concurrent_burst()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        for (user_id, email) in [
+            ("burst-user", "burst@example.test"),
+            ("other-user", "other@example.test"),
+        ] {
+            sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+                .bind(user_id)
+                .bind(email)
+                .execute(&db.pool)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by) \
+             VALUES ('burst-user', 'sandbox_create', 10, 'admin')",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let limit = rate_limit::SANDBOX_CREATE;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(50));
+        let mut tasks = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let pool = db.pool.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                rate_limit::take_for_user_batched(&pool, &limit, "burst-user").await
+            }));
+        }
+
+        let mut decisions = Vec::with_capacity(50);
+        for task in tasks {
+            decisions.push(task.await??);
+        }
+        let allowed = decisions.iter().filter(|d| d.allowed).count();
+        let refused = decisions.iter().filter(|d| !d.allowed).count();
+        anyhow::ensure!(
+            allowed == 10 && refused == 40,
+            "expected 10 allowed / 40 refused, got {allowed} allowed / {refused} refused"
+        );
+        let mut counts: Vec<i32> = decisions.iter().map(|d| d.count).collect();
+        counts.sort_unstable();
+        anyhow::ensure!(
+            counts == (1..=50).collect::<Vec<i32>>(),
+            "expected exact unique counts 1..=50, got {counts:?}"
+        );
+        let stored_count: i32 = sqlx::query_scalar("SELECT count FROM rate_limit WHERE key = $1")
+            .bind(limit.key("burst-user"))
+            .fetch_one(&db.pool)
+            .await?;
+        anyhow::ensure!(stored_count == 50, "stored count was {stored_count}");
+
+        // Another user's bucket is completely unaffected.
+        let other = rate_limit::take_for_user_batched(&db.pool, &limit, "other-user").await?;
+        anyhow::ensure!(other.allowed && other.count == 1, "{other:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

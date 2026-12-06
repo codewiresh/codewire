@@ -1548,6 +1548,78 @@ async fn probe_environment_with_hint_reads_in_one_parallel_rtt_and_falls_back_on
 }
 
 #[tokio::test]
+async fn probe_environment_with_hint_probes_direct_warm_pod_in_single_pod_get() {
+    let direct_pod_name = format!(
+        "{}1000m-1024mi-120gi-abc",
+        crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX
+    );
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let paths_srv = Arc::clone(&paths);
+    let direct_pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": direct_pod_name,
+            "namespace": NS,
+            "uid": POD_UID,
+            "labels": {
+                crate::sandbox::LABEL_ENV_ID: "env-direct",
+                crate::sandbox::LABEL_TYPE: "workspace",
+                crate::sandbox::DIRECT_WARM_POOL_LABEL: "true",
+            }
+        },
+        "spec": {
+            "serviceAccountName": codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT
+        },
+        "status": {
+            "phase": "Running",
+            "podIP": "10.244.0.77",
+            "conditions": [{"type": "Ready", "status": "True"}]
+        }
+    });
+
+    let pod_name_srv = direct_pod_name.clone();
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let paths = Arc::clone(&paths_srv);
+        let pod_val = direct_pod.clone();
+        let pod_name = pod_name_srv.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            paths.lock().unwrap().push(path.clone());
+            let (status, body) = if path.ends_with(&format!("/pods/{pod_name}")) {
+                (StatusCode::OK, pod_val)
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"kind": "Status", "status": "Failure", "code": 404}),
+                )
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+
+    let probe = sandboxes
+        .probe_environment_with_hint("env-direct", &direct_pod_name)
+        .await
+        .expect("direct warm pod probe succeeds");
+    assert!(probe.pod_exists && probe.claim_ready);
+    assert_eq!(probe.pod_name, direct_pod_name);
+    assert_eq!(probe.pod_uid, POD_UID);
+    assert_eq!(probe.pod_ip, "10.244.0.77");
+    let recorded = paths.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![format!("/api/v1/namespaces/{NS}/pods/{direct_pod_name}")],
+        "direct warm-Pod probe must issue only one Pod GET and zero SandboxClaim/Sandbox GETs"
+    );
+}
+
+#[tokio::test]
 async fn ensure_access_stack_overlaps_direct_udp_lookup_with_daemon_service_and_policy() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

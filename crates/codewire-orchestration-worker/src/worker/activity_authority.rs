@@ -890,6 +890,32 @@ impl ActivityAuthority {
             }
         }
     }
+
+    /// As [`Self::run_while_authoritative_for_states`], deferring the first
+    /// poll by [`AUTHORITY_POLL_INTERVAL`] when the caller just committed a
+    /// fenced transaction on the same `states`, avoiding a redundant `t = 0`
+    /// database round trip under burst load.
+    pub async fn run_while_authoritative_for_states_after_commit<F, T>(
+        &self,
+        states: &[&str],
+        future: F,
+    ) -> anyhow::Result<T>
+    where
+        F: Future<Output = anyhow::Result<T>>,
+    {
+        tokio::pin!(future);
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + AUTHORITY_POLL_INTERVAL,
+            AUTHORITY_POLL_INTERVAL,
+        );
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                result = &mut future => return result,
+                _ = interval.tick() => self.ensure_for_states(states).await?,
+            }
+        }
+    }
 }
 
 /// Whether Temporal describes a run as closed, with any close status. Only

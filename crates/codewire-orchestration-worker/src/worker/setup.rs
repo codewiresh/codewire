@@ -2540,11 +2540,23 @@ async fn run_setup(
             None
         }
     };
-    let (probe, environment_res, backend_res) = tokio::join!(
-        probe_fut,
-        load_environment(&ctx.pool, env_id),
-        load_backend_row(&ctx.pool, env_id),
-    );
+    let load_after_fut = async {
+        if after_create.is_some() {
+            let mut conn = ctx.pool.acquire().await.map_err(anyhow::Error::from)?;
+            let environment = super::env_data::load_environment_in(&mut conn, env_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("load environment {env_id}: {e}"))?;
+            let backend = super::env_data::load_backend_row_in(&mut conn, env_id).await?;
+            Ok::<_, anyhow::Error>((environment, backend))
+        } else {
+            let (environment_res, backend_res) = tokio::join!(
+                load_environment(&ctx.pool, env_id),
+                load_backend_row(&ctx.pool, env_id),
+            );
+            Ok((environment_res?, backend_res?))
+        }
+    };
+    let (probe, loaded_after) = tokio::join!(probe_fut, load_after_fut);
     if let Some(since) = since
         && let Some(probe) = probe.as_ref()
     {
@@ -2557,8 +2569,7 @@ async fn run_setup(
         );
     }
 
-    let environment = environment_res?;
-    let backend = backend_res?;
+    let (environment, backend) = loaded_after?;
     if final_reconcile_needed(after_create, &environment, &backend, probe.as_ref()) {
         super::create::reconcile_runtime_identity(
             ctx,

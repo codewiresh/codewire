@@ -359,7 +359,9 @@ const DEFAULT_DIRECT_UDP_LB_PORT_END: u16 = 60999;
 
 #[path = "client/bind_readiness.rs"]
 mod bind_readiness;
+mod rate_pace;
 pub(crate) use bind_readiness::runtime_bind_ready;
+pub use rate_pace::{is_k8s_too_many_requests, retry_paced_k8s_mutation};
 #[path = "client/resize.rs"]
 mod resize;
 use resize::{WorkspaceCompute, observed_cpu_sharing};
@@ -3742,17 +3744,8 @@ impl SandboxClient {
         name: &str,
         rendered: Value,
     ) -> anyhow::Result<()> {
-        let is_service = rendered.get("kind").and_then(Value::as_str) == Some("Service");
-        let obj: DynamicObject = serde_json::from_value(rendered)?;
-        let existing = match api.create(&PostParams::default(), &obj).await {
-            Ok(_) => return Ok(()),
-            Err(kube::Error::Api(e)) if e.code == 409 => api
-                .get(name)
-                .await
-                .map_err(|e| anyhow::anyhow!("get {name}: {e}"))?,
-            Err(e) => return Err(anyhow::anyhow!("create {name}: {e}")),
-        };
-        workspace_binding::replace_dynamic(api, name, obj, existing, is_service).await
+        self.ensure_dynamic_create_first_paced(api, name, rendered)
+            .await
     }
 
     async fn resolve_direct_udp_service_opts(
