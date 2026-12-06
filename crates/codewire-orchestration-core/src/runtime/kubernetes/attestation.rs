@@ -33,6 +33,20 @@ pub(super) async fn member(
         .transpose()
 }
 
+/// One named NetworkPolicy in `namespace`, or `None` when absent.
+pub(super) async fn network_policy(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+) -> anyhow::Result<Option<NetworkPolicyFacts>> {
+    let policies: Api<NetworkPolicy> = Api::namespaced(client.clone(), namespace);
+    policies
+        .get_opt(name)
+        .await?
+        .map(|policy| network_policy_facts(&policy.spec.unwrap_or_default()))
+        .transpose()
+}
+
 /// Every NetworkPolicy in `namespace`. One list read, so the lockdown check
 /// compares the policies as they stood together.
 pub(super) async fn network_policies(

@@ -582,6 +582,7 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 template: None,
                 warm_bridge: None,
                 direct_pool: Some(&direct_policy),
+                direct_claimed: None,
             },
             &[own(rendered()), named(name, direct_policy.clone())],
         ),
@@ -598,6 +599,7 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 template: None,
                 warm_bridge: None,
                 direct_pool: Some(&direct_policy),
+                direct_claimed: None,
             },
             &[own(rendered()), named(name, tampered_direct_policy)],
         ),
@@ -614,9 +616,242 @@ fn direct_warm_pool_network_policy_is_accepted_only_when_exact_spec_matches() {
                 template: None,
                 warm_bridge: None,
                 direct_pool: None,
+                direct_claimed: None,
             },
             &[own(rendered()), named(name, direct_policy)],
         ),
         differs(name)
+    );
+}
+
+fn broker_template_opts(profile: &str) -> crate::sandbox::template::TemplateOpts {
+    use crate::sandbox::template::{GatewayPeer, HostedEgressTemplate, TemplateOpts};
+
+    TemplateOpts {
+        server_namespace: "dev".into(),
+        runtime_profile: profile.into(),
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.10".into(),
+        hosted_egress: Some(HostedEgressTemplate {
+            stream_addr: "10.0.0.1:8089".into(),
+            binding_addr: "10.0.0.2:8087".into(),
+            fence_revision: "rev-1".into(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".into(),
+                gateway_name: "codewire-sandbox".into(),
+                gateway_namespace: "gateway-codewire".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.0.0.3:443".into(),
+            derp_addr: "derp.example=10.0.0.5:8443".into(),
+            cluster_dns_ip: "10.96.0.10".into(),
+            udp_relay_peers: Vec::new(),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn direct_warm_claimed_policy_renders_and_isolates_unclaimed_pods() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_STANDARD,
+        render_direct_warm_claimed_network_policy,
+    };
+
+    let standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    let claimed_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
+    };
+
+    // Standard broker claimed policy includes orchestration ingress + world UDP 31000.
+    let ingress_rules = claimed_facts.spec["ingress"].as_array().unwrap();
+    assert_eq!(ingress_rules.len(), 2);
+    assert_eq!(ingress_rules[1]["ports"][0]["protocol"], "UDP");
+    assert_eq!(ingress_rules[1]["ports"][0]["port"], 31000);
+
+    // Commodity broker claimed policy omits world UDP 31000 ingress (#5002, #6836).
+    let commodity_claimed =
+        render_direct_warm_claimed_network_policy(&broker_template_opts(RUNTIME_PROFILE_COMMODITY));
+    assert_eq!(
+        commodity_claimed["spec"]["ingress"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Selector isolation: unclaimed direct warm Pod (no environment-id) is NOT selected.
+    let unclaimed_direct = guest(&[
+        (LABEL_TYPE, "workspace"),
+        (EGRESS_MODE_LABEL, EGRESS_MODE_BROKER),
+        (
+            crate::sandbox::DIRECT_WARM_POOL_LABEL,
+            "cw-pool-500m-1024mi-5gi-6b714524",
+        ),
+    ]);
+    assert!(
+        !may_select(&claimed_facts, &unclaimed_direct),
+        "unclaimed warm Pod must not be selected by cw-direct-warm-claimed"
+    );
+    assert!(
+        !selects_direct_claimed(&claimed_facts, &unclaimed_direct),
+        "unclaimed warm Pod must not satisfy selects_direct_claimed"
+    );
+
+    let mut direct_guest = bound();
+    direct_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-500m-1024mi-5gi-6b714524".into(),
+    );
+    assert!(may_select(&claimed_facts, &direct_guest));
+    assert!(selects_direct_claimed(&claimed_facts, &direct_guest));
+}
+
+#[test]
+fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_STANDARD, render_direct_warm_claimed_network_policy,
+        render_direct_warm_pool_network_policy,
+    };
+
+    let standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    let claimed_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let pool_facts = NetworkPolicyFacts {
+        spec: render_direct_warm_pool_network_policy(&standard_opts)["spec"].clone(),
+    };
+
+    let mut direct_guest = bound();
+    direct_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-500m-1024mi-5gi-6b714524".into(),
+    );
+
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+    let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+    let expected_direct = LockdownExpected {
+        own: Some(&rendered()),
+        template: None,
+        warm_bridge: None,
+        direct_pool: Some(&pool_facts),
+        direct_claimed: Some(&claimed_facts),
+    };
+
+    // Exact cw-direct-warm-claimed satisfies lockdown without cw-daemon-net-<env>.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    // Rolling-upgrade compatibility: both cw-daemon-net-<env> and exact cw-direct-warm-claimed pass.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                own(rendered()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+            ],
+        ),
+        Ok(())
+    );
+
+    // Drifted/tampered cw-direct-warm-claimed fails closed (with or without cw-daemon-net-<env>).
+    let mut tampered_claimed = claimed_facts.clone();
+    tampered_claimed.spec["egress"] = json!([{}]);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, tampered_claimed.clone()),
+            ],
+        ),
+        differs(claimed_name)
+    );
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                own(rendered()),
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, tampered_claimed),
+            ],
+        ),
+        differs(claimed_name)
+    );
+
+    // Extra/unknown policy selecting the direct Pod still fails closed alongside cw-direct-warm-claimed.
+    let extra = NetworkPolicyFacts {
+        spec: json!({
+            "podSelector": {},
+            "policyTypes": ["Egress"],
+            "egress": [{}],
+        }),
+    };
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+                named("allow-all", extra),
+            ],
+        ),
+        differs("allow-all")
+    );
+
+    // Non-direct Pod MUST still require its exact per-env cw-daemon-net-<env>.
+    let non_direct = bound();
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &non_direct,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+            ],
+        ),
+        Err(LockdownRefusal::PolicyMissing)
+    );
+
+    // Pod owned by a Sandbox controller is never treated as a direct-warm Pod.
+    let mut controlled = direct_guest.clone();
+    controlled.controllers.push(crate::runtime::ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".into(),
+        kind: "Sandbox".into(),
+        name: "sbx-1".into(),
+        uid: SANDBOX_UID.into(),
+    });
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &controlled,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, pool_facts.clone()),
+                named(claimed_name, claimed_facts.clone()),
+            ],
+        ),
+        Err(LockdownRefusal::PolicyMissing)
     );
 }

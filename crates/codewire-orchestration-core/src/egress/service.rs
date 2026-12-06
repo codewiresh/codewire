@@ -401,14 +401,24 @@ impl EgressServiceState {
                 .map_err(|error| unavailable("render the guest's template NetworkPolicy", error))?,
             None => None,
         };
-        let rendered_direct_pool = if facts.controllers.is_empty()
+        let is_direct = facts.controllers.is_empty()
             && facts
                 .labels
-                .contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL)
-        {
+                .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+                .is_some_and(|v| !v.is_empty());
+        let rendered_direct_pool = if is_direct {
             self.attestation
                 .rendered_direct_warm_pool_network_policy(isolation)
                 .map_err(|error| unavailable("render the direct warm-pool NetworkPolicy", error))?
+        } else {
+            None
+        };
+        let rendered_direct_claimed = if is_direct {
+            self.attestation
+                .rendered_direct_warm_claimed_network_policy(isolation, runtime_class)
+                .map_err(|error| {
+                    unavailable("render the direct warm-claimed NetworkPolicy", error)
+                })?
         } else {
             None
         };
@@ -425,6 +435,7 @@ impl EgressServiceState {
                 template: rendered_template.as_ref(),
                 warm_bridge: rendered_bridge.as_ref(),
                 direct_pool: rendered_direct_pool.as_ref(),
+                direct_claimed: rendered_direct_claimed.as_ref(),
             },
             &live,
         )

@@ -882,6 +882,17 @@ pub trait RuntimeAttestation: Send + Sync {
         Ok(None)
     }
 
+    /// The static cluster-owned `cw-direct-warm-claimed` NetworkPolicy rendered
+    /// for claimed broker-mode direct warm-pool Pods (#7140), in the form
+    /// [`Self::workspace_network_policies`] reads back.
+    fn rendered_direct_warm_claimed_network_policy(
+        &self,
+        _isolation: Isolation,
+        _runtime_class: Option<&str>,
+    ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
+        Ok(None)
+    }
+
     /// The NetworkPolicy this runtime renders for the workspace of
     /// `environment_id`: what [`Self::workspace_network_policies`] reads back
     /// while nobody has changed it. `None` when this deployment leaves

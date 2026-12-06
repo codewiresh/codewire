@@ -198,10 +198,18 @@ impl SandboxClient {
     }
 
     /// Ensures the post-bind per-environment access objects (`cw-daemon-<env>`
-    /// ClusterIP Service and `cw-daemon-net-<env>` NetworkPolicy) on a
-    /// dedicated concurrency semaphore, overlapped with `bound -> access_ready`
-    /// and awaited before transitioning to `running`.
-    pub async fn ensure_post_bind_access_stack(&self, opts: &TemplateOpts) -> anyhow::Result<()> {
+    /// ClusterIP Service, and `cw-daemon-net-<env>` NetworkPolicy when
+    /// `create_network_policy` is true) on a dedicated concurrency semaphore,
+    /// overlapped with `bound -> access_ready` and awaited before transitioning
+    /// to `running`. When the static cluster-owned `cw-direct-warm-claimed`
+    /// policy is verified current, direct warm creates pass
+    /// `create_network_policy = false` to skip the redundant per-environment
+    /// NetworkPolicy (#7140).
+    pub async fn ensure_post_bind_access_stack(
+        &self,
+        opts: &TemplateOpts,
+        create_network_policy: bool,
+    ) -> anyhow::Result<()> {
         if opts.environment_id.trim().is_empty() {
             anyhow::bail!("ensure post-bind access stack: environment_id is required");
         }
@@ -214,8 +222,9 @@ impl SandboxClient {
             render_workspace_daemon_service(&self.namespace, opts),
         );
         let network_policy = async {
-            if opts.network_policy_management.is_empty()
-                || opts.network_policy_management == "Managed"
+            if create_network_policy
+                && (opts.network_policy_management.is_empty()
+                    || opts.network_policy_management == "Managed")
             {
                 self.ensure_dynamic_create_first_on(
                     sem,
@@ -402,7 +411,10 @@ mod tests {
             "pre-bind access stack must create only direct-UDP Service before bind"
         );
 
-        client.ensure_post_bind_access_stack(&opts).await.unwrap();
+        client
+            .ensure_post_bind_access_stack(&opts, true)
+            .await
+            .unwrap();
         let post_bind: std::collections::BTreeSet<_> =
             std::mem::take(&mut *created.lock().unwrap())
                 .into_iter()
@@ -419,7 +431,24 @@ mod tests {
                     workspace_daemon_network_policy_name(&opts.environment_id),
                 ),
             ]),
-            "post-bind access stack must create cw-daemon-<env> Service and NetworkPolicy"
+            "post-bind access stack with create_network_policy=true must create cw-daemon-<env> Service and NetworkPolicy"
+        );
+
+        // When cw-direct-warm-claimed covers the claimed direct-warm Pod,
+        // post-bind access stack skips cw-daemon-net-<env> and creates only
+        // the cw-daemon-<env> Service.
+        client
+            .ensure_post_bind_access_stack(&opts, false)
+            .await
+            .unwrap();
+        let post_bind_shared = std::mem::take(&mut *created.lock().unwrap());
+        assert_eq!(
+            post_bind_shared,
+            vec![(
+                "Service".to_owned(),
+                workspace_daemon_service_name(&opts.environment_id),
+            )],
+            "post-bind access stack with create_network_policy=false must skip cw-daemon-net-<env>"
         );
 
         // Fresh create with direct-UDP disabled must perform zero K8s calls pre-bind.

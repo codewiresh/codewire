@@ -28,9 +28,12 @@ use crate::runtime::kubernetes::warm_pools::{
     runtime_classes, selector_of, settle_budget,
 };
 use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPools};
-use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, TemplateOpts};
+use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, TemplateOpts};
 use crate::sandbox::warm_pool::shape_label;
-use crate::sandbox::{DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID};
+use crate::sandbox::{
+    DIRECT_WARM_CLAIMED_NETWORK_POLICY, DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY,
+    LABEL_ENV_ID,
+};
 use crate::worker_config::SandboxWorkerCfg;
 
 /// Maximum new direct warm-Pod slots created per reconcile pass.
@@ -495,8 +498,26 @@ async fn verify_direct_pool_network_policy(
             policy = DIRECT_WARM_POOL_NETWORK_POLICY,
             "direct warm pool: cluster NetworkPolicy missing or drifted from broker rendering; holding promotions"
         );
+        return Ok(false);
     }
-    Ok(matches)
+    if let Some(live_claimed) = live
+        .iter()
+        .find(|p| p.name == DIRECT_WARM_CLAIMED_NETWORK_POLICY)
+    {
+        let expected_claimed = runtime.rendered_direct_warm_claimed_network_policy(
+            Isolation::Standard,
+            Some(RUNTIME_CLASS_STANDARD),
+        )?;
+        if expected_claimed.as_ref() != Some(&live_claimed.facts) {
+            tracing::warn!(
+                namespace = %placement.namespace,
+                policy = DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+                "direct warm pool: cluster claimed NetworkPolicy drifted from broker rendering; holding promotions"
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn teardown_slot(

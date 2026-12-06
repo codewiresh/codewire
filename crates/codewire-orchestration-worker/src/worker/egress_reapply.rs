@@ -40,8 +40,57 @@ pub async fn run(ctx: Arc<WorkerContext>, reapplied: Arc<PoliciesReapplied>) {
             }
         };
         reapply_each(runtime, &targets).await;
+        verify_direct_claimed_policy(&ctx, runtime).await;
     };
     finish_within(SWEEP_BOUND, &reapplied, sweep).await;
+}
+
+/// Checks whether the static cluster-owned `cw-direct-warm-claimed` policy, if
+/// present in the sandbox namespace, matches the current broker rendering.
+/// Cluster-owned policies are reconciled via GitOps (orchestration cannot write
+/// them under `codewire-orchestration-network-policy`), so drift is logged
+/// loudly at startup before lockdown decisions begin.
+async fn verify_direct_claimed_policy(ctx: &WorkerContext, runtime: &dyn RuntimeDriver) {
+    let namespace = ctx.sandbox_cfg.sandbox_namespace.trim();
+    if namespace.is_empty() {
+        return;
+    }
+    let expected = match runtime.rendered_direct_warm_claimed_network_policy(
+        crate::runtime::Isolation::Standard,
+        Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD),
+    ) {
+        Ok(Some(expected)) => expected,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "egress policy re-apply: render cw-direct-warm-claimed"
+            );
+            return;
+        }
+    };
+    let live = match runtime.workspace_network_policies(namespace).await {
+        Ok(live) => live,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                namespace,
+                "egress policy re-apply: read workspace NetworkPolicies"
+            );
+            return;
+        }
+    };
+    if let Some(policy) = live
+        .iter()
+        .find(|policy| policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY)
+        && policy.facts != expected
+    {
+        tracing::warn!(
+            namespace,
+            policy = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+            "egress policy re-apply: cluster-owned claimed NetworkPolicy drifted from current broker rendering; GitOps reconciliation required"
+        );
+    }
 }
 
 /// Every environment with a live binding, with the intent its access stack

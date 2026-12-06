@@ -487,6 +487,15 @@ impl KubernetesRenderConfig {
         )
     }
 
+    pub fn direct_warm_claimed_network_policy(
+        &self,
+        isolation: Isolation,
+        runtime_class: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        self.workspace_policy_opts("", isolation, runtime_class)
+            .map(|opts| crate::sandbox::template::render_direct_warm_claimed_network_policy(&opts))
+    }
+
     /// The shape inputs a broker guest's policies render from, as the egress
     /// lockdown check expects them: broker mode from the broker settings,
     /// whatever the switch says (#6070), since only a guest whose Sandbox is

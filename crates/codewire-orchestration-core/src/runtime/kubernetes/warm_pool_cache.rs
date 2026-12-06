@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 
 use kube::api::DynamicObject;
 
+use super::attestation;
 use super::pools::{live_pool_current, members_current};
 use super::warm_pools::pool_observed_by_capable_controller;
+use crate::runtime::NetworkPolicyFacts;
 use crate::sandbox::client::{
     SandboxClient, WorkspacePvc, direct_udp_port_range, pick_free_direct_udp_port,
 };
-use crate::sandbox::template::TemplateOpts;
+use crate::sandbox::template::{TemplateOpts, render_direct_warm_claimed_network_policy};
 use crate::sandbox::warm_pool::WarmPoolObjects;
 
 /// Age past which a cached pool readiness answer is read live again. Set to 3x
@@ -38,6 +40,15 @@ const REFRESH_DEBOUNCE: Duration = Duration::from_millis(500);
 const DIRECT_UDP_PORTS_TTL: Duration = Duration::from_secs(30);
 /// Refresh cached direct-UDP Service ports in the background once older than this.
 const DIRECT_UDP_PORTS_REFRESH_AGE: Duration = Duration::from_secs(15);
+/// Age past which a cached live `cw-direct-warm-claimed` NetworkPolicy lookup
+/// is re-fetched from Kubernetes.
+const DIRECT_CLAIMED_POLICY_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct CachedDirectClaimedPolicy {
+    facts: Option<NetworkPolicyFacts>,
+    checked_at: Instant,
+}
 
 #[derive(Clone, Debug)]
 struct CachedDirectUdpPorts {
@@ -90,6 +101,10 @@ pub(crate) struct WarmPoolCache {
     /// Singleflight lock coalescing cold/expired `used_direct_udp_ports` LIST
     /// refreshes so a 100-way burst executes one Service LIST instead of 100.
     direct_udp_refresh: tokio::sync::Mutex<()>,
+    direct_claimed_policies: Mutex<HashMap<String, CachedDirectClaimedPolicy>>,
+    /// Singleflight lock coalescing `cw-direct-warm-claimed` NetworkPolicy GETs
+    /// across a burst so 100 creates share one lookup per TTL window.
+    direct_claimed_refresh: tokio::sync::Mutex<()>,
     refreshing: Mutex<HashMap<PoolKey, Instant>>,
 }
 
@@ -292,6 +307,39 @@ impl WarmPoolCache {
     /// Acquires the singleflight guard around a cold/stale direct-UDP Service LIST.
     pub(crate) async fn lock_direct_udp_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.direct_udp_refresh.lock().await
+    }
+
+    pub(crate) fn cached_direct_claimed_policy(
+        &self,
+        namespace: &str,
+    ) -> Option<Option<NetworkPolicyFacts>> {
+        self.direct_claimed_policies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(namespace)
+            .filter(|entry| entry.checked_at.elapsed() < DIRECT_CLAIMED_POLICY_TTL)
+            .map(|entry| entry.facts.clone())
+    }
+
+    pub(crate) fn store_direct_claimed_policy(
+        &self,
+        namespace: &str,
+        facts: Option<NetworkPolicyFacts>,
+    ) {
+        self.direct_claimed_policies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                namespace.to_owned(),
+                CachedDirectClaimedPolicy {
+                    facts,
+                    checked_at: Instant::now(),
+                },
+            );
+    }
+
+    pub(crate) async fn lock_direct_claimed_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.direct_claimed_refresh.lock().await
     }
 
     /// Whether a refresh of the pool may start now.
@@ -497,206 +545,76 @@ fn ready(sandbox: &DynamicObject) -> bool {
             })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const NS: &str = "sandboxes";
-    const POOL: &str = "cw-pool-a";
-
-    fn member(uid: &str) -> CachedMember {
-        CachedMember {
-            sandbox_uid: uid.to_owned(),
-            pvc: WorkspacePvc::VolumeLess,
-            verified_at: Instant::now(),
+/// Whether the static cluster-owned `cw-direct-warm-claimed` NetworkPolicy is
+/// present in `namespace` and matches `rendering`'s exact policy rules,
+/// allowing direct warm creates to skip per-environment `cw-daemon-net-<env>`
+/// creation (#7140). Fails closed (`false`) on absence, drift, or read error.
+pub(crate) async fn direct_warm_claimed_policy_current_with<F, Fut>(
+    cache: &Arc<WarmPoolCache>,
+    namespace: &str,
+    rendering: &TemplateOpts,
+    fetch_live: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<NetworkPolicyFacts>>>,
+{
+    if !(rendering.network_policy_management.is_empty()
+        || rendering.network_policy_management == "Managed")
+    {
+        return false;
+    }
+    let mut policy_opts = rendering.clone();
+    if policy_opts.direct_udp_lb_enabled && policy_opts.direct_udp_lb_port == 0 {
+        policy_opts.direct_udp_lb_port = 1;
+    }
+    let Ok(expected) = attestation::rendered_network_policy(
+        render_direct_warm_claimed_network_policy(&policy_opts),
+    ) else {
+        return false;
+    };
+    let live = if let Some(cached) = cache.cached_direct_claimed_policy(namespace) {
+        cached
+    } else {
+        let _refresh_guard = cache.lock_direct_claimed_refresh().await;
+        if let Some(cached) = cache.cached_direct_claimed_policy(namespace) {
+            cached
+        } else {
+            match fetch_live().await {
+                Ok(live) => {
+                    cache.store_direct_claimed_policy(namespace, live.clone());
+                    live
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        namespace,
+                        %error,
+                        "failed to read cw-direct-warm-claimed; falling back to per-env NetworkPolicy"
+                    );
+                    return false;
+                }
+            }
         }
-    }
-
-    #[test]
-    fn a_slot_is_reserved_once_per_cached_member() {
-        let cache = WarmPoolCache::default();
-        cache.store(
-            NS,
-            POOL,
-            "r1",
-            true,
-            HashMap::from([("m1".to_owned(), member("u1"))]),
-        );
-        assert!(cache.reserve_slot(NS, POOL, "r1"));
-        assert!(!cache.reserve_slot(NS, POOL, "r1"));
-    }
-
-    #[test]
-    fn another_revision_or_an_unclaimable_pool_reserves_nothing() {
-        let cache = WarmPoolCache::default();
-        cache.store(
-            NS,
-            POOL,
-            "r1",
-            true,
-            HashMap::from([("m1".to_owned(), member("u1"))]),
-        );
-        assert!(!cache.reserve_slot(NS, POOL, "r2"));
-        assert!(!cache.claimable(NS, POOL, "r2"));
-        cache.store(NS, POOL, "r1", false, HashMap::new());
-        assert!(!cache.reserve_slot(NS, POOL, "r1"));
-        assert!(!cache.claimable(NS, POOL, "r1"));
-    }
-
-    #[test]
-    fn a_consumed_member_is_gone() {
-        let cache = WarmPoolCache::default();
-        cache.store(
-            NS,
-            POOL,
-            "r1",
-            true,
-            HashMap::from([("m1".to_owned(), member("u1"))]),
-        );
-        assert!(cache.member(NS, POOL, "m1").is_some());
-        cache.consume(NS, POOL, "m1");
-        assert!(cache.member(NS, POOL, "m1").is_none());
-        assert!(!cache.reserve_slot(NS, POOL, "r1"));
-    }
-
-    #[test]
-    fn direct_udp_port_cache_reserves_unique_ports_and_releases_single_env_on_delete() {
-        let cache = WarmPoolCache::default();
-        // Cold cache returns None and signals refresh needed.
-        assert!(cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
-        assert_eq!(
-            cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002),
-            None
-        );
-
-        cache.store_direct_udp_ports(NS, "203.0.113.10", BTreeSet::from([41001]), Instant::now());
-        assert!(!cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
-
-        let p1 = cache
-            .reserve_direct_udp_port(NS, "203.0.113.10", "env-a", 41000, 41002)
-            .expect("first free port");
-        let p2 = cache
-            .reserve_direct_udp_port(NS, "203.0.113.10", "env-b", 41000, 41002)
-            .expect("second free port");
-        assert_ne!(p1, 41001);
-        assert_ne!(p2, 41001);
-        assert_ne!(p1, p2);
-        // Range exhausted returns None so caller falls back to live LIST.
-        assert_eq!(
-            cache.reserve_direct_udp_port(NS, "203.0.113.10", "env-c", 41000, 41002),
-            None
-        );
-
-        // Deleting one environment releases only its port while keeping the
-        // namespace cache warm so concurrent creates do not re-LIST Services.
-        cache.release_direct_udp_port(NS, "env-a");
-        assert!(!cache.direct_udp_ports_need_refresh(NS, "203.0.113.10"));
-        let p3 = cache
-            .reserve_direct_udp_port(NS, "203.0.113.10", "env-c", 41000, 41002)
-            .expect("released port should be immediately reusable");
-        assert_eq!(p3, p1);
-        assert_ne!(p3, p2);
-        assert_ne!(p3, 41001);
-    }
-
-    #[test]
-    fn concurrent_direct_udp_refresh_preserves_in_flight_reservations_and_env_mappings() {
-        let cache = WarmPoolCache::default();
-        let ip = "203.0.113.10";
-        cache.store_direct_udp_ports(NS, ip, BTreeSet::new(), Instant::now());
-
-        // env-persisted and env-gone were both reserved before T0.
-        let p_persisted = cache
-            .reserve_direct_udp_port(NS, ip, "env-persisted", 41000, 41002)
-            .expect("reserve persisted");
-        let p_gone = cache
-            .reserve_direct_udp_port(NS, ip, "env-gone", 41000, 41002)
-            .expect("reserve gone");
-        assert_ne!(p_persisted, p_gone);
-
-        // Refresh LIST starts at T0 (strictly after pre-T0 reservations);
-        // env-inflight reserves the third port at T1 >= T0 while its POST
-        // Service is still in flight (absent from T0 LIST).
-        std::thread::sleep(Duration::from_millis(2));
-        let list_started = Instant::now();
-        let p_inflight = cache
-            .reserve_direct_udp_port(NS, ip, "env-inflight", 41000, 41002)
-            .expect("reserve in-flight");
-        assert_ne!(p_inflight, p_persisted);
-        assert_ne!(p_inflight, p_gone);
-
-        // T0 snapshot observed only p_persisted (p_gone was deleted externally,
-        // and p_inflight had not been created on K8s yet at T0).
-        cache.store_direct_udp_ports(NS, ip, BTreeSet::from([p_persisted]), list_started);
-
-        // A new create must get p_gone (reclaimed), never p_persisted or p_inflight.
-        let p_new = cache
-            .reserve_direct_udp_port(NS, ip, "env-new", 41000, 41002)
-            .expect("reclaimed port available");
-        assert_eq!(p_new, p_gone);
-        assert_eq!(
-            cache.reserve_direct_udp_port(NS, ip, "env-overflow", 41000, 41002),
-            None,
-            "in-flight and persisted ports must both remain reserved after merge"
-        );
-
-        // Both pre-refresh (env-persisted) and in-flight (env-inflight) env_ports
-        // mappings survived the merge so delete_access releases their ports cleanly.
-        cache.release_direct_udp_port(NS, "env-persisted");
-        assert_eq!(
-            cache.reserve_direct_udp_port(NS, ip, "env-after-persisted", 41000, 41002),
-            Some(p_persisted)
-        );
-        cache.release_direct_udp_port(NS, "env-inflight");
-        assert_eq!(
-            cache.reserve_direct_udp_port(NS, ip, "env-after-inflight", 41000, 41002),
-            Some(p_inflight)
-        );
-    }
-
-    #[tokio::test]
-    async fn direct_udp_port_refresh_coalesces_concurrent_cold_burst_to_one_list() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let cache = Arc::new(WarmPoolCache::default());
-        let list_calls = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for idx in 0..20 {
-            let cache = Arc::clone(&cache);
-            let list_calls = Arc::clone(&list_calls);
-            handles.push(tokio::spawn(async move {
-                let opts = TemplateOpts {
-                    environment_id: format!("env-{idx}"),
-                    direct_udp_lb_enabled: true,
-                    direct_udp_lb_ip: "203.0.113.10".to_owned(),
-                    direct_udp_lb_port_start: 41000,
-                    direct_udp_lb_port_end: 41100,
-                    ..Default::default()
-                };
-                resolve_create_access_opts_with(&cache, NS, opts, |_| {
-                    let list_calls = Arc::clone(&list_calls);
-                    async move {
-                        list_calls.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(15)).await;
-                        Ok(BTreeSet::from([41000]))
-                    }
-                })
-                .await
-                .unwrap()
-                .direct_udp_lb_port
-            }));
-        }
-        let mut allocated = BTreeSet::new();
-        for handle in handles {
-            let port = handle.await.unwrap();
-            assert!((41001..=41100).contains(&port));
-            assert!(allocated.insert(port), "duplicate port {port} allocated");
-        }
-        assert_eq!(allocated.len(), 20);
-        assert_eq!(
-            list_calls.load(Ordering::SeqCst),
-            1,
-            "concurrent cold burst must coalesce into a single LIST Services call"
-        );
-    }
+    };
+    live.as_ref() == Some(&expected)
 }
+
+/// Checks [`direct_warm_claimed_policy_current_with`] against the live cluster.
+pub(crate) async fn direct_warm_claimed_policy_current(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    namespace: &str,
+    rendering: &TemplateOpts,
+) -> bool {
+    direct_warm_claimed_policy_current_with(cache, namespace, rendering, || {
+        attestation::network_policy(
+            client,
+            namespace,
+            crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+        )
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

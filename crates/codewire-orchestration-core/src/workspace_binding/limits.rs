@@ -9,10 +9,10 @@
 //! - at most [`MAX_RELAY_PAIRS`] distinct peer relay pairs per environment,
 //!   each counted for [`RELAY_PAIR_LIFETIME`] (#5962).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -27,6 +27,13 @@ pub const PEER_BURST: f64 = 5.0;
 pub const MAX_TRACKED_PEERS: usize = 4096;
 pub const MAX_REVIEWS_IN_FLIGHT: usize = 128;
 pub const REVIEW_SLOT_WAIT: Duration = Duration::from_secs(1);
+/// Maximum time an overlapping request for the same reviewed Pod UID waits for
+/// the active request to finish before failing closed with `resource_exhausted`
+/// (#7140). Serializes concurrent `HostTailnetGuard` and guest daemon binds
+/// while preserving strictly one in-flight request per Pod UID.
+pub const POD_SLOT_WAIT: Duration = Duration::from_millis(500);
+/// Maximum distinct Pod UIDs tracked concurrently in [`PodSlots`].
+pub const MAX_TRACKED_PODS: usize = 4096;
 /// Distinct disco-key pairs one environment may hold relay slots for.
 pub const MAX_RELAY_PAIRS: usize = 32;
 /// How long a pair counts: the relay's steady-state lifetime for a slot.
@@ -66,9 +73,11 @@ impl RequestLimits {
             .ok()
     }
 
-    /// The only in-flight request for this reviewed Pod UID, or `None`.
-    pub fn pod_slot(&self, pod_uid: &str) -> Option<PodSlot> {
-        self.pods.try_acquire(pod_uid)
+    /// The only in-flight request for this reviewed Pod UID, waiting up to
+    /// [`POD_SLOT_WAIT`] if another request for the same Pod is finishing, or
+    /// `None` when the wait expires or tracked-Pod capacity is full.
+    pub async fn pod_slot(&self, pod_uid: &str) -> Option<PodSlot> {
+        self.pods.acquire(pod_uid).await
     }
 
     /// Counts `pair` against `environment`'s relay pairs: true when it is
@@ -89,6 +98,14 @@ impl RequestLimits {
     pub(crate) fn with_review_slots(slots: usize) -> Self {
         Self {
             reviews: Arc::new(Semaphore::new(slots)),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_pod_slot_config(wait: Duration, max_pods: usize) -> Self {
+        Self {
+            pods: PodSlots::new(wait, max_pods),
             ..Self::default()
         }
     }
@@ -186,36 +203,106 @@ impl RelayPairs {
     }
 }
 
-#[derive(Clone, Default)]
-struct PodSlots(Arc<Mutex<HashSet<String>>>);
+#[derive(Clone)]
+struct PodSlots {
+    entries: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    wait: Duration,
+    max_pods: usize,
+}
+
+impl Default for PodSlots {
+    fn default() -> Self {
+        Self::new(POD_SLOT_WAIT, MAX_TRACKED_PODS)
+    }
+}
 
 impl PodSlots {
-    fn try_acquire(&self, pod_uid: &str) -> Option<PodSlot> {
-        let mut pods = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        pods.insert(pod_uid.to_owned()).then(|| PodSlot {
+    fn new(wait: Duration, max_pods: usize) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            wait,
+            max_pods,
+        }
+    }
+
+    async fn acquire(&self, pod_uid: &str) -> Option<PodSlot> {
+        let semaphore = {
+            let mut pods = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = pods.get(pod_uid) {
+                Arc::clone(existing)
+            } else {
+                if pods.len() >= self.max_pods {
+                    pods.retain(|_, sem| {
+                        !(Arc::strong_count(sem) == 1 && sem.available_permits() == 1)
+                    });
+                    if pods.len() >= self.max_pods {
+                        return None;
+                    }
+                }
+                let sem = Arc::new(Semaphore::new(1));
+                pods.insert(pod_uid.to_owned(), Arc::clone(&sem));
+                sem
+            }
+        };
+        let guard = PodSlotEntryGuard {
             pods: self.clone(),
             pod_uid: pod_uid.to_owned(),
+            semaphore,
+        };
+        if let Ok(permit) = Arc::clone(&guard.semaphore).try_acquire_owned() {
+            return Some(PodSlot {
+                _permit: permit,
+                _guard: guard,
+            });
+        }
+        let permit = tokio::time::timeout(self.wait, Arc::clone(&guard.semaphore).acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        Some(PodSlot {
+            _permit: permit,
+            _guard: guard,
         })
     }
+
+    fn cleanup_if_idle(&self, pod_uid: &str, semaphore: &Arc<Semaphore>) {
+        let mut pods = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = pods.get(pod_uid)
+            && Arc::ptr_eq(entry, semaphore)
+            && Arc::strong_count(entry) == 2
+            && entry.available_permits() == 1
+        {
+            pods.remove(pod_uid);
+        }
+    }
+
+    #[cfg(test)]
+    fn tracked_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
-/// Held for the life of one request; releases the Pod UID on drop.
-pub struct PodSlot {
+struct PodSlotEntryGuard {
     pods: PodSlots,
     pod_uid: String,
+    semaphore: Arc<Semaphore>,
 }
 
-impl Drop for PodSlot {
+impl Drop for PodSlotEntryGuard {
     fn drop(&mut self) {
-        self.pods
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.pod_uid);
+        self.pods.cleanup_if_idle(&self.pod_uid, &self.semaphore);
     }
+}
+
+/// Held for the life of one request; releases the Pod UID's permit on drop.
+/// Field declaration order drops `_permit` before `_guard`, waking any waiter
+/// before checking whether the map entry is idle.
+pub struct PodSlot {
+    _permit: OwnedSemaphorePermit,
+    _guard: PodSlotEntryGuard,
 }
 
 #[cfg(test)]
@@ -282,28 +369,94 @@ mod tests {
         assert!(limiter.buckets.lock().unwrap().len() <= 2);
     }
 
-    #[test]
-    fn one_request_in_flight_per_pod() {
-        let limits = RequestLimits::default();
-        let slot = limits
-            .pod_slot("7e7b20f6-0bd2-4f11-8b16-9c239851eb52")
-            .unwrap();
+    #[tokio::test]
+    async fn one_request_in_flight_per_pod_waits_bounded_and_serializes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let limits = Arc::new(RequestLimits::with_pod_slot_config(
+            Duration::from_millis(80),
+            16,
+        ));
+        let pod_a = "7e7b20f6-0bd2-4f11-8b16-9c239851eb52";
+        let pod_b = "a1560db3-8899-40c9-b521-500f223b04fb";
+
+        // Overlapping request on the same Pod waits and acquires once the first drops.
+        let first = limits.pod_slot(pod_a).await.unwrap();
+        // Another Pod UID acquires immediately without waiting on pod_a.
+        let other = limits.pod_slot(pod_b).await.unwrap();
+        drop(other);
+
+        let limits_waiter = Arc::clone(&limits);
+        let waiter = tokio::spawn(async move { limits_waiter.pod_slot(pod_a).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
-            limits
-                .pod_slot("7e7b20f6-0bd2-4f11-8b16-9c239851eb52")
+            !waiter.is_finished(),
+            "second request must wait while first holds slot"
+        );
+        drop(first);
+        let second = waiter.await.unwrap();
+        assert!(
+            second.is_some(),
+            "waiting request must acquire once first drops"
+        );
+        drop(second);
+        assert_eq!(
+            limits.pods.tracked_count(),
+            0,
+            "uncontended entries must be removed on drop"
+        );
+
+        // Held past wait timeout fails closed with None and cleans up after holder drops.
+        let held = limits.pod_slot(pod_a).await.unwrap();
+        let started = Instant::now();
+        assert!(limits.pod_slot(pod_a).await.is_none());
+        assert!(started.elapsed() >= Duration::from_millis(75));
+        drop(held);
+        assert_eq!(limits.pods.tracked_count(), 0);
+
+        // Strictly at most 1 concurrent in-flight request per Pod UID across racing tasks.
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let limits = Arc::clone(&limits);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.push(tokio::spawn(async move {
+                let _slot = limits
+                    .pod_slot(pod_a)
+                    .await
+                    .expect("serialized acquisition");
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(limits.pods.tracked_count(), 0);
+
+        // Tracked-Pod capacity fails closed with None when full.
+        let capped = RequestLimits::with_pod_slot_config(Duration::from_millis(50), 2);
+        let s1 = capped.pod_slot(pod_a).await.unwrap();
+        let s2 = capped.pod_slot(pod_b).await.unwrap();
+        assert!(
+            capped
+                .pod_slot("3c6b9a0f-6d0b-4a51-9f31-1c9d49d2a1b4")
+                .await
                 .is_none()
         );
+        drop(s1);
         assert!(
-            limits
-                .pod_slot("a1560db3-8899-40c9-b521-500f223b04fb")
+            capped
+                .pod_slot("3c6b9a0f-6d0b-4a51-9f31-1c9d49d2a1b4")
+                .await
                 .is_some()
         );
-        drop(slot);
-        assert!(
-            limits
-                .pod_slot("7e7b20f6-0bd2-4f11-8b16-9c239851eb52")
-                .is_some()
-        );
+        drop(s2);
     }
 
     #[tokio::test]

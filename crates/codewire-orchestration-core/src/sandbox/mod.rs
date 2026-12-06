@@ -35,9 +35,10 @@ pub const LABEL_ENV_ID: &str = "codewire.sh/environment-id";
 pub const LABEL_ORG_ID: &str = "codewire.sh/org-id";
 pub const LABEL_TYPE: &str = "codewire.sh/type";
 
-/// Direct warm-Pod pool label, static NetworkPolicy name, and claim prefix (#7060).
+/// Direct warm-Pod pool label, static NetworkPolicy names, and claim prefix (#7060, #7140).
 pub const DIRECT_WARM_POOL_LABEL: &str = "codewire.sh/direct-warm-pool";
 pub const DIRECT_WARM_POOL_NETWORK_POLICY: &str = "cw-direct-warm-pool";
+pub const DIRECT_WARM_CLAIMED_NETWORK_POLICY: &str = "cw-direct-warm-claimed";
 pub const DIRECT_CLAIM_PREFIX: &str = "direct-";
 
 const DELETION_PROTECTION_FINALIZER: &str = "codewire.sh/deletion-protection";

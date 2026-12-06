@@ -369,6 +369,38 @@ pub fn render_direct_warm_pool_network_policy(opts: &TemplateOpts) -> Value {
     })
 }
 
+/// The static cluster-owned `cw-direct-warm-claimed` NetworkPolicy that selects
+/// claimed direct warm-pool Pods (`codewire.sh/direct-warm-pool` Exists AND
+/// `codewire.sh/environment-id` Exists), granting the exact identity-free
+/// workspace daemon ingress (orchestration daemon, SSH, previews, plus world
+/// UDP 31000 when `tailnet_udp_listener_enabled`) and workspace egress rules
+/// (#7140). Unclaimed warm Pods do not carry `codewire.sh/environment-id`, so
+/// previews and world UDP 31000 remain closed until `PATCH Pod` commits the
+/// claim.
+pub fn render_direct_warm_claimed_network_policy(opts: &TemplateOpts) -> Value {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [
+                    {
+                        "key": crate::sandbox::DIRECT_WARM_POOL_LABEL,
+                        "operator": "Exists",
+                    },
+                    {
+                        "key": crate::sandbox::LABEL_ENV_ID,
+                        "operator": "Exists",
+                    },
+                ],
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "ingress": workspace_daemon_ingress_rules(opts),
+            "egress": workspace_egress_rules(opts),
+        },
+    })
+}
+
 pub fn render_workspace_daemon_network_policy(namespace: &str, opts: &TemplateOpts) -> Value {
     json!({
         "apiVersion": "networking.k8s.io/v1",

@@ -354,6 +354,7 @@ impl WorkspaceBindingState {
         let slot = self
             .limits
             .pod_slot(identity.pod_uid())
+            .await
             .ok_or(BindError::ResourceExhausted)?;
         self.attest(identity, peer, Some(slot)).await
     }

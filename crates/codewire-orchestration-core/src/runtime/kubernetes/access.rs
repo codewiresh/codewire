@@ -83,8 +83,15 @@ impl RuntimeAccess for KubernetesDriver {
         intent: &RenderingIntent,
     ) -> anyhow::Result<()> {
         let rendering = self.render(intent)?;
+        let create_network_policy = !warm_pool_cache::direct_warm_claimed_policy_current(
+            &self.warm_pool_cache,
+            &self.client,
+            &placement.namespace,
+            &rendering,
+        )
+        .await;
         self.sandbox_client(placement)
-            .ensure_post_bind_access_stack(&rendering)
+            .ensure_post_bind_access_stack(&rendering, create_network_policy)
             .await
     }
 

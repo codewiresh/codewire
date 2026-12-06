@@ -146,6 +146,7 @@ pub struct LockdownExpected<'a> {
     pub template: Option<&'a NetworkPolicyFacts>,
     pub warm_bridge: Option<&'a NetworkPolicyFacts>,
     pub direct_pool: Option<&'a NetworkPolicyFacts>,
+    pub direct_claimed: Option<&'a NetworkPolicyFacts>,
 }
 
 /// Whether the lockdown orchestration renders is applied to `guest`, which
@@ -171,14 +172,18 @@ pub fn lockdown_applied(
             template: rendered_template,
             warm_bridge: rendered_bridge,
             direct_pool: None,
+            direct_claimed: None,
         },
         live,
     )
 }
 
 /// Like [`lockdown_applied`], also accepting the cluster-owned
-/// `cw-direct-warm-pool` NetworkPolicy when its live spec matches
-/// `expected.direct_pool` exactly (#7060).
+/// `cw-direct-warm-pool` (#7060) and `cw-direct-warm-claimed` (#7140)
+/// NetworkPolicies when their live specs match `expected.direct_pool` /
+/// `expected.direct_claimed` exactly. For a claimed direct warm-pool Pod, an
+/// exact `cw-direct-warm-claimed` satisfies the bound policy even when
+/// per-environment `cw-daemon-net-<env>` is absent.
 pub fn lockdown_applied_with_policies(
     guest: &MemberFacts,
     environment_id: &str,
@@ -192,23 +197,41 @@ pub fn lockdown_applied_with_policies(
         return Err(LockdownRefusal::NotLabelledForItsBinding);
     }
     let rendered = expected.own.ok_or(LockdownRefusal::PolicyUnmanaged)?;
-    let name = policy_name(environment_id);
-    let own = live
-        .iter()
-        .find(|policy| policy.name == name)
-        .ok_or(LockdownRefusal::PolicyMissing)?;
-    if &own.facts != rendered {
-        return Err(LockdownRefusal::PolicyDiffers { policy: name });
-    }
-    if !selects(rendered, guest) {
-        return Err(LockdownRefusal::PolicyDoesNotSelect);
-    }
-    for policy in live.iter().filter(|policy| policy.name != name) {
+    let is_direct = is_direct_warm_guest(guest);
+    let own_name = policy_name(environment_id);
+    let bound_name: &str = if let Some(own) = live.iter().find(|policy| policy.name == own_name) {
+        if &own.facts != rendered {
+            return Err(LockdownRefusal::PolicyDiffers { policy: own_name });
+        }
+        if !selects(rendered, guest) {
+            return Err(LockdownRefusal::PolicyDoesNotSelect);
+        }
+        own_name.as_str()
+    } else if is_direct && let Some(expected_claimed) = expected.direct_claimed {
+        let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+        let claimed = live
+            .iter()
+            .find(|policy| policy.name == claimed_name)
+            .ok_or(LockdownRefusal::PolicyMissing)?;
+        if &claimed.facts != expected_claimed {
+            return Err(LockdownRefusal::PolicyDiffers {
+                policy: claimed_name.to_owned(),
+            });
+        }
+        if !selects_direct_claimed(expected_claimed, guest) {
+            return Err(LockdownRefusal::PolicyDoesNotSelect);
+        }
+        claimed_name
+    } else {
+        return Err(LockdownRefusal::PolicyMissing);
+    };
+    for policy in live.iter().filter(|policy| policy.name != bound_name) {
         if !may_select(&policy.facts, guest)
             || allows_nothing(&policy.facts)
             || is_template_policy(policy, expected.template)
             || is_warm_member_bridge(policy, environment_id, expected.warm_bridge)
-            || is_direct_pool_policy(policy, expected.direct_pool)
+            || (is_direct && is_direct_pool_policy(policy, expected.direct_pool))
+            || (is_direct && is_direct_claimed_policy(policy, expected.direct_claimed))
         {
             continue;
         }
@@ -219,6 +242,16 @@ pub fn lockdown_applied_with_policies(
     Ok(())
 }
 
+/// Whether `guest` is a direct warm-pool Pod: zero controllers and a non-empty
+/// `codewire.sh/direct-warm-pool` label.
+fn is_direct_warm_guest(guest: &MemberFacts) -> bool {
+    guest.controllers.is_empty()
+        && guest
+            .labels
+            .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+            .is_some_and(|v| !v.is_empty())
+}
+
 /// Whether `policy` is the cluster-owned `cw-direct-warm-pool` NetworkPolicy
 /// with the exact rendered broker-mode spec (#7060). Never accepted by name
 /// alone.
@@ -227,6 +260,17 @@ fn is_direct_pool_policy(
     rendered: Option<&NetworkPolicyFacts>,
 ) -> bool {
     policy.name == crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY
+        && rendered == Some(&policy.facts)
+}
+
+/// Whether `policy` is the cluster-owned `cw-direct-warm-claimed` NetworkPolicy
+/// with the exact rendered broker-mode spec (#7140). Never accepted by name
+/// alone.
+fn is_direct_claimed_policy(
+    policy: &NamedNetworkPolicy,
+    rendered: Option<&NetworkPolicyFacts>,
+) -> bool {
+    policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
         && rendered == Some(&policy.facts)
 }
 
@@ -333,6 +377,76 @@ fn selects(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
                     .iter()
                     .all(|(key, value)| guest.labels.get(key).map(String::as_str) == value.as_str())
         })
+}
+
+/// Whether `cw-direct-warm-claimed` strictly selects `guest`: its selector must
+/// require both `codewire.sh/direct-warm-pool` Exists and
+/// `codewire.sh/environment-id` Exists, and every selector term must hold with
+/// no unknown operator.
+fn selects_direct_claimed(policy: &NetworkPolicyFacts, guest: &MemberFacts) -> bool {
+    let Some(selector) = policy.spec.get("podSelector") else {
+        return false;
+    };
+    let Some(expressions) = selector
+        .get("matchExpressions")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    let has_exists = |key: &str| {
+        expressions.iter().any(|req| {
+            req.get("key").and_then(serde_json::Value::as_str) == Some(key)
+                && req.get("operator").and_then(serde_json::Value::as_str) == Some("Exists")
+        })
+    };
+    if !has_exists(crate::sandbox::DIRECT_WARM_POOL_LABEL) || !has_exists(LABEL_ENV_ID) {
+        return false;
+    }
+    let labels_hold = selector.get("matchLabels").is_none_or(|labels| {
+        labels.as_object().is_some_and(|labels| {
+            labels.iter().all(|(key, value)| {
+                value
+                    .as_str()
+                    .is_some_and(|value| guest.labels.get(key).map(String::as_str) == Some(value))
+            })
+        })
+    });
+    let expressions_hold = expressions
+        .iter()
+        .all(|req| strict_requirement_holds(req, guest));
+    labels_hold && expressions_hold
+}
+
+/// Fail-closed variant of [`requirement_holds`]: unknown operators or missing
+/// keys return `false` so a claimed-policy selector never passes on an
+/// unreadable expression.
+fn strict_requirement_holds(requirement: &serde_json::Value, guest: &MemberFacts) -> bool {
+    let Some(key) = requirement.get("key").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let value = guest.labels.get(key);
+    let values = || {
+        requirement
+            .get("values")
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    match requirement
+        .get("operator")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("In") => value.is_some_and(|value| values().contains(&value.as_str())),
+        Some("NotIn") => value.is_none_or(|value| !values().contains(&value.as_str())),
+        Some("Exists") => value.is_some(),
+        Some("DoesNotExist") => value.is_none(),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

@@ -287,7 +287,7 @@ fn state(store: Arc<TwoPodStore>, reviews: Arc<AtomicUsize>) -> Arc<WorkspaceBin
             NAMESPACE,
             SECRET,
         )
-        .with_timing(Duration::from_millis(400), Duration::from_millis(50)),
+        .with_timing(Duration::from_secs(2), Duration::from_millis(50)),
     )
 }
 
@@ -308,14 +308,18 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
         tokio::spawn(async move { state.bind(&bearer(&POD_A), Some(POD_IP_A), 20, None).await })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // While waiting, A floods: its second request is refused by its own
-    // per-Pod slot, then its peer bucket runs dry, before any review.
+    // While waiting, A floods concurrently: the 4 remaining burst tokens are
+    // consumed at once and wait on A's per-Pod slot, so the 5th is refused by
+    // A's empty peer bucket before any TokenReview, and the 4 queued requests
+    // time out on the per-Pod slot with ResourceExhausted.
+    let mut flood = Vec::new();
     for _ in 0..4 {
-        assert_eq!(
-            state.bind(&bearer(&POD_A), Some(POD_IP_A), 0, None).await,
-            Err(BindError::ResourceExhausted)
-        );
+        let state = state.clone();
+        flood.push(tokio::spawn(async move {
+            state.bind(&bearer(&POD_A), Some(POD_IP_A), 0, None).await
+        }));
     }
+    tokio::time::sleep(Duration::from_millis(10)).await;
     let reviewed = reviews.load(Ordering::SeqCst);
     assert_eq!(
         state.bind(&bearer(&POD_A), Some(POD_IP_A), 0, None).await,
@@ -326,6 +330,9 @@ async fn two_pods_on_one_node_do_not_starve_each_other() {
         reviewed,
         "a flood spent a review"
     );
+    for req in flood {
+        assert_eq!(req.await.unwrap(), Err(BindError::ResourceExhausted));
+    }
 
     // B, on the same node, binds promptly and is unaffected.
     let started = tokio::time::Instant::now();
