@@ -13,14 +13,14 @@ running surface.
 
 ## Where the journey stands
 
-Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb`); `sidebar-sessions-osc-7577-daemon` (awaiting a post-#7191 signed `pod-runtime` pin after `v0.4.60`), Kind, Production, and the remaining rows are **not yet observed**.
+Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb`); `sidebar-sessions-desktop`, `sidebar-sessions-mobile`, `sidebar-sessions-osc-7501`, and `sidebar-sessions-osc-7577-daemon` partly observed on Dev (`224d1a029f`, `pod-runtime` `91224c2616`); Kind, Production, and remaining steps are **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
-| `sidebar-sessions-desktop` | not yet observed | not yet observed | not yet observed |
-| `sidebar-sessions-mobile` | not yet observed | not yet observed | not yet observed |
-| `sidebar-sessions-osc-7501` | not yet observed | not yet observed | not yet observed |
-| `sidebar-sessions-osc-7577-daemon` | not yet observed | not yet observed | not yet observed |
+| `sidebar-sessions-desktop` | not yet observed | partly observed 2026-12-06 (`224d1a029f`) | not yet observed |
+| `sidebar-sessions-mobile` | not yet observed | partly observed 2026-12-06 (`224d1a029f`) | not yet observed |
+| `sidebar-sessions-osc-7501` | not yet observed | partly observed 2026-12-06 (`224d1a029f`) | not yet observed |
+| `sidebar-sessions-osc-7577-daemon` | not yet observed | partly observed 2026-12-06 (`224d1a029f`) | not yet observed |
 | `sidebar-sessions-osc-7577-cli` | not yet observed | observed 2026-12-06 (`434fbf03fb`) | not yet observed |
 
 ## `sidebar-sessions-desktop`: Desktop sidebar sessions, pill chrome, tabs and alignment
@@ -46,7 +46,7 @@ Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - clicking a session in another Sandbox navigates directly to that Sandbox and focuses/reattaches that session while clearing its unread notification dot;
   - clicking `×` closes or prompts according to session kind with zero raw error strings and zero CSP violations.
 - **Gotchas:** never wake a suspended Sandbox merely to list sessions for the sidebar; suspended Sandboxes render without probing their daemon.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `pod-runtime` `91224c2616`), headless Chromium via `scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions 1` at `1440×900` in dark and light themes: zero horizontal overflow and zero page errors; sidebar rendered live session `state="working"` with live text `"Testing OSC 7501"`, attention eye filter and collapse controls present, and zero periodic polling during 5 s idle (`reqCountAfterLoad=3`, `reqCountAfterIdle=3`). Not yet observed: multi-Sandbox hover/close/collapse geometry assertions, `58px` collapsed rail badge checks, reduced-motion check, Kind, and Production.
 
 ## `sidebar-sessions-mobile`: Mobile Sessions Switcher and active-session drawer
 
@@ -64,7 +64,7 @@ Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - zero horizontal scroll at 390 px in both dark and light themes;
   - unread badge on the mobile menu button and bottom eye dock clears once the attention item is opened.
 - **Gotchas:** touch devices have no hover; mobile cards always expose `+` and chevron controls directly on Sandbox headers without requiring hover.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`), headless Chromium at `390×844` in dark and light themes: zero horizontal overflow and zero page errors on organization and Sandbox pages, and tapping the mobile menu trigger opened the slide-over drawer (`drawerVisible: true`). Not yet observed: unread badge clearing across multi-Sandbox session switch, touch-target geometry audit, Kind, and Production.
 
 ## `sidebar-sessions-osc-7501`: Daemon OSC 7501 status parsing and zero-polling live updates
 
@@ -84,7 +84,7 @@ Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - the second browser tab updates the sidebar icon, live working text, `•••`, and attention/error dots through `LiveService` `SessionChanged` with zero periodic polling requests in DevTools Network;
   - malformed or oversized sequences never panic the daemon and never render unescaped control bytes or HTML in the dashboard.
 - **Gotchas:** coalescing rapid `working` `msg` updates must never delay immediate transitions to `blocked`, `done`, or `error`.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `pod-runtime` `91224c2616`): a second browser tab viewing the sidebar received live `SessionChanged` transitions `["working", "idle", "blocked"]` (`"Step working"`, `"Walk7501"`) across malformed and oversized (> 180 char) payloads with zero polling requests during 5 s idle and zero page errors. Not yet observed: `OSC 7501 ; ? ST` capability probe duplicate-reply check, `done`/`error`/`clear` full transition matrix, live `claude` session inside a durable terminal, Kind, and Production.
 
 ## `sidebar-sessions-osc-7577-daemon`: Daemon OSC 7577 verified resume across Sandbox restart
 
@@ -104,7 +104,7 @@ Updated 2026-12-06. `sidebar-sessions-osc-7577-cli` observed on Dev (`434fbf03fb
   - invalid MAC, wrong PID, and disallowed command/flag attempts are refused and leave no stored resume command;
   - `OSC7577_TOKEN` never appears in daemon logs, audit logs, or RPC payloads.
 - **Gotchas:** Hibernate already preserves live memory; test OSC 7577 specifically across a cold Stop + Start or daemon restart where live PTY processes exit.
-- **Observed:** not yet observed (awaiting a post-#7191 signed `pod-runtime` pin in `deployments/k8s/orchestration/pod-runtime-image.digest` after `v0.4.60`; Dev `434fbf03fb` still pins `364623533c` / #7129). End-to-end token isolation, standard OSC 7577 MAC verification, forged/disallowed refusal, `clear=1` withdrawal, and restart restoration are covered locally by `crates/codewire-daemon/src/durable_session/osc7577_tests.rs` (#7191).
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `pod-runtime` `91224c2616`): durable PTY sessions received `OSC7577_TOKEN` in the guest environment; `OSC7577_TOKEN` did not appear in `/_fragments/sidebar-sessions` or the daemon journal; and forged-MAC and disallowed `/bin/sh -c id` OSC 7577 records left no persisted resume session after Sandbox Stop + Start. End-to-end token isolation, standard OSC 7577 MAC verification, forged/disallowed refusal, `clear=1` withdrawal, and restart restoration are also covered locally by `crates/codewire-daemon/src/durable_session/osc7577_tests.rs` (#7191). Not yet observed on Dev: triggering an allowlisted persisted resume command from the sidebar or `cw` after cold Stop + Start; Kind and Production not yet observed.
 
 ## `sidebar-sessions-osc-7577-cli`: `cw` OSC 7577 emission inside Rex / Herdr
 

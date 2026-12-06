@@ -95,7 +95,7 @@ Issue: #3586. Not yet observed.
 
 ## `org-admin-delete`: a platform admin deletes an organization
 
-Issue: #4541. Not yet observed. Code:
+Issue: #4541. Partly observed (non-admin and signed-out refusals on Dev `224d1a029f`; platform-admin 2FA deletion not yet observed). Code:
 `crates/codewire-server-core/src/org_deletion/admin.rs`,
 `crates/codewire-idp/src/organization_admin_delete.rs`,
 `crates/codewire-dashboard-web/src/admin_organization_deletion.rs`, and
@@ -147,3 +147,17 @@ the purge".
   - `organization_deletion_operations` has `requested_by = <admin user_id>`
     and `state = pending_start`, and `organizations.deletion_state = deleting`
     with all organization API keys disabled.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f`
+  (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, `#4541`):
+  - **Signed-out caller:** `GET /admin/organizations/<org_id>/delete` and
+    `GET /admin/accounts/<id>/delete` redirected `303` to
+    `/login?return_to=...`; public `/api/admin/organizations/...` returned
+    `404`.
+  - **Non-admin signed-in caller** (`with-dev-personal-walk.sh
+    --browser-sessions 1`): `GET /admin/organizations/<org_id>/delete`
+    redirected `303` to `/dashboard/`; `POST
+    /admin/organizations/_actions/delete` returned `403`.
+  - **Not yet observed:** platform-admin deletion flow with fresh TOTP 2FA,
+    wrong-slug / wrong-TOTP / hourly-limit refusals, idempotent repeat visit,
+    and `delete_failed` retry (requires platform-admin Dev 2FA session);
+    Production not yet observed.

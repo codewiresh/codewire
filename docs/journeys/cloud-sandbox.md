@@ -1385,7 +1385,34 @@ never saw (#5950). Builds on #3772's restart notice
     Sandbox, unless they are an owner.
   - A deleted Pod stands in for a node drain on Dev; a lost node is walked on
     Kind or in a planned drill, never by taking a Production node away.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f`
+  (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from
+  `224d1a029f`, `#5997`):
+  - **Live CLI and JSON rendering** (read-only on standing
+    `acceptance-continuity`): `cw --cloud ls` printed `! acceptance-continuity
+    restarted on its own 3 d ago: its runtime was replaced. Programs that were
+    running stopped.` followed by `-> cw info acceptance-continuity`;
+    `cw --cloud info acceptance-continuity` printed `Restarted: 3 Dec 13:27
+    (3 d ago) on its own: its runtime was replaced. Files are safe; programs
+    that were running stopped.`; and `cw --cloud info acceptance-continuity
+    --output json` returned `"restarted_at": "2026-12-03T12:27:56Z"` and
+    `"restart_cause": "runtime_replaced"`.
+  - **Fresh direct warm-pool (`cw-dpool-*`) failure walk found a recovery bug:**
+    on throwaway Dev Sandboxes backed by direct warm-pool Pods (no
+    `SandboxClaim`), deleting the Pod moved the Sandbox to `state=error`
+    (`error_reason="sandbox claim missing"`, `recoverable=true`) without
+    auto-recovery within 180 s, and crashing the `workspace` container after
+    70 s uptime (`pod.phase=Failed`) moved the Sandbox to `state=error`
+    (`error_reason="environment runtime reconciliation failed: direct warm-Pod
+    runtime is not current for running environment"`, `recoverable=true`),
+    after which `cw --cloud start` failed with `Replace terminal pod: resolve
+    sandbox name: SandboxClaim not found for env ...`. Both throwaway Sandboxes
+    were deleted cleanly.
+  - **Not yet observed:** fresh `pod_failed` / `runtime_replaced` / `node_lost`
+    / `configuration_changed` recovery on a non-direct-warm-pool Sandbox (or
+    after the direct warm-pool recovery bug is fixed), planned `cw stop` +
+    `cw start` clearing the notice, SDK environment fields, and batched owner
+    email delivery; Production not yet observed.
 
 ## `sandbox-attach-repaint`: a full-screen program is left clean after a reconnect
 

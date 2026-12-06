@@ -2517,8 +2517,8 @@ real token is inside the Sandbox. Each row below is walked on Dev:
 | Credential | Walked by | Proof inside the Sandbox |
 | --- | --- | --- |
 | Claude sign-in | a `claude -p` turn, then `/usage` and the plan display | the turn answers, `/usage` and the plan show; the login file's access token is a `sk-ant-oat01-cwp1_…` placeholder (#5159; not yet observed) |
-| Claude subscription token | a `claude -p` turn, under `cw run` and under `cw exec` | `CLAUDE_CODE_OAUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder in both (#6179, #5159; not yet observed) |
-| Anthropic API key | a `claude -p` turn | `ANTHROPIC_AUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder and `ANTHROPIC_API_KEY` is unset (#5159; not yet observed) |
+| Claude subscription token | a `claude -p` turn, under `cw run` and under `cw exec` | `CLAUDE_CODE_OAUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder in both (#6179, #5159; synthetic placeholder shape verified on Dev `224d1a029f` under `cw exec` and `cw run`, 2026-12-06; live `claude -p` turn with a real token not yet observed) |
+| Anthropic API key | a `claude -p` turn | `ANTHROPIC_AUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder and `ANTHROPIC_API_KEY` is unset (#5159; synthetic placeholder shape and front-door swap verified on Dev `224d1a029f` by `promote-dev` `99548` `hosted-interception-gate.sh`, 2026-12-06; live `claude -p` turn with a real key not yet observed) |
 | Codex sign-in | a `codex exec` task, with account routing | `~/.codex/auth.json` holds placeholders in Codex's JWT shape |
 | OpenAI API key | a `codex exec` task on the key | as in a local VM, the key's variable holds Codewire's fixed managed value and its base URL is the loopback route |
 | GitHub | `git clone` and `git push` over HTTPS, and `gh api user` | `git credential fill` and `gh auth token` give a placeholder or nothing; until GitHub's hosts are intercepted (#4001, after #5463), Git and `gh` use today's loopback route, which holds no token in the Sandbox either |
@@ -2777,6 +2777,24 @@ arguments hold no real token, and the hosted sign-in exception is not used
     `codewire-refusal=none`) while the loopback OpenAI route stayed healthy
     (`HTTP 401`, `invalid_api_key`). Every scratch Sandbox, profile, and
     synthetic credential was deleted by exact ID afterwards (#4963).
+  - **Anthropic placeholder prefix (`sk-ant-oat01-cwp1_…`, #5159, Dev source
+    `224d1a029f`, `codewire/deploy` `acfb4936`, `promote-dev` `99548`,
+    2026-12-06):**
+    - **Anthropic API key:** `promote-dev` run `99548` job `751228`
+      (`scripts/runtime/dev/hosted-interception-gate.sh`) verified
+      `ANTHROPIC_AUTH_TOKEN` matching `^sk-ant-oat01-cwp1_[A-Za-z0-9_-]{43}$`
+      (`key_is_placeholder=1`, `key_is_canary=0`), `placeholder_http=401`
+      (`authentication_error`), `madeup_http=403` (`selected_credential_only`),
+      and `claude_tls_errors=0`.
+    - **Claude subscription token (`claude-token`):** walked via
+      `scripts/runtime/dev/with-dev-personal-walk.sh` with a synthetic
+      `claude-token` bound to a scratch profile; inside the Dev Sandbox,
+      `CLAUDE_CODE_OAUTH_TOKEN` matched
+      `^sk-ant-oat01-cwp1_[A-Za-z0-9_-]{43}$` (`len=61`, `ANTHROPIC_API_KEY`
+      unset, zero canary bytes) under both `cw --cloud exec` and `cw --cloud
+      run`. Scratch Sandbox, profile, and credential were deleted afterwards.
+    - **Not yet observed:** real Claude sign-in (`claude -p` turn and `/usage`
+      with a live provider token).
   - **Not yet observed:** live personal profile hot-sync succeeding without
     restart (#6736), `/usage` and plan display on Dev, GitHub push, OpenAI API
     key, routed Codex origins, multi-user isolation, `cw-egress` rollout

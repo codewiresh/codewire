@@ -12,12 +12,12 @@ bearer token ever entering the environment (#5967). The rules are in
 ## Where it stands
 
 Updated 2026-12-06. CLI/API enrollment, profile binding, dashboard
-`/settings/credentials/` SSR and `add-registry` form submission, and the
-`docker-credential-codewire` helper protocol were walked on Dev (`6435ddca96`)
-and isolated Linux local (`cw 0.1.0` from `ee064e01c8`, `#5967`); all six
-end-to-end runtime journey rows remain not yet observed pending Dev rollout of
-the `bound_entries` authorization fix and remaining Slice 3 guest/platform
-wiring (details under each step and on `#5967`).
+`/settings/credentials/` SSR and redesigned `add-registry` form (`#7224`), and
+the `docker-credential-codewire` helper protocol were walked on Dev
+(`6435ddca96` and `224d1a029f`) and isolated Linux local (`cw 0.1.0` from
+`ee064e01c8`, `#5967`); all six end-to-end runtime journey rows remain not yet
+observed pending Slice 3 guest/platform wiring (details under each step and on
+`#5967`, `#7224`).
 
 | ID | Linux local VM | macOS local VM | Dev | Production |
 | --- | --- | --- | --- | --- |
@@ -138,6 +138,23 @@ wiring (details under each step and on `#5967`).
     Basic swap and redaction were blocked on Dev by `profile entry is
     unsupported or unauthorized` on `cw create` (fixed for `#5967`, awaiting
     Dev rollout).
+  - Dev (`224d1a029f`, `codewire/deploy` `acfb4936`, `promote-dev` `99548`,
+    2026-12-06, `#7224`): dashboard `/settings/credentials/` redesigned
+    Add-registry modal walked in headless Chromium via
+    `scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions 1` at
+    desktop `1440×900` and mobile `390×844` (plus JavaScript-disabled SSR):
+    zero `<details>` disclosure toggles; Docker Hub default hid and disabled
+    custom host/token-endpoint inputs with preset labels, hints, and expiry
+    visible and zero horizontal overflow or page errors; switching to GHCR
+    updated labels/hints cleanly; switching to Custom auto-revealed required
+    `#registry-hosts` and optional `#registry-token-endpoint`, and switching
+    back to Docker Hub disabled hidden custom inputs and excluded
+    `registry_hosts`/`token_endpoint` from `FormData`; desktop submission
+    enrolled synthetic Basic-only custom registry `walk-7224-1796590741220`
+    (`echo-walk.codewire-dev.sh`), confirmed listed with zero canary bytes in
+    the DOM, and deleted cleanly via `cw credentials --cloud delete`; with
+    JavaScript disabled, custom fields rendered visible and enabled and
+    `#registry-expiry` rendered `type="datetime-local"`.
   - Linux local VM, macOS local VM, Production: not yet observed.
 
 ## `registry-token-isolation-and-revocation`: token placeholder bounds, TTL cap, and immediate revocation

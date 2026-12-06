@@ -81,6 +81,9 @@ Issues: #6095, #6093, #6105.
     - job `738704` ("Run exact-source Dev acceptance smokes") logged
       `[dev-acceptance] pod-continuity held` at `2026-12-06T07:39:14Z` and
       checked out exact source `3d628e000036d05729f25999321ce279757cf24e`.
+  - Repeatedly held across subsequent Dev deliveries through `promote-dev` run
+    `99548` (deploy commit `acfb4936`, exact source `224d1a029f`, 2026-12-06,
+    job `751228` logged `[dev-acceptance] pod-continuity held`).
   - Read-only inspection of Dev's standing `acceptance-continuity` Sandbox
     (`cw v0.4.51`, via `scripts/runtime/dev/with-dev-smoke-auth.sh`):
     - `cw --cloud info acceptance-continuity --output json` reported
