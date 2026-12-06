@@ -1040,16 +1040,25 @@ class MainPushDeferralContractTests(unittest.TestCase):
                 self.assertEqual(actions_value(runs_on, context), expected)
         heavy = self.workflow["jobs"]["database"]["runs-on"]
         self.assertEqual(heavy, runners.HEAVY)
-        # The 12 GiB untrusted medium pool now exceeds the 11 GiB large class
-        # (infra#1534), so rust-packages runs on medium and frees the two large
-        # VMs for Database verification.
-        self.assertEqual(self.workflow["jobs"]["rust-packages"]["runs-on"], runners.MEDIUM)
+        # The untrusted medium-parallel warm VM (infra#1534 Wave 5 Option B,
+        # docker_host="-") runs the non-Docker medium jobs concurrently, leaving
+        # the retained ephemeral medium slots for Docker-capable medium jobs.
+        self.assertEqual(self.workflow["jobs"]["rust-packages"]["runs-on"], runners.MEDIUM_PARALLEL)
         self.assertEqual(actions_value(heavy, self.context("push") | {
             "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_HEAVY": "untrusted-heavy-label"}),
             "unset-CODEWIRE_CI_RUNNER_TRUSTED_HEAVY")
-        # The medium class (infra#1534): a main push never falls through to
-        # the untrusted medium label.
-        medium = self.workflow["jobs"]["rust-features"]["runs-on"]
+        # The medium classes (infra#1534): a main push never falls through to
+        # either untrusted medium label, and a PR fails closed if unset.
+        medium_parallel = self.workflow["jobs"]["rust-features"]["runs-on"]
+        self.assertEqual(medium_parallel, runners.MEDIUM_PARALLEL)
+        self.assertEqual(actions_value(medium_parallel, self.context("push") | {
+            "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL": "untrusted-medium-parallel-label"}),
+            "unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM")
+        self.assertEqual(actions_value(medium_parallel, self.context("pull_request") | {
+            "vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM": "trusted-medium-label",
+            "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM": "untrusted-medium-label"}),
+            "unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL")
+        medium = self.workflow["jobs"]["services-control"]["runs-on"]
         self.assertEqual(medium, runners.MEDIUM)
         self.assertEqual(actions_value(medium, self.context("push") | {
             "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM": "untrusted-medium-label"}),

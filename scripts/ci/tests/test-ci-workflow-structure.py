@@ -86,7 +86,7 @@ TRUSTED_STEPS = {"select": ("scripts/ci/select/select-verification.sh", "scripts
                  "receipt": ("scripts/ci/receipts/verify-tested-tree-receipt.sh",),
                  "dispatch": ("scripts/ci/select/emit-verification-matrices.sh",)}
 # A metal guest bounds its Cargo jobs by its memory; a build runner sizes its own.
-METAL = {runners.MEDIUM, runners.HEAVY}
+METAL = {runners.MEDIUM, runners.MEDIUM_PARALLEL, runners.HEAVY}
 BUILD = {runners.BUILD, runners.CHECKS}
 # Kind runs on the cloud Heavy label until it runs in a metal guest.
 CLOUD = {runners.KIND}
@@ -643,7 +643,7 @@ def move_step(text, job, name, before):
     return text[:target] + body + text[target:]
 
 
-TRUSTED_RUNNER = runners.MEDIUM
+TRUSTED_RUNNER = runners.MEDIUM_PARALLEL
 UNTRUSTED_MEDIUM = "${{ vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM' }}"
 # Each mutation is a failure an earlier text pin caught, or one it missed.
 MUTATIONS = {
