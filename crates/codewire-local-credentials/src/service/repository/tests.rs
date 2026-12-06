@@ -15,6 +15,10 @@ use crate::tests::TestProtectedStore;
 
 mod platform;
 
+/// Hang guard for positive completion steps, not a speed expectation
+/// (`docs/dev/AGENT-WORKFLOW.md` "Failure convergence").
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 struct RunningChild {
     pid: u32,
     staging: PathBuf,
@@ -210,11 +214,11 @@ impl Fixture {
     }
 
     async fn child(&mut self) -> RunningChild {
-        let mut child = tokio::time::timeout(Duration::from_secs(5), self.started.recv())
+        let mut child = tokio::time::timeout(HANG_GUARD, self.started.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), &mut child.leased)
+        tokio::time::timeout(HANG_GUARD, &mut child.leased)
             .await
             .unwrap()
             .unwrap();
@@ -222,7 +226,7 @@ impl Fixture {
     }
 
     async fn shutdown(&self) {
-        tokio::time::timeout(Duration::from_secs(5), self.manager.shutdown_all())
+        tokio::time::timeout(HANG_GUARD, self.manager.shutdown_all())
             .await
             .expect("retained repository jobs drained")
             .unwrap();
@@ -381,7 +385,7 @@ async fn exact_success_holds_capacity_until_bundle_and_staging_are_dropped() {
             .is_err()
     );
     drop(prepared);
-    tokio::time::timeout(Duration::from_secs(5), shutdown)
+    tokio::time::timeout(HANG_GUARD, shutdown)
         .await
         .unwrap()
         .unwrap();
@@ -471,7 +475,7 @@ async fn shutdown_waits_for_a_cancelled_bundle_blocking_read_before_cleanup() {
     );
     assert!(staging.exists());
     writer.write_all(b"x").unwrap();
-    tokio::time::timeout(Duration::from_secs(5), shutdown)
+    tokio::time::timeout(HANG_GUARD, shutdown)
         .await
         .unwrap()
         .unwrap();

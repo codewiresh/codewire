@@ -44,7 +44,7 @@ async fn cw(root: &Path, url: &str, args: &[&str]) -> Output {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     tokio::time::timeout(
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         command.spawn().unwrap().wait_with_output(),
     )
     .await

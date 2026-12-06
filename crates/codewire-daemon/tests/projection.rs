@@ -45,7 +45,7 @@ const SELECTION: [u8; 32] = [9; 32];
 const GENERATION: u64 = 7;
 /// What each step allows before it calls the step hung: a hang guard, not a
 /// speed expectation (`docs/dev/AGENT-WORKFLOW.md` "Failure convergence").
-const BOUND: Duration = Duration::from_secs(30);
+const BOUND: Duration = Duration::from_secs(60);
 const FIRST: &str = "synthetic-projected-first";
 const SECOND: &str = "synthetic-projected-second";
 const REQUEST_ENV: [&str; 3] = [
