@@ -277,14 +277,16 @@ const CONTAINER_CGROUP_PATH: &str = "/sys/fs/cgroup";
 pub(super) const CONTAINER_DAEMON_SCOPE_PATH: &str = "/sys/fs/cgroup/init.scope";
 pub(super) const CONTAINER_DAEMON_SCOPE_PROCS_PATH: &str = "/sys/fs/cgroup/init.scope/cgroup.procs";
 
-/// Systemd units masked in `/run/systemd/system` for `standard` workspaces:
-/// the guest's own `dockerd` runs outside the container, and `/etc/machine-id`
-/// is a read-only runtime bind mount so committing it is a no-op.
+/// Systemd units masked in `/run/systemd/system` for `standard` and local VM
+/// workspaces: the guest's own `dockerd` runs outside the container, and
+/// `/etc/machine-id` is a read-only runtime bind mount so committing it is a
+/// no-op.
 const MASKED_RUNTIME_UNITS: [&str; 2] = ["docker.service", "systemd-machine-id-commit.service"];
-/// Systemd units shipped under `/etc/systemd/system` in `workspace-systemd`
-/// that must be masked there (since `/etc/systemd/system` outranks
-/// `/run/systemd/system`): guest init spawns the hosted daemon with the held
-/// listener directly.
+/// Systemd units shipped under `/etc/systemd/system` in the unified `workspace`
+/// image that must be masked there (since `/etc/systemd/system` outranks
+/// `/run/systemd/system`): guest init spawns the hosted daemon directly on
+/// `standard` Pods, and on local VMs the guest daemon runs outside the
+/// container.
 const MASKED_ETC_UNITS: [&str; 1] = ["codewire-daemon.service"];
 const RUNTIME_SYSTEMD_UNITS_DIR: &str = "/run/systemd/system";
 const ETC_SYSTEMD_UNITS_DIR: &str = "/etc/systemd/system";

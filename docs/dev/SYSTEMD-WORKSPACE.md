@@ -25,7 +25,9 @@ change.
 
 ## The image
 
-`images/workspace-systemd` builds on the published workspace image and adds:
+`images/workspace/Dockerfile` ships the systemd layer directly inside the
+unified workspace image (#6734, retiring the separate `images/workspace-systemd`
+image in #6747) and includes:
 
 - `systemd`, `systemd-sysv`, `dbus`, `dbus-user-session` and
   `libpam-systemd` from the same dated archive snapshot as the workspace.
@@ -51,9 +53,12 @@ Every session gets `XDG_RUNTIME_DIR=/run/user/1000`, the user manager's
 directory, so `systemctl --user` and `loginctl` work in `cw shell`, `cw exec`
 and over SSH.
 
-Main's support-images run publishes it to Harbor and mirrors the same digest
-to `ghcr.io/codewiresh/workspace-systemd`, as it does the workspace, because
-the `standard` disk builder pulls its image anonymously (#5602).
+Main's support-images run publishes the unified workspace image to Harbor and
+mirrors the same digest to `ghcr.io/codewiresh/workspace`, because local VMs
+and the `standard` disk builder pull it anonymously (#5602, #6734, #6880).
+Previously a separate `ghcr.io/codewiresh/workspace-systemd` repository was
+published; existing legacy `workspace-systemd` disks and database rows remain
+accepted on `standard` during retirement (#7141).
 
 ## How orchestration renders it
 
@@ -479,7 +484,8 @@ Production is not offered.
 
 ## On local VMs
 
-Target, not yet observed working (#6880). Local Sandboxes (`cw create --local`
+Observed working on Linux (Cloud Hypervisor); macOS (Virtualization.framework)
+is not yet observed working (#6880). Local Sandboxes (`cw create --local`
 on Linux and macOS) pull the single published workspace image
 (`codewire_workspace_image::PUBLIC_IMAGE`, `ghcr.io/codewiresh/workspace@sha256:...`),
 which carries the systemd layer directly (`images/workspace/Dockerfile`, #6734).
