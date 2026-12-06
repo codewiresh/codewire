@@ -56,7 +56,9 @@ pub(super) async fn complete(
         CredentialsCommand::Add(a) => {
             a.guided |= guided;
             if a.provider.as_deref() == Some("registry") {
-                super::platform_credentials::complete_guided_registry(a)?;
+                if a.guided {
+                    super::platform_credentials::complete_guided_registry(a)?;
+                }
             } else {
                 fill_name(&mut a.name)?;
                 if a.provider.as_deref() == Some("ssh") && a.key_file.is_none() {
@@ -880,5 +882,41 @@ mod tests {
                 ("beta".into(), "id:3".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn basic_only_custom_registry_completes_without_prompting() {
+        let globals = Globals {
+            server: None,
+            member: None,
+            placement: None,
+            org: None,
+        };
+        let mut profile = None;
+        let mut command = CredentialsCommand::Add(CredentialAddArgs {
+            provider: Some("registry".into()),
+            name: Some("custom-basic".into()),
+            account_hint: None,
+            expires_at: None,
+            key_file: None,
+            registry: types::RegistryAddArgs {
+                preset: None,
+                hosts: vec!["registry.example.com".into()],
+                username: Some("ci-bot".into()),
+                token_endpoint: None,
+            },
+            yes: false,
+            output: OutputFormat::Text,
+            guided: false,
+        });
+        complete(
+            &globals,
+            &mut profile,
+            &mut command,
+            StoragePlacement::Platform,
+            false,
+        )
+        .await
+        .expect("Basic-only custom registry with all required flags must not prompt");
     }
 }

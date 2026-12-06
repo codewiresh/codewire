@@ -51,7 +51,7 @@ impl CredentialMutationOwner {
             username,
             token_endpoint,
             preset,
-            &ReservedHosts::default(),
+            &self.shared.reserved_hosts,
         )?;
 
         let material = ProtectedValue::from_slice(&password).map_err(|_| Error::InvalidInput)?;

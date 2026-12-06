@@ -363,7 +363,7 @@ impl OwnerLocalSource {
                 {
                     return Err(Error::Denied);
                 }
-                let mut authorized: BTreeSet<_> = selected.entries.values().cloned().collect();
+                let mut authorized: BTreeSet<_> = selected.all_credential_ids().cloned().collect();
                 // Every personal profile includes the account's current GitHub
                 // connection; a missing one is omitted instead of fabricated.
                 // The environment's slots were captured when it was created,

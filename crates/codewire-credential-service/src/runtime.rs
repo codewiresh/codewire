@@ -620,7 +620,8 @@ async fn run_connected(
         .with_provider_revocation(revocation)
         .with_gmail_sign_in(gmail_sign_in)
         .with_slack_sign_in(slack_sign_in)
-        .with_notion_sign_in(notion_sign_in),
+        .with_notion_sign_in(notion_sign_in)
+        .with_reserved_hosts(config.reserved_hosts),
     );
     serve_owned(
         Listeners {

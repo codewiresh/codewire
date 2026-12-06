@@ -1275,3 +1275,20 @@ fn registry_profile_entries_validate_hosts_and_derive_grants() {
     );
     assert!(validate_profile_entries(&work, &credentials, &catalog).is_err());
 }
+
+#[test]
+fn access_profile_all_credential_ids_includes_entries_and_bound_entries() {
+    let api_id = CredentialId::parse("cred-api").unwrap();
+    let reg_id = CredentialId::parse("cred-reg").unwrap();
+    let profile = AccessProfile {
+        id: AccessProfileId::parse("profile-all").unwrap(),
+        placement: Placement::Platform,
+        owner: Owner::User(OwnerId::parse("user-1").unwrap()),
+        name: AccessProfileName::parse("work").unwrap(),
+        revision: 1,
+        entries: BTreeMap::from([(CapabilitySlot::parse("openai").unwrap(), api_id.clone())]),
+        bound_entries: BTreeMap::from([(BoundCredentialSlot::new(reg_id.clone()), reg_id.clone())]),
+    };
+    let ids: BTreeSet<&CredentialId> = profile.all_credential_ids().collect();
+    assert_eq!(ids, BTreeSet::from([&api_id, &reg_id]));
+}

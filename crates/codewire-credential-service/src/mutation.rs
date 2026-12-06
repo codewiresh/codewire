@@ -120,6 +120,9 @@ struct Shared {
     /// Bounds a mutation and every publication: [`MUTATION_TIMEOUT`] in the
     /// product.
     mutation_timeout: Duration,
+    /// Deployment-owned hostnames refused for host-bound and registry
+    /// credentials (#5967).
+    reserved_hosts: codewire_access::ReservedHosts,
     /// The owner's workers, for work that outlives its request (#4904).
     workers: TaskTracker,
 }
@@ -163,6 +166,7 @@ impl CredentialMutationOwner {
                 github_app_authorization,
                 revocation: None,
                 mutation_timeout: MUTATION_TIMEOUT,
+                reserved_hosts: codewire_access::ReservedHosts::default(),
                 workers: workers.clone(),
             }),
             accepting: Mutex::new(true),
@@ -202,6 +206,15 @@ impl CredentialMutationOwner {
         Arc::get_mut(&mut self.shared)
             .expect("an owner that has not served is not shared")
             .notion_sign_in = sign_in;
+        self
+    }
+
+    /// Configure deployment-owned hostnames refused for registry and
+    /// host-bound credential enrollment (#5967). Call before serving.
+    pub fn with_reserved_hosts(mut self, reserved_hosts: codewire_access::ReservedHosts) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("an owner that has not served is not shared")
+            .reserved_hosts = reserved_hosts;
         self
     }
 

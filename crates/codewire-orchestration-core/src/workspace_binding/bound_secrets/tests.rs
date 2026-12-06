@@ -149,3 +149,47 @@ fn a_secret_on_a_name_the_deployment_now_reserves_is_refused_by_name() {
         assert!(union(&secrets, &[]).is_ok(), "{host}");
     }
 }
+
+#[test]
+fn registry_hosts_refuse_deployment_reserved_and_conflicting_hosts() {
+    let reserved =
+        ReservedHosts::new(["identity.codewire-dev.sh", "*.preview.example.dev"]).unwrap();
+    let mut hosts = BTreeSet::new();
+    let refusal = merge_registry_hosts(
+        &mut hosts,
+        &["identity.codewire-dev.sh".to_owned()],
+        &[],
+        &reserved,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bound_host_reserved");
+
+    // Registry host overlapping a bound secret is refused as bound_host_conflict.
+    let mut with_secret = BTreeSet::from(["registry.example.com".to_owned()]);
+    let conflict = merge_registry_hosts(
+        &mut with_secret,
+        &["registry.example.com".to_owned()],
+        &[],
+        &reserved,
+    )
+    .unwrap_err();
+    assert_eq!(conflict.code(), "bound_host_conflict");
+
+    // Distinct non-reserved registry hosts merge cleanly.
+    let mut clean = BTreeSet::from(["api.other.example".to_owned()]);
+    merge_registry_hosts(
+        &mut clean,
+        &["ghcr.io".to_owned(), "echo-walk.codewire-dev.sh".to_owned()],
+        &credentials(&["anthropic"]),
+        &reserved,
+    )
+    .unwrap();
+    assert_eq!(
+        clean,
+        BTreeSet::from([
+            "api.other.example".to_owned(),
+            "echo-walk.codewire-dev.sh".to_owned(),
+            "ghcr.io".to_owned(),
+        ])
+    );
+}

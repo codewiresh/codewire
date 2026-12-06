@@ -282,6 +282,12 @@ impl AccessProfile {
         matches!(self.owner, Owner::User(_))
     }
 
+    /// Every credential ID selected by this profile across both fixed
+    /// capability slots and host-bound (`bound/<id>`) slots.
+    pub fn all_credential_ids(&self) -> impl Iterator<Item = &CredentialId> {
+        self.entries.values().chain(self.bound_entries.values())
+    }
+
     /// Every capability slot whose environment names this profile reserves:
     /// the credential entries and, for a personal profile, GitHub, connected
     /// or not. A platform selection digest binds these names for the life of

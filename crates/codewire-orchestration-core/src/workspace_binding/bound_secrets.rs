@@ -129,6 +129,52 @@ pub(crate) fn bound_hosts(
     Ok(named.into_keys().map(str::to_owned).collect())
 }
 
+const SELECTED_REGISTRY_CREDENTIAL: &str = "a selected container registry credential";
+
+/// Merge the hosts of selected container registry credentials into the
+/// environment's first-bind bound-host set, rechecking deployment-reserved
+/// hosts, conflicts with selected credentials or host-bound application
+/// secrets, and the environment-wide bound-host limit (#5967).
+pub(crate) fn merge_registry_hosts(
+    bound_hosts: &mut BTreeSet<String>,
+    registry_hosts: &[String],
+    credentials: &[Intercept],
+    reserved: &ReservedHosts,
+) -> Result<(), BoundSecretsRefusal> {
+    for host in registry_hosts {
+        if let Err(BindingError::DeploymentHost(_)) = BoundHost::parse(host, reserved) {
+            return Err(BoundSecretsRefusal::HostReserved {
+                host: host.clone(),
+                key: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+            });
+        }
+        if credentials
+            .iter()
+            .any(|credential| covers(credential, host))
+        {
+            return Err(BoundSecretsRefusal::HostConflict {
+                host: host.clone(),
+                first: SELECTED_CREDENTIAL.to_owned(),
+                second: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+            });
+        }
+        if !bound_hosts.insert(host.clone()) {
+            return Err(BoundSecretsRefusal::HostConflict {
+                host: host.clone(),
+                first: "a selected bound secret".to_owned(),
+                second: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+            });
+        }
+    }
+    if bound_hosts.len() > MAX_BOUND_HOSTS_PER_ENVIRONMENT {
+        return Err(BoundSecretsRefusal::TooManyHosts {
+            count: bound_hosts.len(),
+            keys: vec![SELECTED_REGISTRY_CREDENTIAL.to_owned()],
+        });
+    }
+    Ok(())
+}
+
 /// One tenant secret of a selected source, without its value.
 #[derive(sqlx::FromRow)]
 struct SecretRow {

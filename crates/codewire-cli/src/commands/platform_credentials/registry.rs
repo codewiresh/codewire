@@ -75,7 +75,10 @@ pub(crate) fn complete_guided_registry(args: &mut CredentialAddArgs) -> anyhow::
         args.registry.username = Some(username);
     }
 
-    if args.registry.preset.is_none() && args.registry.token_endpoint.is_none() {
+    if args.registry.preset.is_none()
+        && args.registry.token_endpoint.is_none()
+        && guided::available(args.output)
+    {
         let token = guided::text(
             "Token endpoint URL (optional, e.g. https://auth.example.com/token; press Enter for Basic auth only)",
             Some(""),

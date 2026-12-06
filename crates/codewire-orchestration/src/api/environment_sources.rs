@@ -751,7 +751,12 @@ fn context(
         organization_id: Some(OwnerId::parse(organization).map_err(|_| invalid())?),
         allow_personal_credentials: true,
         authorized_credentials: profile
-            .map(|profile| profile.entries.values().cloned().collect::<BTreeSet<_>>())
+            .map(|profile| {
+                profile
+                    .all_credential_ids()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+            })
             .unwrap_or_default()
             .into_iter()
             .chain(github)
@@ -1148,5 +1153,29 @@ mod tests {
         for error in [invalid(), stale(), not_found(), unavailable()] {
             assert!(!error.to_string().contains("synthetic-value-canary"));
         }
+    }
+
+    #[test]
+    fn context_authorizes_bound_profile_entries() {
+        let mut profile = profile_with(&["anthropic"]);
+        let registry_id = CredentialId::parse("0f8a4c1e-3b2d-4e5f-8a9b-1c2d3e4f0001").unwrap();
+        profile.bound_entries.insert(
+            codewire_access::BoundCredentialSlot::new(registry_id.clone()),
+            registry_id.clone(),
+        );
+        let user = personal();
+        let grant_context = context(
+            &user,
+            "org-1",
+            "a94ef1b4-bbbc-45dd-aa7f-143b8d1f8417",
+            0,
+            Some(&profile),
+            None,
+        )
+        .unwrap();
+        assert!(
+            grant_context.authorized_credentials.contains(&registry_id),
+            "bound registry credential must be authorized in GrantContext"
+        );
     }
 }

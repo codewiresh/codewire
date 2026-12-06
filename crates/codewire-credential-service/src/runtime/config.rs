@@ -85,6 +85,10 @@ pub struct CredentialServiceConfig {
     /// Optional Notion OAuth 2.0 public integration configuration (#6875).
     pub(super) notion_oauth:
         Option<codewire_credential_broker::provider_oauth::notion::NotionOAuthAppConfig>,
+    /// Deployment-owned hostnames refused for host-bound and registry
+    /// credentials (#5967): `CREDENTIAL_PUBLIC_ORIGIN`'s exact DNS host plus
+    /// every entry of `CODEWIRE_BOUND_HOST_RESERVED_NAMES`.
+    pub(super) reserved_hosts: codewire_access::ReservedHosts,
 }
 
 /// Where the credential-service's key-encryption keys come from.
@@ -270,6 +274,7 @@ impl CredentialServiceConfig {
         let gmail_oauth = gmail_oauth_config(&lookup, &public_origin)?;
         let slack_oauth = slack_oauth_config(&lookup, &public_origin)?;
         let notion_oauth = notion_oauth_config(&lookup, &public_origin)?;
+        let reserved_hosts = reserved_hosts_config(&lookup, &public_origin)?;
         let config = Self {
             database_url,
             public_listen,
@@ -289,6 +294,7 @@ impl CredentialServiceConfig {
             gmail_oauth,
             slack_oauth,
             notion_oauth,
+            reserved_hosts,
         };
         // Hosted placeholders serve intercepted Sandboxes, whose admission
         // needs the interception CAs; without them every intercepted
@@ -643,6 +649,45 @@ fn parse_public_origin(input: &str) -> Result<http::HeaderValue, RuntimeError> {
         return Err(invalid);
     }
     http::HeaderValue::from_str(url.as_str().trim_end_matches('/')).map_err(|_| invalid)
+}
+
+const BOUND_HOST_RESERVED_NAMES_ENV: &str = "CODEWIRE_BOUND_HOST_RESERVED_NAMES";
+
+fn reserved_hosts_config(
+    lookup: &impl Fn(&str) -> Option<OsString>,
+    public_origin: &http::HeaderValue,
+) -> Result<codewire_access::ReservedHosts, RuntimeError> {
+    let origin_host = public_origin
+        .to_str()
+        .ok()
+        .and_then(|value| Url::parse(value).ok())
+        .and_then(|url| match url.host() {
+            Some(url::Host::Domain(host)) => Some(host.to_owned()),
+            _ => None,
+        })
+        .filter(|host| codewire_access::ReservedHosts::new([host.as_str()]).is_ok());
+
+    let configured = match lookup(BOUND_HOST_RESERVED_NAMES_ENV) {
+        None => Vec::new(),
+        Some(raw) => {
+            let value = raw
+                .into_string()
+                .map_err(|_| RuntimeError::Configuration(BOUND_HOST_RESERVED_NAMES_ENV))?;
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                trimmed
+                    .split(',')
+                    .map(|entry| entry.trim().to_owned())
+                    .collect()
+            }
+        }
+    };
+
+    let names: Vec<String> = origin_host.into_iter().chain(configured).collect();
+    codewire_access::ReservedHosts::new(names.iter().map(String::as_str))
+        .map_err(|_| RuntimeError::Configuration(BOUND_HOST_RESERVED_NAMES_ENV))
 }
 
 fn validate_database_url(input: &str) -> Result<(), RuntimeError> {
@@ -1274,5 +1319,45 @@ mod tests {
                 .unwrap();
             assert!(!format!("{error:?} {error}").contains("private-canary"));
         }
+    }
+
+    #[test]
+    fn reserved_hosts_derives_public_origin_and_configured_names() {
+        let mut values = inputs();
+        values.insert("CREDENTIAL_PUBLIC_ORIGIN", "https://codewire-dev.sh".into());
+        values.insert(
+            "CODEWIRE_BOUND_HOST_RESERVED_NAMES",
+            "identity.codewire-dev.sh, *.internal.codewire-dev.sh".into(),
+        );
+        let config =
+            CredentialServiceConfig::from_lookup(|name| values.get(name).cloned()).unwrap();
+        assert!(
+            codewire_access::BoundHost::parse("codewire-dev.sh", &config.reserved_hosts).is_err()
+        );
+        assert!(
+            codewire_access::BoundHost::parse("identity.codewire-dev.sh", &config.reserved_hosts)
+                .is_err()
+        );
+        assert!(
+            codewire_access::BoundHost::parse(
+                "api.internal.codewire-dev.sh",
+                &config.reserved_hosts
+            )
+            .is_err()
+        );
+        assert!(
+            codewire_access::BoundHost::parse("echo-walk.codewire-dev.sh", &config.reserved_hosts)
+                .is_ok()
+        );
+
+        // Invalid entry fails closed at startup.
+        let mut bad = inputs();
+        bad.insert("CODEWIRE_BOUND_HOST_RESERVED_NAMES", "bad host!".into());
+        assert_eq!(
+            CredentialServiceConfig::from_lookup(|name| bad.get(name).cloned())
+                .err()
+                .unwrap(),
+            RuntimeError::Configuration("CODEWIRE_BOUND_HOST_RESERVED_NAMES")
+        );
     }
 }

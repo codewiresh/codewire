@@ -11,7 +11,13 @@ bearer token ever entering the environment (#5967). The rules are in
 
 ## Where it stands
 
-Updated 2026-12-02. Written first for #5967; every step is not yet observed.
+Updated 2026-12-06. CLI/API enrollment, profile binding, dashboard
+`/settings/credentials/` SSR and `add-registry` form submission, and the
+`docker-credential-codewire` helper protocol were walked on Dev (`6435ddca96`)
+and isolated Linux local (`cw 0.1.0` from `ee064e01c8`, `#5967`); all six
+end-to-end runtime journey rows remain not yet observed pending Dev rollout of
+the `bound_entries` authorization fix and remaining Slice 3 guest/platform
+wiring (details under each step and on `#5967`).
 
 | ID | Linux local VM | macOS local VM | Dev | Production |
 | --- | --- | --- | --- | --- |
@@ -31,17 +37,24 @@ Updated 2026-12-02. Written first for #5967; every step is not yet observed.
 - **Canary credential:** a synthetic password/token never printed or logged,
   verified inside the guest with the `no-token-at-rest` scan of
   [network-and-egress.md](network-and-egress.md).
-- **Enrollment commands:** Slice 1 delivers the access-layer binding model,
-  front-door token-exchange engine, managed `~/.docker/config.json` /
+- **Enrollment commands:** Slice 1 (`#6912`) delivered the access-layer binding
+  model, front-door token-exchange engine, managed `~/.docker/config.json` /
   `docker-credential-codewire` protocol, and `/etc/docker/certs.d/<host>/ca.crt`
-  trust publisher; `cw credentials add registry` enrollment, storage, and
-  profile wiring land in the next slice (no command yet; tracked in #5967).
+  trust publisher; Slice 2 (`#7052`) delivered `cw credentials --cloud add
+  registry` (`--preset docker-hub|ghcr` or `--host` / `--token-endpoint` /
+  `--username`), `cw credentials --cloud --profile <name> set|unset registry`,
+  and the dashboard `/settings/credentials/` add-registry dialog and profile
+  checkboxes. Local storage (`--local`) does not yet store registry credentials,
+  and guest `/usr/local/bin/docker-credential-codewire` symlink +
+  `/etc/docker/certs.d/<host>/ca.crt` runtime publication belong to Slice 3
+  (`#5967`).
 
 ## `registry-workspace-token-flow`: pull, build, and push through the front door with held bearer tokens
 
-- **Entry points:** `cw credentials --cloud|--local add registry` (no command
-  yet; #5967), profile selection, `docker pull`, `docker build`, `docker push`
-  inside the environment.
+- **Entry points:** `cw credentials --cloud add registry`, dashboard
+  `/settings/credentials/`, profile selection (`cw credentials --cloud --profile
+  <name> set registry`), `docker pull`, `docker build`, `docker push` inside the
+  environment (`--local` storage not yet wired; #5967).
 - **States to exercise:** Docker Hub preset (`registry-1.docker.io` +
   `https://auth.docker.io/token`), GHCR preset (`ghcr.io` +
   `https://ghcr.io/token`), public anonymous pull on the same bound registry,
@@ -70,12 +83,35 @@ Updated 2026-12-02. Written first for #5967; every step is not yet observed.
 - **Gotchas:** `dockerd` ignores `NODE_EXTRA_CA_CERTS`; TLS trust comes solely
   from `/etc/docker/certs.d/<host>/ca.crt`.
 - **Observed:**
-  - Linux local VM, macOS local VM, Dev, Production: not yet observed.
+  - Dev (`6435ddca96`, 2026-12-06, `#5967`): **not yet observed** end-to-end.
+    CLI `cw credentials --cloud add registry` (`--preset ghcr`, `--preset
+    docker-hub`, and custom `--host` + `--token-endpoint`), host normalization,
+    invalid host/endpoint and `rotate` refusals, profile `set`/`unset registry`
+    and same-host conflict refusal, and dashboard `/settings/credentials/` SSR
+    (zero secret bytes rendered) were observed working. Sandbox creation with a
+    registry profile failed at `6435ddca96` with `profile entry is unsupported
+    or unauthorized` (missing `bound_entries` in `authorized_credentials`;
+    fixed for `#5967`), and `identity.codewire-dev.sh` was accepted because
+    `CredentialMutationOwner` did not wire deployment `ReservedHosts` (also
+    fixed for `#5967`). Live pull/build/push also awaits guest
+    `/usr/local/bin/docker-credential-codewire` symlink and
+    `/etc/docker/certs.d/<host>/ca.crt` runtime wiring.
+  - Linux local (`cw 0.1.0` from `ee064e01c8`, 2026-12-06, `#5967`): **not yet
+    observed** end-to-end. In an isolated private Secret Service root, `--local
+    add registry` and `--local --profile ... set|unset registry` refused with
+    explicit `--cloud` guidance leaving the local store empty, and
+    `cw __docker-credential-codewire` plus `argv[0]`
+    `docker-credential-codewire` symlink dispatch returned `cwp1_` placeholders
+    for bound hosts (`index.docker.io`, `docker.io`, `registry-1.docker.io`,
+    `ghcr.io`) while refusing unbound hosts and `store`/`erase`/`list`. Local
+    VM runtime wiring is not yet implemented.
+  - macOS local VM, Production: not yet observed.
 
 ## `registry-workspace-basic-only`: Basic-only private registry without a token endpoint
 
-- **Entry points:** `cw credentials add registry` without `--token-endpoint`
-  (no command yet; #5967), `docker pull` / `docker push`.
+- **Entry points:** `cw credentials --cloud add registry` without
+  `--token-endpoint`, dashboard `/settings/credentials/` (Custom private
+  registry with blank token endpoint), `docker pull` / `docker push`.
 - **States to exercise:** valid Basic swap on bound registry host; Basic
   placeholder sent to a non-bound host or wrong header refused.
 - **Driving it:**
@@ -90,7 +126,19 @@ Updated 2026-12-02. Written first for #5967; every step is not yet observed.
   placeholder directly to a registry path is refused
   (`placeholder_outside_binding`).
 - **Observed:**
-  - Linux local VM, macOS local VM, Dev, Production: not yet observed.
+  - Dev (`6435ddca96`, 2026-12-06, `#5967`): **not yet observed** end-to-end.
+    Dashboard `POST /settings/credentials/_actions/credentials/registry/add`
+    enrolled a Basic-only custom host (`Echo-Walk.Codewire-Dev.SH` normalized
+    to `echo-walk.codewire-dev.sh`) and listed it without leaking secret bytes;
+    non-interactive CLI `cw credentials --cloud add registry` without
+    `--token-endpoint` failed at `ee064e01c8` by prompting for the optional
+    token endpoint, and was verified succeeding non-interactively against Dev
+    with the fix on this branch (host normalized to `echo-walk.codewire-dev.sh`,
+    no `token_endpoint`, and invalid `--host` errors unmasked). Live Sandbox
+    Basic swap and redaction were blocked on Dev by `profile entry is
+    unsupported or unauthorized` on `cw create` (fixed for `#5967`, awaiting
+    Dev rollout).
+  - Linux local VM, macOS local VM, Production: not yet observed.
 
 ## `registry-token-isolation-and-revocation`: token placeholder bounds, TTL cap, and immediate revocation
 

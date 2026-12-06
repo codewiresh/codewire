@@ -803,7 +803,7 @@ impl AuthoritySource {
                 return Err(Error::Denied);
             }
             let mut authorized: BTreeSet<codewire_access::CredentialId> =
-                profile.entries.values().cloned().collect();
+                profile.all_credential_ids().cloned().collect();
             let entries: Vec<String> = authorized.iter().map(ToString::to_string).collect();
             // The GitHub connection and the ownership of every selected
             // credential, read together; the connection is checked first.

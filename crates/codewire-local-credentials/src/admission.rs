@@ -169,8 +169,7 @@ fn derive_local_available_grants(
         organization_id: None,
         allow_personal_credentials: false,
         authorized_credentials: profile
-            .entries
-            .values()
+            .all_credential_ids()
             .cloned()
             .chain(if profile.includes_github() {
                 active_github_connection(connection)?
