@@ -11,6 +11,7 @@ mod account_two_factor;
 mod account_user_tokens;
 mod admin_account_deletion;
 mod admin_connect;
+mod admin_organization_deletion;
 mod admin_sandbox_counts;
 mod analytics;
 mod assets;

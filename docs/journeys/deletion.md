@@ -96,37 +96,52 @@ Issue: #3586. Not yet observed.
 ## `org-admin-delete`: a platform admin deletes an organization
 
 Issue: #4541. Not yet observed. Code:
-`crates/codewire-server-core/src/org_deletion/admin.rs` and
-`crates/codewire-idp/src/organization_admin_delete.rs`. The rules are in
-`docs/dev/AUTH-POLICY.md` under "Account deletion by an admin or the purge".
+`crates/codewire-server-core/src/org_deletion/admin.rs`,
+`crates/codewire-idp/src/organization_admin_delete.rs`,
+`crates/codewire-dashboard-web/src/admin_organization_deletion.rs`, and
+`crates/codewire-dashboard-web/src/routes/admin/organization_delete.rs`. The
+rules are in `docs/dev/AUTH-POLICY.md` under "Account deletion by an admin or
+the purge".
 
-- **Entry points:** `GET /api/admin/organizations/{org_id}/deletion-plan` and
-  `POST /api/admin/organizations/{org_id}/delete` on the IdP, authenticated
-  with a global admin's 2FA-verified browser session cookie and exact
-  `Origin`.
+- **Entry points:**
+  - Dashboard: Admin → Organizations → `<organization>` → "Delete
+    organization" (`GET /admin/organizations/{org_id}/delete`, submitting to
+    `POST /admin/organizations/_actions/delete`);
+  - IdP: `GET /api/admin/organizations/{org_id}/deletion-plan` and
+    `POST /api/admin/organizations/{org_id}/delete`, authenticated with a
+    global admin's 2FA-verified browser session cookie and exact `Origin`.
 - **States to exercise:**
-  - non-admin or signed-out caller: refused (`403` / `401`) before touching
-    the organization;
+  - non-admin or signed-out caller: refused (`403` / `401` on IdP; dashboard
+    redirects non-admins to `/dashboard/` and signed-out callers to `/login`)
+    before touching the organization;
   - wrong `confirm_slug`: refused (`400`), fresh 2FA code stays unspent,
     organization stays `active`;
-  - wrong password or wrong/reused TOTP code: refused (`422`, or `423` on
-    lockout), audited as `admin.organization.deletion_refused`;
-  - hourly limit exceeded (`10` attempts per admin per hour): refused (`429`);
+  - wrong password or wrong/reused TOTP code: refused (`422`, or `429`
+    `account_locked` on lockout), audited as
+    `admin.organization.deletion_refused`;
+  - hourly limit exceeded (`10` attempts per admin per hour): refused (`429`,
+    dashboard shows the reset sentence);
   - valid confirmation + fresh second factor for an active organization the
     admin is not a member of: starts the durable organization deletion
     operation (`state = deleting`), disables organization API keys, audits
     `org.deletion_requested` (with `initiator: "admin"`) and
-    `admin.organization.deletion_requested`, and lets the existing
-    organization-deletion workflow finish the cascade;
-  - repeat request while `deleting` with matching slug: returns the running
-    operation idempotently;
-  - retry after `delete_failed`: advances `deletion_generation` and queues a
-    new `pending_start` operation with `org.deletion_retry_requested`.
+    `admin.organization.deletion_requested`, redirects to
+    `/admin/organizations/?message=deletion-started&deleted={org_id}`, and
+    lets the existing organization-deletion workflow finish the cascade;
+  - repeat visit or request while `deleting`: dashboard shows the
+    already-deleting notice without the form; IdP with matching slug returns
+    the running operation idempotently;
+  - retry after `delete_failed`: dashboard notes the previous attempt failed
+    and lets the admin submit again; IdP advances `deletion_generation` and
+    queues a new `pending_start` operation with `org.deletion_retry_requested`.
 - **Proof:**
   - `GET /api/admin/organizations/{org_id}/deletion-plan` returns `200` with
     `Cache-Control: no-store`, naming the organization's `name`, `slug`,
     `members`, `sandboxes`, `deletionState` and `deletionRunning`, and no
     money;
+  - `GET /admin/organizations/{org_id}/delete` renders the organization's
+    name, slug, member count, live Sandbox count and confirmation form, with
+    no money named;
   - `POST /api/admin/organizations/{org_id}/delete` returns `200` with
     `Cache-Control: no-store` and `{operationId, organizationId, state}`;
   - `organization_deletion_operations` has `requested_by = <admin user_id>`

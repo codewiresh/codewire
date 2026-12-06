@@ -94,8 +94,8 @@ pub fn expose() {
     }
     // Every limit the IdP takes: the unreadable-limit alert reads them all.
     use codewire_server_core::rate_limit::{
-        ADMIN_ACCOUNT_DELETE, MAIL_PASSWORD_RESET, MAIL_VERIFICATION, OPERATOR_FEEDBACK_NOTICE,
-        OPERATOR_NOTICE, SIGNUP, SIGNUP_ADDRESS, expose_limits,
+        ADMIN_ACCOUNT_DELETE, ADMIN_ORGANIZATION_DELETE, MAIL_PASSWORD_RESET, MAIL_VERIFICATION,
+        OPERATOR_FEEDBACK_NOTICE, OPERATOR_NOTICE, SIGNUP, SIGNUP_ADDRESS, expose_limits,
     };
     expose_limits(&[
         &SIGNUP,
@@ -103,6 +103,7 @@ pub fn expose() {
         &MAIL_PASSWORD_RESET,
         &MAIL_VERIFICATION,
         &ADMIN_ACCOUNT_DELETE,
+        &ADMIN_ORGANIZATION_DELETE,
         &OPERATOR_NOTICE,
         &OPERATOR_FEEDBACK_NOTICE,
     ]);

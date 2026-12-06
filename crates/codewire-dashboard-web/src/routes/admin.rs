@@ -36,6 +36,7 @@ mod account_suspension;
 pub(super) use account_suspension::{suspend_account, unsuspend_account};
 pub(super) mod account_list;
 pub(super) mod feedback;
+pub(super) mod organization_delete;
 pub(super) mod organization_features;
 pub(super) mod pricing;
 
@@ -459,13 +460,15 @@ pub(super) async fn organizations(
         Err(error) => return admin_connect_error(error, &continuation, &headers),
     };
     let token = page_csrf_token(&headers);
+    let message = organization_delete::deletion_started_message(&query, &organizations)
+        .unwrap_or_else(|| defaults_message(&query.message).to_owned());
     with_csrf_cookie(
         render_page(AdminOrganizationsTemplate {
             view: &dashboard,
             organizations: &organizations,
             defaults: &defaults,
             csrf_token: &token,
-            message: defaults_message(&query.message),
+            message: &message,
             error: quota_error(&query.error),
         }),
         csrf_cookie(&state.public_origin, &token),

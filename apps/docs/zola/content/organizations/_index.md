@@ -19,7 +19,7 @@ cw org member rm ana@example.com --org acme
 
 ## Accounts & sign-in
 
-- **Sign up** at [codewire.sh/signup](https://codewire.sh/signup) (with an invite code for immediate access, or as an access request).
+- **Sign up** at [codewire.sh/signup](https://codewire.sh/signup) (with an invite code for immediate access, or as an access request). Email sign-ups that never verify their address are automatically deleted after 7 days, freeing the address to sign up again.
 - **Two-factor auth (TOTP):** prompted at sign-in; save your 10 one-time recovery codes (shown once). Manage authenticators, recovery codes, password resets, and active browser sessions under **Settings → Account**.
 - **Delete account:** **Settings → Account → Delete account** deletes single-member orgs you own (and their data/credit), removes you from shared orgs, and deletes your personal credentials/secrets.
 

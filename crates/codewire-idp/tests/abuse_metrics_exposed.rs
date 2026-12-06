@@ -36,6 +36,7 @@ async fn every_abuse_series_is_served_at_zero_before_its_first_count() {
         "mail_password_reset",
         "mail_verification",
         "admin_account_delete",
+        "admin_organization_delete",
         "operator_notice",
         "operator_feedback_notice",
     ] {

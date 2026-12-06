@@ -309,12 +309,20 @@ fn admin_routes() -> Router<AppState> {
             post(admin::set_default_quota),
         )
         .route(
+            "/admin/organizations/_actions/delete",
+            post(admin::organization_delete::delete).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/admin/organizations/{organization_id}",
             get(slash_redirect),
         )
         .route(
             "/admin/organizations/{organization_id}/",
             get(admin::organization),
+        )
+        .route(
+            "/admin/organizations/{organization_id}/delete",
+            get(admin::organization_delete::page),
         )
         .route("/admin/audit", get(slash_redirect))
         .route("/admin/audit/", get(admin::audit))

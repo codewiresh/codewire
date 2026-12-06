@@ -5,6 +5,7 @@ use crate::admin_connect::{
     AdminCatalogView, AdminOrganizationView, AdminOrganizations, AdminStatsView, AuditLogRow,
     FeedbackFilter, FeedbackRow, FeedbackSenderView, QuotaView, pricing::PricingPageView,
 };
+use crate::admin_organization_deletion::AdminOrganizationDeletionView;
 use crate::billing_banner::BillingBannerView;
 use crate::billing_connect::BillingPageView;
 use crate::view::EnvironmentCreateFormView;
@@ -138,6 +139,13 @@ pub(crate) struct AdminAccountsTemplate<'a> {
 pub(crate) struct AdminAccountDeleteTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) page: &'a AdminAccountDeletionView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-organization-delete.html")]
+pub(crate) struct AdminOrganizationDeleteTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a AdminOrganizationDeletionView,
 }
 
 #[derive(Template)]

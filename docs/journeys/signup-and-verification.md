@@ -24,7 +24,7 @@ Updated 2026-11-23.
 | `signup-gates` | not yet observed | not yet observed |
 | `account-password-reset` | not yet observed | not yet observed |
 | `account-admin-delete` | observed 2026-11-18 on Kind at `a4a3c815d`, stand-in (#4541) | not yet observed; a self-service deletion of an account with 2FA completed 2026-11-21 at v0.4.27 (#5767) |
-| `signup-unverified-purge` | observed 2026-11-15 at b183980df, a seeded account and a one-hour lifetime | enforce passes observed 2026-11-18 at v0.4.22, nothing old enough yet; the first deletion is due after 2026-11-20 18:05Z |
+| `signup-unverified-purge` | observed 2026-11-15 at b183980df, a seeded account and a one-hour lifetime | observed 2026-11-20 at v0.4.25: 3 unverified simulator sign-ups purged after 7 days (#4541) |
 | `account-receipt-email` | not yet observed | Stripe's receipt for a real €5 purchase observed 2026-11-21 (#4816) |
 | `login-default-org` | observed on Kind 2026-11-22, a build of 167dda50a0 (#5873); not on Dev | not yet observed |
 | `account-fresh-sign-in` | observed on Kind 2026-11-18 (server side, main 4199fd0f6) and 2026-11-20 (redirect delivery, main 6557aa7e83); not on Dev | not yet observed |
@@ -647,6 +647,13 @@ deleted, which frees its address (owner, 2026-11-13, #4541).
     2026-11-13 18:04Z to 18:56Z, due after 2026-11-20 18:05Z. The pass lines
     and the read-only replica count are recorded on #4541,
     comment 114161.
+  - Production, 2026-11-20, at v0.4.25: working (cw-accounts). After the three
+    simulator sign-ups turned 7 days old, the 18:27Z pass purged the oldest
+    (`deleted=1`, operation `account-deletion/dda8004d8c864efba386853b8b397313`,
+    `state = completed`, `account.deletion_requested` and `account.deleted`
+    audited, `users` 13 → 12), and the 19:28Z pass purged the remaining two
+    (`deleted=2`, `users` 12 → 10), followed by `deleted=0 failed=0` at
+    20:28Z. Recorded on #4541.
 
 ## `account-receipt-email`: the receipt after a top-up
 

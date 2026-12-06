@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Admin, delete organization fixture</title>
+  <link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/billing-admin.css">
+  <script src="../../dashboard.js" defer></script>
+</head>
+<body class="cw-body" data-route="admin" data-dashboard-app>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>admin</span><span>/</span><strong>delete organization</strong></div></header><div class="cw-main-inner"><div class="cw-page cw-admin-stack">
+        <header class="cw-admin-heading"><div><h1 class="cw-page-title">Delete organization</h1><p>Deleting an organization cannot be undone.</p></div></header>
+        <section class="cw-section cw-section--danger" aria-labelledby="delete-organization-title">
+          <header class="cw-section-header"><div><h2 id="delete-organization-title" class="cw-section-title">Delete Scratch Org</h2><p class="cw-section-description">API keys stop working at once. Its Sandboxes, secrets, presets, members and data are then deleted.</p></div></header>
+          <h3 class="cw-section-label">Deleted with the organization</h3>
+          <ul class="cw-row-list">
+            <li><strong>Scratch Org</strong><p class="cw-muted"><code>scratch-org</code> · 2 members · 1 Sandbox</p></li>
+          </ul>
+          <p class="cw-alert cw-alert--warning">Everything in this organization is removed permanently. This can't be undone.</p>
+          <form class="cw-form cw-confirm-form" method="post" action="/admin/organizations/_actions/delete"><input type="hidden" name="_csrf" value="fixture"><input type="hidden" name="organization_id" value="0123456789abcdef0123456789abcdef">
+            <div class="cw-field"><label class="cw-label" for="delete-organization-slug">Type <strong>scratch-org</strong> to confirm</label><input class="cw-input" id="delete-organization-slug" name="confirm_slug" type="text" value="" required pattern="scratch-org" maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+            <div class="cw-field"><label class="cw-label" for="delete-organization-password">Your password</label><input class="cw-input" id="delete-organization-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required></div>
+            <div class="cw-field"><label class="cw-label" for="delete-organization-proof">Authenticator or recovery code</label><input class="cw-input cw-input--mono" id="delete-organization-proof" name="proof" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" maxlength="64" required aria-describedby="delete-organization-proof-help"><p class="cw-field-help" id="delete-organization-proof-help">The six-digit code your authenticator shows now, or one unused recovery code.</p></div>
+            <div class="cw-form-actions"><a class="cw-button cw-button--outline" href="admin-organizations.html">Cancel</a><button class="cw-button cw-danger-button" type="submit">Delete organization</button></div>
+          </form>
+        </section>
+</div></div></main>
+</body>
+</html>

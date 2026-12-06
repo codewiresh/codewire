@@ -131,6 +131,11 @@
             {% for key in organization.api_keys %}<tr><th scope="row">{{ key.name }}</th><td>{% if key.disabled %}<span class="cw-status cw-status--quiet" data-tone="warning">Disabled</span>{% else %}<span class="cw-status cw-status--quiet" data-tone="success">Active</span>{% endif %}</td><td>{{ key.created }}</td><td>{{ key.last_used }}</td><td>{{ key.expires }}</td></tr>{% endfor %}
           </tbody></table></div>{% endif %}
         </section>
+
+        <section class="cw-section cw-section--danger" aria-labelledby="delete-organization-heading">
+          <header class="cw-section-header"><div><h2 id="delete-organization-heading" class="cw-section-title">Delete organization</h2><p class="cw-section-description">Permanently remove this organization, its Sandboxes, secrets, presets and API keys. Requires your password and a fresh second factor.</p></div></header>
+          <div class="cw-form-actions"><a class="cw-button cw-danger-button" href="/admin/organizations/{{ organization.id }}/delete">Delete organization</a></div>
+        </section>
       </div></div></main>
     </div>
   </body>

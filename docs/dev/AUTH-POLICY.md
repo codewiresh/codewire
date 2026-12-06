@@ -525,7 +525,9 @@ starts (`server-core/src/account_deletion.rs`), whoever asks (#4541):
   admin, organization, operation and proof kind. Before confirming, an admin
   reads `GET /api/admin/organizations/{org_id}/deletion-plan`: the
   organization's name, slug, member count, live Sandbox count and current
-  deletion state, naming no money.
+  deletion state, naming no money. Admin → Organizations → `<organization>`
+  offers "Delete organization" pointing to
+  `/admin/organizations/{org_id}/delete`.
 
 ## Account access revocation
 
