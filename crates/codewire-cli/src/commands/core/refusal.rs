@@ -18,6 +18,13 @@ pub(crate) struct EnvironmentNotRunning;
 
 const NOT_RUNNING: &str = "environment must be running";
 
+/// The coordinator's mid-session recheck refusal (`codewire-coordinator`,
+/// `connect.rs`). The coordinator collapses any non-5xx refusal from
+/// `client_environment_access` — including `environment must be running` when a
+/// running Sandbox stops or hibernates under an open tailnet shell — into this
+/// message (#6927).
+const ACCESS_REVOKED: &str = "environment access revoked";
+
 /// The local supervisor's public API refusal of a session in a VM that
 /// isn't running (`codewire-local-vmm`, `public_api/status.rs`).
 const LOCAL_NOT_RUNNING: &str = "local environment is not in the required state";
@@ -41,6 +48,24 @@ pub(crate) fn is_refusal(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.is::<EnvironmentNotRunning>())
+}
+
+/// Whether `error` is, or wraps, the coordinator's mid-session
+/// `environment access revoked` refusal. Callers look up the environment's
+/// state so a stop or hibernate explains itself, while a failed lookup or a
+/// still-running environment keeps the original access-revoked error.
+pub(crate) fn is_access_revoked(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(error) = cause.downcast_ref::<ClientError>() {
+            return error.code() == ErrorCode::PermissionDenied
+                && error.message() == ACCESS_REVOKED;
+        }
+        if let Some(error) = cause.downcast_ref::<connectrpc::ConnectError>() {
+            return error.code == ErrorCode::PermissionDenied
+                && error.message.as_deref() == Some(ACCESS_REVOKED);
+        }
+        false
+    })
 }
 
 /// Whether `error` is, or wraps, a local VM's refusal of a session because
@@ -745,6 +770,78 @@ mod tests {
                 "environment cw-hib-demo is hibernating; restore it once it has hibernated",
                 Some("cw start cw-hib-demo")
             )
+        );
+    }
+
+    /// The coordinator's mid-session recheck turns `environment must be running`
+    /// into `PermissionDenied("environment access revoked")` when a Sandbox
+    /// hibernates or stops under a live tailnet shell (#6927). A lookup that
+    /// finds the Sandbox hibernating/hibernated explains that state, while a
+    /// failed lookup or still-running Sandbox preserves genuine access
+    /// revocation.
+    #[test]
+    fn coordinator_access_revoked_explains_hibernate_but_preserves_real_revocation() {
+        let revoked = || {
+            typed(ClientError::new(
+                ErrorCode::PermissionDenied,
+                ACCESS_REVOKED,
+            ))
+        };
+        assert!(is_access_revoked(&revoked()));
+        assert!(is_access_revoked(&revoked().context("shell")));
+        assert!(!is_access_revoked(&typed(ClientError::new(
+            ErrorCode::PermissionDenied,
+            "access denied",
+        ))));
+        assert!(!is_access_revoked(&typed(ClientError::new(
+            ErrorCode::FailedPrecondition,
+            ACCESS_REVOKED,
+        ))));
+
+        let hibernating = Some((
+            "cw-hib-demo",
+            Some(EnvironmentState::Stopping),
+            StateDetail::Hibernating(HibernateReason::User),
+            None,
+        ));
+        assert_eq!(
+            said(&explain(revoked(), "cw-hib-demo", hibernating)),
+            says(
+                "cloud environment cw-hib-demo is hibernating; restore it once it has hibernated",
+                Some("cw --cloud start cw-hib-demo"),
+            )
+        );
+
+        let hibernated = Some((
+            "cw-hib-demo",
+            Some(EnvironmentState::Stopped),
+            StateDetail::Hibernated(HibernateReason::User),
+            None,
+        ));
+        assert_eq!(
+            said(&explain(revoked(), "cw-hib-demo", hibernated)),
+            says(
+                "cloud environment cw-hib-demo is hibernated; processes and files are saved",
+                Some("cw --cloud start cw-hib-demo"),
+            )
+        );
+
+        // Genuine access revocation: lookup fails (PermissionDenied) or sees Running.
+        assert_eq!(
+            said(&explain(revoked(), "cw-hib-demo", None)),
+            says("environment access revoked", None),
+            "a failed lookup preserves genuine access revocation"
+        );
+        let running = Some((
+            "cw-hib-demo",
+            Some(EnvironmentState::Running),
+            StateDetail::None,
+            None,
+        ));
+        assert_eq!(
+            said(&explain(revoked(), "cw-hib-demo", running)),
+            says("environment access revoked", None),
+            "a still-running sandbox preserves genuine access revocation"
         );
     }
 

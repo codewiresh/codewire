@@ -529,7 +529,7 @@ pub(crate) async fn explain_not_running(
     {
         return explain_local_not_running(environment, error).await;
     }
-    if !refusal::is_refusal(&error) {
+    if !refusal::is_refusal(&error) && !refusal::is_access_revoked(&error) {
         return error;
     }
     let found = async {
