@@ -42,6 +42,7 @@ Updated 2026-12-06.
 | `sandbox-rollout` | cw-rollout | observed 2026-11-13 (#4426) | not yet observed |
 | `sandbox-amp` | cw-integrations | observed 2026-12-06 (#5037), and on an isolated local Linux VM (`cw` v0.4.51); signed-in LLM turn not yet observed; second `amp update` still fails (#6554) | not yet observed |
 | `sandbox-amp-orb` | cw-integrations | not yet observed | not yet observed |
+| `sandbox-claude-runner` | cw-integrations | partly observed 2026-12-06 (#5042, Dev `6435ddca96`, `cw` v0.4.51): egress policy, metadata block, `hooks/spawn-runner` create/cp/detach/idempotency/auto-`cw rm`, `--no-profile` vs `selected_credential_only` refusal, and host orchestrator hook discovery verified; live Anthropic-queued session requires an owner self-hosted environment key (`ccr:pool_id`) | not yet observed |
 
 ## Before the walk
 
@@ -1853,4 +1854,81 @@ Issue: #5045. The recipe is "A preset for Amp's self-hosted orbs" in
   the contract until the first stop. The account is on the image's
   filesystem, which a start replaces.
 - **Observed:** not yet observed.
+
+## `sandbox-claude-runner`: Claude Code's self-hosted runner on disposable cloud sandboxes
+
+Issue: #5042. Tutorial:
+`apps/docs/zola/content/agents/claude-code-self-hosted-runner.md`.
+
+- **Entry points:** `cw --cloud policy create`, `cw create --cloud --no-file
+  --no-profile --policy`, `cw cp`, `cw run --detach --no-tty`, `cw wait`,
+  `cw rm --cloud --yes`, `cw --cloud policy log`, driven by
+  `hooks/spawn-runner` under `claude self-hosted-runner orchestrator` on the
+  user's host.
+- **States to exercise:**
+  - cloud egress policy allowing only `api.anthropic.com` (refuses other public
+    hosts such as `example.com` and blocks `169.254.169.254`);
+  - fresh sandbox created with `--no-file --no-profile --policy --ttl`;
+  - work-order copy via `cw cp` and detached `claude self-hosted-runner
+    --capacity 1`;
+  - `hooks/spawn-runner` first invocation, idempotent retry while the sandbox
+    is active, and automatic sandbox removal via `setsid` `cw wait` + `cw rm`
+    once the runner exits;
+  - contrast case: a sandbox created with an `anthropic` credential profile
+    refusing a work-order Bearer token to `api.anthropic.com` with `403
+    selected_credential_only`;
+  - live orchestrator polling a queued Claude Code session with a real
+    Anthropic self-hosted environment key (`ccr:pool_id`), runner completion,
+    and post-session sandbox removal.
+- **Gotchas:**
+  - Attaching a profile with an `anthropic` slot causes Codewire's credential
+    proxy to intercept `api.anthropic.com` and refuse the runner's work-order
+    JWT (`403 selected_credential_only`), which Claude Code reports as
+    `RegisterRunner: Access denied (403). Token may be revoked.`; runner
+    sandboxes must pass `--no-profile` or a profile with no `anthropic` slot.
+  - `cw ls --cloud --output json` retains `failed` creates for 24 hours; the
+    hook's idempotency check must match only active states
+    (`running|starting|pending|creating`) so retries can recover after a failed
+    create.
+  - Under an `api.anthropic.com`-only egress policy,
+    `/opt/codewire/agents/upgrade/claude` fails its update check against
+    `downloads.claude.ai` cleanly and falls back to the image's pre-installed
+    Claude Code binary (`2.1.332`).
+- **Observed:**
+  - Dev, 2026-12-06 (promoted source `6435ddca96`, `cw` v0.4.51):
+    - Under `with-dev-smoke-auth.sh` (API-key auth, org admin): created cloud
+      egress policy `claude-runner-walk-5042` (`--allow api.anthropic.com`);
+      `cw --cloud policy check` allowed `api.anthropic.com:443` and refused
+      `example.com:443` (`name not allowed`) and `169.254.169.254:80`
+      (`protected address`). Created scratch sandbox `runner-walk-5042-a`
+      (`--no-file --no-profile --policy claude-runner-walk-5042 --ttl 30m -y`,
+      385ms). Inside the sandbox: `command -v claude` was
+      `/opt/codewire/agents/upgrade/claude` (`2.1.332`); `curl` to
+      `169.254.169.254:80` exited `7` in 1ms, `https://example.com` exited `6`
+      (DNS refused), and `https://api.anthropic.com/v1/messages` returned
+      `HTTP=405`; `cw --cloud policy log` recorded refusals for
+      `downloads.claude.ai`, `example.com`, and `169.254.169.254`. Copied a
+      synthetic work-order file via `cw cp` and started detached `claude
+      self-hosted-runner --capacity 1`; the wrapper fell back cleanly to the
+      shipped `2.1.332` binary, connected to `https://api.anthropic.com`, and
+      exited `1` on `RegisterRunner` HTTP 401 (`Invalid bearer`) for the
+      synthetic token. Walked `hooks/spawn-runner` with synthetic
+      `CLAUDE_RUNNER_ORDER_ID=walk5042hook`: first invocation exited `0` in 1s,
+      second invocation exited `0` idempotently while active, and the `setsid`
+      `cw wait` + `cw rm --cloud --yes` watcher auto-removed
+      `runner-walk5042hook` within 6s. Host `claude self-hosted-runner
+      orchestrator` found `hooks/spawn-runner` and exited `1` on the synthetic
+      secret (`missing the ccr:pool_id claim`). Scratch sandboxes and policy
+      deleted and verified absent afterwards.
+    - Under `with-dev-personal-walk.sh`: verified `cw --cloud policy create`
+      requires org owner/admin, and on scratch sandbox `runner-walk-5042-prof`
+      with an `anthropic` profile attached verified `curl` to
+      `https://api.anthropic.com/v1/sessions` with a synthetic Bearer token
+      returned `HTTP/2 403` (`codewire-refusal: selected_credential_only`) and
+      `claude self-hosted-runner` exited with `RegisterRunner: Access denied
+      (403). Token may be revoked.`. Scratch sandbox deleted and verified
+      absent afterwards.
+  - Not yet observed: live Anthropic-queued session end-to-end (requires an
+    owner Anthropic Team/Enterprise self-hosted environment key with
+    `ccr:pool_id`), and Production.
 

@@ -62,3 +62,4 @@ Add `agents: [codex]` to give a skill to one agent only. If you edit a skill whi
 - [Messages, inbox & orchestration](@/agents/run.md): leads, workers, `cw msg`, `cw inbox`, steering, and resuming after stop.
 - [Mesh networks & your own machines](@/agents/mesh.md): connect agents across environments and remote Linux machines.
 - [Amp](@/agents/amp.md): run Sourcegraph Amp in a durable terminal session, sign in, and update it.
+- [Claude Code's self-hosted runner](@/agents/claude-code-self-hosted-runner.md): run each self-hosted Claude Code session in a disposable Codewire cloud sandbox with restricted egress.

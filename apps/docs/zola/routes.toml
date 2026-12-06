@@ -56,6 +56,12 @@ source = "content/agents/amp.md"
 output = "agents/amp/index.html"
 
 [[routes]]
+canonical = "/docs/agents/claude-code-self-hosted-runner"
+redirect_from = "/docs/agents/claude-code-self-hosted-runner/"
+source = "content/agents/claude-code-self-hosted-runner.md"
+output = "agents/claude-code-self-hosted-runner/index.html"
+
+[[routes]]
 canonical = "/docs/agents/mesh"
 redirect_from = "/docs/agents/mesh/"
 source = "content/agents/mesh.md"
