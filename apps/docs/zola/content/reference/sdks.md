@@ -1,6 +1,6 @@
 ---
 title: SDKs
-description: Install the Go, Python, TypeScript, and Rust SDKs and run tested examples for quickstart, coding agents, and durable pi-durable runs.
+description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
 updated: 2026-12-06
 weight: 11
 ---
@@ -26,8 +26,8 @@ go: downloading google.golang.org/protobuf v1.36.11
 go: downloading github.com/codewiresh/codewire/libs/gen-go v0.1.0
 go: added codewire.sh/sdk-go v0.1.0
 go: added connectrpc.com/connect v1.18.1
-go: added github.com/codewiresh/codewire/libs/gen-go v0.1.0
 go: added google.golang.org/protobuf v1.36.11
+go: added github.com/codewiresh/codewire/libs/gen-go v0.1.0
 ```
 
 <!-- tab -->
@@ -58,25 +58,137 @@ cargo run -p codewire --example quickstart
 
 ## Authentication and configuration
 
-Every SDK reads the same environment variables:
+Every SDK authenticates in one of two ways:
 
-| Variable | Purpose |
-| --- | --- |
-| `CODEWIRE_API_KEY` | Organization-scoped API key from `cw api-keys create` (see [API keys](@/organizations/api-keys.md)). |
-| `CODEWIRE_JWT_TOKEN` | Personal user token from `cw auth token` after `cw login`. Required to bind a personal credential profile. |
-| `CODEWIRE_ORGANIZATION_ID` | Target organization ID from `cw org list` (`CODEWIRE_ORG_ID` is accepted as an alias). |
-| `CODEWIRE_API_URL` | Alternate server URL (`CODEWIRE_SERVER_URL` is accepted as a fallback); defaults to `https://codewire.sh`. |
+- **An organization API key** (`CODEWIRE_API_KEY`): acts in its one
+  organization for CI and automation. An API key cannot attach personal
+  profiles. Create one with `cw api-keys create`; see
+  [API keys](@/organizations/api-keys.md).
+- **A user token** (`CODEWIRE_JWT_TOKEN`): acts as you in a named
+  organization, so your program can attach your personal profiles. Issue one
+  from your `cw login` sign-in with
+  [`cw auth token`](@/reference/cli/organizations.md#cw-auth-token):
 
-- When both `CODEWIRE_API_KEY` and `CODEWIRE_JWT_TOKEN` are set in the same
-  source, the API key wins.
-- The Python and TypeScript SDKs also load `.env.local` and `.env` from the
-  working directory (process environment wins; `CODEWIRE_API_URL` is never read
-  from a `.env` file). The Go and Rust SDKs read only explicit options and the
-  process environment.
-- Without credentials or an organization ID, every SDK refuses the call before
-  sending a request (in Go, `codewire.New("")` defers the check to each call and
-  returns `codewire.ErrNoCredentials` or
+```sh
+export CODEWIRE_JWT_TOKEN=$(cw auth token --expires 30)
+export CODEWIRE_ORGANIZATION_ID=…   # from cw org list
+```
+
+Each setting is resolved in this order, highest first:
+
+1. Code (client options).
+2. The process environment.
+3. `.env.local`, then `.env` in the working directory (**Python and TypeScript only**; Go and Rust read no `.env` file).
+4. Defaults (`https://codewire.sh`).
+
+| Setting | Environment variable | Go | Python | TypeScript | Rust (`CodewireOptions`) |
+| --- | --- | --- | --- | --- | --- |
+| API key | `CODEWIRE_API_KEY` | `New(key)` / `WithAPIKey` | `api_key` | `apiKey` | `.api_key(...)` |
+| User token | `CODEWIRE_JWT_TOKEN` | `WithJWTToken` | `jwt_token` | `jwtToken` | `.jwt_token(...)` |
+| Organization | `CODEWIRE_ORGANIZATION_ID` (alias `CODEWIRE_ORG_ID`) | `WithOrganizationID` | `organization_id` | `organizationId` | `.organization_id(...)` |
+| Server | `CODEWIRE_API_URL`, or `CODEWIRE_SERVER_URL` | `WithAPIURL` | `api_url` | `apiUrl` | `.api_url(...)` |
+
+- **Credential unit precedence:** the key or user token comes as a unit from
+  the highest source that sets either; within that source, an API key wins over
+  a user token. A key or token in a lower source is ignored and reported once
+  by variable name, never by value.
+- **Organization precedence:** the organization comes from the highest source
+  at or above the credential's source. Only when none of those sets one does it
+  fall back to a lower source, reported once by variable name.
+- **Server URL safety:** the server URL is **never** read from a `.env` file.
+  One present there is ignored with a warning so a repository file cannot
+  redirect your credential elsewhere. Python also accepts `CODEWIRE_BASE_URL`
+  and Rust also accepts `CODEWIRE_URL` from the process environment.
+- **Fail before sending:** with neither a key nor a user token, or with a user
+  token and no organization, every SDK refuses before sending a request
+  (TypeScript, Python, and Rust refuse at client construction; Go defers the
+  check to each call and returns `codewire.ErrNoCredentials` or
   `codewire.ErrUserTokenWithoutOrganization`).
+- **Older option names:** `WithOrgID` and `WithBaseURL` in Go, `org_id` and
+  `base_url` in Python, and `orgId` and `baseUrl` in TypeScript still work.
+
+## Attach a personal profile
+
+With a user token in `CODEWIRE_JWT_TOKEN`, every SDK attaches a cloud
+[profile](@/secrets/credentials.md) in a single create call. Name the profile
+and pass explicit confirmation; the SDK reads the profile's current revision
+and pins it automatically. Credentials attached with a user token stay behind
+the [credential proxy](@/secrets/credential-proxy.md) as placeholders only,
+with no direct delivery of Codex or Claude sign-ins. Calling create with a
+profile using an API key—or without explicit confirmation—is refused before any
+request is sent.
+
+{% tabs(labels=["Go", "Python", "TypeScript", "Rust"]) %}
+
+```go
+client := codewire.New("")
+env, err := client.Environments.Create(ctx, codewire.CreateEnvironmentBody{
+	ProjectSpec: codewire.ProjectSpec{
+		SchemaVersion:    1,
+		Image:            "workspace",
+		WorkingDirectory: "/workspace",
+	},
+	Profile:                    "work",
+	ConfirmPersonalCredentials: true,
+})
+```
+
+<!-- tab -->
+
+```python
+from codewire import Codewire
+
+with Codewire() as client:
+    env = client.environments.create(
+        project_spec={
+            "schema_version": 1,
+            "image": "workspace",
+            "working_directory": "/workspace",
+        },
+        profile="work",
+        confirm_personal_credentials=True,
+    )
+```
+
+<!-- tab -->
+
+```ts
+import { Codewire } from "@codewire/sdk";
+
+const codewire = new Codewire();
+const env = await codewire.environments.create({
+  project_spec: {
+    schema_version: 1,
+    image: "workspace",
+    working_directory: "/workspace",
+  },
+  profile: "work",
+  confirm_personal_credentials: true,
+});
+```
+
+<!-- tab -->
+
+```rust
+use codewire::{Codewire, CreateEnvironmentRequest, ProjectSpec};
+
+let codewire = Codewire::from_env()?;
+let request = CreateEnvironmentRequest {
+    project_spec: ProjectSpec {
+        schema_version: 1,
+        image: "workspace".into(),
+        working_directory: "/workspace".into(),
+        ..Default::default()
+    }
+    .into(),
+    ..Default::default()
+};
+let env = codewire
+    .create_environment_with_profile(request, "work", true)
+    .await?;
+```
+
+{% end %}
 
 ## Quickstart
 

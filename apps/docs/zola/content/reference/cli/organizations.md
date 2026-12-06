@@ -1,7 +1,7 @@
 ---
 title: Organizations
 description: setup, login, logout, whoami, auth token, org, api-keys and cost.
-updated: 2026-12-02
+updated: 2026-12-06
 weight: 7
 aliases: ["/cli/account"]
 ---
@@ -13,7 +13,7 @@ cw setup [--org ID_OR_SLUG | --create-org NAME [--org-slug SLUG]] [--skip-ssh]
 cw setup --local [--from DIR] [--replace]
 ```
 
-The hosted wizard: choose the server (`--server`, `CODEWIRE_SERVER_URL`, the
+The hosted wizard: choose the server (`--server`, `CODEWIRE_API_URL`, `CODEWIRE_SERVER_URL`, the
 saved configuration, or `https://codewire.sh`), sign in through the browser
 (the URL and code are printed), save credentials, choose or create the default
 organization, and write the OpenSSH integration (as `cw setup ssh` does)

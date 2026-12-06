@@ -1,7 +1,7 @@
 ---
 title: Config, flags & env vars
 description: Global CLI flags, placement rules, where cw stores its files, and every environment variable cw reads.
-updated: 2026-12-05
+updated: 2026-12-06
 weight: 9
 aliases: ["/cli/configuration", "/reference/cli/conventions", "/cli/conventions", "/reference/cli/environment-variables", "/cli/environment-variables"]
 ---
@@ -23,7 +23,7 @@ aliases: ["/cli/configuration", "/reference/cli/conventions", "/cli/conventions"
 
 | Variable | Effect |
 | --- | --- |
-| `CODEWIRE_SERVER_URL` | Platform server URL (`--server` wins) |
+| `CODEWIRE_API_URL`, `CODEWIRE_SERVER_URL` | Platform server URL (`--server` wins; `CODEWIRE_API_URL` beats `CODEWIRE_SERVER_URL`) |
 | `CODEWIRE_API_KEY` | Organization `cw_` API key instead of browser sign-in |
 | `CW_CONFIG_DIR` | Platform config directory (default `~/.config/cw`) |
 | `CW_MESH_DATA_DIR` | Local state directory (default `~/.codewire`; must be absolute) |

@@ -1,7 +1,7 @@
 ---
 title: API keys
 description: Run cloud sandboxes, checks, and agents from CI or scripts with an API key, JSON output, and exit-code checks.
-updated: 2026-12-05
+updated: 2026-12-06
 weight: 3
 aliases: ["/use-cases/ci-and-scripts", "/guides/scripts-and-ci"]
 ---
@@ -14,7 +14,7 @@ cw api-keys create ci --expires 90 --permission write:environments   # --expires
 
 # 2. Export in your CI job (no cw setup needed)
 export CODEWIRE_API_KEY=...
-export CODEWIRE_SERVER_URL=https://codewire.sh
+export CODEWIRE_API_URL=https://codewire.sh   # CODEWIRE_SERVER_URL also works
 ```
 
 Manage keys with `cw api-keys list` and `cw api-keys delete KEY_ID`. Every key can run commands, files, and agents in reachable environments; pass repeatable `--permission` flags (`write:environments`, `delete:environments`, `write:snapshots`, `delete:snapshots`, `write:presets`, `delete:presets`, `write:network_policies`, `delete:network_policies`, `manage:secrets`, `manage:mesh`, `manage:hosts`) to restrict mutations, `--no-permissions` for none, or omit for all permissions your role allows.
@@ -48,11 +48,12 @@ cw wait --message MESSAGE_ID --timeout 10m
 ```
 
 {% aside(kind="note") %}
-An API key is organization-scoped and cannot attach your personal credential profile. Create the sandbox with `--profile` from a signed-in terminal (or a preset), then let CI launch agent sessions in it.
+An API key is organization-scoped and cannot attach your personal profile. For CI jobs, create the sandbox with `--profile` from a signed-in terminal (or a preset), then let CI launch agent sessions in it. For SDK programs or scripts that need to attach your personal profile, issue a user token with [`cw auth token`](@/reference/cli/organizations.md#cw-auth-token) and set `CODEWIRE_JWT_TOKEN` (see [SDKs](@/reference/sdks.md)).
 {% end %}
 
 ## Related
 
+- [SDKs](@/reference/sdks.md)
 - [Preview environments](@/use-cases/preview-environments.md)
 - [Run and orchestrate](@/agents/run.md)
 - [CLI reference: Organizations](@/reference/cli/organizations.md)
