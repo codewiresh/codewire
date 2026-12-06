@@ -27,6 +27,8 @@ use crate::{CredentialBridgeConfig, CredentialBridgeTransport};
 mod hosted;
 pub(crate) use hosted::WORKSPACE_AUTHORIZATION;
 mod hotsync;
+#[cfg(target_os = "linux")]
+pub(crate) use hotsync::apply_epoch_interception;
 mod ssh_ingress;
 use ssh_ingress::SshIngress;
 
@@ -215,8 +217,10 @@ impl CredentialBridge {
     /// GitHub placeholder, which it carries exactly while GitHub's hosts are
     /// bound, it projects Git and `gh` to GitHub's own names, trusting the
     /// installed bundle, and converges `gh`'s generated configuration to
-    /// match; without one GitHub keeps its loopback route. Any other
-    /// daemon's configuration is used as it is.
+    /// match; without one GitHub keeps its loopback route. A local VM keeps
+    /// its boot-seed placeholders for slots still selected by the active
+    /// epoch's `managed_credential_clients`, and drops them when deselected.
+    /// A daemon with no active epoch uses its configuration as it is.
     pub(crate) async fn launch_config<'a>(
         &self,
         config: &'a crate::Config,

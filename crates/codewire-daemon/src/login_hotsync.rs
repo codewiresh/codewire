@@ -195,37 +195,11 @@ async fn apply_epoch(
 
     let mut effective_config = base_config.clone();
     effective_config.managed_credential_clients = next_clients;
-    effective_config.interception = base_config.interception.as_ref().map(|interception| {
-        let interception =
-            interception.with_anthropic(snapshot.projection.placeholders.anthropic().cloned());
-        let interception = match snapshot.projection.placeholders.github() {
-            Some(github) => interception.with_github(
-                github.clone(),
-                codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
-            ),
-            None => interception,
-        };
-        let interception = match snapshot.projection.placeholders.gemini() {
-            Some(gemini) => interception.with_gemini(gemini.clone()),
-            None => interception,
-        };
-        let interception = match snapshot.projection.placeholders.gmail() {
-            Some(gmail) => interception.with_gmail(gmail.clone()),
-            None => interception,
-        };
-        let interception = match snapshot.projection.placeholders.slack() {
-            Some(slack) => interception.with_slack(slack.clone()),
-            None => interception,
-        };
-        let interception = match snapshot.projection.placeholders.messaging() {
-            Some(messaging) => interception.with_messaging(messaging.clone()),
-            None => interception,
-        };
-        match snapshot.projection.placeholders.notion() {
-            Some(notion) => interception.with_notion(notion.clone()),
-            None => interception,
-        }
-    });
+    effective_config.interception = crate::credential_bridge::apply_epoch_interception(
+        base_config,
+        &snapshot.projection.placeholders,
+        next_clients,
+    );
 
     let owner = codex_home.owner();
     let wants_codex = next_clients.contains(ManagedCredentialClient::Codex);

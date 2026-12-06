@@ -104,38 +104,126 @@ pub(super) fn apply_epoch_projection(
     {
         launch_projection.selection_sha256 = digest;
     }
-    launch.interception = config.interception.as_ref().map(|interception| {
-        let interception =
-            interception.with_anthropic(projection.placeholders.anthropic().cloned());
-        let interception = match projection.placeholders.github() {
-            Some(github) => interception.with_github(
-                github.clone(),
-                codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
-            ),
-            None => interception,
+    launch.interception = apply_epoch_interception(
+        config,
+        &projection.placeholders,
+        launch.managed_credential_clients,
+    );
+    if launch.managed_credential_clients != config.managed_credential_clients
+        && let crate::execution::ProcessExecution::Runc(runc) = &mut launch.process_execution
+    {
+        // Local VMs bake boot-selected managed client env vars into the
+        // container's `base_environment` at PID 1 bootstrap; strip those
+        // boot-projected keys when a live epoch changes the selection so
+        // unset clients never leak stale placeholders into new launches.
+        let placement = match config
+            .credential_bridge
+            .as_ref()
+            .map(|bridge| bridge.transport)
+        {
+            Some(crate::CredentialBridgeTransport::Hosted) => {
+                codewire_access::ManagedCredentialClientPlacement::Platform
+            }
+            Some(crate::CredentialBridgeTransport::Local) | None => {
+                codewire_access::ManagedCredentialClientPlacement::Native
+            }
         };
-        let interception = match projection.placeholders.gemini() {
-            Some(gemini) => interception.with_gemini(gemini.clone()),
-            None => interception,
-        };
-        let interception = match projection.placeholders.gmail() {
-            Some(gmail) => interception.with_gmail(gmail.clone()),
-            None => interception,
-        };
-        let interception = match projection.placeholders.slack() {
-            Some(slack) => interception.with_slack(slack.clone()),
-            None => interception,
-        };
-        let interception = match projection.placeholders.messaging() {
-            Some(messaging) => interception.with_messaging(messaging.clone()),
-            None => interception,
-        };
-        match projection.placeholders.notion() {
-            Some(notion) => interception.with_notion(notion.clone()),
-            None => interception,
-        }
-    });
+        let boot_projected = config
+            .managed_credential_clients
+            .for_placement_intercepted(placement, config.interception.as_ref());
+        let boot_reserved = config
+            .managed_credential_clients
+            .reserved_environment_keys();
+        runc.base_environment.retain(|entry| {
+            entry.split_once('=').is_none_or(|(name, _)| {
+                !boot_projected.environment.contains_key(name) && !boot_reserved.contains(&name)
+            })
+        });
+    }
     launch
+}
+
+/// Apply an epoch's projected placeholders onto a base daemon `Interception`.
+///
+/// Hosted Sandboxes deliver every active placeholder on `CredentialBridgeOpen`,
+/// so each epoch's set is authoritative and omitting a slot clears it (e.g.
+/// live `unset`). Local VMs deliver placeholders in the boot seed
+/// (`SeedPlaceholders`) while local broker epochs send empty `placeholders`, so
+/// a local epoch preserves boot-seed placeholders for slots still selected by
+/// `clients` and clears them when deselected.
+pub(crate) fn apply_epoch_interception(
+    config: &crate::Config,
+    placeholders: &ProjectedPlaceholders,
+    clients: ManagedCredentialClients,
+) -> Option<codewire_access::Interception> {
+    let base = config.interception.as_ref()?;
+    let local = config
+        .credential_bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.transport == crate::CredentialBridgeTransport::Local);
+
+    let same_anthropic_form = clients.contains(ManagedCredentialClient::Anthropic)
+        && !clients.anthropic_sign_in()
+        && clients.anthropic_subscription_token()
+            == config
+                .managed_credential_clients
+                .anthropic_subscription_token();
+    let anthropic = placeholders.anthropic().cloned().or_else(|| {
+        (local && same_anthropic_form)
+            .then(|| base.anthropic().cloned())
+            .flatten()
+    });
+    let mut interception = codewire_access::Interception::new(anthropic);
+    if base.hosted_ca_installed() {
+        interception = interception.with_hosted_ca_installed();
+    }
+    if let Some(github) = placeholders.github() {
+        interception = interception.with_github(
+            github.clone(),
+            codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
+        );
+    } else if local
+        && clients.contains(ManagedCredentialClient::GitHub)
+        && let (Some(github), Some(trust_bundle)) = (base.github(), base.github_trust_bundle())
+    {
+        interception = interception.with_github(github.clone(), trust_bundle);
+    }
+    if let Some(gemini) = placeholders.gemini().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Gemini))
+            .then(|| base.gemini())
+            .flatten()
+    }) {
+        interception = interception.with_gemini(gemini.clone());
+    }
+    if let Some(gmail) = placeholders.gmail().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Gmail))
+            .then(|| base.gmail())
+            .flatten()
+    }) {
+        interception = interception.with_gmail(gmail.clone());
+    }
+    if let Some(slack) = placeholders.slack().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Slack))
+            .then(|| base.slack())
+            .flatten()
+    }) {
+        interception = interception.with_slack(slack.clone());
+    }
+    if let Some(messaging) = placeholders.messaging().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Messaging))
+            .then(|| base.messaging())
+            .flatten()
+    }) {
+        interception = interception.with_messaging(messaging.clone());
+    }
+    if let Some(notion) = placeholders.notion().or_else(|| {
+        (local && clients.contains(ManagedCredentialClient::Notion))
+            .then(|| base.notion())
+            .flatten()
+    }) {
+        interception = interception.with_notion(notion.clone());
+    }
+    Some(interception)
 }
 
 struct RunningSsh {
@@ -450,6 +538,324 @@ mod tests {
                 .and_then(|i| i.anthropic())
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn local_vm_epoch_preserves_boot_seed_anthropic_placeholder_and_clears_on_unset() {
+        let temp = tempfile::tempdir().unwrap();
+        let env_id = uuid::Uuid::new_v4();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let seed_anthropic = CredentialPlaceholder::parse(&valid_placeholder('A')).unwrap();
+        let seed_github = CredentialPlaceholder::parse(&valid_placeholder('G')).unwrap();
+        let seed_gemini = CredentialPlaceholder::parse(&valid_placeholder('M')).unwrap();
+        let local_trust_bundle = "/run/codewire/egress-ca-bundle.pem";
+        let initial_clients =
+            ManagedCredentialClients::from_profile_slots(["anthropic", "github", "gemini"])
+                .unwrap();
+
+        let bridge_config = CredentialBridgeConfig {
+            transport: CredentialBridgeTransport::Local,
+            ingress_socket: temp.path().join("credentials.sock"),
+            ingress_uid: uid,
+            ingress_gid: gid,
+            environment_id: env_id,
+            environment_generation: 1,
+        };
+        let mut config = test_config();
+        config.credential_bridge = Some(bridge_config.clone());
+        config.managed_credential_clients = initial_clients;
+        config.interception = Some(
+            Interception::new(Some(seed_anthropic.clone()))
+                .with_github(seed_github.clone(), local_trust_bundle)
+                .with_gemini(seed_gemini.clone()),
+        );
+        // Mirror local VM PID 1 bootstrap, which bakes boot-selected managed
+        // client variables into `RuncExecution.base_environment`.
+        let boot_env = initial_clients
+            .for_placement_intercepted(
+                codewire_access::ManagedCredentialClientPlacement::Native,
+                config.interception.as_ref(),
+            )
+            .environment;
+        let mut base_environment: Vec<String> = boot_env
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        base_environment.push("USER_KEEP=1".to_owned());
+        config.process_execution =
+            crate::execution::ProcessExecution::Runc(Box::new(crate::execution::RuncExecution {
+                helper_path: std::path::PathBuf::from("/sbin/init"),
+                process_directory: temp.path().join("runc"),
+                container_id: "workspace".to_owned(),
+                process_wrapper: Vec::new(),
+                default_shell: "/bin/sh".to_owned(),
+                base_environment,
+                uid,
+                gid,
+                additional_gids: Vec::new(),
+                network_namespace: std::path::PathBuf::from("/proc/self/ns/net"),
+                workload_may_become_root: false,
+                workload_root: temp.path().to_path_buf(),
+            }));
+
+        let bridge = CredentialBridge::new(Some(bridge_config)).intercepting(true);
+        let shared = bridge.shared_bridge().unwrap();
+
+        // Local broker epoch 1: empty placeholders (local VMs carry them in the boot seed),
+        // hot-synced managed_credential_clients still selects anthropic, github, and gemini.
+        let (prep1, _out1) = shared.prepare_connection().unwrap();
+        let (_tx1, rx1) = tokio::sync::mpsc::channel(2);
+        let _conn1 = prep1
+            .activate_with_projection(
+                ReceiverStream::new(rx1),
+                &[],
+                EpochProjection {
+                    placeholders: ProjectedPlaceholders::default(),
+                    managed_credential_clients: Some(initial_clients),
+                    projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
+                },
+                codewire_credential_bridge::EpochReplacement::Drain,
+            )
+            .await
+            .unwrap();
+
+        let launch1 = bridge.launch_config(&config).await;
+        let interception1 = launch1.interception.as_ref().expect("interception");
+        assert_eq!(
+            interception1.anthropic().map(CredentialPlaceholder::as_str),
+            Some(seed_anthropic.as_str()),
+            "local VM epoch with empty placeholders must preserve boot-seed anthropic placeholder"
+        );
+        assert_eq!(
+            interception1.github().map(CredentialPlaceholder::as_str),
+            Some(seed_github.as_str())
+        );
+        assert_eq!(
+            interception1.github_trust_bundle(),
+            Some(local_trust_bundle)
+        );
+        assert_eq!(
+            interception1.gemini().map(CredentialPlaceholder::as_str),
+            Some(seed_gemini.as_str())
+        );
+        let env1 = crate::env::build_process_env(&launch1, &[], "").unwrap();
+        assert!(
+            env1.entries
+                .iter()
+                .any(|e| e == &format!("ANTHROPIC_AUTH_TOKEN={}", seed_anthropic.as_str())),
+            "local VM session must project ANTHROPIC_AUTH_TOKEN from boot-seed placeholder"
+        );
+        assert!(
+            !env1
+                .entries
+                .iter()
+                .any(|e| e.starts_with("ANTHROPIC_BASE_URL=")),
+            "intercepted local VM must not project ANTHROPIC_BASE_URL"
+        );
+        assert!(
+            env1.entries
+                .iter()
+                .any(|e| e == &format!("GH_TOKEN={}", seed_github.as_str()))
+        );
+        assert!(
+            env1.entries
+                .iter()
+                .any(|e| e == &format!("GEMINI_API_KEY={}", seed_gemini.as_str()))
+        );
+
+        // Local broker epoch 2: live `unset anthropic` drops Anthropic from managed clients.
+        let unset_clients =
+            ManagedCredentialClients::from_profile_slots(["github", "gemini"]).unwrap();
+        let (prep2, _out2) = shared.prepare_connection().unwrap();
+        let (_tx2, rx2) = tokio::sync::mpsc::channel(2);
+        let _conn2 = prep2
+            .activate_with_projection(
+                ReceiverStream::new(rx2),
+                &[],
+                EpochProjection {
+                    placeholders: ProjectedPlaceholders::default(),
+                    managed_credential_clients: Some(unset_clients),
+                    projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
+                },
+                codewire_credential_bridge::EpochReplacement::Drain,
+            )
+            .await
+            .unwrap();
+
+        let launch2 = bridge.launch_config(&config).await;
+        let interception2 = launch2.interception.as_ref().expect("interception");
+        assert!(
+            interception2.anthropic().is_none(),
+            "local VM live unset of anthropic must clear anthropic placeholder"
+        );
+        assert_eq!(
+            interception2.github().map(CredentialPlaceholder::as_str),
+            Some(seed_github.as_str())
+        );
+        assert_eq!(
+            interception2.gemini().map(CredentialPlaceholder::as_str),
+            Some(seed_gemini.as_str())
+        );
+        let env2 = crate::env::build_process_env(&launch2, &[], "").unwrap();
+        assert!(
+            !env2.entries.iter().any(|e| {
+                e.starts_with("ANTHROPIC_AUTH_TOKEN=")
+                    || e.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")
+                    || e.starts_with("ANTHROPIC_BASE_URL=")
+            }),
+            "unset anthropic must project no Anthropic env vars (including boot-baked Runc base_environment)"
+        );
+        assert!(
+            env2.entries
+                .iter()
+                .any(|e| e == &format!("GH_TOKEN={}", seed_github.as_str())),
+            "still-selected GitHub placeholder must remain projected after anthropic unset"
+        );
+        assert!(
+            env2.entries
+                .iter()
+                .any(|e| e == &format!("GEMINI_API_KEY={}", seed_gemini.as_str())),
+            "still-selected Gemini placeholder must remain projected after anthropic unset"
+        );
+        assert!(
+            env2.entries.iter().any(|e| e == "USER_KEEP=1"),
+            "non-managed workspace env vars must survive live profile unset"
+        );
+
+        // Local broker epoch 3: re-selecting anthropic restores the boot-seed placeholder.
+        let (prep3, _out3) = shared.prepare_connection().unwrap();
+        let (_tx3, rx3) = tokio::sync::mpsc::channel(2);
+        let _conn3 = prep3
+            .activate_with_projection(
+                ReceiverStream::new(rx3),
+                &[],
+                EpochProjection {
+                    placeholders: ProjectedPlaceholders::default(),
+                    managed_credential_clients: Some(initial_clients),
+                    projection_selection_sha256: None,
+                    registry_credentials: Vec::new(),
+                },
+                codewire_credential_bridge::EpochReplacement::Drain,
+            )
+            .await
+            .unwrap();
+
+        let launch3 = bridge.launch_config(&config).await;
+        assert_eq!(
+            launch3
+                .interception
+                .as_ref()
+                .and_then(Interception::anthropic)
+                .map(CredentialPlaceholder::as_str),
+            Some(seed_anthropic.as_str())
+        );
+
+        bridge.shutdown().await;
+    }
+
+    #[test]
+    fn hosted_epoch_unset_clears_omitted_placeholders_authoritatively() {
+        let env_id = uuid::Uuid::new_v4();
+        let anthropic = valid_placeholder('A');
+        let github = valid_placeholder('G');
+        let gemini = valid_placeholder('M');
+        let all_clients =
+            ManagedCredentialClients::from_profile_slots(["anthropic", "github", "gemini"])
+                .unwrap();
+
+        let mut base = test_config();
+        base.credential_bridge = Some(CredentialBridgeConfig {
+            transport: CredentialBridgeTransport::Hosted,
+            ingress_socket: std::path::PathBuf::from("/tmp/hosted-test.sock"),
+            ingress_uid: 1000,
+            ingress_gid: 1000,
+            environment_id: env_id,
+            environment_generation: 1,
+        });
+        base.managed_credential_clients = all_clients;
+        base.interception = Some(Interception::new(None).with_hosted_ca_installed());
+
+        let epoch1 = EpochProjection {
+            placeholders: ProjectedPlaceholders::from_entries([
+                ("anthropic", anthropic.as_str()),
+                ("github", github.as_str()),
+                ("gemini", gemini.as_str()),
+            ])
+            .unwrap(),
+            managed_credential_clients: Some(all_clients),
+            projection_selection_sha256: Some([0x22; 32]),
+            registry_credentials: Vec::new(),
+        };
+        let launch1 = apply_epoch_projection(&base, &epoch1);
+        let i1 = launch1.interception.as_ref().unwrap();
+        assert!(i1.hosted_ca_installed());
+        assert_eq!(
+            i1.anthropic().map(CredentialPlaceholder::as_str),
+            Some(anthropic.as_str())
+        );
+        assert_eq!(
+            i1.github().map(CredentialPlaceholder::as_str),
+            Some(github.as_str())
+        );
+        assert_eq!(
+            i1.gemini().map(CredentialPlaceholder::as_str),
+            Some(gemini.as_str())
+        );
+
+        // Hosted live unset of anthropic and gemini: only github remains on the new epoch.
+        let github_only = ManagedCredentialClients::from_profile_slots(["github"]).unwrap();
+        let epoch2 = EpochProjection {
+            placeholders: ProjectedPlaceholders::from_entries([("github", github.as_str())])
+                .unwrap(),
+            managed_credential_clients: Some(github_only),
+            projection_selection_sha256: Some([0x33; 32]),
+            registry_credentials: Vec::new(),
+        };
+        let launch2 = apply_epoch_projection(&base, &epoch2);
+        let i2 = launch2.interception.as_ref().unwrap();
+        assert!(i2.hosted_ca_installed());
+        assert!(i2.anthropic().is_none());
+        assert!(i2.gemini().is_none());
+        assert_eq!(
+            i2.github().map(CredentialPlaceholder::as_str),
+            Some(github.as_str())
+        );
+        let env2 = crate::env::build_process_env(&launch2, &[], "").unwrap();
+        assert!(!env2.entries.iter().any(|e| {
+            e.starts_with("ANTHROPIC_AUTH_TOKEN=") || e.starts_with("GEMINI_API_KEY=")
+        }));
+        assert!(
+            env2.entries
+                .iter()
+                .any(|e| e == &format!("GH_TOKEN={github}"))
+        );
+
+        // Even if a hosted base config had placeholders set, an empty hosted epoch clears all of them.
+        let mut pre_populated = base;
+        pre_populated.interception = Some(
+            Interception::new(Some(CredentialPlaceholder::parse(&anthropic).unwrap()))
+                .with_github(
+                    CredentialPlaceholder::parse(&github).unwrap(),
+                    codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH,
+                )
+                .with_gemini(CredentialPlaceholder::parse(&gemini).unwrap())
+                .with_hosted_ca_installed(),
+        );
+        let epoch_empty = EpochProjection {
+            placeholders: ProjectedPlaceholders::default(),
+            managed_credential_clients: Some(ManagedCredentialClients::default()),
+            projection_selection_sha256: Some([0x44; 32]),
+            registry_credentials: Vec::new(),
+        };
+        let cleared = apply_epoch_projection(&pre_populated, &epoch_empty);
+        let i_cleared = cleared.interception.as_ref().unwrap();
+        assert!(i_cleared.hosted_ca_installed());
+        assert!(i_cleared.anthropic().is_none());
+        assert!(i_cleared.github().is_none());
+        assert!(i_cleared.gemini().is_none());
     }
 
     #[tokio::test]
