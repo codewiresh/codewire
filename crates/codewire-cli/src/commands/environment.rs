@@ -3003,15 +3003,30 @@ pub(crate) fn print_env_port_add(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(port)?),
-        OutputFormat::Text => print!("{}", format_env_port_add_text(port)),
+        OutputFormat::Text => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
+            print!("{}", format_env_port_add_text_with_style(port, style));
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn format_env_port_add_text(port: &EnvironmentPort) -> String {
+    format_env_port_add_text_with_style(
+        port,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+pub(crate) fn format_env_port_add_text_with_style(
+    port: &EnvironmentPort,
+    style: crate::output::Style,
+) -> String {
     let mut output = format!("  * Port {} registered as {}\n", port.port, port.label);
     if !port.preview_url.is_empty() {
-        output.push_str(&format!("  URL: {}\n", port.preview_url));
+        output.push_str(&format!("  URL: {}\n", style.hyperlink(&port.preview_url)));
     }
     output.push_str(&format!("  Access: {}\n", port.access));
     output
@@ -3023,21 +3038,37 @@ pub(crate) fn print_env_port_list(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(ports)?),
-        OutputFormat::Text => print!("{}", format_env_port_list_text(ports)),
+        OutputFormat::Text => {
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
+            print!("{}", format_env_port_list_text_with_style(ports, style));
+        }
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn format_env_port_list_text(ports: &[EnvironmentPort]) -> String {
+    format_env_port_list_text_with_style(
+        ports,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+pub(crate) fn format_env_port_list_text_with_style(
+    ports: &[EnvironmentPort],
+    style: crate::output::Style,
+) -> String {
     if ports.is_empty() {
         return "No ports registered.\n".to_string();
     }
 
     let mut output = String::from("PORT\tLABEL\tACCESS\tPREVIEW URL\n");
     for port in ports {
+        let preview_url = style.hyperlink(&port.preview_url);
         output.push_str(&format!(
             "{}\t{}\t{}\t{}\n",
-            port.port, port.label, port.access, port.preview_url
+            port.port, port.label, port.access, preview_url
         ));
     }
     output

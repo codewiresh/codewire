@@ -110,12 +110,26 @@ pub(crate) async fn print_created_https(name: &str, output: OutputFormat) {
     let Ok(report) = https_report(&mut client, name, true).await else {
         return;
     };
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stdout_style();
+    print!("{}", format_created_https(&report, style));
+}
+
+fn format_created_https(report: &HttpsReport, style: crate::output::Style) -> String {
+    let mut output = String::new();
     for view in &report.urls {
-        println!("  {} -> {} ({})", view.url, view.guest_port, view.label);
+        output.push_str(&format!(
+            "  {} -> {} ({})\n",
+            style.hyperlink(&view.url),
+            view.guest_port,
+            view.label
+        ));
     }
     for note in &report.notes {
-        println!("{note}");
+        output.push_str(note);
+        output.push('\n');
     }
+    output
 }
 
 /// The plain explanation of why port 443 needs a one-time setup, and what
@@ -516,5 +530,31 @@ mod tests {
             "{named}"
         );
         drop(listener);
+    }
+
+    #[test]
+    fn created_https_urls_emit_osc8_only_when_hyperlinks_are_enabled() {
+        let url = "https://web-shop.cw.localhost";
+        let report = HttpsReport {
+            urls: vec![NativeHttpsView {
+                url: url.to_owned(),
+                guest_port: 3_000,
+                label: "web".to_owned(),
+            }],
+            notes: vec!["A note.".to_owned()],
+        };
+        let tty = crate::output::Style::new(true, crate::output::Charset::Unicode);
+        let plain = crate::output::Style::new(false, crate::output::Charset::Unicode);
+        let id = crate::output::hyperlink_id(url);
+
+        assert_eq!(
+            format_created_https(&report, tty),
+            format!(
+                "  \x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\ -> 3000 (web)\nA note.\n"
+            )
+        );
+        let plain_out = format_created_https(&report, plain);
+        assert_eq!(plain_out, format!("  {url} -> 3000 (web)\nA note.\n"));
+        assert!(!plain_out.contains('\x1b'));
     }
 }

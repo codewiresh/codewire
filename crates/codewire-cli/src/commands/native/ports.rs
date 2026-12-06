@@ -62,8 +62,10 @@ pub(crate) async fn handle_native_environment_port(
                 )
                 .await
                 .map_err(native_status)?;
+            let style = crate::output::Capabilities::from_process(crate::output::OutputMode::Text)
+                .stdout_style();
             let mut summary =
-                format!("Published http://127.0.0.1:{host_port} -> {name}:{guest_port}");
+                format_published_host_port_summary(host_port, name, guest_port, style);
             if let Some(note) = listening_note(&mut client, name, guest_port).await {
                 summary.push('\n');
                 summary.push_str(&note);
@@ -186,18 +188,47 @@ fn print_native_ports(
         println!("{}", serde_json::to_string_pretty(&entries)?);
         return Ok(());
     }
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stdout_style();
     print!(
         "{}",
-        format_native_ports(&environment.name, &ports, https, summary)
+        format_native_ports_with_style(&environment.name, &ports, https, summary, style)
     );
     Ok(())
 }
 
+fn format_published_host_port_summary(
+    host_port: u16,
+    name: &str,
+    guest_port: u16,
+    style: crate::output::Style,
+) -> String {
+    let url = format!("http://127.0.0.1:{host_port}");
+    format!("Published {} -> {name}:{guest_port}", style.hyperlink(&url))
+}
+
+#[cfg(test)]
 fn format_native_ports(
     name: &str,
     ports: &[NativeHostPortView],
     https: &HttpsReport,
     summary: Option<&str>,
+) -> String {
+    format_native_ports_with_style(
+        name,
+        ports,
+        https,
+        summary,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+fn format_native_ports_with_style(
+    name: &str,
+    ports: &[NativeHostPortView],
+    https: &HttpsReport,
+    summary: Option<&str>,
+    style: crate::output::Style,
 ) -> String {
     let mut output = String::new();
     if let Some(summary) = summary {
@@ -218,7 +249,9 @@ fn format_native_ports(
         for view in &https.urls {
             output.push_str(&format!(
                 "  {} -> {} ({})\n",
-                view.url, view.guest_port, view.label
+                style.hyperlink(&view.url),
+                view.guest_port,
+                view.label
             ));
         }
     }
@@ -325,6 +358,46 @@ mod tests {
                 {"listen": "127.0.0.1:18080", "guest_port": 3000},
                 {"url": "https://web-shop.cw.localhost", "guest_port": 3000, "label": "web"},
             ])
+        );
+    }
+
+    #[test]
+    fn local_port_urls_emit_osc8_on_capable_tty_and_stay_plain_otherwise() {
+        let url = "https://web-shop.cw.localhost";
+        let https = HttpsReport {
+            urls: vec![NativeHttpsView {
+                url: url.to_owned(),
+                guest_port: 3_000,
+                label: "web".to_owned(),
+            }],
+            notes: Vec::new(),
+        };
+        let tty = crate::output::Style::new(true, crate::output::Charset::Unicode);
+        let plain = crate::output::Style::new(false, crate::output::Charset::Unicode);
+
+        let tty_rendered = format_native_ports_with_style("shop", &[], &https, None, tty);
+        let id = crate::output::hyperlink_id(url);
+        assert_eq!(
+            tty_rendered,
+            format!(
+                "  \x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\ -> 3000 (web)\n"
+            )
+        );
+        let plain_rendered = format_native_ports_with_style("shop", &[], &https, None, plain);
+        assert_eq!(plain_rendered, format!("  {url} -> 3000 (web)\n"));
+        assert!(!plain_rendered.contains('\x1b'));
+
+        let loopback = "http://127.0.0.1:18080";
+        let loopback_id = crate::output::hyperlink_id(loopback);
+        assert_eq!(
+            format_published_host_port_summary(18080, "shop", 3000, tty),
+            format!(
+                "Published \x1b]8;id={loopback_id};{loopback}\x1b\\\x1b[36;4m{loopback}\x1b[0m\x1b]8;;\x1b\\ -> shop:3000"
+            )
+        );
+        assert_eq!(
+            format_published_host_port_summary(18080, "shop", 3000, plain),
+            "Published http://127.0.0.1:18080 -> shop:3000"
         );
     }
 }

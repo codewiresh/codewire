@@ -117,16 +117,26 @@ pub(crate) fn help_styles() -> clap::builder::Styles {
 /// [`help_styles`], and dropped by clap's stream where colour is off.
 pub(crate) const HELP: Style = Style::new(true, Charset::Unicode);
 
-/// Glyphs and colour for one output stream.
+/// Glyphs, colour and OSC 8 hyperlinks for one output stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Style {
     color: bool,
+    hyperlinks: bool,
     charset: Charset,
 }
 
 impl Style {
     pub(crate) const fn new(color: bool, charset: Charset) -> Self {
-        Self { color, charset }
+        Self {
+            color,
+            hyperlinks: color,
+            charset,
+        }
+    }
+
+    pub(crate) const fn with_hyperlinks(mut self, hyperlinks: bool) -> Self {
+        self.hyperlinks = hyperlinks;
+        self
     }
 
     pub(crate) fn charset(self) -> Charset {
@@ -135,6 +145,10 @@ impl Style {
 
     pub(crate) fn color(self) -> bool {
         self.color
+    }
+
+    pub(crate) fn hyperlinks(self) -> bool {
+        self.hyperlinks
     }
 
     pub(crate) fn glyph(self, status: Status) -> &'static str {
@@ -155,6 +169,24 @@ impl Style {
         }
     }
 
+    /// `url` as a clickable OSC 8 hyperlink when hyperlinks are enabled on
+    /// this stream, styled with [`Role::Link`] when colour is enabled;
+    /// otherwise, or for anything other than a [`safe_hyperlink`], returns
+    /// `url` unchanged as plain text.
+    ///
+    /// Emits standard ST-terminated OSC 8 (`\x1b]8;id=<id>;<url>\x1b\\...`)
+    /// with a deterministic short `id=` parameter so terminals (including
+    /// Ghostty and tmux 3.4+) treat wrapped rows of a long URL as one unified
+    /// clickable link without using tmux DCS passthrough.
+    pub(crate) fn hyperlink(self, url: &str) -> String {
+        if !self.hyperlinks || !safe_hyperlink(url) {
+            return url.to_owned();
+        }
+        let id = hyperlink_id(url);
+        let label = self.paint(Role::Link, url);
+        format!("\x1b]8;id={id};{url}\x1b\\{label}\x1b]8;;\x1b\\")
+    }
+
     /// Separator between short facts on one line.
     pub(crate) fn separator(self) -> &'static str {
         match self.charset {
@@ -162,6 +194,58 @@ impl Style {
             Charset::Ascii => " - ",
         }
     }
+}
+
+/// Deterministic short OSC 8 `id=` parameter for `url`, so terminals that wrap
+/// long URLs (such as OAuth or preview URLs) across several rows treat every
+/// wrapped row as one unified clickable link (#6555, #6926).
+pub(crate) fn hyperlink_id(url: &str) -> String {
+    // 64-bit FNV-1a: deterministic, ASCII hex, no external dependency.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("cw-{hash:016x}")
+}
+
+/// A link a terminal may be handed: `https://`, or `http://` to the loopback
+/// address a local Kind cluster or published host port serves on (#5422,
+/// #6926), with no control character or space that could end the escape
+/// sequence or hide part of the link.
+pub(crate) fn safe_hyperlink(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    url.starts_with("https://") || (url.starts_with("http://") && loopback_link(url))
+}
+
+/// `127.0.0.1` or `[::1]`, read from the parsed link. The authority as
+/// written must be exactly that host and an optional port, so a link whose
+/// text names another host or a user (`127.0.0.1.example.com`,
+/// `127.0.0.1@example.com`) or spells the address another way (`0x7f.0.0.1`,
+/// `2130706433`) is refused: the person reads the host the browser opens.
+fn loopback_link(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let loopback = match parsed.host() {
+        Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
+        Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
+        Some(url::Host::Domain(_)) | None => false,
+    };
+    let (Some(host), Some(rest)) = (parsed.host_str(), url.strip_prefix("http://")) else {
+        return false;
+    };
+    let written = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    loopback
+        && match written.strip_prefix(host) {
+            Some("") => true,
+            Some(port) => port.strip_prefix(':').is_some_and(|port| {
+                !port.starts_with('0') && port.parse::<u16>().ok() == parsed.port_or_known_default()
+            }),
+            None => false,
+        }
 }
 
 /// A line built from plain and styled segments, so it can be cut to the
@@ -303,5 +387,45 @@ mod tests {
         assert_eq!(cut.render(style), "  \x1b[36m◐\x1b[0m Instal");
         assert_eq!(line.clone().truncate(100), line);
         assert_eq!(line.truncate(0).render(style), "");
+    }
+
+    #[test]
+    fn hyperlinks_emit_osc8_only_when_enabled_and_safe() {
+        let url = "https://preview-abc.codewire.sh/path?token=123&mode=dev";
+        let id = hyperlink_id(url);
+        let plain = Style::new(false, Charset::Unicode);
+        assert!(!plain.hyperlinks());
+        assert_eq!(plain.hyperlink(url), url);
+        assert!(!plain.hyperlink(url).contains('\x1b'));
+
+        let coloured = Style::new(true, Charset::Unicode);
+        assert!(coloured.hyperlinks());
+        let linked = coloured.hyperlink(url);
+        assert_eq!(
+            linked,
+            format!("\x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\")
+        );
+        assert!(!linked.contains("\x1bPtmux;"), "never use DCS passthrough");
+        assert!(!linked.contains('\x07'), "use ST terminator, not BEL");
+
+        let no_links = coloured.with_hyperlinks(false);
+        assert_eq!(no_links.hyperlink(url), url);
+
+        // Unsafe URLs stay plain even on a capable TTY.
+        for unsafe_url in [
+            "",
+            "http://example.com/preview",
+            "javascript:alert(1)",
+            "https://example.test/a\x1b]8;;https://evil.test\x1b\\",
+            "https://example.test/has space",
+        ] {
+            assert!(!safe_hyperlink(unsafe_url), "{unsafe_url:?}");
+            assert_eq!(coloured.hyperlink(unsafe_url), unsafe_url);
+        }
+
+        // Loopback HTTP preview ports are accepted.
+        let local = "http://127.0.0.1:3000";
+        assert!(safe_hyperlink(local));
+        assert!(coloured.hyperlink(local).starts_with("\x1b]8;id=cw-"));
     }
 }

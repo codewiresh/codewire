@@ -85,6 +85,10 @@ pub(crate) struct Capabilities {
     pub(crate) motion: Motion,
     pub(crate) color_stdout: bool,
     pub(crate) color_stderr: bool,
+    /// Clickable OSC 8 hyperlinks on each stream: text mode, that stream is a
+    /// terminal, `TERM` is not `dumb`, and `NO_COLOR` is unset or empty.
+    pub(crate) hyperlinks_stdout: bool,
+    pub(crate) hyperlinks_stderr: bool,
     /// The terminal advertises 24-bit colour (`COLORTERM` is `truecolor` or
     /// `24bit`). Whether a stream is coloured at all still follows its own
     /// flag above.
@@ -103,9 +107,12 @@ impl Capabilities {
         Self::detect(mode, &TerminalFacts::probe(), &crate::config::OsEnv)
     }
 
-    /// - `TERM=dumb`: no live redraw, no colour, ASCII.
-    /// - Colour on a stream only when that stream is a terminal, `TERM` is
-    ///   not `dumb` and `NO_COLOR` is unset or empty.
+    /// - `TERM=dumb`: no live redraw, no colour, no hyperlinks, ASCII.
+    /// - Colour and OSC 8 hyperlinks on a stream only when that stream is a
+    ///   terminal, `TERM` is not `dumb` and `NO_COLOR` is unset or empty.
+    ///   Ghostty (`TERM=xterm-ghostty`) and tmux (`TERM=tmux-256color`,
+    ///   `screen-256color`) receive standard ST-terminated OSC 8 directly
+    ///   without DCS passthrough.
     /// - Live redraw only in text mode with stderr a terminal.
     /// - Reduced motion from [`REDUCED_MOTION_ENV`].
     /// - 24-bit colour from `COLORTERM=truecolor` or `COLORTERM=24bit`.
@@ -118,6 +125,7 @@ impl Capabilities {
         let text = mode == OutputMode::Text;
         let no_color = env.var("NO_COLOR").is_some_and(|value| !value.is_empty());
         let color = |tty: bool| text && tty && !dumb && !no_color;
+        let hyperlinks = |tty: bool| text && tty && !dumb && !no_color;
         let live = text && facts.stderr_tty && !dumb;
         let reduced = env
             .var(REDUCED_MOTION_ENV)
@@ -141,6 +149,8 @@ impl Capabilities {
             motion,
             color_stdout: color(facts.stdout_tty),
             color_stderr: color(facts.stderr_tty),
+            hyperlinks_stdout: hyperlinks(facts.stdout_tty),
+            hyperlinks_stderr: hyperlinks(facts.stderr_tty),
             true_color,
             charset,
             interactive: text && facts.stdin_tty && facts.stderr_tty,
@@ -153,14 +163,15 @@ impl Capabilities {
         self.mode == OutputMode::Machine
     }
 
-    /// Glyphs and colour for the durable result on stdout.
+    /// Glyphs, colour and OSC 8 hyperlinks for the durable result on stdout.
     pub(crate) fn stdout_style(&self) -> Style {
-        Style::new(self.color_stdout, self.charset)
+        Style::new(self.color_stdout, self.charset).with_hyperlinks(self.hyperlinks_stdout)
     }
 
-    /// Glyphs and colour for progress, prompts and the picker on stderr.
+    /// Glyphs, colour and OSC 8 hyperlinks for progress, prompts and the
+    /// picker on stderr.
     pub(crate) fn stderr_style(&self) -> Style {
-        Style::new(self.color_stderr, self.charset)
+        Style::new(self.color_stderr, self.charset).with_hyperlinks(self.hyperlinks_stderr)
     }
 }
 
@@ -213,9 +224,76 @@ mod tests {
         assert_eq!(caps.motion, Motion::Animated);
         assert!(caps.color_stdout);
         assert!(caps.color_stderr);
+        assert!(caps.hyperlinks_stdout);
+        assert!(caps.hyperlinks_stderr);
         assert_eq!(caps.charset, Charset::Unicode);
         assert!(caps.interactive);
         assert_eq!((caps.columns, caps.rows), (120, Some(40)));
+    }
+
+    #[test]
+    fn hyperlinks_follow_each_stream_and_respect_ghostty_tmux_no_color_and_dumb() {
+        for vars in [
+            &[("TERM", "xterm-ghostty")][..],
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ],
+            &[
+                ("TERM", "screen-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ],
+        ] {
+            let caps = text(ALL_TTY, vars);
+            assert!(caps.hyperlinks_stdout && caps.hyperlinks_stderr, "{vars:?}");
+            assert!(caps.stdout_style().hyperlinks(), "{vars:?}");
+            assert!(caps.stderr_style().hyperlinks(), "{vars:?}");
+        }
+
+        let stdout_redirected = TerminalFacts {
+            stdout_tty: false,
+            ..ALL_TTY
+        };
+        let caps = text(stdout_redirected, &[("TERM", "xterm-ghostty")]);
+        assert!(!caps.hyperlinks_stdout && !caps.stdout_style().hyperlinks());
+        assert!(caps.hyperlinks_stderr && caps.stderr_style().hyperlinks());
+
+        let stderr_redirected = TerminalFacts {
+            stderr_tty: false,
+            ..ALL_TTY
+        };
+        let caps = text(stderr_redirected, &[("TERM", "tmux-256color")]);
+        assert!(caps.hyperlinks_stdout && caps.stdout_style().hyperlinks());
+        assert!(!caps.hyperlinks_stderr && !caps.stderr_style().hyperlinks());
+
+        for vars in [
+            &[("TERM", "xterm-ghostty"), ("NO_COLOR", "1")][..],
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux,1,0"),
+                ("NO_COLOR", "1"),
+            ],
+            &[("TERM", "dumb")],
+        ] {
+            let caps = text(ALL_TTY, vars);
+            assert!(
+                !caps.hyperlinks_stdout && !caps.hyperlinks_stderr,
+                "{vars:?}"
+            );
+            assert!(!caps.stdout_style().hyperlinks(), "{vars:?}");
+            assert!(!caps.stderr_style().hyperlinks(), "{vars:?}");
+        }
+
+        let empty_no_color = text(ALL_TTY, &[("TERM", "xterm-ghostty"), ("NO_COLOR", "")]);
+        assert!(empty_no_color.hyperlinks_stdout && empty_no_color.hyperlinks_stderr);
+
+        let machine = Capabilities::detect(
+            OutputMode::Machine,
+            &ALL_TTY,
+            &env(&[("TERM", "xterm-ghostty")]),
+        );
+        assert!(!machine.hyperlinks_stdout && !machine.hyperlinks_stderr);
+        assert!(!machine.stdout_style().hyperlinks() && !machine.stderr_style().hyperlinks());
     }
 
     #[test]

@@ -390,7 +390,9 @@ async fn invite(
         "Created an invitation for {} as {}. Its one-time link:",
         created.invitation.email, created.invitation.role
     );
-    println!("{}", created.url);
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stdout_style();
+    println!("{}", style.hyperlink(&created.url));
     eprintln!(
         "{}",
         report_invitation_email(client, &org_id, &created).await

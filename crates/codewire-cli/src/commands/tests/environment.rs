@@ -2742,6 +2742,88 @@ fn env_port_text_matches_go_messages() {
 }
 
 #[test]
+fn env_port_preview_urls_emit_osc8_on_capable_tty_and_stay_plain_otherwise() {
+    let url = "https://web-my-sandbox.preview.codewire.sh";
+    let port = EnvironmentPort {
+        id: "port-1".to_string(),
+        environment_id: "env-1".to_string(),
+        port: 3000,
+        label: "web".to_string(),
+        access: "creator".to_string(),
+        preview_url: url.to_string(),
+        created_at: "2026-07-05T03:00:00Z".to_string(),
+    };
+    let all_tty = crate::output::TerminalFacts {
+        stdin_tty: true,
+        stdout_tty: true,
+        stderr_tty: true,
+        columns: Some(80),
+        rows: Some(24),
+    };
+    let id = crate::output::hyperlink_id(url);
+    let linked = format!("\x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\");
+
+    for vars in [
+        &[("TERM", "xterm-ghostty")][..],
+        &[("TERM", "tmux-256color"), ("TMUX", "/tmp/tmux-1000/default,1,0")],
+    ] {
+        let caps = crate::output::Capabilities::detect(
+            crate::output::OutputMode::Text,
+            &all_tty,
+            &crate::config::MapEnv::new(vars.iter().copied()),
+        );
+        let style = caps.stdout_style();
+        assert_eq!(
+            format_env_port_add_text_with_style(&port, style),
+            format!("  * Port 3000 registered as web\n  URL: {linked}\n  Access: creator\n"),
+            "{vars:?}"
+        );
+        assert_eq!(
+            format_env_port_list_text_with_style(std::slice::from_ref(&port), style),
+            format!("PORT\tLABEL\tACCESS\tPREVIEW URL\n3000\tweb\tcreator\t{linked}\n"),
+            "{vars:?}"
+        );
+    }
+
+    for (case, facts, vars) in [
+        (
+            "piped stdout",
+            crate::output::TerminalFacts {
+                stdout_tty: false,
+                ..all_tty
+            },
+            &[("TERM", "xterm-ghostty")][..],
+        ),
+        (
+            "NO_COLOR=1",
+            all_tty,
+            &[("TERM", "xterm-ghostty"), ("NO_COLOR", "1")],
+        ),
+        ("TERM=dumb", all_tty, &[("TERM", "dumb")]),
+    ] {
+        let caps = crate::output::Capabilities::detect(
+            crate::output::OutputMode::Text,
+            &facts,
+            &crate::config::MapEnv::new(vars.iter().copied()),
+        );
+        let style = caps.stdout_style();
+        let added = format_env_port_add_text_with_style(&port, style);
+        let listed = format_env_port_list_text_with_style(std::slice::from_ref(&port), style);
+        assert_eq!(
+            added,
+            format!("  * Port 3000 registered as web\n  URL: {url}\n  Access: creator\n"),
+            "{case}"
+        );
+        assert_eq!(
+            listed,
+            format!("PORT\tLABEL\tACCESS\tPREVIEW URL\n3000\tweb\tcreator\t{url}\n"),
+            "{case}"
+        );
+        assert!(!added.contains('\x1b') && !listed.contains('\x1b'), "{case}");
+    }
+}
+
+#[test]
 fn cloud_unpublish_selects_one_preview_by_guest_port_and_label() {
     let preview = |id: &str, port, label: &str| EnvironmentPort {
         id: id.to_string(),

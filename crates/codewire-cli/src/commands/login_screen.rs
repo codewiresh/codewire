@@ -12,7 +12,7 @@ use std::io::{IsTerminal as _, Write as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
-use crate::output::{Capabilities, Charset, OutputMode, Role, Status, Style};
+use crate::output::{Capabilities, Charset, OutputMode, Role, Status, Style, safe_hyperlink};
 
 mod keys;
 
@@ -49,7 +49,8 @@ const CODEX_DEVICE_SETTINGS: &str = "https://chatgpt.com/#settings/Security";
 /// What the sign-in screen may draw on stderr.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ScreenCaps {
-    /// The link as an OSC 8 hyperlink: stderr is a live terminal.
+    /// The link as an OSC 8 hyperlink: stderr is a capable terminal (TTY,
+    /// `TERM` is not `dumb`, `NO_COLOR` is unset or empty, and not JSON).
     pub(super) link: bool,
     /// Style links and hints with colour/underline (`NO_COLOR` disables this).
     pub(super) color: bool,
@@ -69,13 +70,20 @@ impl ScreenCaps {
 }
 
 pub(super) fn screen_caps() -> ScreenCaps {
-    let caps = Capabilities::from_process(OutputMode::Text);
+    let json = crate::error_report::json_requested(std::env::args_os().skip(1));
+    let mode = if json {
+        OutputMode::Machine
+    } else {
+        OutputMode::Text
+    };
+    screen_caps_from(Capabilities::from_process(mode))
+}
+
+fn screen_caps_from(caps: Capabilities) -> ScreenCaps {
     ScreenCaps {
-        link: caps.live,
+        link: caps.hyperlinks_stderr,
         color: caps.color_stderr,
-        keys: caps.live
-            && caps.interactive
-            && !crate::error_report::json_requested(std::env::args_os().skip(1)),
+        keys: caps.live && caps.interactive,
     }
 }
 
@@ -121,12 +129,8 @@ impl<'a> SignInScreen<'a> {
 /// The link screen: the title, then where to sign in, true whether or not a
 /// browser opened. At a terminal the link is clickable and `c` copies it.
 pub(super) fn link_screen(sign_in: SignInScreen<'_>, url: &str, caps: ScreenCaps) -> String {
-    let style = Style::new(caps.color, Charset::Unicode);
-    let link = if caps.link {
-        styled_hyperlink(url, style)
-    } else {
-        url.to_owned()
-    };
+    let style = Style::new(caps.color, Charset::Unicode).with_hyperlinks(caps.link);
+    let link = style.hyperlink(url);
     let hint = if caps.keys {
         format!("{INDENT}{}\n", style.paint(Role::Dim, COPY_HINT))
     } else {
@@ -134,11 +138,7 @@ pub(super) fn link_screen(sign_in: SignInScreen<'_>, url: &str, caps: ScreenCaps
     };
     // Codex's device code works only once the account allows it (screen 3).
     let first_time = if sign_in.provider == "Codex" {
-        let settings = if caps.link {
-            styled_hyperlink(CODEX_DEVICE_SETTINGS, style)
-        } else {
-            CODEX_DEVICE_SETTINGS.to_owned()
-        };
+        let settings = style.hyperlink(CODEX_DEVICE_SETTINGS);
         format!(
             "{INDENT}First time? Turn on \"Enable device code authorization for Codex\" here:\n{INDENT}{settings}\n\n"
         )
@@ -151,29 +151,12 @@ pub(super) fn link_screen(sign_in: SignInScreen<'_>, url: &str, caps: ScreenCaps
     )
 }
 
-/// Deterministic short OSC 8 `id=` parameter for `url`, so terminals that wrap
-/// long URLs (such as Google's ~676-character OAuth URL) across several rows
-/// treat every wrapped row as one unified clickable link (#6555).
-fn hyperlink_id(url: &str) -> String {
-    // 64-bit FNV-1a: deterministic, ASCII hex, no external dependency.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in url.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("cw-{hash:016x}")
-}
-
 /// `url` as an OSC 8 hyperlink whose text is the URL itself, styled as a link
 /// (cyan + underline) when `style` has colour; anything but a [`safe_link`]
 /// stays plain text.
+#[cfg(test)]
 pub(super) fn styled_hyperlink(url: &str, style: Style) -> String {
-    if !safe_link(url) {
-        return url.to_owned();
-    }
-    let id = hyperlink_id(url);
-    let label = style.paint(Role::Link, url);
-    format!("\x1b]8;id={id};{url}\x1b\\{label}\x1b]8;;\x1b\\")
+    style.with_hyperlinks(true).hyperlink(url)
 }
 
 /// `url` as an uncoloured OSC 8 hyperlink whose text is the URL itself;
@@ -187,38 +170,7 @@ pub(super) fn hyperlink(url: &str) -> String {
 /// address a local Kind cluster serves on (#5422), with no control character
 /// or space that could end the escape sequence or hide part of the link.
 pub(super) fn safe_link(url: &str) -> bool {
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    url.starts_with("https://") || (url.starts_with("http://") && loopback_link(url))
-}
-
-/// `127.0.0.1` or `[::1]`, read from the parsed link. The authority as
-/// written must be exactly that host and an optional port, so a link whose
-/// text names another host or a user (`127.0.0.1.example.com`,
-/// `127.0.0.1@example.com`) or spells the address another way (`0x7f.0.0.1`,
-/// `2130706433`) is refused: the person reads the host the browser opens.
-fn loopback_link(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let loopback = match parsed.host() {
-        Some(url::Host::Ipv4(address)) => address == std::net::Ipv4Addr::LOCALHOST,
-        Some(url::Host::Ipv6(address)) => address == std::net::Ipv6Addr::LOCALHOST,
-        Some(url::Host::Domain(_)) | None => false,
-    };
-    let (Some(host), Some(rest)) = (parsed.host_str(), url.strip_prefix("http://")) else {
-        return false;
-    };
-    let written = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    loopback
-        && match written.strip_prefix(host) {
-            Some("") => true,
-            Some(port) => port.strip_prefix(':').is_some_and(|port| {
-                !port.starts_with('0') && port.parse::<u16>().ok() == parsed.port_or_known_default()
-            }),
-            None => false,
-        }
+    safe_hyperlink(url)
 }
 
 /// The device-code lines under the link screen of a device flow (Codex,
@@ -435,15 +387,18 @@ pub(super) async fn device_login_wait<T>(
         safe_link(url),
         "the server sent a sign-in page that isn't a plain https link; nothing was opened"
     );
-    let caps = Capabilities::from_process(OutputMode::Text);
-    let screen = screen_caps();
-    let link = if screen.link && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
-        styled_hyperlink(url, caps.stdout_style())
+    let mode = if crate::error_report::json_requested(std::env::args_os().skip(1)) {
+        OutputMode::Machine
     } else {
-        url.to_owned()
+        OutputMode::Text
     };
+    let caps = Capabilities::from_process(mode);
+    let screen = screen_caps_from(caps);
     let opens = opens_browser_here();
-    print!("{}", device_page_lines(&link, code, opens));
+    print!(
+        "{}",
+        device_page_lines_styled(url, code, opens, caps.stdout_style())
+    );
     if opens {
         // The link printed above is the way there when no browser starts.
         let _ = super::platform_commands::open_browser(url);
@@ -461,6 +416,14 @@ pub(super) async fn device_login_wait<T>(
     let polled = polled.await;
     keys.stop_keys();
     polled
+}
+
+/// The device sign-in's stdout lines with `url` rendered through `style`
+/// (OSC 8 hyperlink on a capable stdout TTY; plain unwrapped URL when piped,
+/// redirected, `NO_COLOR=1`, `TERM=dumb`, or JSON).
+fn device_page_lines_styled(url: &str, code: &str, opens_browser: bool, style: Style) -> String {
+    let link = style.hyperlink(url);
+    device_page_lines(&link, code, opens_browser)
 }
 
 /// The device sign-in's stdout lines. "Opening browser" only when it opens
@@ -483,6 +446,8 @@ pub(super) fn show_link(sign_in: SignInScreen<'_>, url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::MapEnv;
+    use crate::output::{TerminalFacts, hyperlink_id};
 
     const URL: &str = "https://claude.com/cai/oauth/authorize?code=true&state=s";
     const PLAIN: Style = Style::new(false, Charset::Unicode);
@@ -654,8 +619,10 @@ mod tests {
 
     /// A long (~676-char) Antigravity Google OAuth URL gets a deterministic
     /// OSC 8 `id=` parameter (grouping wrapped rows into one clickable target)
-    /// and cyan underline styling at a colour terminal, stays uncoloured under
-    /// `NO_COLOR`, and emits zero escapes when piped (#6555).
+    /// and cyan underline styling at a capable TTY, preserves a plain
+    /// unwrapped URL with zero escapes under `NO_COLOR=1` (keeping the plain
+    /// copy hint) and `TERM=dumb`, and emits zero escapes when piped (#6555,
+    /// #6926).
     #[test]
     fn long_antigravity_oauth_url_is_styled_and_grouped_with_osc8_id() {
         let long_url = concat!(
@@ -680,47 +647,149 @@ mod tests {
         let id = hyperlink_id(long_url);
         assert!(id.starts_with("cw-") && id.len() == 19, "{id}");
 
+        let all_tty = TerminalFacts {
+            stdin_tty: true,
+            stdout_tty: true,
+            stderr_tty: true,
+            columns: Some(80),
+            rows: Some(24),
+        };
         let screen = SignInScreen::cloud("Antigravity", "agy");
-        let coloured = link_screen(
-            screen,
-            long_url,
-            ScreenCaps {
-                link: true,
-                color: true,
-                keys: true,
-            },
-        );
-        assert!(
-            coloured.contains(&format!(
-                "\x1b]8;id={id};{long_url}\x1b\\\x1b[36;4m{long_url}\x1b[0m\x1b]8;;\x1b\\"
-            )),
-            "{coloured:?}"
-        );
-        assert!(
-            coloured.ends_with("  \x1b[2mPress c to copy the link\x1b[0m\n"),
-            "{coloured:?}"
-        );
+        for vars in [
+            &[("TERM", "xterm-ghostty")][..],
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ],
+        ] {
+            let caps = screen_caps_from(Capabilities::detect(
+                OutputMode::Text,
+                &all_tty,
+                &MapEnv::new(vars.iter().copied()),
+            ));
+            let coloured = link_screen(screen, long_url, caps);
+            assert!(
+                coloured.contains(&format!(
+                    "\x1b]8;id={id};{long_url}\x1b\\\x1b[36;4m{long_url}\x1b[0m\x1b]8;;\x1b\\"
+                )),
+                "{vars:?}: {coloured:?}"
+            );
+            assert!(
+                coloured.ends_with("  \x1b[2mPress c to copy the link\x1b[0m\n"),
+                "{vars:?}: {coloured:?}"
+            );
+        }
 
-        let no_color = link_screen(
-            screen,
-            long_url,
-            ScreenCaps {
-                link: true,
-                color: false,
-                keys: true,
-            },
-        );
+        let no_color_caps = screen_caps_from(Capabilities::detect(
+            OutputMode::Text,
+            &all_tty,
+            &MapEnv::new([("TERM", "xterm-ghostty"), ("NO_COLOR", "1")]),
+        ));
+        let no_color = link_screen(screen, long_url, no_color_caps);
+        assert!(!no_color.contains('\x1b'), "{no_color:?}");
+        assert!(no_color.lines().any(|line| line.trim() == long_url));
         assert!(
-            no_color.contains(&format!(
-                "\x1b]8;id={id};{long_url}\x1b\\{long_url}\x1b]8;;\x1b\\"
-            )),
+            no_color.ends_with("  Press c to copy the link\n"),
             "{no_color:?}"
         );
-        assert!(!no_color.contains("\x1b["), "{no_color:?}");
 
-        let piped = link_screen(screen, long_url, ScreenCaps::PLAIN);
+        let dumb_caps = screen_caps_from(Capabilities::detect(
+            OutputMode::Text,
+            &all_tty,
+            &MapEnv::new([("TERM", "dumb")]),
+        ));
+        let dumb = link_screen(screen, long_url, dumb_caps);
+        assert!(!dumb.contains('\x1b'), "{dumb:?}");
+        assert!(dumb.lines().any(|line| line.trim() == long_url));
+        assert!(!dumb.contains(COPY_HINT));
+
+        let piped_caps = screen_caps_from(Capabilities::detect(
+            OutputMode::Text,
+            &TerminalFacts::default(),
+            &MapEnv::new([("TERM", "xterm-ghostty")]),
+        ));
+        let piped = link_screen(screen, long_url, piped_caps);
         assert!(!piped.contains('\x1b'), "{piped:?}");
         assert!(piped.lines().any(|line| line.trim() == long_url));
+        assert!(!piped.contains(COPY_HINT));
+    }
+
+    /// `cw login`'s stdout sign-in URL follows stdout's own capabilities:
+    /// OSC 8 on a capable stdout TTY (Ghostty or tmux, even if stderr is
+    /// redirected), and plain unwrapped text when piped, under `NO_COLOR=1`,
+    /// `TERM=dumb`, or `--output json` (#6926).
+    #[test]
+    fn device_login_url_follows_stdout_capabilities() {
+        let url = "https://codewire.sh/device?user_code=ABCD-1234";
+        let id = hyperlink_id(url);
+        let expected_link =
+            format!("\x1b]8;id={id};{url}\x1b\\\x1b[36;4m{url}\x1b[0m\x1b]8;;\x1b\\");
+
+        let stdout_only_tty = TerminalFacts {
+            stdin_tty: false,
+            stdout_tty: true,
+            stderr_tty: false,
+            columns: Some(80),
+            rows: Some(24),
+        };
+        for vars in [
+            &[("TERM", "xterm-ghostty")][..],
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,1,0"),
+            ],
+        ] {
+            let caps = Capabilities::detect(
+                OutputMode::Text,
+                &stdout_only_tty,
+                &MapEnv::new(vars.iter().copied()),
+            );
+            let rendered = device_page_lines_styled(url, "ABCD-1234", false, caps.stdout_style());
+            assert_eq!(
+                rendered,
+                format!("If browser doesn't open, visit: {expected_link}\nYour code: ABCD-1234\n"),
+                "{vars:?}"
+            );
+        }
+
+        let all_tty = TerminalFacts {
+            stdin_tty: true,
+            stdout_tty: true,
+            stderr_tty: true,
+            columns: Some(80),
+            rows: Some(24),
+        };
+        let plain_expected =
+            format!("If browser doesn't open, visit: {url}\nYour code: ABCD-1234\n");
+        for (case, mode, facts, vars) in [
+            (
+                "piped stdout",
+                OutputMode::Text,
+                TerminalFacts {
+                    stdout_tty: false,
+                    ..all_tty
+                },
+                &[("TERM", "xterm-ghostty")][..],
+            ),
+            (
+                "NO_COLOR=1",
+                OutputMode::Text,
+                all_tty,
+                &[("TERM", "xterm-ghostty"), ("NO_COLOR", "1")],
+            ),
+            ("TERM=dumb", OutputMode::Text, all_tty, &[("TERM", "dumb")]),
+            (
+                "JSON mode",
+                OutputMode::Machine,
+                all_tty,
+                &[("TERM", "xterm-ghostty")],
+            ),
+        ] {
+            let caps = Capabilities::detect(mode, &facts, &MapEnv::new(vars.iter().copied()));
+            let rendered = device_page_lines_styled(url, "ABCD-1234", false, caps.stdout_style());
+            assert_eq!(rendered, plain_expected, "{case}");
+            assert!(!rendered.contains('\x1b'), "{case}: {rendered:?}");
+        }
     }
 
     /// A link from a server is handed to the terminal only when it is a

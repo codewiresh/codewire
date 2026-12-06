@@ -49,7 +49,7 @@ pub(crate) use self::{
     picker::{Picker, PickerOutcome, PickerRow, PickerStep, run_picker},
     spinner::{FRAME_INTERVAL, Spinner},
     status_line::StatusLine,
-    style::{HELP, Role, Status, Style, styled_help},
+    style::{HELP, Role, Status, Style, hyperlink_id, safe_hyperlink, styled_help},
     summary::{
         Allocation, CredentialsNote, LifecycleSummary, MeshPlacement, NetworkRef, Outcome,
         SourcePlacement, SourceRef, VmLocation, render_next,

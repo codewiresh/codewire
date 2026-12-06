@@ -658,7 +658,9 @@ pub(crate) fn report_github_pending<'a>(
     pending: impl IntoIterator<Item = (&'a str, u64, codewire_credential_broker::GitHubAccountKind)>,
 ) {
     let interactive = super::login_screen::opens_browser_here();
-    let (notices, open) = github_pending_follow_up(pending, interactive);
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();
+    let (notices, open) = github_pending_follow_up_with_style(pending, interactive, style);
     for notice in notices {
         eprintln!("{notice}");
     }
@@ -673,19 +675,35 @@ pub(crate) fn report_github_pending<'a>(
 pub(crate) fn github_pending_notices<'a>(
     pending: impl IntoIterator<Item = (&'a str, u64, codewire_credential_broker::GitHubAccountKind)>,
 ) -> Vec<String> {
-    github_pending_follow_up(pending, false).0
+    let style =
+        crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();
+    github_pending_follow_up_with_style(pending, false, style).0
 }
 
-/// The notices to print, and the settings page to open when `interactive`:
-/// the first one there is. An enterprise has none.
+#[cfg(test)]
 fn github_pending_follow_up<'a>(
     pending: impl IntoIterator<Item = (&'a str, u64, codewire_credential_broker::GitHubAccountKind)>,
     interactive: bool,
 ) -> (Vec<String>, Option<String>) {
+    github_pending_follow_up_with_style(
+        pending,
+        interactive,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
+/// The notices to print, and the settings page to open when `interactive`:
+/// the first one there is. An enterprise has none.
+fn github_pending_follow_up_with_style<'a>(
+    pending: impl IntoIterator<Item = (&'a str, u64, codewire_credential_broker::GitHubAccountKind)>,
+    interactive: bool,
+    style: crate::output::Style,
+) -> (Vec<String>, Option<String>) {
     let mut notices = Vec::new();
     let mut open = None;
     for (account, installation_id, kind) in pending {
-        let Some(notice) = github_pending_notice(account, installation_id, kind) else {
+        let Some(notice) = github_pending_notice_with_style(account, installation_id, kind, style)
+        else {
             continue;
         };
         notices.push(notice);
@@ -696,15 +714,30 @@ fn github_pending_follow_up<'a>(
     (notices, open)
 }
 
+#[cfg(test)]
+fn github_pending_notice(
+    account: &str,
+    installation_id: u64,
+    kind: codewire_credential_broker::GitHubAccountKind,
+) -> Option<String> {
+    github_pending_notice_with_style(
+        account,
+        installation_id,
+        kind,
+        crate::output::Style::new(false, crate::output::Charset::Unicode),
+    )
+}
+
 /// Said once when GitHub is connected: an installation that has not yet
 /// granted what Codewire needs keeps reads working, but pushes and pull
 /// requests fail until its owner accepts the updated permissions (#2712).
 /// The link is built from the validated login and installation ID; an
 /// enterprise accepts in its own settings, so it gets no link.
-fn github_pending_notice(
+fn github_pending_notice_with_style(
     account: &str,
     installation_id: u64,
     kind: codewire_credential_broker::GitHubAccountKind,
+    style: crate::output::Style,
 ) -> Option<String> {
     if !valid_github_installation(account, installation_id) {
         return None;
@@ -712,7 +745,7 @@ fn github_pending_notice(
     let waiting =
         format!("GitHub is waiting for you to accept Codewire's updated permissions on {account}.");
     Some(match github_settings_page(account, installation_id, kind) {
-        Some(url) => format!("{waiting} Review on GitHub: {url}"),
+        Some(url) => format!("{waiting} Review on GitHub: {}", style.hyperlink(&url)),
         None => waiting,
     })
 }

@@ -121,9 +121,17 @@ fn interactive_child_process() {
     let Some(widget) = std::env::var_os(CHILD_ENV) else {
         return;
     };
-    // Help needs no terminal state, and may run in a pipe.
+    // Help and hyperlink probes need no terminal state, and may run in a pipe.
     if widget == "help" {
         crate::cli_command().print_help().unwrap();
+        return;
+    }
+    if widget == "hyperlink" {
+        let style = Capabilities::from_process(OutputMode::Text).stdout_style();
+        println!(
+            "{}",
+            style.hyperlink("https://codewire.sh/device?user_code=ABCD-1234")
+        );
         return;
     }
     let before = stty_state();
@@ -374,11 +382,17 @@ fn checklist_ctrl_c_cancels_and_restores_the_terminal() {
     assert_erased(&text, CHECKLIST_TITLE);
 }
 
-/// `cw --help` as the child prints it through clap's own output stream, on a
-/// pseudo-terminal or into a pipe, with `env` added to a clean environment
-/// (#4578).
-fn help_output(env: &[(&str, &str)], terminal: bool) -> String {
-    const CLEARED: [&str; 5] = ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "TERM", "CI"];
+/// Runs a stateless child probe (`help` or `hyperlink`) on a pseudo-terminal
+/// or into a pipe, with `env` added to a clean environment (#4578, #6926).
+fn probe_output(widget: &str, env: &[(&str, &str)], terminal: bool) -> String {
+    const CLEARED: [&str; 6] = [
+        "NO_COLOR",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "TERM",
+        "TMUX",
+        "CI",
+    ];
     let args = [
         "--exact",
         CHILD_TEST,
@@ -392,7 +406,7 @@ fn help_output(env: &[(&str, &str)], terminal: bool) -> String {
         let mut command = crate::process::command(exe, &[]);
         command
             .args(args)
-            .env(CHILD_ENV, "help")
+            .env(CHILD_ENV, widget)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -416,7 +430,7 @@ fn help_output(env: &[(&str, &str)], terminal: bool) -> String {
     let mut command = CommandBuilder::new(exe);
     command.args(args);
     command.cwd(std::env::current_dir().unwrap());
-    command.env(CHILD_ENV, "help");
+    command.env(CHILD_ENV, widget);
     for name in CLEARED {
         command.env_remove(name);
     }
@@ -439,6 +453,10 @@ fn help_output(env: &[(&str, &str)], terminal: bool) -> String {
     let text = String::from_utf8_lossy(&reading.join().unwrap()).into_owned();
     assert!(status.success(), "{status}:\n{text}");
     text
+}
+
+fn help_output(env: &[(&str, &str)], terminal: bool) -> String {
+    probe_output("help", env, terminal)
 }
 
 /// Help is coloured on a real terminal, and has no escape at all in a pipe
@@ -466,5 +484,58 @@ fn help_is_coloured_at_a_terminal_and_plain_in_a_pipe_or_with_colour_off() {
         let text = help_output(env, terminal);
         assert!(text.contains("Get started:"), "{case}: no help:\n{text:?}");
         assert!(!text.contains(ESC), "{case}:\n{text:?}");
+    }
+}
+
+/// OSC 8 hyperlinks are emitted on a capable TTY (including Ghostty and tmux)
+/// and stay plain unwrapped URLs with zero escapes when piped, under
+/// `NO_COLOR=1`, or with `TERM=dumb` (#6926).
+#[test]
+fn hyperlinks_emit_osc8_on_capable_tty_and_stay_plain_otherwise() {
+    const URL: &str = "https://codewire.sh/device?user_code=ABCD-1234";
+    let id = super::style::hyperlink_id(URL);
+    let expected_osc8 = format!("\x1b]8;id={id};{URL}\x1b\\\x1b[36;4m{URL}\x1b[0m\x1b]8;;\x1b\\");
+
+    for (case, env) in [
+        ("bare Ghostty", &[("TERM", "xterm-ghostty")][..]),
+        (
+            "Ghostty inside tmux",
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,123,0"),
+            ],
+        ),
+    ] {
+        let text = probe_output("hyperlink", env, true);
+        assert!(
+            text.contains(&expected_osc8),
+            "{case}: expected OSC 8 link:\n{text:?}"
+        );
+        assert!(
+            !text.contains("\x1bPtmux;"),
+            "{case}: must not use tmux DCS passthrough:\n{text:?}"
+        );
+    }
+
+    for (case, env, terminal) in [
+        ("piped stdout", &[][..], false),
+        ("NO_COLOR=1 on PTY", &[("NO_COLOR", "1")], true),
+        (
+            "NO_COLOR=1 in tmux PTY",
+            &[
+                ("TERM", "tmux-256color"),
+                ("TMUX", "/tmp/tmux-1000/default,123,0"),
+                ("NO_COLOR", "1"),
+            ],
+            true,
+        ),
+        ("TERM=dumb on PTY", &[("TERM", "dumb")], true),
+    ] {
+        let text = probe_output("hyperlink", env, terminal);
+        assert!(text.contains(URL), "{case}: missing plain URL:\n{text:?}");
+        assert!(
+            !text.contains('\x1b'),
+            "{case}: unexpected escape sequences:\n{text:?}"
+        );
     }
 }
