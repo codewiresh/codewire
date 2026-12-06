@@ -519,6 +519,9 @@ mod tests {
                 )
                 .await;
                 transaction.commit().await.unwrap();
+                if result.is_ok() {
+                    crate::api::create::touch_source_snapshot_last_used(&pool, &org, &id).await;
+                }
                 result
             }
         };
@@ -638,6 +641,94 @@ mod tests {
                 .unwrap_err(),
             "snapshot_not_ready"
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_concurrent_snapshot_forks_do_not_deadlock_and_update_last_used_at() {
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let (creator, _, org) = seed(&pool).await;
+        let row = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env-fanout-source",
+            "fanout-source",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE hosted_snapshots
+                SET state = 'ready', size_bytes = $2,
+                    last_used_at = now() - interval '1 day'
+              WHERE id = $1",
+        )
+        .bind(&row.id)
+        .bind(80_i64 << 30)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        const FANOUT: usize = 5;
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(FANOUT));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..FANOUT {
+            let pool = pool.clone();
+            let org = org.clone();
+            let creator = creator.clone();
+            let snapshot_id = row.id.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let mut transaction = pool.begin().await?;
+                crate::api::create::admit_source_snapshot(
+                    &mut transaction,
+                    &org,
+                    &creator,
+                    &snapshot_id,
+                    80,
+                    None,
+                )
+                .await?;
+                // All 5 transactions hold FOR SHARE on the same snapshot row
+                // simultaneously; an in-transaction UPDATE would upgrade to
+                // FOR NO KEY UPDATE and deadlock.
+                tokio::time::timeout(std::time::Duration::from_secs(10), barrier.wait())
+                    .await
+                    .expect(
+                        "concurrent admit_source_snapshot transactions must not block each other",
+                    );
+                transaction.commit().await?;
+                crate::api::create::touch_source_snapshot_last_used(&pool, &org, &snapshot_id)
+                    .await;
+                Ok::<(), AppError>(())
+            });
+        }
+
+        let mut completed = 0usize;
+        while let Some(joined) = tasks.join_next().await {
+            joined
+                .expect("fork task must not panic")
+                .expect("concurrent snapshot fork must not deadlock or fail");
+            completed += 1;
+        }
+        assert_eq!(completed, FANOUT);
+
+        let used: bool = sqlx::query_scalar(
+            "SELECT last_used_at > now() - interval '1 minute'
+               FROM hosted_snapshots WHERE id = $1",
+        )
+        .bind(&row.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(used, "post-commit touch must update last_used_at");
     }
 
     /// #3381, #4370: where credit is enforced, an organization with none can't

@@ -206,11 +206,6 @@ pub(super) async fn fit_disk_to_source_snapshot(
     Ok(())
 }
 
-/// A snapshot is private to its creator, so another member's reads as absent.
-/// The share lock holds off a delete until this create commits, and a use of a
-/// snapshot counts toward its expiry in the transaction that authorizes it.
-/// Admitted, it answers the idle stop its source had when it was captured,
-/// which a fork takes unless its create names one (#3384).
 /// A ready snapshot's row, as a create from it reads it.
 #[derive(sqlx::FromRow)]
 struct SourceSnapshotRow {
@@ -234,6 +229,13 @@ pub(crate) struct SnapshotTimeouts {
     pub(crate) idle_hibernate_seconds: Option<i32>,
 }
 
+/// A snapshot is private to its creator, so another member's reads as absent.
+/// The share lock holds off a delete until this create commits without
+/// serializing concurrent forks from the same snapshot; `last_used_at` is
+/// updated after commit via [`touch_source_snapshot_last_used`] so concurrent
+/// forks never upgrade `FOR SHARE` to `FOR NO KEY UPDATE` and deadlock
+/// (#7242). Admitted, it answers the idle timeouts its source had when it was
+/// captured, which a fork takes unless its create names its own (#3384).
 pub(crate) async fn admit_source_snapshot(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
@@ -300,15 +302,37 @@ pub(crate) async fn admit_source_snapshot(
             format!("the disk must be at least as large as the snapshot, {required_disk_gib} GiB"),
         ));
     }
-    sqlx::query("UPDATE hosted_snapshots SET last_used_at = now() WHERE id = $1")
-        .bind(snapshot_id)
-        .execute(&mut **transaction)
-        .await?;
     Ok(SnapshotTimeouts {
         idle_stop_seconds,
         idle_suspend_seconds,
         idle_hibernate_seconds,
     })
+}
+
+/// Record that a snapshot was used to fork an environment, after the create
+/// transaction commits so concurrent forks holding `FOR SHARE` never upgrade
+/// to `FOR NO KEY UPDATE` and deadlock (#7242). Best-effort: failure is logged
+/// and never fails an already-committed create.
+pub(crate) async fn touch_source_snapshot_last_used(
+    pool: &PgPool,
+    org_id: &str,
+    snapshot_id: &str,
+) {
+    if let Err(error) = sqlx::query(
+        "UPDATE hosted_snapshots SET last_used_at = now() WHERE id = $1 AND org_id = $2",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(
+            %error,
+            org_id,
+            snapshot_id,
+            "failed to update hosted_snapshots.last_used_at after fork commit"
+        );
+    }
 }
 
 #[cfg(test)]

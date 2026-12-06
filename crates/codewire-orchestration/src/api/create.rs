@@ -873,26 +873,33 @@ async fn insert_environment(
             crate::quota::OrgLockMode::Share
         };
 
-    match insert_environment_attempt(pool, &p, &project_spec, p.quota, initial_lock_mode).await? {
-        InsertEnvironmentAttempt::Inserted(environment) => Ok(*environment),
-        InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-            let fresh_quota = admission_quota(pool, p.org_id).await?;
-            match insert_environment_attempt(
-                pool,
-                &p,
-                &project_spec,
-                fresh_quota,
-                crate::quota::OrgLockMode::Update,
-            )
+    let environment =
+        match insert_environment_attempt(pool, &p, &project_spec, p.quota, initial_lock_mode)
             .await?
-            {
-                InsertEnvironmentAttempt::Inserted(environment) => Ok(*environment),
-                InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-                    unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
+        {
+            InsertEnvironmentAttempt::Inserted(environment) => *environment,
+            InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+                let fresh_quota = admission_quota(pool, p.org_id).await?;
+                match insert_environment_attempt(
+                    pool,
+                    &p,
+                    &project_spec,
+                    fresh_quota,
+                    crate::quota::OrgLockMode::Update,
+                )
+                .await?
+                {
+                    InsertEnvironmentAttempt::Inserted(environment) => *environment,
+                    InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+                        unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
+                    }
                 }
             }
-        }
+        };
+    if let Some(snapshot_id) = p.body.source_snapshot_id.as_deref() {
+        touch_source_snapshot_last_used(pool, p.org_id, snapshot_id).await;
     }
+    Ok(environment)
 }
 
 async fn insert_environment_attempt(
@@ -1626,7 +1633,9 @@ mod source_snapshot;
 mod timeouts;
 
 use create_defaults::resolve_create_defaults;
-pub(crate) use source_snapshot::{SnapshotTimeouts, admit_source_snapshot};
+pub(crate) use source_snapshot::{
+    SnapshotTimeouts, admit_source_snapshot, touch_source_snapshot_last_used,
+};
 use source_snapshot::{
     fit_disk_to_source_snapshot, source_snapshot_image, source_snapshot_is_systemd,
     validate_source_snapshot_request,

@@ -112,7 +112,21 @@ async fn db_a_restore_without_a_disk_gets_the_snapshots_size() -> anyhow::Result
 
         // No disk named: the snapshot's size, rounded up to a whole GiB,
         // over the create default and a preset's smaller disk alike.
+        sqlx::query(
+            "UPDATE hosted_snapshots SET last_used_at = now() - interval '1 day' WHERE id = 'snap-140'",
+        )
+        .execute(&db.pool)
+        .await?;
         anyhow::ensure!(fork(&state, "disk-default", "snap-140", "plain", None).await? == 140);
+        let touched: bool = sqlx::query_scalar(
+            "SELECT last_used_at > now() - interval '1 minute' FROM hosted_snapshots WHERE id = 'snap-140'",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        anyhow::ensure!(
+            touched,
+            "create_environment_core must update hosted_snapshots.last_used_at after commit"
+        );
         anyhow::ensure!(fork(&state, "disk-50", "snap-140", "preset", None).await? == 140);
         anyhow::ensure!(
             fork(&state, "disk-default", "snap-over-140", "rounded", None).await? == 141
