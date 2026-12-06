@@ -197,7 +197,7 @@ pub(super) struct SnapshotCaptureContext {
 /// capture, wake, and token delivery, so a wake can't come between a pause's
 /// answer and the pause or while `vm.snapshot` is still writing.
 pub(super) struct Suspender<V> {
-    vm: V,
+    vm: Arc<V>,
     generation: u64,
     read_tokens: ReadTokens,
     record: RecordSink,
@@ -211,9 +211,14 @@ pub(super) struct Suspender<V> {
 struct State {
     /// The operation of the pause in force, while the VM is paused.
     paused: Option<Uuid>,
-    /// Whether this pause captured (or attempted) a live snapshot checkpoint
-    /// whose temporary files on the source PVC must be deleted on wake.
+    /// Whether temporary live-snapshot checkpoint files may still be present on
+    /// the source PVC and must be deleted on wake.
     snapshot_artifacts_present: bool,
+    /// In-flight background cleanup spawned by `wake()` so `wake()` returns
+    /// immediately after `thaw()` without blocking inbound ingress on large
+    /// file unlink. Awaited before the next pause, snapshot capture, or
+    /// hibernate.
+    pending_snapshot_cleanup: Option<tokio::task::JoinHandle<bool>>,
     /// The tokens the guest last applied.
     delivered: HostedTokens,
     sequence: u64,
@@ -232,7 +237,7 @@ impl<V: PausableVm> Suspender<V> {
         record: RecordSink,
     ) -> Self {
         Self {
-            vm,
+            vm: Arc::new(vm),
             generation,
             read_tokens,
             record,
@@ -241,6 +246,7 @@ impl<V: PausableVm> Suspender<V> {
             state: tokio::sync::Mutex::new(State {
                 paused: None,
                 snapshot_artifacts_present: false,
+                pending_snapshot_cleanup: None,
                 delivered,
                 sequence: 0,
                 since_unix_ms: now_unix_ms(),
@@ -280,6 +286,7 @@ impl<V: PausableVm> Suspender<V> {
         if !accepted {
             return Ok(false);
         }
+        self.wait_for_snapshot_cleanup_locked(&mut state).await;
         let operation = Uuid::new_v4();
         if let Err(error) = self.vm.freeze_and_pause(operation).await {
             self.paused.store(false, Ordering::Release);
@@ -321,6 +328,7 @@ impl<V: PausableVm> Suspender<V> {
         };
         self.paused.store(true, Ordering::Release);
         answer(true).await;
+        self.wait_for_snapshot_cleanup_locked(&mut state).await;
         let operation = Uuid::new_v4();
         if let Err(error) = self.vm.freeze_and_pause(operation).await {
             self.paused.store(false, Ordering::Release);
@@ -382,10 +390,11 @@ impl<V: PausableVm> Suspender<V> {
     }
 
     /// Wakes a paused VM: resumes its vCPUs, delivers any token renewed since
-    /// the pause while the workload is still frozen, then thaws it. Removes
-    /// any temporary live-snapshot checkpoint files from the source PVC so
-    /// thin-LVM blocks are reclaimed immediately. A VM that isn't paused is
-    /// left alone. Returns whether it woke.
+    /// the pause while the workload is still frozen, then thaws it. Schedules
+    /// background removal of any temporary live-snapshot checkpoint files from
+    /// the source PVC after releasing the pause lock so inbound ingress is not
+    /// blocked on large-file unlink while thin-LVM blocks are reclaimed. A VM
+    /// that isn't paused is left alone. Returns whether it woke.
     pub(super) async fn wake(&self) -> Result<bool, PodRuntimeError> {
         if !self.paused.load(Ordering::Acquire) {
             return Ok(false);
@@ -398,7 +407,6 @@ impl<V: PausableVm> Suspender<V> {
         let clear_snapshot = state.snapshot_artifacts_present;
         self.vm.resume().await?;
         state.paused = None;
-        state.snapshot_artifacts_present = false;
         self.note(&mut state, PauseEvent::Resumed);
         // The workload thaws whatever the delivery did; a failed delivery is
         // this wake's error, as a failed refresh is the running loop's.
@@ -406,13 +414,78 @@ impl<V: PausableVm> Suspender<V> {
         let thawed = self.vm.thaw(operation).await;
         self.paused.store(false, Ordering::Release);
         if clear_snapshot {
-            if let Some(ctx) = self.snapshot_capture.as_ref() {
-                snapshot_checkpoint::clear_snapshot_artifacts(&ctx.engine_root);
-            }
-            self.vm.clear_snapshot_files();
+            self.spawn_snapshot_cleanup(&mut state);
         }
+        drop(state);
         thawed?;
         delivered.map(|()| true)
+    }
+
+    /// Waits for any in-flight background snapshot cleanup spawned by
+    /// [`Self::wake`] to finish before a caller touches `checkpoints/` (e.g.
+    /// hibernate or stop).
+    pub(super) async fn wait_for_snapshot_cleanup(&self) {
+        let mut state = self.state.lock().await;
+        self.wait_for_snapshot_cleanup_locked(&mut state).await;
+    }
+
+    fn spawn_snapshot_cleanup(&self, state: &mut State) {
+        let previous = state.pending_snapshot_cleanup.take();
+        let engine_root = self
+            .snapshot_capture
+            .as_ref()
+            .map(|ctx| ctx.engine_root.clone());
+        let vm = Arc::clone(&self.vm);
+        state.pending_snapshot_cleanup = Some(tokio::spawn(async move {
+            let mut completed_ok = true;
+            if let Some(prev) = previous {
+                match prev.await {
+                    Ok(ok) => completed_ok &= ok,
+                    Err(error) => {
+                        eprintln!(
+                            "standard runtime: previous snapshot cleanup task failed: {error}"
+                        );
+                        completed_ok = false;
+                    }
+                }
+            }
+            match tokio::task::spawn_blocking(move || {
+                if let Some(root) = engine_root {
+                    snapshot_checkpoint::clear_snapshot_artifacts(&root);
+                }
+                vm.clear_snapshot_files();
+            })
+            .await
+            {
+                Ok(()) => completed_ok,
+                Err(error) => {
+                    eprintln!("standard runtime: background snapshot cleanup task failed: {error}");
+                    false
+                }
+            }
+        }));
+    }
+
+    async fn wait_for_snapshot_cleanup_locked(&self, state: &mut State) {
+        let Some(handle) = state.pending_snapshot_cleanup.take() else {
+            return;
+        };
+        match handle.await {
+            Ok(true) => {
+                if state.paused.is_none() {
+                    state.snapshot_artifacts_present = false;
+                }
+            }
+            Ok(false) => {
+                // Cleanup panicked; keep `snapshot_artifacts_present` set so
+                // the next wake retries cleanup.
+                state.snapshot_artifacts_present = true;
+            }
+            Err(error) => {
+                eprintln!("standard runtime: snapshot cleanup join failed: {error}");
+                state.snapshot_artifacts_present = true;
+            }
+        }
     }
 
     /// Delivers the tokens when the kubelet has renewed one, as the running
@@ -486,7 +559,9 @@ pub(super) async fn stop_awake<V: PausableVm, T>(
     if let Err(error) = suspender.wake().await {
         eprintln!("standard runtime: the stop could not wake the paused VM: {error}");
     }
-    stop.await
+    let result = stop.await;
+    suspender.wait_for_snapshot_cleanup().await;
+    result
 }
 
 /// Listens for the guest's suspend, live snapshot pause (`snapshot\n`),

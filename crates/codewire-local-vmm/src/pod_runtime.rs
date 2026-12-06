@@ -1221,6 +1221,9 @@ async fn perform_hibernate(
     if let Err(error) = suspender.wake().await {
         eprintln!("standard runtime: hibernate could not wake paused VM: {error}");
     }
+    // Wait for any background live-snapshot cleanup from `wake()` so it never
+    // races with `runner.hibernate()` staging `checkpoints/out-*`.
+    suspender.wait_for_snapshot_cleanup().await;
     let restore_generation = running.generation();
     let vmm_sha = runner.vmm_identity().1;
     let runtime_digest = settings.runtime_image_digest.clone().unwrap_or_default();

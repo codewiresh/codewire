@@ -11,6 +11,7 @@ struct FakeVm {
     calls: Arc<Mutex<Vec<String>>>,
     fail_freeze: bool,
     fail_snapshot: bool,
+    on_clear_snapshot: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl FakeVm {
@@ -68,6 +69,9 @@ impl PausableVm for FakeVm {
     }
 
     fn clear_snapshot_files(&self) {
+        if let Some(hook) = self.on_clear_snapshot.as_ref() {
+            hook();
+        }
         self.note("clear-snapshot".to_owned());
     }
 
@@ -906,10 +910,13 @@ async fn snapshot_request_captures_record_while_paused_and_cleans_up_on_wake() {
         emitted[0]
     );
 
-    // Waking resumes the VM and deletes temporary snapshot checkpoint artifacts
-    // from the source PVC so thin-LVM blocks are reclaimed immediately.
+    // Waking resumes the VM immediately and deletes temporary snapshot
+    // checkpoint artifacts in the background so thin-LVM blocks are reclaimed.
     assert!(suspender.wake().await.unwrap());
     assert!(!suspender.is_paused().await);
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("background snapshot cleanup timed out");
     assert!(
         !engine
             .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
@@ -970,6 +977,9 @@ async fn snapshot_capture_failure_leaves_vm_paused_and_emits_failure_record() {
     // Waking after a failed/timed-out capture retries `clear-snapshot` after
     // `resume` so any late Cloud Hypervisor staging writes are reclaimed.
     assert!(suspender.wake().await.unwrap());
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("background snapshot cleanup timed out");
     assert_eq!(
         vm.calls(),
         [
@@ -1015,4 +1025,185 @@ async fn snapshot_request_is_refused_when_hibernate_is_armed_or_digest_missing()
         b"no\n"
     );
     assert!(!suspender.is_paused().await);
+}
+
+#[tokio::test]
+async fn wake_returns_before_slow_snapshot_cleanup_and_next_snapshot_waits_for_cleanup() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let clear_calls = Arc::new(AtomicUsize::new(0));
+
+    let (mut vm, current, records) = parts();
+    vm.on_clear_snapshot = Some(Arc::new({
+        let started = Arc::clone(&started);
+        let release_rx = Arc::clone(&release_rx);
+        let clear_calls = Arc::clone(&clear_calls);
+        move || {
+            if clear_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                started.notify_one();
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        }
+    }));
+
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
+        SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(|_| {}),
+        },
+    ));
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("record.json")
+            .is_file()
+    );
+
+    // `wake()` must return immediately even while background snapshot cleanup
+    // is blocked on a slow disk unlink.
+    let woke = tokio::time::timeout(BOUND, suspender.wake())
+        .await
+        .expect("wake() blocked on slow snapshot cleanup")
+        .unwrap();
+    assert!(woke);
+    assert!(!suspender.is_paused().await);
+    tokio::time::timeout(BOUND, started.notified())
+        .await
+        .expect("background snapshot cleanup did not start");
+    assert_eq!(vm.calls(), ["pause", "snapshot", "resume", "thaw"]);
+
+    // A rapid back-to-back snapshot request accepts promptly and waits for the
+    // prior background cleanup before pausing and capturing new files.
+    let second_snapshot = {
+        let suspender = Arc::clone(&suspender);
+        tokio::spawn(async move { ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        vm.calls(),
+        ["pause", "snapshot", "resume", "thaw"],
+        "second snapshot must wait for in-flight cleanup before pausing"
+    );
+
+    release_tx.send(()).unwrap();
+    let reply = tokio::time::timeout(BOUND, second_snapshot)
+        .await
+        .expect("second snapshot hung after cleanup completed")
+        .unwrap();
+    assert_eq!(reply, b"ok\n");
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("record.json")
+            .is_file(),
+        "second snapshot's record must stay intact after waiting on prior cleanup"
+    );
+    assert_eq!(
+        vm.calls(),
+        [
+            "pause",
+            "snapshot",
+            "resume",
+            "thaw",
+            "clear-snapshot",
+            "pause",
+            "snapshot"
+        ]
+    );
+
+    assert!(suspender.wake().await.unwrap());
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("second background cleanup timed out");
+    assert!(
+        !engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn snapshot_cleanup_panic_preserves_retry_on_next_wake() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (mut vm, current, records) = parts();
+    vm.on_clear_snapshot = Some(Arc::new({
+        let attempts = Arc::clone(&attempts);
+        move || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("simulated cleanup failure");
+            }
+        }
+    }));
+
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender =
+        suspender(&vm, &current, &records).with_snapshot_capture(SnapshotCaptureContext {
+            engine_root: engine,
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(|_| {}),
+        });
+
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(suspender.wake().await.unwrap());
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("panicking cleanup join timed out");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    // Because the first cleanup panicked, a subsequent pause + wake retries
+    // cleanup cleanly without poisoning the suspender state.
+    assert_eq!(ask(&suspender, HOSTED_SUSPEND_REQUEST).await, b"ok\n");
+    assert!(suspender.wake().await.unwrap());
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("retry cleanup timed out");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        vm.calls(),
+        [
+            "pause",
+            "snapshot",
+            "resume",
+            "thaw",
+            "pause",
+            "resume",
+            "thaw",
+            "clear-snapshot"
+        ]
+    );
 }

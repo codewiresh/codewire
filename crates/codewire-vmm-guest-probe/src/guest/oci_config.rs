@@ -8,12 +8,17 @@ pub(super) fn workspace_oci_config(plan: &WorkspacePlan) -> Result<Vec<u8>> {
     workspace_oci_config_with_options(plan, false, false, false, false)
 }
 
-/// Defense-in-depth seccomp policy for `standard` hosted workspace containers
-/// (`docs/dev/SYSTEMD-WORKSPACE.md`, "The container is defense in depth"):
-/// denies `AF_VSOCK` sockets (`socket` and `socketpair`) and 32-bit
+/// Defense-in-depth seccomp policy for non-root `standard` hosted workspace
+/// containers (`docs/dev/SYSTEMD-WORKSPACE.md`, "The container is defense in
+/// depth"): denies `AF_VSOCK` sockets (`socket` and `socketpair`) and 32-bit
 /// `socketcall` on `x86_64` as lightweight accident defense in depth.
-/// `io_uring` stays allowed here because the VM is the boundary and
-/// `docker run --privileged` inside the VM already reaches vsock.
+/// `io_uring` stays allowed here because the VM is the boundary.
+///
+/// Omitted when `allow_root` is true (root/systemd workspaces): Linux
+/// `kernel/ptrace.c` unconditionally refuses `PTRACE_O_SUSPEND_SECCOMP`
+/// whenever the caller has any seccomp filter loaded, which blocks in-VM CRIU
+/// `criu dump`. On those VMs the KVM microVM is the security boundary and
+/// `docker run --privileged` already reaches `AF_VSOCK`.
 fn hosted_seccomp_policy() -> serde_json::Value {
     #[cfg(target_arch = "x86_64")]
     let architectures = ["SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32"];
@@ -93,6 +98,40 @@ fn standard_devices() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
         })
         .collect::<Vec<_>>();
     (devices, allowed_devices)
+}
+
+fn apply_hosted_or_local_options(
+    configuration: &mut serde_json::Value,
+    hosted_active: bool,
+    allow_root: bool,
+) -> Result<()> {
+    if hosted_active {
+        configuration["mounts"]
+            .as_array_mut()
+            .context("workspace mounts")?
+            .extend(super::hosted::container_mounts());
+        // Omit the BPF filter on root/systemd containers so `Seccomp: 0`
+        // allows CRIU's `PTRACE_O_SUSPEND_SECCOMP` (`docs/dev/SYSTEMD-WORKSPACE.md`).
+        if !allow_root {
+            configuration["linux"]["seccomp"] = hosted_seccomp_policy();
+        }
+    } else {
+        // Local VM OIDC sandbox identity (#6755): memory-backed `/codewire/run`
+        // mounted read-only into the workspace container so `cw identity token`
+        // can connect to `/codewire/run/identity.sock` (0600, workload uid) and
+        // read `/codewire/run/identity/<NAME>.jwt` (0600, workload uid) without
+        // the workload being able to tamper with the directory or plant links.
+        configuration["mounts"]
+            .as_array_mut()
+            .context("workspace mounts")?
+            .push(serde_json::json!({
+                "destination": "/codewire/run",
+                "type": "none",
+                "source": LOCAL_IDENTITY_RUN_PATH,
+                "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
+            }));
+    }
+    Ok(())
 }
 
 pub(super) fn workspace_oci_config_with_cw(
@@ -255,28 +294,7 @@ fn workspace_oci_config_with_options(
                 }),
             ]);
     }
-    if hosted_active {
-        configuration["mounts"]
-            .as_array_mut()
-            .context("workspace mounts")?
-            .extend(super::hosted::container_mounts());
-        configuration["linux"]["seccomp"] = hosted_seccomp_policy();
-    } else {
-        // Local VM OIDC sandbox identity (#6755): memory-backed `/codewire/run`
-        // mounted read-only into the workspace container so `cw identity token`
-        // can connect to `/codewire/run/identity.sock` (0600, workload uid) and
-        // read `/codewire/run/identity/<NAME>.jwt` (0600, workload uid) without
-        // the workload being able to tamper with the directory or plant links.
-        configuration["mounts"]
-            .as_array_mut()
-            .context("workspace mounts")?
-            .push(serde_json::json!({
-                "destination": "/codewire/run",
-                "type": "none",
-                "source": LOCAL_IDENTITY_RUN_PATH,
-                "options": ["rbind", "ro", "nosuid", "nodev", "noexec"]
-            }));
-    }
+    apply_hosted_or_local_options(&mut configuration, hosted_active, allow_root)?;
     if systemd_workspace {
         // Pre-mount `/run/lock` as its own bounded tmpfs mountpoint for
         // systemd's API filesystem setup (`docs/dev/SYSTEMD-WORKSPACE.md`).
@@ -303,15 +321,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosted_container_gets_vsock_seccomp_filter_and_allows_io_uring() {
+    fn hosted_container_gets_vsock_seccomp_filter_only_when_root_is_disallowed() {
         let plan = super::super::tests::test_workspace_plan();
-        let hosted: serde_json::Value = serde_json::from_slice(
-            &workspace_oci_config_with_options(&plan, true, true, true, false).unwrap(),
+        let hosted_non_root: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, true, false).unwrap(),
         )
         .unwrap();
-        let syscalls = hosted["linux"]["seccomp"]["syscalls"].as_array().unwrap();
+        let syscalls = hosted_non_root["linux"]["seccomp"]["syscalls"]
+            .as_array()
+            .unwrap();
         assert_eq!(
-            hosted["linux"]["seccomp"]["defaultAction"],
+            hosted_non_root["linux"]["seccomp"]["defaultAction"],
             "SCMP_ACT_ALLOW"
         );
         assert!(syscalls.iter().any(|rule| {
@@ -331,6 +351,19 @@ mod tests {
                         .is_some_and(|names| names.contains(&serde_json::json!(name)))
                 }),
                 "{name} must not be denied in the workspace container seccomp policy"
+            );
+        }
+        // Hosted root/systemd containers omit seccomp (`Seccomp: 0`) so CRIU
+        // can call `PTRACE_O_SUSPEND_SECCOMP` inside the microVM.
+        for (may_become_root, systemd) in [(true, false), (false, true), (true, true)] {
+            let hosted_root: serde_json::Value = serde_json::from_slice(
+                &workspace_oci_config_with_options(&plan, true, may_become_root, true, systemd)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                hosted_root["linux"].get("seccomp").is_none(),
+                "hosted root/systemd container must omit seccomp (may_become_root={may_become_root}, systemd={systemd})"
             );
         }
         let local: serde_json::Value = serde_json::from_slice(
@@ -358,7 +391,7 @@ mod tests {
                 .contains(&serde_json::json!("container=oci"))
         );
         assert_eq!(config["process"]["noNewPrivileges"], false);
-        assert!(config["linux"].get("seccomp").is_some());
+        assert!(config["linux"].get("seccomp").is_none());
     }
 
     #[test]
@@ -394,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn tmp_mount_bind_mounts_shared_guest_tmpfs_with_nosuid_nodev_and_exec() {
+    fn tmp_mount_bind_mounts_shared_guest_workspace_tmp_with_nosuid_nodev_and_exec() {
         let plan = super::super::tests::test_workspace_plan();
         for (hosted, systemd) in [(true, true), (true, false), (false, true), (false, false)] {
             let config: serde_json::Value = serde_json::from_slice(
@@ -424,6 +457,7 @@ mod tests {
         for (hosted, systemd, may_become_root) in [
             (true, true, true),
             (true, false, true),
+            (true, false, false),
             (false, true, false),
             (false, false, true),
             (false, false, false),
@@ -563,9 +597,11 @@ mod tests {
                     "{always_forbidden} must never be in container bounding set"
                 );
             }
-            if hosted {
-                assert!(config["linux"].get("seccomp").is_some());
-            }
+            assert_eq!(
+                config["linux"].get("seccomp").is_some(),
+                hosted && !allow_root,
+                "seccomp presence mismatch for hosted={hosted} systemd={systemd} may_become_root={may_become_root}"
+            );
         }
     }
 }

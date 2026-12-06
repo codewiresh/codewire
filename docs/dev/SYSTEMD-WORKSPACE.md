@@ -389,16 +389,21 @@ accidents away from guest init's own pieces, on these conditions:
    container's own namespaces; #7119) and has no `CAP_SYS_MODULE`,
    `CAP_SYS_RAWIO` or `CAP_SYS_BOOT`. It has no device beyond the
    workspace's own.
-2. **No vsock from the container.** Its seccomp filter refuses `AF_VSOCK`
+2. **Seccomp on non-root containers; no filter on root/systemd containers.**
+   Hosted `standard` workspace containers where root is disallowed
+   (`!allow_root`) attach a lightweight seccomp filter refusing `AF_VSOCK`
    sockets (`socket` and `socketpair`, plus 32-bit `socketcall` on `x86_64`)
-   as lightweight accident defense in depth, so processes in it cannot open
-   the host's control port or ingress ports directly; sleep control (`7784`)
-   goes through guest init's fixed-request Unix-socket relay
-   (`/run/codewire-hosted/sleep/control.sock`). `io_uring` (`io_uring_setup`,
-   `io_uring_enter`, `io_uring_register`) stays allowed in the workspace
-   container: the VM is the boundary, `docker run --privileged` inside the VM
-   already reaches vsock, and host-side sandboxes continue to refuse
-   `io_uring`. The default `standard` container gets the same filter.
+   as accident defense in depth while keeping `io_uring` (`io_uring_setup`,
+   `io_uring_enter`, `io_uring_register`) allowed; host-side sandboxes
+   continue to refuse `io_uring`. Hosted root and systemd workspace containers
+   (`allow_root`, where `workload_may_become_root || systemd_workspace`) omit
+   the container seccomp filter (`Seccomp: 0`) so in-VM CRIU can call
+   `PTRACE_O_SUSPEND_SECCOMP` during `criu dump` (Linux `kernel/ptrace.c`
+   unconditionally refuses `PTRACE_O_SUSPEND_SECCOMP` whenever the caller has
+   any seccomp filter attached; #7119). On those VMs the KVM microVM is the
+   security boundary, `docker run --privileged` inside the VM already reaches
+   vsock, and sleep control (`7784`) still goes through guest init's
+   fixed-request Unix-socket relay (`/run/codewire-hosted/sleep/control.sock`).
 3. **What the held listener protects.** The listener and the daemon's
    non-dumpable state protect it from unprivileged processes only, not from
    root in the container. The listener still means no other process binds
