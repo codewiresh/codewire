@@ -955,6 +955,27 @@ impl SandboxClient {
         Ok(live.pop())
     }
 
+    /// Mirrors `GetSandboxClaimReadyStatus`: `(exists, ready, reason)`.
+    ///
+    /// Falls back to the unique live direct warm-Pod (`cw-dpool-*`) bound to
+    /// `env_id` when no `SandboxClaim` exists (#7142).
+    pub async fn get_sandbox_claim_ready_status(
+        &self,
+        env_id: &str,
+    ) -> anyhow::Result<(bool, bool, String)> {
+        if let Some(claim) = self.get_sandbox_claim(env_id).await? {
+            let (ready, reason) = claim_ready_status(&claim);
+            return Ok((true, ready, reason));
+        }
+        match self.find_direct_warm_pod(env_id, None).await? {
+            None => Ok((false, false, String::new())),
+            Some(pod) => {
+                let (ready, reason) = direct_warm_pod_ready_status(&pod);
+                Ok((true, ready, reason))
+            }
+        }
+    }
+
     async fn probe_direct_warm_pod(
         &self,
         env_id: &str,
@@ -963,15 +984,11 @@ impl SandboxClient {
         let Some(pod) = self.find_direct_warm_pod(env_id, hinted).await? else {
             return Ok(None);
         };
-        let ready = crate::sandbox::direct_pool::attest::pod_is_ready(&pod);
+        let (ready, claim_reason) = direct_warm_pod_ready_status(&pod);
         let mut result = ProbeResult {
             claim_exists: true,
             claim_ready: ready,
-            claim_reason: if ready {
-                String::new()
-            } else {
-                "DirectPodNotReady".to_owned()
-            },
+            claim_reason,
             replicas: 1,
             launch_type: crate::sandbox::warm_pool::LAUNCH_TYPE_WARM.to_owned(),
             pod_exists: true,
@@ -1146,6 +1163,36 @@ pub(super) fn workspace_pvc_identity(
             .and_then(|status| status.phase.as_deref())
             == Some("Bound"),
     })
+}
+
+fn direct_warm_pod_ready_status(pod: &Pod) -> (bool, String) {
+    if crate::sandbox::direct_pool::attest::pod_is_ready(pod) {
+        return (true, String::new());
+    }
+    let status = pod.status.as_ref();
+    let condition_reason = status
+        .and_then(|s| s.conditions.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .and_then(|c| c.reason.as_deref())
+        .filter(|r| !r.is_empty());
+    if let Some(reason) = condition_reason {
+        return (false, reason.to_owned());
+    }
+    if let Some(reason) = status
+        .and_then(|s| s.reason.as_deref())
+        .filter(|r| !r.is_empty())
+    {
+        return (false, reason.to_owned());
+    }
+    if let Some(phase) = status
+        .and_then(|s| s.phase.as_deref())
+        .filter(|p| !p.is_empty() && *p != "Running")
+    {
+        return (false, phase.to_owned());
+    }
+    (false, "DirectPodNotReady".to_owned())
 }
 
 fn is_valid_direct_warm_pod_for_env(pod: &Pod, namespace: &str, env_id: &str) -> bool {

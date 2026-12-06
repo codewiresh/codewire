@@ -1638,6 +1638,10 @@ impl RuntimeAccess for KubernetesDriver {
 mod measurement_tests;
 
 #[cfg(test)]
+#[path = "kubernetes/claim_readiness_tests.rs"]
+mod claim_readiness_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
@@ -2024,7 +2028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_missing_claim_is_absent_after_one_read_of_the_placement() {
+    async fn a_missing_claim_is_absent_after_reading_the_placement() {
         let (driver, requests) = driver_over_empty_cluster();
 
         let readiness = driver
@@ -2034,10 +2038,15 @@ mod tests {
 
         assert_eq!(readiness, ClaimReadiness::Absent);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(
             requests[0].starts_with("GET ")
                 && requests[0].ends_with("/namespaces/dev-sandboxes/sandboxclaims/sandbox-env-1"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].starts_with("GET ")
+                && requests[1].ends_with("/namespaces/dev-sandboxes/pods"),
             "{requests:?}"
         );
     }

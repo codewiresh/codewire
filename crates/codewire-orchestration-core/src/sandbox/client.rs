@@ -4212,20 +4212,6 @@ impl SandboxClient {
         }
     }
 
-    /// Mirrors `GetSandboxClaimReadyStatus`: (exists, ready, reason).
-    pub async fn get_sandbox_claim_ready_status(
-        &self,
-        env_id: &str,
-    ) -> anyhow::Result<(bool, bool, String)> {
-        match self.get_sandbox_claim(env_id).await? {
-            None => Ok((false, false, String::new())),
-            Some(claim) => {
-                let (ready, reason) = claim_ready_status(&claim);
-                Ok((true, ready, reason))
-            }
-        }
-    }
-
     /// The creation of the PersistentVolume bound to the workspace PVC
     /// `pvc_name`, for start timing: one PVC read and one PersistentVolume
     /// list narrowed to the bound volume's name (orchestration may list, not

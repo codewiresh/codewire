@@ -986,6 +986,77 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn require_sandbox_claim_ready_accepts_direct_warm_pod_when_claim_is_absent() {
+        use axum::Router;
+        use serde_json::json;
+
+        let pod_list = json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {},
+            "items": [{
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b",
+                    "namespace": "dev-sandboxes",
+                    "uid": "pod-uid-direct-1",
+                    "labels": {
+                        (crate::sandbox::DIRECT_WARM_POOL_LABEL): "cw-pool-2000m-8192mi-120gi-44f0fd83",
+                        (crate::sandbox::LABEL_ENV_ID): "env-1",
+                        (crate::sandbox::LABEL_TYPE): "workspace"
+                    }
+                },
+                "spec": {
+                    "serviceAccountName": codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT,
+                    "containers": []
+                },
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.92.4.187",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            }]
+        });
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let pod_list = pod_list.clone();
+            async move {
+                if request.uri().path().ends_with("/pods") {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(pod_list.to_string()))
+                        .unwrap()
+                } else {
+                    let not_found = json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "reason": "NotFound",
+                        "code": 404
+                    });
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "application/json")
+                        .body(Body::from(not_found.to_string()))
+                        .unwrap()
+                }
+            }
+        });
+        let runtime = crate::runtime::kubernetes::KubernetesDriver::shared(
+            kube::Client::new(service, "the-default-namespace"),
+            Default::default(),
+        );
+        let result = require_sandbox_claim_ready(
+            runtime.as_ref(),
+            &Placement::new("dev-sandboxes"),
+            "env-1",
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+    }
+
     #[test]
     fn issue_and_redeem_ticket_round_trips() {
         let ticket = issue_ticket(
