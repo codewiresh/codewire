@@ -2910,4 +2910,5 @@ mod store_refusal;
 
 mod abandoned_ssh_enrollment;
 
+mod bound_credentials;
 mod live_profile_edit;

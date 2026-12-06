@@ -22,7 +22,7 @@ use crate::{LocalCredentialError, ensure_private_root, validate_private_parent};
 // provider-catalog changes that leave the wire layout intact, with its
 // AUTHORITY_PROTOCOL_CHANGES row. An older authority in the range keeps
 // serving until a boot command finds no local VM running and replaces it.
-pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 40;
+pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 41;
 /// The oldest authority protocol this cw works with (v0.3.388's). A running
 /// authority in [minimum, current] keeps serving after a cw update.
 pub(crate) const MINIMUM_AUTHORITY_PROTOCOL_VERSION: u32 = 15;
@@ -131,6 +131,10 @@ const AUTHORITY_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         40,
         "secret project environments (store schema 9): environment CRUD, environment-scoped workload secrets, and optional project_environment_id on projections and platform bindings (#6314)",
     ),
+    (
+        41,
+        "host-bound generic bearer and HTTP Basic credentials (store schema 10): AddBoundCredential, bound_binding on Credential, and bound/<id> entries in access profiles (#5043)",
+    ),
 ];
 const _: () = assert!(MINIMUM_AUTHORITY_PROTOCOL_VERSION <= AUTHORITY_PROTOCOL_VERSION);
 
@@ -213,10 +217,15 @@ pub enum AuthorityFeature {
     /// An older authority lacks these RPCs and drops `project_environment_id`
     /// on bindings.
     SecretProjectEnvironments,
+    /// Host-bound generic bearer and HTTP Basic credentials (#5043):
+    /// `AddBoundCredential`, `bound_binding` on `Credential`, and `bound/<id>`
+    /// entries in local access profiles. An older authority lacks this RPC
+    /// and rejects `bound/<id>` profile slots.
+    BoundCredentials,
 }
 
 impl AuthorityFeature {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::PlatformGithub,
         Self::ClaudeSignIn,
         Self::DefaultProfile,
@@ -236,6 +245,7 @@ impl AuthorityFeature {
         Self::BootBoundSecrets,
         Self::PlatformBootBoundSecrets,
         Self::SecretProjectEnvironments,
+        Self::BoundCredentials,
     ];
 
     /// The protocol that introduced it.
@@ -260,6 +270,7 @@ impl AuthorityFeature {
             Self::BootBoundSecrets => 38,
             Self::PlatformBootBoundSecrets => 39,
             Self::SecretProjectEnvironments => 40,
+            Self::BoundCredentials => 41,
         }
     }
 

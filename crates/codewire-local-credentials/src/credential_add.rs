@@ -26,6 +26,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         input: NewCredential,
         material: ProtectedValue,
         ssh_public_key: Option<SshPublicKeyMetadata>,
+        bound_binding: Option<codewire_access::StoredBoundCredentialBinding>,
         publication_check: impl Fn() -> Result<(), LocalCredentialError>,
     ) -> Result<CredentialRecord, LocalCredentialError> {
         let provider =
@@ -58,7 +59,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             account_hint: input.account_hint,
             ssh_public_key,
             registry_binding: None,
-            bound_binding: None,
+            bound_binding,
             status: CredentialStatus::Active,
             expires_at_unix: input.expires_at_unix,
             revocation_generation: 1,
@@ -131,14 +132,16 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             });
         }
         let now = i64::try_from(unix_millis()?).map_err(|_| LocalCredentialError::InvalidTime)?;
+        let bound_binding_json =
+            crate::bound_credential::serialize_bound_binding(metadata.bound_binding.as_ref())?;
         let inserted = connection.execute(
             "INSERT INTO credentials(
                id, provider, authentication_kind, display_name, account_hint,
-               ssh_public_key_openssh, ssh_public_key_fingerprint,
+               ssh_public_key_openssh, ssh_public_key_fingerprint, bound_binding,
                status, expires_at_unix, revocation_generation,
                material_generation, protected_entry_id, store_persistence, material_state,
                created_at_unix_ms, updated_at_unix_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?15)",
             params![
                 metadata.id.as_str(),
                 metadata.provider.as_str(),
@@ -153,6 +156,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
                     .ssh_public_key
                     .as_ref()
                     .map(|key| key.fingerprint.as_str()),
+                bound_binding_json,
                 status_to_str(metadata.status),
                 optional_u64_to_i64(metadata.expires_at_unix)?,
                 i64::try_from(metadata.revocation_generation)

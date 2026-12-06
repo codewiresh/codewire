@@ -53,6 +53,16 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         }
         let mut replacement_metadata = current.public.metadata.clone();
         replacement_metadata.account_hint = account_hint;
+        if replacement_metadata.provider.as_str() == "bound" {
+            crate::bound_credential::validate_bound_expiry(expires_at_unix)?;
+            let parsed = replacement_metadata
+                .bound_binding
+                .as_ref()
+                .ok_or(LocalCredentialError::CorruptMetadata)?
+                .parse(&codewire_access::ReservedHosts::default())
+                .map_err(|_| LocalCredentialError::CorruptMetadata)?;
+            parsed.validate_value(material.expose_secret())?;
+        }
         claude_token::set_expiry(&mut replacement_metadata, &material, expires_at_unix)?;
         replacement_metadata.status = CredentialStatus::Active;
         replacement_metadata.validate()?;

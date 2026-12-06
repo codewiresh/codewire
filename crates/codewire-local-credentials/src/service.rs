@@ -40,7 +40,7 @@ use crate::transport::{
     remove_bound_socket,
 };
 use crate::{
-    AccessProfileRecord, AccessProfileRevisionRecord, AuthorityProtectedStore, CredentialRecord,
+    AccessProfileRecord, AccessProfileRevisionRecord, AuthorityProtectedStore,
     EnvironmentAccessBindingRecord, EnvironmentBrokerRuntime, LocalBrokerProcessConfig,
     LocalBrokerProcessSpawner, LocalCredentialAuthority, LocalCredentialError, NewCredential,
     RepositoryCredentialLeaseRequest,
@@ -63,10 +63,12 @@ const BROKER_RESTART_MAX_DELAY: std::time::Duration = std::time::Duration::from_
 const BROKER_STABLE_RUNTIME: std::time::Duration = std::time::Duration::from_secs(30);
 const REPOSITORY_STREAM_CHUNK_BYTES: usize = 48 * 1024;
 
+mod bound_credential;
 mod broker_child;
 mod broker_selection;
 use broker_selection::SelectionChange;
 mod credential_lifecycle;
+pub(crate) use credential_lifecycle::credential_to_proto;
 mod renewal;
 use renewal::BrokerRenewal;
 mod grants;
@@ -1199,6 +1201,13 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         Ok(Response::new(credential_to_proto(record)))
     }
 
+    async fn add_bound_credential(
+        &self,
+        request: Request<v1::AddBoundCredentialRequest>,
+    ) -> Result<Response<v1::Credential>, Status> {
+        bound_credential::add_bound_credential(&self.authority, request.into_inner()).await
+    }
+
     async fn list_credentials(
         &self,
         _request: Request<v1::ListCredentialsRequest>,
@@ -1576,9 +1585,11 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
     ) -> Result<Response<v1::AccessProfileRevision>, Status> {
         let request = request.into_inner();
         let name = AccessProfileName::parse(request.name).map_err(status_for_access_error)?;
-        let entries = profile_entries(request.entries)?;
+        let (entries, bound_entries) = profile_entries(request.entries)?;
         let authority = Arc::clone(&self.authority);
-        let profile = run_blocking(move || authority.create_profile(name, entries)).await?;
+        let profile =
+            run_blocking(move || authority.create_profile_with_bound(name, entries, bound_entries))
+                .await?;
         Ok(Response::new(profile_record_to_proto(profile)))
     }
 
@@ -1588,10 +1599,15 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
     ) -> Result<Response<v1::AccessProfileRevision>, Status> {
         let request = request.into_inner();
         let id = profile_id(request.profile_id)?;
-        let entries = profile_entries(request.entries)?;
+        let (entries, bound_entries) = profile_entries(request.entries)?;
         let authority = Arc::clone(&self.authority);
         let updated = run_blocking(move || {
-            authority.update_profile_with_bindings(&id, request.expected_revision, entries)
+            authority.update_profile_with_bindings(
+                &id,
+                request.expected_revision,
+                entries,
+                bound_entries,
+            )
         })
         .await?;
         let running = self
@@ -2161,27 +2177,6 @@ pub(crate) fn persistence_to_proto(
         ProtectedStorePersistence::ProcessLifetime => {
             v1::ProtectedStorePersistence::ProcessLifetime
         }
-    }
-}
-
-pub(crate) fn credential_to_proto(record: CredentialRecord) -> v1::Credential {
-    v1::Credential {
-        id: record.metadata.id.to_string(),
-        provider: record.metadata.provider.to_string(),
-        authentication_kind: auth_kind_to_proto(record.metadata.authentication_kind) as i32,
-        display_name: record.metadata.display_name,
-        account_hint: record.metadata.account_hint,
-        status: status_to_proto(record.metadata.status) as i32,
-        expires_at_unix: record.metadata.expires_at_unix,
-        revocation_generation: record.metadata.revocation_generation,
-        protected_store_persistence: persistence_to_proto(record.persistence) as i32,
-        protected_store_cleanup_pending: record.protected_store_cleanup_pending,
-        created_at_unix_ms: record.created_at_unix_ms,
-        updated_at_unix_ms: record.updated_at_unix_ms,
-        ssh_public_key: record.metadata.ssh_public_key.map(|key| v1::SshPublicKey {
-            openssh: key.openssh,
-            fingerprint: key.fingerprint,
-        }),
     }
 }
 

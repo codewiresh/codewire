@@ -2,7 +2,7 @@
 //! running and stopped local VMs each edit reached (#6339).
 
 use anyhow::Context as _;
-use codewire_access::AccessProfileName;
+use codewire_access::{AccessProfileName, BoundCredentialSlot};
 use codewire_local_credentials::{AccessProfileRecord, LocalCredentialClient};
 
 use super::names::resolve_credential;
@@ -11,47 +11,75 @@ use super::{
     optional_profile_by_name, output, parse_profile_selector, profile_set_credential,
     profile_slot_for, profile_unset_slot, resolve_profile, slot_provider,
 };
+use crate::commands::credential_input::{is_bound_slot, is_registry_slot, profile_bound_slot_for};
 
 pub(super) async fn set_profile_entry(
     client: &mut LocalCredentialClient,
     args: CredentialProfileSetArgs,
 ) -> anyhow::Result<()> {
     let selector = profile_set_credential(&args)?;
-    let slot = args.slot.as_deref().context("a provider is required")?;
+    let slot_arg = args.slot.as_deref().context("a provider is required")?;
     anyhow::ensure!(
-        !crate::commands::credential_input::is_registry_slot(slot),
+        !is_registry_slot(slot_arg),
         "container registry credentials attach to cloud profiles; run `cw credentials --cloud --profile {} set registry NAME`",
         args.profile
     );
-    anyhow::ensure!(
-        !crate::commands::credential_input::is_bound_slot(slot),
-        "host-bound credentials attach to cloud profiles; run `cw credentials --cloud --profile {} set bound NAME`",
-        args.profile
-    );
-    let credential = resolve_credential(client, selector, slot_provider(slot)).await?;
-    let slot = profile_slot_for(
-        &credential.metadata.display_name,
-        slot,
-        &credential.metadata.provider,
-        credential.metadata.authentication_kind,
-    )?;
+    let credential = resolve_credential(client, selector, slot_provider(slot_arg)).await?;
+    let bound_slot = if is_bound_slot(slot_arg) {
+        let slot = profile_bound_slot_for(
+            &credential.metadata.display_name,
+            &credential.metadata.provider,
+            credential.metadata.authentication_kind,
+            credential.metadata.id.as_str(),
+        )?;
+        Some(BoundCredentialSlot::parse(&slot).context("invalid host-bound profile slot")?)
+    } else {
+        None
+    };
+    let fixed_slot = if bound_slot.is_none() {
+        Some(profile_slot_for(
+            &credential.metadata.display_name,
+            slot_arg,
+            &credential.metadata.provider,
+            credential.metadata.authentication_kind,
+        )?)
+    } else {
+        None
+    };
     let (existing, name) = local_profile_for_set(client, &args.profile).await?;
     let mut entries = existing
         .as_ref()
         .map(|record| record.profile.entries.clone())
         .unwrap_or_default();
-    entries.insert(slot, credential.metadata.id);
+    let mut bound_entries = existing
+        .as_ref()
+        .map(|record| record.profile.bound_entries.clone())
+        .unwrap_or_default();
+    if let Some(slot) = bound_slot {
+        bound_entries.insert(slot, credential.metadata.id);
+    } else if let Some(slot) = fixed_slot {
+        entries.insert(slot, credential.metadata.id);
+    }
     // Creation publishes the first complete selection atomically. An existing
     // profile gets exactly one immutable CAS update, with no conflict retry.
     let created = existing.is_none();
     let (updated, reach) = match existing {
         Some(profile) => client
-            .update_profile_with_reach(&profile.profile.id, profile.profile.revision, &entries)
+            .update_profile_with_bound_and_reach(
+                &profile.profile.id,
+                profile.profile.revision,
+                &entries,
+                &bound_entries,
+            )
             .await
             .context("update the exact revision of the profile on this computer")?,
         None => (
             client
-                .create_profile(&name.context("new profiles require a name")?, &entries)
+                .create_profile_with_bound(
+                    &name.context("new profiles require a name")?,
+                    &entries,
+                    &bound_entries,
+                )
                 .await
                 .context(
                     "create local profile with its first selection; inspect before retrying an uncertain result",
@@ -128,15 +156,65 @@ pub(super) async fn unset_profile_entry(
     args: CredentialProfileSlotArgs,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !crate::commands::credential_input::is_registry_slot(&args.slot),
+        !is_registry_slot(&args.slot),
         "container registry credentials attach to cloud profiles; run `cw credentials --cloud --profile {} unset registry`",
         args.profile
     );
-    anyhow::ensure!(
-        !crate::commands::credential_input::is_bound_slot(&args.slot),
-        "host-bound credentials attach to cloud profiles; run `cw credentials --cloud --profile {} unset bound`",
-        args.profile
-    );
+    if is_bound_slot(&args.slot) {
+        let profile = resolve_profile(client, &args.profile).await?;
+        let entries = profile.profile.entries.clone();
+        let mut bound_entries = profile.profile.bound_entries.clone();
+        let target_slot = if let Some(selector) = args.credential.as_deref() {
+            let credential = resolve_credential(client, selector, Some("bound")).await?;
+            BoundCredentialSlot::new(credential.metadata.id)
+        } else {
+            let slots: Vec<BoundCredentialSlot> = bound_entries.keys().cloned().collect();
+            match slots.as_slice() {
+                [] => {
+                    anyhow::bail!(output::refusal::slot_not_selected(
+                        "local",
+                        &profile.profile.name.to_string(),
+                        "bound"
+                    ))
+                }
+                [only] => only.clone(),
+                _ => anyhow::bail!(
+                    "profile {:?} holds multiple bound credentials; pass `unset bound NAME` to choose which one to remove",
+                    profile.profile.name.to_string()
+                ),
+            }
+        };
+        if bound_entries.remove(&target_slot).is_none() {
+            anyhow::bail!(output::refusal::slot_not_selected(
+                "local",
+                &profile.profile.name.to_string(),
+                "bound"
+            ));
+        }
+        let (updated, reach) = client
+            .update_profile_with_bound_and_reach(
+                &profile.profile.id,
+                profile.profile.revision,
+                &entries,
+                &bound_entries,
+            )
+            .await
+            .context("update the profile on this computer")?;
+        output::print_done(&output::profile_removed(
+            &updated.profile.name.to_string(),
+            "bound",
+        ));
+        if let Some(line) =
+            reach.and_then(|reach| output::edit_reach(reach.applied, 0, reach.stopped))
+        {
+            println!("{line}");
+        }
+        output::print_next(&output::next_step_after_profile_change(
+            crate::commands::storage_placement::StoragePlacement::Local,
+            Some(&updated.profile.name.to_string()),
+        ));
+        return Ok(());
+    }
     anyhow::ensure!(
         args.credential.is_none(),
         "only `unset registry` and `unset bound` take a credential name"
@@ -144,6 +222,7 @@ pub(super) async fn unset_profile_entry(
     let slot = profile_unset_slot(&args.slot)?;
     let profile = resolve_profile(client, &args.profile).await?;
     let mut entries = profile.profile.entries.clone();
+    let bound_entries = profile.profile.bound_entries.clone();
     if entries.remove(&slot).is_none() {
         anyhow::bail!(output::refusal::slot_not_selected(
             "local",
@@ -152,7 +231,12 @@ pub(super) async fn unset_profile_entry(
         ));
     }
     let (updated, reach) = client
-        .update_profile_with_reach(&profile.profile.id, profile.profile.revision, &entries)
+        .update_profile_with_bound_and_reach(
+            &profile.profile.id,
+            profile.profile.revision,
+            &entries,
+            &bound_entries,
+        )
         .await
         .context("update the profile on this computer")?;
     output::print_done(&output::profile_removed(

@@ -146,7 +146,7 @@ where
     F: Future<Output = BTreeMap<String, String>>,
 {
     let name = &record.metadata.display_name;
-    match holders(client, &record.metadata.id).await {
+    match holders(client, &record.metadata.id, name).await {
         Ok(Holders {
             profile: Some((profile, slot)),
             ..
@@ -180,6 +180,7 @@ struct Holders {
 async fn holders(
     client: &mut LocalCredentialClient,
     id: &CredentialId,
+    name: &str,
 ) -> Result<Holders, tonic::Status> {
     let profiles = client.list_profiles().await?;
     let profile_name = |profile_id: &codewire_access::AccessProfileId| {
@@ -196,6 +197,20 @@ async fn holders(
                 .iter()
                 .find(|(_, selected)| *selected == id)
                 .map(|(slot, _)| (profile.profile.name.to_string(), slot.as_str().to_owned()))
+                .or_else(|| {
+                    profile
+                        .profile
+                        .bound_entries
+                        .values()
+                        .any(|selected| selected == id)
+                        .then(|| {
+                            let slot = format!(
+                                "bound {}",
+                                crate::commands::platform_commands::shell_word(name)
+                            );
+                            (profile.profile.name.to_string(), slot)
+                        })
+                })
         }),
         ..Holders::default()
     };
@@ -206,8 +221,7 @@ async fn holders(
             revision.profile.revision == binding.profile_revision
                 && revision
                     .profile
-                    .entries
-                    .values()
+                    .all_credential_ids()
                     .any(|selected| selected == id)
         });
         if selects {

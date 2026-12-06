@@ -1,6 +1,9 @@
 //! Access profiles through the authority: create, change, read and delete.
 
+use codewire_access::BoundCredentialSlot;
+
 use super::*;
+use crate::AuthorityFeature;
 
 impl LocalCredentialClient {
     pub async fn create_profile(
@@ -8,11 +11,28 @@ impl LocalCredentialClient {
         name: &AccessProfileName,
         entries: &BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, Status> {
+        self.create_profile_with_bound(name, entries, &BTreeMap::new())
+            .await
+    }
+
+    pub async fn create_profile_with_bound(
+        &mut self,
+        name: &AccessProfileName,
+        entries: &BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: &BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfileRecord, Status> {
+        if !bound_entries.is_empty()
+            && !AuthorityFeature::BoundCredentials.served_by(self.info.protocol_version)
+        {
+            return Err(Status::failed_precondition(
+                "the running local credential authority predates host-bound credentials",
+            ));
+        }
         profile_record_from_proto(
             self.inner
                 .create_access_profile(v1::CreateAccessProfileRequest {
                     name: name.to_string(),
-                    entries: profile_entries_to_proto(entries),
+                    entries: profile_entries_to_proto(entries, bound_entries),
                 })
                 .await?
                 .into_inner(),
@@ -26,7 +46,20 @@ impl LocalCredentialClient {
         entries: &BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, Status> {
         Ok(self
-            .update_profile_with_reach(id, expected_revision, entries)
+            .update_profile_with_bound_and_reach(id, expected_revision, entries, &BTreeMap::new())
+            .await?
+            .0)
+    }
+
+    pub async fn update_profile_with_bound(
+        &mut self,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: &BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: &BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfileRecord, Status> {
+        Ok(self
+            .update_profile_with_bound_and_reach(id, expected_revision, entries, bound_entries)
             .await?
             .0)
     }
@@ -37,12 +70,30 @@ impl LocalCredentialClient {
         expected_revision: u64,
         entries: &BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<(AccessProfileRecord, Option<crate::LocalProfileEditReach>), Status> {
+        self.update_profile_with_bound_and_reach(id, expected_revision, entries, &BTreeMap::new())
+            .await
+    }
+
+    pub async fn update_profile_with_bound_and_reach(
+        &mut self,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: &BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: &BTreeMap<BoundCredentialSlot, CredentialId>,
+    ) -> Result<(AccessProfileRecord, Option<crate::LocalProfileEditReach>), Status> {
+        if !bound_entries.is_empty()
+            && !AuthorityFeature::BoundCredentials.served_by(self.info.protocol_version)
+        {
+            return Err(Status::failed_precondition(
+                "the running local credential authority predates host-bound credentials",
+            ));
+        }
         let response = self
             .inner
             .update_access_profile(v1::UpdateAccessProfileRequest {
                 profile_id: id.to_string(),
                 expected_revision,
-                entries: profile_entries_to_proto(entries),
+                entries: profile_entries_to_proto(entries, bound_entries),
             })
             .await?
             .into_inner();
@@ -144,4 +195,62 @@ impl LocalCredentialClient {
             .await?;
         Ok(())
     }
+}
+
+fn profile_entries_to_proto(
+    entries: &BTreeMap<CapabilitySlot, CredentialId>,
+    bound_entries: &BTreeMap<BoundCredentialSlot, CredentialId>,
+) -> Vec<v1::AccessProfileEntry> {
+    entries
+        .iter()
+        .map(|(slot, credential)| v1::AccessProfileEntry {
+            capability_slot: slot.to_string(),
+            credential_id: credential.to_string(),
+        })
+        .chain(
+            bound_entries
+                .iter()
+                .map(|(slot, credential)| v1::AccessProfileEntry {
+                    capability_slot: slot.to_string(),
+                    credential_id: credential.to_string(),
+                }),
+        )
+        .collect()
+}
+
+pub(super) fn profile_from_proto(
+    value: v1::AccessProfileRevision,
+) -> Result<AccessProfile, Status> {
+    let mut entries = BTreeMap::new();
+    let mut bound_entries = BTreeMap::new();
+    for entry in value.entries {
+        let credential = CredentialId::parse(entry.credential_id).map_err(data_loss)?;
+        if let Ok(bound_slot) = BoundCredentialSlot::parse(&entry.capability_slot) {
+            if bound_slot.credential_id() != &credential
+                || bound_entries.insert(bound_slot, credential).is_some()
+            {
+                return Err(Status::data_loss(
+                    "local credential authority returned invalid metadata",
+                ));
+            }
+        } else {
+            let slot = CapabilitySlot::parse(entry.capability_slot).map_err(data_loss)?;
+            if entries.insert(slot, credential).is_some() {
+                return Err(Status::data_loss(
+                    "local credential authority returned invalid metadata",
+                ));
+            }
+        }
+    }
+    let profile = AccessProfile {
+        id: AccessProfileId::parse(value.id).map_err(data_loss)?,
+        placement: Placement::Local,
+        owner: Owner::User(OwnerId::parse(LOCAL_OWNER_ID).map_err(data_loss)?),
+        name: AccessProfileName::parse(value.name).map_err(data_loss)?,
+        revision: value.revision,
+        entries,
+        bound_entries,
+    };
+    profile.validate().map_err(data_loss)?;
+    Ok(profile)
 }

@@ -39,6 +39,24 @@ impl std::fmt::Debug for v1::AddSshCredentialRequest {
     }
 }
 
+impl std::fmt::Debug for v1::AddBoundCredentialRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AddBoundCredentialRequest")
+            .field("name", &self.name)
+            .field("hosts", &self.hosts)
+            .field("presentation", &self.presentation)
+            .field("headers", &self.headers)
+            .field("scheme", &self.scheme)
+            .field("prefix", &self.prefix)
+            .field("username", &self.username)
+            .field("env_var", &self.env_var)
+            .field("token", &"[REDACTED]")
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for v1::RotateCredentialMaterialRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -137,6 +155,12 @@ impl Drop for v1::AddSshCredentialRequest {
         if let Some(passphrase) = &mut self.passphrase {
             passphrase.zeroize();
         }
+    }
+}
+
+impl Drop for v1::AddBoundCredentialRequest {
+    fn drop(&mut self) {
+        self.token.zeroize();
     }
 }
 

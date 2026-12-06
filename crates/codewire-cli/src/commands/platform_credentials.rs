@@ -3,7 +3,7 @@
 mod bound;
 mod registry;
 
-pub(super) use bound::complete_guided_bound;
+pub(super) use bound::{complete_guided_bound, resolve_bound_input};
 pub(super) use registry::complete_guided_registry;
 
 use codewire_client::{self as rpc, CodewireClient};

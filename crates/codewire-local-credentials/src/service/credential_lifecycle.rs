@@ -6,9 +6,37 @@ use std::sync::Arc;
 use codewire_protected_store::ProtectedStore;
 use tonic::{Response, Status};
 
-use super::{AuthorityRpc, credential_id, credential_to_proto, run_blocking};
-use crate::LocalCredentialAuthority;
+use super::{
+    AuthorityRpc, auth_kind_to_proto, credential_id, persistence_to_proto, run_blocking,
+    status_to_proto,
+};
 use crate::control::v1;
+use crate::{CredentialRecord, LocalCredentialAuthority};
+
+pub(crate) fn credential_to_proto(record: CredentialRecord) -> v1::Credential {
+    v1::Credential {
+        id: record.metadata.id.to_string(),
+        provider: record.metadata.provider.to_string(),
+        authentication_kind: auth_kind_to_proto(record.metadata.authentication_kind) as i32,
+        display_name: record.metadata.display_name,
+        account_hint: record.metadata.account_hint,
+        status: status_to_proto(record.metadata.status) as i32,
+        expires_at_unix: record.metadata.expires_at_unix,
+        revocation_generation: record.metadata.revocation_generation,
+        protected_store_persistence: persistence_to_proto(record.persistence) as i32,
+        protected_store_cleanup_pending: record.protected_store_cleanup_pending,
+        created_at_unix_ms: record.created_at_unix_ms,
+        updated_at_unix_ms: record.updated_at_unix_ms,
+        ssh_public_key: record.metadata.ssh_public_key.map(|key| v1::SshPublicKey {
+            openssh: key.openssh,
+            fingerprint: key.fingerprint,
+        }),
+        bound_binding: record
+            .metadata
+            .bound_binding
+            .map(crate::bound_credential::bound_binding_to_proto),
+    }
+}
 
 pub(super) async fn revoke<S: ProtectedStore + 'static>(
     authority: &Arc<LocalCredentialAuthority<S>>,

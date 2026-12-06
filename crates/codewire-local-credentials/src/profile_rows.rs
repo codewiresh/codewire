@@ -1,6 +1,8 @@
 //! Profile rows: one revision written, and a profile or one of its revisions
 //! read with its entries.
 
+use codewire_access::BoundCredentialSlot;
+
 use super::*;
 
 /// Environments reached by one committed local profile edit (#6339).
@@ -17,7 +19,52 @@ pub struct LocalProfileEditReach {
 pub(crate) struct LocalProfileUpdate {
     pub(crate) record: AccessProfileRecord,
     pub(crate) previous_entries: BTreeMap<CapabilitySlot, CredentialId>,
+    pub(crate) previous_bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
     pub(crate) bound_environments: BTreeSet<EnvironmentId>,
+}
+
+pub(crate) fn create_profile_with_bound(
+    connection: &mut Connection,
+    owner_id: &OwnerId,
+    catalog: &ProviderCatalog,
+    name: AccessProfileName,
+    entries: BTreeMap<CapabilitySlot, CredentialId>,
+    bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
+) -> Result<AccessProfileRecord, LocalCredentialError> {
+    let profile = AccessProfile {
+        id: AccessProfileId::parse(Uuid::new_v4().to_string())?,
+        placement: Placement::Local,
+        owner: Owner::User(owner_id.clone()),
+        name,
+        revision: 1,
+        entries,
+        bound_entries,
+    };
+    validate_profile_entries(
+        &profile,
+        &load_ready_credential_metadata(connection)?,
+        catalog,
+    )?;
+    let now = unix_millis()?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    if let Err(error) = transaction.execute(
+        "INSERT INTO profiles(id, owner_id, name, current_revision, created_at_unix_ms, updated_at_unix_ms)
+         VALUES (?1, ?2, ?3, 1, ?4, ?4)",
+        params![
+            profile.id.as_str(),
+            owner_id.as_str(),
+            profile.name.as_str(),
+            i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
+        ],
+    ) {
+        return Err(map_insert_error(error));
+    }
+    insert_profile_revision(&transaction, &profile, now)?;
+    make_first_profile_default(&transaction, owner_id, &profile.id)?;
+    transaction.commit().map_err(database_error)?;
+    load_profile(connection, &profile.id)
 }
 
 pub(crate) fn update_profile_with_bindings(
@@ -26,6 +73,7 @@ pub(crate) fn update_profile_with_bindings(
     id: &AccessProfileId,
     expected_revision: u64,
     entries: BTreeMap<CapabilitySlot, CredentialId>,
+    bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
 ) -> Result<LocalProfileUpdate, LocalCredentialError> {
     let current = load_profile(connection, id)?;
     if current.profile.revision != expected_revision {
@@ -35,9 +83,11 @@ pub(crate) fn update_profile_with_bindings(
         .checked_add(1)
         .ok_or(LocalCredentialError::CorruptMetadata)?;
     let previous_entries = current.profile.entries.clone();
+    let previous_bound_entries = current.profile.bound_entries.clone();
     let profile = AccessProfile {
         revision,
         entries,
+        bound_entries,
         ..current.profile
     };
     validate_profile_entries(
@@ -83,6 +133,7 @@ pub(crate) fn update_profile_with_bindings(
     Ok(LocalProfileUpdate {
         record: load_profile(connection, id)?,
         previous_entries,
+        previous_bound_entries,
         bound_environments,
     })
 }
@@ -132,7 +183,22 @@ pub(crate) fn insert_profile_revision(
                     profile.id.as_str(),
                     i64::try_from(profile.revision)
                         .map_err(|_| LocalCredentialError::CorruptMetadata)?,
-                    slot.as_str(),
+                    slot.to_string(),
+                    credential_id.as_str()
+                ],
+            )
+            .map_err(database_error)?;
+    }
+    for (slot, credential_id) in &profile.bound_entries {
+        transaction
+            .execute(
+                "INSERT INTO profile_entries(profile_id, revision, capability_slot, credential_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    profile.id.as_str(),
+                    i64::try_from(profile.revision)
+                        .map_err(|_| LocalCredentialError::CorruptMetadata)?,
+                    slot.to_string(),
                     credential_id.as_str()
                 ],
             )
@@ -168,7 +234,7 @@ pub(crate) fn load_profile(
         return Err(LocalCredentialError::OwnerMismatch);
     }
     let revision = u64::try_from(raw.2).map_err(|_| LocalCredentialError::CorruptMetadata)?;
-    let entries = load_profile_entries(connection, id, revision)?;
+    let (entries, bound_entries) = load_profile_entries(connection, id, revision)?;
     let profile = AccessProfile {
         id: id.clone(),
         placement: Placement::Local,
@@ -176,7 +242,7 @@ pub(crate) fn load_profile(
         name: AccessProfileName::parse(raw.1).map_err(|_| LocalCredentialError::CorruptMetadata)?,
         revision,
         entries,
-        bound_entries: BTreeMap::new(),
+        bound_entries,
     };
     profile
         .validate()
@@ -257,14 +323,15 @@ pub(crate) fn load_profile_revision(
     if owner.as_str() != LOCAL_OWNER_ID {
         return Err(LocalCredentialError::OwnerMismatch);
     }
+    let (entries, bound_entries) = load_profile_entries(connection, id, revision)?;
     let profile = AccessProfile {
         id: id.clone(),
         placement: Placement::Local,
         owner: Owner::User(owner),
         name: AccessProfileName::parse(raw.1).map_err(|_| LocalCredentialError::CorruptMetadata)?,
         revision,
-        entries: load_profile_entries(connection, id, revision)?,
-        bound_entries: BTreeMap::new(),
+        entries,
+        bound_entries,
     };
     profile
         .validate()
@@ -279,11 +346,16 @@ pub(crate) fn load_profile_revision(
     })
 }
 
+type LoadedProfileEntries = (
+    BTreeMap<CapabilitySlot, CredentialId>,
+    BTreeMap<BoundCredentialSlot, CredentialId>,
+);
+
 fn load_profile_entries(
     connection: &Connection,
     id: &AccessProfileId,
     revision: u64,
-) -> Result<BTreeMap<CapabilitySlot, CredentialId>, LocalCredentialError> {
+) -> Result<LoadedProfileEntries, LocalCredentialError> {
     let mut statement = connection
         .prepare(
             "SELECT capability_slot, credential_id FROM profile_entries
@@ -300,15 +372,24 @@ fn load_profile_entries(
         )
         .map_err(database_error)?;
     let mut entries = BTreeMap::new();
+    let mut bound_entries = BTreeMap::new();
     for row in rows {
         let (slot, credential_id) = row.map_err(database_error)?;
-        let slot =
-            CapabilitySlot::parse(slot).map_err(|_| LocalCredentialError::CorruptMetadata)?;
         let credential_id = CredentialId::parse(credential_id)
             .map_err(|_| LocalCredentialError::CorruptMetadata)?;
-        if entries.insert(slot, credential_id).is_some() {
-            return Err(LocalCredentialError::CorruptMetadata);
+        if let Ok(bound_slot) = BoundCredentialSlot::parse(&slot) {
+            if bound_slot.credential_id() != &credential_id
+                || bound_entries.insert(bound_slot, credential_id).is_some()
+            {
+                return Err(LocalCredentialError::CorruptMetadata);
+            }
+        } else {
+            let slot =
+                CapabilitySlot::parse(slot).map_err(|_| LocalCredentialError::CorruptMetadata)?;
+            if entries.insert(slot, credential_id).is_some() {
+                return Err(LocalCredentialError::CorruptMetadata);
+            }
         }
     }
-    Ok(entries)
+    Ok((entries, bound_entries))
 }

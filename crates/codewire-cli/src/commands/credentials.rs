@@ -20,6 +20,7 @@ use crate::config::OsEnv;
 
 pub(crate) use codewire_credential_broker::GitHubAccountKind;
 
+mod bound;
 pub(in crate::commands) mod confirm;
 mod delete;
 mod github_reach;
@@ -196,7 +197,7 @@ fn authority_feature_needed(
     operation: &CredentialOperation,
 ) -> Option<(codewire_local_credentials::AuthorityFeature, &'static str)> {
     use codewire_local_credentials::AuthorityFeature;
-    match operation {
+    bound::required_feature(operation).or_else(|| match operation {
         CredentialOperation::Profile(CredentialProfileCommand::Default(_)) => Some((
             AuthorityFeature::DefaultProfile,
             "a default credential profile",
@@ -225,7 +226,7 @@ fn authority_feature_needed(
             _ => None,
         },
         _ => None,
-    }
+    })
 }
 
 /// What `profiles default` says once the local default is set: the cloud's
@@ -975,9 +976,7 @@ async fn add_credential(
         );
     }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
-        anyhow::bail!(
-            "host-bound credentials are currently stored in your Codewire account; run `cw credentials --cloud add bound`"
-        );
+        return bound::add_bound(client, &args, execution).await;
     }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
         let name = validate_ssh_import(&args)?;
@@ -1159,6 +1158,7 @@ async fn rotate_credential(
         record.metadata.provider.as_str(),
         record.metadata.authentication_kind,
     )?;
+    bound::validate_rotated_material(&record, &material)?;
     let what = output::kind_label(
         record.metadata.provider.as_str(),
         authentication_kind_label(record.metadata.authentication_kind),

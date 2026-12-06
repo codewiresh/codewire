@@ -41,6 +41,7 @@ fn main() {
 const SKIP_DEBUG: &[&str] = &[
     ".codewire.local.credentials.v1.AddCredentialRequest",
     ".codewire.local.credentials.v1.AddSshCredentialRequest",
+    ".codewire.local.credentials.v1.AddBoundCredentialRequest",
     ".codewire.local.credentials.v1.RotateCredentialMaterialRequest",
     ".codewire.local.credentials.v1.SetUserWorkloadSecretRequest",
     ".codewire.local.credentials.v1.SetProjectWorkloadSecretRequest",

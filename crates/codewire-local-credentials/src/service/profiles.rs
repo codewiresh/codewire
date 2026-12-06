@@ -1,19 +1,41 @@
 //! Access profiles and environment bindings between the authority's records
 //! and the wire.
 
+use codewire_access::BoundCredentialSlot;
+
 use super::*;
 
-/// Parse entries. Every profile includes the store's one GitHub connection, so
-/// a legacy client's `github` entry is accepted and its credential ID discarded.
+pub(super) type ParsedProfileEntries = (
+    BTreeMap<CapabilitySlot, CredentialId>,
+    BTreeMap<BoundCredentialSlot, CredentialId>,
+);
+
+/// Parse entries into fixed capability slots and `bound/<id>` slots. Every
+/// profile includes the store's one GitHub connection, so a legacy client's
+/// `github` entry is accepted and its credential ID discarded.
 pub(super) fn profile_entries(
     entries: Vec<v1::AccessProfileEntry>,
-) -> Result<BTreeMap<CapabilitySlot, CredentialId>, Status> {
+) -> Result<ParsedProfileEntries, Status> {
     let mut parsed = BTreeMap::new();
+    let mut bound_entries = BTreeMap::new();
     let mut github = false;
     for entry in entries {
-        let slot = CapabilitySlot::parse(entry.capability_slot).map_err(status_for_access_error)?;
         let credential =
             CredentialId::parse(entry.credential_id).map_err(status_for_access_error)?;
+        if let Ok(bound_slot) = BoundCredentialSlot::parse(&entry.capability_slot) {
+            if bound_slot.credential_id() != &credential {
+                return Err(Status::invalid_argument(
+                    "bound access profile slot does not match credential ID",
+                ));
+            }
+            if bound_entries.insert(bound_slot, credential).is_some() {
+                return Err(Status::invalid_argument(
+                    "duplicate access profile bound credential slot",
+                ));
+            }
+            continue;
+        }
+        let slot = CapabilitySlot::parse(entry.capability_slot).map_err(status_for_access_error)?;
         if slot == CapabilitySlot::github() {
             if std::mem::replace(&mut github, true) {
                 return Err(Status::invalid_argument(
@@ -28,7 +50,7 @@ pub(super) fn profile_entries(
             ));
         }
     }
-    Ok(parsed)
+    Ok((parsed, bound_entries))
 }
 
 pub(super) fn profile_record_to_proto(record: AccessProfileRecord) -> v1::AccessProfileRevision {
@@ -50,7 +72,12 @@ pub(super) fn finish_profile_update(
         u32::try_from(updated.bound_environments.intersection(running).count()).unwrap_or(u32::MAX);
     let stopped =
         u32::try_from(updated.bound_environments.difference(running).count()).unwrap_or(u32::MAX);
-    let changes = format_slot_changes(&updated.previous_entries, &updated.record.profile.entries);
+    let changes = format_slot_changes(
+        &updated.previous_entries,
+        &updated.record.profile.entries,
+        &updated.previous_bound_entries,
+        &updated.record.profile.bound_entries,
+    );
     log.record(
         "access_profile_updated",
         &[
@@ -73,11 +100,27 @@ pub(super) fn finish_profile_update(
 fn format_slot_changes(
     before: &BTreeMap<CapabilitySlot, CredentialId>,
     after: &BTreeMap<CapabilitySlot, CredentialId>,
+    before_bound: &BTreeMap<BoundCredentialSlot, CredentialId>,
+    after_bound: &BTreeMap<BoundCredentialSlot, CredentialId>,
 ) -> String {
     let mut parts = Vec::new();
     for slot in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
         let old = before.get(slot);
         let new = after.get(slot);
+        if old == new {
+            continue;
+        }
+        let old = old.map_or("none", CredentialId::as_str);
+        let new = new.map_or("none", CredentialId::as_str);
+        parts.push(format!("{slot}:{old}..{new}"));
+    }
+    for slot in before_bound
+        .keys()
+        .chain(after_bound.keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let old = before_bound.get(slot);
+        let new = after_bound.get(slot);
         if old == new {
             continue;
         }
@@ -122,6 +165,12 @@ fn profile_to_proto(
                 capability_slot: slot.to_string(),
                 credential_id: credential.to_string(),
             })
+            .chain(profile.bound_entries.into_iter().map(|(slot, credential)| {
+                v1::AccessProfileEntry {
+                    capability_slot: slot.to_string(),
+                    credential_id: credential.to_string(),
+                }
+            }))
             .collect(),
         profile_created_at_unix_ms,
         revision_created_at_unix_ms,

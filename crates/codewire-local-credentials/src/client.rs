@@ -24,6 +24,7 @@ use workload_secrets::{
     workload_secret_list_from_proto,
 };
 mod audit;
+mod bound_credential;
 mod grants;
 mod metadata;
 mod profiles;
@@ -1370,19 +1371,11 @@ fn profile_selector(id: &AccessProfileId) -> v1::AccessProfileSelector {
     }
 }
 
-fn profile_entries_to_proto(
-    entries: &BTreeMap<CapabilitySlot, CredentialId>,
-) -> Vec<v1::AccessProfileEntry> {
-    entries
-        .iter()
-        .map(|(slot, credential)| v1::AccessProfileEntry {
-            capability_slot: slot.to_string(),
-            credential_id: credential.to_string(),
-        })
-        .collect()
-}
-
 pub(crate) fn credential_from_proto(value: v1::Credential) -> Result<CredentialRecord, Status> {
+    let bound_binding = value
+        .bound_binding
+        .map(crate::bound_credential::bound_binding_from_proto)
+        .transpose()?;
     let metadata = CredentialMetadata {
         id: CredentialId::parse(value.id).map_err(data_loss)?,
         placement: Placement::Local,
@@ -1396,7 +1389,7 @@ pub(crate) fn credential_from_proto(value: v1::Credential) -> Result<CredentialR
             fingerprint: key.fingerprint,
         }),
         registry_binding: None,
-        bound_binding: None,
+        bound_binding,
         status: status_from_proto(value.status)?,
         expires_at_unix: value.expires_at_unix,
         revocation_generation: value.revocation_generation,
@@ -1418,7 +1411,7 @@ fn profile_record_from_proto(
     let updated_at_unix_ms = value.revision_created_at_unix_ms;
     let is_default = value.is_default;
     Ok(AccessProfileRecord {
-        profile: profile_from_proto(value)?,
+        profile: profiles::profile_from_proto(value)?,
         created_at_unix_ms,
         updated_at_unix_ms,
         is_default,
@@ -1432,35 +1425,11 @@ fn profile_revision_from_proto(
     let revision_created_at_unix_ms = value.revision_created_at_unix_ms;
     let is_default = value.is_default;
     Ok(AccessProfileRevisionRecord {
-        profile: profile_from_proto(value)?,
+        profile: profiles::profile_from_proto(value)?,
         profile_created_at_unix_ms,
         revision_created_at_unix_ms,
         is_default,
     })
-}
-
-fn profile_from_proto(value: v1::AccessProfileRevision) -> Result<AccessProfile, Status> {
-    let mut entries = BTreeMap::new();
-    for entry in value.entries {
-        let slot = CapabilitySlot::parse(entry.capability_slot).map_err(data_loss)?;
-        let credential = CredentialId::parse(entry.credential_id).map_err(data_loss)?;
-        if entries.insert(slot, credential).is_some() {
-            return Err(Status::data_loss(
-                "local credential authority returned invalid metadata",
-            ));
-        }
-    }
-    let profile = AccessProfile {
-        id: AccessProfileId::parse(value.id).map_err(data_loss)?,
-        placement: Placement::Local,
-        owner: Owner::User(OwnerId::parse(LOCAL_OWNER_ID).map_err(data_loss)?),
-        name: AccessProfileName::parse(value.name).map_err(data_loss)?,
-        revision: value.revision,
-        entries,
-        bound_entries: BTreeMap::new(),
-    };
-    profile.validate().map_err(data_loss)?;
-    Ok(profile)
 }
 
 fn environment_binding_from_proto(

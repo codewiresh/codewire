@@ -12,6 +12,7 @@ use super::*;
 /// Give a schema 9 store schema 8's `workload_secrets` (no project
 /// environments), keeping every user and project secret row intact.
 pub(super) fn downgrade_to_schema_eight(connection: &Connection) {
+    super::bound_credentials::downgrade_to_schema_nine(connection);
     connection
         .pragma_update(None, "foreign_keys", false)
         .expect("disable foreign keys for fixture downgrade");

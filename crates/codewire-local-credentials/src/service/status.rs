@@ -1,6 +1,6 @@
 //! What the authority answers, as an RPC status, for each of its errors.
 
-use codewire_access::{AccessError, BindingError};
+use codewire_access::{AccessError, BindingError, BoundCredentialBindingError};
 use tonic::Status;
 use tonic::metadata::MetadataValue;
 
@@ -113,6 +113,9 @@ pub(super) fn status_for_error(error: LocalCredentialError) -> Status {
         LocalCredentialError::SshCredentialRequiresEnrollment => Status::failed_precondition(
             "SSH credentials require the dedicated enrollment operation",
         ),
+        LocalCredentialError::BoundCredentialRequiresEnrollment => Status::failed_precondition(
+            "host-bound credentials require the dedicated enrollment operation",
+        ),
         LocalCredentialError::SshEnrollmentClosed => {
             Status::unavailable("local SSH credential enrollment is stopping")
         }
@@ -155,6 +158,13 @@ pub(super) fn status_for_error(error: LocalCredentialError) -> Status {
         // and never refuses `bound_host_reserved`.
         LocalCredentialError::SecretBinding(binding) => match binding {
             BindingError::ProviderHost(_) => StoreRefusal::BoundHostProvider,
+            _ => StoreRefusal::SecretBindingInvalid,
+        }
+        .attach(Status::invalid_argument(binding.to_string())),
+        LocalCredentialError::BoundCredentialBinding(binding) => match &binding {
+            BoundCredentialBindingError::Binding(BindingError::ProviderHost(_)) => {
+                StoreRefusal::BoundHostProvider
+            }
             _ => StoreRefusal::SecretBindingInvalid,
         }
         .attach(Status::invalid_argument(binding.to_string())),

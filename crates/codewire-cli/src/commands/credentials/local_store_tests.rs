@@ -724,3 +724,6 @@ async fn local_profile_edit_reports_stopped_reach_with_owner_wording() {
         Some("1 stopped one gets it when it starts.")
     );
 }
+
+#[path = "bound_tests.rs"]
+mod bound_tests;

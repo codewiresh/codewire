@@ -1,6 +1,8 @@
 //! The local credential authority's failures, none of which carries material.
 
-use codewire_access::{AccessError, BindingError, ProviderId, WithheldReason};
+use codewire_access::{
+    AccessError, BindingError, BoundCredentialBindingError, ProviderId, WithheldReason,
+};
 use codewire_protected_store::ProtectedStoreError;
 use thiserror::Error;
 
@@ -81,6 +83,8 @@ pub enum LocalCredentialError {
     CredentialMaterialMissing,
     #[error("SSH credentials require the dedicated enrollment operation")]
     SshCredentialRequiresEnrollment,
+    #[error("host-bound credentials require the dedicated enrollment operation")]
+    BoundCredentialRequiresEnrollment,
     #[error("local SSH credential enrollment admission is closed")]
     SshEnrollmentClosed,
     #[error("local SSH credential enrollment deadline elapsed")]
@@ -153,6 +157,8 @@ pub enum LocalCredentialError {
     BoundSecretUnrecorded(String),
     #[error(transparent)]
     SecretBinding(#[from] BindingError),
+    #[error(transparent)]
+    BoundCredentialBinding(#[from] BoundCredentialBindingError),
     #[error(transparent)]
     Access(#[from] AccessError),
     #[error(transparent)]

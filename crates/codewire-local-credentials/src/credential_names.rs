@@ -7,8 +7,33 @@ use super::*;
 
 use codewire_access::reserves_provider_prefix;
 
-/// The `credentials` table's columns and constraints, after `CREATE TABLE
-/// name(`. Stores before schema 7 had the name unique across providers.
+/// The `credentials` table's schema 7 columns and constraints, after `CREATE
+/// TABLE name(`. Used by the schema 6 to 7 upgrade before schema 10 adds
+/// `bound_binding`.
+const SCHEMA_SEVEN_CREDENTIALS_TABLE_BODY: &str = "
+               id TEXT PRIMARY KEY NOT NULL,
+               provider TEXT NOT NULL,
+               authentication_kind TEXT NOT NULL,
+               display_name TEXT NOT NULL COLLATE NOCASE,
+               account_hint TEXT NULL,
+               ssh_public_key_openssh TEXT NULL,
+               ssh_public_key_fingerprint TEXT NULL
+                 CHECK((ssh_public_key_openssh IS NULL) = (ssh_public_key_fingerprint IS NULL)),
+               status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'refresh_failed', 'revoked')),
+               expires_at_unix INTEGER NULL CHECK(expires_at_unix IS NULL OR expires_at_unix >= 0),
+               revocation_generation INTEGER NOT NULL CHECK(revocation_generation > 0),
+               material_generation INTEGER NOT NULL CHECK(material_generation > 0),
+               protected_entry_id TEXT NOT NULL UNIQUE,
+               store_persistence TEXT NOT NULL CHECK(store_persistence IN ('operating_system', 'process_lifetime')),
+               material_state TEXT NOT NULL CHECK(material_state IN ('pending_write', 'ready', 'pending_delete')),
+               created_at_unix_ms INTEGER NOT NULL CHECK(created_at_unix_ms >= 0),
+               updated_at_unix_ms INTEGER NOT NULL CHECK(updated_at_unix_ms >= created_at_unix_ms),
+               UNIQUE(provider, display_name COLLATE NOCASE)
+             ) STRICT;";
+
+/// The `credentials` table's current (schema 10) columns and constraints,
+/// after `CREATE TABLE name(`. Stores before schema 7 had the name unique
+/// across providers; schema 10 adds `bound_binding` (#5043).
 pub(crate) const CREDENTIALS_TABLE_BODY: &str = "
                id TEXT PRIMARY KEY NOT NULL,
                provider TEXT NOT NULL,
@@ -18,6 +43,14 @@ pub(crate) const CREDENTIALS_TABLE_BODY: &str = "
                ssh_public_key_openssh TEXT NULL,
                ssh_public_key_fingerprint TEXT NULL
                  CHECK((ssh_public_key_openssh IS NULL) = (ssh_public_key_fingerprint IS NULL)),
+               bound_binding TEXT NULL
+                 CHECK(
+                   (provider = 'bound') = (bound_binding IS NOT NULL)
+                   AND (
+                     bound_binding IS NULL
+                     OR (authentication_kind = 'access_token' AND length(bound_binding) <= 4096)
+                   )
+                 ),
                status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'refresh_failed', 'revoked')),
                expires_at_unix INTEGER NULL CHECK(expires_at_unix IS NULL OR expires_at_unix >= 0),
                revocation_generation INTEGER NOT NULL CHECK(revocation_generation > 0),
@@ -191,7 +224,7 @@ fn rebuild_credentials_table(connection: &Connection) -> Result<(), LocalCredent
     let transaction = crate::immediate(connection)?;
     transaction
         .execute_batch(&format!(
-            "CREATE TABLE credentials_schema_7({CREDENTIALS_TABLE_BODY}
+            "CREATE TABLE credentials_schema_7({SCHEMA_SEVEN_CREDENTIALS_TABLE_BODY}
              INSERT INTO credentials_schema_7({CREDENTIALS_COLUMNS})
                SELECT {CREDENTIALS_COLUMNS} FROM credentials;
              DROP TABLE credentials;

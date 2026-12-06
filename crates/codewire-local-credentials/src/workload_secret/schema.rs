@@ -155,7 +155,11 @@ fn rebuild_workload_secrets_table(connection: &Connection) -> Result<(), LocalCr
         return Err(LocalCredentialError::InvalidDatabase);
     }
     transaction
-        .pragma_update(None, "user_version", crate::DATABASE_SCHEMA_VERSION)
+        .pragma_update(
+            None,
+            "user_version",
+            crate::PROJECT_ENVIRONMENTS_DATABASE_SCHEMA_VERSION,
+        )
         .map_err(database_error)?;
     transaction.commit().map_err(database_error)
 }

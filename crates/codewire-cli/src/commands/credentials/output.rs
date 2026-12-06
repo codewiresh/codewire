@@ -839,7 +839,7 @@ pub(in crate::commands) fn print_cloud_credentials(
 pub(in crate::commands) fn local_uses(profiles: &[AccessProfileRecord]) -> Uses {
     let mut uses = Uses::new();
     for record in profiles {
-        for credential in record.profile.entries.values() {
+        for credential in record.profile.all_credential_ids() {
             uses.entry(credential.to_string())
                 .or_default()
                 .push(record.profile.name.to_string());

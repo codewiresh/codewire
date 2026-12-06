@@ -68,7 +68,7 @@ fn an_add_whose_checks_fail_at_publication_is_not_published() {
     };
 
     let refused = authority
-        .add_credential_inner(codex("work"), material(), None, lapsing)
+        .add_credential_inner(codex("work"), material(), None, None, lapsing)
         .unwrap_err();
 
     assert_eq!(refused, LocalCredentialError::SshEnrollmentClosed);

@@ -17,6 +17,7 @@ mod admission;
 use admission::derive_local_environment_grants;
 mod authority_lock;
 mod boot_secrets;
+mod bound_credential;
 mod broker_channel;
 mod broker_log;
 mod broker_process;
@@ -50,6 +51,10 @@ mod transport;
 mod workload_secret;
 
 use authority_lock::AuthorityLock;
+pub use bound_credential::NewBoundCredential;
+use bound_credential::{
+    has_bound_binding_column, parse_stored_bound_binding, upgrade_bound_credentials_schema,
+};
 use credential_names::{
     CREDENTIALS_TABLE_BODY, credential_names_unique_per_provider, upgrade_credential_names_schema,
 };
@@ -58,7 +63,7 @@ use default_profile::{
 };
 pub use profile_rows::LocalProfileEditReach;
 use profile_rows::{
-    LocalProfileUpdate, insert_profile_revision, load_profile, load_profile_revision,
+    LocalProfileUpdate, create_profile_with_bound, load_profile, load_profile_revision,
     profile_exists, profile_is_default, update_profile_with_bindings,
 };
 use refresh_journal::delete_credential_refresh_journal;
@@ -181,8 +186,10 @@ pub const AUTHORITY_ALLOWED_ENVIRONMENT_VARIABLES: [&str; 2] =
     ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"];
 
 const DATABASE_APPLICATION_ID: i64 = 0x4357_4352; // "CWCR"
+/// Adds host-bound credential metadata (`credentials.bound_binding`, #5043).
+const DATABASE_SCHEMA_VERSION: i64 = 10;
 /// Adds secret project environments and their scoped workload secrets (#6314).
-const DATABASE_SCHEMA_VERSION: i64 = 9;
+const PROJECT_ENVIRONMENTS_DATABASE_SCHEMA_VERSION: i64 = 9;
 /// Adds a workload secret's binding (#4003).
 const SECRET_BINDINGS_DATABASE_SCHEMA_VERSION: i64 = 8;
 /// Makes a credential's name unique per provider.
@@ -809,7 +816,10 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         {
             return Err(LocalCredentialError::SshCredentialRequiresEnrollment);
         }
-        self.add_credential_inner(input, material, None, || Ok(()))
+        if input.provider.as_str() == "bound" {
+            return Err(LocalCredentialError::BoundCredentialRequiresEnrollment);
+        }
+        self.add_credential_inner(input, material, None, None, || Ok(()))
     }
 
     pub(crate) fn add_ssh_credential(
@@ -833,6 +843,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
                 openssh: public_key.openssh().to_string(),
                 fingerprint: public_key.fingerprint().to_string(),
             }),
+            None,
             publication_check,
         )
     }
@@ -1588,41 +1599,24 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         name: AccessProfileName,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, LocalCredentialError> {
+        self.create_profile_with_bound(name, entries, BTreeMap::new())
+    }
+
+    pub fn create_profile_with_bound(
+        &self,
+        name: AccessProfileName,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<codewire_access::BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfileRecord, LocalCredentialError> {
         let mut connection = self.connection()?;
-        let profile = AccessProfile {
-            id: AccessProfileId::parse(Uuid::new_v4().to_string())?,
-            placement: Placement::Local,
-            owner: Owner::User(self.owner_id.clone()),
-            name,
-            revision: 1,
-            entries,
-            bound_entries: BTreeMap::new(),
-        };
-        validate_profile_entries(
-            &profile,
-            &load_ready_credential_metadata(&connection)?,
+        create_profile_with_bound(
+            &mut connection,
+            &self.owner_id,
             &self.catalog,
-        )?;
-        let now = unix_millis()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database_error)?;
-        if let Err(error) = transaction.execute(
-            "INSERT INTO profiles(id, owner_id, name, current_revision, created_at_unix_ms, updated_at_unix_ms)
-             VALUES (?1, ?2, ?3, 1, ?4, ?4)",
-            params![
-                profile.id.as_str(),
-                self.owner_id.as_str(),
-                profile.name.as_str(),
-                i64::try_from(now).map_err(|_| LocalCredentialError::InvalidTime)?
-            ],
-        ) {
-            return Err(map_insert_error(error));
-        }
-        insert_profile_revision(&transaction, &profile, now)?;
-        make_first_profile_default(&transaction, &self.owner_id, &profile.id)?;
-        transaction.commit().map_err(database_error)?;
-        load_profile(&connection, &profile.id)
+            name,
+            entries,
+            bound_entries,
+        )
     }
 
     pub fn update_profile(
@@ -1631,8 +1625,18 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
     ) -> Result<AccessProfileRecord, LocalCredentialError> {
+        self.update_profile_with_bound(id, expected_revision, entries, BTreeMap::new())
+    }
+
+    pub fn update_profile_with_bound(
+        &self,
+        id: &AccessProfileId,
+        expected_revision: u64,
+        entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<codewire_access::BoundCredentialSlot, CredentialId>,
+    ) -> Result<AccessProfileRecord, LocalCredentialError> {
         Ok(self
-            .update_profile_with_bindings(id, expected_revision, entries)?
+            .update_profile_with_bindings(id, expected_revision, entries, bound_entries)?
             .record)
     }
 
@@ -1641,6 +1645,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         id: &AccessProfileId,
         expected_revision: u64,
         entries: BTreeMap<CapabilitySlot, CredentialId>,
+        bound_entries: BTreeMap<codewire_access::BoundCredentialSlot, CredentialId>,
     ) -> Result<LocalProfileUpdate, LocalCredentialError> {
         let mut connection = self.connection()?;
         update_profile_with_bindings(
@@ -1649,6 +1654,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             id,
             expected_revision,
             entries,
+            bound_entries,
         )
     }
 
@@ -2344,6 +2350,7 @@ fn validate_schema(connection: &Connection) -> Result<(), LocalCredentialError> 
     if !credential_names_unique_per_provider(connection)?
         || !has_secret_binding_columns(connection)?
         || !has_project_environments_schema(connection)?
+        || !has_bound_binding_column(connection)?
     {
         return Err(LocalCredentialError::InvalidDatabase);
     }
@@ -2366,6 +2373,7 @@ fn validate_openable_schema(connection: &Connection) -> Result<(), LocalCredenti
                 | DEFAULT_PROFILE_DATABASE_SCHEMA_VERSION
                 | CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION
                 | SECRET_BINDINGS_DATABASE_SCHEMA_VERSION
+                | PROJECT_ENVIRONMENTS_DATABASE_SCHEMA_VERSION
                 | DATABASE_SCHEMA_VERSION
         )
     {
@@ -2410,58 +2418,37 @@ fn upgrade_schema(connection: &Connection) -> Result<(), LocalCredentialError> {
     let schema_version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(database_error)?;
-    if application_id != DATABASE_APPLICATION_ID {
+    if application_id != DATABASE_APPLICATION_ID
+        || !(PREVIOUS_DATABASE_SCHEMA_VERSION..=DATABASE_SCHEMA_VERSION).contains(&schema_version)
+    {
         return Err(LocalCredentialError::UnsupportedSchema);
     }
-    match schema_version {
-        DATABASE_SCHEMA_VERSION => validate_schema(connection),
-        PREVIOUS_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_ssh_schema(connection)?;
-            upgrade_github_singleton_schema(connection)?;
-            upgrade_default_profile_schema(connection)?;
-            upgrade_credential_names_schema(connection)?;
-            upgrade_secret_bindings_schema(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        SSH_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_github_singleton_schema(connection)?;
-            upgrade_default_profile_schema(connection)?;
-            upgrade_credential_names_schema(connection)?;
-            upgrade_secret_bindings_schema(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        GITHUB_SINGLETON_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_default_profile_schema(connection)?;
-            upgrade_credential_names_schema(connection)?;
-            upgrade_secret_bindings_schema(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        DEFAULT_PROFILE_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_credential_names_schema(connection)?;
-            upgrade_secret_bindings_schema(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_secret_bindings_schema(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        SECRET_BINDINGS_DATABASE_SCHEMA_VERSION => {
-            validate_schema_tables(connection)?;
-            upgrade_project_environments_schema(connection)?;
-            validate_schema(connection)
-        }
-        _ => Err(LocalCredentialError::UnsupportedSchema),
+    if schema_version == DATABASE_SCHEMA_VERSION {
+        return validate_schema(connection);
     }
+    validate_schema_tables(connection)?;
+    if schema_version < SSH_DATABASE_SCHEMA_VERSION {
+        upgrade_ssh_schema(connection)?;
+    }
+    if schema_version < GITHUB_SINGLETON_DATABASE_SCHEMA_VERSION {
+        upgrade_github_singleton_schema(connection)?;
+    }
+    if schema_version < DEFAULT_PROFILE_DATABASE_SCHEMA_VERSION {
+        upgrade_default_profile_schema(connection)?;
+    }
+    if schema_version < CREDENTIAL_NAMES_DATABASE_SCHEMA_VERSION {
+        upgrade_credential_names_schema(connection)?;
+    }
+    if schema_version < SECRET_BINDINGS_DATABASE_SCHEMA_VERSION {
+        upgrade_secret_bindings_schema(connection)?;
+    }
+    if schema_version < PROJECT_ENVIRONMENTS_DATABASE_SCHEMA_VERSION {
+        upgrade_project_environments_schema(connection)?;
+    }
+    if schema_version < DATABASE_SCHEMA_VERSION {
+        upgrade_bound_credentials_schema(connection)?;
+    }
+    validate_schema(connection)
 }
 
 /// Version 3 to 4: typed SSH public-key metadata. One atomic step.
@@ -3057,7 +3044,7 @@ fn load_internal_credential(
     let raw = connection
         .query_row(
             "SELECT provider, authentication_kind, display_name, account_hint,
-                    ssh_public_key_openssh, ssh_public_key_fingerprint,
+                    ssh_public_key_openssh, ssh_public_key_fingerprint, bound_binding,
                     status, expires_at_unix, revocation_generation,
                     material_generation, protected_entry_id, store_persistence, material_state,
                     created_at_unix_ms, updated_at_unix_ms,
@@ -3075,23 +3062,24 @@ fn load_internal_credential(
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                     row.get::<_, i64>(9)?,
-                    row.get::<_, String>(10)?,
+                    row.get::<_, i64>(10)?,
                     row.get::<_, String>(11)?,
                     row.get::<_, String>(12)?,
-                    row.get::<_, i64>(13)?,
+                    row.get::<_, String>(13)?,
                     row.get::<_, i64>(14)?,
-                    row.get::<_, bool>(15)?,
+                    row.get::<_, i64>(15)?,
+                    row.get::<_, bool>(16)?,
                 ))
             },
         )
         .optional()
         .map_err(database_error)?
         .ok_or(LocalCredentialError::CredentialNotFound)?;
-    let material_state = MaterialState::parse(&raw.12)?;
+    let material_state = MaterialState::parse(&raw.13)?;
     if required_state.is_some_and(|state| material_state != state) {
         return Err(LocalCredentialError::CredentialUnavailable);
     }
@@ -3112,30 +3100,30 @@ fn load_internal_credential(
             _ => return Err(LocalCredentialError::CorruptMetadata),
         },
         registry_binding: None,
-        bound_binding: None,
-        status: parse_status(&raw.6)?,
-        expires_at_unix: optional_i64_to_u64(raw.7)?,
-        revocation_generation: u64::try_from(raw.8)
+        bound_binding: parse_stored_bound_binding(raw.6)?,
+        status: parse_status(&raw.7)?,
+        expires_at_unix: optional_i64_to_u64(raw.8)?,
+        revocation_generation: u64::try_from(raw.9)
             .map_err(|_| LocalCredentialError::CorruptMetadata)?,
     };
     metadata
         .validate()
         .map_err(|_| LocalCredentialError::CorruptMetadata)?;
     let material_generation =
-        u64::try_from(raw.9).map_err(|_| LocalCredentialError::CorruptMetadata)?;
+        u64::try_from(raw.10).map_err(|_| LocalCredentialError::CorruptMetadata)?;
     let active_entry_id =
-        ProtectedEntryId::parse(raw.10).map_err(|_| LocalCredentialError::CorruptMetadata)?;
+        ProtectedEntryId::parse(raw.11).map_err(|_| LocalCredentialError::CorruptMetadata)?;
     if active_entry_id != protected_entry_id(id, material_generation)? {
         return Err(LocalCredentialError::CorruptMetadata);
     }
     Ok(InternalCredentialRecord {
         public: CredentialRecord {
             metadata,
-            persistence: parse_persistence(&raw.11)?,
-            protected_store_cleanup_pending: raw.15,
-            created_at_unix_ms: u64::try_from(raw.13)
+            persistence: parse_persistence(&raw.12)?,
+            protected_store_cleanup_pending: raw.16,
+            created_at_unix_ms: u64::try_from(raw.14)
                 .map_err(|_| LocalCredentialError::CorruptMetadata)?,
-            updated_at_unix_ms: u64::try_from(raw.14)
+            updated_at_unix_ms: u64::try_from(raw.15)
                 .map_err(|_| LocalCredentialError::CorruptMetadata)?,
         },
         material_generation,
