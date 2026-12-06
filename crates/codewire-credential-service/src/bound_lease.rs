@@ -71,9 +71,9 @@ const DEK_QUERY: &str = "SELECT key_name,key_version,wrapped_dek,format,provider
 
 fn runtime_error(error: PlatformRuntimeError) -> BoundSecretLeaseError {
     match error {
-        PlatformRuntimeError::Denied
-        | PlatformRuntimeError::CreatorDeparted
-        | PlatformRuntimeError::CreatorDisabled => BoundSecretLeaseError::Denied,
+        PlatformRuntimeError::CreatorDeparted => BoundSecretLeaseError::OwnerDeparted,
+        PlatformRuntimeError::CreatorDisabled => BoundSecretLeaseError::OwnerDisabled,
+        PlatformRuntimeError::Denied => BoundSecretLeaseError::Denied,
         PlatformRuntimeError::Unavailable => BoundSecretLeaseError::Unavailable,
     }
 }
@@ -449,6 +449,26 @@ mod tests {
         assert_eq!(
             checked(Some(&elsewhere), &secret(), host).map(drop),
             Err(BoundSecretLeaseError::Denied)
+        );
+    }
+
+    #[test]
+    fn runtime_error_preserves_departed_and_disabled_creator_refusals() {
+        assert_eq!(
+            runtime_error(PlatformRuntimeError::CreatorDeparted),
+            BoundSecretLeaseError::OwnerDeparted
+        );
+        assert_eq!(
+            runtime_error(PlatformRuntimeError::CreatorDisabled),
+            BoundSecretLeaseError::OwnerDisabled
+        );
+        assert_eq!(
+            runtime_error(PlatformRuntimeError::Denied),
+            BoundSecretLeaseError::Denied
+        );
+        assert_eq!(
+            runtime_error(PlatformRuntimeError::Unavailable),
+            BoundSecretLeaseError::Unavailable
         );
     }
 }

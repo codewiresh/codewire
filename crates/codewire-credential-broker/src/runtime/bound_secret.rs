@@ -36,7 +36,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use codewire_access::{
-    BoundSecretRefusal, FirstBindSecret, HostBinding, Presentation, Scheme, SecretKind,
+    BoundSecretRefusal, FirstBindSecret, HostBinding, Presentation, RefusalCode, Scheme, SecretKind,
 };
 use futures::stream;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -265,6 +265,14 @@ impl<'a, P: BrokerLeaseProvider> Audit<'a, P> {
             BoundSecretLeaseError::NotBoundToHost => not_bound(self.record, host),
             BoundSecretLeaseError::BindingChanged => BoundSecretRefusal::BindingChanged { key },
             BoundSecretLeaseError::Deleted => BoundSecretRefusal::Deleted { key },
+            BoundSecretLeaseError::OwnerDeparted => {
+                self.write(presentation, RefusalCode::CredentialOwnerDeparted.as_str());
+                return Err(BrokerRequestError::CreatorDeparted);
+            }
+            BoundSecretLeaseError::OwnerDisabled => {
+                self.write(presentation, RefusalCode::CredentialOwnerDisabled.as_str());
+                return Err(BrokerRequestError::CreatorDisabled);
+            }
             BoundSecretLeaseError::Denied => {
                 self.write(presentation, "denied");
                 return Err(BrokerRequestError::Denied);

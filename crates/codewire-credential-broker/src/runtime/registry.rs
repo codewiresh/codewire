@@ -699,6 +699,24 @@ where
                     "This registry credential was deleted.",
                 ))
             }
+            RegistryCredentialLeaseError::OwnerDeparted => {
+                self.audit_registry(
+                    credential_id,
+                    host,
+                    repository,
+                    RefusalCode::CredentialOwnerDeparted.as_str(),
+                );
+                Err(BrokerRequestError::CreatorDeparted)
+            }
+            RegistryCredentialLeaseError::OwnerDisabled => {
+                self.audit_registry(
+                    credential_id,
+                    host,
+                    repository,
+                    RefusalCode::CredentialOwnerDisabled.as_str(),
+                );
+                Err(BrokerRequestError::CreatorDisabled)
+            }
             RegistryCredentialLeaseError::Denied => {
                 self.audit_registry(credential_id, host, repository, "denied");
                 Err(BrokerRequestError::Denied)

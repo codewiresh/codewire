@@ -59,6 +59,8 @@ fn version(secret: &FirstBindSecret, value_version: u64) -> SecretVersion {
 
 fn lease_error(error: BrokerLeaseError) -> BoundSecretLeaseError {
     match error {
+        BrokerLeaseError::CreatorDeparted => BoundSecretLeaseError::OwnerDeparted,
+        BrokerLeaseError::CreatorDisabled => BoundSecretLeaseError::OwnerDisabled,
         BrokerLeaseError::Unavailable => BoundSecretLeaseError::Unavailable,
         _ => BoundSecretLeaseError::Denied,
     }
@@ -199,5 +201,30 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             material.fill_secret(&version(secret, value_version), &value);
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_error_preserves_departed_and_disabled_creator_refusals() {
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDeparted),
+            BoundSecretLeaseError::OwnerDeparted
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDisabled),
+            BoundSecretLeaseError::OwnerDisabled
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Unavailable),
+            BoundSecretLeaseError::Unavailable
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Denied),
+            BoundSecretLeaseError::Denied
+        );
     }
 }

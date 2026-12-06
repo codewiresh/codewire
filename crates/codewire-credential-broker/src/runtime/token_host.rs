@@ -338,6 +338,8 @@ pub(super) fn managed_failure(
         error,
         BrokerRequestError::ReconnectRequired(_)
             | BrokerRequestError::Denied
+            | BrokerRequestError::CreatorDeparted
+            | BrokerRequestError::CreatorDisabled
             | BrokerRequestError::NotSelected
     );
     if invalid_grant {

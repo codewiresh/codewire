@@ -66,6 +66,8 @@ impl EpochRegistryCredentials {
 
 fn lease_error(error: BrokerLeaseError) -> RegistryCredentialLeaseError {
     match error {
+        BrokerLeaseError::CreatorDeparted => RegistryCredentialLeaseError::OwnerDeparted,
+        BrokerLeaseError::CreatorDisabled => RegistryCredentialLeaseError::OwnerDisabled,
         BrokerLeaseError::Unavailable => RegistryCredentialLeaseError::Unavailable,
         _ => RegistryCredentialLeaseError::Denied,
     }
@@ -312,5 +314,30 @@ fn map_record_error(error: PlatformCredentialError) -> RegistryCredentialLeaseEr
         | PlatformCredentialError::ProviderTimedOut
         | PlatformCredentialError::ClockUnavailable => RegistryCredentialLeaseError::Unavailable,
         _ => RegistryCredentialLeaseError::Denied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_error_preserves_departed_and_disabled_creator_refusals() {
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDeparted),
+            RegistryCredentialLeaseError::OwnerDeparted
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::CreatorDisabled),
+            RegistryCredentialLeaseError::OwnerDisabled
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Unavailable),
+            RegistryCredentialLeaseError::Unavailable
+        );
+        assert_eq!(
+            lease_error(BrokerLeaseError::Denied),
+            RegistryCredentialLeaseError::Denied
+        );
     }
 }

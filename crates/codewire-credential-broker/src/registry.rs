@@ -31,6 +31,10 @@ pub enum RegistryCredentialLeaseError {
     Expired,
     #[error("the registry credential was deleted")]
     Deleted,
+    #[error("the Sandbox's creator is no longer in its organization")]
+    OwnerDeparted,
+    #[error("the Sandbox's creator's account is disabled")]
+    OwnerDisabled,
     #[error("the registry credential lease was denied")]
     Denied,
     #[error("the registry credential authority is unavailable")]

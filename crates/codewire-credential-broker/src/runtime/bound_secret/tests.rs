@@ -1021,3 +1021,42 @@ fn only_a_front_door_request_to_a_plain_name_takes_the_bound_route() {
         );
     }
 }
+
+/// A departed or disabled Sandbox creator refuses host-bound application secret
+/// swaps by name without reading the secret value or contacting upstream.
+#[tokio::test]
+async fn departed_or_disabled_creator_refuses_bound_secret_by_name() {
+    for (error, expected_error, expected_code) in [
+        (
+            BoundSecretLeaseError::OwnerDeparted,
+            BrokerRequestError::CreatorDeparted,
+            "credential_owner_departed",
+        ),
+        (
+            BoundSecretLeaseError::OwnerDisabled,
+            BrokerRequestError::CreatorDisabled,
+            "credential_owner_disabled",
+        ),
+    ] {
+        let leases = Leases::new(
+            vec![fancy()],
+            header_presentation(&["Authorization"], "Bearer"),
+        );
+        *leases.row.lock().unwrap() = Err(error);
+        let run = run_with(
+            leases,
+            Upstream::default(),
+            request(
+                HOST,
+                &[("authorization", format!("Bearer {}", placeholder()))],
+                "",
+                b"",
+            ),
+        )
+        .await;
+        assert_eq!(run.result.as_ref().err(), Some(&expected_error));
+        assert!(run.sent().is_empty());
+        assert_eq!(run.leases.values.load(Ordering::Relaxed), 0);
+        assert_eq!(run.leases.audits.lock().unwrap()[0].4, expected_code);
+    }
+}

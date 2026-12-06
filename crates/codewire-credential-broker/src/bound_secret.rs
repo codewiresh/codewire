@@ -17,8 +17,8 @@ pub struct BoundSecretRow {
     pub value_version: u64,
 }
 
-/// Why a bound secret's lease was refused. The first three are the spec's
-/// named refusals; the rest answer as every lease failure does.
+/// Why a bound secret's lease was refused. The first five are named refusals;
+/// the rest answer as every lease failure does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BoundSecretLeaseError {
     /// The binding no longer names the host, or the record never did.
@@ -29,6 +29,10 @@ pub enum BoundSecretLeaseError {
     BindingChanged,
     #[error("the secret was deleted")]
     Deleted,
+    #[error("the Sandbox's creator is no longer in its organization")]
+    OwnerDeparted,
+    #[error("the Sandbox's creator's account is disabled")]
+    OwnerDisabled,
     #[error("the bound secret's lease was denied")]
     Denied,
     #[error("the bound secret's authority is unavailable")]

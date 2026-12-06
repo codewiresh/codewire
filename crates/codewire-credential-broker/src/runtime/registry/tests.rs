@@ -1251,3 +1251,107 @@ async fn token_endpoint_rejects_non_get_and_offline_token_or_unknown_query_param
     assert_eq!(leases.value_calls.load(Ordering::SeqCst), 1);
     assert_eq!(upstream.call_count(), 1);
 }
+
+/// A departed or disabled Sandbox creator refuses host-bound registry swaps
+/// (token exchange, direct Basic, and held Bearer token reuse) by name, evicts
+/// any held Bearer token, and never contacts upstream.
+#[tokio::test]
+async fn departed_or_disabled_creator_refuses_registry_by_name_and_evicts_tokens() {
+    for (error, expected_error, expected_code) in [
+        (
+            RegistryCredentialLeaseError::OwnerDeparted,
+            BrokerRequestError::CreatorDeparted,
+            "credential_owner_departed",
+        ),
+        (
+            RegistryCredentialLeaseError::OwnerDisabled,
+            BrokerRequestError::CreatorDisabled,
+            "credential_owner_disabled",
+        ),
+    ] {
+        let grant = ghcr_grant();
+        let static_ph = grant.placeholder.as_str().to_owned();
+        let leases = Arc::new(FakeLeases::new(vec![grant]));
+        let upstream = Arc::new(FakeUpstream::new(Box::new(|_| {
+            (
+                StatusCode::OK,
+                HeaderMap::new(),
+                format!(
+                    r#"{{"token":"{}","expires_in":60}}"#,
+                    std::str::from_utf8(REAL_TOKEN).unwrap()
+                )
+                .into_bytes(),
+            )
+        })));
+        let broker = OpenAiBroker::new(leases.clone(), upstream.clone())
+            .unwrap()
+            .with_untouched_forwards_refused();
+        let session = Arc::new(FrontDoorSession::default());
+        let auth = basic_header_str("ci-user", &static_ph);
+
+        // Issue a held bearer token while the creator is still active.
+        let issued = broker
+            .execute_front_door_in(
+                bridge_request(
+                    "ghcr.io",
+                    "GET",
+                    "/token",
+                    "service=ghcr.io&scope=repository:org/repo:pull",
+                    &[("authorization", &auth)],
+                    &[],
+                ),
+                &session,
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&read_body(issued).await).unwrap();
+        let bearer = format!("Bearer {}", parsed["token"].as_str().unwrap());
+        assert_eq!(session.registry_tokens.len(), 1);
+
+        // Creator departs or is disabled: held Bearer token reuse fails by name
+        // and immediately evicts the held token without calling upstream.
+        *leases.active.lock().unwrap() = Err(error);
+        *leases.value.lock().unwrap() = Err(error);
+        let calls_before = upstream.call_count();
+
+        let bearer_err = broker
+            .execute_front_door_in(
+                bridge_request(
+                    "ghcr.io",
+                    "GET",
+                    "/v2/org/repo/manifests/latest",
+                    "",
+                    &[("authorization", &bearer)],
+                    &[],
+                ),
+                &session,
+            )
+            .await
+            .err();
+        assert_eq!(bearer_err, Some(expected_error));
+        assert_eq!(upstream.call_count(), calls_before);
+        assert_eq!(session.registry_tokens.len(), 0);
+
+        // New token-endpoint Basic exchange also fails by name without calling upstream.
+        let exchange_err = broker
+            .execute_front_door_in(
+                bridge_request(
+                    "ghcr.io",
+                    "GET",
+                    "/token",
+                    "service=ghcr.io&scope=repository:org/repo:pull",
+                    &[("authorization", &auth)],
+                    &[],
+                ),
+                &session,
+            )
+            .await
+            .err();
+        assert_eq!(exchange_err, Some(expected_error));
+        assert_eq!(upstream.call_count(), calls_before);
+
+        let audits = leases.audits.lock().unwrap();
+        assert_eq!(audits[audits.len() - 2].4, expected_code);
+        assert_eq!(audits[audits.len() - 1].4, expected_code);
+    }
+}
