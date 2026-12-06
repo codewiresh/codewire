@@ -11,7 +11,7 @@ use super::GITHUB_ALWAYS_INCLUDED;
 use crate::commands::{CredentialProfileSetArgs, trimmed_required};
 
 /// Canonical profile slots, in `set`'s picker order.
-pub(in crate::commands) const PROFILE_SLOTS: [&str; 8] = [
+pub(in crate::commands) const PROFILE_SLOTS: [&str; 9] = [
     "codex",
     "openai",
     "github",
@@ -20,6 +20,7 @@ pub(in crate::commands) const PROFILE_SLOTS: [&str; 8] = [
     "antigravity",
     "ssh",
     "registry",
+    "bound",
 ];
 
 /// CLI input alias for the canonical `anthropic` profile slot (#6820).
@@ -30,11 +31,18 @@ pub(in crate::commands) const SLOT_HELP: &str =
     "Which of the profile's providers (claude is an alias for anthropic)";
 
 /// Error message naming every supported profile slot.
-pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, antigravity, ssh or registry";
+pub(in crate::commands) const UNSUPPORTED_PROFILE_SLOT: &str = "unsupported provider; use codex, openai, github, anthropic (or claude), gemini, antigravity, ssh, registry or bound";
 
 /// The providers whose credentials a profile may hold.
-pub(super) const PROFILE_PROVIDERS: [&str; 6] =
-    ["openai", "anthropic", "github", "google", "ssh", "registry"];
+pub(super) const PROFILE_PROVIDERS: [&str; 7] = [
+    "openai",
+    "anthropic",
+    "github",
+    "google",
+    "ssh",
+    "registry",
+    "bound",
+];
 
 /// Canonical profile slot for user input, accepting `claude` as a
 /// case-insensitive alias for `anthropic` (#6820).
@@ -106,6 +114,11 @@ pub(in crate::commands) fn is_registry_slot(slot: &str) -> bool {
     canonical_profile_slot(slot) == Some("registry")
 }
 
+/// Whether `slot` selects the multi-entry host-bound token binding surface.
+pub(in crate::commands) fn is_bound_slot(slot: &str) -> bool {
+    canonical_profile_slot(slot) == Some("bound")
+}
+
 /// The provider whose credentials a profile slot takes, so `set SLOT NAME`
 /// needs no `PROVIDER/` (#4928): derived from `CREDENTIAL_TYPES` for every
 /// selectable slot (GitHub has no profile slot).
@@ -117,10 +130,39 @@ pub(in crate::commands) fn slot_provider(slot: &str) -> Option<&'static str> {
     if canonical == "registry" {
         return Some("registry");
     }
+    if canonical == "bound" {
+        return Some("bound");
+    }
     codewire_access::CREDENTIAL_TYPES
         .iter()
         .find(|row| row.slots.contains(&canonical))
         .map(|row| row.provider)
+}
+
+/// Validate a credential being attached via `set bound NAME` and return its
+/// bound profile entry slot (`bound/<credential_id>`).
+pub(in crate::commands) fn profile_bound_slot_for(
+    name: &str,
+    provider: &ProviderId,
+    kind: CredentialAuthKind,
+    credential_id: &str,
+) -> anyhow::Result<String> {
+    if provider.as_str() == "bound" && kind == CredentialAuthKind::AccessToken {
+        let bound = codewire_access::BoundCredentialSlot::new(
+            codewire_access::CredentialId::parse(credential_id)
+                .context("invalid host-bound credential id")?,
+        );
+        return Ok(bound.to_string());
+    }
+    let label = crate::commands::credentials::output::authentication_kind_label;
+    let kind_name =
+        crate::commands::credentials::output::kind_label(provider.as_str(), label(kind));
+    anyhow::bail!(crate::commands::credentials::output::refusal::wrong_kind(
+        name,
+        &kind_name,
+        "bound",
+        &["Host-bound token".to_owned()],
+    ))
 }
 
 /// Validate a credential being attached via `set registry NAME` and return its
@@ -288,6 +330,7 @@ mod tests {
                     row.slots.contains(&slot)
                         || (slot == "registry"
                             && row.flow == codewire_access::CredentialFlow::Registry)
+                        || (slot == "bound" && row.flow == codewire_access::CredentialFlow::Bound)
                 })
                 .map(|row| row.provider)
                 .collect();

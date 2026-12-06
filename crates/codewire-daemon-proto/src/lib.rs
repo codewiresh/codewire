@@ -595,6 +595,16 @@ pub const CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER: &str =
     "x-codewire-credential-bridge-registry-credentials-bin";
 /// Maximum decoded byte size of [`CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER`].
 pub const CREDENTIAL_BRIDGE_MAX_REGISTRY_HEADER_BYTES: usize = 16 * 1024;
+/// Response header on the broker's admitted `CredentialBridge` stream of an
+/// intercepted epoch (#5043): prost-encoded `CredentialBridgeOpen` carrying only
+/// `bound_credentials` (hosts, presentation, optional env_var/username/prefix,
+/// and per-environment `cwp1_` placeholder). The relay copies them into
+/// `CredentialBridgeOpen.bound_credentials` for the guest daemon and never logs
+/// or forwards the header itself.
+pub const CREDENTIAL_BRIDGE_BOUND_CREDENTIALS_HEADER: &str =
+    "x-codewire-credential-bridge-bound-credentials-bin";
+/// Maximum decoded byte size of [`CREDENTIAL_BRIDGE_BOUND_CREDENTIALS_HEADER`].
+pub const CREDENTIAL_BRIDGE_MAX_BOUND_HEADER_BYTES: usize = 16 * 1024;
 /// Response header on the broker's admitted `CredentialBridge` stream: the
 /// canonical encoded `ManagedCredentialClients` for this epoch (#6736). The
 /// relay copies it into `CredentialBridgeOpen.managed_credential_clients` so

@@ -47,16 +47,17 @@ pub(super) fn keyring_warning(
 /// Whether the operation stores new credential material.
 #[cfg(target_os = "linux")]
 pub(super) fn writes_material(operation: &CredentialOperation) -> bool {
-    matches!(
-        operation,
-        CredentialOperation::GenerateIntoProfile(..)
-            | CredentialOperation::Credential(
-                CredentialsCommand::Connect(_)
-                    | CredentialsCommand::Add(_)
-                    | CredentialsCommand::Generate(_)
-                    | CredentialsCommand::Rotate(_)
-            )
-    )
+    match operation {
+        CredentialOperation::GenerateIntoProfile(..) => true,
+        CredentialOperation::Credential(command) => matches!(
+            command.as_ref(),
+            CredentialsCommand::Connect(_)
+                | CredentialsCommand::Add(_)
+                | CredentialsCommand::Generate(_)
+                | CredentialsCommand::Rotate(_)
+        ),
+        CredentialOperation::Profile(_) => false,
+    }
 }
 
 /// One stderr line before a scratch root writes to the desktop keyring

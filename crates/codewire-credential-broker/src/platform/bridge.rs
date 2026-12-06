@@ -430,8 +430,8 @@ where
         I: Stream<Item = Result<v1::CredentialBridgeGuestMessage, Status>> + Send + 'static,
         F: Future<Output = Result<(Arc<B>, I), PlatformBridgeAuthenticationError>> + Send,
     {
-        let (stream, expires_at_unix, _, _, _, _) = self.serve(admission, Joinable::No).await?;
-        Ok((stream, expires_at_unix))
+        let served = self.serve(admission, Joinable::No).await?;
+        Ok((served.stream, served.expires_at_unix))
     }
 
     /// [`Self::serve_authenticated`] for a relayed hosted epoch whose
@@ -467,17 +467,17 @@ where
             said.store(intercepted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, projected, _, _) = self
+        let served = self
             .serve(admission, Joinable::Binding(intercepted))
             .await?;
-        let joinable = match (handle, projected) {
+        let joinable = match (served.handle, served.projected) {
             (Some(handle), Some(placeholders)) => Some(JoinableEpoch {
                 handle: handle.header_value(),
                 placeholders,
             }),
             _ => None,
         };
-        Ok((stream, expires_at_unix, joinable))
+        Ok((served.stream, served.expires_at_unix, joinable))
     }
 
     /// [`Self::serve_authenticated`] for an owner's delegation epoch (#4909).
@@ -513,13 +513,16 @@ where
             declared.store(wanted, Ordering::Release);
             Ok((authority, input))
         };
-        let (stream, expires_at_unix, handle, _, _, _) = self
+        let served = self
             .serve(admission, Joinable::Owner(owner, front_door))
             .await?;
         Ok((
-            stream,
-            expires_at_unix,
-            handle.map(|handle| handle.to_vec()).unwrap_or_default(),
+            served.stream,
+            served.expires_at_unix,
+            served
+                .handle
+                .map(|handle| handle.to_vec())
+                .unwrap_or_default(),
         ))
     }
 
@@ -582,21 +585,7 @@ where
         Ok(ReceiverStream::new(receiver))
     }
 
-    async fn serve<B, I, F>(
-        &self,
-        admission: F,
-        joinable: Joinable,
-    ) -> Result<
-        (
-            ReceiverStream<Result<v1::CredentialBridgeHostMessage, Status>>,
-            u64,
-            Option<EpochHandle>,
-            Option<ProjectedPlaceholders>,
-            Option<super::EpochProjectionConfig>,
-            Vec<v1::CredentialBridgeRegistryCredential>,
-        ),
-        Status,
-    >
+    async fn serve<B, I, F>(&self, admission: F, joinable: Joinable) -> Result<ServedEpoch, Status>
     where
         B: PlatformRuntimeAuthority + 'static,
         I: Stream<Item = Result<v1::CredentialBridgeGuestMessage, Status>> + Send + 'static,
@@ -653,6 +642,7 @@ where
             projected,
             projection_config,
             registry_credentials,
+            bound_credentials,
         } = admission?;
         sink.epoch.ensure_live().map_err(bridge_status)?;
         let expires_at_unix = sink.epoch.expires_at_unix;
@@ -684,14 +674,15 @@ where
                     let _ = sink.output.try_send(Err(bridge_status(error)));
                 }
             })?;
-            return Ok((
-                ReceiverStream::new(receiver),
+            return Ok(ServedEpoch {
+                stream: ReceiverStream::new(receiver),
                 expires_at_unix,
-                None,
-                None,
+                handle: None,
+                projected: None,
                 projection_config,
-                Vec::new(),
-            ));
+                registry_credentials: Vec::new(),
+                bound_credentials: Vec::new(),
+            });
         };
         // An intercepted hosted epoch is served only with the placeholders it
         // derived at admission.
@@ -722,14 +713,15 @@ where
                 let _ = sink.output.try_send(Err(bridge_status(error)));
             }
         })?;
-        Ok((
-            ReceiverStream::new(receiver),
+        Ok(ServedEpoch {
+            stream: ReceiverStream::new(receiver),
             expires_at_unix,
-            Some(handle),
+            handle: Some(handle),
             projected,
             projection_config,
             registry_credentials,
-        ))
+            bound_credentials,
+        })
     }
 
     /// Stop admission and signal transport cancellation synchronously. The
@@ -890,7 +882,7 @@ where
             if intercepted && !self.state.hosted_placeholders {
                 self.log_placeholders_off();
             }
-            let (projected, bound, registry) = if intercepted {
+            let (projected, bound, registry, bound_creds) = if intercepted {
                 (
                     Some(
                         provider
@@ -910,12 +902,18 @@ where
                             .await
                             .map_err(lease_status)?,
                     ),
+                    Some(
+                        provider
+                            .admitted_bound_credentials(false)
+                            .await
+                            .map_err(lease_status)?,
+                    ),
                 )
             } else if delegated_front_door {
                 // A local VM's delegation that declared a front door swaps
-                // the bound secrets its boot's sealed record grants (#4003)
-                // and any bound registry credentials selected in its profile
-                // (#5967): the boot's front door relays them here.
+                // the bound secrets its boot's sealed record grants (#4003),
+                // bound registry credentials (#5967), and generic host-bound
+                // credentials (#5043): the boot's front door relays them here.
                 (
                     None,
                     Some(
@@ -930,22 +928,40 @@ where
                             .await
                             .map_err(lease_status)?,
                     ),
+                    Some(
+                        provider
+                            .admitted_bound_credentials(true)
+                            .await
+                            .map_err(lease_status)?,
+                    ),
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             };
-            Ok::<_, Status>((admitted, projected, bound, registry, projection_config))
+            Ok::<_, Status>((
+                admitted,
+                projected,
+                bound,
+                registry,
+                bound_creds,
+                projection_config,
+            ))
         })
         .await
         .map_err(|_| denied())??;
-        let (admitted, projected, bound, registry, projection_config) = admitted;
+        let (admitted, projected, bound, registry, bound_creds, projection_config) = admitted;
         let registry_credentials = registry
             .as_ref()
             .map(super::registry::EpochRegistryCredentials::bridge_entries)
             .unwrap_or_default();
+        let bound_credentials = bound_creds
+            .as_ref()
+            .map(super::bound_credential::EpochBoundCredentials::bridge_entries)
+            .unwrap_or_default();
         let provider = PlatformBrokerLeaseProvider {
             bound,
             registry,
+            bound_creds,
             ..provider
         };
         epoch.ensure_live().map_err(bridge_status)?;
@@ -978,6 +994,7 @@ where
             projected,
             projection_config,
             registry_credentials,
+            bound_credentials,
         })
     }
 }
@@ -1019,6 +1036,19 @@ struct Admission<A, U> {
     /// Host-bound registry credentials projected to the guest's Docker helper
     /// on an intercepted epoch (#5967).
     registry_credentials: Vec<v1::CredentialBridgeRegistryCredential>,
+    /// Generic host-bound credentials projected to guest env vars and per-host
+    /// Git helpers on an intercepted epoch (#5043).
+    bound_credentials: Vec<v1::CredentialBridgeBoundCredential>,
+}
+
+struct ServedEpoch {
+    stream: ReceiverStream<Result<v1::CredentialBridgeHostMessage, Status>>,
+    expires_at_unix: u64,
+    handle: Option<EpochHandle>,
+    projected: Option<ProjectedPlaceholders>,
+    projection_config: Option<super::EpochProjectionConfig>,
+    registry_credentials: Vec<v1::CredentialBridgeRegistryCredential>,
+    bound_credentials: Vec<v1::CredentialBridgeBoundCredential>,
 }
 
 /// What an intercepted epoch's admission gives the relay alone, in its
@@ -1124,11 +1154,21 @@ where
                 )
                 .await
                 .map_err(|_| unavailable())?;
+            let bound_cred_grants = self
+                .state
+                .profiles
+                .evaluate_bound_credential_grants(
+                    &session.context,
+                    &codewire_access::ReservedHosts::default(),
+                )
+                .await
+                .map_err(|_| unavailable())?;
             let hosts = interception_leaf_hosts(
                 &grants,
                 projection_config,
                 &bound,
                 &registry_grants.grants,
+                &bound_cred_grants.grants,
             );
             tracing::Span::current().record("host_count", hosts.len());
             interception
@@ -1154,14 +1194,15 @@ where
         spans::in_span(spans::admit_epoch(), async move {
             let intercepted = Arc::new(AtomicBool::new(false));
             let said = Arc::clone(&intercepted);
-            let (
+            let ServedEpoch {
                 stream,
                 expires_at_unix,
                 handle,
                 projected,
                 projection_config,
                 registry_credentials,
-            ) = self
+                bound_credentials,
+            } = self
                 .serve(
                     async move {
                         let (metadata, _, input) = request.into_parts();
@@ -1214,6 +1255,20 @@ where
                     {
                         response.metadata_mut().insert_bin(
                             codewire_daemon_proto::CREDENTIAL_BRIDGE_REGISTRY_CREDENTIALS_HEADER,
+                            tonic::metadata::MetadataValue::from_bytes(&encoded),
+                        );
+                    }
+                }
+                if !bound_credentials.is_empty() {
+                    let encoded = prost::Message::encode_to_vec(&v1::CredentialBridgeOpen {
+                        bound_credentials,
+                        ..Default::default()
+                    });
+                    if encoded.len()
+                        <= codewire_daemon_proto::CREDENTIAL_BRIDGE_MAX_BOUND_HEADER_BYTES
+                    {
+                        response.metadata_mut().insert_bin(
+                            codewire_daemon_proto::CREDENTIAL_BRIDGE_BOUND_CREDENTIALS_HEADER,
                             tonic::metadata::MetadataValue::from_bytes(&encoded),
                         );
                     }
@@ -1459,6 +1514,7 @@ fn interception_leaf_hosts<'a>(
     projection_config: Option<super::EpochProjectionConfig>,
     bound: &'a [codewire_access::FirstBindSecret],
     registry_grants: &'a [codewire_access::DerivedRegistryGrant],
+    bound_cred_grants: &'a [codewire_access::DerivedBoundCredentialGrant],
 ) -> BTreeSet<&'a str> {
     let claude_sign_in = projection_config.is_some_and(|config| {
         config.managed_credential_clients.anthropic_sign_in()
@@ -1487,6 +1543,11 @@ fn interception_leaf_hosts<'a>(
     }
     for grant in registry_grants {
         for host in grant.binding.all_bound_hosts() {
+            hosts.insert(host.as_str());
+        }
+    }
+    for grant in bound_cred_grants {
+        for host in grant.binding.hosts() {
             hosts.insert(host.as_str());
         }
     }

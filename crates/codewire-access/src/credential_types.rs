@@ -26,6 +26,9 @@ pub enum CredentialFlow {
     /// token endpoint) and password/token pasted at a hidden prompt or read from
     /// stdin (#5967).
     Registry,
+    /// A generic host-bound credential (`header` or `basic`) bound to exact
+    /// HTTPS hosts and pasted at a hidden prompt or read from stdin (#5043).
+    Bound,
 }
 
 /// The `cw credentials` subcommand whose flow runs a type. `add` and
@@ -54,6 +57,10 @@ pub enum AgentHolds {
     /// Docker's `docker-credential-codewire` helper returning a static
     /// placeholder swapped at the front door (#5967).
     DockerHelper,
+    /// A per-environment placeholder in a projected environment variable
+    /// (`header`) or per-host Git credential helper (`basic`), swapped at the
+    /// front door (#5043).
+    HostBound,
 }
 
 /// One credential type.
@@ -83,7 +90,7 @@ pub struct CredentialType {
 }
 
 /// Every type, in picker order.
-pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
+pub const CREDENTIAL_TYPES: [CredentialType; 17] = [
     CredentialType {
         word: "codex",
         label: "Codex",
@@ -233,6 +240,21 @@ pub const CREDENTIAL_TYPES: [CredentialType; 16] = [
         hosts: &[],
         detail: "Docker Hub, GHCR, or a private OCI registry",
         how: "Docker Hub, GHCR, or private registry host, username, and password or token from stdin",
+    },
+    CredentialType {
+        word: "bound",
+        label: "Host-bound token",
+        short: "Host-bound",
+        provider: "bound",
+        form: CredentialAuthKind::AccessToken,
+        slots: &[],
+        verb: CredentialVerb::Add,
+        flow: CredentialFlow::Bound,
+        http: None,
+        agent: AgentHolds::HostBound,
+        hosts: &[],
+        detail: "a vendor API or forge token for exact hosts",
+        how: "Host-bound token: exact hosts, header/scheme or Basic username, and token from stdin",
     },
     CredentialType {
         word: "gmail",

@@ -114,6 +114,7 @@ fn source_profile_admission_rejects_inactive_or_hard_expired_credential_metadata
         account_hint: None,
         ssh_public_key: None,
         registry_binding: None,
+        bound_binding: None,
         status: codewire_access::CredentialStatus::Active,
         expires_at_unix: Some(101),
         revocation_generation: 1,

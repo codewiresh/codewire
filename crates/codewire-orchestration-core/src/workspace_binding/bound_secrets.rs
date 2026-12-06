@@ -130,6 +130,7 @@ pub(crate) fn bound_hosts(
 }
 
 const SELECTED_REGISTRY_CREDENTIAL: &str = "a selected container registry credential";
+const SELECTED_BOUND_CREDENTIAL: &str = "a selected host-bound credential";
 
 /// Merge the hosts of selected container registry credentials into the
 /// environment's first-bind bound-host set, rechecking deployment-reserved
@@ -141,11 +142,50 @@ pub(crate) fn merge_registry_hosts(
     credentials: &[Intercept],
     reserved: &ReservedHosts,
 ) -> Result<(), BoundSecretsRefusal> {
-    for host in registry_hosts {
+    merge_extra_bound_hosts(
+        bound_hosts,
+        registry_hosts,
+        credentials,
+        reserved,
+        "a selected bound secret",
+        SELECTED_REGISTRY_CREDENTIAL,
+    )
+}
+
+/// Merge the deduplicated hosts of selected host-bound credentials into the
+/// environment's first-bind bound-host set, rechecking deployment-reserved
+/// hosts, conflicts with selected provider credentials, host-bound application
+/// secrets, or container registry credentials, and the environment-wide
+/// bound-host limit (#5043).
+pub(crate) fn merge_bound_credential_hosts(
+    bound_hosts: &mut BTreeSet<String>,
+    bound_cred_hosts: &[String],
+    credentials: &[Intercept],
+    reserved: &ReservedHosts,
+) -> Result<(), BoundSecretsRefusal> {
+    merge_extra_bound_hosts(
+        bound_hosts,
+        bound_cred_hosts,
+        credentials,
+        reserved,
+        "a selected bound secret or registry credential",
+        SELECTED_BOUND_CREDENTIAL,
+    )
+}
+
+fn merge_extra_bound_hosts(
+    bound_hosts: &mut BTreeSet<String>,
+    extra_hosts: &[String],
+    credentials: &[Intercept],
+    reserved: &ReservedHosts,
+    existing_label: &str,
+    incoming_label: &str,
+) -> Result<(), BoundSecretsRefusal> {
+    for host in extra_hosts {
         if let Err(BindingError::DeploymentHost(_)) = BoundHost::parse(host, reserved) {
             return Err(BoundSecretsRefusal::HostReserved {
                 host: host.clone(),
-                key: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+                key: incoming_label.to_owned(),
             });
         }
         if credentials
@@ -155,21 +195,21 @@ pub(crate) fn merge_registry_hosts(
             return Err(BoundSecretsRefusal::HostConflict {
                 host: host.clone(),
                 first: SELECTED_CREDENTIAL.to_owned(),
-                second: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+                second: incoming_label.to_owned(),
             });
         }
         if !bound_hosts.insert(host.clone()) {
             return Err(BoundSecretsRefusal::HostConflict {
                 host: host.clone(),
-                first: "a selected bound secret".to_owned(),
-                second: SELECTED_REGISTRY_CREDENTIAL.to_owned(),
+                first: existing_label.to_owned(),
+                second: incoming_label.to_owned(),
             });
         }
     }
     if bound_hosts.len() > MAX_BOUND_HOSTS_PER_ENVIRONMENT {
         return Err(BoundSecretsRefusal::TooManyHosts {
             count: bound_hosts.len(),
-            keys: vec![SELECTED_REGISTRY_CREDENTIAL.to_owned()],
+            keys: vec![incoming_label.to_owned()],
         });
     }
     Ok(())

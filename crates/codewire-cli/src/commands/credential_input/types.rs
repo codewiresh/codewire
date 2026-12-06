@@ -25,15 +25,15 @@ use crate::commands::{CredentialGenerateArgs, CredentialsCommand, OutputFormat};
 /// The type positional's help, the same for both verbs: every picker type's
 /// word, in picker order.
 pub(in crate::commands) const TYPE_HELP: &str =
-    "codex, github, claude-token, anthropic, openai, gemini, antigravity, ssh or registry";
+    "codex, github, claude-token, anthropic, openai, gemini, antigravity, ssh, registry or bound";
 pub(in crate::commands) const KEY_FILE_HELP: &str = "OpenSSH private-key file to import, for ssh";
 pub(in crate::commands) const YES_HELP: &str = "Confirm reconnecting an existing named credential";
 /// `add`'s and `connect`'s one help line: what each of the registry's flows
 /// does, since both verbs run every type's own flow.
-pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str = "Sign in, paste a key or token, add a container registry, or set up an SSH key; asks for anything missing at a terminal";
+pub(in crate::commands) const ADD_AND_CONNECT_ABOUT: &str = "Sign in, paste a key or token, add a container registry or host-bound token, or set up an SSH key; asks for anything missing at a terminal";
 
-/// Registry-specific flags accepted by `add registry` (and rejected for every
-/// other credential type by [`route`]).
+/// Registry- and host-bound-specific flags accepted by `add registry` and
+/// `add bound` (and rejected for every other credential type by [`route`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Args)]
 pub(crate) struct RegistryAddArgs {
     #[arg(
@@ -45,13 +45,13 @@ pub(crate) struct RegistryAddArgs {
     #[arg(
         long = "host",
         value_name = "HOST",
-        help = "Container registry hostname (repeatable), for a custom registry"
+        help = "Exact HTTPS hostname (repeatable), for registry or bound"
     )]
     pub(crate) hosts: Vec<String>,
     #[arg(
         long,
         value_name = "USERNAME",
-        help = "Registry username, for registry"
+        help = "Username, for registry or bound --basic"
     )]
     pub(crate) username: Option<String>,
     #[arg(
@@ -60,6 +60,35 @@ pub(crate) struct RegistryAddArgs {
         help = "Optional HTTPS token endpoint URL (for example https://auth.example.com/token), for a custom registry"
     )]
     pub(crate) token_endpoint: Option<String>,
+    #[arg(
+        long,
+        help = "Present as HTTP Basic (Git over HTTPS) instead of an HTTP header, for bound"
+    )]
+    pub(crate) basic: bool,
+    #[arg(
+        long = "header",
+        value_name = "HEADER",
+        help = "HTTP header name to swap (repeatable, default Authorization), for bound"
+    )]
+    pub(crate) headers: Vec<String>,
+    #[arg(
+        long,
+        value_name = "SCHEME",
+        help = "HTTP header scheme (default Bearer; use none for raw header value), for bound"
+    )]
+    pub(crate) scheme: Option<String>,
+    #[arg(
+        long = "env-var",
+        value_name = "VAR",
+        help = "Environment variable name projected into environments, for bound"
+    )]
+    pub(crate) env_var: Option<String>,
+    #[arg(
+        long,
+        value_name = "PREFIX",
+        help = "Optional short ASCII placeholder prefix (for example vt_), for bound"
+    )]
+    pub(crate) prefix: Option<String>,
 }
 
 impl RegistryAddArgs {
@@ -70,6 +99,24 @@ impl RegistryAddArgs {
             self.username.is_none(),
             "--username doesn't apply to {label}"
         );
+        anyhow::ensure!(
+            self.token_endpoint.is_none(),
+            "--token-endpoint doesn't apply to {label}"
+        );
+        self.ensure_registry_only(label)
+    }
+
+    pub(crate) fn ensure_registry_only(&self, label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.basic, "--basic doesn't apply to {label}");
+        anyhow::ensure!(self.headers.is_empty(), "--header doesn't apply to {label}");
+        anyhow::ensure!(self.scheme.is_none(), "--scheme doesn't apply to {label}");
+        anyhow::ensure!(self.env_var.is_none(), "--env-var doesn't apply to {label}");
+        anyhow::ensure!(self.prefix.is_none(), "--prefix doesn't apply to {label}");
+        Ok(())
+    }
+
+    pub(crate) fn ensure_bound_only(&self, label: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(self.preset.is_none(), "--preset doesn't apply to {label}");
         anyhow::ensure!(
             self.token_endpoint.is_none(),
             "--token-endpoint doesn't apply to {label}"
@@ -242,14 +289,26 @@ pub(in crate::commands) fn route(command: &mut CredentialsCommand) -> anyhow::Re
                 "--key-file doesn't apply to {}",
                 row.label
             );
-            if row.flow != CredentialFlow::Registry {
-                typed.registry.ensure_absent(row.label)?;
-            } else {
-                anyhow::ensure!(
-                    typed.account_hint.is_none(),
-                    "--account-hint doesn't apply to {}",
-                    row.label
-                );
+            match row.flow {
+                CredentialFlow::Registry => {
+                    typed.registry.ensure_registry_only(row.label)?;
+                    anyhow::ensure!(
+                        typed.account_hint.is_none(),
+                        "--account-hint doesn't apply to {}",
+                        row.label
+                    );
+                }
+                CredentialFlow::Bound => {
+                    typed.registry.ensure_bound_only(row.label)?;
+                    anyhow::ensure!(
+                        typed.account_hint.is_none(),
+                        "--account-hint doesn't apply to {}",
+                        row.label
+                    );
+                }
+                _ => {
+                    typed.registry.ensure_absent(row.label)?;
+                }
             }
         }
         *command = CredentialsCommand::Add(CredentialAddArgs {

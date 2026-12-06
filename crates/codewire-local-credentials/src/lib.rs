@@ -3108,6 +3108,7 @@ fn load_internal_credential(
             _ => return Err(LocalCredentialError::CorruptMetadata),
         },
         registry_binding: None,
+        bound_binding: None,
         status: parse_status(&raw.6)?,
         expires_at_unix: optional_i64_to_u64(raw.7)?,
         revocation_generation: u64::try_from(raw.8)

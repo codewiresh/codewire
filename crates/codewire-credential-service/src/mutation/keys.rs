@@ -37,7 +37,7 @@ impl CredentialMutationOwner {
                 material,
                 expires_at_unix,
             } => {
-                if material.expose_secret().len() > 1024
+                if material.expose_secret().len() > 16 * 1024
                     || expires_at_unix.is_some_and(|expiry| expiry > i64::MAX as u64)
                 {
                     return Err(Error::InvalidInput);

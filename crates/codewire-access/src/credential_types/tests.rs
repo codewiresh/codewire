@@ -93,6 +93,7 @@ fn each_row_names_the_family_the_broker_selects() {
         account_hint: None,
         ssh_public_key: None,
         registry_binding: None,
+        bound_binding: None,
         status: CredentialStatus::Active,
         expires_at_unix: None,
         revocation_generation: 1,
@@ -252,6 +253,7 @@ fn each_type_runs_one_subcommands_flow() {
             "gemini",
             "ssh",
             "registry",
+            "bound",
             "linq",
             "blooio",
             "sendblue"

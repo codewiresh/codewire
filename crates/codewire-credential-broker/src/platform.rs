@@ -14,6 +14,7 @@
 //! tracks Start through terminal publication; storage owns the 90-second
 //! abandonment fence. This adapter creates no detached placement work.
 
+mod bound_credential;
 mod bound_secrets;
 pub mod bridge;
 mod decision;
@@ -354,6 +355,15 @@ pub trait PlatformRuntimeAuthority: Send + Sync {
         Ok(codewire_access::AvailableRegistryGrants::default())
     }
 
+    /// Reevaluate an owner's exact explicit profile selection for generic
+    /// host-bound credentials without a hosted environment row (#5043).
+    async fn owner_local_bound_grants(
+        &self,
+        _expected: &PlatformRuntimeSession,
+    ) -> Result<codewire_access::AvailableBoundCredentialGrants, PlatformRuntimeError> {
+        Ok(codewire_access::AvailableBoundCredentialGrants::default())
+    }
+
     /// Only recipient ciphertext for the sources already bound by the trusted
     /// authority. An identity-only test adapter remains explicitly deny-only.
     /// `application_key` is the environment's application-secret key, never
@@ -439,6 +449,9 @@ pub struct PlatformBrokerLeaseProvider<A> {
     /// This intercepted epoch's host-bound Docker/OCI registry credential
     /// grants (#5967), read at admission and dropped with the epoch.
     registry: Option<registry::EpochRegistryCredentials>,
+    /// This intercepted epoch's generic host-bound `header` and `basic`
+    /// credential grants (#5043), read at admission and dropped with the epoch.
+    bound_creds: Option<bound_credential::EpochBoundCredentials>,
     #[cfg(all(feature = "ssh-agent", target_os = "linux"))]
     ssh: Option<ssh::Epoch>,
 }
@@ -487,6 +500,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             uses: None,
             bound: None,
             registry: None,
+            bound_creds: None,
             #[cfg(all(feature = "ssh-agent", target_os = "linux"))]
             ssh: None,
         })
@@ -1210,6 +1224,42 @@ impl<A: PlatformRuntimeAuthority + 'static> BrokerLeaseProvider for PlatformBrok
             host = swap.host,
             presentation = swap.presentation,
             repository = swap.repository.unwrap_or(""),
+            outcome = swap.outcome,
+        );
+    }
+
+    fn bound_credentials(
+        &self,
+    ) -> Result<
+        &[crate::bound_credential::EpochBoundCredential],
+        crate::bound_credential::BoundCredentialLeaseError,
+    > {
+        self.bound_creds
+            .as_ref()
+            .map_or(Ok(&[]), |creds| creds.granted())
+    }
+
+    async fn lease_bound_credential_value(
+        &self,
+        credential_id: &CredentialId,
+        host: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, crate::bound_credential::BoundCredentialLeaseError> {
+        self.bound_credential_value(credential_id, host).await
+    }
+
+    fn audit_bound_credential(&self, swap: crate::bound_credential::BoundCredentialSwap<'_>) {
+        if let Some(uses) = &self.uses
+            && swap.outcome == "swapped"
+        {
+            crate::credential_uses::swapped(uses, swap.credential_id, "bound");
+        }
+        tracing::info!(
+            event = "bound_credential_swap",
+            environment_id = self.session.context.environment_id.as_str(),
+            user_id = self.session.context.user_id.as_str(),
+            credential_id = swap.credential_id,
+            host = swap.host,
+            presentation = swap.presentation,
             outcome = swap.outcome,
         );
     }

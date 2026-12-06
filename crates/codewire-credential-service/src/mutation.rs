@@ -8,6 +8,7 @@
 
 mod antigravity;
 mod assistant_channels;
+mod bound;
 mod claude;
 mod enrollment;
 mod github;

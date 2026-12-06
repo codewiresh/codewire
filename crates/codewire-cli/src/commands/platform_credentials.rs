@@ -1,7 +1,9 @@
 //! Personal platform credential commands: write-only keys and managed OAuth.
 
+mod bound;
 mod registry;
 
+pub(super) use bound::complete_guided_bound;
 pub(super) use registry::complete_guided_registry;
 
 use codewire_client::{self as rpc, CodewireClient};
@@ -129,6 +131,9 @@ async fn handle_with_receipt(
             }
             if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Registry) {
                 return registry::add_registry(client, &args, execution).await;
+            }
+            if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
+                return bound::add_bound(client, &args, execution).await;
             }
             if args.provider.as_deref() == Some(CLAUDE_SUBSCRIPTION) {
                 return super::credential_input::connect::connect(
@@ -290,9 +295,12 @@ fn rotation_metadata(
     if current.provider == "registry" {
         anyhow::bail!(super::credentials::output::refusal::ROTATE_REGISTRY);
     }
+    let is_api_key = matches!(current.provider.as_str(), "openai" | "anthropic" | "google")
+        && current.authentication_kind == rpc::CredentialAuthenticationKind::ApiKey;
+    let is_bound = current.provider == "bound"
+        && current.authentication_kind == rpc::CredentialAuthenticationKind::AccessToken;
     anyhow::ensure!(
-        matches!(current.provider.as_str(), "openai" | "anthropic" | "google")
-            && current.authentication_kind == rpc::CredentialAuthenticationKind::ApiKey,
+        is_api_key || is_bound,
         super::credentials::output::refusal::ROTATE_CONNECTED
     );
     let now = std::time::SystemTime::now()

@@ -251,6 +251,11 @@ pub fn builtin_provider_catalog() -> ProviderCatalog {
             authentication_kinds: BTreeSet::from([CredentialAuthKind::AccessToken]),
             capabilities: BTreeMap::new(),
         },
+        ProviderDefinition {
+            id: ProviderId::parse("bound").expect("built-in bound provider ID"),
+            authentication_kinds: BTreeSet::from([CredentialAuthKind::AccessToken]),
+            capabilities: BTreeMap::new(),
+        },
     ])
     .expect("built-in provider catalog")
 }
@@ -288,6 +293,7 @@ mod tests {
             account_hint: None,
             ssh_public_key: None,
             registry_binding: None,
+            bound_binding: None,
             status: CredentialStatus::Active,
             expires_at_unix: None,
             revocation_generation: 1,

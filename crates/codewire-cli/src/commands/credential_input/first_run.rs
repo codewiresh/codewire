@@ -66,8 +66,11 @@ pub(in crate::commands) fn print_signed_out_read(error: &anyhow::Error, output: 
 /// Returns the output format if `operation` is a read-only query.
 fn read_output(operation: &CredentialOperation) -> Option<OutputFormat> {
     match operation {
-        CredentialOperation::Credential(CredentialsCommand::List(args)) => Some(args.output),
-        CredentialOperation::Credential(CredentialsCommand::Get(args)) => Some(args.output),
+        CredentialOperation::Credential(command) => match command.as_ref() {
+            CredentialsCommand::List(args) => Some(args.output),
+            CredentialsCommand::Get(args) => Some(args.output),
+            _ => None,
+        },
         CredentialOperation::Profile(CredentialProfileCommand::List(args)) => Some(args.output),
         CredentialOperation::Profile(
             CredentialProfileCommand::Get(args) | CredentialProfileCommand::Revisions(args),

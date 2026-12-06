@@ -1048,6 +1048,7 @@ impl SessionClient {
                             .unwrap_or_default(),
                         projection_selection_sha256: Vec::new(),
                         registry_credentials: Vec::new(),
+                        bound_credentials: Vec::new(),
                     },
                 )),
             })

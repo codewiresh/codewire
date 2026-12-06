@@ -40,6 +40,7 @@ const SKIP_DEBUG: &[&str] = &[
     ".codewire.bridge.v1.AntigravityLoginResponse",
     ".codewire.bridge.v1.ClaudeLoginResponse",
     ".codewire.bridge.v1.CodexLoginResponse",
+    ".codewire.bridge.v1.CredentialBridgeBoundCredential",
     ".codewire.bridge.v1.CredentialBridgePlaceholder",
     ".codewire.bridge.v1.CredentialBridgeRegistryCredential",
     ".codewire.bridge.v1.CredentialSshSignRequest",

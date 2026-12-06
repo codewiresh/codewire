@@ -1098,6 +1098,7 @@ fn build_settings_data_at(
             "notion" => choices.notion.push(choice),
             "ssh" => choices.ssh.push(choice),
             "registry" => choices.registries.push(choice),
+            "bound" => {}
             _ => unreachable!("credential_slot returns a closed slot"),
         }
         credential_index.insert(
@@ -1123,6 +1124,22 @@ fn build_settings_data_at(
                     )
                 })
                 .unwrap_or_default()
+        } else if slot == "bound" {
+            credential
+                .bound_binding
+                .as_option()
+                .map(|binding| {
+                    if binding.presentation == "basic" {
+                        format!(
+                            "{} · {}",
+                            binding.username.as_deref().unwrap_or("x-access-token"),
+                            binding.hosts.join(", ")
+                        )
+                    } else {
+                        binding.hosts.join(", ")
+                    }
+                })
+                .unwrap_or_default()
         } else {
             credential.account_hint.unwrap_or_default()
         };
@@ -1135,8 +1152,8 @@ fn build_settings_data_at(
                 "codex" => "codex",
                 "github" => "github",
                 "openai" | "anthropic" | "gemini" | "antigravity" | "claude-token" | "claude"
-                | "ssh" | "registry" | "gmail" | "slack" | "linq" | "blooio" | "sendblue"
-                | "notion" => "",
+                | "ssh" | "registry" | "bound" | "gmail" | "slack" | "linq" | "blooio"
+                | "sendblue" | "notion" => "",
                 _ => unreachable!("credential_form returns a closed form"),
             },
             account_hint,
@@ -1193,12 +1210,13 @@ fn build_settings_data_at(
             else {
                 return Err(invalid_metadata());
             };
-            let is_bound_registry = *credential_slot == "registry"
-                && entry
-                    .capability_slot
-                    .strip_prefix("bound/")
-                    .is_some_and(|bound_id| bound_id == entry.credential_id);
-            if (!is_bound_registry && entry.capability_slot != *credential_slot)
+            let is_bound_slot = entry
+                .capability_slot
+                .strip_prefix("bound/")
+                .is_some_and(|bound_id| bound_id == entry.credential_id);
+            let is_bound_registry = *credential_slot == "registry" && is_bound_slot;
+            let is_bound_token = *credential_slot == "bound" && is_bound_slot;
+            if (!(is_bound_registry || is_bound_token) && entry.capability_slot != *credential_slot)
                 || selected
                     .insert(entry.capability_slot.clone(), entry.credential_id.clone())
                     .is_some()
@@ -1210,6 +1228,8 @@ fn build_settings_data_at(
             }
             let label = if is_bound_registry {
                 "Container registry"
+            } else if is_bound_token {
+                "Host-bound token"
             } else {
                 slot_label(&entry.capability_slot).ok_or_else(invalid_metadata)?
             };
@@ -1348,6 +1368,56 @@ pub(crate) fn validate_credential_metadata(credential: &Credential) -> Result<()
             return Err(invalid_metadata());
         }
     } else if credential.registry_binding.is_set() {
+        return Err(invalid_metadata());
+    }
+    if slot == "bound" {
+        if credential.account_hint.is_some() {
+            return Err(invalid_metadata());
+        }
+        let binding = credential
+            .bound_binding
+            .as_option()
+            .ok_or_else(invalid_metadata)?;
+        if binding.hosts.is_empty()
+            || binding.presentation.is_empty()
+            || binding
+                .presentation
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+            || binding.hosts.iter().any(|host| {
+                host.is_empty()
+                    || host.len() > 255
+                    || host.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.headers.iter().any(|header| {
+                header.is_empty()
+                    || header.len() > 128
+                    || header.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.scheme.as_ref().is_some_and(|scheme| {
+                scheme.is_empty()
+                    || scheme.len() > 64
+                    || scheme.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.prefix.as_ref().is_some_and(|prefix| {
+                prefix.is_empty()
+                    || prefix.len() > 64
+                    || prefix.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.username.as_ref().is_some_and(|username| {
+                username.is_empty()
+                    || username.len() > 256
+                    || username.bytes().any(|byte| byte.is_ascii_control())
+            })
+            || binding.env_var.as_ref().is_some_and(|env_var| {
+                env_var.is_empty()
+                    || env_var.len() > 128
+                    || env_var.bytes().any(|byte| byte.is_ascii_control())
+            })
+        {
+            return Err(invalid_metadata());
+        }
+    } else if credential.bound_binding.is_set() {
         return Err(invalid_metadata());
     }
     Ok(())
@@ -1560,6 +1630,7 @@ fn attention_notice(form: &str) -> &'static str {
         "claude" => "Claude sign-in needs Reconnect",
         "ssh" => "SSH key needs replacing",
         "registry" => "Container registry credential needs replacing",
+        "bound" => "Host-bound credential needs replacing",
         _ => unreachable!("closed form"),
     }
 }
@@ -1575,7 +1646,9 @@ fn attention_view(form: &str, credential_id: &str) -> CredentialAttentionView {
         "codex" | "github" => "reconnect",
         "openai" | "anthropic" | "gemini" | "linq" | "blooio" | "sendblue" => "rotate",
         "claude-token" => "replace",
-        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" => "",
+        "claude" | "antigravity" | "gmail" | "slack" | "notion" | "ssh" | "registry" | "bound" => {
+            ""
+        }
         _ => unreachable!("closed form"),
     };
     CredentialAttentionView {
@@ -2633,7 +2706,8 @@ mod tests {
             );
             assert!(
                 row.slots.contains(&form_slot(form.word))
-                    || (row.word == "registry" && form_slot(form.word) == "registry"),
+                    || (matches!(row.word, "registry" | "bound")
+                        && form_slot(form.word) == row.word),
                 "{} fills {}",
                 row.word,
                 form.word

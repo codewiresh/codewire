@@ -113,6 +113,7 @@ export type {
 } from "./audit.js";
 export { Credentials, EnrollmentOutcomeUnknownError } from "./credentials.js";
 export type {
+  BoundCredentialBinding,
   Credential,
   CredentialProvider,
   RegistryBinding,

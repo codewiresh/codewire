@@ -94,6 +94,7 @@ fn record(revocation_generation: u64) -> CredentialRecord {
             account_hint: None,
             ssh_public_key: None,
             registry_binding: None,
+            bound_binding: None,
             status: CredentialStatus::Active,
             expires_at_unix: None,
             revocation_generation,

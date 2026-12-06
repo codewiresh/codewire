@@ -54,6 +54,7 @@ mod tests {
     mod billing_rate_cards;
     mod billing_session_pause;
     mod binding_user_token_confirmation;
+    mod bound_credentials;
     mod cloud_activation;
     mod confidential_activation_slots;
     mod credential_names_per_provider;
@@ -144,9 +145,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0094.
+    // (which equals the 41-migration history it replaced), 0002 to 0095.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "13763e87ddded4372da372bc1b0dd90f35de40176c4ad4656e41164b53d8b7ea";
+        "8372e3becb4bcad885e6cb92d81a11f6ae6b35e869ac031a9a7662d48eeead40";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -356,6 +357,8 @@ mod tests {
     const APPLIED_ENABLE_AGENT_CHAT_DEFAULT_CHECKSUM: &str = "4245f428aeae586ac9a85d3661778b698249dcf421c11dd268a8fa4ea6afb6e18edbd8281d298c37de9f23e4d909c01a";
     // SHA-384 of 0094_environment_visibility.sql (sandbox visibility private/organization).
     const APPLIED_ENVIRONMENT_VISIBILITY_CHECKSUM: &str = "8bf00e602a6e686cbfa82cc697fd1c990c97f349d20c30f474243b69a052bbef87444da22a4bc26392b02a1ccac536b3";
+    // SHA-384 of 0095_bound_credentials.sql (#5043).
+    const APPLIED_BOUND_CREDENTIALS_CHECKSUM: &str = "9735ede88177d8d79ab587b2283a796c9df40ac6e5c781a68cc614ff9f7b1e198daa63f4f55725d280e560c1b238ec8b";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1276,6 +1279,7 @@ mod tests {
                     "ssh_public_key",
                     "ssh_fingerprint",
                     "registry_binding",
+                    "bound_binding",
                 ][..],
             ),
             (
@@ -1532,6 +1536,7 @@ mod tests {
             (92, APPLIED_DIRECT_WARM_POOL_SLOTS_CHECKSUM),
             (93, APPLIED_ENABLE_AGENT_CHAT_DEFAULT_CHECKSUM),
             (94, APPLIED_ENVIRONMENT_VISIBILITY_CHECKSUM),
+            (95, APPLIED_BOUND_CREDENTIALS_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1562,8 +1567,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 94
-                    && first.iter().map(|migration| migration.0).eq(1..=94)
+                first.len() == 95
+                    && first.iter().map(|migration| migration.0).eq(1..=95)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

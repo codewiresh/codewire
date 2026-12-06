@@ -85,8 +85,11 @@ async fn handle_local_with_receipt(
     execution: &mut super::credential_input::CredentialExecution,
 ) -> anyhow::Result<()> {
     match &operation {
-        CredentialOperation::Credential(CredentialsCommand::List(args)) => {
-            if let Some(backend) = super::credential_input::local_store_is_uninitialized().await? {
+        CredentialOperation::Credential(command) => {
+            if let CredentialsCommand::List(args) = command.as_ref()
+                && let Some(backend) =
+                    super::credential_input::local_store_is_uninitialized().await?
+            {
                 output::print_local_credentials(
                     &[],
                     Some(backend),
@@ -124,8 +127,8 @@ async fn handle_local_with_receipt(
     let store_probe = codewire_local_credentials::AuthorityFeature::StoreProbe;
     let mut store_check_explained = false;
     if matches!(
-        operation,
-        CredentialOperation::Credential(CredentialsCommand::Connect(_))
+        &operation,
+        CredentialOperation::Credential(cmd) if matches!(cmd.as_ref(), CredentialsCommand::Connect(_))
     ) && !store_probe.served_by(client.info().protocol_version)
     {
         drop(client);
@@ -145,7 +148,7 @@ async fn handle_local_with_receipt(
         CredentialOperation::GenerateIntoProfile(args, profile) => {
             return generate_local_ssh_into_profile(&mut client, &args, profile).await;
         }
-        CredentialOperation::Credential(command) => command,
+        CredentialOperation::Credential(command) => *command,
     };
     match command {
         CredentialsCommand::Connect(args) => {
@@ -194,26 +197,29 @@ fn authority_feature_needed(
             AuthorityFeature::DefaultProfile,
             "a default credential profile",
         )),
-        CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
-            provider: Some(CredentialConnectProviderArg::Claude),
-            ..
-        })) => Some((AuthorityFeature::ClaudeSignIn, "a Claude sign-in")),
-        CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
-            provider: Some(CredentialConnectProviderArg::ClaudeToken),
-            ..
-        })) => Some((AuthorityFeature::ClaudeToken, "a Claude token")),
-        CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
-            provider: Some(CredentialConnectProviderArg::Antigravity),
-            ..
-        })) => Some((
-            AuthorityFeature::AntigravitySignIn,
-            "an Antigravity sign-in",
-        )),
-        CredentialOperation::Credential(CredentialsCommand::Add(add))
-            if add.provider.as_deref() == Some(CLAUDE_SUBSCRIPTION_ALIAS) =>
-        {
-            Some((AuthorityFeature::ClaudeToken, "a Claude token"))
-        }
+        CredentialOperation::Credential(command) => match command.as_ref() {
+            CredentialsCommand::Connect(CredentialConnectArgs {
+                provider: Some(CredentialConnectProviderArg::Claude),
+                ..
+            }) => Some((AuthorityFeature::ClaudeSignIn, "a Claude sign-in")),
+            CredentialsCommand::Connect(CredentialConnectArgs {
+                provider: Some(CredentialConnectProviderArg::ClaudeToken),
+                ..
+            }) => Some((AuthorityFeature::ClaudeToken, "a Claude token")),
+            CredentialsCommand::Connect(CredentialConnectArgs {
+                provider: Some(CredentialConnectProviderArg::Antigravity),
+                ..
+            }) => Some((
+                AuthorityFeature::AntigravitySignIn,
+                "an Antigravity sign-in",
+            )),
+            CredentialsCommand::Add(add)
+                if add.provider.as_deref() == Some(CLAUDE_SUBSCRIPTION_ALIAS) =>
+            {
+                Some((AuthorityFeature::ClaudeToken, "a Claude token"))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -964,6 +970,11 @@ async fn add_credential(
             "container registry credentials are stored in your Codewire account; run `cw credentials --cloud add registry`"
         );
     }
+    if args.provider.as_deref().and_then(add_kind) == Some(AddKind::Bound) {
+        anyhow::bail!(
+            "host-bound credentials are currently stored in your Codewire account; run `cw credentials --cloud add bound`"
+        );
+    }
     if args.provider.as_deref().and_then(add_kind) == Some(AddKind::SshKey) {
         let name = validate_ssh_import(&args)?;
         let records = store_wait::waiting_on_store(false, client.list_credentials()).await?;
@@ -1638,6 +1649,7 @@ mod tests {
                 account_hint: Some("work@example.test".into()),
                 ssh_public_key: None,
                 registry_binding: None,
+                bound_binding: None,
                 status: CredentialStatus::Active,
                 expires_at_unix: None,
                 revocation_generation: 1,
@@ -1758,18 +1770,20 @@ mod tests {
     fn only_a_claude_sign_in_needs_a_newer_authority() {
         use codewire_local_credentials::AuthorityFeature;
         let connect = |provider| {
-            CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
-                credential_type: None,
-                provider: Some(provider),
-                name: Some("work".into()),
-                yes: false,
-                output: crate::commands::OutputFormat::Text,
-                expires_at: None,
-                key_file: None,
-                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
-                account_hint: None,
-                guided: false,
-            }))
+            CredentialOperation::Credential(Box::new(CredentialsCommand::Connect(
+                CredentialConnectArgs {
+                    credential_type: None,
+                    provider: Some(provider),
+                    name: Some("work".into()),
+                    yes: false,
+                    output: crate::commands::OutputFormat::Text,
+                    expires_at: None,
+                    key_file: None,
+                    registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
+                    account_hint: None,
+                    guided: false,
+                },
+            )))
         };
         let (feature, _) = authority_feature_needed(&connect(CredentialConnectProviderArg::Claude))
             .expect("a Claude sign-in names the feature it needs");
@@ -2496,8 +2510,8 @@ mod tests {
                 .is_err()
             );
         }
-        let token =
-            CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
+        let token = CredentialOperation::Credential(Box::new(CredentialsCommand::Connect(
+            CredentialConnectArgs {
                 credential_type: None,
                 provider: Some(CredentialConnectProviderArg::ClaudeToken),
                 name: Some("claude".into()),
@@ -2508,7 +2522,8 @@ mod tests {
                 registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
                 account_hint: None,
                 guided: false,
-            }));
+            },
+        )));
         let (feature, _) = authority_feature_needed(&token).expect("a token needs its feature");
         assert_eq!(
             feature,
@@ -2539,7 +2554,7 @@ mod tests {
         assert_eq!(connect.name.as_deref(), Some("claude"));
         assert!(!connect.yes);
         assert!(claude_token_from_alias("local", &add(Some(4_102_444_800))).is_err());
-        let gated = CredentialOperation::Credential(CredentialsCommand::Add(add(None)));
+        let gated = CredentialOperation::Credential(Box::new(CredentialsCommand::Add(add(None))));
         assert_eq!(
             authority_feature_needed(&gated).map(|(feature, _)| feature),
             Some(codewire_local_credentials::AuthorityFeature::ClaudeToken)

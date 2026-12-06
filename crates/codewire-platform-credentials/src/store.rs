@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_access::{
     CredentialAuthKind, CredentialId, CredentialMetadata, CredentialStatus, Owner, OwnerId,
-    Placement, ProviderCatalog, ProviderId, StoredRegistryBinding,
+    Placement, ProviderCatalog, ProviderId, StoredBoundCredentialBinding, StoredRegistryBinding,
 };
 use codewire_protected_store::ProtectedValue;
 use codewire_protected_store::secret_envelope::{
@@ -18,7 +18,8 @@ mod local_placeholder_root;
 mod placeholder_key;
 
 use crate::model::{
-    auth_kind, parse_auth_kind, parse_registry_binding, parse_ssh_public_key, parse_status,
+    auth_kind, parse_auth_kind, parse_bound_binding, parse_registry_binding, parse_ssh_public_key,
+    parse_status,
 };
 use crate::{
     CredentialNameError, CredentialRecord, CredentialRegistration, CredentialVersion,
@@ -38,7 +39,8 @@ const MAX_METADATA_PAGE: u32 = 1000;
 const METADATA_COLUMNS: &str = "c.id, c.user_id, c.organization_id, c.provider, \
     c.authentication_kind, c.display_name, c.account_hint, c.status, \
     c.expires_at_unix, c.revocation_generation, c.material_generation, \
-    c.ssh_public_key, c.ssh_fingerprint, c.registry_binding::text AS registry_binding";
+    c.ssh_public_key, c.ssh_fingerprint, c.registry_binding::text AS registry_binding, \
+    c.bound_binding::text AS bound_binding";
 const OWNER_PREDICATE: &str = "((
     $1 = 'user' AND c.user_id = $2
     AND EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)
@@ -349,6 +351,29 @@ impl PlatformCredentialStore {
         Ok(PreparedCredentialCreation { record, material })
     }
 
+    /// Seal a generic host-bound credential (`header` or `basic`) before the
+    /// publication transaction (#5043). Validates the binding and seals the
+    /// token under a fresh KEK-wrapped DEK.
+    pub async fn prepare_bound_creation(
+        &self,
+        owner: &Owner,
+        name: String,
+        binding: StoredBoundCredentialBinding,
+        expires_at_unix: Option<u64>,
+        material: &ProtectedValue,
+    ) -> Result<PreparedCredentialCreation, Error> {
+        let record = CredentialRecord::registered_bound(
+            owner,
+            name,
+            binding,
+            expires_at_unix,
+            &self.reader.catalog,
+        )?;
+        check_owner(&self.reader.pool, owner, false).await?;
+        let material = self.prepare(&record, material).await?;
+        Ok(PreparedCredentialCreation { record, material })
+    }
+
     /// Publish in the caller's transaction so original authentication locks
     /// and credential creation share one commit boundary. The caller must
     /// authorize this exact owner, retain its fences, recheck deadlines after
@@ -375,12 +400,19 @@ impl PlatformCredentialStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| Error::InvalidInput)?;
+        let bound_binding_json = record
+            .metadata
+            .bound_binding
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Error::InvalidInput)?;
         sqlx::query(
             "INSERT INTO platform_credentials \
              (id, user_id, organization_id, provider, authentication_kind, display_name, \
               account_hint, status, expires_at_unix, revocation_generation, material_generation, \
-              ssh_public_key, ssh_fingerprint, registry_binding) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,1,1,$9,$10,$11::jsonb)",
+              ssh_public_key, ssh_fingerprint, registry_binding, bound_binding) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,1,1,$9,$10,$11::jsonb,$12::jsonb)",
         )
         .bind(record.metadata.id.as_str())
         .bind(user_id)
@@ -405,6 +437,7 @@ impl PlatformCredentialStore {
                 .map(|key| key.fingerprint.as_str()),
         )
         .bind(registry_binding_json)
+        .bind(bound_binding_json)
         .execute(&mut **tx)
         .await
         .map_err(database_error)?;
@@ -477,12 +510,14 @@ impl PlatformCredentialStore {
         value: &ProtectedValue,
         expires_at_unix: Option<u64>,
     ) -> Result<PreparedCredentialReplacement, Error> {
-        if expected.metadata.authentication_kind != CredentialAuthKind::ApiKey
-            || !matches!(
+        let valid_api_key = expected.metadata.authentication_kind == CredentialAuthKind::ApiKey
+            && matches!(
                 expected.metadata.provider.as_str(),
                 "openai" | "anthropic" | "google"
-            )
-        {
+            );
+        let valid_bound = expected.metadata.authentication_kind == CredentialAuthKind::AccessToken
+            && expected.metadata.provider.as_str() == "bound";
+        if !valid_api_key && !valid_bound {
             return Err(Error::UnsupportedCredential);
         }
         if expected.metadata.owner != *owner {
@@ -905,6 +940,7 @@ struct MetadataRow {
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
     registry_binding: Option<String>,
+    bound_binding: Option<String>,
     status: String,
     expires_at_unix: Option<i64>,
     revocation_generation: i64,
@@ -937,6 +973,7 @@ impl MetadataRow {
                 account_hint: self.account_hint,
                 ssh_public_key: parse_ssh_public_key(self.ssh_public_key, self.ssh_fingerprint)?,
                 registry_binding: parse_registry_binding(self.registry_binding)?,
+                bound_binding: parse_bound_binding(self.bound_binding)?,
                 status: parse_status(&self.status)?,
                 expires_at_unix: self
                     .expires_at_unix

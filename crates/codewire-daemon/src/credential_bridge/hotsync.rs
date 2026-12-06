@@ -6,10 +6,13 @@
 use std::io;
 
 use codewire_access::{
-    BoundHost, ManagedCredentialClient, ManagedCredentialClients, ProjectedPlaceholders,
-    RegistryPlaceholder, ReservedHosts,
+    BoundCredentialEnvEntry, BoundCredentialEnvVar, BoundCredentialGitEntry,
+    BoundCredentialPlaceholder, BoundHost, ManagedCredentialClient, ManagedCredentialClients,
+    Presentation, ProjectedPlaceholders, RegistryPlaceholder, ReservedHosts,
 };
-use codewire_credential_bridge::{EpochProjection, EpochRegistryProjection};
+use codewire_credential_bridge::{
+    EpochBoundCredentialProjection, EpochProjection, EpochRegistryProjection,
+};
 use codewire_daemon_proto::codewire::bridge::v1;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +28,11 @@ pub(super) fn parse_open_projection(
     open: &v1::CredentialBridgeOpen,
     intercepted: bool,
 ) -> Result<EpochProjection, Status> {
-    if !intercepted && (!open.placeholders.is_empty() || !open.registry_credentials.is_empty()) {
+    if !intercepted
+        && (!open.placeholders.is_empty()
+            || !open.registry_credentials.is_empty()
+            || !open.bound_credentials.is_empty())
+    {
         return Err(Status::invalid_argument(
             "credential bridge placeholders are not projected here",
         ));
@@ -81,11 +88,92 @@ pub(super) fn parse_open_projection(
             placeholder,
         });
     }
+    let mut bound_credentials = Vec::with_capacity(open.bound_credentials.len());
+    for entry in &open.bound_credentials {
+        if entry.hosts.is_empty() {
+            return Err(Status::invalid_argument(
+                "credential bridge bound credential is invalid",
+            ));
+        }
+        let mut hosts = Vec::with_capacity(entry.hosts.len());
+        for host in &entry.hosts {
+            let parsed = BoundHost::parse(host, &reserved).map_err(|_| {
+                Status::invalid_argument("credential bridge bound credential host is invalid")
+            })?;
+            hosts.push(parsed.as_str().to_owned());
+        }
+        let (env_var, username) = match entry.presentation.as_str() {
+            "header" => {
+                if entry.username.is_some() {
+                    return Err(Status::invalid_argument(
+                        "credential bridge header bound credential cannot carry username",
+                    ));
+                }
+                let env_var = entry
+                    .env_var
+                    .as_deref()
+                    .map(BoundCredentialEnvVar::parse)
+                    .transpose()
+                    .map_err(|_| {
+                        Status::invalid_argument(
+                            "credential bridge bound credential env_var is invalid",
+                        )
+                    })?;
+                (env_var, None)
+            }
+            "basic" => {
+                if entry.env_var.is_some() {
+                    return Err(Status::invalid_argument(
+                        "credential bridge basic bound credential cannot carry env_var",
+                    ));
+                }
+                let Presentation::Basic { username } =
+                    Presentation::basic(entry.username.as_deref()).map_err(|_| {
+                        Status::invalid_argument(
+                            "credential bridge bound credential username is invalid",
+                        )
+                    })?
+                else {
+                    return Err(Status::invalid_argument(
+                        "credential bridge bound credential username is invalid",
+                    ));
+                };
+                (None, Some(username))
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "credential bridge bound credential presentation is invalid",
+                ));
+            }
+        };
+        let prefix = entry
+            .prefix
+            .as_deref()
+            .map(codewire_access::PlaceholderPrefix::parse)
+            .transpose()
+            .map_err(|_| {
+                Status::invalid_argument("credential bridge bound credential prefix is invalid")
+            })?;
+        let placeholder = BoundCredentialPlaceholder::parse(&entry.placeholder, prefix.as_ref())
+            .map_err(|_| {
+                Status::invalid_argument(
+                    "credential bridge bound credential placeholder is invalid",
+                )
+            })?;
+        bound_credentials.push(EpochBoundCredentialProjection {
+            hosts,
+            presentation: entry.presentation.clone(),
+            env_var,
+            username,
+            placeholder,
+        });
+    }
     Ok(EpochProjection {
         placeholders,
         managed_credential_clients,
         projection_selection_sha256,
         registry_credentials,
+        bound_credentials,
     })
 }
 
@@ -108,7 +196,46 @@ pub(super) fn apply_epoch_projection(
         config,
         &projection.placeholders,
         launch.managed_credential_clients,
-    );
+    )
+    .map(|interception| {
+        if projection.bound_credentials.is_empty() {
+            return interception;
+        }
+        let reserved = ReservedHosts::default();
+        let mut bound_env = Vec::new();
+        let mut bound_git = Vec::new();
+        for entry in &projection.bound_credentials {
+            match entry.presentation.as_str() {
+                "header" => {
+                    if let Some(env_var) = &entry.env_var {
+                        bound_env.push(BoundCredentialEnvEntry {
+                            env_var: env_var.clone(),
+                            placeholder: entry.placeholder.clone(),
+                        });
+                    }
+                }
+                "basic" => {
+                    let username = entry.username.as_deref().unwrap_or("x-access-token");
+                    for host in &entry.hosts {
+                        if let Ok(parsed_host) = BoundHost::parse(host, &reserved)
+                            && let Ok(git_entry) = BoundCredentialGitEntry::new(
+                                parsed_host,
+                                username,
+                                entry.placeholder.clone(),
+                            )
+                        {
+                            bound_git.push(git_entry);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let trust_bundle = interception
+            .github_trust_bundle()
+            .unwrap_or(codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH);
+        interception.with_bound_credentials(bound_env, bound_git, trust_bundle)
+    });
     if launch.managed_credential_clients != config.managed_credential_clients
         && let crate::execution::ProcessExecution::Runc(runc) = &mut launch.process_execution
     {
@@ -426,6 +553,7 @@ mod tests {
             managed_credential_clients: clients.encode().to_owned(),
             projection_selection_sha256: digest.to_vec(),
             registry_credentials: Vec::new(),
+            bound_credentials: Vec::new(),
         };
         let parsed = parse_open_projection(&open, true).unwrap();
         assert_eq!(parsed.managed_credential_clients, Some(clients));
@@ -496,6 +624,7 @@ mod tests {
             managed_credential_clients: Some(updated_clients),
             projection_selection_sha256: Some([0x22; 32]),
             registry_credentials: Vec::new(),
+            bound_credentials: Vec::new(),
         };
 
         let applied = apply_epoch_projection(&base, &projection);
@@ -521,6 +650,7 @@ mod tests {
                 managed_credential_clients: Some(ManagedCredentialClients::default()),
                 projection_selection_sha256: Some([0x33; 32]),
                 registry_credentials: Vec::new(),
+                bound_credentials: Vec::new(),
             },
         );
         assert_eq!(
@@ -615,6 +745,7 @@ mod tests {
                     managed_credential_clients: Some(initial_clients),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -683,6 +814,7 @@ mod tests {
                     managed_credential_clients: Some(unset_clients),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -741,6 +873,7 @@ mod tests {
                     managed_credential_clients: Some(initial_clients),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -792,6 +925,7 @@ mod tests {
             managed_credential_clients: Some(all_clients),
             projection_selection_sha256: Some([0x22; 32]),
             registry_credentials: Vec::new(),
+            bound_credentials: Vec::new(),
         };
         let launch1 = apply_epoch_projection(&base, &epoch1);
         let i1 = launch1.interception.as_ref().unwrap();
@@ -817,6 +951,7 @@ mod tests {
             managed_credential_clients: Some(github_only),
             projection_selection_sha256: Some([0x33; 32]),
             registry_credentials: Vec::new(),
+            bound_credentials: Vec::new(),
         };
         let launch2 = apply_epoch_projection(&base, &epoch2);
         let i2 = launch2.interception.as_ref().unwrap();
@@ -853,6 +988,7 @@ mod tests {
             managed_credential_clients: Some(ManagedCredentialClients::default()),
             projection_selection_sha256: Some([0x44; 32]),
             registry_credentials: Vec::new(),
+            bound_credentials: Vec::new(),
         };
         let cleared = apply_epoch_projection(&pre_populated, &epoch_empty);
         let i_cleared = cleared.interception.as_ref().unwrap();
@@ -904,6 +1040,7 @@ mod tests {
                     ),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -929,6 +1066,7 @@ mod tests {
                     managed_credential_clients: Some(ManagedCredentialClients::default()),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -978,6 +1116,7 @@ mod tests {
                     ),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )
@@ -1044,6 +1183,7 @@ mod tests {
                     ),
                     projection_selection_sha256: None,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 codewire_credential_bridge::EpochReplacement::Drain,
             )

@@ -5,7 +5,8 @@
 use std::fmt;
 
 use crate::codewire::bridge::v1::{
-    CredentialBridgePlaceholder, CredentialBridgeRegistryCredential,
+    CredentialBridgeBoundCredential, CredentialBridgePlaceholder,
+    CredentialBridgeRegistryCredential,
 };
 
 impl fmt::Debug for CredentialBridgePlaceholder {
@@ -24,6 +25,20 @@ impl fmt::Debug for CredentialBridgeRegistryCredential {
             .debug_struct("CredentialBridgeRegistryCredential")
             .field("registry_hosts", &self.registry_hosts)
             .field("username", &self.username)
+            .field("placeholder", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl fmt::Debug for CredentialBridgeBoundCredential {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CredentialBridgeBoundCredential")
+            .field("hosts", &self.hosts)
+            .field("presentation", &self.presentation)
+            .field("env_var", &self.env_var)
+            .field("username", &self.username)
+            .field("prefix", &self.prefix)
             .field("placeholder", &"[REDACTED]")
             .finish()
     }
@@ -69,5 +84,27 @@ mod tests {
         );
         assert!(printed.contains("[REDACTED]"), "{printed}");
         assert!(printed.contains("ghcr.io"), "{printed}");
+    }
+
+    #[test]
+    fn an_open_never_prints_its_bound_credential_placeholders() {
+        let open = CredentialBridgeOpen {
+            bound_credentials: vec![CredentialBridgeBoundCredential {
+                hosts: vec!["forge.example.com".to_owned()],
+                presentation: "header".to_owned(),
+                env_var: Some("FORGE_API_TOKEN".to_owned()),
+                username: None,
+                prefix: None,
+                placeholder: MARKER.to_owned(),
+            }],
+            ..Default::default()
+        };
+        let printed = format!("{open:?}");
+        assert!(
+            !printed.contains(MARKER),
+            "prints a bound credential placeholder: {printed}"
+        );
+        assert!(printed.contains("[REDACTED]"), "{printed}");
+        assert!(printed.contains("forge.example.com"), "{printed}");
     }
 }

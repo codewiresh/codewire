@@ -177,6 +177,16 @@ pub trait BindingStore: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Canonical hosts bound by active generic host-bound (`header` and
+    /// `basic`) credentials on `environment_id`'s pinned profile revision
+    /// (#5043). Defaults to empty for test stores.
+    async fn bound_credential_hosts(
+        &self,
+        _environment_id: &str,
+    ) -> Result<Vec<String>, BindingStoreUnavailable> {
+        Ok(Vec::new())
+    }
+
     /// Records whether `pod_uid`'s guest trusts an interception CA,
     /// `ca_given`, if nothing is recorded for it yet, and answers what is
     /// recorded (#6200). The first of the Pod's first egress admission and
@@ -584,6 +594,36 @@ impl BindingStore for PgBindingStore {
         for (_id, stored) in bindings {
             if let Ok(parsed) = stored.parse(&reserved) {
                 for host in parsed.all_bound_hosts() {
+                    hosts.insert(host.as_str().to_owned());
+                }
+            }
+        }
+        Ok(hosts.into_iter().collect())
+    }
+
+    async fn bound_credential_hosts(
+        &self,
+        environment_id: &str,
+    ) -> Result<Vec<String>, BindingStoreUnavailable> {
+        let Ok(env_id) = codewire_access::EnvironmentId::parse(environment_id) else {
+            return Ok(Vec::new());
+        };
+        let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
+            self.pool.clone(),
+            codewire_access::builtin_provider_catalog(),
+        );
+        let bindings = profiles
+            .bound_credential_bindings(&env_id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "read bound credential hosts failed");
+                BindingStoreUnavailable
+            })?;
+        let reserved = codewire_access::ReservedHosts::default();
+        let mut hosts = std::collections::BTreeSet::new();
+        for (_id, stored) in bindings {
+            if let Ok(parsed) = stored.parse(&reserved) {
+                for host in parsed.hosts() {
                     hosts.insert(host.as_str().to_owned());
                 }
             }

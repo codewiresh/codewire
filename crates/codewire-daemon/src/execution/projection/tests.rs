@@ -356,6 +356,7 @@ async fn hosted_launch_refreshes_selection_digest_from_active_epoch_and_rejects_
                     managed_credential_clients: None,
                     projection_selection_sha256: epoch_digest,
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 EpochReplacement::FailPending,
             )

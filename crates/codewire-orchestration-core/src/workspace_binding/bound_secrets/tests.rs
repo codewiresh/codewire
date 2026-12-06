@@ -193,3 +193,50 @@ fn registry_hosts_refuse_deployment_reserved_and_conflicting_hosts() {
         ])
     );
 }
+
+#[test]
+fn bound_credential_hosts_refuse_deployment_reserved_and_conflicting_hosts() {
+    let reserved =
+        ReservedHosts::new(["identity.codewire-dev.sh", "*.preview.example.dev"]).unwrap();
+    let mut hosts = BTreeSet::new();
+    let refusal = merge_bound_credential_hosts(
+        &mut hosts,
+        &["identity.codewire-dev.sh".to_owned()],
+        &[],
+        &reserved,
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code(), "bound_host_reserved");
+
+    // Bound credential host overlapping a bound secret or registry host is refused.
+    let mut with_existing = BTreeSet::from(["api.vendor.example.com".to_owned()]);
+    let conflict = merge_bound_credential_hosts(
+        &mut with_existing,
+        &["api.vendor.example.com".to_owned()],
+        &[],
+        &reserved,
+    )
+    .unwrap_err();
+    assert_eq!(conflict.code(), "bound_host_conflict");
+
+    // Distinct non-reserved bound credential hosts merge cleanly.
+    let mut clean = BTreeSet::from(["ghcr.io".to_owned()]);
+    merge_bound_credential_hosts(
+        &mut clean,
+        &[
+            "api.vendor.example.com".to_owned(),
+            "forge.example.com".to_owned(),
+        ],
+        &credentials(&["anthropic"]),
+        &reserved,
+    )
+    .unwrap();
+    assert_eq!(
+        clean,
+        BTreeSet::from([
+            "api.vendor.example.com".to_owned(),
+            "forge.example.com".to_owned(),
+            "ghcr.io".to_owned(),
+        ])
+    );
+}

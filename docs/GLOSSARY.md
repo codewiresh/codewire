@@ -218,6 +218,6 @@ stay.
 | cancelled | stopped by the person, nothing changed: "Cancelled; nothing was changed." | canceled |
 
 The kinds, in lists and messages: `Claude (sign-in)`, `Claude (token)`,
-`Anthropic API key`, `OpenAI API key`, `Gemini API key`, `Antigravity`, `Codex`, `GitHub`, `SSH key`, `Container registry`, `Gmail & Calendar`, `Slack`, `Notion`, `iMessage / SMS (Linq)`, `iMessage / SMS (Blooio)` and `iMessage / SMS (Sendblue)`.
+`Anthropic API key`, `OpenAI API key`, `Gemini API key`, `Antigravity`, `Codex`, `GitHub`, `SSH key`, `Container registry`, `Host-bound token`, `Gmail & Calendar`, `Slack`, `Notion`, `iMessage / SMS (Linq)`, `iMessage / SMS (Blooio)` and `iMessage / SMS (Sendblue)`.
 GitHub's account connection, which every cloud profile includes, is the one
 place "connection" names a credential.

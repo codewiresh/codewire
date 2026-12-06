@@ -791,6 +791,19 @@ impl WorkspaceBindingState {
         ) {
             return Err(self.refuse_bound_secrets(pod_uid, binding, &refusal).await);
         }
+        let bound_cred_hosts = self
+            .store
+            .bound_credential_hosts(&binding.environment_id)
+            .await
+            .map_err(|_| BindError::Unavailable)?;
+        if let Err(refusal) = super::bound_secrets::merge_bound_credential_hosts(
+            &mut bound_hosts,
+            &bound_cred_hosts,
+            &intercepts,
+            &self.reserved,
+        ) {
+            return Err(self.refuse_bound_secrets(pod_uid, binding, &refusal).await);
+        }
         let mut missing = crate::egress::front_door_hosts::missing(&needed, &reported.hosts);
         // A bound secret's or registry credential's hosts are in no fixed
         // table: the front door serves them only when it says it serves

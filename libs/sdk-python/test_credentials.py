@@ -80,6 +80,15 @@ class CredentialFixture:
                 registry_hosts=["ghcr.io"], username="octocat",
                 token_endpoint="https://ghcr.io/token", preset="ghcr"))
             return pb.GetCredentialResponse(credential=value)
+        if request.name == "bound":
+            value = self.credential()
+            value.provider = "bound"
+            value.authentication_kind = pb.CREDENTIAL_AUTHENTICATION_KIND_ACCESS_TOKEN
+            value.bound_binding.CopyFrom(pb.BoundCredentialBinding(
+                hosts=["api.vendor.example.com"], presentation="header",
+                headers=["authorization"], scheme="Bearer",
+                env_var="VENDOR_TOKEN", prefix="vt_"))
+            return pb.GetCredentialResponse(credential=value)
         statuses = {"revoked": pb.CREDENTIAL_STATUS_REVOKED, "expired": pb.CREDENTIAL_STATUS_EXPIRED,
                     "refresh_failed": pb.CREDENTIAL_STATUS_REFRESH_FAILED}
         return pb.GetCredentialResponse(credential=self.credential(statuses.get(request.name, pb.CREDENTIAL_STATUS_ACTIVE)))
@@ -113,6 +122,7 @@ class CredentialFixture:
     complete_notion_sign_in = unsupported_mutation
     add_messaging_credential = unsupported_mutation
     add_registry_credential = unsupported_mutation
+    add_bound_credential = unsupported_mutation
     rename_credential = unsupported_mutation
     rotate_api_key_credential = unsupported_mutation
     generate_ssh_credential = unsupported_mutation
@@ -172,6 +182,7 @@ class CredentialsTestCase(unittest.TestCase):
         self.assertIsNone(values[0]["account_hint"])
         self.assertIsNone(values[0]["ssh_public_key"])
         self.assertIsNone(values[0]["registry_binding"])
+        self.assertIsNone(values[0]["bound_binding"])
         self.assertEqual([request.page_token for _, request in self.fixture.calls], ["", "page-two"])
         self.cw.credentials.get("credential-one")
         self.assertEqual(self.fixture.calls[-1][1].WhichOneof("selector"), "credential_id")
@@ -234,6 +245,18 @@ class CredentialsTestCase(unittest.TestCase):
         bad = self.fixture.credential()
         bad.provider = "registry"
         with self.assertRaisesRegex(RuntimeError, "mismatched registry"):
+            _credential(bad)
+
+    def test_bound_metadata_preserves_binding_without_secret(self):
+        value = self.cw.credentials.get_by_name("bound")
+        self.assertEqual(value["provider"], "bound")
+        self.assertEqual(value["bound_binding"], {
+            "hosts": ["api.vendor.example.com"], "presentation": "header",
+            "headers": ["authorization"], "scheme": "Bearer",
+            "username": None, "env_var": "VENDOR_TOKEN", "prefix": "vt_"})
+        bad = self.fixture.credential()
+        bad.provider = "bound"
+        with self.assertRaisesRegex(RuntimeError, "mismatched bound"):
             _credential(bad)
 
     def test_lifecycle_exact_cas_and_no_retry(self):

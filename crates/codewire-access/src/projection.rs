@@ -886,6 +886,9 @@ pub struct Interception {
     messaging: Option<CredentialPlaceholder>,
     notion: Option<CredentialPlaceholder>,
     hosted_ca_installed: bool,
+    bound_env: Vec<BoundCredentialEnvEntry>,
+    bound_git: Vec<BoundCredentialGitEntry>,
+    bound_trust_bundle: Option<&'static str>,
 }
 
 /// GitHub's part of an [`Interception`]: the placeholder, and the trust
@@ -908,6 +911,9 @@ impl Interception {
             messaging: None,
             notion: None,
             hosted_ca_installed: false,
+            bound_env: Vec::new(),
+            bound_git: Vec::new(),
+            bound_trust_bundle: None,
         }
     }
 
@@ -927,7 +933,36 @@ impl Interception {
             messaging: self.messaging.clone(),
             notion: self.notion.clone(),
             hosted_ca_installed: self.hosted_ca_installed,
+            bound_env: self.bound_env.clone(),
+            bound_git: self.bound_git.clone(),
+            bound_trust_bundle: self.bound_trust_bundle,
         }
+    }
+
+    /// Attach generic host-bound `header` env entries and `basic` per-host Git
+    /// credential helpers for this intercepted epoch (#5043).
+    pub fn with_bound_credentials(
+        mut self,
+        bound_env: Vec<BoundCredentialEnvEntry>,
+        bound_git: Vec<BoundCredentialGitEntry>,
+        trust_bundle: &'static str,
+    ) -> Self {
+        self.bound_env = bound_env;
+        self.bound_git = bound_git;
+        self.bound_trust_bundle = Some(trust_bundle);
+        self
+    }
+
+    pub fn bound_env(&self) -> &[BoundCredentialEnvEntry] {
+        &self.bound_env
+    }
+
+    pub fn bound_git(&self) -> &[BoundCredentialGitEntry] {
+        &self.bound_git
+    }
+
+    pub fn bound_trust_bundle(&self) -> Option<&'static str> {
+        self.bound_trust_bundle
     }
 
     /// The same interception with GitHub's hosts bound: `placeholder` is

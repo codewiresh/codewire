@@ -614,6 +614,39 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn add_bound_credential(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::AddBoundCredentialRequest>,
+    ) -> ServiceResult<proto::AddBoundCredentialResponse> {
+        let authority = authority(&ctx)?;
+        let mut request = request.to_owned_message();
+        let value = zeroize::Zeroizing::new(std::mem::take(&mut request.token));
+        let metadata = self
+            .owner
+            .add_bound_credential(
+                authority,
+                super::bound::BoundCredentialInput {
+                    name: request.name,
+                    hosts: request.hosts,
+                    presentation: request.presentation,
+                    headers: request.headers,
+                    scheme: request.scheme,
+                    username: request.username,
+                    env_var: request.env_var,
+                    prefix: request.prefix,
+                    value,
+                    expires_at_unix: request.expires_at_unix,
+                },
+            )
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::AddBoundCredentialResponse {
+            credential: Some(credential(metadata)).into(),
+            ..Default::default()
+        })
+    }
+
     async fn revoke_credential(
         &self,
         ctx: RequestContext,
@@ -739,6 +772,32 @@ pub(super) fn credential(metadata: CredentialMetadata) -> proto::Credential {
                 ..Default::default()
             })
             .into(),
+        bound_binding: metadata
+            .bound_binding
+            .map(|binding| {
+                let (presentation, headers, scheme, username) = match binding.presentation {
+                    codewire_access::StoredPresentation::Header { headers, scheme } => {
+                        ("header".to_owned(), headers, scheme, None)
+                    }
+                    codewire_access::StoredPresentation::Basic { username } => {
+                        ("basic".to_owned(), Vec::new(), None, Some(username))
+                    }
+                    codewire_access::StoredPresentation::BasicUser => {
+                        ("basic-user".to_owned(), Vec::new(), None, None)
+                    }
+                };
+                proto::BoundCredentialBinding {
+                    hosts: binding.hosts,
+                    presentation,
+                    headers,
+                    scheme,
+                    username,
+                    env_var: binding.env_var,
+                    prefix: binding.prefix,
+                    ..Default::default()
+                }
+            })
+            .into(),
         status: match metadata.status {
             CredentialStatus::Active => proto::CredentialStatus::Active,
             CredentialStatus::Expired => proto::CredentialStatus::Expired,
@@ -843,7 +902,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         }
         Error::NameReservesProvider => (
             ConnectCode::InvalidArgument,
-            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
+            "a new credential name may not start with anthropic/, openai/, github/, ssh/, google/, registry/, bound/, gmail/, slack/, linq/, blooio/, sendblue/ or notion/",
         ),
         Error::GmailOAuthNotConfigured => (
             ConnectCode::FailedPrecondition,

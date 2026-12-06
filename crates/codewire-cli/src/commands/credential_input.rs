@@ -30,7 +30,7 @@ const MAX_SSH_PASSPHRASE_BYTES: usize = 1024;
 
 #[derive(Debug)]
 pub(super) enum CredentialOperation {
-    Credential(CredentialsCommand),
+    Credential(Box<CredentialsCommand>),
     Profile(CredentialProfileCommand),
     /// `--profile NAME generate ssh`: generate the identity, then set it as
     /// the profile's SSH key.
@@ -303,7 +303,7 @@ pub(super) fn resolve_credential_operation(
                 );
                 CredentialOperation::Profile(CredentialProfileCommand::Default(args))
             }
-            command => CredentialOperation::Credential(command),
+            command => CredentialOperation::Credential(Box::new(command)),
         });
     };
 
@@ -747,6 +747,7 @@ pub(super) enum AddKind {
     ApiKey,
     SshKey,
     Registry,
+    Bound,
 }
 
 /// The types `add`'s own flow runs, the same in both placements, each with
@@ -765,6 +766,7 @@ pub(super) fn add_providers() -> Vec<(&'static str, AddKind, &'static str)> {
             let kind = match row.flow {
                 CredentialFlow::SshKey => AddKind::SshKey,
                 CredentialFlow::Registry => AddKind::Registry,
+                CredentialFlow::Bound => AddKind::Bound,
                 CredentialFlow::Paste | CredentialFlow::SignIn => AddKind::ApiKey,
             };
             (row.word, kind, row.label)
@@ -784,13 +786,14 @@ pub(super) fn add_kind(provider: &str) -> Option<AddKind> {
 /// every word some command takes, the hidden alias, and words none takes.
 /// The picker tests check each placement's acceptance over these (#5446).
 #[cfg(test)]
-pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 14] = [
+pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 15] = [
     "codex",
     "openai",
     "github",
     "anthropic",
     "ssh",
     "registry",
+    "bound",
     "claude",
     "claude-token",
     "claude-subscription",
@@ -802,7 +805,7 @@ pub(super) const PROVIDER_WORDS_FOR_TESTS: [&str; 14] = [
 ];
 
 /// How a credentials command names one credential.
-pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google or registry), name:NAME or id:UUID";
+pub(super) const SELECTOR_HELP: &str = "Credential name, PROVIDER/NAME (anthropic, openai, github, ssh, google, registry or bound), name:NAME or id:UUID";
 
 /// Asks for the value of a credential of `kind` for `provider`, in plain
 /// words: what to paste and where to get it (#4715). The input is hidden.
@@ -836,6 +839,7 @@ pub(super) fn paste_prompt(provider: &str, kind: CredentialAuthKind) -> String {
         ("registry", CredentialAuthKind::AccessToken) => {
             "Paste your registry password or access token".to_owned()
         }
+        ("bound", CredentialAuthKind::AccessToken) => "Paste your host-bound token".to_owned(),
         (provider, _) => format!("Paste the {provider} {what}"),
     }
 }
@@ -1438,8 +1442,9 @@ pub(super) use profile_slot::CLAUDE_SLOT_ALIAS;
 use profile_slot::PROFILE_PROVIDERS;
 pub(super) use profile_slot::{
     PROFILE_SLOTS, ProfileSlotParser, SLOT_HELP, UNSUPPORTED_PROFILE_SLOT, canonical_profile_slot,
-    is_registry_slot, profile_registry_slot_for, profile_set_credential, profile_slot_for,
-    profile_unset_slot, slot_provider, supported_profile_slot,
+    is_bound_slot, is_registry_slot, profile_bound_slot_for, profile_registry_slot_for,
+    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
+    supported_profile_slot,
 };
 
 #[cfg(test)]
@@ -1466,9 +1471,11 @@ mod tests {
         let mut slots: BTreeSet<&str> = types::cli_credential_types()
             .flat_map(|row| row.slots.iter().copied())
             .collect();
-        // Container registries bind per credential (`bound/<id>`) under the
-        // `registry` CLI selector rather than a single capability slot.
+        // Container registries and host-bound tokens bind per credential
+        // (`bound/<id>`) under the `registry` / `bound` CLI selectors rather
+        // than a single capability slot.
         slots.insert("registry");
+        slots.insert("bound");
         assert_eq!(BTreeSet::from(PROFILE_SLOTS), slots);
         let providers: BTreeSet<&str> = types::cli_credential_types()
             .map(|row| row.provider)

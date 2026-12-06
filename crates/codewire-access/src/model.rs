@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AccessError, AccessProfileId, AccessProfileName, BoundCredentialSlot, BrokerOperationId,
     BrokerRouteId, CapabilitySlot, CredentialId, EnvironmentId, OwnerId, ProviderId, ReservedHosts,
-    StoredRegistryBinding,
+    StoredBoundCredentialBinding, StoredRegistryBinding,
 };
 
 const MAX_LABEL_BYTES: usize = 256;
@@ -144,6 +144,8 @@ pub struct CredentialMetadata {
     pub ssh_public_key: Option<SshPublicKeyMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_binding: Option<StoredRegistryBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_binding: Option<StoredBoundCredentialBinding>,
     pub status: CredentialStatus,
     /// Hard deadline for credential use, including refresh. OAuth access-token
     /// expiry is a separate provider detail inside the protected material.
@@ -193,6 +195,7 @@ impl CredentialMetadata {
         if self.provider.as_str() == "registry" || self.registry_binding.is_some() {
             if self.provider.as_str() != "registry"
                 || self.authentication_kind != CredentialAuthKind::AccessToken
+                || self.bound_binding.is_some()
             {
                 return Err(AccessError::InvalidField {
                     field: "registry credential metadata",
@@ -206,6 +209,25 @@ impl CredentialMetadata {
                 .parse(&ReservedHosts::default())
                 .map_err(|_| AccessError::InvalidField {
                     field: "registry binding metadata",
+                })?;
+        }
+        if self.provider.as_str() == "bound" || self.bound_binding.is_some() {
+            if self.provider.as_str() != "bound"
+                || self.authentication_kind != CredentialAuthKind::AccessToken
+                || self.registry_binding.is_some()
+            {
+                return Err(AccessError::InvalidField {
+                    field: "bound credential metadata",
+                });
+            }
+            self.bound_binding
+                .as_ref()
+                .ok_or(AccessError::InvalidField {
+                    field: "bound credential metadata",
+                })?
+                .parse(&ReservedHosts::default())
+                .map_err(|_| AccessError::InvalidField {
+                    field: "bound credential metadata",
                 })?;
         }
         if self.revocation_generation == 0 {

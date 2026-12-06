@@ -100,6 +100,21 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
       preset: "ghcr",
     },
   };
+  const boundCredential = {
+    ...credential,
+    id: "credential-bound",
+    name: "vendor-api",
+    provider: "bound",
+    authenticationKind: "CREDENTIAL_AUTHENTICATION_KIND_ACCESS_TOKEN",
+    boundBinding: {
+      hosts: ["api.vendor.example.com"],
+      presentation: "header",
+      headers: ["authorization"],
+      scheme: "Bearer",
+      envVar: "VENDOR_TOKEN",
+      prefix: "vt_",
+    },
+  };
   const challenge = { verificationUrl: "https://auth.openai.com/codex/device",
     userCode: "SYNTHETIC-CODE", expiresAtUnix: maximum.toString() };
   const calls: { method: string; body: Record<string, any> }[] = [];
@@ -137,7 +152,11 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
                 ? registryCredential
                 : body.name === "registry-missing-binding"
                   ? { ...registryCredential, registryBinding: undefined }
-                  : { ...credential, status: statuses[body.name] ?? credential.status } });
+                  : body.name === "bound"
+                    ? boundCredential
+                    : body.name === "bound-missing-binding"
+                      ? { ...boundCredential, boundBinding: undefined }
+                      : { ...credential, status: statuses[body.name] ?? credential.status } });
       }
       if (method === "RevokeCredential") {
         if (body.credentialId === "stale") return unary({ code: "aborted", message: "stale revision" }, 409);
@@ -226,6 +245,21 @@ async function checkCredentialTransport(assertTimers: (expected: number) => Prom
   await assert.rejects(
     cw.credentials.getByName("registry-missing-binding"),
     /registry binding metadata exactly for registry credentials/,
+  );
+  const bound = await cw.credentials.getByName("bound");
+  assert.equal(bound.provider, "bound");
+  assert.deepEqual(bound.bound_binding, {
+    hosts: ["api.vendor.example.com"],
+    presentation: "header",
+    headers: ["authorization"],
+    scheme: "Bearer",
+    username: undefined,
+    env_var: "VENDOR_TOKEN",
+    prefix: "vt_",
+  });
+  await assert.rejects(
+    cw.credentials.getByName("bound-missing-binding"),
+    /bound binding metadata exactly for bound credentials/,
   );
   assert.equal((await cw.credentials.revoke("credential-one", exact)).status, "revoked");
   assert.equal(calls.at(-1)!.body.expectedRevocationGeneration, exact.toString());

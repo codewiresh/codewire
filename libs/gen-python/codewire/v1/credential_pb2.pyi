@@ -119,7 +119,7 @@ class ListGithubRepositoriesResponse(_message.Message):
     def __init__(self, repositories: _Optional[_Iterable[_Union[GithubRepository, _Mapping]]] = ..., next_page_token: _Optional[str] = ...) -> None: ...
 
 class Credential(_message.Message):
-    __slots__ = ("id", "name", "provider", "authentication_kind", "account_hint", "status", "expires_at_unix", "revocation_generation", "ssh_public_key", "registry_binding")
+    __slots__ = ("id", "name", "provider", "authentication_kind", "account_hint", "status", "expires_at_unix", "revocation_generation", "ssh_public_key", "registry_binding", "bound_binding")
     ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
@@ -130,6 +130,7 @@ class Credential(_message.Message):
     REVOCATION_GENERATION_FIELD_NUMBER: _ClassVar[int]
     SSH_PUBLIC_KEY_FIELD_NUMBER: _ClassVar[int]
     REGISTRY_BINDING_FIELD_NUMBER: _ClassVar[int]
+    BOUND_BINDING_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     provider: str
@@ -140,7 +141,26 @@ class Credential(_message.Message):
     revocation_generation: int
     ssh_public_key: SshPublicKey
     registry_binding: RegistryBinding
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[str] = ..., authentication_kind: _Optional[_Union[CredentialAuthenticationKind, str]] = ..., account_hint: _Optional[str] = ..., status: _Optional[_Union[CredentialStatus, str]] = ..., expires_at_unix: _Optional[int] = ..., revocation_generation: _Optional[int] = ..., ssh_public_key: _Optional[_Union[SshPublicKey, _Mapping]] = ..., registry_binding: _Optional[_Union[RegistryBinding, _Mapping]] = ...) -> None: ...
+    bound_binding: BoundCredentialBinding
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., provider: _Optional[str] = ..., authentication_kind: _Optional[_Union[CredentialAuthenticationKind, str]] = ..., account_hint: _Optional[str] = ..., status: _Optional[_Union[CredentialStatus, str]] = ..., expires_at_unix: _Optional[int] = ..., revocation_generation: _Optional[int] = ..., ssh_public_key: _Optional[_Union[SshPublicKey, _Mapping]] = ..., registry_binding: _Optional[_Union[RegistryBinding, _Mapping]] = ..., bound_binding: _Optional[_Union[BoundCredentialBinding, _Mapping]] = ...) -> None: ...
+
+class BoundCredentialBinding(_message.Message):
+    __slots__ = ("hosts", "presentation", "headers", "scheme", "prefix", "username", "env_var")
+    HOSTS_FIELD_NUMBER: _ClassVar[int]
+    PRESENTATION_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    SCHEME_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    ENV_VAR_FIELD_NUMBER: _ClassVar[int]
+    hosts: _containers.RepeatedScalarFieldContainer[str]
+    presentation: str
+    headers: _containers.RepeatedScalarFieldContainer[str]
+    scheme: str
+    prefix: str
+    username: str
+    env_var: str
+    def __init__(self, hosts: _Optional[_Iterable[str]] = ..., presentation: _Optional[str] = ..., headers: _Optional[_Iterable[str]] = ..., scheme: _Optional[str] = ..., prefix: _Optional[str] = ..., username: _Optional[str] = ..., env_var: _Optional[str] = ...) -> None: ...
 
 class RegistryBinding(_message.Message):
     __slots__ = ("registry_hosts", "username", "token_endpoint", "preset")
@@ -507,6 +527,36 @@ class AddRegistryCredentialRequest(_message.Message):
     def __init__(self, name: _Optional[str] = ..., registry_hosts: _Optional[_Iterable[str]] = ..., username: _Optional[str] = ..., token_endpoint: _Optional[str] = ..., preset: _Optional[str] = ..., password: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
 
 class AddRegistryCredentialResponse(_message.Message):
+    __slots__ = ("credential",)
+    CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
+    credential: Credential
+    def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
+
+class AddBoundCredentialRequest(_message.Message):
+    __slots__ = ("name", "hosts", "presentation", "headers", "scheme", "prefix", "username", "env_var", "token", "expires_at_unix")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    HOSTS_FIELD_NUMBER: _ClassVar[int]
+    PRESENTATION_FIELD_NUMBER: _ClassVar[int]
+    HEADERS_FIELD_NUMBER: _ClassVar[int]
+    SCHEME_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    ENV_VAR_FIELD_NUMBER: _ClassVar[int]
+    TOKEN_FIELD_NUMBER: _ClassVar[int]
+    EXPIRES_AT_UNIX_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    hosts: _containers.RepeatedScalarFieldContainer[str]
+    presentation: str
+    headers: _containers.RepeatedScalarFieldContainer[str]
+    scheme: str
+    prefix: str
+    username: str
+    env_var: str
+    token: bytes
+    expires_at_unix: int
+    def __init__(self, name: _Optional[str] = ..., hosts: _Optional[_Iterable[str]] = ..., presentation: _Optional[str] = ..., headers: _Optional[_Iterable[str]] = ..., scheme: _Optional[str] = ..., prefix: _Optional[str] = ..., username: _Optional[str] = ..., env_var: _Optional[str] = ..., token: _Optional[bytes] = ..., expires_at_unix: _Optional[int] = ...) -> None: ...
+
+class AddBoundCredentialResponse(_message.Message):
     __slots__ = ("credential",)
     CREDENTIAL_FIELD_NUMBER: _ClassVar[int]
     credential: Credential

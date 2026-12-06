@@ -86,7 +86,7 @@ ENVIRONMENT_PROJECTION_SOURCE_USER: EnvironmentProjectionSource
 ENVIRONMENT_PROJECTION_SOURCE_PROJECT_ENVIRONMENT: EnvironmentProjectionSource
 
 class CredentialBridgeOpen(_message.Message):
-    __slots__ = ("protocol_version", "environment_id", "environment_generation", "capabilities", "placeholders", "managed_credential_clients", "projection_selection_sha256", "registry_credentials")
+    __slots__ = ("protocol_version", "environment_id", "environment_generation", "capabilities", "placeholders", "managed_credential_clients", "projection_selection_sha256", "registry_credentials", "bound_credentials")
     PROTOCOL_VERSION_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
     ENVIRONMENT_GENERATION_FIELD_NUMBER: _ClassVar[int]
@@ -95,6 +95,7 @@ class CredentialBridgeOpen(_message.Message):
     MANAGED_CREDENTIAL_CLIENTS_FIELD_NUMBER: _ClassVar[int]
     PROJECTION_SELECTION_SHA256_FIELD_NUMBER: _ClassVar[int]
     REGISTRY_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
+    BOUND_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
     protocol_version: int
     environment_id: str
     environment_generation: int
@@ -103,7 +104,8 @@ class CredentialBridgeOpen(_message.Message):
     managed_credential_clients: str
     projection_selection_sha256: bytes
     registry_credentials: _containers.RepeatedCompositeFieldContainer[CredentialBridgeRegistryCredential]
-    def __init__(self, protocol_version: _Optional[int] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., capabilities: _Optional[_Iterable[str]] = ..., placeholders: _Optional[_Iterable[_Union[CredentialBridgePlaceholder, _Mapping]]] = ..., managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[bytes] = ..., registry_credentials: _Optional[_Iterable[_Union[CredentialBridgeRegistryCredential, _Mapping]]] = ...) -> None: ...
+    bound_credentials: _containers.RepeatedCompositeFieldContainer[CredentialBridgeBoundCredential]
+    def __init__(self, protocol_version: _Optional[int] = ..., environment_id: _Optional[str] = ..., environment_generation: _Optional[int] = ..., capabilities: _Optional[_Iterable[str]] = ..., placeholders: _Optional[_Iterable[_Union[CredentialBridgePlaceholder, _Mapping]]] = ..., managed_credential_clients: _Optional[str] = ..., projection_selection_sha256: _Optional[bytes] = ..., registry_credentials: _Optional[_Iterable[_Union[CredentialBridgeRegistryCredential, _Mapping]]] = ..., bound_credentials: _Optional[_Iterable[_Union[CredentialBridgeBoundCredential, _Mapping]]] = ...) -> None: ...
 
 class CredentialBridgePlaceholder(_message.Message):
     __slots__ = ("capability_slot", "placeholder")
@@ -122,6 +124,22 @@ class CredentialBridgeRegistryCredential(_message.Message):
     username: str
     placeholder: str
     def __init__(self, registry_hosts: _Optional[_Iterable[str]] = ..., username: _Optional[str] = ..., placeholder: _Optional[str] = ...) -> None: ...
+
+class CredentialBridgeBoundCredential(_message.Message):
+    __slots__ = ("hosts", "presentation", "env_var", "username", "prefix", "placeholder")
+    HOSTS_FIELD_NUMBER: _ClassVar[int]
+    PRESENTATION_FIELD_NUMBER: _ClassVar[int]
+    ENV_VAR_FIELD_NUMBER: _ClassVar[int]
+    USERNAME_FIELD_NUMBER: _ClassVar[int]
+    PREFIX_FIELD_NUMBER: _ClassVar[int]
+    PLACEHOLDER_FIELD_NUMBER: _ClassVar[int]
+    hosts: _containers.RepeatedScalarFieldContainer[str]
+    presentation: str
+    env_var: str
+    username: str
+    prefix: str
+    placeholder: str
+    def __init__(self, hosts: _Optional[_Iterable[str]] = ..., presentation: _Optional[str] = ..., env_var: _Optional[str] = ..., username: _Optional[str] = ..., prefix: _Optional[str] = ..., placeholder: _Optional[str] = ...) -> None: ...
 
 class CredentialHttpHeader(_message.Message):
     __slots__ = ("name", "value")

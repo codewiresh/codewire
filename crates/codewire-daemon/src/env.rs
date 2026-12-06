@@ -117,6 +117,24 @@ fn build_managed_process_env_from(
     let managed = config
         .managed_credential_clients
         .for_placement_intercepted(placement, config.interception.as_ref());
+    let managed = match config.interception.as_ref() {
+        Some(interception)
+            if !interception.bound_env().is_empty() || !interception.bound_git().is_empty() =>
+        {
+            let trust_bundle = interception
+                .bound_trust_bundle()
+                .or_else(|| interception.github_trust_bundle())
+                .unwrap_or(codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH);
+            managed
+                .with_intercepted_bound_credentials(
+                    interception.bound_env(),
+                    interception.bound_git(),
+                    trust_bundle,
+                )
+                .map_err(|_| managed_environment_collision())?
+        }
+        _ => managed,
+    };
     let managed_names = managed.environment.keys().cloned().collect::<BTreeSet<_>>();
     let selected_reserved = config
         .managed_credential_clients

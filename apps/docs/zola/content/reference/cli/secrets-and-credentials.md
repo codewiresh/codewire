@@ -122,6 +122,7 @@ terminal it needs `--key-file`. A flag the type doesn't take, such as
 | `antigravity` | Antigravity: Google browser sign-in; paste the callback URL or code shown |
 | `ssh` | an Ed25519 key `cw` generates (public key printed), or an imported OpenSSH key file |
 | `registry` | Docker Hub, GHCR, or private registry host, username, and password or token from stdin |
+| `bound` | Host-bound token: exact hosts, header/scheme or Basic username, and token from stdin |
 | `gmail` | Gmail: Google sign-in; defaults to read and draft at the front door |
 | `slack` | Slack: Slack sign-in |
 | `notion` | Notion: Notion sign-in |

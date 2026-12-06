@@ -35,6 +35,8 @@ pub(in crate::commands) struct CredentialView {
     ssh_public_key: Option<codewire_access::SshPublicKeyMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     registry_binding: Option<codewire_access::StoredRegistryBinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bound_binding: Option<codewire_access::StoredBoundCredentialBinding>,
     status: &'static str,
     expires_at_unix: Option<u64>,
     revocation_generation: u64,
@@ -67,6 +69,7 @@ impl From<&CredentialRecord> for CredentialView {
             account_hint: record.metadata.account_hint.clone(),
             ssh_public_key: record.metadata.ssh_public_key.clone(),
             registry_binding: record.metadata.registry_binding.clone(),
+            bound_binding: record.metadata.bound_binding.clone(),
             status: status_label(record.metadata.status),
             expires_at_unix: record.metadata.expires_at_unix,
             revocation_generation: record.metadata.revocation_generation,
@@ -126,6 +129,27 @@ impl CredentialView {
                     username: binding.username.clone(),
                     token_endpoint: binding.token_endpoint.clone(),
                     preset: binding.preset.clone(),
+                }
+            }),
+            bound_binding: credential.bound_binding.as_option().map(|binding| {
+                let presentation = match binding.presentation.as_str() {
+                    "basic" => codewire_access::StoredPresentation::Basic {
+                        username: binding
+                            .username
+                            .clone()
+                            .unwrap_or_else(|| "x-access-token".to_owned()),
+                    },
+                    "basic-user" => codewire_access::StoredPresentation::BasicUser,
+                    _ => codewire_access::StoredPresentation::Header {
+                        headers: binding.headers.clone(),
+                        scheme: binding.scheme.clone(),
+                    },
+                };
+                codewire_access::StoredBoundCredentialBinding {
+                    hosts: binding.hosts.clone(),
+                    presentation,
+                    env_var: binding.env_var.clone(),
+                    prefix: binding.prefix.clone(),
                 }
             }),
             status: cloud_status(credential)?,
@@ -583,7 +607,7 @@ pub(in crate::commands) mod refusal {
                 .collect(),
         );
         format!(
-            "{provider} has no key to add; `add` takes an API key ({api_keys}), a container registry with `add registry`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for {connect_types}"
+            "{provider} has no key to add; `add` takes an API key ({api_keys}), a container registry with `add registry`, a host-bound token with `add bound`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for {connect_types}"
         )
     }
 
@@ -951,6 +975,35 @@ pub(in crate::commands) fn format_credentials_text_with_style(
                 binding.registry_hosts.join(", "),
                 binding.username
             ));
+        }
+        if let Some(binding) = &view.bound_binding {
+            match &binding.presentation {
+                codewire_access::StoredPresentation::Header { headers, scheme } => {
+                    let scheme_text = scheme.as_deref().unwrap_or("none");
+                    let var_text = binding
+                        .env_var
+                        .as_deref()
+                        .map(|v| format!("  env: {v}"))
+                        .unwrap_or_default();
+                    output.push_str(&format!(
+                        "  hosts: {}  header: {} ({scheme_text}){var_text}\n",
+                        binding.hosts.join(", "),
+                        headers.join(", "),
+                    ));
+                }
+                codewire_access::StoredPresentation::Basic { username } => {
+                    output.push_str(&format!(
+                        "  hosts: {}  basic username: {username}\n",
+                        binding.hosts.join(", "),
+                    ));
+                }
+                codewire_access::StoredPresentation::BasicUser => {
+                    output.push_str(&format!(
+                        "  hosts: {}  basic-user\n",
+                        binding.hosts.join(", ")
+                    ));
+                }
+            }
         }
     }
     output
@@ -1574,6 +1627,7 @@ mod tests {
         assert_eq!(label("google", Kind::Oauth), "Antigravity");
         assert_eq!(label("ssh", Kind::SshKey), "SSH key");
         assert_eq!(label("registry", Kind::AccessToken), "Container registry");
+        assert_eq!(label("bound", Kind::AccessToken), "Host-bound token");
         for row in &codewire_access::CREDENTIAL_TYPES {
             assert_eq!(
                 kind_label(row.provider, authentication_kind_label(row.form)),
@@ -1584,7 +1638,7 @@ mod tests {
         }
         assert_eq!(
             refusal::add_unsupported("mistral"),
-            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), a container registry with `add registry`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
+            "mistral has no key to add; `add` takes an API key (anthropic, openai or gemini), a container registry with `add registry`, a host-bound token with `add bound`, or an SSH key with `add ssh --key-file PATH`. Use `connect` for Codex, GitHub, Claude (token) (`connect claude-token`) or Antigravity"
         );
     }
 

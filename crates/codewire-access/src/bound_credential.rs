@@ -348,6 +348,23 @@ impl BoundCredentialPlaceholder {
         Ok(Self(value.to_owned()))
     }
 
+    /// Parse a projected wire placeholder whose optional prefix is embedded
+    /// before the `cwp1_` tag (for example `vt_cwp1_...` or `cwp1_...`).
+    pub fn parse_projected(value: &str) -> Result<Self, AccessError> {
+        let invalid = AccessError::InvalidField {
+            field: "bound credential placeholder",
+        };
+        let tag_pos = value
+            .find(CREDENTIAL_PLACEHOLDER_TAG)
+            .ok_or(invalid.clone())?;
+        let prefix = if tag_pos == 0 {
+            None
+        } else {
+            Some(PlaceholderPrefix::parse(&value[..tag_pos]).map_err(|_| invalid.clone())?)
+        };
+        Self::parse(value, prefix.as_ref())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

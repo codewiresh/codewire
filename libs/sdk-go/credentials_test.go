@@ -60,6 +60,23 @@ func registryCredentialProto() *codewirev1.Credential {
 		}}
 }
 
+func boundCredentialProto() *codewirev1.Credential {
+	scheme := "Bearer"
+	envVar := "VENDOR_TOKEN"
+	prefix := "vt_"
+	return &codewirev1.Credential{Id: "credential-bound", Name: "vendor-api", Provider: "bound",
+		AuthenticationKind: codewirev1.CredentialAuthenticationKind_CREDENTIAL_AUTHENTICATION_KIND_ACCESS_TOKEN,
+		Status:             codewirev1.CredentialStatus_CREDENTIAL_STATUS_ACTIVE, RevocationGeneration: credentialExact,
+		BoundBinding: &codewirev1.BoundCredentialBinding{
+			Hosts:        []string{"api.vendor.example.com"},
+			Presentation: "header",
+			Headers:      []string{"authorization"},
+			Scheme:       &scheme,
+			EnvVar:       &envVar,
+			Prefix:       &prefix,
+		}}
+}
+
 func (f *credentialFixture) record(method string, message proto.Message) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -106,6 +123,14 @@ func (f *credentialFixture) GetCredential(_ context.Context, req *connect.Reques
 	if req.Msg.GetName() == "registry-missing-binding" {
 		value := registryCredentialProto()
 		value.RegistryBinding = nil
+		return connect.NewResponse(&codewirev1.GetCredentialResponse{Credential: value}), nil
+	}
+	if req.Msg.GetName() == "bound" {
+		return connect.NewResponse(&codewirev1.GetCredentialResponse{Credential: boundCredentialProto()}), nil
+	}
+	if req.Msg.GetName() == "bound-missing-binding" {
+		value := boundCredentialProto()
+		value.BoundBinding = nil
 		return connect.NewResponse(&codewirev1.GetCredentialResponse{Credential: value}), nil
 	}
 	value := credentialProto()
@@ -226,6 +251,13 @@ func TestCredentialsMetadataAndExactLifecycle(t *testing.T) {
 	}
 	if _, err := c.Credentials.GetByName(ctx, "registry-missing-binding"); err == nil {
 		t.Fatal("accepted registry credential without binding metadata")
+	}
+	boundValue, err := c.Credentials.GetByName(ctx, "bound")
+	if err != nil || boundValue.BoundBinding == nil || len(boundValue.BoundBinding.Hosts) != 1 || boundValue.BoundBinding.Hosts[0] != "api.vendor.example.com" || boundValue.BoundBinding.Presentation != "header" || boundValue.BoundBinding.Scheme == nil || *boundValue.BoundBinding.Scheme != "Bearer" || boundValue.BoundBinding.EnvVar == nil || *boundValue.BoundBinding.EnvVar != "VENDOR_TOKEN" || boundValue.BoundBinding.Prefix == nil || *boundValue.BoundBinding.Prefix != "vt_" {
+		t.Fatalf("bound binding metadata changed: %#v %v", boundValue, err)
+	}
+	if _, err := c.Credentials.GetByName(ctx, "bound-missing-binding"); err == nil {
+		t.Fatal("accepted bound credential without binding metadata")
 	}
 	if _, err = c.Credentials.Get(ctx, "credential-one"); err != nil {
 		t.Fatal(err)

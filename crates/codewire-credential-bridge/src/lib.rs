@@ -124,14 +124,28 @@ pub struct EpochRegistryProjection {
     pub placeholder: codewire_access::RegistryPlaceholder,
 }
 
+/// One generic host-bound (`header` or `basic`) credential projected on
+/// `CredentialBridgeOpen` (#5043). Carries only canonical hosts, presentation,
+/// non-secret env var or username, and `cwp1_` placeholder — never the real
+/// token value.
+#[derive(Clone, Debug)]
+pub struct EpochBoundCredentialProjection {
+    pub hosts: Vec<String>,
+    pub presentation: String,
+    pub env_var: Option<codewire_access::BoundCredentialEnvVar>,
+    pub username: Option<String>,
+    pub placeholder: codewire_access::BoundCredentialPlaceholder,
+}
+
 /// Hot-synced epoch projection state carried on `CredentialBridgeOpen`
-/// (#4001, #6736, #5967). Material-free.
+/// (#4001, #6736, #5967, #5043). Material-free.
 #[derive(Clone, Debug, Default)]
 pub struct EpochProjection {
     pub placeholders: ProjectedPlaceholders,
     pub managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
     pub projection_selection_sha256: Option<[u8; 32]>,
     pub registry_credentials: Vec<EpochRegistryProjection>,
+    pub bound_credentials: Vec<EpochBoundCredentialProjection>,
 }
 
 /// Snapshot broadcast whenever a new bridge epoch activates (#6736).
@@ -1134,6 +1148,7 @@ impl PreparedBridgeConnection {
                 managed_credential_clients: None,
                 projection_selection_sha256: None,
                 registry_credentials: Vec::new(),
+                bound_credentials: Vec::new(),
             },
             replacement,
         )

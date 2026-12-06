@@ -212,6 +212,31 @@ pub(super) async fn add_registry(
         .ok_or(Error::PublicationUnknown)
 }
 
+pub(super) async fn add_bound(
+    shared: &Shared,
+    scope: &Scope,
+    name: String,
+    binding: codewire_access::StoredBoundCredentialBinding,
+    expires_at_unix: Option<u64>,
+    material: ProtectedValue,
+) -> Result<CredentialMetadata, Error> {
+    let prepared = scope
+        .wait(shared.store.prepare_bound_creation(
+            &scope.owner,
+            name,
+            binding,
+            expires_at_unix,
+            &material,
+        ))
+        .await?
+        .map_err(store_error)?;
+    drop(material);
+    publish(shared, scope, Mutation::Create(Box::new(prepared)))
+        .await
+        .result?
+        .ok_or(Error::PublicationUnknown)
+}
+
 pub(super) async fn rename(
     shared: &Shared,
     scope: &Scope,
@@ -250,15 +275,34 @@ pub(super) async fn rotate_api_key(
     if expected.metadata.revocation_generation != revision {
         return Err(Error::StaleRevision);
     }
-    if expected.metadata.authentication_kind != CredentialAuthKind::ApiKey {
+    if expected.metadata.provider.as_str() == "bound"
+        && expected.metadata.authentication_kind == CredentialAuthKind::AccessToken
+    {
+        if let Some(expiry) = expires_at_unix
+            && expiry <= super::unix_now()?
+        {
+            return Err(Error::InvalidInput);
+        }
+        let parsed = expected
+            .metadata
+            .bound_binding
+            .as_ref()
+            .ok_or(Error::InvalidInput)?
+            .parse(&codewire_access::ReservedHosts::default())
+            .map_err(|_| Error::InvalidInput)?;
+        parsed
+            .validate_value(material.expose_secret())
+            .map_err(|_| Error::InvalidInput)?;
+    } else if expected.metadata.authentication_kind == CredentialAuthKind::ApiKey {
+        super::validate_api_key(
+            expected.metadata.provider.as_str(),
+            &expected.metadata.display_name,
+            material.expose_secret(),
+            expires_at_unix,
+        )?;
+    } else {
         return Err(Error::InvalidInput);
     }
-    super::validate_api_key(
-        expected.metadata.provider.as_str(),
-        &expected.metadata.display_name,
-        material.expose_secret(),
-        expires_at_unix,
-    )?;
     let prepared = scope
         .wait(shared.store.prepare_api_key_replacement(
             &scope.owner,

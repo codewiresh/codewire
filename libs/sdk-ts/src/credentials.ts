@@ -1,4 +1,5 @@
 import {
+  BoundCredentialBindingSchema,
   CredentialSchema,
   CredentialAuthenticationKind,
   CredentialStatus,
@@ -16,7 +17,7 @@ import type { CredentialClient, CredentialMutationClient, GithubRepositoryClient
 import { mapConnectError } from "./types.js";
 
 /** The providers a credential name is unique within. */
-export type CredentialProvider = "anthropic" | "openai" | "github" | "ssh" | "registry";
+export type CredentialProvider = "anthropic" | "openai" | "github" | "ssh" | "registry" | "bound";
 
 /** Personal platform metadata. No provider token or protected-store reference. */
 export interface Credential {
@@ -38,6 +39,8 @@ export interface Credential {
   ssh_public_key?: SshPublicKey;
   /** Non-secret Docker/OCI registry binding metadata; never password or token. */
   registry_binding?: RegistryBinding;
+  /** Non-secret host-bound credential metadata; never token value. */
+  bound_binding?: BoundCredentialBinding;
 }
 
 export interface SshPublicKey {
@@ -50,6 +53,16 @@ export interface RegistryBinding {
   username: string;
   token_endpoint?: string;
   preset?: string;
+}
+
+export interface BoundCredentialBinding {
+  hosts: string[];
+  presentation: string;
+  headers: string[];
+  scheme?: string;
+  username?: string;
+  env_var?: string;
+  prefix?: string;
 }
 
 /** Allowlisted repository metadata, never provider JSON or a checkout grant. */
@@ -136,12 +149,17 @@ export function assertCredentialConverterCoverage(): void {
     [1, "id"], [2, "name"], [3, "provider"], [4, "authentication_kind"],
     [5, "account_hint"], [6, "status"], [7, "expires_at_unix"],
     [8, "revocation_generation"], [9, "ssh_public_key"], [10, "registry_binding"],
+    [11, "bound_binding"],
   ]));
   assertFields("SSH public key", SshPublicKeySchema.fields, new Map([
     [1, "openssh"], [2, "fingerprint"],
   ]));
   assertFields("registry binding", RegistryBindingSchema.fields, new Map([
     [1, "registry_hosts"], [2, "username"], [3, "token_endpoint"], [4, "preset"],
+  ]));
+  assertFields("bound credential binding", BoundCredentialBindingSchema.fields, new Map([
+    [1, "hosts"], [2, "presentation"], [3, "headers"], [4, "scheme"],
+    [5, "prefix"], [6, "username"], [7, "env_var"],
   ]));
   assertFields("credential lookup", GetCredentialRequestSchema.fields, new Map([
     [1, "credential_id"], [2, "name"], [3, "provider"],
@@ -184,6 +202,13 @@ function fromCredential(value: ProtoCredential | undefined): Credential {
       "credential response must contain registry binding metadata exactly for registry credentials",
     );
   }
+  if (
+    (value.provider === "bound") !== (value.boundBinding !== undefined)
+  ) {
+    throw new Error(
+      "credential response must contain bound binding metadata exactly for bound credentials",
+    );
+  }
   return {
     id: value.id, name: value.name, provider: value.provider, authentication_kind,
     account_hint: value.accountHint,
@@ -202,6 +227,17 @@ function fromCredential(value: ProtoCredential | undefined): Credential {
           username: value.registryBinding.username,
           token_endpoint: value.registryBinding.tokenEndpoint,
           preset: value.registryBinding.preset,
+        }
+      : undefined,
+    bound_binding: value.boundBinding
+      ? {
+          hosts: [...value.boundBinding.hosts],
+          presentation: value.boundBinding.presentation,
+          headers: [...value.boundBinding.headers],
+          scheme: value.boundBinding.scheme,
+          username: value.boundBinding.username,
+          env_var: value.boundBinding.envVar,
+          prefix: value.boundBinding.prefix,
         }
       : undefined,
   };

@@ -181,6 +181,28 @@ impl PreparedHostedCredentialBridge {
         projection_selection_sha256: Option<[u8; 32]>,
         registry_credentials: Vec<v1::CredentialBridgeRegistryCredential>,
     ) -> Result<CredentialBridgeResponseSender, SessionClientError> {
+        self.activate_with_bound(
+            capabilities,
+            placeholders,
+            managed_credential_clients,
+            projection_selection_sha256,
+            registry_credentials,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::activate_with_registry`] plus generic host-bound `header` and
+    /// `basic` credential placeholders (#5043).
+    pub async fn activate_with_bound(
+        self,
+        capabilities: &[String],
+        placeholders: &codewire_access::ProjectedPlaceholders,
+        managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+        projection_selection_sha256: Option<[u8; 32]>,
+        registry_credentials: Vec<v1::CredentialBridgeRegistryCredential>,
+        bound_credentials: Vec<v1::CredentialBridgeBoundCredential>,
+    ) -> Result<CredentialBridgeResponseSender, SessionClientError> {
         let forwarded =
             known_credential_bridge_capabilities(capabilities.iter().map(String::as_str));
         self.input
@@ -205,6 +227,7 @@ impl PreparedHostedCredentialBridge {
                             .map(|digest| digest.to_vec())
                             .unwrap_or_default(),
                         registry_credentials,
+                        bound_credentials,
                     },
                 )),
             })

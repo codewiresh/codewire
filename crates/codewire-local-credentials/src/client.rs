@@ -1396,6 +1396,7 @@ pub(crate) fn credential_from_proto(value: v1::Credential) -> Result<CredentialR
             fingerprint: key.fingerprint,
         }),
         registry_binding: None,
+        bound_binding: None,
         status: status_from_proto(value.status)?,
         expires_at_unix: value.expires_at_unix,
         revocation_generation: value.revocation_generation,

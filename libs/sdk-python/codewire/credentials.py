@@ -28,6 +28,18 @@ class RegistryBinding(TypedDict):
     preset: str | None
 
 
+class BoundCredentialBinding(TypedDict):
+    """Non-secret host-bound credential metadata; never token value."""
+
+    hosts: list[str]
+    presentation: str
+    headers: list[str]
+    scheme: str | None
+    username: str | None
+    env_var: str | None
+    prefix: str | None
+
+
 class Credential(TypedDict):
     """Metadata only; no provider token or protected-store reference."""
 
@@ -41,6 +53,7 @@ class Credential(TypedDict):
     revocation_generation: int
     ssh_public_key: SshPublicKey | None
     registry_binding: RegistryBinding | None
+    bound_binding: BoundCredentialBinding | None
 
 
 class GithubRepository(TypedDict):
@@ -136,6 +149,8 @@ def _credential(value: pb.Credential) -> Credential:
         raise RuntimeError("credential response contains mismatched SSH public metadata")
     if (value.provider == "registry") != value.HasField("registry_binding"):
         raise RuntimeError("credential response contains mismatched registry binding metadata")
+    if (value.provider == "bound") != value.HasField("bound_binding"):
+        raise RuntimeError("credential response contains mismatched bound credential metadata")
     return {
         "id": value.id, "name": value.name, "provider": value.provider,
         "authentication_kind": kinds[value.authentication_kind],
@@ -161,6 +176,31 @@ def _credential(value: pb.Credential) -> Credential:
                 else None
             ),
         } if value.HasField("registry_binding") else None,
+        "bound_binding": {
+            "hosts": list(value.bound_binding.hosts),
+            "presentation": value.bound_binding.presentation,
+            "headers": list(value.bound_binding.headers),
+            "scheme": (
+                value.bound_binding.scheme
+                if value.bound_binding.HasField("scheme")
+                else None
+            ),
+            "username": (
+                value.bound_binding.username
+                if value.bound_binding.HasField("username")
+                else None
+            ),
+            "env_var": (
+                value.bound_binding.env_var
+                if value.bound_binding.HasField("env_var")
+                else None
+            ),
+            "prefix": (
+                value.bound_binding.prefix
+                if value.bound_binding.HasField("prefix")
+                else None
+            ),
+        } if value.HasField("bound_binding") else None,
     }
 
 

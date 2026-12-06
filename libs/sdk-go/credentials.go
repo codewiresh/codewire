@@ -32,18 +32,31 @@ type RegistryBinding struct {
 	Preset        *string  `json:"preset,omitempty"`
 }
 
+// BoundCredentialBinding is non-secret host-bound credential metadata; the
+// token value never has a credential metadata representation.
+type BoundCredentialBinding struct {
+	Hosts        []string `json:"hosts"`
+	Presentation string   `json:"presentation"`
+	Headers      []string `json:"headers,omitempty"`
+	Scheme       *string  `json:"scheme,omitempty"`
+	Username     *string  `json:"username,omitempty"`
+	EnvVar       *string  `json:"env_var,omitempty"`
+	Prefix       *string  `json:"prefix,omitempty"`
+}
+
 // Credential is personal platform metadata, without a provider token or store reference.
 type Credential struct {
-	ID                   string           `json:"id"`
-	Name                 string           `json:"name"`
-	Provider             string           `json:"provider"`
-	AuthenticationKind   string           `json:"authentication_kind"`
-	AccountHint          *string          `json:"account_hint,omitempty"`
-	Status               string           `json:"status"`
-	ExpiresAtUnix        *uint64          `json:"expires_at_unix,omitempty"`
-	RevocationGeneration uint64           `json:"revocation_generation"`
-	SSHPublicKey         *SSHPublicKey    `json:"ssh_public_key,omitempty"`
-	RegistryBinding      *RegistryBinding `json:"registry_binding,omitempty"`
+	ID                   string                  `json:"id"`
+	Name                 string                  `json:"name"`
+	Provider             string                  `json:"provider"`
+	AuthenticationKind   string                  `json:"authentication_kind"`
+	AccountHint          *string                 `json:"account_hint,omitempty"`
+	Status               string                  `json:"status"`
+	ExpiresAtUnix        *uint64                 `json:"expires_at_unix,omitempty"`
+	RevocationGeneration uint64                  `json:"revocation_generation"`
+	SSHPublicKey         *SSHPublicKey           `json:"ssh_public_key,omitempty"`
+	RegistryBinding      *RegistryBinding        `json:"registry_binding,omitempty"`
+	BoundBinding         *BoundCredentialBinding `json:"bound_binding,omitempty"`
 }
 
 // CodexDeviceChallenge contains a one-time code for the requesting user, never routine logs.
@@ -192,6 +205,9 @@ func fromProtoCredential(value *codewirev1.Credential) (*Credential, error) {
 	if (value.GetProvider() == "registry") != (value.GetRegistryBinding() != nil) {
 		return nil, fmt.Errorf("codewire: credential response contains inconsistent registry metadata")
 	}
+	if (value.GetProvider() == "bound") != (value.GetBoundBinding() != nil) {
+		return nil, fmt.Errorf("codewire: credential response contains inconsistent bound credential metadata")
+	}
 	var sshPublicKey *SSHPublicKey
 	if value.GetSshPublicKey() != nil {
 		sshPublicKey = &SSHPublicKey{OpenSSH: value.GetSshPublicKey().GetOpenssh(), Fingerprint: value.GetSshPublicKey().GetFingerprint()}
@@ -207,17 +223,36 @@ func fromProtoCredential(value *codewirev1.Credential) (*Credential, error) {
 			Preset:        binding.Preset,
 		}
 	}
+	var boundBinding *BoundCredentialBinding
+	if binding := value.GetBoundBinding(); binding != nil {
+		hosts := make([]string, len(binding.GetHosts()))
+		copy(hosts, binding.GetHosts())
+		var headers []string
+		if len(binding.GetHeaders()) > 0 {
+			headers = make([]string, len(binding.GetHeaders()))
+			copy(headers, binding.GetHeaders())
+		}
+		boundBinding = &BoundCredentialBinding{
+			Hosts:        hosts,
+			Presentation: binding.GetPresentation(),
+			Headers:      headers,
+			Scheme:       binding.Scheme,
+			Username:     binding.Username,
+			EnvVar:       binding.EnvVar,
+			Prefix:       binding.Prefix,
+		}
+	}
 	return &Credential{ID: value.GetId(), Name: value.GetName(), Provider: value.GetProvider(),
 		AuthenticationKind: kind, AccountHint: value.AccountHint, Status: status,
 		ExpiresAtUnix: value.ExpiresAtUnix, RevocationGeneration: value.GetRevocationGeneration(),
-		SSHPublicKey: sshPublicKey, RegistryBinding: registryBinding}, nil
+		SSHPublicKey: sshPublicKey, RegistryBinding: registryBinding, BoundBinding: boundBinding}, nil
 }
 
 func ensureCredentialConverterCoverage() error {
 	credentialConverterCoverageOnce.Do(func() {
 		messages := codewirev1.File_codewire_v1_credential_proto.Messages()
 		credentialConverterCoverageErr = ensureDescriptorCoverage("credential metadata", messages.ByName("Credential"), map[protoreflect.FieldNumber]protoreflect.Name{
-			1: "id", 2: "name", 3: "provider", 4: "authentication_kind", 5: "account_hint", 6: "status", 7: "expires_at_unix", 8: "revocation_generation", 9: "ssh_public_key", 10: "registry_binding",
+			1: "id", 2: "name", 3: "provider", 4: "authentication_kind", 5: "account_hint", 6: "status", 7: "expires_at_unix", 8: "revocation_generation", 9: "ssh_public_key", 10: "registry_binding", 11: "bound_binding",
 		})
 		if credentialConverterCoverageErr != nil {
 			return
@@ -230,6 +265,12 @@ func ensureCredentialConverterCoverage() error {
 		}
 		credentialConverterCoverageErr = ensureDescriptorCoverage("registry binding", messages.ByName("RegistryBinding"), map[protoreflect.FieldNumber]protoreflect.Name{
 			1: "registry_hosts", 2: "username", 3: "token_endpoint", 4: "preset",
+		})
+		if credentialConverterCoverageErr != nil {
+			return
+		}
+		credentialConverterCoverageErr = ensureDescriptorCoverage("bound credential binding", messages.ByName("BoundCredentialBinding"), map[protoreflect.FieldNumber]protoreflect.Name{
+			1: "hosts", 2: "presentation", 3: "headers", 4: "scheme", 5: "prefix", 6: "username", 7: "env_var",
 		})
 		if credentialConverterCoverageErr != nil {
 			return

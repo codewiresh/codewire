@@ -276,6 +276,7 @@ impl<A: PlatformRuntimeAuthority + 'static> PlatformBrokerLeaseProvider<A> {
             bound: None,
             ssh: None,
             registry: None,
+            bound_creds: None,
         };
         let admission = scope.clone();
         let service = epoch.service.clone();

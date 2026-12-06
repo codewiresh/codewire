@@ -6,9 +6,9 @@ use codewire_access::{AccessProfileScope, CredentialAuthKind, ProviderId};
 use codewire_client::{self as rpc, CodewireClient};
 
 use super::credential_input::{
-    CredentialOperation, ParsedProfileSelector, is_registry_slot, parse_profile_selector,
-    profile_registry_slot_for, profile_set_credential, profile_slot_for, profile_unset_slot,
-    slot_provider,
+    CredentialOperation, ParsedProfileSelector, is_bound_slot, is_registry_slot,
+    parse_profile_selector, profile_bound_slot_for, profile_registry_slot_for,
+    profile_set_credential, profile_slot_for, profile_unset_slot, slot_provider,
 };
 use super::*;
 
@@ -36,7 +36,7 @@ pub(super) async fn handle_platform_credentials(
             .await
             .map(|_| super::credential_input::CredentialExecution::Unchanged),
         CredentialOperation::Credential(command) => {
-            super::platform_credentials::execute(&client, command).await
+            super::platform_credentials::execute(&client, *command).await
         }
         CredentialOperation::GenerateIntoProfile(args, profile) => {
             let credential = super::platform_credentials::generate_ssh(&client, &args).await?;
@@ -86,6 +86,8 @@ async fn handle_profile(
             let provider = ProviderId::parse(&credential.provider)?;
             let slot = if is_registry_slot(slot_arg) {
                 profile_registry_slot_for(&credential.name, &provider, kind, &credential.id)?
+            } else if is_bound_slot(slot_arg) {
+                profile_bound_slot_for(&credential.name, &provider, kind, &credential.id)?
             } else {
                 profile_slot_for(&credential.name, slot_arg, &provider, kind)?.to_string()
             };
@@ -128,33 +130,49 @@ async fn handle_profile(
             }
         }
         CredentialProfileCommand::Unset(args) => {
-            if is_registry_slot(&args.slot) {
+            if is_registry_slot(&args.slot) || is_bound_slot(&args.slot) {
+                let provider_slot = if is_registry_slot(&args.slot) {
+                    "registry"
+                } else {
+                    "bound"
+                };
                 let mut profile = resolve_profile(client, &args.profile, None).await?;
-                let bound_slots: Vec<String> = profile
-                    .entries
-                    .iter()
-                    .filter(|entry| {
-                        codewire_access::BoundCredentialSlot::parse(&entry.capability_slot).is_ok()
-                    })
-                    .map(|entry| entry.capability_slot.clone())
-                    .collect();
                 let target_slot = if let Some(selector) = args.credential.as_deref() {
-                    let credential =
-                        super::platform_credentials::resolve_in(client, selector, Some("registry"))
-                            .await?;
+                    let credential = super::platform_credentials::resolve_in(
+                        client,
+                        selector,
+                        Some(provider_slot),
+                    )
+                    .await?;
                     format!("bound/{}", credential.id)
                 } else {
+                    let credentials = super::platform_credentials::list_all(client).await?;
+                    let matching_ids: std::collections::BTreeSet<&str> = credentials
+                        .iter()
+                        .filter(|c| c.provider == provider_slot)
+                        .map(|c| c.id.as_str())
+                        .collect();
+                    let bound_slots: Vec<String> = profile
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            codewire_access::BoundCredentialSlot::parse(&entry.capability_slot)
+                                .is_ok()
+                                && matching_ids.contains(entry.credential_id.as_str())
+                        })
+                        .map(|entry| entry.capability_slot.clone())
+                        .collect();
                     match bound_slots.as_slice() {
                         [] => {
                             anyhow::bail!(super::credentials::output::refusal::slot_not_selected(
                                 "cloud",
                                 &profile.name,
-                                "registry"
+                                provider_slot
                             ))
                         }
                         [only] => only.clone(),
                         _ => anyhow::bail!(
-                            "profile {:?} holds multiple registry credentials; pass `unset registry NAME` to choose which one to remove",
+                            "profile {:?} holds multiple {provider_slot} credentials; pass `unset {provider_slot} NAME` to choose which one to remove",
                             profile.name
                         ),
                     }
@@ -168,15 +186,16 @@ async fn handle_profile(
                     super::credentials::output::refusal::slot_not_selected(
                         "cloud",
                         &profile.name,
-                        "registry"
+                        provider_slot
                     )
                 );
-                let done = super::credentials::output::profile_removed(&profile.name, "registry");
+                let done =
+                    super::credentials::output::profile_removed(&profile.name, provider_slot);
                 return update_profile(client, profile, &done, false).await;
             }
             anyhow::ensure!(
                 args.credential.is_none(),
-                "only `unset registry` takes a credential name"
+                "only `unset registry` and `unset bound` take a credential name"
             );
             let slot = profile_unset_slot(&args.slot)?;
             let slot = slot.as_str();
@@ -1529,6 +1548,20 @@ mod tests {
         // Unset `registry` without naming it removes the sole attached registry.
         expect_list(&server, vec![with_registry.clone()]).await;
         expect_exact(&server, None, with_registry.clone()).await;
+        unary(
+            &server,
+            "CredentialService",
+            "ListCredentials",
+            rpc::ListCredentialsRequest {
+                page_size: 100,
+                ..Default::default()
+            },
+            rpc::ListCredentialsResponse {
+                credentials: vec![reg_credential],
+                ..Default::default()
+            },
+        )
+        .await;
         unary(
             &server,
             "AccessProfileService",

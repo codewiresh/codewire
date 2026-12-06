@@ -56,40 +56,45 @@ pub(super) fn names_per_provider_needed(
     records: &[CredentialRecord],
 ) -> Option<&'static str> {
     let (provider, name) = match operation {
-        CredentialOperation::Credential(CredentialsCommand::Connect(args)) => (
-            provider_id(args.provider?),
-            CredentialName::parse(args.name.as_deref()?.trim()),
-        ),
-        CredentialOperation::Credential(CredentialsCommand::Add(args)) => {
-            let provider = match args.provider.as_deref()? {
-                CLAUDE_SUBSCRIPTION_ALIAS => "anthropic",
-                word => codewire_access::credential_type(word).map_or(word, |row| row.provider),
-            };
-            (
-                provider,
+        CredentialOperation::Credential(command) => match command.as_ref() {
+            CredentialsCommand::Connect(args) => (
+                provider_id(args.provider?),
                 CredentialName::parse(args.name.as_deref()?.trim()),
-            )
-        }
-        CredentialOperation::Credential(CredentialsCommand::Generate(args))
-        | CredentialOperation::GenerateIntoProfile(args, _) => {
+            ),
+            CredentialsCommand::Add(args) => {
+                let provider = match args.provider.as_deref()? {
+                    CLAUDE_SUBSCRIPTION_ALIAS => "anthropic",
+                    word => codewire_access::credential_type(word).map_or(word, |row| row.provider),
+                };
+                (
+                    provider,
+                    CredentialName::parse(args.name.as_deref()?.trim()),
+                )
+            }
+            CredentialsCommand::Generate(args) => {
+                ("ssh", CredentialName::parse(args.name.as_deref()?.trim()))
+            }
+            CredentialsCommand::Rename(args) => {
+                let renamed = match parse_credential_selector(&args.credential).ok()? {
+                    ParsedCredentialSelector::Id(id) => records
+                        .iter()
+                        .find(|record| record.metadata.id == id)?
+                        .clone(),
+                    ParsedCredentialSelector::Name(name) => {
+                        select_credential_by_name(records, name, None).ok()?
+                    }
+                };
+                return shared_with_another_provider(
+                    records,
+                    renamed.metadata.provider.as_str(),
+                    args.name.trim(),
+                )
+                .then_some(NAME_ANOTHER_PROVIDER_HAS);
+            }
+            _ => return None,
+        },
+        CredentialOperation::GenerateIntoProfile(args, _) => {
             ("ssh", CredentialName::parse(args.name.as_deref()?.trim()))
-        }
-        CredentialOperation::Credential(CredentialsCommand::Rename(args)) => {
-            let renamed = match parse_credential_selector(&args.credential).ok()? {
-                ParsedCredentialSelector::Id(id) => records
-                    .iter()
-                    .find(|record| record.metadata.id == id)?
-                    .clone(),
-                ParsedCredentialSelector::Name(name) => {
-                    select_credential_by_name(records, name, None).ok()?
-                }
-            };
-            return shared_with_another_provider(
-                records,
-                renamed.metadata.provider.as_str(),
-                args.name.trim(),
-            )
-            .then_some(NAME_ANOTHER_PROVIDER_HAS);
         }
         _ => return None,
     };
@@ -104,15 +109,17 @@ pub(super) fn names_per_provider_needed(
 /// Whether `operation` creates a credential or renames one, the only
 /// commands [`names_per_provider_needed`] reads the listing for.
 fn saves_a_name(operation: &CredentialOperation) -> bool {
-    matches!(
-        operation,
-        CredentialOperation::Credential(
+    match operation {
+        CredentialOperation::GenerateIntoProfile(..) => true,
+        CredentialOperation::Credential(command) => matches!(
+            command.as_ref(),
             CredentialsCommand::Connect(_)
                 | CredentialsCommand::Add(_)
                 | CredentialsCommand::Generate(_)
                 | CredentialsCommand::Rename(_)
-        ) | CredentialOperation::GenerateIntoProfile(..)
-    )
+        ),
+        CredentialOperation::Profile(_) => false,
+    }
 }
 
 /// What an older authority can't do, after "which can't".

@@ -151,10 +151,11 @@ pub use codewire_proto::codewire::v1::{
     UpdateAccessProfileRequest, UpdateAccessProfileResponse, get_access_profile_request,
 };
 pub use codewire_proto::codewire::v1::{
-    AddApiKeyCredentialRequest, AddApiKeyCredentialResponse,
-    AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse,
-    AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest,
-    AddSshCredentialResponse, CodexDeviceChallenge, CompleteAntigravitySignInRequest,
+    AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest,
+    AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest,
+    AddClaudeSubscriptionTokenCredentialResponse, AddRegistryCredentialRequest,
+    AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse,
+    BoundCredentialBinding, CodexDeviceChallenge, CompleteAntigravitySignInRequest,
     CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse,
     Credential, CredentialAuthenticationKind, CredentialStatus, DeleteCredentialRequest,
     DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest,

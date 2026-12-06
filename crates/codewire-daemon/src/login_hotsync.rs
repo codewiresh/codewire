@@ -564,6 +564,7 @@ mod tests {
                     ),
                     projection_selection_sha256: Some([0x10; 32]),
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -606,6 +607,7 @@ mod tests {
                     ),
                     projection_selection_sha256: Some([0x20; 32]),
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -638,6 +640,7 @@ mod tests {
                     managed_credential_clients: Some(ManagedCredentialClients::default()),
                     projection_selection_sha256: Some([0x30; 32]),
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )
@@ -670,6 +673,7 @@ mod tests {
                     ),
                     projection_selection_sha256: Some([0x40; 32]),
                     registry_credentials: Vec::new(),
+                    bound_credentials: Vec::new(),
                 },
                 EpochReplacement::Drain,
             )

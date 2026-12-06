@@ -725,7 +725,12 @@ impl EgressServiceState {
             .bound_registry_hosts(&binding.environment_id)
             .await
             .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
-        for host in registry_hosts {
+        let bound_cred_hosts = self
+            .bindings
+            .bound_credential_hosts(&binding.environment_id)
+            .await
+            .map_err(|_| unavailable("read bound credential hosts", "the binding store"))?;
+        for host in registry_hosts.into_iter().chain(bound_cred_hosts) {
             if !bound_hosts.contains(&host) {
                 bound_hosts.push(host);
             }
@@ -1100,7 +1105,15 @@ impl EgressService for EgressConnectService {
                     .bound_registry_hosts(&b.environment_id)
                     .await
                     .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
-                for host in registry_hosts {
+                let bound_cred_hosts = self
+                    .state
+                    .bindings
+                    .bound_credential_hosts(&b.environment_id)
+                    .await
+                    .map_err(|_| {
+                        unavailable("read bound credential hosts", "the binding store")
+                    })?;
+                for host in registry_hosts.into_iter().chain(bound_cred_hosts) {
                     if !bound_hosts.contains(&host) {
                         bound_hosts.push(host);
                     }

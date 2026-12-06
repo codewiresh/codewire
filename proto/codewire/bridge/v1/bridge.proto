@@ -47,6 +47,10 @@ message CredentialBridgeOpen {
   // and the static per-environment cwp1_ placeholder for docker-credential-codewire,
   // never a real password or issued bearer token.
   repeated CredentialBridgeRegistryCredential registry_credentials = 8;
+  // Host-bound generic `header` and `basic` credentials selected by this
+  // epoch's profile (#5043). Carries only hosts, presentation metadata, and
+  // the per-environment placeholder, never the real token value.
+  repeated CredentialBridgeBoundCredential bound_credentials = 9;
 }
 
 // One capability slot's placeholder. Not a secret, as it is worthless outside
@@ -63,6 +67,19 @@ message CredentialBridgeRegistryCredential {
   repeated string registry_hosts = 1;
   string username = 2;
   string placeholder = 3 [debug_redact = true];
+}
+
+// One host-bound generic credential (`header` or `basic`) projected to the
+// guest as an environment variable (`header`) or per-host Git credential
+// helper (`basic`) (#5043). Never carries the real token value.
+message CredentialBridgeBoundCredential {
+  repeated string hosts = 1;
+  // "header" or "basic".
+  string presentation = 2;
+  optional string env_var = 3;
+  optional string username = 4;
+  optional string prefix = 5;
+  string placeholder = 6 [debug_redact = true];
 }
 
 message CredentialHttpHeader {

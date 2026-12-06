@@ -12,8 +12,8 @@ from codewire.cw_runtime import CwRuntime, CwRuntimeOutcomeUnknownError
 from codewire.desktop import Desktop
 from codewire.platform_agents import PlatformAgents, PlatformAgentOutcomeUnknownError
 from codewire.credentials import (
-    Credentials, Credential, GithubPendingPermissions, GithubRepository, GithubRepositoryPage,
-    RegistryBinding, SshPublicKey,
+    BoundCredentialBinding, Credentials, Credential, GithubPendingPermissions, GithubRepository,
+    GithubRepositoryPage, RegistryBinding, SshPublicKey,
     CodexDeviceChallenge, CodexEnrollmentEvent,
     EnrollmentOutcomeUnknownError,
 )
@@ -88,6 +88,7 @@ __all__ = [
     "GithubPendingPermissions",
     "GithubRepository",
     "GithubRepositoryPage",
+    "BoundCredentialBinding",
     "RegistryBinding",
     "SshPublicKey",
     "CodexDeviceChallenge",

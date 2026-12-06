@@ -16,16 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_access::{
-    AccessError, AccessProfile, AccessProfileId, AccessProfileName, AvailableGrants,
-    AvailableRegistryGrants, BoundCredentialSlot, CapabilitySlot, CredentialId, CredentialMetadata,
-    DerivedGrant, EnvironmentAccessBinding, EnvironmentId, GrantContext, GrantPlacement, Owner,
-    OwnerId, Placement, ProviderCatalog, ProviderId, ReservedHosts, derive_account_github_grant,
-    derive_available_grants, derive_registry_grants, validate_profile_entries,
+    AccessError, AccessProfile, AccessProfileId, AccessProfileName, AvailableBoundCredentialGrants,
+    AvailableGrants, AvailableRegistryGrants, BoundCredentialSlot, CapabilitySlot, CredentialId,
+    CredentialMetadata, DerivedGrant, EnvironmentAccessBinding, EnvironmentId, GrantContext,
+    GrantPlacement, Owner, OwnerId, Placement, ProviderCatalog, ProviderId, ReservedHosts,
+    derive_account_github_grant, derive_available_grants, derive_bound_credential_grants,
+    derive_registry_grants, validate_profile_entries,
 };
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::model::{parse_auth_kind, parse_registry_binding, parse_ssh_public_key, parse_status};
+use crate::model::{
+    parse_auth_kind, parse_bound_binding, parse_registry_binding, parse_ssh_public_key,
+    parse_status,
+};
 mod bindings;
 mod bound;
 mod revisions;
@@ -880,6 +884,112 @@ impl PlatformAccessProfileStore {
         Ok(out)
     }
 
+    /// Evaluate the generic host-bound credentials (`header` and `basic`)
+    /// selected by a hosted environment's bound profile revision (#5043).
+    pub async fn evaluate_bound_credential_grants(
+        &self,
+        context: &GrantContext,
+        reserved: &ReservedHosts,
+    ) -> Result<AvailableBoundCredentialGrants, Error> {
+        let mut tx = self.begin_transaction().await?;
+        lock_runtime_environment(&mut tx, context, true).await?;
+        let grants = match load_bound_profile(&mut tx, context, None).await? {
+            Some(bound) => {
+                validate_personal_confirmation(
+                    context,
+                    &bound.profile,
+                    &bound.binding.personal_confirmation,
+                )?;
+                let credentials = lock_profile_credentials(&mut tx, &bound.profile).await?;
+                derive_bound_credential_grants(
+                    context,
+                    &bound.binding.binding,
+                    &bound.profile,
+                    &credentials,
+                    &self.catalog,
+                    reserved,
+                    unix_now()?,
+                )
+                .map_err(access_error)?
+            }
+            None => AvailableBoundCredentialGrants::default(),
+        };
+        tx.commit().await.map_err(database_error)?;
+        Ok(grants)
+    }
+
+    /// Evaluate generic host-bound credentials for an explicit
+    /// owner-authenticated local selection in the caller's transaction (#5043).
+    pub async fn evaluate_owner_bound_selection_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: &GrantContext,
+        binding: &EnvironmentAccessBinding,
+        personal_confirmation: &PersonalConfirmation,
+        reserved: &ReservedHosts,
+    ) -> Result<AvailableBoundCredentialGrants, Error> {
+        if context.placement != GrantPlacement::PlatformToLocal {
+            return Err(Error::InvalidInput);
+        }
+        validate_binding(context, binding)?;
+        let profile = profile_for_context(tx, context, binding).await?;
+        validate_personal_confirmation(context, &profile, personal_confirmation)?;
+        let credentials = load_credentials(tx, &profile).await?;
+        derive_bound_credential_grants(
+            context,
+            binding,
+            &profile,
+            &credentials,
+            &self.catalog,
+            reserved,
+            unix_now()?,
+        )
+        .map_err(access_error)
+    }
+
+    /// Non-secret host-bound generic credential metadata for an environment's
+    /// currently bound profile revision (#5043). Used by orchestration's
+    /// first-bind and egress services (which hold no KEK access) to derive
+    /// front-door interception hosts.
+    pub async fn bound_credential_bindings(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<Vec<(CredentialId, codewire_access::StoredBoundCredentialBinding)>, Error> {
+        #[derive(sqlx::FromRow)]
+        struct BoundBindingRow {
+            id: String,
+            bound_binding: Option<String>,
+        }
+        let now = i64::try_from(unix_now()?).map_err(|_| Error::ClockUnavailable)?;
+        let rows: Vec<BoundBindingRow> = sqlx::query_as(
+            "SELECT c.id, c.bound_binding::text AS bound_binding \
+             FROM platform_environment_access_bindings b \
+             JOIN platform_access_profile_entries e \
+               ON e.profile_id = b.profile_id AND e.revision = b.profile_revision \
+             JOIN platform_credentials c ON c.id = e.credential_id \
+             WHERE b.environment_id = $1 \
+               AND e.capability_slot LIKE 'bound/%' \
+               AND c.provider = 'bound' \
+               AND c.status = 'active' \
+               AND (c.expires_at_unix IS NULL OR c.expires_at_unix > $2) \
+             ORDER BY c.id",
+        )
+        .bind(environment_id.as_str())
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(database_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let credential_id = CredentialId::parse(row.id).map_err(|_| Error::CorruptRecord)?;
+            let binding = parse_bound_binding(row.bound_binding)
+                .map_err(|_| Error::CorruptRecord)?
+                .ok_or(Error::CorruptRecord)?;
+            out.push((credential_id, binding));
+        }
+        Ok(out)
+    }
+
     async fn admit_account_github(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -1223,12 +1333,16 @@ async fn lock_credential(
     // Retain the applied helper's exact signature and SHARE fence. Only
     // after it has locked this owner-scoped identity may the existing
     // metadata SELECT authority read the additive public fields.
-    let (ssh_public_key, ssh_fingerprint, registry_binding): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = sqlx::query_as(
-        "SELECT ssh_public_key,ssh_fingerprint,registry_binding::text \
+    #[derive(sqlx::FromRow)]
+    struct CredentialPublicColumns {
+        ssh_public_key: Option<String>,
+        ssh_fingerprint: Option<String>,
+        registry_binding: Option<String>,
+        bound_binding: Option<String>,
+    }
+    let public_cols: CredentialPublicColumns = sqlx::query_as(
+        "SELECT ssh_public_key, ssh_fingerprint, registry_binding::text AS registry_binding, \
+                bound_binding::text AS bound_binding \
                  FROM public.platform_credentials \
                  WHERE id=$1 AND (user_id=$2 OR organization_id=$3)",
     )
@@ -1243,9 +1357,10 @@ async fn lock_credential(
         owner,
         id,
         row,
-        ssh_public_key,
-        ssh_fingerprint,
-        registry_binding,
+        public_cols.ssh_public_key,
+        public_cols.ssh_fingerprint,
+        public_cols.registry_binding,
+        public_cols.bound_binding,
     )
 }
 
@@ -1270,6 +1385,7 @@ fn credential_metadata(
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
     registry_binding: Option<String>,
+    bound_binding: Option<String>,
 ) -> Result<CredentialMetadata, Error> {
     let metadata = CredentialMetadata {
         id: id.clone(),
@@ -1284,6 +1400,7 @@ fn credential_metadata(
             .map_err(|_| Error::CorruptRecord)?,
         registry_binding: parse_registry_binding(registry_binding)
             .map_err(|_| Error::CorruptRecord)?,
+        bound_binding: parse_bound_binding(bound_binding).map_err(|_| Error::CorruptRecord)?,
         status: parse_status(&row.status).map_err(|_| Error::CorruptRecord)?,
         expires_at_unix: row
             .expires_at_unix
@@ -1572,10 +1689,11 @@ const LOCK_CREDENTIALS_IN_ORDER: &str = "WITH RECURSIVE locked AS ( \
         ($1::text[])[previous.ordinal + 1], $2::text, $3::text) AS f LIMIT 1) AS l \
     WHERE previous.ordinal < cardinality($1::text[])) \
     SELECT locked.*, k.found AS public_key_found, k.ssh_public_key, k.ssh_fingerprint, \
-        k.registry_binding \
+        k.registry_binding, k.bound_binding \
     FROM locked \
     LEFT JOIN LATERAL (SELECT true AS found, c.ssh_public_key, c.ssh_fingerprint, \
-        c.registry_binding::text AS registry_binding \
+        c.registry_binding::text AS registry_binding, \
+        c.bound_binding::text AS bound_binding \
         FROM public.platform_credentials AS c \
         WHERE c.id=($1::text[])[locked.ordinal] \
         AND (c.user_id=$2::text OR c.organization_id=$3::text)) AS k ON true \
@@ -1595,6 +1713,7 @@ struct LockedCredentialRow {
     ssh_public_key: Option<String>,
     ssh_fingerprint: Option<String>,
     registry_binding: Option<String>,
+    bound_binding: Option<String>,
 }
 
 impl LockedCredentialRow {
@@ -1624,6 +1743,7 @@ impl LockedCredentialRow {
             self.ssh_public_key,
             self.ssh_fingerprint,
             self.registry_binding,
+            self.bound_binding,
         )
     }
 }

@@ -224,18 +224,20 @@ fn a_new_name_with_a_provider_prefix_is_refused_before_anything_is_asked() {
 fn only_a_name_another_provider_has_needs_names_per_provider() {
     let claude = walk_records()[..1].to_vec();
     let connect = |provider, name: &str| {
-        CredentialOperation::Credential(CredentialsCommand::Connect(CredentialConnectArgs {
-            credential_type: None,
-            provider: Some(provider),
-            name: Some(name.into()),
-            yes: false,
-            output: crate::commands::OutputFormat::Text,
-            expires_at: None,
-            key_file: None,
-            registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
-            account_hint: None,
-            guided: false,
-        }))
+        CredentialOperation::Credential(Box::new(CredentialsCommand::Connect(
+            CredentialConnectArgs {
+                credential_type: None,
+                provider: Some(provider),
+                name: Some(name.into()),
+                yes: false,
+                output: crate::commands::OutputFormat::Text,
+                expires_at: None,
+                key_file: None,
+                registry: crate::commands::credential_input::types::RegistryAddArgs::default(),
+                account_hint: None,
+                guided: false,
+            },
+        )))
     };
     assert!(
         names_per_provider_needed(
@@ -261,7 +263,7 @@ fn only_a_name_another_provider_has_needs_names_per_provider() {
         assert_eq!(names_per_provider_needed(&operation, records), None);
     }
     let add = |provider: &str| {
-        CredentialOperation::Credential(CredentialsCommand::Add(CredentialAddArgs {
+        CredentialOperation::Credential(Box::new(CredentialsCommand::Add(CredentialAddArgs {
             provider: Some(provider.into()),
             name: Some(" walk ".into()),
             account_hint: None,
@@ -271,26 +273,27 @@ fn only_a_name_another_provider_has_needs_names_per_provider() {
             yes: false,
             output: crate::commands::OutputFormat::Text,
             guided: false,
-        }))
+        })))
     };
     assert!(names_per_provider_needed(&add("openai"), &claude).is_some());
     assert!(names_per_provider_needed(&add("anthropic"), &claude).is_none());
-    let rename =
-        CredentialOperation::Credential(CredentialsCommand::Rename(CredentialRenameArgs {
+    let rename = CredentialOperation::Credential(Box::new(CredentialsCommand::Rename(
+        CredentialRenameArgs {
             credential: "openai/walk".into(),
             name: "other".into(),
-        }));
+        },
+    )));
     let mut records = walk_records();
     assert!(names_per_provider_needed(&rename, &records).is_none());
     records[0].metadata.display_name = "other".into();
     assert!(names_per_provider_needed(&rename, &records).is_some());
     // Lookups never need it: names are resolved here.
-    let get = CredentialOperation::Credential(CredentialsCommand::Revoke(
+    let get = CredentialOperation::Credential(Box::new(CredentialsCommand::Revoke(
         confirm::CredentialRevokeArgs {
             credential: "openai/walk".into(),
             yes: true,
             output: OutputFormat::Text,
         },
-    ));
+    )));
     assert!(names_per_provider_needed(&get, &walk_records()).is_none());
 }

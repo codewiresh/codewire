@@ -186,6 +186,32 @@ fn proto_credential(value: codewire_access::CredentialMetadata) -> Credential {
                 ..Default::default()
             })
             .into(),
+        bound_binding: value
+            .bound_binding
+            .map(|binding| {
+                let (presentation, headers, scheme, username) = match binding.presentation {
+                    codewire_access::StoredPresentation::Header { headers, scheme } => {
+                        ("header".to_owned(), headers, scheme, None)
+                    }
+                    codewire_access::StoredPresentation::Basic { username } => {
+                        ("basic".to_owned(), Vec::new(), None, Some(username))
+                    }
+                    codewire_access::StoredPresentation::BasicUser => {
+                        ("basic-user".to_owned(), Vec::new(), None, None)
+                    }
+                };
+                codewire_proto::codewire::v1::BoundCredentialBinding {
+                    hosts: binding.hosts,
+                    presentation,
+                    headers,
+                    scheme,
+                    username,
+                    env_var: binding.env_var,
+                    prefix: binding.prefix,
+                    ..Default::default()
+                }
+            })
+            .into(),
         status: match value.status {
             Status::Active => CredentialStatus::Active,
             Status::Revoked => CredentialStatus::Revoked,
@@ -223,6 +249,7 @@ mod tests {
             account_hint: None,
             ssh_public_key: Some(public.clone()),
             registry_binding: None,
+            bound_binding: None,
             status: Status::Active,
             expires_at_unix: None,
             revocation_generation: 1,
@@ -264,6 +291,7 @@ mod tests {
                         account_hint: present.then(|| "Synthetic account".into()),
                         ssh_public_key: None,
                         registry_binding: None,
+                        bound_binding: None,
                         status,
                         expires_at_unix: present.then_some(u64::MAX),
                         revocation_generation: u64::MAX,

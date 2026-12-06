@@ -18,6 +18,8 @@ pub(super) fn missing(profile: Option<&str>, command: &CredentialsCommand) -> bo
                 a.name.is_none()
                     || (a.registry.preset.is_none() && a.registry.hosts.is_empty())
                     || a.registry.username.is_none()
+            } else if a.provider.as_deref() == Some("bound") {
+                a.name.is_none() || a.registry.hosts.is_empty()
             } else {
                 a.provider.is_none() || a.name.is_none()
             }
@@ -58,6 +60,10 @@ pub(super) async fn complete(
             if a.provider.as_deref() == Some("registry") {
                 if a.guided {
                     super::platform_credentials::complete_guided_registry(a)?;
+                }
+            } else if a.provider.as_deref() == Some("bound") {
+                if a.guided {
+                    super::platform_credentials::complete_guided_bound(a)?;
                 }
             } else {
                 fill_name(&mut a.name)?;
@@ -370,6 +376,7 @@ fn enroll_options_for_slot(slot: &str) -> Vec<&'static codewire_access::Credenti
         .filter(|row| {
             row.slots.contains(&slot)
                 || (slot == "registry" && row.flow == codewire_access::CredentialFlow::Registry)
+                || (slot == "bound" && row.flow == codewire_access::CredentialFlow::Bound)
         })
         .collect()
 }
@@ -399,6 +406,9 @@ pub(super) fn command_profile_slot(command: &CredentialsCommand) -> Option<Strin
     let row = codewire_access::credential_type(word)?;
     if row.flow == codewire_access::CredentialFlow::Registry {
         return Some("registry".to_owned());
+    }
+    if row.flow == codewire_access::CredentialFlow::Bound {
+        return Some("bound".to_owned());
     }
     let slot = if row.slots.contains(&row.word) {
         row.word
@@ -639,6 +649,7 @@ mod tests {
                 ("gemini", "Gemini API key"),
                 ("ssh", "SSH key"),
                 ("registry", "Container registry"),
+                ("bound", "Host-bound token"),
             ]
         );
         assert_eq!(
@@ -650,7 +661,8 @@ mod tests {
                 "gemini",
                 "antigravity",
                 "ssh",
-                "registry"
+                "registry",
+                "bound"
             ]
         );
     }
@@ -807,7 +819,8 @@ mod tests {
                 assert!(
                     row.slots.contains(&slot)
                         || (slot == "registry"
-                            && row.flow == codewire_access::CredentialFlow::Registry),
+                            && row.flow == codewire_access::CredentialFlow::Registry)
+                        || (slot == "bound" && row.flow == codewire_access::CredentialFlow::Bound),
                     "{} not in {slot}",
                     row.word
                 );
@@ -836,6 +849,8 @@ mod tests {
                 assert_eq!(slot, None, "github has no profile slot");
             } else if row.flow == codewire_access::CredentialFlow::Registry {
                 assert_eq!(slot.as_deref(), Some("registry"));
+            } else if row.flow == codewire_access::CredentialFlow::Bound {
+                assert_eq!(slot.as_deref(), Some("bound"));
             } else {
                 let assigned = slot.expect("every non-github type has an assignment slot");
                 assert!(
@@ -904,6 +919,7 @@ mod tests {
                 hosts: vec!["registry.example.com".into()],
                 username: Some("ci-bot".into()),
                 token_endpoint: None,
+                ..Default::default()
             },
             yes: false,
             output: OutputFormat::Text,
@@ -918,5 +934,39 @@ mod tests {
         )
         .await
         .expect("Basic-only custom registry with all required flags must not prompt");
+    }
+
+    #[tokio::test]
+    async fn non_interactive_bound_credential_completes_without_prompting() {
+        let globals = Globals {
+            server: None,
+            member: None,
+            placement: None,
+            org: None,
+        };
+        let mut profile = None;
+        let mut command = CredentialsCommand::Add(CredentialAddArgs {
+            provider: Some("bound".into()),
+            name: Some("vendor-api".into()),
+            account_hint: None,
+            expires_at: None,
+            key_file: None,
+            registry: types::RegistryAddArgs {
+                hosts: vec!["api.vendor.example.com".into()],
+                ..Default::default()
+            },
+            yes: false,
+            output: OutputFormat::Text,
+            guided: false,
+        });
+        complete(
+            &globals,
+            &mut profile,
+            &mut command,
+            StoragePlacement::Platform,
+            false,
+        )
+        .await
+        .expect("Host-bound credential with all required flags must not prompt");
     }
 }
