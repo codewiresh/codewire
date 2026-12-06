@@ -16,7 +16,7 @@ Updated 2026-12-06.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
-| `sandbox-create` | cw-cleanup | observed 2026-11-14; taken name refused (#4717), CLI 120 GiB default disk, file-only source confirmation, unused-field notice and plain start progress steps (#6291) observed 2026-12-06 on Dev source `0b06869b4d` (`promote-dev` #98202); dashboard create form 120 GiB default and server-emitted `Cold start: <reason>` (#6291) not yet observed | not yet observed |
+| `sandbox-create` | cw-cleanup | observed 2026-11-14; taken name refused (#4717), 120 GiB default disk (CLI + dashboard create form), file-only source confirmation, unused-field notice, plain start progress steps and `Cold start: no ready sandbox of this size` (#6291, #7203) observed 2026-12-06 on Dev (`0b06869b4d` / `743df76a87`); `Cold start: this image isn't kept warm` and `Cold start: warm pool turned off` not yet observed live on Dev | not yet observed |
 | `sandbox-create-fails` | cw-cleanup | observed 2026-11-17 (#4483) | not yet observed; v0.4.21 lacks #4483's reasons |
 | `sandbox-credential-links` | cw-accounts | partly observed 2026-11-24 (Create's GitHub link, on every delivery) | not yet observed |
 | `sandbox-failure-trace-id` | cw-tracing | observed 2026-11-23 (#5633) | not yet observed |
@@ -97,9 +97,9 @@ Updated 2026-12-06.
 - **Proof:**
   - `cw create` exits 0 and prints "Environment walk created";
   - `cw ls` shows `walk` as `running`, and `cw info` gives it an ID, `State:
-    running`, `Disk: 120GB` (the 120 GiB hosted default; CLI observed
-    2026-12-06, dashboard create form's preselected `120 GiB` not yet
-    observed) and a `StartedAt` time;
+    running`, `Disk: 120GB` (the 120 GiB hosted default, matching the dashboard
+    create form's preselected `120 GiB`; both observed 2026-12-06) and a
+    `StartedAt` time;
   - the second `cw create --name walk` exits 1 with ``cloud environment
     "walk" already exists (remove it with `cw --cloud rm walk` or choose
     another --name)``, the sentence a local VM gives, and `cw ls` still
@@ -117,9 +117,9 @@ Updated 2026-12-06.
     start) with no `Creating namespace`, `SSH access ready`, `Waiting for
     sandbox ready` or `Marking running` rows (#6291; observed 2026-12-06 on
     Dev); on cold starts after server-side `cold_reason` promotes, the cold
-    header names the closed reason (`Cold start: no ready sandbox of this
-    size`, `Cold start: this image isn't kept warm`, or `Cold start: warm pool
-    turned off`; not yet observed).
+    header names the closed reason (`Cold start: no ready sandbox of this size`
+    observed 2026-12-06 on Dev `743df76a87`; `Cold start: this image isn't kept
+    warm` and `Cold start: warm pool turned off` not yet observed live on Dev).
 - **Gotchas:**
   - `--no-file` keeps a `codewire.yaml` in the current directory out of the
     walk. Without it the create takes that file's image, repositories and
@@ -130,6 +130,36 @@ Updated 2026-12-06.
   - `cw rm` answers "Removal started" while the platform removes the sandbox
     in the background; the row leaves `cw ls` at once.
 - **Observed:**
+  - Dev, 2026-12-06 (#6291, #7203): Dev ran source `743df76a87` (carrying
+    `0df526f17c` from #7203, published by `deploy-dev` `#98379` and rolled out
+    by `codewire/deploy` `c2a16d6f` in `promote-dev` `#98458`; services digest
+    `sha256:09b1f980947f5b184a7328318210d7a77023b67eba24d7b681ff27c85e6733b1`,
+    dashboard digest
+    `sha256:c08258545e40706eb4ce4fda9d905432a29eb01a12cfd51b5c9883863845bcfb`);
+    `cw 0.1.0` built from `b4ccfff569`, under the synthetic Dev personal-walk
+    identity (`scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions 1`).
+    - Flags-only cold create (`cw --cloud create --name w6291p-103537-size
+      --no-file --cpu 4 --ttl 30m </dev/null`, no `--yes`) created in 3m 14s
+      (`c4bb7bff-4dd1-4fb0-8a48-08c4993a1c39`), printing `Request accepted`
+      (92 ms), `Starting the sandbox` (3m 13s), and `- Cold start: no ready
+      sandbox of this size` followed by `Sandbox created`, `Placed on a node`
+      (`Disk provisioned`, `Disk ready`), `Sandbox initialized`, `Containers
+      started`, and `Containers ready` — confirming the server-side
+      `cold_reason` fix resolves the bare `- Cold start` base-commit symptom
+      observed earlier on `0b06869b4d`.
+    - Dashboard create page `GET /codewire-dev-personal-walk/new/` returned
+      HTTP 200 with `<select ... id="environment-disk" name="disk">` containing
+      `<option value="120" selected>120 GiB</option>`.
+    - A custom-image attempt (`--image debian:bookworm-slim`,
+      `677621c6-ab95-458d-8971-aad8a4dd2aa2`) exited 1 (`sandbox pod entered
+      failed during creating`) before `mark_running`, so `Cold start: this
+      image isn't kept warm` was not reached live on Dev; `Cold start: warm
+      pool turned off` was not exercised live because Dev keeps warm pools
+      enabled (both remain verified in unit tests).
+    - Both scratch sandboxes were removed by exact ID, `cw --cloud ls --output
+      json` confirmed none remained, and `with-dev-personal-walk.sh` confirmed
+      CLI logout (`revoked_by_token=0`) and browser session teardown
+      (`browser_sessions_ended=1`).
   - Dev, 2026-12-06 (#6291, #4717): Dev ran source `0b06869b4d`
     (`codewire/deploy` `b70785d844`, `promote-dev` run `#98202`); `cw 0.1.0`
     built from `c687f50a18` (`feat/6291-cold-reason`), under the synthetic Dev
