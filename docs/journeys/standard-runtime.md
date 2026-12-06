@@ -9,7 +9,8 @@ This journey was written before the code. The format is in
 
 ## Where it stands
 
-Updated 2026-11-28. `standard-admission` is observed on Dev, and
+Updated 2026-12-06. `standard-admission` is observed on Dev,
+`standard-direct-udp` is observed on Dev and Production (`#6925`, `#7147`), and
 `standard-create`, `standard-exec`, `standard-application-secrets`,
 `standard-docker`, `standard-network`, `standard-stop-start`,
 `standard-beside-commodity`, `standard-hibernate` and
@@ -33,7 +34,7 @@ Updated 2026-11-28. `standard-admission` is observed on Dev, and
 | `standard-hibernate` | `#7009` observed 2026-12-03 on Kind (pre-hibernate Node.js PID 17 using `NODE_EXTRA_CA_CERTS` verified `https://api.anthropic.com/v1/messages` HTTP 200 across 2 hibernate/resume cycles with identical CA SHA-256 and fresh CA after plain `cw stop`) | observed 2026-11-28 through `cw` (hibernate from `running` and `suspended`, live restore via `cw start` and start-on-access `cw exec` across 3 Pod UIDs with exact PID/files/clock intact, `commodity` `cw hibernate` refusal, ordering refusal, PVC headroom vs `120 GiB` billed `sandbox_hibernate`, `#6647`); `#7009` Dev walk, idle-timeout wait, preview URL across restore, dashboard pill, `#6367` live proxied-credential revocation across hibernate and standalone `cw update --idle-hibernate` guard not yet | not yet observed |
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
-| `standard-direct-udp` | not yet observed | not yet observed | not yet observed |
+| `standard-direct-udp` | not yet observed | observed 2026-12-06 (`cw v0.4.51`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and cold creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`, `#7147`); post-suspend `cw ssh` and external unauthenticated UDP probe not yet | observed 2026-12-06 (`cw v0.4.51`, `v0.4.59`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and async creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`); operator Service/NetworkPolicy read, post-suspend `cw ssh` and external unauthenticated UDP probe not yet |
 
 ## Before the walk
 
@@ -659,7 +660,10 @@ maintenance hibernate and auto-resume".
   3. Run `cw doctor tailnet std-udp --direct-wait 20s --expect direct_udp --output json`.
   4. Verify `cw ssh std-udp -- true` succeeds over direct UDP (including after in-place suspend) and guest outbound UDP to an arbitrary public IP fails closed (no raw guest UDP `:31000` bridge exists).
 - **Proof:** `cw doctor tailnet` exits 0 with `transport=direct_udp` over the advertised `cw-tailnet-udp-<env>` VIP:port; `cw ssh` splices cleanly into guest SSH vsock `7782`; guest UDP exfil fails closed; egress lockdown passes.
-- **Observed:** not yet observed (#6836).
+- **Observed:** on Dev and Production, 2026-12-06 (`cw v0.4.51`, signed `pod-runtime` digest `sha256:1fbc96a8279f2ec6cc34c5a222c46bbd061b8813940ca9d64952e539ce4270db`, `#6836`, `#6902`, `#6925`, `#7147`):
+  - **Dev** (source `132d0f4a20`, Dev smoke identity): 4/4 consecutive `cw --cloud create --isolation standard` runs (3 warm inline in `310–917 ms`, 1 cold in `26,724 ms`) passed `cw doctor tailnet --direct-wait 20s --expect direct_udp --output json` with `transport=direct_udp`, `endpoints=1`, `path=250–251 ms`, forced DERP fallback `derp`, `cw exec uname -r` `6.18.48-codewire4`, guest outbound UDP to `1.1.1.1:53` timing out (`TimeoutError`), and `0` remaining scratch sandboxes.
+  - **Production** (`v0.4.59`, source `551ffbdcce`, Production smoke identity): 4/4 consecutive `cw --cloud create --isolation standard` runs (3 warm inline in `1,054–1,183 ms`, 1 async `pending -> running` in `5,491 ms`) passed `cw doctor tailnet --direct-wait 20s --expect direct_udp --output json` with `transport=direct_udp`, `endpoints=1` (0 `udp_relay` / `endpoints=0` occurrences), `session=215–276 ms`, `path=250–251 ms`, forced DERP fallback `derp`, `cw exec uname -r` `6.18.48-codewire4`, guest outbound UDP to `1.1.1.1:53` timing out (`TimeoutError`), and `0` remaining scratch sandboxes after immediate `cw rm --yes <id>` cleanup.
+  - Operator Service/NetworkPolicy inspection on Production, post-suspend `cw ssh` over direct UDP, and an external unauthenticated UDP negative probe are not yet observed.
 
 ## `standard-arbitrary-oci-image`: any Linux OCI image boots on hosted `standard` without falling back to `commodity`
 
