@@ -161,7 +161,8 @@ and "from".
 
 {{/*
 Public-internet ipBlock peers excluding every private, loopback, link-local,
-carrier-grade NAT and unique-local range. Used only when hosted egress is off.
+carrier-grade NAT and unique-local range. Used for egress only when hosted
+egress is off, and for direct-UDP LB tailnet ingress on UDP 31000 (#6836).
 */}}
 {{- define "codewire.worldPeers" -}}
 - ipBlock:

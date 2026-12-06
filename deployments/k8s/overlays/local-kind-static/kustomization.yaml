@@ -369,3 +369,33 @@ transformers:
       version: v1
       kind: NetworkPolicy
       name: cw-direct-warm-pool
+  - |-
+    apiVersion: builtin
+    kind: PatchTransformer
+    metadata:
+      name: codewire-direct-warm-claimed-dev-sandboxes
+    patch: |-
+      - op: replace
+        path: /metadata/namespace
+        value: dev-sandboxes
+      - op: replace
+        path: /spec/ingress/0/from/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+      - op: remove
+        path: /spec/ingress/1
+      - op: replace
+        path: /spec/egress/2/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/2/to/0/podSelector/matchLabels/app.kubernetes.io~1name
+        value: ingress-nginx
+      - op: replace
+        path: /spec/egress/3/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: default
+      - op: remove
+        path: /spec/egress/4
+    target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: cw-direct-warm-claimed

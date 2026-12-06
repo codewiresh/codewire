@@ -220,6 +220,7 @@ WARM_POOL_MEMBER_POLICY = "codewire-orchestration-warm-pool-member"
 DIRECT_WARM_POOL_POLICY = "codewire-orchestration-direct-warm-pool"
 DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
 DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
+DIRECT_WARM_CLAIMED_NETWORK_POLICY = "cw-direct-warm-claimed"
 WARM_POOL_NAME_PATTERN = "^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$"
 WARM_POOL_DIGEST_PATTERN = "^[^@ ]+@sha256:[0-9a-f]{64}$"
 # The identity-free workspace and DinD variables, and the pool revision
@@ -2100,6 +2101,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         pvc_policy = exactly_one(resources, "ValidatingAdmissionPolicy", DIRECT_WARM_POOL_PVC_POLICY, label, output)
         pvc_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_PVC_POLICY, label, output)
         netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
+        claimed_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_NETWORK_POLICY, label, output)
         if pod_policy:
             if metadata_field(pod_policy, "namespace") is not None:
                 output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} must remain cluster-scoped")
@@ -2225,6 +2227,38 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                     f"{label}: {DIRECT_WARM_POOL_NETWORK_POLICY} must live in {target['role_namespace']}, "
                     f"select codewire.sh/direct-warm-pool Exists, isolate Ingress+Egress, and admit only "
                     f"{target['subject_namespace']} orchestration on TCP 7777/2222"
+                )
+        if claimed_netpol:
+            spec = compact(top_level_block(claimed_netpol, "spec"))
+            expected_claimed_selector = (
+                "podSelector: matchExpressions: "
+                "- key: codewire.sh/direct-warm-pool operator: Exists "
+                "- key: codewire.sh/environment-id operator: Exists "
+                "- key: codewire.sh/egress operator: DoesNotExist"
+            )
+            orch_ingress = (
+                f"ingress: - from: - namespaceSelector: matchLabels: kubernetes.io/metadata.name: {target['subject_namespace']} "
+                "podSelector: matchLabels: app.kubernetes.io/component: orchestration app.kubernetes.io/name: codewire "
+                "ports: - port: 7777 protocol: TCP - port: 2222 protocol: TCP - endPort: 65535 port: 1 protocol: TCP"
+            )
+            world_udp_ingress = (
+                " - from: - ipBlock: cidr: 0.0.0.0/0 except: - 10.0.0.0/8 - 100.64.0.0/10 - 127.0.0.0/8 - 172.16.0.0/12 - 192.168.0.0/16 - 169.254.0.0/16 "
+                "- ipBlock: cidr: ::/0 except: - fc00::/7 "
+                "ports: - port: 31000 protocol: UDP"
+            )
+            expected_claimed_ingress = (
+                orch_ingress if target["path"] in WARM_POOL_KIND_TARGETS else orch_ingress + world_udp_ingress
+            )
+            if (
+                metadata_field(claimed_netpol, "namespace") != target["role_namespace"]
+                or expected_claimed_selector not in spec
+                or "policyTypes: - Ingress - Egress" not in spec
+                or f"{expected_claimed_ingress} podSelector:" not in spec
+            ):
+                output.append(
+                    f"{label}: {DIRECT_WARM_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
+                    f"select codewire.sh/direct-warm-pool+codewire.sh/environment-id Exists without broker Pods, "
+                    f"isolate Ingress+Egress, and admit {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535"
                 )
 
     def verify_resources(resources: list[str], target: dict[str, str], label: str) -> list[str]:
@@ -2710,7 +2744,12 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             ("  - networkpolicies\n  verbs:\n  - get\n  - list", "  - networkpolicies\n  verbs:\n  - get\n  - list\n  - watch"),
         ]:
             image_cache_rejected(f"Sandbox Role {after}", "Role", before, after, SANDBOX_ROLE)
-        for missing in [DIRECT_WARM_POOL_POLICY, DIRECT_WARM_POOL_PVC_POLICY, DIRECT_WARM_POOL_NETWORK_POLICY]:
+        for missing in [
+            DIRECT_WARM_POOL_POLICY,
+            DIRECT_WARM_POOL_PVC_POLICY,
+            DIRECT_WARM_POOL_NETWORK_POLICY,
+            DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+        ]:
             expect_rejected(f"missing {missing}", lambda resources, missing=missing: [
                 resource for resource in resources
                 if metadata_field(resource, "name") != missing
@@ -2736,6 +2775,27 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             "    - key: codewire.sh/egress\n      operator: DoesNotExist\n",
             "",
             DIRECT_WARM_POOL_NETWORK_POLICY,
+        )
+        image_cache_rejected(
+            "direct warm claimed non-broker NetworkPolicy selects broker Pods",
+            "NetworkPolicy",
+            "    - key: codewire.sh/egress\n      operator: DoesNotExist\n",
+            "",
+            DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+        )
+        image_cache_rejected(
+            "direct warm claimed NetworkPolicy selects unclaimed warm Pods",
+            "NetworkPolicy",
+            "    - key: codewire.sh/environment-id\n      operator: Exists\n",
+            "",
+            DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+        )
+        image_cache_rejected(
+            "direct warm claimed NetworkPolicy in orchestration namespace",
+            "NetworkPolicy",
+            "  name: cw-direct-warm-claimed\n  namespace: prod-sandboxes",
+            "  name: cw-direct-warm-claimed\n  namespace: prod",
+            DIRECT_WARM_CLAIMED_NETWORK_POLICY,
         )
         image_cache_rejected("Sandbox Role in orchestration's namespace", "Role",
                              "  name: codewire-orchestration-sandboxes\n  namespace: prod-sandboxes",

@@ -73,6 +73,7 @@ _SERVICES = {
     ("ConfigMap", "codewire-standard-runtime"),
     ("Deployment", "codewire-orchestration"),
     ("NetworkPolicy", "codewire-orchestration-workspace-binding"),
+    ("NetworkPolicy", "cw-direct-warm-claimed"),
     ("NetworkPolicy", "cw-direct-warm-pool"),
     ("NetworkPolicy", "cw-image-cache"),
     ("Role", "codewire-orchestration-image-cache"),
@@ -918,6 +919,101 @@ class ChartEquivalence(unittest.TestCase):
                         "--set-string", f"hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT={bad_port}",
                     ),
                 )
+
+    def test_direct_warm_claimed_network_policy_broker_and_direct_udp_modes(self) -> None:
+        broker_args = SEPARATE + (
+            "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_ENABLED=true",
+            "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAMESPACE=envoy-gateway-system",
+            "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_NAME=codewire-public",
+            "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_OWNER_NAMESPACE=dev",
+            "--set-string", "hostedEgress.CODEWIRE_HOSTED_EGRESS_GATEWAY_PORT=443",
+        )
+        # Broker mode without standard direct-UDP LB: broker-only egress, no world UDP 31000.
+        docs = objects(helm("dev", [SOURCE_VALUES], broker_args))
+        np = next(d for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed")
+        self.assertEqual(np["metadata"]["namespace"], "prod-sandboxes")
+        self.assertEqual(
+            np["spec"]["podSelector"]["matchExpressions"],
+            [
+                {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
+                {"key": "codewire.sh/environment-id", "operator": "Exists"},
+            ],
+        )
+        self.assertEqual(len(np["spec"]["ingress"]), 1)
+        self.assertEqual(
+            np["spec"]["ingress"][0]["ports"],
+            [
+                {"protocol": "TCP", "port": 7777},
+                {"protocol": "TCP", "port": 2222},
+                {"protocol": "TCP", "port": 1, "endPort": 65535},
+            ],
+        )
+        for rule in np["spec"]["egress"]:
+            for peer in rule.get("to", []):
+                self.assertNotIn("ipBlock", peer)
+                ns = (peer.get("namespaceSelector") or {}).get("matchLabels", {}).get("kubernetes.io/metadata.name")
+                self.assertNotEqual(ns, "kube-system")
+        self.assertEqual(len(np["spec"]["egress"]), 5)
+
+        # Broker mode on commodity keeps world UDP 31000 closed even when LB IP is set.
+        commodity_lb_docs = objects(helm(
+            "dev",
+            [SOURCE_VALUES],
+            broker_args + (
+                "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_ENABLED=true",
+                "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_IP=203.0.113.11",
+            ),
+        ))
+        commodity_np = next(
+            d for d in commodity_lb_docs
+            if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed"
+        )
+        self.assertEqual(len(commodity_np["spec"]["ingress"]), 1)
+
+        # Broker mode on standard with direct-UDP LB opens world UDP 31000 only.
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as cfg_file:
+            cfg_file.write('config:\n  SANDBOX_RUNTIME_CONFIG_JSON: \'{"default_profile":"standard"}\'\n')
+            cfg_values = Path(cfg_file.name)
+        try:
+            for values_files, profile_arg in (
+                ([SOURCE_VALUES], ("--set-string", "config.SANDBOX_RUNTIME_PROFILE=standard")),
+                ([SOURCE_VALUES, cfg_values], ()),
+            ):
+                standard_docs = objects(helm(
+                    "dev",
+                    values_files,
+                    broker_args + profile_arg + (
+                        "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_ENABLED=true",
+                        "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_IP=203.0.113.11",
+                    ),
+                ))
+                standard_np = next(
+                    d for d in standard_docs
+                    if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed"
+                )
+                self.assertEqual(len(standard_np["spec"]["ingress"]), 2)
+                self.assertEqual(
+                    standard_np["spec"]["ingress"][1]["ports"],
+                    [{"protocol": "UDP", "port": 31000}],
+                )
+        finally:
+            cfg_values.unlink(missing_ok=True)
+
+        # Non-broker mode excludes codewire.sh/egress Pods so broker Pods never inherit world egress.
+        non_broker_docs = objects(helm("dev", [SOURCE_VALUES], SEPARATE))
+        non_broker_np = next(
+            d for d in non_broker_docs
+            if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed"
+        )
+        self.assertEqual(
+            non_broker_np["spec"]["podSelector"]["matchExpressions"],
+            [
+                {"key": "codewire.sh/direct-warm-pool", "operator": "Exists"},
+                {"key": "codewire.sh/environment-id", "operator": "Exists"},
+                {"key": "codewire.sh/egress", "operator": "DoesNotExist"},
+            ],
+        )
+        self.assertEqual(len(non_broker_np["spec"]["ingress"]), 2)
 
 
 if __name__ == "__main__":
