@@ -437,11 +437,12 @@ mod tests {
         assert!(unset.is_legacy_systemd_workspace_image(&legacy));
         assert!(unset.is_legacy_systemd_workspace_image(&public_legacy));
 
+        let unpinned_public = format!("{}:latest", workspace_image::PUBLIC_REPOSITORY);
         for unpinned in [
             "registry.example.invalid/codewire/workspace",
             "registry.example.invalid/codewire/workspace:latest",
             "registry.example.invalid/codewire/workspace-systemd:latest",
-            "ghcr.io/codewiresh/workspace:latest",
+            unpinned_public.as_str(),
             "registry.example.invalid/codewire/workspace@sha256:abc",
         ] {
             assert_eq!(
