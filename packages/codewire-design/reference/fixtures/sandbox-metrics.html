@@ -52,12 +52,12 @@
           <div class="cw-field-help-popover cw-workspace-details-popover cw-workspace-details-popover--metrics" id="sandbox-details-card" popover="auto" data-field-help-popover>
             <section class="cw-metrics-panel" aria-label="Sandbox usage history" data-metrics-view>
               <header class="cw-metrics-head">
-                <h2 class="cw-metrics-title">Usage</h2>
                 <div class="cw-metrics-ranges" role="group" aria-label="Usage time range">
                   <button class="cw-metrics-range" type="button" data-metrics-range="15m" aria-pressed="true">15m</button>
                   <button class="cw-metrics-range" type="button" data-metrics-range="1h" aria-pressed="false">1h</button>
                   <button class="cw-metrics-range" type="button" data-metrics-range="6h" aria-pressed="false">6h</button>
                 </div>
+                <button class="cw-metrics-expand" type="button" data-metrics-float-open aria-label="Expand usage window" title="Expand usage window"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></button>
               </header>
               <div class="cw-metrics-grid">
                 <article class="cw-metric-card" data-metric-card="cpu">
@@ -71,7 +71,7 @@
                   <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
                 </article>
                 <article class="cw-metric-card" data-metric-card="disk">
-                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk (/workspace)</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                  <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
                   <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Workspace disk usage over time"></svg>
                   <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
                 </article>
@@ -81,10 +81,6 @@
                   <div class="cw-metric-card-foot"><span class="cw-metric-legend"><span class="cw-metric-legend-rx">↓RX</span><span class="cw-metric-legend-tx">↑TX</span></span><span data-metric-card-end>now</span></div>
                 </article>
               </div>
-              <footer class="cw-metrics-popover-foot">
-                <span data-metrics-view-status>Live · 2s samples</span>
-                <button class="cw-link-button" type="button" data-metrics-float-open>Expand</button>
-              </footer>
             </section>
             <hr class="cw-menu-separator">
             <section class="cw-workspace-details" aria-label="Sandbox details">
@@ -214,12 +210,12 @@
             <div class="cw-field-help-popover cw-workspace-details-popover cw-workspace-details-popover--metrics" id="sandbox-metrics-card" popover="auto" data-field-help-popover>
               <section class="cw-metrics-panel" aria-label="Sandbox usage history" data-metrics-view>
                 <header class="cw-metrics-head">
-                  <h2 class="cw-metrics-title">Usage</h2>
                   <div class="cw-metrics-ranges" role="group" aria-label="Usage time range">
                     <button class="cw-metrics-range" type="button" data-metrics-range="15m" aria-pressed="true">15m</button>
                     <button class="cw-metrics-range" type="button" data-metrics-range="1h" aria-pressed="false">1h</button>
                     <button class="cw-metrics-range" type="button" data-metrics-range="6h" aria-pressed="false">6h</button>
                   </div>
+                  <button class="cw-metrics-expand" type="button" data-metrics-float-open aria-label="Expand usage window" title="Expand usage window"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></button>
                 </header>
                 <div class="cw-metrics-grid">
                   <article class="cw-metric-card" data-metric-card="cpu">
@@ -233,7 +229,7 @@
                     <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
                   </article>
                   <article class="cw-metric-card" data-metric-card="disk">
-                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk (/workspace)</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
+                    <div class="cw-metric-card-head"><span class="cw-metric-card-title">Disk</span><span class="cw-metric-card-value" data-metric-card-value>—</span></div>
                     <svg class="cw-metric-chart" data-metric-chart role="img" aria-label="Workspace disk usage over time"></svg>
                     <div class="cw-metric-card-foot"><span data-metric-card-start>-15m</span><span data-metric-card-end>now</span></div>
                   </article>
@@ -243,17 +239,12 @@
                     <div class="cw-metric-card-foot"><span class="cw-metric-legend"><span class="cw-metric-legend-rx">↓RX</span><span class="cw-metric-legend-tx">↑TX</span></span><span data-metric-card-end>now</span></div>
                   </article>
                 </div>
-                <footer class="cw-metrics-popover-foot">
-                  <span data-metrics-view-status>Live · 2s samples</span>
-                  <button class="cw-link-button" type="button" data-dialog-open="sandbox-usage">Expand</button>
-                </footer>
               </section>
             </div>
 
             <dl class="cw-workspace-facts">
               <div><dt>Last event</dt><dd data-sandbox-last-event>just now</dd></div>
-              <div><dt>Auto-delete</dt><dd data-sandbox-lifetime>off</dd></div>
-              <div class="cw-workspace-fact-id"><dt class="cw-sr-only">Sandbox ID</dt><dd>bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb</dd></div>
+              <div><dt>TTL</dt><dd data-sandbox-lifetime>off</dd></div>
             </dl>
           </footer>
         </section>

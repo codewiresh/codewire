@@ -367,14 +367,17 @@
       const width = Math.max(140, Math.round(rect.width || 180));
       const height = Math.max(44, Math.round(rect.height || 52));
       const padTop = 4;
-      const padBottom = 3;
+      const padBottom = 4;
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.setAttribute("preserveAspectRatio", "none");
 
       const children = [];
-      const midY = Number((padTop + (height - padTop - padBottom) / 2).toFixed(2));
+      const baselineY = height - padBottom;
+      const midY = Number((padTop + (baselineY - padTop) / 2).toFixed(2));
       const topY = padTop;
       children.push(svgEl("line", { x1: 0, y1: topY, x2: width, y2: topY, class: "cw-metric-chart-grid" }));
       children.push(svgEl("line", { x1: 0, y1: midY, x2: width, y2: midY, class: "cw-metric-chart-grid" }));
+      children.push(svgEl("line", { x1: 0, y1: baselineY, x2: width, y2: baselineY, class: "cw-metric-chart-baseline", "data-metric-chart-baseline": "true" }));
 
       if (metric === "network") {
         const rxPoints = samples.map((s) => metricValueRatio(s, "network-rx", netPeak));

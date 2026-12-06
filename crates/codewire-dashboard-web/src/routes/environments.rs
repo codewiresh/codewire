@@ -4412,7 +4412,7 @@ mod tests {
             let html = render_terminal(&organization, row.clone());
             assert!(
                 html.contains(&format!(
-                    "<dt>Auto-delete</dt><dd data-sandbox-lifetime>{label}</dd>"
+                    "<dt>TTL</dt><dd data-sandbox-lifetime>{label}</dd>"
                 )),
                 "{state}"
             );
@@ -4421,7 +4421,7 @@ mod tests {
         row.shutdown_at = Some("2026-09-17T00:26:00.123456789Z".into());
         row.shutdown_at_label = "17 Sep 2026, 00:26 UTC".into();
         let html = render_terminal(&organization, row);
-        assert!(html.contains("<dt>Auto-delete</dt><dd data-sandbox-lifetime><time datetime=\"2026-09-17T00:26:00.123456789Z\">17 Sep 2026, 00:26 UTC</time></dd>"));
+        assert!(html.contains("<dt>TTL</dt><dd data-sandbox-lifetime><time datetime=\"2026-09-17T00:26:00.123456789Z\">17 Sep 2026, 00:26 UTC</time></dd>"));
     }
 
     #[test]

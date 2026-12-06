@@ -853,24 +853,25 @@ test("the status bar follows the selected terminal's connection", async ({ page 
   await expect(shown).toHaveText("Connected");
   await expect(shown).toHaveAttribute("data-tone", "success");
   expect(await dot()).toBe(await tokenColor(page, "--success"));
-  // Connected reads in green too, with nothing to click beside it.
-  expect(await shown.evaluate((node) => getComputedStyle(node).color)).toBe(await tokenColor(page, "--success"));
-  await expect(bar.getByRole("button")).toHaveCount(0);
-  // The dot, centred on the row, sits on the label's capitals at every width.
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    expect(Math.abs(await capitalsOffset(shown)), `${width}`).toBeLessThanOrEqual(0.75);
-  }
+  // Healthy Connected stays in the live region without cluttering the bar visually.
   await page.setViewportSize({ width: 1440, height: 900 });
-  // Rendered text, as read: the hidden tab's group is not part of it.
-  await expect.poll(() => bar.innerText()).toMatch(/^Connected\s+Last event\s+just now\s+Auto-delete\s+off(\s+Sandbox ID\s+bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb)?$/);
+  await expect(bar.getByRole("button")).toHaveCount(0);
+  expect((await shown.boundingBox())!.width).toBeLessThanOrEqual(1);
+  // Rendered text, as read: the hidden tab's group is not part of it, and no UUID clutters the footer.
+  await expect.poll(() => bar.innerText()).toMatch(/^Connected\s+Last event\s+just now\s+TTL\s+off$/);
   await page.clock.pauseAt(new Date(Date.now() + 1000));
   await settleReadiness(page);
-  // Transport loss: the selected tab reads Reconnecting in amber.
+  // Transport loss: the selected tab shows Reconnecting in amber, using the bar's font, with its dot on the capitals.
   attached(state, sessionId(1))[0].route.close({ code: 1011, reason: "upstream restarted" });
   await expect(shown).toHaveText("Disconnected. Reconnecting…");
   await expect(shown).toHaveAttribute("data-tone", "warning");
   expect(await dot()).toBe(await tokenColor(page, "--warning"));
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    expect((await shown.boundingBox())!.width).toBeGreaterThan(20);
+    expect(Math.abs(await capitalsOffset(shown)), `${width}`).toBeLessThanOrEqual(0.75);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
   await expect(bar.getByRole("button", { name: "Reconnect", exact: true })).toBeVisible();
   // Another tab's state shows only while that tab is selected.
   await page.getByRole("tab", { name: "Terminal 2", exact: true }).click();
@@ -6365,6 +6366,203 @@ test("Reopening an Agent Chat session via deep link restores all user text messa
   await expect(assistantTurns.nth(1).locator(".cw-agent-prose")).toHaveText("Both screenshots match.");
   await expect(assistantTurns.nth(2).locator(".cw-agent-prose")).toHaveText("Shipped!");
   await expect.poll(() => previewRequests.includes(`${att1Id}.png`) && previewRequests.includes(`${att2Id}.png`)).toBe(true);
+});
+
+test("tab pills keep concentric padding, align first tab icon and CPU with the back-arrow left rail, and space footer metrics uniformly on one line with TTL", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width > 1024 ? 900 : 844 });
+    await page.goto(`${origin}/reference/fixtures/sandbox-metrics.html`);
+    const bar = page.locator(".cw-workspace-statusbar");
+    await expect(bar.locator("[data-metrics-strip]")).toBeVisible();
+    await expect(bar).toContainText("TTL");
+    await expect(bar).not.toContainText("Auto-delete");
+    await expect(bar).not.toContainText("Time to live");
+    await expect(bar.locator(".cw-workspace-fact-id")).toHaveCount(0);
+    await expect(bar).not.toContainText("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
+
+    // Even with a healthy Connected live region present in the DOM, CPU leads the status bar on the left rail.
+    const connBox = await bar.locator(".cw-terminal-connection").boundingBox();
+    expect(connBox!.width, `${width}: healthy Connected stays visually collapsed`).toBeLessThanOrEqual(1);
+
+    await expectOnAnchorLines(page, `workspace left rail at ${width}`, ".cw-workspace", "var(--cw-workspace-gutter)", [
+      { selector: ".cw-terminal-back > .cw-icon", at: "start", plus: "var(--icon-glyph-inset)" },
+      { selector: ".cw-terminal-tab-item .cw-terminal-tab > .cw-icon", at: "start" },
+      { selector: ".cw-metrics-strip [data-metric-item='cpu']", at: "start" },
+    ]);
+
+    const geometry = await page.evaluate(() => {
+      const pill = document.querySelector(".cw-terminal-tab-item")!;
+      const pillStyle = getComputedStyle(pill);
+      const pillRect = pill.getBoundingClientRect();
+      const tabIcon = pill.querySelector(".cw-terminal-tab > .cw-icon")!.getBoundingClientRect();
+      const tabClose = pill.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
+      const backIcon = document.querySelector(".cw-terminal-back > .cw-icon")!.getBoundingClientRect();
+      const ruler = document.createElement("span");
+      ruler.style.cssText = "position:absolute;visibility:hidden;left:var(--icon-glyph-inset)";
+      document.querySelector(".cw-workspace")!.append(ruler);
+      const glyphInset = parseFloat(getComputedStyle(ruler).left);
+      ruler.remove();
+
+      const strip = document.querySelector(".cw-metrics-strip")!;
+      const stripStyle = getComputedStyle(strip);
+      const barRect = document.querySelector(".cw-workspace-statusbar")!.getBoundingClientRect();
+      const visible = (el: Element | null) => el && el.getClientRects().length > 0 ? el.getBoundingClientRect() : null;
+      const items = [
+        visible(document.querySelector("[data-metric-item='cpu']")),
+        visible(document.querySelector("[data-metric-item='memory']")),
+        visible(document.querySelector("[data-metric-item='disk']")),
+        visible(document.querySelector("[data-metric-item='network']")),
+        ...[...document.querySelectorAll(".cw-workspace-facts > div")].map(visible),
+      ].filter((r): r is DOMRect => r !== null);
+
+      const sameRowGaps: number[] = [];
+      for (let i = 1; i < items.length; i += 1) {
+        if (Math.abs(items[i].top - items[i - 1].top) <= 2) {
+          sameRowGaps.push(items[i].left - items[i - 1].right);
+        }
+      }
+      const tops = items.map((r) => r.top);
+
+      return {
+        padTop: parseFloat(pillStyle.paddingTop),
+        padRight: parseFloat(pillStyle.paddingRight),
+        padBottom: parseFloat(pillStyle.paddingBottom),
+        padLeft: parseFloat(pillStyle.paddingLeft),
+        iconInsetTop: tabIcon.top - pillRect.top,
+        iconInsetBottom: pillRect.bottom - tabIcon.bottom,
+        iconInsetLeft: tabIcon.left - pillRect.left,
+        closeInsetTop: tabClose.top - pillRect.top,
+        closeInsetBottom: pillRect.bottom - tabClose.bottom,
+        closeInsetRight: pillRect.right - tabClose.right,
+        backArrowLeft: backIcon.left + glyphInset,
+        firstTabIconLeft: tabIcon.left,
+        cpuLeft: items[0].left,
+        stripPadLeft: parseFloat(stripStyle.paddingLeft),
+        stripPadRight: parseFloat(stripStyle.paddingRight),
+        barHeight: barRect.height,
+        topSpread: Math.max(...tops) - Math.min(...tops),
+        sameRowGaps,
+        overflowX: document.documentElement.scrollWidth - innerWidth,
+      };
+    });
+
+    // (a) Concentric equal padding on all 4 sides of the tab pill and around its leading icon & close button.
+    expect(Math.abs(geometry.padLeft - geometry.padTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.padRight - geometry.padTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.padBottom - geometry.padTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.iconInsetLeft - geometry.iconInsetTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.iconInsetBottom - geometry.iconInsetTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.closeInsetRight - geometry.closeInsetTop), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.closeInsetBottom - geometry.closeInsetTop), `${width}`).toBeLessThanOrEqual(1);
+
+    // (b) Back arrow, first tab icon, and CPU align on the exact same vertical rail.
+    expect(Math.abs(geometry.backArrowLeft - geometry.firstTabIconLeft), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.firstTabIconLeft - geometry.cpuLeft), `${width}`).toBeLessThanOrEqual(1);
+    expect(Math.abs(geometry.backArrowLeft - geometry.cpuLeft), `${width}`).toBeLessThanOrEqual(1);
+
+    // (c) Zero extra horizontal padding on metrics strip, single line on desktop, and uniform horizontal gaps.
+    expect(geometry.stripPadLeft, `${width}`).toBe(0);
+    expect(geometry.stripPadRight, `${width}`).toBe(0);
+    if (width > 1024) {
+      expect(geometry.topSpread, "all footer metrics and facts sit on one line").toBeLessThanOrEqual(2);
+      expect(geometry.barHeight, "single-line footer bar height").toBeLessThan(36);
+    }
+    expect(geometry.sameRowGaps.length, `${width}`).toBeGreaterThanOrEqual(width > 1024 ? 5 : 3);
+    const minGap = Math.min(...geometry.sameRowGaps);
+    const maxGap = Math.max(...geometry.sameRowGaps);
+    expect(maxGap - minGap, `${width}: gaps=${JSON.stringify(geometry.sameRowGaps)}`).toBeLessThanOrEqual(1);
+    expect(geometry.overflowX, `${width}`).toBeLessThanOrEqual(0);
+  }
+});
+
+test("metrics popover puts 15m/1h/6h top-left, diagonal expand arrows top-right, omits bottom row, and aligns all four chart baselines", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width > 1024 ? 900 : 844 });
+    await page.goto(`${origin}/reference/fixtures/sandbox-metrics.html`);
+    await page.locator("[data-metrics-strip]").click();
+
+    const popover = page.locator("#sandbox-metrics-card");
+    await expect(popover).toBeVisible();
+    await expect(popover.locator(".cw-metrics-title")).toHaveCount(0);
+    await expect(popover.locator(".cw-metrics-popover-foot")).toHaveCount(0);
+    const ranges = popover.locator(".cw-metrics-ranges");
+    const expandBtn = popover.getByRole("button", { name: "Expand usage window", exact: true });
+    await expect(ranges).toBeVisible();
+    await expect(expandBtn).toBeVisible();
+    await expect(expandBtn.locator("svg use")).toHaveAttribute("href", /#icon-expand$/);
+
+    const headLayout = await page.evaluate(() => {
+      const r = document.querySelector("#sandbox-metrics-card .cw-metrics-ranges")!.getBoundingClientRect();
+      const e = document.querySelector("#sandbox-metrics-card .cw-metrics-expand")!.getBoundingClientRect();
+      return {
+        rangesLeft: r.left,
+        rangesRight: r.right,
+        expandLeft: e.left,
+        centerDeltaY: Math.abs((r.top + r.height / 2) - (e.top + e.height / 2)),
+      };
+    });
+    expect(headLayout.expandLeft, `${width}: expand arrows sit in upper-right`).toBeGreaterThan(headLayout.rangesRight);
+    expect(headLayout.centerDeltaY, `${width}: ranges and expand share header midline`).toBeLessThanOrEqual(1);
+
+    const measureCards = (rootSelector: string) =>
+      page.evaluate((selector) => {
+        const cards = [...document.querySelectorAll(`${selector} [data-metric-card]`)];
+        return cards.map((card) => {
+          const cardRect = card.getBoundingClientRect();
+          const headRect = card.querySelector(".cw-metric-card-head")!.getBoundingClientRect();
+          const svgRect = card.querySelector("svg[data-metric-chart]")!.getBoundingClientRect();
+          const footRect = card.querySelector(".cw-metric-card-foot")!.getBoundingClientRect();
+          const baseline = card.querySelector("[data-metric-chart-baseline]");
+          const baseRect = baseline ? baseline.getBoundingClientRect() : null;
+          return {
+            metric: (card as HTMLElement).dataset.metricCard,
+            cardH: cardRect.height,
+            headH: headRect.height,
+            footH: footRect.height,
+            svgBottom: svgRect.bottom,
+            footTop: footRect.top,
+            hasBaseline: Boolean(baseline),
+            baselineY: baseRect ? baseRect.top : null,
+            baselineFromBottom: baseRect ? cardRect.bottom - baseRect.top : null,
+          };
+        });
+      }, rootSelector);
+
+    await expect.poll(async () => (await measureCards("#sandbox-metrics-card")).every((c) => c.hasBaseline)).toBe(true);
+    const popCards = await measureCards("#sandbox-metrics-card");
+    expect(popCards).toHaveLength(4);
+    for (const card of popCards) {
+      expect(card.hasBaseline, `${width} ${card.metric}`).toBe(true);
+      expect(card.footTop, `${width} ${card.metric} footer below chart`).toBeGreaterThanOrEqual(card.svgBottom - 0.5);
+    }
+    const popOffsets = popCards.map((c) => c.baselineFromBottom!);
+    expect(Math.max(...popOffsets) - Math.min(...popOffsets), `${width} popover offsets`).toBeLessThanOrEqual(1);
+    const popHeights = popCards.map((c) => c.cardH);
+    expect(Math.max(...popHeights) - Math.min(...popHeights), `${width} popover card heights`).toBeLessThanOrEqual(1);
+    if (width > 1024) {
+      expect(Math.abs(popCards[0].baselineY! - popCards[1].baselineY!), "CPU === Memory baseline Y").toBeLessThanOrEqual(1);
+      expect(Math.abs(popCards[2].baselineY! - popCards[3].baselineY!), "Disk === Network baseline Y").toBeLessThanOrEqual(1);
+
+      // Clicking the upper-right expand arrows opens the floating usage window with aligned baselines too.
+      await expandBtn.click();
+      const floatWin = page.locator("[data-metrics-float]");
+      await expect(floatWin).toBeVisible();
+      await expect.poll(async () => (await measureCards("[data-metrics-float]")).every((c) => c.hasBaseline)).toBe(true);
+      const floatCards = await measureCards("[data-metrics-float]");
+      expect(floatCards).toHaveLength(4);
+      for (const card of floatCards) {
+        expect(card.footTop, `float ${card.metric} footer below chart`).toBeGreaterThanOrEqual(card.svgBottom - 0.5);
+      }
+      const floatOffsets = floatCards.map((c) => c.baselineFromBottom!);
+      expect(Math.max(...floatOffsets) - Math.min(...floatOffsets), "float offsets").toBeLessThanOrEqual(1);
+      expect(Math.abs(floatCards[0].baselineY! - floatCards[1].baselineY!), "float CPU === Memory baseline Y").toBeLessThanOrEqual(1);
+      expect(Math.abs(floatCards[2].baselineY! - floatCards[3].baselineY!), "float Disk === Network baseline Y").toBeLessThanOrEqual(1);
+    }
+  }
 });
 
 // #5115 (`mesh-sandbox-network`): the Mesh Network line in Sandbox details shows

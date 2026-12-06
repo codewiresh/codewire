@@ -20,7 +20,7 @@
 
   function showDeadline(node, detail) {
     if (detail.deletionState !== "scheduled") {
-      // Read after the status bar's "Auto-delete" label.
+      // Read after the status bar's "TTL" label.
       node.textContent = { unscheduled: "off", protected: "off (protected)",
         unavailable: "unavailable" }[detail.deletionState];
       return;

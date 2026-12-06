@@ -11,6 +11,9 @@
 .cw-workspace {
   --cw-workspace-gutter: var(--space-4);
   --cw-workspace-icon-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset));
+  --cw-tab-pill-pad: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2);
+  --cw-tab-icon-offset: calc((var(--sidebar-row-height) - var(--icon-size)) / 2);
+  --cw-tab-bar-start: calc(var(--cw-workspace-gutter) - var(--cw-tab-icon-offset));
 }
 .cw-workspace { display: grid; height: 100dvh; min-width: 0; grid-template-rows: auto minmax(0, 1fr); overflow: hidden; background: var(--bg-base); }
 
@@ -89,26 +92,28 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-suspend-error { max-inline-size: var(--measure); margin: 0; text-align: start; }
 .cw-suspend-error[hidden] { display: none; }
 
-/* Tabs scroll inside the bar, never the page. Pill tabs with equal top/bottom/
-   left inset and concentric circular close buttons (#7039). New terminal stays
-   in reach after the last tab, and the terminal menu stays at the end. */
-.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); --icon-button-size: var(--sidebar-row-height); --icon-button-radius: var(--radius-pill); }
+/* Tabs scroll inside the bar, never the page. Pill tabs with concentric equal
+   padding on all sides and circular close buttons; the first tab icon starts
+   on --cw-workspace-gutter to share the vertical left rail with the back arrow
+   and footer metrics. New terminal stays in reach after the last tab, and the
+   terminal menu stays at the end. */
+.cw-terminal-tabs-bar { display: flex; min-height: var(--tab-bar-height); align-items: center; gap: var(--space-1); padding: var(--ws-tab-gap) var(--ws-tab-gap) var(--ws-tab-gap) var(--cw-tab-bar-start); border-bottom: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); --icon-button-size: var(--sidebar-row-height); --icon-button-radius: var(--radius-pill); }
 .cw-terminal-tabs-bar nav { display: flex; min-width: 0; flex: 0 1 auto; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
 .cw-terminal-tabs-bar ul { display: flex; align-items: center; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
-.cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; height: var(--sidebar-row-height); border-radius: var(--radius-pill); transition: background-color 120ms ease; }
+.cw-terminal-tab-item { position: relative; display: flex; flex: none; align-items: center; height: var(--sidebar-row-height); padding: var(--cw-tab-pill-pad); border-radius: var(--radius-pill); transition: background-color 120ms ease; }
 .cw-terminal-tab-item:hover { background: var(--bg-surface-hover); }
 .cw-terminal-tab-item:has(> [aria-selected="true"]) { background: var(--bg-selected); }
-.cw-terminal-tab { display: flex; min-height: var(--sidebar-row-height); align-items: center; gap: var(--space-2); padding: 0 var(--space-1-5) 0 var(--ws-tab-pad-x); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-tight); white-space: nowrap; cursor: pointer; }
+.cw-terminal-tab { display: flex; min-height: var(--sidebar-end-control); align-items: center; gap: var(--space-2); padding: 0 var(--space-1-5) 0 calc(var(--cw-tab-icon-offset) - var(--cw-tab-pill-pad)); border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-secondary); line-height: var(--leading-tight); white-space: nowrap; cursor: pointer; }
 .cw-terminal-tab:hover, .cw-terminal-tab[aria-selected="true"] { color: var(--fg-primary); }
 .cw-terminal-tab:focus-visible { outline-offset: calc(-1 * var(--focus-ring-width)); }
 .cw-terminal-tab-label { max-width: 12rem; overflow-x: clip; text-overflow: ellipsis; }
-.cw-terminal-tab-close { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; margin-right: calc((var(--sidebar-row-height) - var(--sidebar-end-control)) / 2); padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+.cw-terminal-tab-close { display: inline-grid; width: var(--sidebar-end-control); height: var(--sidebar-end-control); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--fg-tertiary); cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
 .cw-terminal-tab-close:hover:not(:disabled, [aria-disabled="true"]) { background: var(--bg-composer-pill-hover); color: var(--fg-primary); }
 .cw-terminal-tab-close:is(:disabled, [aria-disabled="true"]) { color: var(--fg-disabled); cursor: not-allowed; }
 .cw-terminal-tab-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 .cw-terminal-new { align-self: center; }
 /* With no tab open the plus is the first thing on the bar, aligned with the workspace gutter. */
-.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset) - var(--ws-tab-gap) - var(--space-1)); }
+.cw-terminal-tabs-bar:not(:has(.cw-terminal-tab-item)) > .cw-terminal-new { margin-inline-start: calc(var(--cw-workspace-gutter) - (var(--icon-button-size) - var(--icon-size)) / 2 - var(--icon-glyph-inset) - var(--cw-tab-bar-start) - var(--space-1)); }
 .cw-terminal-menu { align-self: center; margin: 0 var(--space-1) 0 auto; }
 .cw-terminal-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
 /* Each tab's own actions; only the selected tab's group is shown. */
@@ -234,30 +239,34 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-terminal-panel .xterm,
 .cw-terminal-panel .xterm .xterm-viewport { background-color: var(--terminal-bg); color-scheme: dark; }
 
-/* Status bar: the active terminal's connection, then the Sandbox's facts. */
-.cw-workspace-statusbar { display: flex; min-height: var(--status-bar-height); flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-5); padding: var(--space-1) var(--space-4); border-top: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); color: var(--fg-tertiary); font-size: var(--text-small); line-height: var(--leading-tight); }
-.cw-terminal-statuses { display: flex; min-width: 0; align-items: center; }
+/* Status bar: single-line desktop strip of metrics and Sandbox facts with
+   uniform horizontal gaps starting on --cw-workspace-gutter. Healthy terminal
+   "Connected" stays in the status live region for assistive tech without
+   cluttering the bar; disconnected, exited, and error states show inline. */
+.cw-workspace-statusbar { --cw-statusbar-gap: var(--space-4); display: flex; min-height: var(--status-bar-height); flex-wrap: nowrap; align-items: center; gap: var(--space-1) var(--cw-statusbar-gap); padding: var(--space-1) var(--cw-workspace-gutter); overflow-x: auto; scrollbar-width: none; border-top: var(--border-width) solid var(--border-subtle); background: var(--bg-secondary); color: var(--fg-tertiary); font-family: var(--font-sans); font-size: var(--text-small); line-height: var(--leading-tight); }
+.cw-terminal-statuses { display: flex; flex: none; min-width: 0; align-items: center; }
 .cw-terminal-statuses:not(:has(> :not([hidden]))) { display: none; }
-.cw-terminal-session-status { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); }
-.cw-terminal-connection { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1-5); margin: 0; color: var(--fg-secondary); }
+.cw-terminal-statuses:not(:has(> :not([hidden]) > :is(.cw-terminal-connection:not([data-tone="success"]), [data-terminal-toggle]:not([hidden]), .cw-terminal-copy-status:not(:empty)))) { position: absolute; width: var(--hairline); height: var(--hairline); padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.cw-terminal-session-status { display: flex; min-width: 0; flex-wrap: nowrap; align-items: center; gap: var(--space-1) var(--space-3); }
+.cw-terminal-connection { display: inline-flex; min-width: 0; align-items: center; gap: var(--space-1-5); margin: 0; color: var(--fg-secondary); font: inherit; white-space: nowrap; }
 .cw-terminal-connection::before { width: var(--space-1-5); height: var(--space-1-5); flex: none; border-radius: var(--radius-pill); background: var(--fg-tertiary); content: ""; }
-.cw-terminal-connection[data-tone="success"] { color: var(--success); }
+.cw-terminal-connection[data-tone="success"] { position: absolute; width: var(--hairline); height: var(--hairline); padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; color: var(--success); }
 .cw-terminal-connection[data-tone="success"]::before { background: var(--success); }
 .cw-terminal-connection[data-tone="warning"]::before { background: var(--warning); }
 .cw-terminal-connection[data-tone="danger"]::before { background: var(--destructive); }
 .cw-terminal-connection[data-tone="danger"] { color: var(--destructive); }
 /* The dot centres on the label's capitals, as a button's icon does. */
 @supports (text-box: trim-both cap alphabetic) { .cw-terminal-connection > span { text-box: trim-both cap alphabetic; } }
-.cw-workspace-facts { display: flex; min-width: 0; flex: 1 1 auto; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-5); margin: 0; }
-.cw-workspace-facts > div { display: flex; min-width: 0; gap: var(--space-1-5); }
+.cw-workspace-facts { display: flex; flex: none; min-width: 0; flex-wrap: nowrap; align-items: center; gap: var(--space-1) var(--cw-statusbar-gap); margin: 0; }
+.cw-workspace-facts > div { display: flex; flex: none; min-width: 0; gap: var(--space-1-5); white-space: nowrap; }
 .cw-workspace-facts dd { margin: 0; color: var(--fg-secondary); }
-.cw-workspace-fact-id { margin-left: auto; }
-.cw-workspace-fact-id dd { color: var(--fg-tertiary); font-family: var(--font-mono); }
 
 /* Sandbox usage metrics (#7012): compact inline meters in the footer,
    historical SVG charts in the title/footer popovers and Usage dialog. */
-.cw-metrics-strip { display: inline-flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); padding: var(--space-0-5) var(--space-1-5); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-small); line-height: var(--leading-tight); cursor: pointer; }
-.cw-metrics-strip:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-metrics-strip { display: inline-flex; flex: none; min-width: 0; flex-wrap: nowrap; align-items: center; gap: var(--space-1) var(--cw-statusbar-gap); padding: var(--space-0-5) 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); font: inherit; font-size: var(--text-small); line-height: var(--leading-tight); cursor: pointer; }
+.cw-metrics-strip:hover { color: var(--fg-primary); }
+.cw-metrics-strip:hover .cw-metric-label { color: var(--fg-secondary); }
+.cw-metrics-strip:hover .cw-metric-value { color: var(--fg-primary); }
 .cw-metrics-strip[hidden] { display: none; }
 .cw-metric-item { display: inline-flex; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
 .cw-metric-label { color: var(--fg-tertiary); }
@@ -280,21 +289,21 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-workspace-details-popover:has(> .cw-metrics-panel:not([hidden])) { width: min(var(--metrics-popover-width), calc(100vw - var(--space-4))); max-height: calc(100vh - var(--space-6)); }
 .cw-metrics-panel { display: grid; gap: var(--space-3); }
 .cw-metrics-panel[hidden], .cw-workspace-details dl div[hidden], .cw-workspace-details-popover [data-metrics-summary-row] { display: none; }
-.cw-metrics-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
-.cw-metrics-title { margin: 0; color: var(--fg-heading); font-size: var(--text-secondary); font-weight: var(--weight-semibold); line-height: var(--leading-tight); }
+.cw-metrics-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
 .cw-metrics-ranges { display: inline-flex; align-items: center; gap: var(--space-0-5); padding: var(--space-0-5); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
 .cw-metrics-range { padding: var(--space-0-5) var(--space-2); border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: var(--leading-ui); cursor: pointer; }
 .cw-metrics-range:hover { color: var(--fg-primary); }
 .cw-metrics-range[aria-pressed="true"] { background: var(--bg-inverse); color: var(--fg-inverse); }
 .cw-metrics-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
-.cw-metric-card { display: grid; gap: var(--space-1); padding: var(--space-2); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
-.cw-metric-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; }
-.cw-metric-card-title { color: var(--fg-tertiary); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: var(--leading-tight); }
-.cw-metric-card-value { color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-small); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); white-space: nowrap; }
+.cw-metric-card { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--space-1); padding: var(--space-2); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-md); background: var(--bg-secondary); }
+.cw-metric-card-head { display: flex; height: var(--space-4); align-items: center; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.cw-metric-card-title { min-width: 0; overflow: hidden; color: var(--fg-tertiary); font-size: var(--text-micro); font-weight: var(--weight-medium); line-height: var(--leading-none); text-overflow: ellipsis; white-space: nowrap; }
+.cw-metric-card-value { flex: none; color: var(--fg-primary); font-family: var(--font-mono); font-size: var(--text-small); font-variant-numeric: tabular-nums; line-height: var(--leading-none); white-space: nowrap; }
 .cw-metric-card[data-tone="warning"] .cw-metric-card-value { color: var(--warning); }
 .cw-metric-card[data-tone="danger"] .cw-metric-card-value { color: var(--destructive); }
 .cw-metric-chart { display: block; width: 100%; height: var(--metrics-chart-height); overflow: visible; cursor: crosshair; }
 .cw-metric-chart-grid { fill: none; stroke: var(--border-subtle); stroke-width: 1; vector-effect: non-scaling-stroke; stroke-dasharray: 2 3; }
+.cw-metric-chart-baseline { fill: none; stroke: var(--border); stroke-width: 1; vector-effect: non-scaling-stroke; }
 .cw-metric-chart-area { fill: var(--accent); opacity: 0.14; }
 .cw-metric-chart-line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .cw-metric-card[data-tone="warning"] .cw-metric-chart-line { stroke: var(--warning); }
@@ -311,11 +320,13 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-metric-chart-dot--tx { fill: var(--accent-text); }
 .cw-metric-card[data-tone="warning"] .cw-metric-chart-dot { fill: var(--warning); }
 .cw-metric-card[data-tone="danger"] .cw-metric-chart-dot { fill: var(--destructive); }
-.cw-metric-card-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); }
+.cw-metric-card-foot { display: flex; height: var(--space-4); align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-micro); font-variant-numeric: tabular-nums; line-height: var(--leading-none); white-space: nowrap; }
 .cw-metric-legend { display: inline-flex; align-items: center; gap: var(--space-2); }
 .cw-metric-legend-rx { color: var(--info); }
 .cw-metric-legend-tx { color: var(--accent-text); }
-.cw-metrics-popover-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); color: var(--fg-tertiary); font-size: var(--text-micro); line-height: var(--leading-tight); }
+.cw-metrics-expand { display: inline-grid; width: var(--touch-target); height: var(--touch-target); flex: none; place-items: center; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--fg-tertiary); cursor: pointer; }
+.cw-metrics-expand:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
+.cw-metrics-expand .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 
 /* Floating draggable & resizable usage window docked bottom-right over the
    Sandbox viewport (#7012). Non-modal so the user can keep working while
@@ -334,7 +345,7 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-metrics-float-close .cw-icon { width: var(--icon-size-sm); height: var(--icon-size-sm); }
 .cw-metrics-float-grid { display: grid; flex: 1 1 auto; min-height: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: var(--space-2); padding: var(--space-2); }
 .cw-metrics-float .cw-metric-card { display: grid; min-height: 0; grid-template-rows: auto minmax(0, 1fr) auto; gap: var(--space-1); padding: var(--space-2); }
-.cw-metrics-float .cw-metric-chart { height: 100%; min-height: var(--metrics-chart-height); }
+.cw-metrics-float .cw-metric-chart { height: 100%; min-height: 0; }
 .cw-metrics-float-resize { position: absolute; z-index: 2; width: var(--space-4); height: var(--space-4); padding: 0; border: 0; background: transparent; touch-action: none; }
 .cw-metrics-float-resize--nw { top: 0; left: 0; cursor: nwse-resize; }
 .cw-metrics-float-resize--se { right: 0; bottom: 0; cursor: nwse-resize; }
@@ -394,11 +405,11 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
 
 @media (max-width: 48rem) {
   /* Phones: the name and state on one line and the actions on the next; the
-     resources and the Sandbox ID move to the More actions menu. */
+     resources move to the More actions menu. */
   .cw-workspace { --cw-workspace-gutter: var(--space-3); }
   .cw-workspace-header { flex-wrap: wrap; row-gap: var(--space-2); }
   .cw-workspace-title { flex: 1 1 100%; gap: var(--space-2); }
-  .cw-workspace-resources, .cw-workspace-facts > .cw-workspace-fact-id { display: none; }
+  .cw-workspace-resources { display: none; }
   /* The actions row, not the More actions button, anchors its menu, so the
      panel's end meets the row's end and stays on screen. */
   .cw-workspace-actions { position: relative; flex: 1 1 100%; flex-wrap: wrap; }
@@ -406,12 +417,11 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
      the gutter, as boxes do. */
   .cw-workspace-actions { margin-inline-start: calc(var(--cw-workspace-gutter) - var(--cw-workspace-icon-start)); }
   .cw-workspace-actions > .cw-menu { position: static; }
-  .cw-terminal-session-message, .cw-terminal-limit, .cw-terminal-notice, .cw-workspace-statusbar { padding-inline: var(--space-3); }
+  .cw-terminal-session-message, .cw-terminal-limit, .cw-terminal-notice { padding-inline: var(--space-3); }
   .cw-setup-progress { padding-inline: var(--space-3); }
   .cw-durable-terminal .cw-terminal-panel .terminal { padding-inline: var(--space-3); }
-  .cw-terminal-tab { padding-left: var(--space-3); }
-  .cw-workspace-statusbar { gap: var(--space-1) var(--space-4); }
-  .cw-metrics-strip { gap: var(--space-1) var(--space-3); padding-inline: var(--space-1); }
+  .cw-workspace-statusbar { --cw-statusbar-gap: var(--space-3); flex-wrap: wrap; overflow-x: visible; }
+  .cw-workspace-facts, .cw-metrics-strip, .cw-terminal-session-status { flex-wrap: wrap; }
   .cw-metric-item--net, .cw-metric-meter, .cw-metric-value--full { display: none; }
   .cw-metric-value--compact { display: inline; }
   .cw-terminal-drawer { height: 55vh; }

@@ -1502,7 +1502,7 @@ impl EnvironmentRow {
     }
 
     /// The workspace status bar's short automatic-deletion value, read after
-    /// "Auto-delete". A scheduled deadline renders its `<time>` instead.
+    /// "TTL". A scheduled deadline renders its `<time>` instead.
     pub(crate) fn auto_delete_label(&self) -> &'static str {
         match self.deletion_state {
             "protected" => "off (protected)",
