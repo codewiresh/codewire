@@ -41,7 +41,7 @@ pub struct ExecTarget<'a> {
 }
 use crate::sandbox::host_keys::HostKeyStore;
 pub use crate::sandbox::sidecar::PortForwardedStream as RuntimeStream;
-pub use crate::sandbox::snapshots::{ClearingOpts, VolumeMode};
+pub use crate::sandbox::snapshots::{ClearingOpts, SnapshotCreateOutcome, VolumeMode};
 use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
 pub use backend::RuntimeBackend;
 pub use observation::{
@@ -1037,7 +1037,7 @@ pub trait RuntimeSnapshots: Send + Sync {
         source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<SnapshotCreateOutcome>;
 
     /// Take the kept snapshot of the cleared volume, or find it. It is the one
     /// volume a snapshot keeps, so call this only after `clearing_progress`

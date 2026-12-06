@@ -50,6 +50,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
             earlier_projection_selection_sha256: Vec::new(),
             managed_credential_clients: Default::default(),
             source_snapshot_id: None,
+            vm_restore_generation: None,
             confidential_storage_manifest_uri: String::new(),
         },
     }

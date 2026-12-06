@@ -283,6 +283,7 @@ impl KubernetesRenderConfig {
                 .source_snapshot_id
                 .as_deref()
                 .map(crate::sandbox::snapshots::kept_snapshot_name),
+            vm_restore_generation: identity.vm_restore_generation,
             systemd_workspace: intent.systemd_workspace,
             ..self.shape(&intent.image, &runtime_spec, intent.shape)
         };
@@ -688,6 +689,7 @@ impl KubernetesRenderConfig {
             disk_gib: shape.disk_gib,
             workspace_source_snapshot: None,
             workspace_source_snapshot_min_gib: None,
+            vm_restore_generation: None,
             workspace_storage_class: if confidential {
                 self.confidential_workspace_storage_class.clone()
             } else {

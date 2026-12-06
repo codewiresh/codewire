@@ -267,6 +267,23 @@ fn a_standard_fork_starts_with_vm_state_existing() {
         },
     ));
     assert_eq!(fork["CODEWIRE_VM_STATE"], "existing");
+    assert!(
+        !fork.contains_key("CODEWIRE_VM_RESTORE_GENERATION"),
+        "cold snapshot fork must not set CODEWIRE_VM_RESTORE_GENERATION"
+    );
+
+    // A fork from a compatible live snapshot injects CODEWIRE_VM_RESTORE_GENERATION
+    // alongside CODEWIRE_VM_STATE=existing (#7242).
+    let live_fork = env(&render_sandbox_template(
+        NAMESPACE,
+        &TemplateOpts {
+            workspace_source_snapshot: Some("cw-snap-11111111-1111-4111-8111-111111111111".into()),
+            vm_restore_generation: Some(7),
+            ..opts()
+        },
+    ));
+    assert_eq!(live_fork["CODEWIRE_VM_STATE"], "existing");
+    assert_eq!(live_fork["CODEWIRE_VM_RESTORE_GENERATION"], "7");
 }
 
 /// Both per-environment and shared warm-pool `standard` templates run broker

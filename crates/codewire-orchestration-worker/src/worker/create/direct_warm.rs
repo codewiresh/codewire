@@ -739,6 +739,7 @@ mod tests {
                 earlier_projection_selection_sha256: Vec::new(),
                 managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
                 source_snapshot_id: None,
+                vm_restore_generation: None,
                 confidential_storage_manifest_uri: String::new(),
             },
         };

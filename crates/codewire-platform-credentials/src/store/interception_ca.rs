@@ -299,7 +299,10 @@ pub struct InterceptedPod<'a> {
     pub namespace: &'a str,
     pub name: &'a str,
     /// True when the Pod's spec carries `CODEWIRE_VM_RESTORE_GENERATION`,
-    /// meaning it is restoring a hibernated `standard` VM (#7009).
+    /// meaning it is restoring a `standard` VM from hibernate (#7009) or a
+    /// live snapshot checkpoint (#7242). In both cases the Pod waits for its
+    /// live workspace binding; a hibernated environment reuses its parked CA,
+    /// whereas a newly created snapshot fork mints a fresh per-Pod CA.
     pub restoring: bool,
 }
 

@@ -720,6 +720,38 @@ async fn a_hibernated_standard_sandbox_keeps_its_ca_across_restore_cycles_withou
             "cold start after plain stop must mint a fresh CA"
         );
         ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_restore + 1);
+
+        // Live-snapshot fork (#7242): a newly created non-hibernated environment
+        // (`env-b`) whose Pod starts with `CODEWIRE_VM_RESTORE_GENERATION`
+        // (`restoring: true`) fails retryably before binding, and once bound to
+        // `env-b` mints its own fresh CA (never inheriting another environment's CA).
+        const POD_FORK: &str = "f0f1f2f3-4567-489a-bcde-0123456789ab";
+        let before_fork = kek.generate_calls.load(Ordering::SeqCst);
+        ensure!(matches!(
+            store.ensure_interception_ca(restoring_pod(POD_FORK)).await,
+            Err(Error::ProviderUnavailable)
+        ));
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_fork);
+        bind(&db.pool, POD_FORK, "env-b").await?;
+        let fork_der = store
+            .ensure_interception_ca(restoring_pod(POD_FORK))
+            .await?;
+        ensure!(
+            fork_der != ca1_der && fork_der != ca4_der,
+            "snapshot fork must mint its own distinct per-Pod interception CA"
+        );
+        ensure!(kek.generate_calls.load(Ordering::SeqCst) == before_fork + 1);
+        let fork_ca = store.open_interception_ca(POD_FORK, "env-b").await?;
+        let fork_leaf = fork_ca
+            .sign_leaf(&valid_leaf_key(), &[HOST], MAX_LEAF_LIFETIME)
+            .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+        let (_, fork_ca_cert) = X509Certificate::from_der(&fork_der)?;
+        let (_, fork_leaf_cert) = X509Certificate::from_der(&fork_leaf)?;
+        fork_leaf_cert.verify_signature(Some(fork_ca_cert.public_key()))?;
+        ensure!(matches!(
+            store.open_interception_ca(POD_FORK, "env-a").await,
+            Err(Error::NotFound)
+        ));
         Ok(())
     }
     .await;

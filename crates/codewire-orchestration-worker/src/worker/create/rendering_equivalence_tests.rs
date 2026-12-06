@@ -249,6 +249,7 @@ fn before_shape_template_opts(
         disk_gib: shape.disk_gib,
         workspace_source_snapshot: None,
         workspace_source_snapshot_min_gib: None,
+        vm_restore_generation: None,
         workspace_storage_class: if runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL {
             cfg.confidential_workspace_storage_class.clone()
         } else {

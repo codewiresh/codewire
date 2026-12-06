@@ -33,7 +33,8 @@ pub use activity::{DaemonActivity, environment_daemon_activity_for_worker};
 pub use app_ports::{push_environment_access_refresh, push_environment_app_ports, send_app_ports};
 pub use hibernate::{DaemonHibernate, environment_daemon_hibernate_for_worker};
 pub use suspend::{
-    DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
+    DaemonSuspend, environment_daemon_suspend_for_worker,
+    environment_daemon_suspend_with_options_for_worker, environment_daemon_wake_for_worker,
 };
 
 pub const DAEMON_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

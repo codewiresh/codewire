@@ -97,6 +97,10 @@ pub struct FakeRuntimeDriver {
     pub reapply_hangs: Mutex<Vec<String>>,
     /// What a read of a `standard` member's runtime log returns.
     pub runtime_log: Mutex<Option<Result<Vec<u8>, String>>>,
+    /// Recorded `set_vm_restore_generation(environment_id, generation)` calls.
+    pub vm_restore_generation_calls: Mutex<Vec<(String, Option<u64>)>>,
+    /// When true, `snapshot_volume` returns `SnapshotCreateOutcome::AlreadyExists`.
+    pub raw_snapshot_already_exists: Mutex<bool>,
 }
 
 #[async_trait]
@@ -430,9 +434,13 @@ impl RuntimeObservations for FakeRuntimeDriver {
     async fn set_vm_restore_generation(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
-        _generation: Option<u64>,
+        environment_id: &str,
+        generation: Option<u64>,
     ) -> anyhow::Result<()> {
+        self.vm_restore_generation_calls
+            .lock()
+            .unwrap()
+            .push((environment_id.to_owned(), generation));
         Ok(())
     }
 
@@ -790,7 +798,7 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         _source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<super::SnapshotCreateOutcome> {
         self.snapshot_calls.lock().unwrap().push(format!(
             "raw {snapshot_id} {} {snapshot_class}",
             source_mode.as_str()
@@ -798,7 +806,11 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         if let Some(error) = self.raw_snapshot_error.lock().unwrap().clone() {
             anyhow::bail!(error);
         }
-        Ok(())
+        if *self.raw_snapshot_already_exists.lock().unwrap() {
+            Ok(super::SnapshotCreateOutcome::AlreadyExists)
+        } else {
+            Ok(super::SnapshotCreateOutcome::Created)
+        }
     }
 
     async fn keep_cleared_volume(

@@ -20,11 +20,13 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::daemon_rpc::{
-    DaemonSuspend, environment_daemon_suspend_for_worker, environment_daemon_wake_for_worker,
+    DaemonSuspend, environment_daemon_suspend_with_options_for_worker,
+    environment_daemon_wake_for_worker,
 };
 use crate::pause_records::{self, PauseEvent, Record, VmState};
 use crate::runtime::{Placement, RuntimeDriver};
 use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::snapshot_records::{self, CapturedRecord, SnapshotRecord};
 use crate::worker::credential_relay::CREDENTIAL_RELAY_BINDINGS_CHANNEL;
 
 /// How far the Pod's node and the database clocks may disagree when matching
@@ -54,6 +56,9 @@ pub(super) struct CaptureSourceRow {
     pub(super) isolation_tier: String,
     pub(super) runtime_profile: String,
     pub(super) suspended_at: Option<DateTime<Utc>>,
+    pub(super) cpu_millicores: i32,
+    pub(super) memory_mb: i32,
+    pub(super) disk_gb: i32,
 }
 
 /// Decides whether a source environment may be captured and how.
@@ -87,6 +92,10 @@ pub(super) struct QuiesceConfig {
     pub(super) suspend_busy_retry_timeout: Duration,
     pub(super) suspend_busy_retry_interval: Duration,
     pub(super) pause_wait_timeout: Duration,
+    /// Longer wait budget when `capture_memory = true` asks `pod-runtime` to
+    /// seal Cloud Hypervisor `vm.snapshot` memory files before emitting
+    /// `vm-pause-record {"event":"paused"}` (#7242).
+    pub(super) snapshot_pause_wait_timeout: Duration,
     pub(super) pause_poll_interval: Duration,
     pub(super) wake_attempt_timeout: Duration,
     pub(super) wake_max_attempts: usize,
@@ -99,6 +108,7 @@ impl Default for QuiesceConfig {
             suspend_busy_retry_timeout: Duration::from_secs(2),
             suspend_busy_retry_interval: Duration::from_millis(50),
             pause_wait_timeout: Duration::from_secs(10),
+            snapshot_pause_wait_timeout: Duration::from_secs(120),
             pause_poll_interval: Duration::from_millis(100),
             wake_attempt_timeout: Duration::from_secs(5),
             wake_max_attempts: 3,
@@ -169,6 +179,65 @@ pub(super) fn observed_existing_pause(records: &[Record], suspended_at: DateTime
         && latest.since_unix_ms >= marked_ms.saturating_sub(CLOCK_SLACK_MS)
 }
 
+/// Host-observed pause and live-snapshot records parsed from one read of
+/// `cw __pod-runtime`'s container logs.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RuntimeLogRecords {
+    pub(super) pause: Vec<Record>,
+    pub(super) snapshot: Vec<snapshot_records::Logged>,
+}
+
+/// Cursor captured before `DaemonService/Suspend` so a live snapshot capture
+/// only accepts a `vm-snapshot-record {"event":"captured",...}` emitted for
+/// this capture and never an earlier one still inside the log read window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct SnapshotLogBaseline {
+    last: Option<snapshot_records::Logged>,
+}
+
+impl SnapshotLogBaseline {
+    pub(super) fn from_entries(entries: &[snapshot_records::Logged]) -> Self {
+        Self {
+            last: entries.last().cloned(),
+        }
+    }
+}
+
+/// Extracts the latest host-observed `vm-snapshot-record {"event":"captured"}`
+/// logged strictly after `baseline` whose `restore_generation` matches the
+/// observed fresh pause's `generation`. Returns `None` if no fresh snapshot
+/// record appeared, the latest fresh record was `capture-failed`, or the
+/// generation does not match.
+pub(super) fn observed_fresh_snapshot_capture(
+    entries: &[snapshot_records::Logged],
+    baseline: &SnapshotLogBaseline,
+    pause_generation: u64,
+) -> Option<CapturedRecord> {
+    let fresh: &[snapshot_records::Logged] = match &baseline.last {
+        None => entries,
+        Some(prior) => {
+            if let Some(pos) = entries.iter().rposition(|entry| entry == prior) {
+                &entries[pos + 1..]
+            } else {
+                // `prior` slid out of the rolling log window; keep only entries
+                // logged strictly after its timestamp.
+                let first_newer = entries
+                    .iter()
+                    .position(|entry| entry.at_unix_ms > prior.at_unix_ms)?;
+                &entries[first_newer..]
+            }
+        }
+    };
+    match fresh.last().map(|entry| &entry.record) {
+        Some(SnapshotRecord::Captured(captured))
+            if captured.restore_generation == pause_generation =>
+        {
+            Some(captured.clone())
+        }
+        _ => None,
+    }
+}
+
 /// Seam for live-snapshot daemon and host-log interactions so unit and
 /// disposable-DB tests can drive every quiesce, failure, and timeout path
 /// without a Kubernetes cluster.
@@ -181,16 +250,17 @@ pub(super) trait LiveQuiescer: Send + Sync {
         known_pod_name: &str,
     ) -> anyhow::Result<String>;
 
-    async fn read_pause_records(
+    async fn read_runtime_log_records(
         &self,
         namespace: &str,
         pod_name: &str,
-    ) -> anyhow::Result<Vec<Record>>;
+    ) -> anyhow::Result<RuntimeLogRecords>;
 
     async fn ask_suspend(
         &self,
         namespace: &str,
         environment_id: &str,
+        capture_memory: bool,
     ) -> anyhow::Result<DaemonSuspend>;
 
     async fn wake_vm(&self, namespace: &str, environment_id: &str) -> anyhow::Result<()>;
@@ -237,42 +307,55 @@ impl LiveQuiescer for RuntimeLiveQuiescer {
             .await
     }
 
-    async fn read_pause_records(
+    async fn read_runtime_log_records(
         &self,
         namespace: &str,
         pod_name: &str,
-    ) -> anyhow::Result<Vec<Record>> {
+    ) -> anyhow::Result<RuntimeLogRecords> {
         let log = self
             .runtime
             .runtime_log_since(
                 &Placement::new(namespace),
                 pod_name,
-                pause_records::READ_WINDOW,
-                pause_records::READ_LIMIT_BYTES,
+                snapshot_records::READ_WINDOW,
+                snapshot_records::READ_LIMIT_BYTES,
             )
             .await?;
-        let parsed = pause_records::read(&log);
-        if parsed.refused > 0 {
+        let pause_parsed = pause_records::read(&log);
+        if pause_parsed.refused > 0 {
             tracing::warn!(
                 pod_name,
-                refused = parsed.refused,
+                refused = pause_parsed.refused,
                 "hosted snapshot: refused malformed pause records"
             );
         }
-        Ok(parsed.records())
+        let snapshot_parsed = snapshot_records::read(&log);
+        if snapshot_parsed.refused > 0 {
+            tracing::warn!(
+                pod_name,
+                refused = snapshot_parsed.refused,
+                "hosted snapshot: refused malformed vm-snapshot-record lines"
+            );
+        }
+        Ok(RuntimeLogRecords {
+            pause: pause_parsed.records(),
+            snapshot: snapshot_parsed.logged,
+        })
     }
 
     async fn ask_suspend(
         &self,
         namespace: &str,
         environment_id: &str,
+        capture_memory: bool,
     ) -> anyhow::Result<DaemonSuspend> {
-        environment_daemon_suspend_for_worker(
+        environment_daemon_suspend_with_options_for_worker(
             &self.pool,
             Some(self.runtime.as_ref()),
             &self.session_secret,
             namespace,
             environment_id,
+            capture_memory,
         )
         .await
         .map_err(|error| anyhow::anyhow!("daemon suspend for live snapshot: {error}"))
@@ -312,11 +395,15 @@ pub(super) async fn ask_suspend_with_retry(
     quiescer: &dyn LiveQuiescer,
     namespace: &str,
     environment_id: &str,
+    capture_memory: bool,
     cfg: QuiesceConfig,
 ) -> anyhow::Result<DaemonSuspend> {
     let deadline = Instant::now() + cfg.suspend_busy_retry_timeout;
     loop {
-        match quiescer.ask_suspend(namespace, environment_id).await? {
+        match quiescer
+            .ask_suspend(namespace, environment_id, capture_memory)
+            .await?
+        {
             DaemonSuspend::NotAccepted => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -330,20 +417,43 @@ pub(super) async fn ask_suspend_with_retry(
 }
 
 /// Polls host-observed `vm-pause-record` / `vm-pause-state` lines until a fresh
-/// pause after `baseline` is confirmed.
+/// pause after `baseline` is confirmed. When `capture_memory` is true AND
+/// `snapshot_baseline` is `Some` (baseline log read succeeded before suspend),
+/// also extracts any fresh `vm-snapshot-record {"event":"captured"}` from the
+/// same log read (emitted by `pod-runtime` before `vm-pause-record
+/// {"event":"paused"}`).
 pub(super) async fn wait_for_fresh_pause(
     quiescer: &dyn LiveQuiescer,
     namespace: &str,
     pod_name: &str,
     baseline: Option<ObservedPauseState>,
+    snapshot_baseline: Option<&SnapshotLogBaseline>,
+    capture_memory: bool,
     cfg: QuiesceConfig,
-) -> anyhow::Result<()> {
-    let deadline = Instant::now() + cfg.pause_wait_timeout;
+) -> anyhow::Result<Option<CapturedRecord>> {
+    let wait_budget = if capture_memory {
+        cfg.snapshot_pause_wait_timeout
+    } else {
+        cfg.pause_wait_timeout
+    };
+    let deadline = Instant::now() + wait_budget;
     loop {
-        if let Ok(records) = quiescer.read_pause_records(namespace, pod_name).await
-            && observed_fresh_pause(&records, baseline)
+        if let Ok(logs) = quiescer.read_runtime_log_records(namespace, pod_name).await
+            && observed_fresh_pause(&logs.pause, baseline)
         {
-            return Ok(());
+            let captured = match (capture_memory, snapshot_baseline) {
+                (true, Some(snapshot_baseline)) => {
+                    latest_pause_state(&logs.pause).and_then(|paused| {
+                        observed_fresh_snapshot_capture(
+                            &logs.snapshot,
+                            snapshot_baseline,
+                            paused.generation,
+                        )
+                    })
+                }
+                _ => None,
+            };
+            return Ok(captured);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -365,8 +475,8 @@ pub(super) async fn wait_for_existing_pause(
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + cfg.pause_wait_timeout;
     loop {
-        if let Ok(records) = quiescer.read_pause_records(namespace, pod_name).await
-            && observed_existing_pause(&records, suspended_at)
+        if let Ok(logs) = quiescer.read_runtime_log_records(namespace, pod_name).await
+            && observed_existing_pause(&logs.pause, suspended_at)
         {
             return Ok(());
         }
@@ -487,281 +597,4 @@ impl Drop for ResumeGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::*;
-    use crate::pause_records::{PauseRecord, StateRecord};
-
-    fn source(
-        state: &str,
-        desired_state: &str,
-        isolation_tier: &str,
-        runtime_profile: &str,
-        suspended_at: Option<DateTime<Utc>>,
-    ) -> CaptureSourceRow {
-        CaptureSourceRow {
-            state: state.to_owned(),
-            desired_state: desired_state.to_owned(),
-            isolation_tier: isolation_tier.to_owned(),
-            runtime_profile: runtime_profile.to_owned(),
-            suspended_at,
-        }
-    }
-
-    #[test]
-    fn classify_capture_source_handles_stopped_running_paused_and_refused_states() {
-        let paused_at = Utc::now();
-        assert_eq!(
-            classify_capture_source(&source("stopped", "stopped", "standard", "standard", None)),
-            Some(CaptureMode::Stopped)
-        );
-        assert_eq!(
-            classify_capture_source(&source("stopped", "stopped", "standard", "commodity", None)),
-            Some(CaptureMode::Stopped)
-        );
-        assert_eq!(
-            classify_capture_source(&source("running", "started", "standard", "standard", None)),
-            Some(CaptureMode::RunningActive)
-        );
-        assert_eq!(
-            classify_capture_source(&source(
-                "running",
-                "started",
-                "standard",
-                "standard",
-                Some(paused_at),
-            )),
-            Some(CaptureMode::RunningAlreadyPaused {
-                suspended_at: paused_at
-            })
-        );
-
-        for (state, desired, tier, profile) in [
-            ("running", "started", "standard", "commodity"),
-            ("running", "started", "standard", "runc"),
-            ("running", "started", "standard", ""),
-            ("running", "stopped", "standard", "standard"),
-            ("running", "destroyed", "standard", "standard"),
-            ("stopped", "started", "standard", "standard"),
-            ("stopping", "stopped", "standard", "standard"),
-            ("creating", "started", "standard", "standard"),
-            ("stopped", "destroyed", "standard", "standard"),
-            ("destroyed", "destroyed", "standard", "standard"),
-            ("stopped", "stopped", "confidential", "confidential"),
-            ("running", "started", "confidential", "standard"),
-        ] {
-            assert_eq!(
-                classify_capture_source(&source(state, desired, tier, profile, None)),
-                None,
-                "({state}, {desired}, {tier}, {profile})"
-            );
-        }
-    }
-
-    #[test]
-    fn observed_fresh_pause_requires_paused_state_strictly_after_baseline() {
-        let state_running_0 = Record::State(StateRecord {
-            generation: 1,
-            sequence: 0,
-            state: VmState::Running,
-            since_unix_ms: 1_000,
-        });
-        let paused_1 = Record::Pause(PauseRecord {
-            event: PauseEvent::Paused,
-            generation: 1,
-            sequence: 1,
-            at_unix_ms: 2_000,
-        });
-        let resumed_2 = Record::Pause(PauseRecord {
-            event: PauseEvent::Resumed,
-            generation: 1,
-            sequence: 2,
-            at_unix_ms: 3_000,
-        });
-        let paused_3 = Record::Pause(PauseRecord {
-            event: PauseEvent::Paused,
-            generation: 1,
-            sequence: 3,
-            at_unix_ms: 4_000,
-        });
-
-        // Empty or running-only log does not satisfy fresh pause.
-        assert!(!observed_fresh_pause(&[], None));
-        assert!(!observed_fresh_pause(&[state_running_0], None));
-
-        // First pause of boot matches with baseline None or sequence 0.
-        assert!(observed_fresh_pause(&[state_running_0, paused_1], None));
-        let base_0 = latest_pause_state(&[state_running_0]);
-        assert!(observed_fresh_pause(&[state_running_0, paused_1], base_0));
-
-        // A stale pause already present in baseline does NOT match.
-        let base_paused_1 = latest_pause_state(&[paused_1]);
-        assert!(!observed_fresh_pause(&[paused_1], base_paused_1));
-        assert!(!observed_fresh_pause(&[paused_1, resumed_2], base_paused_1));
-        assert!(observed_fresh_pause(
-            &[paused_1, resumed_2, paused_3],
-            base_paused_1
-        ));
-
-        // A pause followed by an unexpected wake does NOT match.
-        assert!(!observed_fresh_pause(
-            &[state_running_0, paused_1, resumed_2],
-            base_0
-        ));
-    }
-
-    #[test]
-    fn observed_existing_pause_accepts_periodic_state_records_and_rejects_resumed() {
-        let marked_at = DateTime::from_timestamp_millis(100_000).unwrap();
-        // Periodic `vm-pause-state` hours later still reports `since_unix_ms`
-        // at the pause start (within CLOCK_SLACK_MS of `suspended_at`).
-        let state_paused = Record::State(StateRecord {
-            generation: 2,
-            sequence: 5,
-            state: VmState::Paused,
-            since_unix_ms: 99_500,
-        });
-        assert!(observed_existing_pause(&[state_paused], marked_at));
-
-        // A pause from long before `suspended_at` does not satisfy a newer mark.
-        let stale_paused = Record::State(StateRecord {
-            generation: 2,
-            sequence: 1,
-            state: VmState::Paused,
-            since_unix_ms: 10_000,
-        });
-        assert!(!observed_existing_pause(&[stale_paused], marked_at));
-
-        // Once resumed, the Sandbox is no longer paused.
-        let resumed = Record::Pause(PauseRecord {
-            event: PauseEvent::Resumed,
-            generation: 2,
-            sequence: 6,
-            at_unix_ms: 105_000,
-        });
-        assert!(!observed_existing_pause(
-            &[state_paused, resumed],
-            marked_at
-        ));
-    }
-
-    struct TestQuiescer {
-        wake_failures_left: AtomicUsize,
-        wake_calls: AtomicUsize,
-        relay_notifies: AtomicUsize,
-        suspend_responses: Mutex<std::collections::VecDeque<DaemonSuspend>>,
-    }
-
-    #[async_trait]
-    impl LiveQuiescer for TestQuiescer {
-        async fn resolve_pod_name(
-            &self,
-            _namespace: &str,
-            _environment_id: &str,
-            known_pod_name: &str,
-        ) -> anyhow::Result<String> {
-            Ok(known_pod_name.to_owned())
-        }
-
-        async fn read_pause_records(
-            &self,
-            _namespace: &str,
-            _pod_name: &str,
-        ) -> anyhow::Result<Vec<Record>> {
-            Ok(Vec::new())
-        }
-
-        async fn ask_suspend(
-            &self,
-            _namespace: &str,
-            _environment_id: &str,
-        ) -> anyhow::Result<DaemonSuspend> {
-            Ok(self
-                .suspend_responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or(DaemonSuspend::Accepted))
-        }
-
-        async fn wake_vm(&self, _namespace: &str, _environment_id: &str) -> anyhow::Result<()> {
-            self.wake_calls.fetch_add(1, Ordering::SeqCst);
-            if self
-                .wake_failures_left
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok()
-            {
-                anyhow::bail!("transient dial reset");
-            }
-            Ok(())
-        }
-
-        async fn notify_credential_relay(&self, _environment_id: &str) {
-            self.relay_notifies.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[tokio::test]
-    async fn ask_suspend_retries_busy_and_resume_retries_transient_wake_errors() {
-        let quiescer = Arc::new(TestQuiescer {
-            wake_failures_left: AtomicUsize::new(2),
-            wake_calls: AtomicUsize::new(0),
-            relay_notifies: AtomicUsize::new(0),
-            suspend_responses: Mutex::new(
-                [DaemonSuspend::NotAccepted, DaemonSuspend::Accepted].into(),
-            ),
-        });
-        let cfg = QuiesceConfig {
-            suspend_busy_retry_timeout: Duration::from_secs(1),
-            suspend_busy_retry_interval: Duration::from_millis(5),
-            pause_wait_timeout: Duration::from_millis(50),
-            pause_poll_interval: Duration::from_millis(5),
-            wake_attempt_timeout: Duration::from_secs(1),
-            wake_max_attempts: 3,
-            wake_retry_backoff: Duration::from_millis(5),
-        };
-        assert_eq!(
-            ask_suspend_with_retry(&*quiescer, "ns", "env-1", cfg)
-                .await
-                .unwrap(),
-            DaemonSuspend::Accepted
-        );
-        resume_with_retries(&*quiescer, "ns", "env-1", cfg)
-            .await
-            .unwrap();
-        assert_eq!(quiescer.wake_calls.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn armed_resume_guard_spawns_fallback_wake_when_dropped_without_resume() {
-        let quiescer = Arc::new(TestQuiescer {
-            wake_failures_left: AtomicUsize::new(0),
-            wake_calls: AtomicUsize::new(0),
-            relay_notifies: AtomicUsize::new(0),
-            suspend_responses: Mutex::new(Default::default()),
-        });
-        let cfg = QuiesceConfig {
-            wake_retry_backoff: Duration::from_millis(5),
-            ..QuiesceConfig::default()
-        };
-        {
-            let mut guard =
-                ResumeGuard::disarmed(quiescer.clone(), "snap-1".into(), "env-1".into(), cfg);
-            guard.arm("ns".into());
-            // Dropped without calling `resume_now` (simulating cancellation).
-        }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while quiescer.wake_calls.load(Ordering::SeqCst) == 0
-                || quiescer.relay_notifies.load(Ordering::SeqCst) == 0
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("dropped armed ResumeGuard must spawn fallback wake");
-    }
-}
+mod tests;

@@ -40,11 +40,12 @@ fn sandbox_status_current(sandbox: &DynamicObject) -> bool {
 }
 
 /// Whether `container` is the `workspace` container of a `standard` Pod that
-/// is restoring from hibernate (#6647). During restore, `pod-runtime` keeps
-/// `/codewire/run/daemon/ready` absent until the restored guest daemon finishes
-/// `BindWorkspace` and reports `rebind-ok\n`; because `workspace`'s
-/// `startupProbe` tests that same file, kubelet leaves `started = false` while
-/// the container is already `state.running` from its resolved image.
+/// is restoring from hibernate (#6647) or a live snapshot checkpoint (#7242).
+/// During restore, `pod-runtime` keeps `/codewire/run/daemon/ready` absent
+/// until the restored guest daemon finishes `BindWorkspace` and reports
+/// `rebind-ok\n`; because `workspace`'s `startupProbe` tests that same file,
+/// kubelet leaves `started = false` while the container is already
+/// `state.running` from its resolved image.
 fn restoring_standard_workspace(spec: &PodSpec, container: &Container) -> bool {
     spec.runtime_class_name.as_deref() == Some(RUNTIME_CLASS_STANDARD)
         && container.name == "workspace"
@@ -66,11 +67,12 @@ fn restoring_standard_workspace(spec: &PodSpec, container: &Container) -> bool {
 
 /// Every container the Pod spec declares has started from a resolved image:
 /// each regular container reports `started` with a non-empty `imageID` (or, for
-/// a `standard` `workspace` container restoring from hibernate, `state.running`
-/// while its startup probe waits on post-restore re-bind), and each init
-/// container has a non-empty `imageID` and either completed successfully or, as
-/// a restartable sidecar, started. Readiness is not required, so a DinD
-/// container whose Docker daemon is still starting counts.
+/// a `standard` `workspace` container restoring from hibernate or a live
+/// snapshot checkpoint, `state.running` while its startup probe waits on
+/// post-restore re-bind), and each init container has a non-empty `imageID` and
+/// either completed successfully or, as a restartable sidecar, started.
+/// Readiness is not required, so a DinD container whose Docker daemon is still
+/// starting counts.
 pub(crate) fn pod_containers_started(pod: &Pod) -> bool {
     let (Some(spec), Some(status)) = (pod.spec.as_ref(), pod.status.as_ref()) else {
         return false;

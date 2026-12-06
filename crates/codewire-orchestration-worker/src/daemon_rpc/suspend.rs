@@ -29,17 +29,35 @@ pub async fn environment_daemon_suspend_for_worker(
     namespace: &str,
     environment_id: &str,
 ) -> AppResult<DaemonSuspend> {
+    environment_daemon_suspend_with_options_for_worker(
+        pool,
+        runtime,
+        session_secret,
+        namespace,
+        environment_id,
+        false,
+    )
+    .await
+}
+
+/// Worker-only: asks the daemon to suspend, optionally requesting a live Cloud
+/// Hypervisor `vm.snapshot` capture while paused (`capture_memory = true`,
+/// #7242). Only intercepted live `standard` snapshot captures pass
+/// `capture_memory = true`.
+pub async fn environment_daemon_suspend_with_options_for_worker(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    namespace: &str,
+    environment_id: &str,
+    capture_memory: bool,
+) -> AppResult<DaemonSuspend> {
     let (channel, token) =
         daemon_channel_for_runtime(pool, runtime, session_secret, namespace, environment_id)
             .await?;
     let mut client = v1::daemon_service_client::DaemonServiceClient::new(channel);
     match client
-        .suspend(authorize(
-            v1::SuspendRequest {
-                capture_memory: false,
-            },
-            &token,
-        )?)
+        .suspend(authorize(v1::SuspendRequest { capture_memory }, &token)?)
         .await
     {
         Ok(response) if response.get_ref().accepted => Ok(DaemonSuspend::Accepted),

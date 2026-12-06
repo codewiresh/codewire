@@ -1302,7 +1302,7 @@ impl RuntimeSnapshots for KubernetesDriver {
         source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<super::SnapshotCreateOutcome> {
         self.sandbox_client(placement)
             .ensure_volume_snapshot(
                 &raw_snapshot_name(snapshot_id),
@@ -1330,6 +1330,7 @@ impl RuntimeSnapshots for KubernetesDriver {
                 None,
             )
             .await
+            .map(|_| ())
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
@@ -3136,6 +3137,7 @@ mod tests {
                 earlier_projection_selection_sha256: Vec::new(),
                 managed_credential_clients: Default::default(),
                 source_snapshot_id: None,
+                vm_restore_generation: None,
                 confidential_storage_manifest_uri: String::new(),
             },
         }

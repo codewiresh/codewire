@@ -47,6 +47,10 @@ pub struct RenderingIdentity {
     pub managed_credential_clients: codewire_access::ManagedCredentialClients,
     /// The hosted snapshot a new workspace volume restores from.
     pub source_snapshot_id: Option<String>,
+    /// Positive Cloud Hypervisor restore generation (`CODEWIRE_VM_RESTORE_GENERATION`)
+    /// for a newly created `standard` fork whose source snapshot carries a
+    /// compatible live checkpoint (#7242); `None` for cold boots.
+    pub vm_restore_generation: Option<u64>,
     /// A confidential environment's storage manifest; empty otherwise.
     pub confidential_storage_manifest_uri: String,
 }

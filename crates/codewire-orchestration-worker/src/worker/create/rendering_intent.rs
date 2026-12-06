@@ -68,6 +68,7 @@ pub fn environment_rendering_intent(
             earlier_projection_selection_sha256,
             managed_credential_clients,
             source_snapshot_id: env.source_snapshot_id.clone(),
+            vm_restore_generation: None,
             confidential_storage_manifest_uri: String::new(),
         },
     })

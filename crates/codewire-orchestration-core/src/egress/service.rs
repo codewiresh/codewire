@@ -227,9 +227,10 @@ fn binding_intercepts(
         .map_err(|error| unavailable("select the binding's interception hosts", error))
 }
 
-/// Whether `facts` belongs to a `standard` Pod restoring a hibernated VM
-/// (`CODEWIRE_VM_RESTORE_GENERATION` set on the `workspace` container).
-fn is_hibernate_restore_pod(facts: &crate::runtime::MemberFacts) -> bool {
+/// Whether `facts` belongs to a `standard` Pod restoring a VM from hibernate
+/// or a live snapshot checkpoint (`CODEWIRE_VM_RESTORE_GENERATION` set on the
+/// `workspace` container).
+fn is_vm_restore_pod(facts: &crate::runtime::MemberFacts) -> bool {
     facts
         .spec_json
         .get("containers")
@@ -1068,11 +1069,12 @@ impl EgressService for EgressConnectService {
                 )
                 .await?;
             let binding = self.state.live_binding(&guest).await?;
-            if binding.is_none() && is_hibernate_restore_pod(&facts) {
-                // A restoring Pod inherits its environment's hibernated CA
-                // when its workspace binding inserts (#7009). Front-door hosts
-                // are already recorded above, so retrying Admit avoids minting
-                // a fresh unbound CA.
+            if binding.is_none() && is_vm_restore_pod(&facts) {
+                // A restoring Pod either inherits its environment's hibernated
+                // CA (#7009) or mints a fresh per-Pod CA for a live-snapshot
+                // fork (#7242) once its workspace binding inserts. Front-door
+                // hosts are already recorded above, so retrying Admit avoids
+                // minting a premature unbound CA.
                 return Err(unavailable(
                     "wait for restoring Pod's workspace binding",
                     "not recorded yet",

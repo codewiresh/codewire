@@ -8,12 +8,19 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use tokio::sync::oneshot;
 
-use super::quiesce::{LiveQuiescer, QuiesceConfig};
+use super::quiesce::{
+    LiveQuiescer, QuiesceConfig, RuntimeLogRecords, SnapshotLogBaseline,
+    observed_fresh_snapshot_capture,
+};
 use super::*;
 use crate::daemon_rpc::DaemonSuspend;
 use crate::pause_records::{PauseEvent, PauseRecord, Record, StateRecord, VmState};
 use crate::runtime::fake::FakeRuntimeDriver;
 use crate::runtime::{Placement, VolumeIdentity};
+use crate::snapshot_records::{
+    CaptureFailedRecord, CapturedRecord, LiveCheckpointMetadata, Logged as SnapshotLogged,
+    SnapshotRecord,
+};
 
 const PROJECT_SPEC: &str = r#"{"schema_version":1,"working_directory":"/workspace"}"#;
 
@@ -45,21 +52,71 @@ fn a_block_clearing_has_time_to_overwrite_its_volume_and_never_outlives_its_acti
         clearing_timeout(VolumeMode::StandardVm, None),
         BLOCK_CLEARING_TIMEOUT_CAP
     );
+    assert_eq!(
+        clearing_timeout(VolumeMode::StandardVmLiveCheckpoint, Some(80 * GIB)),
+        CLEARING_TIMEOUT
+    );
+    assert_eq!(
+        clearing_timeout(VolumeMode::StandardVmLiveCheckpoint, None),
+        CLEARING_TIMEOUT
+    );
     assert!(BLOCK_CLEARING_TIMEOUT_CAP < Duration::from_secs(30 * 60));
 }
 
 #[test]
 fn standard_sources_record_standard_vm_mode_and_clear_on_commodity_vm() {
     assert_eq!(
-        source_volume_mode(false, "standard"),
+        source_volume_mode(false, "standard", false),
         VolumeMode::StandardVm
     );
     assert_eq!(
-        source_volume_mode(false, "commodity"),
+        source_volume_mode(false, "standard", true),
+        VolumeMode::StandardVmLiveCheckpoint
+    );
+    assert_eq!(
+        source_volume_mode(false, "commodity", true),
         VolumeMode::Filesystem
     );
-    assert_eq!(source_volume_mode(true, "commodity"), VolumeMode::Block);
-    assert_eq!(source_volume_mode(true, "standard"), VolumeMode::Block);
+    assert_eq!(
+        source_volume_mode(false, "commodity", false),
+        VolumeMode::Filesystem
+    );
+    assert_eq!(
+        source_volume_mode(true, "commodity", true),
+        VolumeMode::Block
+    );
+    assert_eq!(
+        source_volume_mode(true, "standard", true),
+        VolumeMode::Block
+    );
+
+    // Clearing mode only selects `--standard-vm-live-checkpoint` when BOTH the
+    // raw snapshot label AND the persisted DB metadata agree; otherwise it
+    // downgrades to full offline `--standard-vm` clearing.
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::StandardVmLiveCheckpoint, true),
+        VolumeMode::StandardVmLiveCheckpoint
+    );
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::StandardVmLiveCheckpoint, false),
+        VolumeMode::StandardVm
+    );
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::StandardVm, true),
+        VolumeMode::StandardVm
+    );
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::StandardVm, false),
+        VolumeMode::StandardVm
+    );
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::Block, true),
+        VolumeMode::Block
+    );
+    assert_eq!(
+        effective_clearing_volume_mode(VolumeMode::Filesystem, true),
+        VolumeMode::Filesystem
+    );
 
     assert_eq!(clearing_runtime_class("standard"), "commodity");
     assert_eq!(clearing_runtime_class("commodity"), "commodity");
@@ -391,6 +448,7 @@ fn fast_quiesce_cfg() -> QuiesceConfig {
         suspend_busy_retry_timeout: Duration::from_millis(200),
         suspend_busy_retry_interval: Duration::from_millis(5),
         pause_wait_timeout: Duration::from_millis(250),
+        snapshot_pause_wait_timeout: Duration::from_millis(250),
         pause_poll_interval: Duration::from_millis(5),
         wake_attempt_timeout: Duration::from_millis(500),
         wake_max_attempts: 2,
@@ -414,15 +472,43 @@ fn standard_volume() -> VolumeIdentity {
 
 struct FakeLiveQuiescer {
     calls: Mutex<Vec<String>>,
-    pause_reads: Mutex<VecDeque<Vec<Record>>>,
+    log_reads: Mutex<VecDeque<Result<RuntimeLogRecords, String>>>,
     suspend_answer: Mutex<DaemonSuspend>,
 }
 
 impl FakeLiveQuiescer {
     fn new(suspend_answer: DaemonSuspend, pause_reads: Vec<Vec<Record>>) -> Arc<Self> {
+        let log_reads = pause_reads
+            .into_iter()
+            .map(|pause| {
+                Ok(RuntimeLogRecords {
+                    pause,
+                    snapshot: Vec::new(),
+                })
+            })
+            .collect();
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
-            pause_reads: Mutex::new(pause_reads.into()),
+            log_reads: Mutex::new(log_reads),
+            suspend_answer: Mutex::new(suspend_answer),
+        })
+    }
+
+    fn with_logs(suspend_answer: DaemonSuspend, log_reads: Vec<RuntimeLogRecords>) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            log_reads: Mutex::new(log_reads.into_iter().map(Ok).collect()),
+            suspend_answer: Mutex::new(suspend_answer),
+        })
+    }
+
+    fn with_log_results(
+        suspend_answer: DaemonSuspend,
+        log_reads: Vec<Result<RuntimeLogRecords, String>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            log_reads: Mutex::new(log_reads.into()),
             suspend_answer: Mutex::new(suspend_answer),
         })
     }
@@ -443,29 +529,33 @@ impl LiveQuiescer for FakeLiveQuiescer {
         Ok(known_pod_name.to_owned())
     }
 
-    async fn read_pause_records(
+    async fn read_runtime_log_records(
         &self,
         _namespace: &str,
         _pod_name: &str,
-    ) -> anyhow::Result<Vec<Record>> {
-        let mut reads = self.pause_reads.lock().unwrap();
-        if reads.len() > 1 {
-            Ok(reads.pop_front().expect("more than one read"))
+    ) -> anyhow::Result<RuntimeLogRecords> {
+        let mut reads = self.log_reads.lock().unwrap();
+        let next = if reads.len() > 1 {
+            reads.pop_front().expect("more than one read")
         } else {
-            Ok(reads.front().cloned().unwrap_or_default())
-        }
+            reads
+                .front()
+                .cloned()
+                .unwrap_or_else(|| Ok(RuntimeLogRecords::default()))
+        };
+        next.map_err(anyhow::Error::msg)
     }
 
     async fn ask_suspend(
         &self,
         namespace: &str,
         environment_id: &str,
+        capture_memory: bool,
     ) -> anyhow::Result<DaemonSuspend> {
         let answer = *self.suspend_answer.lock().unwrap();
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("suspend {namespace} {environment_id} {answer:?}"));
+        self.calls.lock().unwrap().push(format!(
+            "suspend {namespace} {environment_id} capture_memory={capture_memory} {answer:?}"
+        ));
         Ok(answer)
     }
 
@@ -717,7 +807,10 @@ async fn db_live_snapshot_quiesces_locks_captures_and_resumes_running_standard_s
         quiescer.calls(),
         vec![
             format!("notify-relay {}", seeded.env_id),
-            format!("suspend sandboxes {} Accepted", seeded.env_id),
+            format!(
+                "suspend sandboxes {} capture_memory=false Accepted",
+                seeded.env_id
+            ),
         ]
     );
 
@@ -736,7 +829,10 @@ async fn db_live_snapshot_quiesces_locks_captures_and_resumes_running_standard_s
         quiescer.calls(),
         vec![
             format!("notify-relay {}", seeded.env_id),
-            format!("suspend sandboxes {} Accepted", seeded.env_id),
+            format!(
+                "suspend sandboxes {} capture_memory=false Accepted",
+                seeded.env_id
+            ),
             format!("wake sandboxes {}", seeded.env_id),
             format!("notify-relay {}", seeded.env_id),
         ]
@@ -1047,5 +1143,428 @@ fn standard_snapshots_record_billed_disk_instead_of_pvc_headroom() {
     assert_eq!(
         snapshot_recorded_size_bytes(None, Some(65 * GIB)),
         Some(65 * GIB)
+    );
+}
+
+fn sample_captured_record(generation: u64, at_unix_ms: u64) -> CapturedRecord {
+    CapturedRecord {
+        restore_generation: generation,
+        vmm_sha256: "a".repeat(64),
+        runtime_image_digest: format!("sha256:{}", "b".repeat(64)),
+        image_disk_id: "c".repeat(64),
+        build_id: "d".repeat(32),
+        config_sha256: "e".repeat(64),
+        state_sha256: "f".repeat(64),
+        memory_bytes: 4_294_967_296,
+        at_unix_ms,
+    }
+}
+
+#[test]
+fn observed_fresh_snapshot_capture_requires_fresh_matching_generation_record() {
+    let prior = SnapshotLogged {
+        at_unix_ms: 1_000,
+        record: SnapshotRecord::Captured(sample_captured_record(1, 1_000)),
+    };
+    let fresh_ok = SnapshotLogged {
+        at_unix_ms: 2_000,
+        record: SnapshotRecord::Captured(sample_captured_record(1, 2_000)),
+    };
+    let fresh_failed = SnapshotLogged {
+        at_unix_ms: 2_500,
+        record: SnapshotRecord::CaptureFailed(CaptureFailedRecord {
+            reason: "capture-timed-out".to_owned(),
+            at_unix_ms: 2_500,
+        }),
+    };
+
+    // Baseline empty: fresh matching captured record succeeds.
+    assert!(
+        observed_fresh_snapshot_capture(
+            std::slice::from_ref(&fresh_ok),
+            &SnapshotLogBaseline::default(),
+            1
+        )
+        .is_some()
+    );
+    // Generation mismatch fails closed.
+    assert!(
+        observed_fresh_snapshot_capture(
+            std::slice::from_ref(&fresh_ok),
+            &SnapshotLogBaseline::default(),
+            2
+        )
+        .is_none()
+    );
+    // Prior record already in baseline must NOT be reused when no new line appeared.
+    let base = SnapshotLogBaseline::from_entries(std::slice::from_ref(&prior));
+    assert!(observed_fresh_snapshot_capture(std::slice::from_ref(&prior), &base, 1).is_none());
+    // New captured record after baseline succeeds.
+    assert_eq!(
+        observed_fresh_snapshot_capture(&[prior.clone(), fresh_ok.clone()], &base, 1),
+        Some(sample_captured_record(1, 2_000))
+    );
+    // New capture-failed record after baseline returns None.
+    assert!(observed_fresh_snapshot_capture(&[prior, fresh_ok, fresh_failed], &base, 1).is_none());
+}
+
+async fn attach_live_binding(pool: &PgPool, env_id: &str, interception: Option<bool>) {
+    let pod_uid = uuid::Uuid::new_v4().to_string();
+    let claim_uid = uuid::Uuid::new_v4().to_string();
+    let sandbox_uid = uuid::Uuid::new_v4().to_string();
+    let pvc_uid = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sandbox_workspace_bindings
+           (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+            workspace_pvc_uid, operation_generation, managed_credential_clients,
+            credential_scope, interception)
+         VALUES ($1, $2, 'sandboxes', 'pod-live', $3, $4, $5, 1, '', 'pod', $6)",
+    )
+    .bind(&pod_uid)
+    .bind(env_id)
+    .bind(&claim_uid)
+    .bind(&sandbox_uid)
+    .bind(&pvc_uid)
+    .bind(interception)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET pod_uid = $2, bound_at = now()
+          WHERE environment_id = $1",
+    )
+    .bind(env_id)
+    .bind(&pod_uid)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Live `standard` snapshot capture gates `capture_memory = true`,
+/// `StandardVmLiveCheckpoint`, and persisted `live_checkpoint_record` strictly
+/// on BOTH `interception == true` AND host-observed `vm-snapshot-record
+/// {"event":"captured"}` (#7242, #4002).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_live_snapshot_checkpoint_requires_interception_and_host_captured_record() {
+    let pool = connect_test_db().await;
+    let placement = Placement::new("sandboxes");
+    let running_0 = Record::State(StateRecord {
+        generation: 3,
+        sequence: 0,
+        state: VmState::Running,
+        since_unix_ms: 1_000,
+    });
+    let paused_1 = Record::Pause(PauseRecord {
+        event: PauseEvent::Paused,
+        generation: 3,
+        sequence: 1,
+        at_unix_ms: 2_000,
+    });
+
+    // 1. Live `standard` + interception=true + host-observed `captured` ->
+    // sends capture_memory=true, labels StandardVmLiveCheckpoint, persists metadata, wakes VM.
+    let seeded_ok = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    sqlx::query("UPDATE environments SET cpu_millicores = 2000, memory_mb = 4096 WHERE id = $1")
+        .bind(&seeded_ok.env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    attach_live_binding(&pool, &seeded_ok.env_id, Some(true)).await;
+    let runtime_ok = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let captured_entry = SnapshotLogged {
+        at_unix_ms: 1_900,
+        record: SnapshotRecord::Captured(sample_captured_record(3, 1_900)),
+    };
+    let quiescer_ok = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![running_0],
+                snapshot: vec![],
+            },
+            RuntimeLogRecords {
+                pause: vec![running_0, paused_1],
+                snapshot: vec![captured_entry.clone()],
+            },
+        ],
+    );
+    let outcome = capture_raw_with(
+        &pool,
+        &runtime_ok,
+        quiescer_ok.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded_ok.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, None);
+    assert_eq!(
+        *runtime_ok.snapshot_calls.lock().unwrap(),
+        vec![
+            format!(
+                "raw {} StandardVmLiveCheckpoint linstor-snap",
+                seeded_ok.snapshot_id
+            ),
+            format!("wait {} Raw", seeded_ok.snapshot_id),
+        ]
+    );
+    assert!(quiescer_ok.calls().contains(&format!(
+        "suspend sandboxes {} capture_memory=true Accepted",
+        seeded_ok.env_id
+    )));
+    assert!(
+        quiescer_ok
+            .calls()
+            .contains(&format!("wake sandboxes {}", seeded_ok.env_id))
+    );
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded_ok.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed = stored
+        .as_ref()
+        .and_then(LiveCheckpointMetadata::from_metadata_json)
+        .expect("live_checkpoint_record must be persisted and valid");
+    assert_eq!(parsed.restore_generation, 3);
+    assert_eq!(parsed.vcpu_count, 2);
+    assert_eq!(parsed.memory_mib, 4096);
+    cleanup_source(&pool, &seeded_ok).await;
+
+    // 2. Live `standard` + interception=false -> capture_memory=false, StandardVm, NULL metadata.
+    let seeded_no_int =
+        seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded_no_int.env_id, Some(false)).await;
+    let runtime_no_int = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let quiescer_no_int = FakeLiveQuiescer::new(
+        DaemonSuspend::Accepted,
+        vec![vec![running_0], vec![running_0, paused_1]],
+    );
+    capture_raw_with(
+        &pool,
+        &runtime_no_int,
+        quiescer_no_int.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded_no_int.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *runtime_no_int.snapshot_calls.lock().unwrap(),
+        vec![
+            format!("raw {} StandardVm linstor-snap", seeded_no_int.snapshot_id),
+            format!("wait {} Raw", seeded_no_int.snapshot_id),
+        ]
+    );
+    assert!(quiescer_no_int.calls().contains(&format!(
+        "suspend sandboxes {} capture_memory=false Accepted",
+        seeded_no_int.env_id
+    )));
+    let stored_no_int: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded_no_int.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored_no_int.is_none());
+    cleanup_source(&pool, &seeded_no_int).await;
+
+    // 3. Live `standard` + interception=true + `capture-failed` -> falls back to
+    // StandardVm offline clearing and keeps live_checkpoint_record NULL.
+    let seeded_fail = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded_fail.env_id, Some(true)).await;
+    let runtime_fail = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let failed_entry = SnapshotLogged {
+        at_unix_ms: 1_900,
+        record: SnapshotRecord::CaptureFailed(CaptureFailedRecord {
+            reason: "capture-failed".to_owned(),
+            at_unix_ms: 1_900,
+        }),
+    };
+    let quiescer_fail = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![running_0],
+                snapshot: vec![],
+            },
+            RuntimeLogRecords {
+                pause: vec![running_0, paused_1],
+                snapshot: vec![failed_entry],
+            },
+        ],
+    );
+    capture_raw_with(
+        &pool,
+        &runtime_fail,
+        quiescer_fail.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded_fail.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *runtime_fail.snapshot_calls.lock().unwrap(),
+        vec![
+            format!("raw {} StandardVm linstor-snap", seeded_fail.snapshot_id),
+            format!("wait {} Raw", seeded_fail.snapshot_id),
+        ]
+    );
+    let stored_fail: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded_fail.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(stored_fail.is_none());
+    cleanup_source(&pool, &seeded_fail).await;
+
+    // 4. Retry where the raw VolumeSnapshot already existed (HTTP 409) clears
+    // live_checkpoint_record = NULL so attempt 2's checkpoint metadata can
+    // never drift from attempt 1's on-disk VolumeSnapshot.
+    let seeded_retry = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded_retry.env_id, Some(true)).await;
+    let runtime_retry = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        raw_snapshot_already_exists: true.into(),
+        ..Default::default()
+    };
+    let quiescer_retry = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![running_0],
+                snapshot: vec![],
+            },
+            RuntimeLogRecords {
+                pause: vec![running_0, paused_1],
+                snapshot: vec![captured_entry.clone()],
+            },
+        ],
+    );
+    capture_raw_with(
+        &pool,
+        &runtime_retry,
+        quiescer_retry.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded_retry.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    let stored_retry: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded_retry.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        stored_retry.is_none(),
+        "AlreadyExists retry must leave live_checkpoint_record NULL to prevent drift"
+    );
+    cleanup_source(&pool, &seeded_retry).await;
+}
+
+#[tokio::test]
+async fn quiesce_source_disables_capture_memory_and_refuses_stale_snapshot_on_baseline_log_error() {
+    use crate::pause_records::{PauseEvent, PauseRecord};
+    use crate::snapshot_records::{Logged as SnapshotLogged, SnapshotRecord};
+
+    let paused_1 = Record::Pause(PauseRecord {
+        event: PauseEvent::Paused,
+        generation: 1,
+        sequence: 1,
+        at_unix_ms: 2_000,
+    });
+    let stale_captured = SnapshotLogged {
+        at_unix_ms: 1_500,
+        record: SnapshotRecord::Captured(CapturedRecord {
+            restore_generation: 1,
+            vmm_sha256: "a".repeat(64),
+            runtime_image_digest: format!("sha256:{}", "b".repeat(64)),
+            image_disk_id: "c".repeat(64),
+            build_id: "d".repeat(32),
+            config_sha256: "e".repeat(64),
+            state_sha256: "f".repeat(64),
+            memory_bytes: 4_294_967_296,
+            at_unix_ms: 1_500,
+        }),
+    };
+    let quiescer = FakeLiveQuiescer::with_log_results(
+        DaemonSuspend::Accepted,
+        vec![
+            Err("transient kube-apiserver log read error".to_owned()),
+            Ok(RuntimeLogRecords {
+                pause: vec![paused_1],
+                snapshot: vec![stale_captured],
+            }),
+        ],
+    );
+    let mut resume_guard = ResumeGuard::disarmed(
+        quiescer.clone(),
+        "snap-baseline-err".to_owned(),
+        "env-baseline-err".to_owned(),
+        fast_quiesce_cfg(),
+    );
+    let mut relay_notified = false;
+    let outcome = quiesce_source(
+        &*quiescer,
+        CaptureMode::RunningActive,
+        QuiesceTarget {
+            namespace: "sandboxes",
+            environment_id: "env-baseline-err",
+            known_pod_name: "pod-1",
+            source_interception: true,
+        },
+        fast_quiesce_cfg(),
+        &mut resume_guard,
+        &mut relay_notified,
+    )
+    .await
+    .unwrap();
+    resume_guard.resume_now().await.unwrap();
+    assert!(matches!(
+        outcome,
+        QuiesceOutcome::Proceed { captured: None }
+    ));
+    assert!(
+        quiescer.calls().contains(
+            &"suspend sandboxes env-baseline-err capture_memory=false Accepted".to_owned()
+        )
     );
 }

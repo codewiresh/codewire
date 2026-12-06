@@ -31,6 +31,14 @@ pub const CLEARING_REPORT_PATH: &str = "/dev/termination-log";
 /// `cw` in the support image, as `DAEMON_INIT_CONTAINER` copies it.
 const SUPPORT_IMAGE_CW: &str = "/usr/local/bin/cw";
 
+/// Whether creating a `VolumeSnapshot` created a fresh snapshot or observed a
+/// preexisting one (HTTP 409 Conflict).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotCreateOutcome {
+    Created,
+    AlreadyExists,
+}
+
 /// The kept snapshot.
 pub fn kept_snapshot_name(snapshot_id: &str) -> String {
     format!("{NAME_PREFIX}{snapshot_id}")
@@ -76,6 +84,12 @@ pub enum VolumeMode {
     /// scrubs logins and wipes free blocks inside `state.raw` without
     /// mounting it (`cw __snapshot-clear --standard-vm`).
     StandardVm,
+    /// A live `standard` runtime Filesystem volume from an intercepted source
+    /// (`interception = true`, #4002) carrying a host-verified Cloud Hypervisor
+    /// `vm.snapshot` checkpoint (#7242). Clearing verifies the sealed
+    /// checkpoint digests and strips hibernate artifacts without mutating
+    /// `state.raw` (`cw __snapshot-clear --standard-vm-live-checkpoint`).
+    StandardVmLiveCheckpoint,
 }
 
 impl VolumeMode {
@@ -84,6 +98,7 @@ impl VolumeMode {
             Self::Filesystem => "Filesystem",
             Self::Block => "Block",
             Self::StandardVm => "StandardVm",
+            Self::StandardVmLiveCheckpoint => "StandardVmLiveCheckpoint",
         }
     }
 
@@ -94,6 +109,7 @@ impl VolumeMode {
             None | Some("Filesystem") => Some(Self::Filesystem),
             Some("Block") => Some(Self::Block),
             Some("StandardVm") => Some(Self::StandardVm),
+            Some("StandardVmLiveCheckpoint") => Some(Self::StandardVmLiveCheckpoint),
             Some(_) => None,
         }
     }
@@ -176,6 +192,20 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
                 SUPPORT_IMAGE_CW,
                 CLEARING_COMMAND,
                 "--standard-vm",
+                CLEARING_MOUNT_PATH,
+                "--report",
+                CLEARING_REPORT_PATH
+            ]),
+            json!({
+                "volumeMounts": [{ "name": "workspace", "mountPath": CLEARING_MOUNT_PATH }],
+                "terminationMessagePath": CLEARING_REPORT_PATH,
+            }),
+        ),
+        VolumeMode::StandardVmLiveCheckpoint => (
+            json!([
+                SUPPORT_IMAGE_CW,
+                CLEARING_COMMAND,
+                "--standard-vm-live-checkpoint",
                 CLEARING_MOUNT_PATH,
                 "--report",
                 CLEARING_REPORT_PATH
@@ -531,6 +561,10 @@ mod tests {
             VolumeMode::from_label(Some("StandardVm")),
             Some(VolumeMode::StandardVm)
         );
+        assert_eq!(
+            VolumeMode::from_label(Some("StandardVmLiveCheckpoint")),
+            Some(VolumeMode::StandardVmLiveCheckpoint)
+        );
         // A raw snapshot from a release before the label.
         assert_eq!(VolumeMode::from_label(None), Some(VolumeMode::Filesystem));
         assert_eq!(VolumeMode::from_label(Some("block")), None);
@@ -561,6 +595,42 @@ mod tests {
                 "/usr/local/bin/cw",
                 "__snapshot-clear",
                 "--standard-vm",
+                "/workspace",
+                "--report",
+                "/dev/termination-log"
+            ])
+        );
+        assert_eq!(container["terminationMessagePath"], "/dev/termination-log");
+        assert_eq!(
+            container["volumeMounts"],
+            json!([{ "name": "workspace", "mountPath": "/workspace" }])
+        );
+        assert!(container.get("volumeDevices").is_none());
+    }
+
+    #[test]
+    fn a_standard_vm_live_checkpoint_restore_runs_live_checkpoint_verification() {
+        let template = render_clearing_template(
+            "dev-sandboxes",
+            &ClearingOpts {
+                volume_mode: VolumeMode::StandardVmLiveCheckpoint,
+                ..opts()
+            },
+        );
+        let claim = &template["spec"]["volumeClaimTemplates"][0]["spec"];
+        assert!(claim.get("volumeMode").is_none());
+        assert_eq!(claim["dataSource"]["name"], raw_snapshot_name(ID));
+        assert_eq!(claim["resources"]["requests"]["storage"], "80Gi");
+
+        let pod = &template["spec"]["podTemplate"]["spec"];
+        assert_eq!(pod["runtimeClassName"], "commodity");
+        let container = &pod["containers"][0];
+        assert_eq!(
+            container["command"],
+            json!([
+                "/usr/local/bin/cw",
+                "__snapshot-clear",
+                "--standard-vm-live-checkpoint",
                 "/workspace",
                 "--report",
                 "/dev/termination-log"

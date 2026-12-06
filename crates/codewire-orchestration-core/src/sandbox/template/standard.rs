@@ -731,8 +731,12 @@ pub(super) fn state_disk_mib(disk_gib: i64) -> i64 {
 }
 
 /// The VM's whole vCPUs for a CPU size in millicores.
-fn vcpus(cpu_millicores: i64) -> i64 {
+pub fn vcpus_for_millicores(cpu_millicores: i64) -> i64 {
     cpu_millicores.saturating_add(999) / 1_000
+}
+
+fn vcpus(cpu_millicores: i64) -> i64 {
+    vcpus_for_millicores(cpu_millicores)
 }
 
 /// Whether `data` is a `standard` Sandbox or SandboxTemplate object.
@@ -1198,6 +1202,9 @@ fn settings(
     }
     if let Some(digest) = runtime.runtime_image_digest() {
         entries.push((POD_RUNTIME_IMAGE_DIGEST_ENV, digest.to_owned()));
+    }
+    if let Some(generation) = opts.vm_restore_generation.filter(|&g| g > 0) {
+        entries.push((POD_RUNTIME_RESTORE_GENERATION_ENV, generation.to_string()));
     }
     entries
         .into_iter()

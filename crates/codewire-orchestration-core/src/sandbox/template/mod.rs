@@ -93,6 +93,7 @@ pub use standard::{
     STANDARD_ARBITRARY_IMAGES_ENV, STANDARD_IMAGE_DISK_ENV, STANDARD_RUNTIME_IMAGE_ENV,
     StandardRuntime, StandardWorkspaceDisk, default_workspace_image, is_valid_oci_pull_image_ref,
     pool_runtime_profile_of, runtime_profile_of,
+    vcpus_for_millicores as standard_vcpus_for_millicores,
 };
 #[cfg(test)]
 use workspace::custom_workspace_supervisor_command;
@@ -355,6 +356,10 @@ pub struct TemplateOpts {
     /// `VolumeSnapshot`'s `status.restoreSize` (#7157). Floors the PVC request
     /// without inflating billed `disk_gib` or guest sparse disk budgets.
     pub workspace_source_snapshot_min_gib: Option<i64>,
+    /// Positive `CODEWIRE_VM_RESTORE_GENERATION` injected into a `standard`
+    /// template when creating a fork from a compatible live snapshot
+    /// checkpoint (#7242). Cleared from the Sandbox CR once bound and running.
+    pub vm_restore_generation: Option<u64>,
     pub network_policy_management: String,
     pub dind_enabled: bool,
     pub kata_agent_policy_enabled: bool,
@@ -496,6 +501,7 @@ impl fmt::Debug for TemplateOpts {
                 "workspace_source_snapshot_min_gib",
                 &self.workspace_source_snapshot_min_gib,
             )
+            .field("vm_restore_generation", &self.vm_restore_generation)
             .field("workspace_storage_class", &self.workspace_storage_class)
             .field("network_policy_management", &self.network_policy_management)
             .field("dind_enabled", &self.dind_enabled)

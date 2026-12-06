@@ -486,6 +486,7 @@ async fn a_running_direct_sandbox_is_never_restarted_for_its_egress() {
             earlier_projection_selection_sha256: Vec::new(),
             managed_credential_clients: none,
             source_snapshot_id: None,
+            vm_restore_generation: None,
             confidential_storage_manifest_uri: String::new(),
         },
     };
@@ -527,6 +528,7 @@ fn a_bound_runtime_is_stale_only_when_its_captured_bootstrap_differs() {
         earlier_projection_selection_sha256: Vec::new(),
         managed_credential_clients: none,
         source_snapshot_id: None,
+        vm_restore_generation: None,
         confidential_storage_manifest_uri: String::new(),
     };
     // No projection: a relabelled generation is still current.

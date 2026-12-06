@@ -131,7 +131,7 @@ impl SandboxClient {
         source_pvc: &str,
         snapshot_class: &str,
         source_mode: Option<VolumeMode>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<super::super::snapshots::SnapshotCreateOutcome> {
         let rendered = render_volume_snapshot(
             &self.namespace,
             name,
@@ -146,8 +146,10 @@ impl SandboxClient {
             .create(&PostParams::default(), &object)
             .await
         {
-            Ok(_) => Ok(()),
-            Err(kube::Error::Api(error)) if error.code == 409 => Ok(()),
+            Ok(_) => Ok(super::super::snapshots::SnapshotCreateOutcome::Created),
+            Err(kube::Error::Api(error)) if error.code == 409 => {
+                Ok(super::super::snapshots::SnapshotCreateOutcome::AlreadyExists)
+            }
             Err(error) => Err(anyhow::anyhow!("create VolumeSnapshot {name}: {error}")),
         }
     }

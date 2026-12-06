@@ -27,8 +27,8 @@ mod tests;
 
 use quiesce::{
     CaptureMode, CaptureSourceRow, LiveQuiescer, QuiesceConfig, ResumeGuard, RuntimeLiveQuiescer,
-    ask_suspend_with_retry, classify_capture_source, latest_pause_state, wait_for_existing_pause,
-    wait_for_fresh_pause,
+    SnapshotLogBaseline, ask_suspend_with_retry, classify_capture_source, latest_pause_state,
+    wait_for_existing_pause, wait_for_fresh_pause,
 };
 
 use super::WorkerContext;
@@ -37,12 +37,14 @@ use super::env_data::{load_backend_row, workspace_pvc_anchor};
 use crate::daemon_rpc::DaemonSuspend;
 use crate::runtime::{
     CaptureStage, ClearingOpts, ClearingProgress, KeptSnapshot, Placement, RuntimeDriver,
-    VolumeMode,
+    SnapshotCreateOutcome, VolumeMode,
 };
 use crate::sandbox::snapshots::quantity_bytes;
 use crate::sandbox::template::{
-    RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, runtime_profile_spec,
+    RUNTIME_CLASS_COMMODITY, RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD,
+    runtime_profile_spec, standard_vcpus_for_millicores,
 };
+use crate::snapshot_records::{CapturedRecord, LiveCheckpointMetadata};
 
 /// The source environment wasn't stopped when the raw snapshot was to be taken.
 pub const FAILURE_NOT_STOPPED: &str = "environment_not_stopped";
@@ -66,6 +68,10 @@ const OBJECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const STRANDED_AFTER_MINUTES: i32 = 15;
 /// How long organization deletion waits for captures in progress.
 const CAPTURE_SETTLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// Outer timeout for `capture_raw`, covering live `vm.snapshot` memory dump
+/// (up to `QuiesceConfig::snapshot_pause_wait_timeout`) plus raw CSI
+/// `VolumeSnapshot` creation while keeping the source lock bounded (#7242).
+const LIVE_SNAPSHOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn require_runtime(ctx: &WorkerContext) -> anyhow::Result<(&dyn RuntimeDriver, Placement)> {
     let runtime = ctx
@@ -97,6 +103,44 @@ async fn lock_capturing(
     .bind(snapshot_id)
     .fetch_optional(&mut **tx)
     .await?)
+}
+
+/// Hold the row's capture open for update during `capture_raw` so persisting
+/// `live_checkpoint_record` inside the same transaction never upgrades a
+/// `FOR SHARE` lock.
+async fn lock_capturing_for_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshot_id: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT source_environment_id FROM hosted_snapshots
+          WHERE id = $1 AND state = 'capturing' FOR NO KEY UPDATE",
+    )
+    .bind(snapshot_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Whether `environment_id`'s live bound Pod ran with `interception = true`
+/// (#4002). Fails closed (`false`) if unbound, released, false, or undecided.
+async fn source_live_interception(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    environment_id: &str,
+) -> anyhow::Result<bool> {
+    let interception: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT w.interception
+           FROM sandbox_workspace_bindings w
+           JOIN sandbox_environment_backend b
+             ON b.environment_id = w.environment_id
+            AND b.pod_uid = w.pod_uid
+          WHERE w.environment_id = $1
+            AND w.released_at IS NULL
+            AND b.bound_at IS NOT NULL",
+    )
+    .bind(environment_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(matches!(interception, Some(Some(true))))
 }
 
 /// Run one create while the capture is open, bounded because a lock is held.
@@ -136,15 +180,41 @@ async fn capturing_source(pool: &PgPool, snapshot_id: &str) -> anyhow::Result<Op
 
 /// The clearing layout recorded on a raw snapshot. A Block PVC is always a
 /// commodity guest-formatted disk; a Filesystem PVC belonging to a `standard`
-/// environment holds `state.raw` and must be cleared with `--standard-vm` so
-/// logins inside `state.raw` are never missed (#5602).
-fn source_volume_mode(raw_block: bool, runtime_profile: &str) -> VolumeMode {
+/// environment holds `state.raw` and uses `--standard-vm-live-checkpoint` ONLY
+/// when an intercepted live source produced a verified Cloud Hypervisor
+/// `vm.snapshot` checkpoint (#7242), otherwise `--standard-vm` offline
+/// clearing (#5602).
+fn source_volume_mode(
+    raw_block: bool,
+    runtime_profile: &str,
+    verified_live_checkpoint: bool,
+) -> VolumeMode {
     if raw_block {
         VolumeMode::Block
     } else if runtime_profile == RUNTIME_PROFILE_STANDARD {
-        VolumeMode::StandardVm
+        if verified_live_checkpoint {
+            VolumeMode::StandardVmLiveCheckpoint
+        } else {
+            VolumeMode::StandardVm
+        }
     } else {
         VolumeMode::Filesystem
+    }
+}
+
+/// Defense-in-depth clearing mode selector: invokes
+/// `--standard-vm-live-checkpoint` ONLY when BOTH the raw snapshot carries
+/// `VolumeMode::StandardVmLiveCheckpoint` AND `hosted_snapshots` holds a valid
+/// persisted [`LiveCheckpointMetadata`] record. Otherwise falls back to
+/// offline `--standard-vm` clearing.
+fn effective_clearing_volume_mode(
+    raw_mode: VolumeMode,
+    has_valid_live_checkpoint: bool,
+) -> VolumeMode {
+    match (raw_mode, has_valid_live_checkpoint) {
+        (VolumeMode::StandardVmLiveCheckpoint, true) => VolumeMode::StandardVmLiveCheckpoint,
+        (VolumeMode::StandardVmLiveCheckpoint, false) => VolumeMode::StandardVm,
+        (other, _) => other,
     }
 }
 
@@ -166,9 +236,10 @@ fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
 /// `docs/journeys/snapshots-and-forks.md` `snap-capture-live`).
 ///
 /// Returns a terminal failure code when the source can't be captured. The raw
-/// capture itself runs under [`EXTERNAL_MUTATION_TIMEOUT`] because the row lock
-/// is held throughout; guaranteed resume runs outside that timeout so a slow
-/// CSI snapshot can never strand a paused VM.
+/// capture itself runs under [`LIVE_SNAPSHOT_CAPTURE_TIMEOUT`] because the row
+/// lock is held throughout (with CSI wait bounded by
+/// [`EXTERNAL_MUTATION_TIMEOUT`]); guaranteed resume runs outside that timeout
+/// so a slow CSI snapshot can never strand a paused VM.
 #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
 pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Result<Option<String>> {
     let runtime = ctx
@@ -190,7 +261,7 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
             placement: &placement,
             class: &class,
             snapshot_id,
-            capture_timeout: EXTERNAL_MUTATION_TIMEOUT,
+            capture_timeout: LIVE_SNAPSHOT_CAPTURE_TIMEOUT,
             quiesce_cfg: QuiesceConfig::default(),
         },
     )
@@ -201,10 +272,18 @@ struct QuiesceTarget<'a> {
     namespace: &'a str,
     environment_id: &'a str,
     known_pod_name: &'a str,
+    /// True ONLY when the live source binding has `interception = true` (#4002).
+    source_interception: bool,
+}
+
+enum QuiesceOutcome {
+    Proceed { captured: Option<CapturedRecord> },
+    TerminalFailure(String),
 }
 
 /// Quiesces a running `standard` source according to `mode`. Returns
-/// `Ok(Some(FAILURE_NOT_STOPPED))` when an older running Pod cannot suspend.
+/// [`QuiesceOutcome::TerminalFailure`] with `FAILURE_NOT_STOPPED` when an older
+/// running Pod cannot suspend.
 async fn quiesce_source(
     quiescer: &dyn LiveQuiescer,
     mode: CaptureMode,
@@ -212,9 +291,9 @@ async fn quiesce_source(
     quiesce_cfg: QuiesceConfig,
     resume_guard: &mut ResumeGuard,
     relay_notified: &mut bool,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<QuiesceOutcome> {
     match mode {
-        CaptureMode::Stopped => Ok(None),
+        CaptureMode::Stopped => Ok(QuiesceOutcome::Proceed { captured: None }),
         CaptureMode::RunningAlreadyPaused { suspended_at } => {
             let pod_name = quiescer
                 .resolve_pod_name(
@@ -231,7 +310,7 @@ async fn quiesce_source(
                 quiesce_cfg,
             )
             .await?;
-            Ok(None)
+            Ok(QuiesceOutcome::Proceed { captured: None })
         }
         CaptureMode::RunningActive => {
             // Notify credential_relay immediately so it observes the held
@@ -247,15 +326,30 @@ async fn quiesce_source(
                     target.known_pod_name,
                 )
                 .await?;
-            let baseline = quiescer
-                .read_pause_records(target.namespace, &pod_name)
+            let (baseline, snapshot_baseline) = match quiescer
+                .read_runtime_log_records(target.namespace, &pod_name)
                 .await
-                .ok()
-                .and_then(|records| latest_pause_state(&records));
+            {
+                Ok(logs) => (
+                    latest_pause_state(&logs.pause),
+                    Some(SnapshotLogBaseline::from_entries(&logs.snapshot)),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        environment_id = target.environment_id,
+                        pod_name = %pod_name,
+                        error = %error,
+                        "hosted snapshot: baseline runtime log read failed; disabling live checkpoint capture"
+                    );
+                    (None, None)
+                }
+            };
+            let capture_memory = target.source_interception && snapshot_baseline.is_some();
             match ask_suspend_with_retry(
                 quiescer,
                 target.namespace,
                 target.environment_id,
+                capture_memory,
                 quiesce_cfg,
             )
             .await?
@@ -267,7 +361,9 @@ async fn quiesce_source(
                     resume_guard.arm(target.namespace.to_owned());
                 }
                 DaemonSuspend::CantSuspend => {
-                    return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
+                    return Ok(QuiesceOutcome::TerminalFailure(
+                        FAILURE_NOT_STOPPED.to_owned(),
+                    ));
                 }
                 DaemonSuspend::NotAccepted => {
                     anyhow::bail!(
@@ -275,9 +371,23 @@ async fn quiesce_source(
                     );
                 }
             }
-            wait_for_fresh_pause(quiescer, target.namespace, &pod_name, baseline, quiesce_cfg)
-                .await?;
-            Ok(None)
+            let captured = wait_for_fresh_pause(
+                quiescer,
+                target.namespace,
+                &pod_name,
+                baseline,
+                snapshot_baseline.as_ref(),
+                capture_memory,
+                quiesce_cfg,
+            )
+            .await?;
+            if capture_memory && captured.is_none() {
+                tracing::info!(
+                    environment_id = target.environment_id,
+                    "hosted snapshot: live standard VM paused without host-verified vm-snapshot-record captured; falling back to offline --standard-vm clearing"
+                );
+            }
+            Ok(QuiesceOutcome::Proceed { captured })
         }
     }
 }
@@ -290,6 +400,137 @@ struct RawCaptureOpts<'a> {
     quiesce_cfg: QuiesceConfig,
 }
 
+async fn capture_raw_locked(
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    quiescer: &dyn LiveQuiescer,
+    environment_id: &str,
+    opts: RawCaptureOpts<'_>,
+    resume_guard: &mut ResumeGuard,
+    relay_notified: &mut bool,
+) -> anyhow::Result<Option<String>> {
+    let mut tx = pool.begin().await?;
+    if lock_capturing_for_update(&mut tx, opts.snapshot_id)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    // NO KEY UPDATE conflicts with every lifecycle write and still lets
+    // other connections insert rows that reference the environment, as
+    // `ExternalMutationGuard` does.
+    let row: Option<CaptureSourceRow> = sqlx::query_as(
+        "SELECT state, desired_state, isolation_tier, runtime_profile, suspended_at,
+                cpu_millicores, memory_mb, disk_gb
+           FROM environments WHERE id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(environment_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((mode, row)) = row.and_then(|row| {
+        let mode = classify_capture_source(&row)?;
+        Some((mode, row))
+    }) else {
+        return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
+    };
+    let source_interception = if matches!(mode, CaptureMode::RunningActive) {
+        source_live_interception(&mut tx, environment_id).await?
+    } else {
+        false
+    };
+    let backend = load_backend_row(pool, environment_id).await?;
+    let source = runtime
+        .volume(opts.placement, &workspace_pvc_anchor(&backend))
+        .await?;
+    let pod_namespace = if backend.namespace.trim().is_empty() {
+        opts.placement.namespace.clone()
+    } else {
+        backend.namespace.clone()
+    };
+    let captured = match quiesce_source(
+        quiescer,
+        mode,
+        QuiesceTarget {
+            namespace: &pod_namespace,
+            environment_id,
+            known_pod_name: &backend.pod_name,
+            source_interception,
+        },
+        opts.quiesce_cfg,
+        resume_guard,
+        relay_notified,
+    )
+    .await?
+    {
+        QuiesceOutcome::Proceed { captured } => captured,
+        QuiesceOutcome::TerminalFailure(failure_code) => return Ok(Some(failure_code)),
+    };
+    let live_metadata = if source_interception && !source.raw_block {
+        captured.as_ref().and_then(|record| {
+            let vcpu_count =
+                u8::try_from(standard_vcpus_for_millicores(i64::from(row.cpu_millicores))).ok()?;
+            let memory_mib = u32::try_from(row.memory_mb).ok()?;
+            let disk_gib = u32::try_from(row.disk_gb).ok()?;
+            LiveCheckpointMetadata::from_captured(record, vcpu_count, memory_mib, disk_gib)
+        })
+    } else {
+        None
+    };
+    // A confidential source never reaches here (`classify_capture_source`),
+    // so a Block source is a commodity one the guest formats, and a
+    // standard source is a Filesystem volume holding `state.raw`.
+    let source_mode = source_volume_mode(
+        source.raw_block,
+        &row.runtime_profile,
+        live_metadata.is_some(),
+    );
+    let create_outcome = runtime
+        .snapshot_volume(
+            opts.placement,
+            opts.snapshot_id,
+            &source,
+            source_mode,
+            opts.class,
+        )
+        .await?;
+    // The lock is held until the snapshot exists, so a start, stop,
+    // hibernate or destroy can't race the disk under it. Measured at ~1.2 s.
+    runtime
+        .wait_snapshot(
+            opts.placement,
+            opts.snapshot_id,
+            CaptureStage::Raw,
+            opts.capture_timeout.min(EXTERNAL_MUTATION_TIMEOUT),
+        )
+        .await?;
+    let live_json = match create_outcome {
+        SnapshotCreateOutcome::Created => live_metadata
+            .as_ref()
+            .map(LiveCheckpointMetadata::to_metadata_json),
+        SnapshotCreateOutcome::AlreadyExists => {
+            if live_metadata.is_some() {
+                tracing::warn!(
+                    snapshot_id = opts.snapshot_id,
+                    environment_id,
+                    "hosted snapshot: raw VolumeSnapshot already existed on retry; clearing live_checkpoint_record to prevent metadata drift"
+                );
+            }
+            None
+        }
+    };
+    sqlx::query(
+        "UPDATE hosted_snapshots
+            SET live_checkpoint_record = $2, updated_at = now()
+          WHERE id = $1 AND state = 'capturing'",
+    )
+    .bind(opts.snapshot_id)
+    .bind(live_json)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(None)
+}
+
 /// [`capture_raw`] over its parts, so tests can drive every quiesce, error,
 /// timeout, and lock path with fakes against a disposable Postgres database.
 async fn capture_raw_with(
@@ -298,13 +539,9 @@ async fn capture_raw_with(
     quiescer: Arc<dyn LiveQuiescer>,
     opts: RawCaptureOpts<'_>,
 ) -> anyhow::Result<Option<String>> {
-    let RawCaptureOpts {
-        placement,
-        class,
-        snapshot_id,
-        capture_timeout,
-        quiesce_cfg,
-    } = opts;
+    let snapshot_id = opts.snapshot_id;
+    let capture_timeout = opts.capture_timeout;
+    let quiesce_cfg = opts.quiesce_cfg;
     let Some(environment_id) = capturing_source(pool, snapshot_id).await? else {
         return Ok(None);
     };
@@ -322,67 +559,18 @@ async fn capture_raw_with(
     );
     let mut relay_notified = false;
 
-    let capture_result = tokio::time::timeout(capture_timeout, async {
-        let mut tx = pool.begin().await?;
-        if lock_capturing(&mut tx, snapshot_id).await?.is_none() {
-            return anyhow::Ok(None);
-        }
-        // NO KEY UPDATE conflicts with every lifecycle write and still lets
-        // other connections insert rows that reference the environment, as
-        // `ExternalMutationGuard` does.
-        let row: Option<CaptureSourceRow> = sqlx::query_as(
-            "SELECT state, desired_state, isolation_tier, runtime_profile, suspended_at
-               FROM environments WHERE id = $1 FOR NO KEY UPDATE",
-        )
-        .bind(&environment_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((mode, runtime_profile)) = row.and_then(|row| {
-            let mode = classify_capture_source(&row)?;
-            Some((mode, row.runtime_profile))
-        }) else {
-            return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
-        };
-        let backend = load_backend_row(pool, &environment_id).await?;
-        let source = runtime
-            .volume(placement, &workspace_pvc_anchor(&backend))
-            .await?;
-        let pod_namespace = if backend.namespace.trim().is_empty() {
-            placement.namespace.clone()
-        } else {
-            backend.namespace.clone()
-        };
-        if let Some(failure_code) = quiesce_source(
+    let capture_result = tokio::time::timeout(
+        capture_timeout,
+        capture_raw_locked(
+            pool,
+            runtime,
             &*quiescer,
-            mode,
-            QuiesceTarget {
-                namespace: &pod_namespace,
-                environment_id: &environment_id,
-                known_pod_name: &backend.pod_name,
-            },
-            quiesce_cfg,
+            &environment_id,
+            opts,
             &mut resume_guard,
             &mut relay_notified,
-        )
-        .await?
-        {
-            return Ok(Some(failure_code));
-        }
-        // A confidential source never reaches here (`classify_capture_source`),
-        // so a Block source is a commodity one the guest formats, and a
-        // standard source is a Filesystem volume holding `state.raw`.
-        let source_mode = source_volume_mode(source.raw_block, &runtime_profile);
-        runtime
-            .snapshot_volume(placement, snapshot_id, &source, source_mode, class)
-            .await?;
-        // The lock is held until the snapshot exists, so a start, stop,
-        // hibernate or destroy can't race the disk under it. Measured at ~1.2 s.
-        runtime
-            .wait_snapshot(placement, snapshot_id, CaptureStage::Raw, capture_timeout)
-            .await?;
-        tx.rollback().await?;
-        Ok(None)
-    })
+        ),
+    )
     .await;
 
     // Guaranteed resume/thaw runs outside `capture_timeout` and after `tx` has
@@ -442,7 +630,30 @@ pub async fn run_clearing(
             EXTERNAL_MUTATION_TIMEOUT,
         )
         .await?;
-    let volume_mode = runtime.raw_snapshot_mode(&placement, snapshot_id).await?;
+    let raw_volume_mode = runtime.raw_snapshot_mode(&placement, snapshot_id).await?;
+    let stored_live_checkpoint: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT live_checkpoint_record FROM hosted_snapshots
+          WHERE id = $1 AND state = 'capturing'",
+    )
+    .bind(snapshot_id)
+    .fetch_optional(&ctx.pool)
+    .await?
+    .flatten();
+    let has_valid_live_checkpoint = stored_live_checkpoint
+        .as_ref()
+        .and_then(LiveCheckpointMetadata::from_metadata_json)
+        .is_some();
+    let volume_mode = effective_clearing_volume_mode(raw_volume_mode, has_valid_live_checkpoint);
+    if volume_mode != VolumeMode::StandardVmLiveCheckpoint && stored_live_checkpoint.is_some() {
+        sqlx::query(
+            "UPDATE hosted_snapshots
+                SET live_checkpoint_record = NULL, updated_at = now()
+              WHERE id = $1 AND state = 'capturing'",
+        )
+        .bind(snapshot_id)
+        .execute(&ctx.pool)
+        .await?;
+    }
     let cfg = &ctx.sandbox_cfg;
     let profile = runtime_profile_spec(&cfg.runtime_profile, &cfg.docker_mode, cfg.dind_enabled);
     let backend = load_backend_row(&ctx.pool, &environment_id).await;
@@ -491,7 +702,9 @@ pub async fn run_clearing(
     let wait =
         wait.instrument(tracing::debug_span!("wait_for_clearing", snapshot_id = %snapshot_id));
     tokio::time::timeout(timeout, wait).await.map_err(|_| match volume_mode {
-        VolumeMode::Filesystem => anyhow::anyhow!("clearing did not finish in time"),
+        VolumeMode::Filesystem | VolumeMode::StandardVmLiveCheckpoint => {
+            anyhow::anyhow!("clearing did not finish in time")
+        }
         VolumeMode::Block | VolumeMode::StandardVm => anyhow::anyhow!(
             "clearing a {restore_size} {} restore did not finish within {} s, planned at {} MiB/s of writes beyond {} s",
             volume_mode.as_str(),
@@ -502,13 +715,13 @@ pub async fn run_clearing(
     })?
 }
 
-/// A Filesystem clearing touches files only. A Block or StandardVm clearing
-/// may overwrite all of its free space when discards/hole-punches don't clear
-/// it, so it is given time for that at the planned rate, within the cap. A
-/// size that can't be read takes the cap.
+/// A Filesystem or live-checkpoint verification touches metadata only. A Block
+/// or offline StandardVm clearing may overwrite all of its free space when
+/// discards/hole-punches don't clear it, so it is given time for that at the
+/// planned rate, within the cap. A size that can't be read takes the cap.
 fn clearing_timeout(volume_mode: VolumeMode, restore_bytes: Option<u64>) -> Duration {
     match volume_mode {
-        VolumeMode::Filesystem => CLEARING_TIMEOUT,
+        VolumeMode::Filesystem | VolumeMode::StandardVmLiveCheckpoint => CLEARING_TIMEOUT,
         VolumeMode::Block | VolumeMode::StandardVm => restore_bytes
             .map(|bytes| {
                 CLEARING_TIMEOUT
@@ -545,27 +758,31 @@ fn parse_standard_vm_report(report: &str) -> Option<(&str, &str, &str)> {
 fn log_clearing_report(snapshot_id: &str, volume_mode: VolumeMode, report: Option<&str>) {
     match volume_mode {
         VolumeMode::Filesystem => return,
-        VolumeMode::StandardVm => {
+        VolumeMode::StandardVm | VolumeMode::StandardVmLiveCheckpoint => {
+            let mode = volume_mode.as_str();
             let Some(report) = report else {
                 tracing::warn!(
                     snapshot_id,
-                    "hosted snapshot: StandardVm clearing left no report"
+                    mode,
+                    "hosted snapshot: standard VM clearing left no report"
                 );
                 return;
             };
             let Some((logins, trees, ms)) = parse_standard_vm_report(report) else {
                 tracing::warn!(
                     snapshot_id,
-                    "hosted snapshot: StandardVm clearing report was malformed"
+                    mode,
+                    "hosted snapshot: standard VM clearing report was malformed"
                 );
                 return;
             };
             tracing::info!(
                 snapshot_id,
+                mode,
                 logins,
                 trees,
                 ms,
-                "hosted snapshot: StandardVm clearing finished"
+                "hosted snapshot: standard VM clearing finished"
             );
             return;
         }
