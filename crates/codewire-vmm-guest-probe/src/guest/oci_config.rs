@@ -48,12 +48,13 @@ fn hosted_seccomp_policy() -> serde_json::Value {
     })
 }
 
-/// With `workload_may_become_root` (Docker on), the container runs without
-/// no-new-privileges and keeps the OCI default bounding set, so a setuid
-/// `sudo` from the image works; every process it starts inherits that. Its
-/// own init still holds only `CAP_SETUID` and `CAP_SETGID`. Without it, the
-/// container and everything in it keep no-new-privileges
-/// (`docs/dev/LINUX-LOCAL-VMS.md`, "Root and sudo in a VM", #5464).
+/// With `workload_may_become_root` (Docker or systemd on), the container runs
+/// without no-new-privileges and keeps `WORKLOAD_ROOT_CAPABILITIES` in its
+/// bounding set, so a setuid `sudo` from the image works; every process it
+/// starts inherits that. In image mode, its own init still holds only
+/// `CAP_SETUID` and `CAP_SETGID`. Without it, the container and everything in
+/// it keep no-new-privileges (`docs/dev/LINUX-LOCAL-VMS.md`, "Root and sudo in
+/// a VM", #5464).
 /// The workspace container's standard character devices, and the cgroup
 /// rules that allow exactly those.
 fn standard_devices() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
@@ -116,17 +117,12 @@ fn workspace_oci_config_with_options(
     systemd_workspace: bool,
 ) -> Result<Vec<u8>> {
     let allow_root = workload_may_become_root || systemd_workspace;
-    let mut bounding: Vec<&str> = if allow_root {
+    let bounding: Vec<&str> = if allow_root {
         codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES.to_vec()
     } else {
         vec!["CAP_SETGID", "CAP_SETUID"]
     };
     let (effective, permitted): (Vec<&str>, Vec<&str>) = if systemd_workspace {
-        // Held only by sealed `workspace-init --systemd` long enough to
-        // unshare the cgroup namespace and mount the delegated cgroup2
-        // subtree; permanently dropped from CapBnd before any workspace code
-        // or `/sbin/init` runs.
-        bounding.push("CAP_SYS_ADMIN");
         (bounding.clone(), bounding.clone())
     } else {
         (
@@ -282,9 +278,8 @@ fn workspace_oci_config_with_options(
             }));
     }
     if systemd_workspace {
-        // `/run/lock` must be its own tmpfs mountpoint: without `CAP_SYS_ADMIN`,
-        // systemd cannot mount it itself and fails API filesystem setup
-        // (`docs/dev/SYSTEMD-WORKSPACE.md`).
+        // Pre-mount `/run/lock` as its own bounded tmpfs mountpoint for
+        // systemd's API filesystem setup (`docs/dev/SYSTEMD-WORKSPACE.md`).
         configuration["mounts"]
             .as_array_mut()
             .context("workspace mounts")?
@@ -533,15 +528,21 @@ mod tests {
                 assert_eq!(device["type"], "c");
             }
 
-            // Capability bounding check: CRIU caps appear only when root is
-            // allowed; CAP_SYS_MODULE/RAWIO/BOOT are never granted;
-            // CAP_SYS_ADMIN appears only transiently for sealed systemd-init
-            // before drop_sys_admin_permanently().
+            // Capability bounding check: in-VM CRIU capabilities appear only
+            // when root is allowed; CAP_SYS_MODULE/RAWIO/BOOT/TIME/SYSLOG/
+            // PERFMON/BPF are never granted.
             let bounding = config["process"]["capabilities"]["bounding"]
                 .as_array()
                 .unwrap();
             let allow_root = may_become_root || systemd;
-            for criu_cap in ["CAP_SYS_PTRACE", "CAP_CHECKPOINT_RESTORE"] {
+            for criu_cap in [
+                "CAP_CHECKPOINT_RESTORE",
+                "CAP_DAC_READ_SEARCH",
+                "CAP_NET_ADMIN",
+                "CAP_SYS_ADMIN",
+                "CAP_SYS_PTRACE",
+                "CAP_SYS_RESOURCE",
+            ] {
                 assert_eq!(
                     bounding.contains(&serde_json::json!(criu_cap)),
                     allow_root,
@@ -552,19 +553,16 @@ mod tests {
                 "CAP_SYS_MODULE",
                 "CAP_SYS_RAWIO",
                 "CAP_SYS_BOOT",
-                "CAP_DAC_READ_SEARCH",
-                "CAP_NET_ADMIN",
+                "CAP_SYS_TIME",
+                "CAP_SYSLOG",
+                "CAP_PERFMON",
+                "CAP_BPF",
             ] {
                 assert!(
                     !bounding.contains(&serde_json::json!(always_forbidden)),
                     "{always_forbidden} must never be in container bounding set"
                 );
             }
-            assert_eq!(
-                bounding.contains(&serde_json::json!("CAP_SYS_ADMIN")),
-                systemd,
-                "CAP_SYS_ADMIN is only allowed transiently for sealed workspace-init --systemd"
-            );
             if hosted {
                 assert!(config["linux"].get("seccomp").is_some());
             }

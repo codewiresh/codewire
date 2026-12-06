@@ -6,10 +6,10 @@
 //! alongside `runc`'s cgroup v1 hierarchy. Before any workspace code executes,
 //! guest init moves the container's PID 1 into the delegated `workspace`
 //! cgroup v2 subtree; container PID 1 enters a new cgroup namespace, mounts
-//! `cgroup2` at `/sys/fs/cgroup`, drops `CAP_SYS_ADMIN` permanently from its
-//! bounding set, masks `codewire-daemon.service` and `docker.service`, places
-//! guest-init-spawned children into `/sys/fs/cgroup/init.scope`, and finally
-//! `exec`s `/sbin/init`.
+//! `cgroup2` at `/sys/fs/cgroup`, enforces the workspace capability bounds
+//! (`WORKLOAD_ROOT_CAPABILITIES_MASK`), masks `codewire-daemon.service` and
+//! `docker.service`, places guest-init-spawned children into
+//! `/sys/fs/cgroup/init.scope`, and finally `exec`s `/sbin/init`.
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -295,18 +295,33 @@ const SYSTEMD_INIT_PATH: &str = "/sbin/init";
 
 /// Linux `CGROUP2_SUPER_MAGIC` (`<linux/magic.h>`).
 const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
-/// Linux `CAP_SYS_ADMIN` bit index (`<linux/capability.h>`).
-const CAP_SYS_ADMIN: libc::c_ulong = 21;
+/// Linux `CAP_DAC_READ_SEARCH` bit index (`<linux/capability.h>`, word 0).
+const CAP_DAC_READ_SEARCH_BIT: u32 = 2;
+/// Linux `CAP_NET_ADMIN` bit index (`<linux/capability.h>`, word 0).
+const CAP_NET_ADMIN_BIT: u32 = 12;
 /// Linux `CAP_SYS_PTRACE` bit index (`<linux/capability.h>`, word 0).
 const CAP_SYS_PTRACE_BIT: u32 = 19;
+/// Linux `CAP_SYS_ADMIN` bit index (`<linux/capability.h>`, word 0).
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+/// Linux `CAP_SYS_RESOURCE` bit index (`<linux/capability.h>`, word 0).
+const CAP_SYS_RESOURCE_BIT: u32 = 24;
 /// Linux `CAP_CHECKPOINT_RESTORE` bit index (`<linux/capability.h>`, word 1).
 const CAP_CHECKPOINT_RESTORE_BIT: u32 = 40;
 
+/// Kernel-level capabilities that must never appear in the workspace bounding
+/// set (`<linux/capability.h>`).
+const FORBIDDEN_WORKSPACE_BOUNDING_CAPS: [(&str, libc::c_ulong); 3] = [
+    ("CAP_SYS_MODULE", 16),
+    ("CAP_SYS_RAWIO", 17),
+    ("CAP_SYS_BOOT", 22),
+];
+
 /// Bitmask of `codewire_daemon::execution::WORKLOAD_ROOT_CAPABILITIES` across
 /// Linux capability words 0 (bits 0..31) and 1 (bits 32..63). Never includes
-/// `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
+/// `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
 pub(super) const WORKLOAD_ROOT_CAPABILITIES_MASK: u64 = (1_u64 << 0)  // CAP_CHOWN
     | (1_u64 << 1)  // CAP_DAC_OVERRIDE
+    | (1_u64 << CAP_DAC_READ_SEARCH_BIT) // CAP_DAC_READ_SEARCH
     | (1_u64 << 3)  // CAP_FOWNER
     | (1_u64 << 4)  // CAP_FSETID
     | (1_u64 << 5)  // CAP_KILL
@@ -314,9 +329,12 @@ pub(super) const WORKLOAD_ROOT_CAPABILITIES_MASK: u64 = (1_u64 << 0)  // CAP_CHO
     | (1_u64 << 7)  // CAP_SETUID
     | (1_u64 << 8)  // CAP_SETPCAP
     | (1_u64 << 10) // CAP_NET_BIND_SERVICE
+    | (1_u64 << CAP_NET_ADMIN_BIT) // CAP_NET_ADMIN
     | (1_u64 << 13) // CAP_NET_RAW
     | (1_u64 << 18) // CAP_SYS_CHROOT
     | (1_u64 << CAP_SYS_PTRACE_BIT) // CAP_SYS_PTRACE
+    | (1_u64 << CAP_SYS_ADMIN_BIT) // CAP_SYS_ADMIN
+    | (1_u64 << CAP_SYS_RESOURCE_BIT) // CAP_SYS_RESOURCE
     | (1_u64 << 27) // CAP_MKNOD
     | (1_u64 << 29) // CAP_AUDIT_WRITE
     | (1_u64 << 31) // CAP_SETFCAP
@@ -415,8 +433,8 @@ fn wait_for_container_init_pid(
 
 /// Container-PID-1 side: ask guest init to move us into the delegated cgroup
 /// v2 subtree, unshare the cgroup namespace, mount `/sys/fs/cgroup`, create
-/// the daemon scope, drop `CAP_SYS_ADMIN` permanently, and mask conflicting
-/// systemd units.
+/// the daemon scope, enforce the workspace capability bounds, and mask
+/// conflicting systemd units.
 pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
     request_cgroup2_join(deadline)?;
     // SAFETY: `unshare(CLONE_NEWCGROUP)` requires no pointers and isolates our
@@ -434,7 +452,7 @@ pub(super) fn prepare_container_for_systemd(deadline: Instant) -> Result<()> {
     .context("mount delegated cgroup v2 at /sys/fs/cgroup")?;
     verify_cgroup2_filesystem(CONTAINER_CGROUP_PATH)?;
     create_dir(Path::new(CONTAINER_DAEMON_SCOPE_PATH), 0o755)?;
-    drop_sys_admin_permanently()?;
+    enforce_workspace_capabilities()?;
     prepare_runtime_directories_and_masks(
         Path::new(CONTAINER_RUN_LOCK_DIR),
         Path::new(RUNTIME_SYSTEMD_UNITS_DIR),
@@ -479,15 +497,13 @@ fn request_cgroup2_join(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-/// Remove `CAP_SYS_ADMIN` from the bounding set and reduce effective/permitted
-/// capabilities to [`WORKLOAD_ROOT_CAPABILITIES_MASK`]. Fails closed if
-/// `CAP_SYS_ADMIN` remains present in the bounding set.
-fn drop_sys_admin_permanently() -> Result<()> {
-    // SAFETY: `PR_CAPBSET_DROP` takes only the integer capability number.
-    if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_SYS_ADMIN, 0, 0, 0) } == -1 {
-        return Err(io::Error::last_os_error())
-            .context("drop CAP_SYS_ADMIN from workspace bounding set");
-    }
+/// Clear ambient capabilities, restrict effective/permitted capabilities to
+/// [`WORKLOAD_ROOT_CAPABILITIES_MASK`], and fail closed if any forbidden
+/// kernel-level capability (`CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`)
+/// is present in the bounding set. `CAP_SYS_ADMIN` remains in the VM workspace
+/// bounding set so in-VM CRIU (`unshare(CLONE_NEWNET)` during `kerndat_init`
+/// and dump/restore) works inside the VM boundary (#7119).
+fn enforce_workspace_capabilities() -> Result<()> {
     // SAFETY: `PR_CAP_AMBIENT` with `PR_CAP_AMBIENT_CLEAR_ALL` takes zeroes.
     if unsafe {
         libc::prctl(
@@ -503,12 +519,14 @@ fn drop_sys_admin_permanently() -> Result<()> {
     }
     set_workload_root_capabilities()
         .context("restrict workspace capabilities after cgroup mount")?;
-    // SAFETY: `PR_CAPBSET_READ` queries whether the bit is still in `CapBnd`.
-    let remaining = unsafe { libc::prctl(libc::PR_CAPBSET_READ, CAP_SYS_ADMIN, 0, 0, 0) };
-    ensure!(
-        remaining == 0,
-        "CAP_SYS_ADMIN remained in workspace bounding set"
-    );
+    for (name, cap) in FORBIDDEN_WORKSPACE_BOUNDING_CAPS {
+        // SAFETY: `PR_CAPBSET_READ` queries whether the bit is in `CapBnd`.
+        let present = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap, 0, 0, 0) };
+        ensure!(
+            present == 0,
+            "{name} unexpectedly present in workspace bounding set"
+        );
+    }
     Ok(())
 }
 
@@ -579,9 +597,9 @@ pub(super) fn open_daemon_scope_procs() -> Result<fs::File> {
 /// Container-PID-1 side: hand PID 1 over to `/sbin/init` (`systemd`).
 /// Never returns on success.
 pub(super) fn exec_systemd() -> Result<()> {
-    // Restore the OCI root capability set (without CAP_SYS_ADMIN, which was
-    // dropped from CapBnd earlier) so systemd can manage units and user
-    // sessions cleanly.
+    // Restore the workspace root capability set (matching `CapBnd`, without
+    // kernel-level caps like `CAP_SYS_MODULE`/`CAP_SYS_RAWIO`/`CAP_SYS_BOOT`)
+    // so systemd can manage units and user sessions cleanly.
     set_workload_root_capabilities().context("set systemd capability set")?;
 
     let program = CString::new(SYSTEMD_INIT_PATH).expect("static path has no NUL");

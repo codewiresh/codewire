@@ -17,6 +17,7 @@ fn linux_capability_bit(name: &str) -> Option<u32> {
     match name {
         "CAP_CHOWN" => Some(0),
         "CAP_DAC_OVERRIDE" => Some(1),
+        "CAP_DAC_READ_SEARCH" => Some(2),
         "CAP_FOWNER" => Some(3),
         "CAP_FSETID" => Some(4),
         "CAP_KILL" => Some(5),
@@ -24,9 +25,12 @@ fn linux_capability_bit(name: &str) -> Option<u32> {
         "CAP_SETUID" => Some(7),
         "CAP_SETPCAP" => Some(8),
         "CAP_NET_BIND_SERVICE" => Some(10),
+        "CAP_NET_ADMIN" => Some(12),
         "CAP_NET_RAW" => Some(13),
         "CAP_SYS_CHROOT" => Some(18),
         "CAP_SYS_PTRACE" => Some(19),
+        "CAP_SYS_ADMIN" => Some(21),
+        "CAP_SYS_RESOURCE" => Some(24),
         "CAP_MKNOD" => Some(27),
         "CAP_AUDIT_WRITE" => Some(29),
         "CAP_SETFCAP" => Some(31),
@@ -37,11 +41,12 @@ fn linux_capability_bit(name: &str) -> Option<u32> {
 
 #[test]
 fn workload_root_capabilities_mask_handles_word_1_and_excludes_privileged_caps() {
-    // Must exclude privileged capabilities across both word 0 and word 1:
-    // CAP_DAC_READ_SEARCH (2), CAP_NET_ADMIN (12), CAP_SYS_MODULE (16),
-    // CAP_SYS_RAWIO (17), CAP_SYS_ADMIN (21), CAP_SYS_BOOT (22),
-    // CAP_SYSLOG (34), CAP_PERFMON (38), CAP_BPF (39).
-    for forbidden in [2_u32, 12, 16, 17, 21, 22, 34, 38, 39] {
+    // Must exclude kernel-level capabilities across both word 0 and word 1:
+    // CAP_SYS_MODULE (16), CAP_SYS_RAWIO (17), CAP_SYS_BOOT (22),
+    // CAP_SYS_TIME (25), CAP_AUDIT_CONTROL (30), CAP_MAC_OVERRIDE (32),
+    // CAP_MAC_ADMIN (33), CAP_SYSLOG (34), CAP_AUDIT_READ (37),
+    // CAP_PERFMON (38), CAP_BPF (39).
+    for forbidden in [16_u32, 17, 22, 25, 30, 32, 33, 34, 37, 38, 39] {
         assert_eq!(
             WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << forbidden),
             0,
@@ -49,12 +54,24 @@ fn workload_root_capabilities_mask_handles_word_1_and_excludes_privileged_caps()
         );
     }
 
-    // Must include least-privilege CRIU capabilities: CAP_SYS_PTRACE (19,
-    // word 0) and CAP_CHECKPOINT_RESTORE (40, word 1 bit 8).
+    // Must include in-VM CRIU capabilities across word 0 and word 1:
+    // CAP_DAC_READ_SEARCH (2), CAP_NET_ADMIN (12), CAP_SYS_PTRACE (19),
+    // CAP_SYS_ADMIN (21), CAP_SYS_RESOURCE (24), and CAP_CHECKPOINT_RESTORE
+    // (40, word 1 bit 8).
     let [low_mask, high_mask] = capability_mask_words(WORKLOAD_ROOT_CAPABILITIES_MASK);
-    assert_ne!(low_mask & (1 << 19), 0);
+    for word0_bit in [2_u32, 12, 19, 21, 24] {
+        assert_ne!(
+            low_mask & (1 << word0_bit),
+            0,
+            "word 0 bit {word0_bit} must be set"
+        );
+        assert_ne!(
+            WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << word0_bit),
+            0,
+            "bit {word0_bit} must be set"
+        );
+    }
     assert_eq!(high_mask, 1 << (40 - 32));
-    assert_ne!(WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << 19), 0);
     assert_ne!(WORKLOAD_ROOT_CAPABILITIES_MASK & (1_u64 << 40), 0);
 
     // Every name in WORKLOAD_ROOT_CAPABILITIES must map 1-to-1 to the mask.

@@ -832,10 +832,12 @@ startup script, as in a hosted Sandbox, so `sudo apt-get install` does what
 the workspace image's documentation says:
 
 - **The workspace container** runs without no-new-privileges, and its
-  capability bounding set is the OCI runtime's default: `AUDIT_WRITE`,
+  capability bounding set is the OCI runtime's default (`AUDIT_WRITE`,
   `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `MKNOD`,
-  `NET_BIND_SERVICE`, `NET_RAW`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`
-  and `SYS_CHROOT`.
+  `NET_BIND_SERVICE`, `NET_RAW`, `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`,
+  `SYS_CHROOT`) plus the in-VM CRIU capabilities (`CHECKPOINT_RESTORE`,
+  `DAC_READ_SEARCH`, `NET_ADMIN`, `SYS_ADMIN`, `SYS_PTRACE`, `SYS_RESOURCE`;
+  #7119). `SYS_MODULE`, `SYS_RAWIO`, and `SYS_BOOT` are never granted.
 - **A session** still starts as the workspace user with no capabilities.
   Only a setuid program from the image, such as `sudo`, raises them. The
   image's root filesystem allows setuid, so the image's `sudo` runs, and

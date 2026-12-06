@@ -383,10 +383,11 @@ accidents away from guest init's own pieces, on these conditions:
 
 1. **Guest init out of reach.** The container's root cannot see guest init's
    `/proc` (separate pid, mount and cgroup namespaces). Its bounding set
-   includes least-privilege in-VM CRIU capabilities (`CAP_SYS_PTRACE` and
-   `CAP_CHECKPOINT_RESTORE`, scoped to the container's own namespaces) and has
-   no `CAP_SYS_MODULE`, `CAP_SYS_RAWIO` or `CAP_SYS_BOOT`, and no
-   `CAP_SYS_ADMIN` outside the delegated subtree. It has no device beyond the
+   includes the in-VM CRIU checkpoint/restore capabilities
+   (`CAP_CHECKPOINT_RESTORE`, `CAP_DAC_READ_SEARCH`, `CAP_NET_ADMIN`,
+   `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, and `CAP_SYS_RESOURCE`, scoped to the
+   container's own namespaces; #7119) and has no `CAP_SYS_MODULE`,
+   `CAP_SYS_RAWIO` or `CAP_SYS_BOOT`. It has no device beyond the
    workspace's own.
 2. **No vsock from the container.** Its seccomp filter refuses `AF_VSOCK`
    sockets (`socket` and `socketpair`, plus 32-bit `socketcall` on `x86_64`)
@@ -512,8 +513,8 @@ three differences in how guest init wires systemd:
   root-owned marker in its private `/run/codewire/` tmpfs before spawning the
   guest daemon so every `runc exec` session receives
   `XDG_RUNTIME_DIR=/run/user/<uid>` and `workload_may_become_root` (matching
-  the container's capability bounding set, without `CAP_SYS_ADMIN`, so both
-  `systemctl --user` and `sudo systemctl` work). Inside the container,
+  the container's capability bounding set, so `systemctl --user`,
+  `sudo systemctl`, and in-VM CRIU work). Inside the container,
   `workspace-init --systemd` places the local credential forwarder, image
   workload, and startup script into `/sys/fs/cgroup/init.scope`, masks
   `codewire-daemon.service`, `docker.service`, and

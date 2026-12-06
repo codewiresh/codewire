@@ -117,27 +117,34 @@ pub struct RuncExecution {
     pub workload_root: PathBuf,
 }
 
-/// The capability bounding set a workload that may become root keeps: the
-/// OCI runtime's default plus least-privilege in-VM CRIU checkpoint/restore
-/// capabilities (`CAP_SYS_PTRACE`, `CAP_CHECKPOINT_RESTORE`). Never includes
-/// `CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
-pub const WORKLOAD_ROOT_CAPABILITIES: [&str; 16] = [
+/// The capability bounding set a VM workload that may become root keeps: the
+/// OCI runtime's default plus the in-VM CRIU checkpoint/restore capabilities
+/// (`CAP_CHECKPOINT_RESTORE`, `CAP_DAC_READ_SEARCH`, `CAP_NET_ADMIN`,
+/// `CAP_SYS_ADMIN`, `CAP_SYS_PTRACE`, `CAP_SYS_RESOURCE`). Only ever applied
+/// inside KVM/VZ guest VMs where the VM and host egress broker form the hard
+/// boundary (never on gVisor or `commodity` Pods). Never includes
+/// `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, or `CAP_SYS_BOOT`.
+pub const WORKLOAD_ROOT_CAPABILITIES: [&str; 20] = [
     "CAP_AUDIT_WRITE",
     "CAP_CHECKPOINT_RESTORE",
     "CAP_CHOWN",
     "CAP_DAC_OVERRIDE",
+    "CAP_DAC_READ_SEARCH",
     "CAP_FOWNER",
     "CAP_FSETID",
     "CAP_KILL",
     "CAP_MKNOD",
+    "CAP_NET_ADMIN",
     "CAP_NET_BIND_SERVICE",
     "CAP_NET_RAW",
     "CAP_SETFCAP",
     "CAP_SETGID",
     "CAP_SETPCAP",
     "CAP_SETUID",
+    "CAP_SYS_ADMIN",
     "CAP_SYS_CHROOT",
     "CAP_SYS_PTRACE",
+    "CAP_SYS_RESOURCE",
 ];
 
 impl ProcessExecution {
@@ -770,10 +777,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
-    /// #5464: a workload that may become root starts with no capabilities
-    /// and no no-new-privileges, so only a setuid exec such as `sudo` raises
-    /// them, and never past the OCI default set; one that may not keeps
-    /// no-new-privileges and an empty bounding set.
+    /// #5464, #7119: a workload that may become root starts with no
+    /// capabilities and no no-new-privileges, so only a setuid exec such as
+    /// `sudo` raises them, and never past `WORKLOAD_ROOT_CAPABILITIES`; one
+    /// that may not keeps no-new-privileges and an empty bounding set.
     #[test]
     fn a_session_may_become_root_only_through_a_setuid_exec_when_allowed() {
         for may_become_root in [true, false] {
@@ -819,7 +826,14 @@ mod tests {
             for held in ["effective", "permitted", "inheritable", "ambient"] {
                 assert_eq!(value["capabilities"][held], serde_json::json!([]), "{held}");
             }
-            for criu_cap in ["CAP_SYS_PTRACE", "CAP_CHECKPOINT_RESTORE"] {
+            for criu_cap in [
+                "CAP_CHECKPOINT_RESTORE",
+                "CAP_DAC_READ_SEARCH",
+                "CAP_NET_ADMIN",
+                "CAP_SYS_ADMIN",
+                "CAP_SYS_PTRACE",
+                "CAP_SYS_RESOURCE",
+            ] {
                 assert!(
                     WORKLOAD_ROOT_CAPABILITIES.contains(&criu_cap),
                     "{criu_cap} must be in WORKLOAD_ROOT_CAPABILITIES"
@@ -832,12 +846,13 @@ mod tests {
                 );
             }
             for forbidden in [
-                "CAP_SYS_ADMIN",
                 "CAP_SYS_MODULE",
                 "CAP_SYS_RAWIO",
                 "CAP_SYS_BOOT",
-                "CAP_DAC_READ_SEARCH",
-                "CAP_NET_ADMIN",
+                "CAP_SYS_TIME",
+                "CAP_SYSLOG",
+                "CAP_PERFMON",
+                "CAP_BPF",
             ] {
                 assert!(
                     !WORKLOAD_ROOT_CAPABILITIES.contains(&forbidden),
