@@ -128,6 +128,16 @@ export function createCodewireClients(
     useBinaryFormat: false,
   });
 
+  // FileService transfers raw file bytes; binary protobuf framing avoids
+  // base64 expansion and JSON serialization on every download/write chunk.
+  const fileTransport = createWebConnectTransport({
+    baseUrl: options.baseUrl,
+    defaultTimeoutMs: options.timeout ?? 30_000,
+    fetch: options.fetch,
+    interceptors: [bearerInterceptor],
+    useBinaryFormat: true,
+  });
+
   // Fetch cannot express Connect client-streaming requests. Keep the public
   // fetch override on every fetch-capable call and use the official Node
   // transport solely for FileService.UploadFile's typed stream.
@@ -136,7 +146,7 @@ export function createCodewireClients(
     httpVersion: "1.1",
     defaultTimeoutMs: options.timeout ?? 30_000,
     interceptors: [bearerInterceptor],
-    useBinaryFormat: false,
+    useBinaryFormat: true,
   });
 
   // ExecService.Run is a bidirectional stream, which requires HTTP/2 on Node.
@@ -195,7 +205,7 @@ export function createCodewireClients(
     sessions: createClient(EnvironmentSessionService, fetchTransport),
     exec: createClient(ExecService, fetchTransport),
     execRun: createClient(ExecService, bidiTransport),
-    files: createClient(FileService, fetchTransport),
+    files: createClient(FileService, fileTransport),
     fileUploads: createClient(FileService, uploadTransport),
     ports: createClient(PortService, fetchTransport),
     presets: createClient(PresetService, fetchTransport),

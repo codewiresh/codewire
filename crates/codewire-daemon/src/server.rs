@@ -735,7 +735,12 @@ where
         let _ = observer_tx.send(true);
     }));
     let observed_shutdown = wait_for_shutdown(shutdown_rx.clone());
-    let router = Server::builder().add_service(configure_grpc_service(implementation));
+    let router = Server::builder()
+        .tcp_nodelay(true)
+        .http2_adaptive_window(Some(true))
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .initial_connection_window_size(Some(8 * 1024 * 1024))
+        .add_service(configure_grpc_service(implementation));
     #[cfg(target_os = "linux")]
     let router = router.add_optional_service(host_control.map(|service|
         codewire_daemon_proto::daemon::v1::host_control_service_server::HostControlServiceServer::new(service)

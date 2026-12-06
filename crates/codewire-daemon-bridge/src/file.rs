@@ -33,6 +33,10 @@ pub use admission::{
     WRITE_FILES_BODY_BUDGET, WRITE_FILES_ORGANIZATION_SHARE, WRITE_FILES_PRINCIPAL_SHARE,
     WriteFilesPrincipal, write_files_admission,
 };
+mod download;
+use download::relay_download;
+#[cfg(test)]
+use download::{DOWNLOAD_CHUNK_BYTES, DOWNLOAD_READ_BYTES};
 mod staged;
 use staged::StagedWrites;
 mod write_many;
@@ -41,13 +45,9 @@ pub use write_many::{
     WRITE_FILES_WORKER_TIMEOUT, written_files_message,
 };
 
-const STREAM_BUFFER: usize = 8;
+const STREAM_BUFFER: usize = 16;
 const DOWNLOAD_RESTARTED: &str =
     "Codewire restarted the server sending this file before it finished; download it again";
-const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
-// One daemon read is one round trip to the sandbox, which may be in another
-// site, so each read carries many public chunks.
-const DOWNLOAD_READ_BYTES: i64 = 1024 * 1024;
 #[cfg(test)]
 const UPLOAD_CHUNK_BYTES: usize = 64 * 1024;
 const UPLOAD_RESTARTED: &str =
@@ -565,17 +565,19 @@ async fn upload_to_daemon<B: FileBackend>(
     .await
     .map_err(|error| backend.daemon_error(error, request_id.as_deref()))?;
     let mut staging = UploadStaging::new(daemon, staging_path);
-    let mut staged = StagedWrites::new(staging.path().to_string(), 0);
+    let mut staged = StagedWrites::pipelined(staging.path().to_string(), 0);
     let mut restart = restart_deadline(&backend);
 
     while let Some(message) = tokio::select! {
         biased;
         _ = response.closed() => {
+            staged.abort().await;
             staging.abort().await;
             return Err(upload_canceled());
         }
         // A whole-file upload cannot resume, so it leaves nothing behind.
         () = &mut restart => {
+            staged.abort().await;
             staging.abort().await;
             return Err(connectrpc::ConnectError::unavailable(UPLOAD_RESTARTED));
         }
@@ -584,6 +586,7 @@ async fn upload_to_daemon<B: FileBackend>(
         let message = match message {
             Ok(message) => message.to_owned_message(),
             Err(error) => {
+                staged.abort().await;
                 staging.abort().await;
                 return Err(error);
             }
@@ -591,6 +594,7 @@ async fn upload_to_daemon<B: FileBackend>(
         let chunk = match message.payload {
             Some(proto::upload_file_request::Payload::Chunk(chunk)) => chunk,
             Some(proto::upload_file_request::Payload::Header(_)) => {
+                staged.abort().await;
                 staging.abort().await;
                 return Err(backend.validation_error(
                     vec![FieldViolation {
@@ -601,6 +605,7 @@ async fn upload_to_daemon<B: FileBackend>(
                 ));
             }
             None => {
+                staged.abort().await;
                 staging.abort().await;
                 return Err(backend.validation_error(
                     vec![FieldViolation {
@@ -612,16 +617,19 @@ async fn upload_to_daemon<B: FileBackend>(
             }
         };
         if response.is_closed() {
+            staged.abort().await;
             staging.abort().await;
             return Err(upload_canceled());
         }
         if let Err(error) = staged.push(&staging.client, &chunk).await {
+            staged.abort().await;
             staging.abort().await;
             return Err(backend.daemon_error(error, request_id.as_deref()));
         }
     }
 
     if let Err(error) = staged.flush(&staging.client).await {
+        staged.abort().await;
         staging.abort().await;
         return Err(backend.daemon_error(error, request_id.as_deref()));
     }
@@ -959,100 +967,6 @@ async fn ensure_upload_parent<B: FileBackend>(
         }
     }
     Ok(())
-}
-
-async fn relay_download<B: FileBackend>(
-    daemon: DaemonClient,
-    path: String,
-    size: i64,
-    info: proto::FileEntry,
-    backend: B,
-    request_id: Option<String>,
-    tx: mpsc::Sender<Result<proto::DownloadFileResponse, connectrpc::ConnectError>>,
-) {
-    if tx
-        .send(Ok(proto::DownloadFileResponse {
-            payload: Some(proto::download_file_response::Payload::Info(Box::new(info))),
-            ..Default::default()
-        }))
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let mut offset = 0_i64;
-    while offset < size {
-        let length = DOWNLOAD_READ_BYTES.min(size - offset);
-        let data = match daemon
-            .read_file(v1::ReadRequest {
-                path: path.clone(),
-                offset,
-                length,
-            })
-            .await
-        {
-            Ok(data) => data,
-            Err(error) => {
-                let _ = tx
-                    .send(Err(backend.daemon_error(error, request_id.as_deref())))
-                    .await;
-                return;
-            }
-        };
-        if data.is_empty() {
-            let _ = tx
-                .send(Err(backend.daemon_error(
-                    DaemonClientError::InvalidFrame("file read ended before the advertised size"),
-                    request_id.as_deref(),
-                )))
-                .await;
-            return;
-        }
-        let Ok(read_len) = i64::try_from(data.len()) else {
-            let _ = tx
-                .send(Err(backend.daemon_error(
-                    DaemonClientError::InvalidFrame("file read length"),
-                    request_id.as_deref(),
-                )))
-                .await;
-            return;
-        };
-        if read_len > length {
-            let _ = tx
-                .send(Err(backend.daemon_error(
-                    DaemonClientError::InvalidFrame("file read length"),
-                    request_id.as_deref(),
-                )))
-                .await;
-            return;
-        }
-        offset = match offset.checked_add(read_len) {
-            Some(offset) => offset,
-            None => {
-                let _ = tx
-                    .send(Err(backend.daemon_error(
-                        DaemonClientError::InvalidFrame("file read offset"),
-                        request_id.as_deref(),
-                    )))
-                    .await;
-                return;
-            }
-        };
-        for chunk in data.chunks(DOWNLOAD_CHUNK_BYTES) {
-            if tx
-                .send(Ok(proto::DownloadFileResponse {
-                    payload: Some(proto::download_file_response::Payload::Chunk(
-                        chunk.to_vec(),
-                    )),
-                    ..Default::default()
-                }))
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    }
 }
 
 struct UploadStaging {

@@ -502,6 +502,9 @@ async fn connect_daemon_endpoint(
         })?
         .connect_timeout(DAEMON_CONNECT_TIMEOUT)
         .tcp_nodelay(true)
+        .http2_adaptive_window(true)
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .initial_connection_window_size(Some(8 * 1024 * 1024))
         .executor(codewire_server_core::span_free::DetachedExecutor);
     let channel = match budget.timeout() {
         Some(timeout) => channel.timeout(timeout),

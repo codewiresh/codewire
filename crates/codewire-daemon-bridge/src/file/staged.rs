@@ -1,10 +1,21 @@
-//! Upload bytes batched into large daemon writes (#4460).
+//! Upload bytes batched into large daemon writes (#4460, #7236).
 //!
 //! Each daemon write is one round trip to the sandbox, which may be in another
 //! site, so an upload buffers its public chunks and writes them a mebibyte at
 //! a time. Only written bytes count: a staging file's size, and every size an
 //! upload reports, is what reached the daemon. A buffered tail that is never
 //! flushed is lost with the request, and a resumed upload sends it again.
+//!
+//! Whole-file staging (`UploadFile`, `WriteFiles`) pipelines up to
+//! [`UPLOAD_MAX_IN_FLIGHT`] non-overlapping writes concurrently because its
+//! private staging file is removed on any error or cancellation. Resumable
+//! part uploads (`UploadFilePart`) keep strictly sequential writes
+//! (`max_in_flight = 1`) so an interrupted part never leaves sparse holes
+//! ahead of its confirmed byte offset.
+
+use std::collections::VecDeque;
+
+use tokio::task::JoinHandle;
 
 use super::upload_mutation;
 use crate::client::{DaemonClient, DaemonClientError, v1};
@@ -12,25 +23,47 @@ use crate::client::{DaemonClient, DaemonClientError, v1};
 /// The most an upload buffers before it writes to the daemon. The daemon and
 /// the bridge's client both accept messages of a few mebibytes.
 pub(super) const UPLOAD_WRITE_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent 1 MiB daemon writes for whole-file staging (4 MiB bound).
+const UPLOAD_MAX_IN_FLIGHT: usize = 4;
 
-/// The bytes of one staging file: written up to `written`, then buffered.
+type WriteTask = JoinHandle<Result<i64, DaemonClientError>>;
+
+/// The bytes of one staging file: confirmed up to `written`, dispatched up to
+/// `next_offset`, then buffered in `buffer`.
 pub(super) struct StagedWrites {
     path: String,
     written: i64,
+    next_offset: i64,
     buffer: Vec<u8>,
+    max_in_flight: usize,
+    in_flight: VecDeque<(i64, WriteTask)>,
 }
 
 impl StagedWrites {
-    /// A staging file that already holds `written` bytes.
+    /// A strictly sequential staging writer for resumable part uploads that
+    /// already hold `written` bytes on disk.
     pub(super) fn new(path: String, written: i64) -> Self {
+        Self::with_concurrency(path, written, 1)
+    }
+
+    /// A pipelined staging writer for whole-file uploads whose private staging
+    /// file is removed on failure or cancellation.
+    pub(super) fn pipelined(path: String, written: i64) -> Self {
+        Self::with_concurrency(path, written, UPLOAD_MAX_IN_FLIGHT)
+    }
+
+    fn with_concurrency(path: String, written: i64, max_in_flight: usize) -> Self {
         Self {
             path,
             written,
+            next_offset: written,
             buffer: Vec::new(),
+            max_in_flight: max_in_flight.max(1),
+            in_flight: VecDeque::with_capacity(max_in_flight.max(1)),
         }
     }
 
-    /// The bytes on disk; buffered bytes are not counted.
+    /// The bytes confirmed on disk; in-flight and buffered bytes are not counted.
     pub(super) fn written(&self) -> i64 {
         self.written
     }
@@ -45,34 +78,83 @@ impl StagedWrites {
         while self.buffer.len() >= UPLOAD_WRITE_BYTES {
             let rest = self.buffer.split_off(UPLOAD_WRITE_BYTES);
             let batch = std::mem::replace(&mut self.buffer, rest);
-            self.write(daemon, batch).await?;
+            self.dispatch(daemon, batch).await?;
         }
         Ok(())
     }
 
-    /// Writes whatever is buffered.
+    /// Writes whatever is buffered and waits for every in-flight batch to finish.
     pub(super) async fn flush(&mut self, daemon: &DaemonClient) -> Result<(), DaemonClientError> {
-        if self.buffer.is_empty() {
-            return Ok(());
+        if !self.buffer.is_empty() {
+            let batch = std::mem::take(&mut self.buffer);
+            self.dispatch(daemon, batch).await?;
         }
-        let batch = std::mem::take(&mut self.buffer);
-        self.write(daemon, batch).await
+        while !self.in_flight.is_empty() {
+            self.await_oldest().await?;
+        }
+        Ok(())
     }
 
-    async fn write(
+    /// Aborts every in-flight daemon write and waits for their tasks to stop so
+    /// subsequent staging removal cannot race a late write.
+    pub(super) async fn abort(&mut self) {
+        self.buffer.clear();
+        while let Some((_, handle)) = self.in_flight.pop_front() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    async fn dispatch(
         &mut self,
         daemon: &DaemonClient,
         data: Vec<u8>,
     ) -> Result<(), DaemonClientError> {
         let expected = i64::try_from(data.len())
             .map_err(|_| DaemonClientError::InvalidFrame("file write length"))?;
-        let written = upload_mutation(daemon.write_file(v1::WriteRequest {
-            path: self.path.clone(),
-            offset: self.written,
-            data,
-        }))
-        .await?;
+        let offset = self.next_offset;
+        let next = offset
+            .checked_add(expected)
+            .ok_or(DaemonClientError::InvalidFrame("file write offset"))?;
+
+        if self.max_in_flight <= 1 {
+            let written = write_batch(daemon.clone(), self.path.clone(), offset, data).await?;
+            if written != expected {
+                return Err(DaemonClientError::InvalidFrame("file write"));
+            }
+            self.next_offset = next;
+            self.written = next;
+            return Ok(());
+        }
+
+        while self.in_flight.len() >= self.max_in_flight {
+            self.await_oldest().await?;
+        }
+        self.next_offset = next;
+        let client = daemon.clone();
+        let path = self.path.clone();
+        let handle = tokio::spawn(write_batch(client, path, offset, data));
+        self.in_flight.push_back((expected, handle));
+        Ok(())
+    }
+
+    async fn await_oldest(&mut self) -> Result<(), DaemonClientError> {
+        let Some((expected, handle)) = self.in_flight.pop_front() else {
+            return Ok(());
+        };
+        let written = match handle.await {
+            Ok(Ok(written)) => written,
+            Ok(Err(error)) => {
+                self.abort().await;
+                return Err(error);
+            }
+            Err(_) => {
+                self.abort().await;
+                return Err(DaemonClientError::RequestClosed);
+            }
+        };
         if written != expected {
+            self.abort().await;
             return Err(DaemonClientError::InvalidFrame("file write"));
         }
         self.written = self
@@ -81,4 +163,21 @@ impl StagedWrites {
             .ok_or(DaemonClientError::InvalidFrame("file write offset"))?;
         Ok(())
     }
+}
+
+impl Drop for StagedWrites {
+    fn drop(&mut self) {
+        while let Some((_, handle)) = self.in_flight.pop_front() {
+            handle.abort();
+        }
+    }
+}
+
+async fn write_batch(
+    daemon: DaemonClient,
+    path: String,
+    offset: i64,
+    data: Vec<u8>,
+) -> Result<i64, DaemonClientError> {
+    upload_mutation(daemon.write_file(v1::WriteRequest { path, offset, data })).await
 }

@@ -468,15 +468,21 @@ async fn fill_staging<B: FileBackend>(
     interrupt: &mut Interrupt<'_>,
 ) -> Result<i64, connectrpc::ConnectError> {
     let daemon_error = |error| backend.daemon_error(error, request_id);
-    let mut writes = StagedWrites::new(staging.path().to_owned(), 0);
+    let mut writes = StagedWrites::pipelined(staging.path().to_owned(), 0);
     for chunk in content.chunks(UPLOAD_WRITE_BYTES) {
-        interrupt.check()?;
-        writes
-            .push(&staging.client, chunk)
-            .await
-            .map_err(daemon_error)?;
+        if let Err(error) = interrupt.check() {
+            writes.abort().await;
+            return Err(error);
+        }
+        if let Err(error) = writes.push(&staging.client, chunk).await {
+            writes.abort().await;
+            return Err(daemon_error(error));
+        }
     }
-    writes.flush(&staging.client).await.map_err(daemon_error)?;
+    if let Err(error) = writes.flush(&staging.client).await {
+        writes.abort().await;
+        return Err(daemon_error(error));
+    }
     interrupt.check()?;
     upload_mutation(staging.client.set_stat(v1::SetStatRequest {
         path: staging.path().to_owned(),

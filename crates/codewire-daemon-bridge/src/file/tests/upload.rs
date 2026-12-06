@@ -47,8 +47,10 @@ async fn an_upload_spanning_write_batches_arrives_whole() {
         restart_deadline: None,
     });
     let destination = harness.workspace_root().join("batched.bin");
-    let data = (0..(3 * staged::UPLOAD_WRITE_BYTES + 17))
-        .map(|index| (index % 251) as u8)
+    // More than UPLOAD_MAX_IN_FLIGHT (4) batches so pipelined backpressure and
+    // ordered confirmation both exercise end-to-end.
+    let data = (0..(6 * staged::UPLOAD_WRITE_BYTES + 17))
+        .map(|index| ((index * 17 + 3) % 251) as u8)
         .collect::<Vec<_>>();
     let mut requests = vec![header(&destination.to_string_lossy())];
     requests.extend(data.chunks(UPLOAD_CHUNK_BYTES).map(chunk));

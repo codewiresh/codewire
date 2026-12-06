@@ -3,7 +3,7 @@ import type { FileClient } from "./transport.js";
 import { CodewireError, mapConnectError } from "./types.js";
 import type { FileEntry, WrittenFile } from "./types.js";
 
-const uploadChunkSize = 32 * 1024;
+const uploadChunkSize = 512 * 1024;
 // The ErrorInfo reason the platform gives a missing file, as distinct from a
 // missing organization or environment.
 const fileNotFoundReason = "FILE_NOT_FOUND";
@@ -153,7 +153,7 @@ export class Files {
       yield {
         payload: {
           case: "chunk" as const,
-          value: src.slice(offset, offset + uploadChunkSize),
+          value: src.subarray(offset, offset + uploadChunkSize),
         },
       };
     }
