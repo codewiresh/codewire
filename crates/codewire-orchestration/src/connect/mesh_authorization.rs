@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use codewire_proto::codewire::internal::v1::{
     MeshAuthorizationContext, MeshAuthorizationCredentialKind, MeshAuthorizationPrincipalKind,
-    MeshAuthorizationService, ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse,
+    MeshAuthorizationService, MeshCarriedAdmission, MeshCarriedCredentialKind,
+    ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse,
 };
 use codewire_proto::codewire::v1::{ApiKeyPermissionList, OrgRole};
 use codewire_server_core::AppError;
@@ -17,6 +18,7 @@ use codewire_server_core::connect::{
     MeshAuthorizationPrincipal, mesh_authorization_principal, rpc_app_error,
 };
 use codewire_server_core::org::user_org_role;
+use codewire_server_core::revocation::{Admitted, AdmittedCredentialRef};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use sqlx::PgPool;
 
@@ -66,8 +68,12 @@ async fn resolve_mesh_authorization(
         return Err(AppError::BadRequest("org_id is required".into()));
     }
 
-    let MeshAuthorizationPrincipal::User { user, credential } =
-        mesh_authorization_principal(ctx).map_err(|_| AppError::Unauthorized)?;
+    let MeshAuthorizationPrincipal::User {
+        user,
+        credential,
+        oauth_bearer_authority,
+        revocation_through,
+    } = mesh_authorization_principal(ctx).map_err(|_| AppError::Unauthorized)?;
     // API keys are exactly-one-organization machine credentials. This check
     // deliberately precedes membership lookup: a key owner who belongs to
     // several organizations must not borrow another membership through the
@@ -82,6 +88,10 @@ async fn resolve_mesh_authorization(
     // Mesh refuses only a new Dial on it (#3586).
     let organization_deleting =
         !codewire_server_core::org::org_admits_streams(pool, org_id).await?;
+    let carried_admission = revocation_through.and_then(|through| {
+        let admitted = Admitted::from_request(user, credential, oauth_bearer_authority.as_ref())?;
+        Some(proto_carried_admission(&admitted, org_id, through))
+    });
     Ok(MeshAuthorizationContext {
         principal_id: user.user_id.clone(),
         principal_kind: MeshAuthorizationPrincipalKind::User.into(),
@@ -90,8 +100,53 @@ async fn resolve_mesh_authorization(
         credential_kind: credential_kind(credential).into(),
         api_key_permissions: key_permissions(credential).into(),
         organization_deleting,
+        carried_admission: carried_admission.into(),
         ..Default::default()
     })
+}
+
+fn proto_carried_admission(
+    admitted: &Admitted,
+    org_id: &str,
+    through: i64,
+) -> MeshCarriedAdmission {
+    let (credential_kind, credential_id, client_id) = match admitted.credential_ref() {
+        AdmittedCredentialRef::Session { session_id } => (
+            MeshCarriedCredentialKind::Session,
+            session_id.to_owned(),
+            String::new(),
+        ),
+        AdmittedCredentialRef::OAuthToken {
+            token_hash,
+            client_id,
+        } => (
+            MeshCarriedCredentialKind::OauthToken,
+            token_hash.to_owned(),
+            client_id.to_owned(),
+        ),
+        AdmittedCredentialRef::ApiKey { key_id } => (
+            MeshCarriedCredentialKind::ApiKey,
+            key_id.to_owned(),
+            String::new(),
+        ),
+        AdmittedCredentialRef::UserToken {
+            token_id,
+            client_id,
+        } => (
+            MeshCarriedCredentialKind::UserToken,
+            token_id.to_owned(),
+            client_id.to_owned(),
+        ),
+    };
+    MeshCarriedAdmission {
+        user_id: admitted.user_id().to_owned(),
+        org_id: org_id.to_owned(),
+        credential_kind: credential_kind.into(),
+        authority_id: credential_id,
+        client_id,
+        through,
+        ..Default::default()
+    }
 }
 
 /// An API key's permissions, for Mesh to check its calls against; none for

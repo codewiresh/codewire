@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use codewire_proto::codewire::internal::v1::{
-    MeshAuthorizationService, MeshCoordinateHello, MeshCoordinateRole,
-    MeshCoordinatorServiceClient, MeshCoordinatorServiceCoordinateRequest,
-    ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse,
+    MeshAuthorizationService, MeshCarriedAdmission, MeshCarriedCredentialKind, MeshCoordinateHello,
+    MeshCoordinateRole, MeshCoordinatorServiceClient, MeshCoordinatorServiceCoordinateRequest,
+    ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse, RevocationLogSync,
     mesh_coordinator_service_coordinate_request, mesh_coordinator_service_coordinate_response,
 };
 use codewire_proto::codewire::v1::{
@@ -99,6 +99,21 @@ impl MeshAuthorizationService for Authorization {
                 (None, Some("Bearer cw_absent")) => (MeshAuthorizationCredentialKind::ApiKey, None),
                 _ => return Err(ConnectError::unauthenticated("unknown")),
             };
+        let carried = MeshCarriedAdmission {
+            user_id: OWNER.to_owned(),
+            org_id: request.view().org_id.to_owned(),
+            credential_kind: match credential_kind {
+                MeshAuthorizationCredentialKind::SessionCookie => {
+                    MeshCarriedCredentialKind::Session.into()
+                }
+                MeshAuthorizationCredentialKind::ApiKey => MeshCarriedCredentialKind::ApiKey.into(),
+                _ => MeshCarriedCredentialKind::OauthToken.into(),
+            },
+            authority_id: "cred-key-perm-test".to_owned(),
+            client_id: String::new(),
+            through: 0,
+            ..Default::default()
+        };
         connectrpc::Response::ok(ResolveMeshAuthorizationResponse {
             context: Some(MeshAuthorizationContext {
                 principal_id: OWNER.to_owned(),
@@ -112,6 +127,7 @@ impl MeshAuthorizationService for Authorization {
                         ..Default::default()
                     })
                     .into(),
+                carried_admission: Some(carried).into(),
                 ..Default::default()
             })
             .into(),
@@ -164,7 +180,17 @@ async fn harness() -> Harness {
         local_authorization: None,
         nats: None,
     };
-    let app = crate::server::router_from_state(AppState::new(config, store));
+    let state = AppState::new(config, store);
+    if let Some(fence) = state.revocations.as_ref() {
+        fence.apply_sync(&RevocationLogSync {
+            oldest_seq: 0,
+            newest_seq: 0,
+            through: 0,
+            retention_gap: false,
+            ..Default::default()
+        });
+    }
+    let app = crate::server::router_from_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {

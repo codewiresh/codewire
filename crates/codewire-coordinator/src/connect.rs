@@ -27,7 +27,7 @@ use crate::node_bindings::{Principal, Refusal};
 use crate::peer::{DbPeerVerifier, PEER_RECHECK_INTERVAL, PeerProof, PeerVerifier, ProofError};
 use crate::session::{
     ClientAccess, ClientRecheck, FencedClient, PeerChecks, Revocations, SessionContext,
-    SessionInput, SessionOutput, SessionPeer, SessionSink, SessionSource,
+    SessionInput, SessionOutput, SessionPeer, SessionRevocations, SessionSink, SessionSource,
     run_peer_session_with_audit,
 };
 use crate::{
@@ -48,6 +48,10 @@ fn production_router(
         state.pool.clone(),
         state.session_secret.clone(),
     ));
+    let revocations = SessionRevocations::new(Revocations {
+        fence: state.revocation.clone(),
+        pool: state.pool.clone(),
+    });
     router_with_authorizer(
         state.clone(),
         Arc::new(ProductionAuthorizer {
@@ -56,6 +60,7 @@ fn production_router(
             verifier: verifier.clone(),
         }),
         PeerChecks { verifier, recheck },
+        revocations,
     )
 }
 
@@ -63,11 +68,8 @@ fn router_with_authorizer(
     state: CoordinatorState,
     authorizer: Arc<dyn CoordinateAuthorizer>,
     checks: PeerChecks,
+    revocations: SessionRevocations,
 ) -> axum::Router {
-    let revocations = Revocations {
-        fence: state.revocation.clone(),
-        pool: state.pool.clone(),
-    };
     let connect = connectrpc::Router::new().add_service(Arc::new(CoordinateService {
         context: SessionContext {
             peers: state.peers,
@@ -725,7 +727,12 @@ mod tests {
     async fn start_hermetic_app_with_state(
         state: CoordinatorState,
     ) -> (std::net::SocketAddr, JoinHandle<()>) {
-        let routes = router_with_authorizer(state, Arc::new(HermeticAuthorizer), hermetic_checks());
+        let routes = router_with_authorizer(
+            state,
+            Arc::new(HermeticAuthorizer),
+            hermetic_checks(),
+            SessionRevocations::disabled_for_test(),
+        );
         let app = codewire_server_core::AppBuilder::new("coordinator-connect-test")
             .with_routes(routes)
             .into_router();
@@ -1827,7 +1834,12 @@ mod tests {
     #[tokio::test]
     async fn coordinator_policy_rejects_grpc_web_and_unrelated_content_types() {
         let (state, _) = lazy_state();
-        let router = router_with_authorizer(state, Arc::new(HermeticAuthorizer), hermetic_checks());
+        let router = router_with_authorizer(
+            state,
+            Arc::new(HermeticAuthorizer),
+            hermetic_checks(),
+            SessionRevocations::disabled_for_test(),
+        );
         for content_type in [
             "application/grpc-web",
             "application/grpc-web+proto",

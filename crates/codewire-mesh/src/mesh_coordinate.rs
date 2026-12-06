@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::environment_members::EnvironmentMember;
 use crate::mesh_authorization::{ForwardedMeshCredential, KeyCheck, forwarded_mesh_credential};
+use crate::revocation_relay::{AdmitCarriedError, DialEnd, MeshRevocationWatch};
 use crate::server::AppState;
 
 pub(crate) mod shared;
@@ -74,7 +75,7 @@ impl MeshCoordinatorService for MeshCoordinateService {
                 ));
             }
         };
-        let peer = authorize(&self.state, &ctx, hello)
+        let (peer, revocation_watch) = authorize(&self.state, &ctx, hello)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
         let derp_map = derp_map_from_base_url(
@@ -91,7 +92,15 @@ impl MeshCoordinatorService for MeshCoordinateService {
         let state = self.state.mesh_coordinate.clone();
         let product = self.state.product.clone();
         tokio::spawn(async move {
-            let last_heard = run_session(requests, responses_tx, state, &peer, derp_map).await;
+            let last_heard = run_session(
+                requests,
+                responses_tx,
+                state,
+                &peer,
+                derp_map,
+                revocation_watch,
+            )
+            .await;
             // An offline node shows when it was last heard from (#2697).
             if let Some(node_name) = &peer.node_name
                 && let Err(error) = product
@@ -413,6 +422,9 @@ struct Peer {
     environment: Option<EnvironmentSession>,
     /// The node this session speaks for; a dial session has none.
     node_name: Option<String>,
+    /// The principal id of a Dial session, held in memory only so network
+    /// member removal can end its live Dial sessions (#3586).
+    dial_principal: Option<String>,
     /// When the session registered, on the monotonic clock: of two sessions
     /// of one node the later registration is the newer, compared on the
     /// NATS server's clock (#3542).
@@ -450,6 +462,8 @@ struct AuthorizedPeer {
     network_id: String,
     /// The registered node this session speaks for; a dial session has none.
     node_name: Option<String>,
+    /// The user principal id for a Dial session; `None` for peer/environment sessions.
+    dial_principal: Option<String>,
     role: MeshCoordinateRole,
     environment: Option<EnvironmentMember>,
 }
@@ -458,7 +472,7 @@ async fn authorize(
     state: &AppState,
     ctx: &RequestContext,
     hello: MeshCoordinateHello,
-) -> Result<AuthorizedPeer, AppError> {
+) -> Result<(AuthorizedPeer, Option<MeshRevocationWatch>), AppError> {
     let org_id = required(&hello.org_id, "org_id")?;
     let network_id = required(&hello.network_id, "network_id")?;
     let role = hello
@@ -478,16 +492,20 @@ async fn authorize(
             .product
             .redeem_environment_enrollment(&org_id, &network_id, code)
             .await?;
-        return Ok(AuthorizedPeer {
-            peer_id: stable_peer_id(&member.network_id, "peer", &member.node_name),
-            network_id: member.network_id.clone(),
-            node_name: Some(member.node_name.clone()),
-            role,
-            environment: Some(member),
-        });
+        return Ok((
+            AuthorizedPeer {
+                peer_id: stable_peer_id(&member.network_id, "peer", &member.node_name),
+                network_id: member.network_id.clone(),
+                node_name: Some(member.node_name.clone()),
+                dial_principal: None,
+                role,
+                environment: Some(member),
+            },
+            None,
+        ));
     }
     let node_enrollment = credential.node_enrollment_code().is_some();
-    let (peer_id, node_name) = match role {
+    let (peer_id, node_name, dial_principal, revocation_watch) = match role {
         MeshCoordinateRole::Peer if !node_enrollment => return Err(AppError::Forbidden),
         MeshCoordinateRole::Peer => {
             let redeemed = state
@@ -497,6 +515,8 @@ async fn authorize(
             (
                 stable_peer_id(&network_id, "peer", &redeemed.node.name),
                 Some(redeemed.node.name),
+                None,
+                None,
             )
         }
         MeshCoordinateRole::Dial if node_enrollment => return Err(AppError::Forbidden),
@@ -516,17 +536,43 @@ async fn authorize(
             {
                 return Err(AppError::Forbidden);
             }
-            (Uuid::new_v4(), None)
+            let watch = if let Some(fence) = state.revocations.as_ref() {
+                let carried = authorization.carried_admission.as_option().ok_or_else(|| {
+                    AppError::ServiceUnavailable("Mesh revocation state is unavailable".into())
+                })?;
+                let watch = fence
+                    .admit_carried(carried)
+                    .await
+                    .map_err(|error| match error {
+                        AdmitCarriedError::Refused => AppError::Unauthorized,
+                        AdmitCarriedError::Unavailable => AppError::ServiceUnavailable(
+                            "Mesh revocation relay is not synced".into(),
+                        ),
+                    })?;
+                Some(watch)
+            } else {
+                None
+            };
+            (
+                Uuid::new_v4(),
+                None,
+                Some(authorization.principal_id),
+                watch,
+            )
         }
         MeshCoordinateRole::Unspecified => unreachable!("validated above"),
     };
-    Ok(AuthorizedPeer {
-        peer_id,
-        network_id,
-        node_name,
-        role,
-        environment: None,
-    })
+    Ok((
+        AuthorizedPeer {
+            peer_id,
+            network_id,
+            node_name,
+            dial_principal,
+            role,
+            environment: None,
+        },
+        revocation_watch,
+    ))
 }
 
 fn required(value: &str, field: &'static str) -> Result<String, AppError> {
@@ -537,6 +583,77 @@ fn required(value: &str, field: &'static str) -> Result<String, AppError> {
     Ok(value.to_owned())
 }
 
+async fn dial_revoked(watch: &mut Option<MeshRevocationWatch>) -> DialEnd {
+    match watch {
+        Some(watch) => watch.ended().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn dial_end_error(peer_id: Uuid, end: DialEnd) -> ConnectError {
+    match end {
+        DialEnd::Revoked(revocation) => {
+            tracing::info!(
+                %peer_id,
+                revocation = revocation.as_str(),
+                "Mesh ended a dial session on revocation"
+            );
+            codewire_server_core::revocation::ended_error(revocation)
+        }
+        DialEnd::RetentionGap => {
+            tracing::warn!(
+                %peer_id,
+                "Mesh ended a dial session after a revocation log retention gap"
+            );
+            ConnectError::unavailable("revocation log out of range; reconnect")
+        }
+    }
+}
+
+/// Applies one inbound client frame. Returns `Some(error)` when the frame
+/// should be answered with a Connect error, or `None` to keep streaming.
+fn handle_inbound_message(
+    state: &MeshCoordinateState,
+    peer: &AuthorizedPeer,
+    session_id: Uuid,
+    message: MeshCoordinatorServiceCoordinateRequest,
+) -> Option<ConnectError> {
+    match message.msg {
+        Some(mesh_coordinator_service_coordinate_request::Msg::Node(node)) => {
+            match proto_node_to_tailnet(*node) {
+                Ok(mut node) => {
+                    node.id = peer.peer_id;
+                    update_node(state, peer.peer_id, session_id, node);
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        }
+        Some(mesh_coordinator_service_coordinate_request::Msg::Subscribe(subscribe)) => {
+            // A user's dial session reaches one node; a member
+            // reaches other members of its own network (#3350).
+            let target = subscribe.target_node.trim();
+            if target.is_empty() {
+                return Some(ConnectError::invalid_argument("target_node is required"));
+            }
+            let target_id = stable_peer_id(&peer.network_id, "peer", target);
+            match add_tunnel(state, peer.peer_id, target_id, peer.role) {
+                Ok(()) => None,
+                Err(SubscribeError::Itself) => Some(ConnectError::invalid_argument(
+                    "a node cannot subscribe to itself",
+                )),
+                Err(SubscribeError::TooMany) => Some(ConnectError::resource_exhausted(
+                    "this node already reaches as many members as it may",
+                )),
+            }
+        }
+        Some(mesh_coordinator_service_coordinate_request::Msg::Ping(_)) => None,
+        Some(mesh_coordinator_service_coordinate_request::Msg::Hello(_)) | None => Some(
+            ConnectError::invalid_argument("hello is allowed only as the first message"),
+        ),
+    }
+}
+
 /// Serves one session until it ends, and returns when it last received a
 /// message.
 async fn run_session(
@@ -545,10 +662,12 @@ async fn run_session(
     state: MeshCoordinateState,
     peer: &AuthorizedPeer,
     derp_map: JsonValue,
+    mut revocation_watch: Option<MeshRevocationWatch>,
 ) -> DateTime<Utc> {
     let mut last_heard = Utc::now();
     let (events_tx, mut events_rx) = mpsc::channel(64);
     let Some((session_id, close)) = register(&state, peer, events_tx) else {
+        // Receiver may already have dropped; ignore send failure on teardown.
         let _ = responses
             .send(Err(ConnectError::permission_denied(
                 "Mesh network was deleted",
@@ -578,74 +697,22 @@ async fn run_session(
             // enrollment says why.
             biased;
             () = close.notified() => break,
+            end = dial_revoked(&mut revocation_watch) => {
+                // Stream may already be closing; ignore send failure on teardown.
+                let _ = responses.send(Err(dial_end_error(peer.peer_id, end))).await;
+                break;
+            }
             message = requests.next() => {
-                let Some(message) = message else {
-                    break;
-                };
-                let Ok(message) = message else {
+                let Some(Ok(message)) = message else {
                     break;
                 };
                 last_heard = Utc::now();
                 heard(&state, peer.peer_id, session_id, last_heard);
-                let message = message.to_owned_message();
-                match message.msg {
-                    Some(mesh_coordinator_service_coordinate_request::Msg::Node(node)) => {
-                        match proto_node_to_tailnet(*node) {
-                            Ok(mut node) => {
-                                node.id = peer.peer_id;
-                                update_node(&state, peer.peer_id, session_id, node);
-                            }
-                            Err(error) => {
-                                if responses.send(Err(error)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Some(mesh_coordinator_service_coordinate_request::Msg::Subscribe(subscribe)) => {
-                        // A user's dial session reaches one node; a member
-                        // reaches other members of its own network (#3350).
-                        let target = subscribe.target_node.trim();
-                        if target.is_empty() {
-                            if responses
-                                .send(Err(ConnectError::invalid_argument(
-                                    "target_node is required",
-                                )))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                        let target_id = stable_peer_id(&peer.network_id, "peer", target);
-                        let refused = match add_tunnel(&state, peer.peer_id, target_id, peer.role) {
-                            Ok(()) => None,
-                            Err(SubscribeError::Itself) => Some(ConnectError::invalid_argument(
-                                "a node cannot subscribe to itself",
-                            )),
-                            Err(SubscribeError::TooMany) => Some(ConnectError::resource_exhausted(
-                                "this node already reaches as many members as it may",
-                            )),
-                        };
-                        if let Some(error) = refused
-                            && responses.send(Err(error)).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Some(mesh_coordinator_service_coordinate_request::Msg::Ping(_)) => {}
-                    Some(mesh_coordinator_service_coordinate_request::Msg::Hello(_)) | None => {
-                        if responses
-                            .send(Err(ConnectError::invalid_argument(
-                                "hello is allowed only as the first message",
-                            )))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
+                if let Some(error) =
+                    handle_inbound_message(&state, peer, session_id, message.to_owned_message())
+                    && responses.send(Err(error)).await.is_err()
+                {
+                    break;
                 }
             }
             event = events_rx.recv() => {
@@ -692,25 +759,47 @@ async fn run_session(
 /// within one [`shared::REFRESH_INTERVAL`] (#3542). A store error ends
 /// nothing: the next pass asks again.
 pub(crate) async fn recheck_store(state: &AppState) {
-    for (peer_id, session_id, network_id, node_name) in state.mesh_coordinate.local_sessions() {
-        match state
+    for session in state.mesh_coordinate.local_sessions() {
+        let registered = match state
             .product
-            .session_still_registered(&network_id, node_name.as_deref())
+            .session_still_registered(&session.network_id, session.node_name.as_deref())
             .await
         {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::info!(%peer_id, "Mesh ended a session the store no longer has");
-                state
-                    .mesh_coordinate
-                    .end_session(peer_id, |peer| peer.session_id == session_id);
-                if let Some(shared) = state.mesh_coordinate.shared.get()
-                    && let Err(error) = shared.delete_peer(&network_id, peer_id).await
+            Ok(true) => match session.dial_principal.as_deref() {
+                Some(principal) => match state
+                    .product
+                    .is_network_member(&session.network_id, principal)
+                    .await
                 {
-                    tracing::warn!(%error, "Mesh could not delete an ended session's record");
-                }
+                    Ok(member) => member,
+                    Err(error) => {
+                        tracing::warn!(%error, "Mesh could not recheck a dial session membership");
+                        continue;
+                    }
+                },
+                None => true,
+            },
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "Mesh could not recheck a session");
+                continue;
             }
-            Err(error) => tracing::warn!(%error, "Mesh could not recheck a session"),
+        };
+        if !registered {
+            tracing::info!(
+                peer_id = %session.peer_id,
+                "Mesh ended a session the store no longer admits"
+            );
+            state.mesh_coordinate.end_session(session.peer_id, |peer| {
+                peer.session_id == session.session_id
+            });
+            if let Some(shared) = state.mesh_coordinate.shared.get()
+                && let Err(error) = shared
+                    .delete_peer(&session.network_id, session.peer_id)
+                    .await
+            {
+                tracing::warn!(%error, "Mesh could not delete an ended session's record");
+            }
         }
     }
 }
@@ -765,6 +854,7 @@ fn register(
                 verified_at: tokio::time::Instant::now(),
             }),
             node_name: peer.node_name.clone(),
+            dial_principal: peer.dial_principal.clone(),
             registered: tokio::time::Instant::now(),
             revision: None,
             shared_at: tokio::time::Instant::now(),
@@ -1275,6 +1365,7 @@ mod tests {
             peer_id: Uuid::new_v4(),
             network_id: "network-test".to_owned(),
             node_name: None,
+            dial_principal: None,
             role: MeshCoordinateRole::Peer,
             environment: None,
         };
@@ -1310,6 +1401,7 @@ mod tests {
             peer_id: Uuid::new_v4(),
             network_id: "network-test".to_owned(),
             node_name: None,
+            dial_principal: None,
             role: MeshCoordinateRole::Peer,
             environment: None,
         };
@@ -1329,6 +1421,7 @@ mod tests {
             peer_id: Uuid::new_v4(),
             network_id: "deleted".to_owned(),
             node_name: None,
+            dial_principal: None,
             role: MeshCoordinateRole::Dial,
             environment: None,
         };
@@ -1338,6 +1431,7 @@ mod tests {
             peer_id: Uuid::new_v4(),
             network_id: "retained".to_owned(),
             node_name: None,
+            dial_principal: None,
             role: MeshCoordinateRole::Dial,
             environment: None,
         };
@@ -1367,6 +1461,7 @@ mod tests {
                 peer_id: dial_id,
                 network_id: network_id.clone(),
                 node_name: None,
+                dial_principal: None,
                 role: MeshCoordinateRole::Dial,
                 environment: None,
             },
@@ -1378,6 +1473,7 @@ mod tests {
                 peer_id: target_id,
                 network_id,
                 node_name: None,
+                dial_principal: None,
                 role: MeshCoordinateRole::Peer,
                 environment: None,
             },
@@ -1418,6 +1514,7 @@ mod tests {
                 peer_id: stable_peer_id(network_id, "peer", name),
                 network_id: network_id.to_owned(),
                 node_name: Some(name.to_owned()),
+                dial_principal: None,
                 role: MeshCoordinateRole::Peer,
                 environment: None,
             }

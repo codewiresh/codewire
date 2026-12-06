@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/internal/v1/mesh_authorization.proto.
  */
 export const file_codewire_internal_v1_mesh_authorization: GenFile = /*@__PURE__*/
-  fileDesc("Ci1jb2Rld2lyZS9pbnRlcm5hbC92MS9tZXNoX2F1dGhvcml6YXRpb24ucHJvdG8SFGNvZGV3aXJlLmludGVybmFsLnYxIjEKH1Jlc29sdmVNZXNoQXV0aG9yaXphdGlvblJlcXVlc3QSDgoGb3JnX2lkGAEgASgJImMKIFJlc29sdmVNZXNoQXV0aG9yaXphdGlvblJlc3BvbnNlEj8KB2NvbnRleHQYASABKAsyLi5jb2Rld2lyZS5pbnRlcm5hbC52MS5NZXNoQXV0aG9yaXphdGlvbkNvbnRleHQi4QIKGE1lc2hBdXRob3JpemF0aW9uQ29udGV4dBIUCgxwcmluY2lwYWxfaWQYASABKAkSTAoOcHJpbmNpcGFsX2tpbmQYAiABKA4yNC5jb2Rld2lyZS5pbnRlcm5hbC52MS5NZXNoQXV0aG9yaXphdGlvblByaW5jaXBhbEtpbmQSDgoGb3JnX2lkGAMgASgJEiIKBHJvbGUYBCABKA4yFC5jb2Rld2lyZS52MS5PcmdSb2xlEk4KD2NyZWRlbnRpYWxfa2luZBgFIAEoDjI1LmNvZGV3aXJlLmludGVybmFsLnYxLk1lc2hBdXRob3JpemF0aW9uQ3JlZGVudGlhbEtpbmQSHQoVb3JnYW5pemF0aW9uX2RlbGV0aW5nGAYgASgIEj4KE2FwaV9rZXlfcGVybWlzc2lvbnMYByABKAsyIS5jb2Rld2lyZS52MS5BcGlLZXlQZXJtaXNzaW9uTGlzdCq0AQoeTWVzaEF1dGhvcml6YXRpb25QcmluY2lwYWxLaW5kEjEKLU1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9VTlNQRUNJRklFRBAAEioKJk1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9VU0VSEAEiBAgCEAIqLU1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9FTlZJUk9OTUVOVCqtAgofTWVzaEF1dGhvcml6YXRpb25DcmVkZW50aWFsS2luZBIyCi5NRVNIX0FVVEhPUklaQVRJT05fQ1JFREVOVElBTF9LSU5EX1VOU1BFQ0lGSUVEEAASNQoxTUVTSF9BVVRIT1JJWkFUSU9OX0NSRURFTlRJQUxfS0lORF9TRVNTSU9OX0NPT0tJRRABEjMKL01FU0hfQVVUSE9SSVpBVElPTl9DUkVERU5USUFMX0tJTkRfT0FVVEhfQkVBUkVSEAISLgoqTUVTSF9BVVRIT1JJWkFUSU9OX0NSRURFTlRJQUxfS0lORF9BUElfS0VZEAMiBAgEEAQqNE1FU0hfQVVUSE9SSVpBVElPTl9DUkVERU5USUFMX0tJTkRfRU5WSVJPTk1FTlRfVE9LRU4yqwEKGE1lc2hBdXRob3JpemF0aW9uU2VydmljZRKOAQoYUmVzb2x2ZU1lc2hBdXRob3JpemF0aW9uEjUuY29kZXdpcmUuaW50ZXJuYWwudjEuUmVzb2x2ZU1lc2hBdXRob3JpemF0aW9uUmVxdWVzdBo2LmNvZGV3aXJlLmludGVybmFsLnYxLlJlc29sdmVNZXNoQXV0aG9yaXphdGlvblJlc3BvbnNlIgOQAgFC8AEKGGNvbS5jb2Rld2lyZS5pbnRlcm5hbC52MUIWTWVzaEF1dGhvcml6YXRpb25Qcm90b1ABWkpnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvaW50ZXJuYWwvdjE7aW50ZXJuYWx2MaICA0NJWKoCFENvZGV3aXJlLkludGVybmFsLlYxygIUQ29kZXdpcmVcSW50ZXJuYWxcVjHiAiBDb2Rld2lyZVxJbnRlcm5hbFxWMVxHUEJNZXRhZGF0YeoCFkNvZGV3aXJlOjpJbnRlcm5hbDo6VjFiBnByb3RvMw", [file_codewire_v1_api_key, file_codewire_v1_organization]);
+  fileDesc("Ci1jb2Rld2lyZS9pbnRlcm5hbC92MS9tZXNoX2F1dGhvcml6YXRpb24ucHJvdG8SFGNvZGV3aXJlLmludGVybmFsLnYxIjEKH1Jlc29sdmVNZXNoQXV0aG9yaXphdGlvblJlcXVlc3QSDgoGb3JnX2lkGAEgASgJImMKIFJlc29sdmVNZXNoQXV0aG9yaXphdGlvblJlc3BvbnNlEj8KB2NvbnRleHQYASABKAsyLi5jb2Rld2lyZS5pbnRlcm5hbC52MS5NZXNoQXV0aG9yaXphdGlvbkNvbnRleHQiqAMKGE1lc2hBdXRob3JpemF0aW9uQ29udGV4dBIUCgxwcmluY2lwYWxfaWQYASABKAkSTAoOcHJpbmNpcGFsX2tpbmQYAiABKA4yNC5jb2Rld2lyZS5pbnRlcm5hbC52MS5NZXNoQXV0aG9yaXphdGlvblByaW5jaXBhbEtpbmQSDgoGb3JnX2lkGAMgASgJEiIKBHJvbGUYBCABKA4yFC5jb2Rld2lyZS52MS5PcmdSb2xlEk4KD2NyZWRlbnRpYWxfa2luZBgFIAEoDjI1LmNvZGV3aXJlLmludGVybmFsLnYxLk1lc2hBdXRob3JpemF0aW9uQ3JlZGVudGlhbEtpbmQSHQoVb3JnYW5pemF0aW9uX2RlbGV0aW5nGAYgASgIEj4KE2FwaV9rZXlfcGVybWlzc2lvbnMYByABKAsyIS5jb2Rld2lyZS52MS5BcGlLZXlQZXJtaXNzaW9uTGlzdBJFChFjYXJyaWVkX2FkbWlzc2lvbhgIIAEoCzIqLmNvZGV3aXJlLmludGVybmFsLnYxLk1lc2hDYXJyaWVkQWRtaXNzaW9uIrsBChRNZXNoQ2FycmllZEFkbWlzc2lvbhIPCgd1c2VyX2lkGAEgASgJEg4KBm9yZ19pZBgCIAEoCRJICg9jcmVkZW50aWFsX2tpbmQYAyABKA4yLy5jb2Rld2lyZS5pbnRlcm5hbC52MS5NZXNoQ2FycmllZENyZWRlbnRpYWxLaW5kEhQKDGF1dGhvcml0eV9pZBgEIAEoCRIRCgljbGllbnRfaWQYBSABKAkSDwoHdGhyb3VnaBgGIAEoAyq0AQoeTWVzaEF1dGhvcml6YXRpb25QcmluY2lwYWxLaW5kEjEKLU1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9VTlNQRUNJRklFRBAAEioKJk1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9VU0VSEAEiBAgCEAIqLU1FU0hfQVVUSE9SSVpBVElPTl9QUklOQ0lQQUxfS0lORF9FTlZJUk9OTUVOVCqtAgofTWVzaEF1dGhvcml6YXRpb25DcmVkZW50aWFsS2luZBIyCi5NRVNIX0FVVEhPUklaQVRJT05fQ1JFREVOVElBTF9LSU5EX1VOU1BFQ0lGSUVEEAASNQoxTUVTSF9BVVRIT1JJWkFUSU9OX0NSRURFTlRJQUxfS0lORF9TRVNTSU9OX0NPT0tJRRABEjMKL01FU0hfQVVUSE9SSVpBVElPTl9DUkVERU5USUFMX0tJTkRfT0FVVEhfQkVBUkVSEAISLgoqTUVTSF9BVVRIT1JJWkFUSU9OX0NSRURFTlRJQUxfS0lORF9BUElfS0VZEAMiBAgEEAQqNE1FU0hfQVVUSE9SSVpBVElPTl9DUkVERU5USUFMX0tJTkRfRU5WSVJPTk1FTlRfVE9LRU4q+AEKGU1lc2hDYXJyaWVkQ3JlZGVudGlhbEtpbmQSLAooTUVTSF9DQVJSSUVEX0NSRURFTlRJQUxfS0lORF9VTlNQRUNJRklFRBAAEigKJE1FU0hfQ0FSUklFRF9DUkVERU5USUFMX0tJTkRfU0VTU0lPThABEiwKKE1FU0hfQ0FSUklFRF9DUkVERU5USUFMX0tJTkRfT0FVVEhfVE9LRU4QAhIoCiRNRVNIX0NBUlJJRURfQ1JFREVOVElBTF9LSU5EX0FQSV9LRVkQAxIrCidNRVNIX0NBUlJJRURfQ1JFREVOVElBTF9LSU5EX1VTRVJfVE9LRU4QBDKrAQoYTWVzaEF1dGhvcml6YXRpb25TZXJ2aWNlEo4BChhSZXNvbHZlTWVzaEF1dGhvcml6YXRpb24SNS5jb2Rld2lyZS5pbnRlcm5hbC52MS5SZXNvbHZlTWVzaEF1dGhvcml6YXRpb25SZXF1ZXN0GjYuY29kZXdpcmUuaW50ZXJuYWwudjEuUmVzb2x2ZU1lc2hBdXRob3JpemF0aW9uUmVzcG9uc2UiA5ACAULwAQoYY29tLmNvZGV3aXJlLmludGVybmFsLnYxQhZNZXNoQXV0aG9yaXphdGlvblByb3RvUAFaSmdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS9pbnRlcm5hbC92MTtpbnRlcm5hbHYxogIDQ0lYqgIUQ29kZXdpcmUuSW50ZXJuYWwuVjHKAhRDb2Rld2lyZVxJbnRlcm5hbFxWMeICIENvZGV3aXJlXEludGVybmFsXFYxXEdQQk1ldGFkYXRh6gIWQ29kZXdpcmU6OkludGVybmFsOjpWMWIGcHJvdG8z", [file_codewire_v1_api_key, file_codewire_v1_organization]);
 
 /**
  * @generated from message codewire.internal.v1.ResolveMeshAuthorizationRequest
@@ -99,6 +99,15 @@ export type MeshAuthorizationContext = Message<"codewire.internal.v1.MeshAuthori
    * @generated from field: codewire.v1.ApiKeyPermissionList api_key_permissions = 7;
    */
   apiKeyPermissions?: ApiKeyPermissionList | undefined;
+
+  /**
+   * Carried credential identity and revocation log position for fencing a
+   * live Mesh Dial session (#3586). Holds ids and hashes only, never a
+   * credential. Held in memory only by Mesh; never persisted or logged.
+   *
+   * @generated from field: codewire.internal.v1.MeshCarriedAdmission carried_admission = 8;
+   */
+  carriedAdmission?: MeshCarriedAdmission | undefined;
 };
 
 /**
@@ -107,6 +116,58 @@ export type MeshAuthorizationContext = Message<"codewire.internal.v1.MeshAuthori
  */
 export const MeshAuthorizationContextSchema: GenMessage<MeshAuthorizationContext> = /*@__PURE__*/
   messageDesc(file_codewire_internal_v1_mesh_authorization, 2);
+
+/**
+ * Carried credential identity and revocation log position for fencing a live
+ * Mesh Dial session (#3586). Holds ids and hashes only, never a credential.
+ *
+ * @generated from message codewire.internal.v1.MeshCarriedAdmission
+ */
+export type MeshCarriedAdmission = Message<"codewire.internal.v1.MeshCarriedAdmission"> & {
+  /**
+   * @generated from field: string user_id = 1;
+   */
+  userId: string;
+
+  /**
+   * @generated from field: string org_id = 2;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: codewire.internal.v1.MeshCarriedCredentialKind credential_kind = 3;
+   */
+  credentialKind: MeshCarriedCredentialKind;
+
+  /**
+   * session_id, oauth token_hash, api_key key_id, or user_token token_id.
+   *
+   * @generated from field: string authority_id = 4;
+   */
+  authorityId: string;
+
+  /**
+   * Set for OAUTH_TOKEN and USER_TOKEN so oauth_grant revocations match.
+   *
+   * @generated from field: string client_id = 5;
+   */
+  clientId: string;
+
+  /**
+   * Revocation log position orchestration's fence had read before admitting
+   * this credential.
+   *
+   * @generated from field: int64 through = 6;
+   */
+  through: bigint;
+};
+
+/**
+ * Describes the message codewire.internal.v1.MeshCarriedAdmission.
+ * Use `create(MeshCarriedAdmissionSchema)` to create a new message.
+ */
+export const MeshCarriedAdmissionSchema: GenMessage<MeshCarriedAdmission> = /*@__PURE__*/
+  messageDesc(file_codewire_internal_v1_mesh_authorization, 3);
 
 /**
  * @generated from enum codewire.internal.v1.MeshAuthorizationPrincipalKind
@@ -162,6 +223,42 @@ export enum MeshAuthorizationCredentialKind {
  */
 export const MeshAuthorizationCredentialKindSchema: GenEnum<MeshAuthorizationCredentialKind> = /*@__PURE__*/
   enumDesc(file_codewire_internal_v1_mesh_authorization, 1);
+
+/**
+ * @generated from enum codewire.internal.v1.MeshCarriedCredentialKind
+ */
+export enum MeshCarriedCredentialKind {
+  /**
+   * @generated from enum value: MESH_CARRIED_CREDENTIAL_KIND_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: MESH_CARRIED_CREDENTIAL_KIND_SESSION = 1;
+   */
+  SESSION = 1,
+
+  /**
+   * @generated from enum value: MESH_CARRIED_CREDENTIAL_KIND_OAUTH_TOKEN = 2;
+   */
+  OAUTH_TOKEN = 2,
+
+  /**
+   * @generated from enum value: MESH_CARRIED_CREDENTIAL_KIND_API_KEY = 3;
+   */
+  API_KEY = 3,
+
+  /**
+   * @generated from enum value: MESH_CARRIED_CREDENTIAL_KIND_USER_TOKEN = 4;
+   */
+  USER_TOKEN = 4,
+}
+
+/**
+ * Describes the enum codewire.internal.v1.MeshCarriedCredentialKind.
+ */
+export const MeshCarriedCredentialKindSchema: GenEnum<MeshCarriedCredentialKind> = /*@__PURE__*/
+  enumDesc(file_codewire_internal_v1_mesh_authorization, 2);
 
 /**
  * MeshAuthorizationService resolves one already-presented caller credential at

@@ -5,6 +5,7 @@
 //! `docs/journeys/account-access.md`, `access-tailnet`).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use codewire_server_core::revocation::{
     Admitted, CarriedAdmission, Fence, Refused, Revocation, StreamSite, Watch, record_revoked,
@@ -14,11 +15,36 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// Count of remote client nodes refused because they carried no admission
+/// (cw-security's condition on #3586).
+static UNFENCED_REMOTE_CLIENT_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
 /// The process's fence and the database its log lives in.
 #[derive(Clone)]
 pub(crate) struct Revocations {
     pub(crate) fence: Fence,
     pub(crate) pool: PgPool,
+}
+
+/// Session-level revocation enforcement. Production builds can only construct
+/// an active [`Revocations`] via [`Self::new`]; disabling fencing for
+/// database-free hermetic NATS tests exists only under `#[cfg(test)]`.
+#[derive(Clone)]
+pub(crate) struct SessionRevocations(Option<Revocations>);
+
+impl SessionRevocations {
+    pub(crate) fn new(revocations: Revocations) -> Self {
+        Self(Some(revocations))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disabled_for_test() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn as_ref(&self) -> Option<&Revocations> {
+        self.0.as_ref()
+    }
 }
 
 /// A client session's admission, fenced on the replica that admitted it.
@@ -31,6 +57,11 @@ impl FencedClient {
     pub(crate) fn new(admitted: Admitted, watch: Watch) -> Self {
         Self { admitted, watch }
     }
+
+    /// Whether this client's session has already been revoked on this replica.
+    pub(super) fn is_revoked(&self) -> bool {
+        self.watch.is_revoked()
+    }
 }
 
 /// Completes when the session's credential is lost; never for a session
@@ -38,6 +69,15 @@ impl FencedClient {
 pub(super) async fn revoked(fenced: &mut Option<FencedClient>) -> Revocation {
     match fenced {
         Some(fenced) => fenced.watch.revoked().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Completes once the process's fence has read the revocation log at least
+/// once so [`Revocations::carry`] can vouch for admitted clients.
+pub(super) async fn wait_ready(revocations: Option<&Revocations>) {
+    match revocations {
+        Some(revocations) => revocations.fence.wait_ready().await,
         None => std::future::pending().await,
     }
 }
@@ -81,18 +121,17 @@ pub(super) struct RemoteClients {
     /// Peers this replica refused or dropped; their later nodes are not
     /// forwarded. Cleared as each peer's session is removed.
     refused: HashSet<Uuid>,
-    /// Peers forwarded without an admission, each logged once, so their
-    /// count shows when every replica sends one and they can be refused
-    /// (cw-security's condition on #3586).
+    /// Peers refused for arriving without an admission, each logged and
+    /// counted once until removed (cw-security's condition on #3586).
     unfenced: HashSet<Uuid>,
 }
 
 impl RemoteClients {
     /// Whether to hand `peer_id`'s node to the environment. A peer is
-    /// admitted once and fenced from then on. A node without an admission
-    /// comes from a replica that predates carrying one, and is forwarded until
-    /// every replica sends it (AUTH-POLICY). A check that couldn't be read
-    /// forwards nothing; the client's next node tries again.
+    /// admitted once and fenced from then on. A remote client node without
+    /// an admission fails closed and is refused and counted (AUTH-POLICY). A
+    /// check that couldn't be read forwards nothing; the client's next node
+    /// tries again.
     pub(super) async fn admit(
         &mut self,
         revocations: &Revocations,
@@ -107,13 +146,14 @@ impl RemoteClients {
         }
         let Some(admission) = admission else {
             if self.unfenced.insert(peer_id) {
-                tracing::info!(
+                let total = UNFENCED_REMOTE_CLIENT_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::warn!(
                     %peer_id,
-                    unfenced_remote_client = true,
-                    "coordinator forwarded a remote client node without an admission"
+                    unfenced_remote_client_refusals = total,
+                    "coordinator refused a remote client node without an admission"
                 );
             }
-            return true;
+            return false;
         };
         match revocations
             .fence

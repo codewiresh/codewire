@@ -8,6 +8,7 @@ mod environment_members;
 pub mod mesh_authorization;
 mod mesh_coordinate;
 mod product;
+mod revocation_relay;
 pub mod server;
 pub mod store;
 

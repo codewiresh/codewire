@@ -79,6 +79,11 @@
       "listener": "internal-connect",
       "port": 8088
     },
+    "codewire.internal.v1.MeshRevocationService": {
+      "binary": "orchestration",
+      "listener": "internal-connect",
+      "port": 8088
+    },
     "codewire.internal.v1.SandboxAuditService": {
       "binary": "orchestration",
       "listener": "internal-connect",

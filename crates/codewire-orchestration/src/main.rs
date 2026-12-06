@@ -1029,7 +1029,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.session_secret.clone(),
         codewire_orchestration::connect::mesh_authorization::MESH_AUTHORIZATION_CALLER,
         codewire_orchestration::connect::mesh_authorization::MESH_AUTHORIZATION_METHOD,
-    );
+    )
+    .with_revocation_fence(api_state.revocation.clone());
 
     // The workspace-binding listener is reachable from every tenant workload,
     // so it serves only WorkspaceBindingService under its own connection,
@@ -1086,6 +1087,17 @@ async fn main() -> anyhow::Result<()> {
         .with_unary_connect_routes_mesh_authorization(
             codewire_orchestration::connect::mesh_authorization::router(pool.clone()),
             mesh_authorization,
+        )
+        // Hosted Mesh's live credential revocation relay (#3586), behind a
+        // service-only credential signed with this hop's own derived key.
+        .with_connect_routes_internal_service(
+            codewire_orchestration::connect::mesh_revocation::router(
+                pool.clone(),
+                api_state.revocation.clone(),
+            ),
+            codewire_orchestration::connect::mesh_revocation::internal_service_layer(
+                &cfg.session_secret,
+            )?,
         )
         // Hosted Mesh's questions about environment members (#3350), behind
         // a service-only credential signed with this hop's own derived key.

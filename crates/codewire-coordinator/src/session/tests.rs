@@ -57,7 +57,7 @@ fn spawn_session_as(
         peers,
         coordination: None,
         derp_map: crate::test_derp_map(),
-        revocations: crate::test_revocations(),
+        revocations: SessionRevocations::disabled_for_test(),
     };
     spawn_on(context, peer_id, sidecar_id, kind, principal)
 }
@@ -170,7 +170,7 @@ fn spawn_peer(
             peers,
             coordination: None,
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         },
         SessionPeer {
             peer_id: env_id,
@@ -392,7 +392,7 @@ async fn an_environment_peer_without_proof_never_registers() {
             peers: peers.clone(),
             coordination: None,
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         },
         SessionPeer {
             peer_id: env_id,
@@ -562,7 +562,7 @@ async fn a_refused_client_recheck_ends_the_session_and_removes_the_client() {
             peers,
             coordination: None,
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         },
         SessionPeer {
             peer_id: client_id,
@@ -1029,7 +1029,7 @@ async fn a_reconnect_to_another_replica_retires_the_session_on_the_first() {
             peers: Arc::new(PeerRegistry::default()),
             coordination: Some(CoordinationPlane::setup(client, 1).await.unwrap()),
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         });
     }
     let env_id = Uuid::new_v4();
@@ -1285,7 +1285,7 @@ async fn a_remote_holders_removal_over_nats_releases_its_address() {
             peers: Arc::new(PeerRegistry::default()),
             coordination: Some(CoordinationPlane::setup(client, 1).await.unwrap()),
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         });
     }
     let env_id = Uuid::new_v4();
@@ -1518,7 +1518,7 @@ async fn client_session_reports_access_on_first_admitted_node_and_skips_derp_pro
             peers: peers.clone(),
             coordination: None,
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         },
         SessionPeer {
             peer_id: probe_id,
@@ -1567,7 +1567,7 @@ async fn client_session_reports_access_on_first_admitted_node_and_skips_derp_pro
             peers,
             coordination: None,
             derp_map: crate::test_derp_map(),
-            revocations: crate::test_revocations(),
+            revocations: SessionRevocations::disabled_for_test(),
         },
         SessionPeer {
             peer_id: client_id,

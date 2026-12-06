@@ -11,10 +11,11 @@ use codewire_proto::codewire::internal::v1::{
     CheckEnvironmentMembersRequest, CheckEnvironmentMembersResponse, EnvironmentMeshMember,
     EnvironmentMeshMemberStatus, EnvironmentMeshService, MeshAuthorizationContext,
     MeshAuthorizationCredentialKind, MeshAuthorizationPrincipalKind, MeshAuthorizationService,
-    MeshCoordinateHello, MeshCoordinateRole, MeshCoordinatorServiceClient,
-    MeshCoordinatorServiceCoordinateRequest, MeshCoordinatorServiceCoordinateResponse,
-    RedeemEnvironmentEnrollmentRequest, RedeemEnvironmentEnrollmentResponse,
-    ResolveMeshAuthorizationRequest, ResolveMeshAuthorizationResponse,
+    MeshCarriedAdmission, MeshCarriedCredentialKind, MeshCoordinateHello, MeshCoordinateRole,
+    MeshCoordinatorServiceClient, MeshCoordinatorServiceCoordinateRequest,
+    MeshCoordinatorServiceCoordinateResponse, RedeemEnvironmentEnrollmentRequest,
+    RedeemEnvironmentEnrollmentResponse, ResolveMeshAuthorizationRequest,
+    ResolveMeshAuthorizationResponse, RevocationLogSync,
     mesh_coordinator_service_coordinate_request, mesh_coordinator_service_coordinate_response,
 };
 use codewire_proto::codewire::v1::{
@@ -188,6 +189,16 @@ impl MeshAuthorizationService for Authorization {
                 })
                 .into(),
                 organization_deleting: self.0.lock().unwrap().organization_deleting,
+                carried_admission: Some(MeshCarriedAdmission {
+                    user_id: principal.to_owned(),
+                    org_id: request.view().org_id.to_owned(),
+                    credential_kind: MeshCarriedCredentialKind::ApiKey.into(),
+                    authority_id: format!("key-{principal}"),
+                    client_id: String::new(),
+                    through: 0,
+                    ..Default::default()
+                })
+                .into(),
                 ..Default::default()
             })
             .into(),
@@ -263,6 +274,15 @@ async fn harness() -> Harness {
         nats: None,
     };
     let state = AppState::new(config, store.clone());
+    if let Some(fence) = state.revocations.as_ref() {
+        fence.apply_sync(&RevocationLogSync {
+            oldest_seq: 0,
+            newest_seq: 0,
+            through: 0,
+            retention_gap: false,
+            ..Default::default()
+        });
+    }
     let app = crate::server::router_from_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

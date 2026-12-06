@@ -140,6 +140,26 @@ enum AdmittedCredential {
     },
 }
 
+/// The non-secret identity of an admitted credential, for carrying across
+/// process boundaries (#3586).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmittedCredentialRef<'a> {
+    Session {
+        session_id: &'a str,
+    },
+    OAuthToken {
+        token_hash: &'a str,
+        client_id: &'a str,
+    },
+    ApiKey {
+        key_id: &'a str,
+    },
+    UserToken {
+        token_id: &'a str,
+        client_id: &'a str,
+    },
+}
+
 impl Admitted {
     /// A stream admitted by a browser session, directly or through a
     /// terminal ticket that names it.
@@ -219,6 +239,30 @@ impl Admitted {
 
     pub fn environment(&self) -> Option<&str> {
         self.environment.as_deref()
+    }
+
+    /// Non-secret identifiers of the admitting credential, never a raw token.
+    pub fn credential_ref(&self) -> AdmittedCredentialRef<'_> {
+        match &self.credential {
+            AdmittedCredential::Session { session_id } => {
+                AdmittedCredentialRef::Session { session_id }
+            }
+            AdmittedCredential::OAuthToken {
+                token_hash,
+                client_id,
+            } => AdmittedCredentialRef::OAuthToken {
+                token_hash,
+                client_id,
+            },
+            AdmittedCredential::ApiKey { key_id } => AdmittedCredentialRef::ApiKey { key_id },
+            AdmittedCredential::UserToken {
+                token_id,
+                client_id,
+            } => AdmittedCredentialRef::UserToken {
+                token_id,
+                client_id,
+            },
+        }
     }
 
     /// Whether `other` names the same user and credential. A request's
@@ -409,13 +453,19 @@ pub struct Fence {
     /// The log position below which the listener has read every row, or -1
     /// before its first read ([`LogCursor::position`]).
     through: Arc<AtomicI64>,
+    /// Bumped after every [`Fence::read_log`] pass with `(generation, through)`
+    /// so waiters learn both when the fence first becomes ready (`through >= 0`)
+    /// and whenever the listener completes a read pass.
+    updates: Arc<watch::Sender<(u64, i64)>>,
 }
 
 impl Default for Fence {
     fn default() -> Self {
+        let (updates, _) = watch::channel((0, -1));
         Self {
             registry: Arc::default(),
             through: Arc::new(AtomicI64::new(-1)),
+            updates: Arc::new(updates),
         }
     }
 }
@@ -442,6 +492,11 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// Whether this watch has already been revoked.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.borrow().is_some()
+    }
+
     /// Completes when the stream's authority is lost, with what was lost.
     pub async fn revoked(&mut self) -> Revocation {
         // The sender lives in the registry entry until this watch drops, so
@@ -575,6 +630,30 @@ impl Fence {
         Self::default()
     }
 
+    /// The log position at and below which this fence's listener has read
+    /// every row, or `None` before its first read completes.
+    pub fn current_through(&self) -> Option<i64> {
+        let through = self.through.load(Ordering::Acquire);
+        (through >= 0).then_some(through)
+    }
+
+    /// Completes once this fence's listener has read the log at least once
+    /// (`through >= 0`), so [`Fence::carry`] can vouch for admitted streams.
+    pub async fn wait_ready(&self) {
+        if self.through.load(Ordering::Acquire) >= 0 {
+            return;
+        }
+        let mut rx = self.updates.subscribe();
+        // `self.updates` lives on `Fence` for `&self`, so the sender never closes.
+        let _ = rx.wait_for(|&(_, through)| through >= 0).await;
+    }
+
+    /// Subscribes to `(generation, through)` updates emitted after each
+    /// [`Fence::read_log`] pass.
+    pub fn subscribe_updates(&self) -> watch::Receiver<(u64, i64)> {
+        self.updates.subscribe()
+    }
+
     /// Admits a stream: takes a snapshot, registers `admitted` with it, then
     /// runs `recheck`, which must be the same check that admitted the stream.
     ///
@@ -691,7 +770,12 @@ impl Fence {
         let entries: Vec<LogEntry> = rows.iter().filter_map(LogRow::entry).collect();
         self.dispatch(&entries);
         cursor.record(rows.iter().map(|row| row.seq), Instant::now());
-        self.through.store(cursor.position(), Ordering::Release);
+        let position = cursor.position();
+        self.through.store(position, Ordering::Release);
+        self.updates.send_modify(|(generation, through)| {
+            *generation = generation.wrapping_add(1);
+            *through = position;
+        });
         Ok(())
     }
 }
@@ -773,13 +857,32 @@ impl LogRow {
 /// read may still appear: each skipped one is read again until it does or
 /// until [`GAP_LIFETIME`].
 #[derive(Debug, Default)]
-pub(crate) struct LogCursor {
+pub struct LogCursor {
     last: Option<i64>,
     gaps: BTreeMap<i64, Instant>,
 }
 
 impl LogCursor {
-    fn record(&mut self, seqs: impl Iterator<Item = i64>, now: Instant) {
+    /// Starts a cursor already synced through `last` (when `Some`).
+    pub fn from_position(last: Option<i64>) -> Self {
+        Self {
+            last,
+            gaps: BTreeMap::new(),
+        }
+    }
+
+    /// Highest sequence number observed so far, or `0` before any row.
+    pub fn last_seq(&self) -> i64 {
+        self.last.unwrap_or(0)
+    }
+
+    /// Skipped sequence numbers still being polled for late-committing rows.
+    pub fn gap_seqs(&self) -> Vec<i64> {
+        self.gaps.keys().copied().collect()
+    }
+
+    /// Records newly read sequence numbers and updates the gap set.
+    pub fn record(&mut self, seqs: impl Iterator<Item = i64>, now: Instant) {
         let mut seqs: Vec<i64> = seqs.collect();
         seqs.sort_unstable();
         for seq in &seqs {
@@ -791,7 +894,9 @@ impl LogCursor {
                 continue;
             }
             if let Some(from) = expected {
-                for skipped in from..seq {
+                let cap = i64::try_from(MAX_GAPS).unwrap_or(i64::MAX);
+                let clamped_from = from.max(seq.saturating_sub(cap));
+                for skipped in clamped_from..seq {
                     self.gaps.insert(skipped, now);
                 }
             }
@@ -808,7 +913,7 @@ impl LogCursor {
     /// The highest position at and below which every row has been read: just
     /// below the oldest skipped number still awaited, else the newest read,
     /// else 0 when the log has held nothing.
-    fn position(&self) -> i64 {
+    pub fn position(&self) -> i64 {
         match self.gaps.first_key_value() {
             Some((&gap, _)) => gap.saturating_sub(1),
             None => self.last.unwrap_or(0),

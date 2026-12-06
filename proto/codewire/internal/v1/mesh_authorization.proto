@@ -62,4 +62,31 @@ message MeshAuthorizationContext {
   // absent field as no permissions, so the key may call only the methods
   // every key may, never all.
   codewire.v1.ApiKeyPermissionList api_key_permissions = 7;
+  // Carried credential identity and revocation log position for fencing a
+  // live Mesh Dial session (#3586). Holds ids and hashes only, never a
+  // credential. Held in memory only by Mesh; never persisted or logged.
+  MeshCarriedAdmission carried_admission = 8;
+}
+
+enum MeshCarriedCredentialKind {
+  MESH_CARRIED_CREDENTIAL_KIND_UNSPECIFIED = 0;
+  MESH_CARRIED_CREDENTIAL_KIND_SESSION = 1;
+  MESH_CARRIED_CREDENTIAL_KIND_OAUTH_TOKEN = 2;
+  MESH_CARRIED_CREDENTIAL_KIND_API_KEY = 3;
+  MESH_CARRIED_CREDENTIAL_KIND_USER_TOKEN = 4;
+}
+
+// Carried credential identity and revocation log position for fencing a live
+// Mesh Dial session (#3586). Holds ids and hashes only, never a credential.
+message MeshCarriedAdmission {
+  string user_id = 1;
+  string org_id = 2;
+  MeshCarriedCredentialKind credential_kind = 3;
+  // session_id, oauth token_hash, api_key key_id, or user_token token_id.
+  string authority_id = 4;
+  // Set for OAUTH_TOKEN and USER_TOKEN so oauth_grant revocations match.
+  string client_id = 5;
+  // Revocation log position orchestration's fence had read before admitting
+  // this credential.
+  int64 through = 6;
 }

@@ -29,6 +29,7 @@ pub mod host_agent;
 pub mod hosts;
 pub mod live;
 pub mod mesh_authorization;
+pub mod mesh_revocation;
 pub mod network_policies;
 pub mod organizations;
 pub mod ports;

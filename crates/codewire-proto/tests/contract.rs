@@ -58,8 +58,9 @@ use codewire_proto::codewire::internal::v1::{
     BindWorkspaceResponse, COORDINATOR_SERVICE_SERVICE_NAME, CoordinateNode,
     ENVIRONMENT_MESH_SERVICE_SERVICE_NAME, GitIdentity, IssueMeshEnrollmentResponse,
     MESH_AUTHORIZATION_SERVICE_SERVICE_NAME, MESH_COORDINATOR_SERVICE_SERVICE_NAME,
-    MeshAuthorizationContext, MeshAuthorizationCredentialKind, MeshAuthorizationPrincipalKind,
-    MeshCoordinateHello, MeshCoordinateRole, MeshCoordinatorServiceCoordinateRequest,
+    MESH_REVOCATION_SERVICE_SERVICE_NAME, MeshAuthorizationContext,
+    MeshAuthorizationCredentialKind, MeshAuthorizationPrincipalKind, MeshCoordinateHello,
+    MeshCoordinateRole, MeshCoordinatorServiceCoordinateRequest,
     RedeemEnvironmentEnrollmentRequest, ResolveMeshAuthorizationResponse,
     WORKSPACE_BINDING_SERVICE_SERVICE_NAME, WorkspaceDefaults,
 };
@@ -108,6 +109,10 @@ fn mesh_contracts_are_owned_by_the_audience_packages() {
         (
             MESH_AUTHORIZATION_SERVICE_SERVICE_NAME,
             "codewire.internal.v1.MeshAuthorizationService",
+        ),
+        (
+            MESH_REVOCATION_SERVICE_SERVICE_NAME,
+            "codewire.internal.v1.MeshRevocationService",
         ),
         (
             COORDINATOR_SERVICE_SERVICE_NAME,

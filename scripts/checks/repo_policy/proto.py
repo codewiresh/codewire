@@ -232,6 +232,9 @@ def proto_package_boundary_failures(
         # A new Mesh Dial into an organization being deleted is refused
         # (#3586, docs/dev/AUTH-POLICY.md).
         "organization_deleting",
+        # Carried admission ids, hashes and log position for live Mesh Dial
+        # revocation (#3586, docs/dev/AUTH-POLICY.md).
+        "carried_admission",
     }
     if auth_context_fields != expected_auth_context_fields:
         failures.append(

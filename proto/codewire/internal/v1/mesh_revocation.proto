@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package codewire.internal.v1;
+
+// MeshRevocationService relays `credential_revocations` rows from orchestration
+// to hosted Mesh so live Mesh Dial sessions end when their user, credential,
+// organization membership, or organization loses authority (#3586).
+//
+// Served only on orchestration's cluster-internal TLS listener (8088), behind
+// a service-only HMAC credential scoped to caller "codewire-mesh" and the
+// exact method, signed with a key derived for this service only.
+service MeshRevocationService {
+  // Streams credential revocation rows after `after_seq`, followed by live
+  // rows as orchestration's fence reads them. Each catch-up or poll pass ends
+  // with a `RevocationLogSync` naming the retained extent and cursor position
+  // so Mesh can detect retention gaps and vouch for carried admissions.
+  rpc WatchCredentialRevocations(WatchCredentialRevocationsRequest) returns (stream WatchCredentialRevocationsResponse);
+}
+
+message WatchCredentialRevocationsRequest {
+  // Mesh's last applied sequence position (0 on initial start).
+  int64 after_seq = 1;
+}
+
+enum CredentialRevocationKind {
+  CREDENTIAL_REVOCATION_KIND_UNSPECIFIED = 0;
+  CREDENTIAL_REVOCATION_KIND_USER = 1;
+  CREDENTIAL_REVOCATION_KIND_SESSION = 2;
+  CREDENTIAL_REVOCATION_KIND_OAUTH_TOKEN = 3;
+  CREDENTIAL_REVOCATION_KIND_OAUTH_GRANT = 4;
+  CREDENTIAL_REVOCATION_KIND_API_KEY = 5;
+  CREDENTIAL_REVOCATION_KIND_USER_TOKEN = 6;
+  CREDENTIAL_REVOCATION_KIND_MEMBERSHIP = 7;
+  CREDENTIAL_REVOCATION_KIND_ORGANIZATION = 8;
+}
+
+// One row from `credential_revocations`. Holds ids and hashes only, never a
+// credential. Held in memory only by Mesh; never persisted or logged.
+message CredentialRevocationRow {
+  int64 seq = 1;
+  CredentialRevocationKind kind = 2;
+  // Non-secret identifier or hash from credential_revocations.credential_id.
+  string authority_id = 3;
+  string user_id = 4;
+  string org_id = 5;
+}
+
+message RevocationLogSync {
+  // Oldest seq currently retained in `credential_revocations`, or 0 if empty.
+  int64 oldest_seq = 1;
+  // Newest seq currently in `credential_revocations`, or 0 if empty.
+  int64 newest_seq = 2;
+  // Highest seq at and below which every row has been delivered on this stream.
+  int64 through = 3;
+  // True when `after_seq` fell behind `oldest_seq - 1`: rows were pruned
+  // before Mesh could read them, so Mesh ends every live Dial session.
+  bool retention_gap = 4;
+}
+
+message WatchCredentialRevocationsResponse {
+  oneof event {
+    RevocationLogSync sync = 1;
+    CredentialRevocationRow row = 2;
+  }
+}

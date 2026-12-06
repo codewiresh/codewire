@@ -622,12 +622,32 @@ environment, and whether it is refused:
 
 A stream already open into the organization ends when its deletion starts,
 through the `organization` kind above. A tailnet client session also ends at
-the coordinator's next re-check, within 60 seconds, as before. **Not yet:** a
-Mesh Dial session already open, which ends with the Mesh relay step
-(`private-docs: designs/stream-revocation.md`, "Mesh sessions"); and a
-request already being proxied to a public port, such as a WebSocket opened
-through a public preview, which has no caller to end and runs until the
-deletion stops its environment.
+the coordinator's next re-check, within 60 seconds, as before. A hosted Mesh
+Dial session already open also ends through orchestration's revocation relay
+(`MeshRevocationService`):
+- **Admission:** `ResolveMeshAuthorization` returns a `MeshCarriedAdmission`
+  holding only ids, hashes and the revocation log position orchestration had
+  read through while the credential and organization membership were still
+  admitted (never the credential). Mesh holds it and the relayed revocation
+  rows in memory only and logs only kinds and positions, never ids or hashes.
+- **Relay and outages:** hosted Mesh opens a TLS-verified, HMAC-authenticated
+  `WatchCredentialRevocations` stream to orchestration's internal listener,
+  resuming from its last applied position. A matching row ends the Dial
+  session (`permission_denied` "access revoked", or `failed_precondition`
+  "organization is being deleted" for the `organization` kind) and removes the
+  peer from its tunnel partners. A carried position beyond the log's head or
+  older than retention is refused. While the relay is disconnected, live Dial
+  sessions stay open so an orchestration rollout or failover does not cut
+  every user's path; if Mesh's last applied position falls behind the log's
+  retention window when the relay reconnects, Mesh ends every live Dial
+  session so each must dial and authenticate again (`unavailable`). The
+  `codewire_mesh_revocation_relay_connected` gauge reports relay state (`1`
+  when synced, `0` otherwise). Removing a user from a Mesh network also ends
+  their Dial sessions on the network. Local standalone Mesh (admitted by the
+  owner's local key hash) has no revocation relay.
+- **Not yet:** a request already being proxied to a public port, such as a
+  WebSocket opened through a public preview, which has no caller to end and
+  runs until the deletion stops its environment.
 
 A member's per-environment grants (`cw share grant`) end with their
 membership. Leaving, being removed and deleting the account each delete the
@@ -746,8 +766,10 @@ connection, and it ends in the same four cases (#3586):
   holds a row for its keys after that position. It also refuses a position
   beyond the log's head or older than the log's oldest retained row, and it
   keeps fencing the peer for as long as it serves it. The data can only take
-  access away, never grant or widen it. Once every replica sends it, a remote
-  client node without it is refused. Who may publish those subjects is
+  access away, never grant or widen it. A remote client node without an
+  admission is refused and counted, and the origin replica holds a client's
+  node back until its fence has read the log and can carry an admission
+  (environment peers excepted). Who may publish those subjects is
   limited by the NATS accounts (infra#2620).
 - **Addresses** (#5561): a client chooses its own tailnet address, and the
   coordinator checks it. A client node must carry exactly one address, an

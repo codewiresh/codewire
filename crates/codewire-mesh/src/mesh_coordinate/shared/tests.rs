@@ -97,6 +97,7 @@ async fn without_nats_at_startup_mesh_serves_its_own_sessions_and_stays_ready() 
         peer_id: crate::mesh_coordinate::stable_peer_id("network-test", "peer", "one"),
         network_id: "network-test".to_owned(),
         node_name: Some("one".to_owned()),
+        dial_principal: None,
         role: MeshCoordinateRole::Peer,
         environment: None,
     };
@@ -268,6 +269,7 @@ mod nats_tests {
             peer_id: stable_peer_id(network_id, "peer", name),
             network_id: network_id.to_owned(),
             node_name: Some(name.to_owned()),
+            dial_principal: None,
             role: MeshCoordinateRole::Peer,
             environment: None,
         }

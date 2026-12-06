@@ -301,6 +301,21 @@ impl AppBuilder {
         self
     }
 
+    /// Mounts a streaming-capable, cluster-local generated service reachable
+    /// only with a scoped service-only HMAC credential (no 60-second unary
+    /// deadline). Never expose on a public listener.
+    pub fn with_connect_routes_internal_service(
+        mut self,
+        connect: connectrpc::Router,
+        layer: crate::connect::InternalServiceLayer,
+    ) -> Self {
+        self.connect_routes
+            .push(crate::connect::connect_router_with_internal_service(
+                connect, layer,
+            ));
+        self
+    }
+
     /// Mounts the never-routed Connect conformance probe
     /// (`codewire.testing.v1.PingService`, doc 03 D8) when
     /// `CONNECT_TESTING_SURFACE=1`; a no-op otherwise, leaving the router

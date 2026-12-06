@@ -33,7 +33,7 @@ mod addresses;
 mod fenced;
 use addresses::{AddressHolders, AddressRefusal};
 use fenced::RemoteClients;
-pub(crate) use fenced::{ClientNodeMessage, FencedClient, Revocations};
+pub(crate) use fenced::{ClientNodeMessage, FencedClient, Revocations, SessionRevocations};
 
 /// A decoded message entering the shared peer session.
 pub(crate) enum SessionInput {
@@ -114,7 +114,9 @@ pub(crate) struct SessionContext {
     /// The optional cross-replica NATS/KV plane.
     pub(crate) coordination: Option<Arc<CoordinationPlane>>,
     pub(crate) derp_map: DerpMap,
-    pub(crate) revocations: Revocations,
+    /// Enforces carried-admission fencing on remote client nodes (always active
+    /// in production; only hermetic `#[cfg(test)]` suites may disable it).
+    pub(crate) revocations: SessionRevocations,
 }
 
 /// The checks behind environment-peer sessions and the cadence of their
@@ -263,9 +265,13 @@ struct PeerSession {
     generation: i64,
     recheck_every: Duration,
     client_access: Option<Box<dyn ClientAccess>>,
-    revocations: Revocations,
+    revocations: SessionRevocations,
     /// A client's admission, fenced here.
     fenced: Option<FencedClient>,
+    /// A client node held back from cross-replica NATS publish until this
+    /// replica's revocation fence has read the log and can carry an admission
+    /// (#3586).
+    pending_remote_client_node: Option<Node>,
     /// An environment session's clients from other replicas, fenced here.
     remote_clients: RemoteClients,
     /// A client's address, pinned by its first node.
@@ -402,6 +408,7 @@ impl PeerSession {
             client_access,
             revocations,
             fenced,
+            pending_remote_client_node: None,
             remote_clients: RemoteClients::default(),
             address: None,
             address_holders: AddressHolders::default(),
@@ -444,6 +451,12 @@ impl PeerSession {
                 _ = binding_refresh.tick() => self.refresh_binding().await,
                 revocation = fenced::revoked(&mut self.fenced) => {
                     ControlFlow::Break(Some(PeerEnd::CredentialRevoked(revocation)))
+                }
+                () = fenced::wait_ready(self.revocations.as_ref()),
+                    if self.pending_remote_client_node.is_some() =>
+                {
+                    self.flush_pending_remote_client_node().await;
+                    ControlFlow::Continue(())
                 }
                 peer_id = self.remote_clients.next_revoked() => {
                     self.forward(sink, Some(PeerEvent::Remove(peer_id)), "fence").await
@@ -509,12 +522,14 @@ impl PeerSession {
         let event = match event {
             Some(RemoteEvent::Client(message)) => {
                 let ClientNodeMessage { node, admission } = *message;
-                let forward = self
-                    .remote_clients
-                    .admit(&self.revocations, node.id, admission.as_ref())
-                    .await;
-                if !forward {
-                    return ControlFlow::Continue(());
+                if let Some(revocations) = self.revocations.as_ref() {
+                    let forward = self
+                        .remote_clients
+                        .admit(revocations, node.id, admission.as_ref())
+                        .await;
+                    if !forward {
+                        return ControlFlow::Continue(());
+                    }
                 }
                 Some(PeerEvent::Update(vec![node]))
             }
@@ -670,17 +685,76 @@ impl PeerSession {
                 }
                 self.claim_node_key(&node).await?;
                 self.node_key.observe(node.key).await;
-                let admission = self.revocations.carry(self.fenced.as_ref());
-                handle_node_update(
-                    &self.peers,
-                    self.owner,
-                    self.coordination.as_deref(),
-                    &self.last_sidecar_node,
-                    &self.peer,
-                    self.generation,
-                    ClientNodeMessage { node, admission },
-                )
-                .await;
+                if matches!(self.peer.kind, PeerKind::Client)
+                    && let Some(fenced) = self.fenced.as_ref()
+                {
+                    if fenced.is_revoked() {
+                        return ControlFlow::Continue(());
+                    }
+                    if let Some(revocations) = self.revocations.as_ref() {
+                        match revocations.carry(Some(fenced)) {
+                            Some(admission) => {
+                                self.pending_remote_client_node = None;
+                                handle_node_update(
+                                    &self.peers,
+                                    self.owner,
+                                    self.coordination.as_deref(),
+                                    &self.last_sidecar_node,
+                                    &self.peer,
+                                    self.generation,
+                                    ClientNodeMessage {
+                                        node,
+                                        admission: Some(admission),
+                                    },
+                                )
+                                .await;
+                            }
+                            None => {
+                                if fenced.is_revoked() {
+                                    return ControlFlow::Continue(());
+                                }
+                                // The fence listener has not finished its first log read yet:
+                                // update local peers (fenced directly by `self.fenced`), but
+                                // hold back the NATS publish until `wait_ready` lets us carry
+                                // an admission so serving replicas never receive an unfenced
+                                // remote client node (#3586).
+                                let mut held = node;
+                                held.id = self.peer.peer_id;
+                                self.peers
+                                    .update_node(self.peer.peer_id, self.owner, held.clone());
+                                self.pending_remote_client_node = Some(held);
+                            }
+                        }
+                    } else {
+                        handle_node_update(
+                            &self.peers,
+                            self.owner,
+                            self.coordination.as_deref(),
+                            &self.last_sidecar_node,
+                            &self.peer,
+                            self.generation,
+                            ClientNodeMessage {
+                                node,
+                                admission: None,
+                            },
+                        )
+                        .await;
+                    }
+                } else {
+                    handle_node_update(
+                        &self.peers,
+                        self.owner,
+                        self.coordination.as_deref(),
+                        &self.last_sidecar_node,
+                        &self.peer,
+                        self.generation,
+                        ClientNodeMessage {
+                            node,
+                            admission: None,
+                        },
+                    )
+                    .await;
+                }
                 if let Some((reporter, mut opened)) = self.pending_audit.take() {
                     opened.opened_at = chrono::Utc::now();
                     self.audit_guard = Some(crate::access_audit::track_session(reporter, opened));
@@ -692,6 +766,40 @@ impl PeerSession {
             None => return ControlFlow::Break(None),
         }
         ControlFlow::Continue(())
+    }
+
+    /// Publishes a client node that arrived before this replica's fence had
+    /// completed its initial log read, now that [`fenced::wait_ready`] woke.
+    async fn flush_pending_remote_client_node(&mut self) {
+        let Some(node) = self.pending_remote_client_node.take() else {
+            return;
+        };
+        let (Some(revocations), Some(fenced)) = (self.revocations.as_ref(), self.fenced.as_ref())
+        else {
+            return;
+        };
+        if fenced.is_revoked() {
+            return;
+        }
+        let Some(admission) = revocations.carry(Some(fenced)) else {
+            return;
+        };
+        let (Some(env_id), Some(coordination)) = (self.peer.sidecar_id, self.coordination.as_ref())
+        else {
+            return;
+        };
+        let message = ClientNodeMessage {
+            node,
+            admission: Some(admission),
+        };
+        if let Err(err) = coordination.publish_client_node(env_id, &message).await {
+            tracing::warn!(
+                error = ?err,
+                %env_id,
+                peer_id = %self.peer.peer_id,
+                "coordinator held client node publish failed"
+            );
+        }
     }
 
     /// Verifies an in-band proof; a client never proves, so it is ignored.
@@ -754,12 +862,10 @@ impl PeerSession {
             // Tell the peer why before its stream closes; it may already be gone.
             let _ = sink.send(reason).await;
         }
-        if let (Some(PeerEnd::CredentialRevoked(revocation)), Some(fenced)) =
-            (ended, self.fenced.as_ref())
+        if let (Some(PeerEnd::CredentialRevoked(revocation)), Some(fenced), Some(revocations)) =
+            (ended, self.fenced.as_ref(), self.revocations.as_ref())
         {
-            self.revocations
-                .record(fenced, revocation, self.env_id)
-                .await;
+            revocations.record(fenced, revocation, self.env_id).await;
         }
         self.peers.deregister(peer_id, self.owner);
         self.node_key.close().await;

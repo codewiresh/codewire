@@ -100,6 +100,15 @@ async fn watch_once(state: &MeshCoordinateState, shared: &Shared) -> Result<(), 
     Err(CoordinationError::WatchEnded)
 }
 
+/// Snapshot of one local session, for periodic store recheck.
+pub(in crate::mesh_coordinate) struct LocalSessionRef {
+    pub(in crate::mesh_coordinate) peer_id: Uuid,
+    pub(in crate::mesh_coordinate) session_id: Uuid,
+    pub(in crate::mesh_coordinate) network_id: String,
+    pub(in crate::mesh_coordinate) node_name: Option<String>,
+    pub(in crate::mesh_coordinate) dial_principal: Option<String>,
+}
+
 impl MeshCoordinateState {
     /// Ends this replica's session of a node whose newer session another
     /// replica holds. Its partners hear nothing: the newer session's record
@@ -314,22 +323,18 @@ impl MeshCoordinateState {
         }
     }
 
-    /// This replica's sessions, for the store recheck: peer, session,
-    /// network and node name (none for a dial session).
-    pub(in crate::mesh_coordinate) fn local_sessions(
-        &self,
-    ) -> Vec<(Uuid, Uuid, String, Option<String>)> {
+    /// This replica's sessions, for the store recheck.
+    pub(in crate::mesh_coordinate) fn local_sessions(&self) -> Vec<LocalSessionRef> {
         let registry = self.registry();
         registry
             .peers
             .iter()
-            .map(|(peer_id, peer)| {
-                (
-                    *peer_id,
-                    peer.session_id,
-                    peer.network_id.clone(),
-                    peer.node_name.clone(),
-                )
+            .map(|(peer_id, peer)| LocalSessionRef {
+                peer_id: *peer_id,
+                session_id: peer.session_id,
+                network_id: peer.network_id.clone(),
+                node_name: peer.node_name.clone(),
+                dial_principal: peer.dial_principal.clone(),
             })
             .collect()
     }

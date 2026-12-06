@@ -608,3 +608,33 @@ Issue: #5863. The rule: [`docs/dev/AUTH-POLICY.md`](../dev/AUTH-POLICY.md),
   `db_an_api_key_cannot_create_an_organization_and_a_sign_in_can` covers
   both halves against the database.
 
+## `access-mesh-dial`: live Mesh Dial sessions end on revocation
+
+Issue: #3586. The rule: [`docs/dev/AUTH-POLICY.md`](../dev/AUTH-POLICY.md),
+"Account access revocation". Not yet observed.
+
+- **Entry points:** `MeshCoordinatorService.Coordinate` in the `Dial` role on
+  hosted Mesh, authenticated by an OAuth token or API key.
+- **States to exercise:**
+  - two members each holding an open Mesh Dial session into a hosted Mesh
+    network;
+  - revoking member A's credential (API key disabled/deleted, OAuth token
+    revoked, user disabled), removing member A from the organization, or
+    starting organization deletion;
+  - member B's Dial session into the same network (survives member A's
+    revocation; ends on organization deletion);
+  - removing a member from the Mesh network (ends their Dial session);
+  - a relay outage while Dial sessions are live (sessions stay open until the
+    relay reconnects; a retention gap ends all live Dial sessions with
+    `unavailable` so each dials again).
+- **Proof:**
+  - member A's Dial stream ends within 30 seconds (`permission_denied`
+    "access revoked", or `failed_precondition` "organization is being
+    deleted" on organization deletion) and their peer is removed from tunnel
+    partners;
+  - member B's Dial stream stays open on member A's revocation;
+  - `/metrics` exposes `codewire_mesh_revocation_relay_connected` (`1` while
+    synced, `0` while disconnected).
+- **Observed:** not yet observed on Dev.
+
+

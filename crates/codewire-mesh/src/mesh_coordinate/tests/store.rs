@@ -76,6 +76,7 @@ async fn the_store_recheck_ends_sessions_the_store_no_longer_has() {
         peer_id: stable_peer_id("network-test", "peer", "gone"),
         network_id: "network-test".to_owned(),
         node_name: Some("gone".to_owned()),
+        dial_principal: None,
         role: MeshCoordinateRole::Peer,
         environment: None,
     };
@@ -83,6 +84,7 @@ async fn the_store_recheck_ends_sessions_the_store_no_longer_has() {
         peer_id: Uuid::new_v4(),
         network_id: "network-test".to_owned(),
         node_name: None,
+        dial_principal: None,
         role: MeshCoordinateRole::Dial,
         environment: None,
     };

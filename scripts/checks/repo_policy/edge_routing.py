@@ -161,6 +161,10 @@ INTERNAL_CONNECT_SERVICES = {
     "codewire.internal.v1.MeshAuthorizationService": (
         "codewire_orchestration::connect::mesh_authorization::router"
     ),
+    # Hosted Mesh's live credential revocation relay (#3586).
+    "codewire.internal.v1.MeshRevocationService": (
+        "codewire_orchestration::connect::mesh_revocation::router"
+    ),
     # Hosted Mesh's questions about environment members (#3350).
     "codewire.internal.v1.EnvironmentMeshService": (
         "codewire_orchestration::environment_mesh::environment_mesh_router"
@@ -827,8 +831,8 @@ def assert_internal_connect_listener_exemption(
     if set(unrouted) != expected:
         fail(
             "unrouted listener map must contain exactly MeshAuthorizationService, "
-            "EnvironmentMeshService, EgressService, WorkspaceBindingService, "
-            "DerpAdmissionService and PeerRelayAdmissionService"
+            "MeshRevocationService, EnvironmentMeshService, EgressService, "
+            "WorkspaceBindingService, DerpAdmissionService and PeerRelayAdmissionService"
         )
     assert_internal_connect_listener_boundary(INTERNAL_CONNECT_SERVICES, fail, reader)
     assert_workspace_binding_listener_boundary(fail, reader)

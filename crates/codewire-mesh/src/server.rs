@@ -28,6 +28,9 @@ pub(crate) struct AppState {
     pub(crate) config: Config,
     pub(crate) product: MeshProductService,
     pub(crate) mesh_coordinate: crate::mesh_coordinate::MeshCoordinateState,
+    /// In-memory credential revocation fence for hosted Mesh Dial sessions
+    /// (#3586); `None` for local standalone Mesh.
+    pub(crate) revocations: Option<crate::revocation_relay::MeshRevocationFence>,
     /// Set once the process is stopping: `/readyz` then fails.
     pub(crate) draining: Arc<AtomicBool>,
 }
@@ -44,12 +47,17 @@ impl AppState {
             .mesh_authorization
             .as_ref()
             .and_then(crate::environment_members::EnvironmentMembersClient::from_config);
+        let revocations = config
+            .mesh_authorization
+            .as_ref()
+            .map(|_| crate::revocation_relay::MeshRevocationFence::new());
         let product = MeshProductService::new(store.clone(), mesh_authorization)
             .with_environment_members(environment_members);
         Self {
             config,
             product,
             mesh_coordinate: crate::mesh_coordinate::MeshCoordinateState::new(),
+            revocations,
             draining: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -103,9 +111,12 @@ where
         .environment_members()
         .is_some()
         .then(|| crate::environment_members::spawn_recheck(state.clone()));
-    let store_recheck = state
-        .mesh_coordinate
-        .is_shared()
+    let revocation_relay = state
+        .revocations
+        .as_ref()
+        .zip(state.config.mesh_authorization.as_ref())
+        .and_then(|(fence, auth)| fence.spawn_relay(auth));
+    let store_recheck = should_run_store_recheck(&state)
         .then(|| crate::mesh_coordinate::spawn_store_recheck(state.clone()));
     let coordinate = state.mesh_coordinate.clone();
     let draining = state.draining.clone();
@@ -134,7 +145,17 @@ where
     if let Some(recheck) = recheck {
         recheck.abort();
     }
+    if let Some(revocation_relay) = revocation_relay {
+        revocation_relay.abort();
+    }
     result
+}
+
+/// Whether the periodic store recheck runs: needed for NATS-shared replicas
+/// (#3542) and for any hosted Mesh replica so removed Mesh network members
+/// lose live Dial sessions even without NATS (#3586).
+fn should_run_store_recheck(state: &AppState) -> bool {
+    state.mesh_coordinate.is_shared() || state.revocations.is_some()
 }
 
 pub fn router(config: Config) -> Router {
@@ -271,5 +292,27 @@ mod tests {
         let missing = get("/no-such-route", None).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_never_shared_cached(&missing);
+    }
+
+    #[test]
+    fn hosted_mesh_without_nats_enables_store_recheck() {
+        let local_state = AppState::new(config(), Arc::new(MemoryStore::new()));
+        assert!(!super::should_run_store_recheck(&local_state));
+
+        let pki = codewire_tls::test_support::SyntheticPki::new("localhost");
+        let hosted_config = Config {
+            mesh_authorization: Some(crate::config::MeshAuthorizationConfig::for_test(
+                "https://localhost:8088",
+                "synthetic-secret",
+                &pki.roots,
+            )),
+            local_authorization: None,
+            ..config()
+        };
+        let hosted_state = AppState::new(hosted_config, Arc::new(MemoryStore::new()));
+        assert!(
+            super::should_run_store_recheck(&hosted_state),
+            "single-replica / non-NATS hosted Mesh must run store_recheck for Dial member removal"
+        );
     }
 }
