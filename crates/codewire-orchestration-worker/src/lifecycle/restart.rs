@@ -41,37 +41,142 @@ impl RestartCause {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct StartedRow {
+    org_id: String,
+    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+    new_cause: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct RestartedRow {
+    org_id: String,
+    restarted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 impl PgLifecycleStore {
+    async fn enqueue_restart_notice_non_blocking(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: &str,
+        env_id: &str,
+        cause: &str,
+        restarted_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        if let Err(error) = sqlx::query("SAVEPOINT sandbox_restart_notice_enqueue")
+            .execute(&mut **tx)
+            .await
+        {
+            tracing::warn!(
+                %error,
+                environment_id = %env_id,
+                cause,
+                "could not create savepoint for unplanned restart email notice"
+            );
+            return;
+        }
+        let insert = sqlx::query(
+            "INSERT INTO sandbox_restart_notices (org_id, environment_id, cause, restarted_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(org_id)
+        .bind(env_id)
+        .bind(cause)
+        .bind(restarted_at)
+        .execute(&mut **tx)
+        .await;
+        match insert {
+            Ok(_) => {
+                if let Err(error) = sqlx::query("RELEASE SAVEPOINT sandbox_restart_notice_enqueue")
+                    .execute(&mut **tx)
+                    .await
+                {
+                    tracing::warn!(
+                        %error,
+                        environment_id = %env_id,
+                        cause,
+                        "could not release unplanned restart email notice savepoint"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    environment_id = %env_id,
+                    cause,
+                    "failed to enqueue unplanned restart owner email notice; continuing lifecycle transition"
+                );
+                if let Err(rollback_error) =
+                    sqlx::query("ROLLBACK TO SAVEPOINT sandbox_restart_notice_enqueue")
+                        .execute(&mut **tx)
+                        .await
+                {
+                    tracing::warn!(
+                        %rollback_error,
+                        environment_id = %env_id,
+                        "could not roll back unplanned restart email notice savepoint"
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) async fn mark_started_now(&self, env_id: &str) -> anyhow::Result<()> {
-        self.exec_logged(
+        let mut tx = self.pool.begin().await?;
+        if let Some(authority) = &self.authority {
+            authority.lock_transaction(&mut tx).await?;
+        }
+        // The cause held since the Sandbox left running (#5997), or for
+        // a row marked before that was held, the code it left with. A
+        // failed recovery clears the code but never the held cause.
+        let started: Option<StartedRow> = sqlx::query_as(
+            "WITH prev AS (
+                 SELECT id, org_id,
+                        COALESCE(restart_pending_cause,
+                            CASE error_code
+                              WHEN $2 THEN 'pod_failed'
+                              WHEN $4 THEN 'runtime_replaced'
+                            END) AS new_cause
+                   FROM environments
+                  WHERE id = $1 AND state = 'running'
+                  FOR UPDATE
+             )
+             UPDATE environments e
+                SET started_at = NOW(), stopped_at = NULL, last_activity_at = NOW(),
+                    error_reason = CASE prev.new_cause
+                      WHEN 'pod_failed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after stopping unexpectedly. Running processes were lost.'
+                      WHEN 'runtime_replaced' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after its runtime was replaced. Running processes were lost.'
+                      WHEN 'node_lost' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after the machine it ran on stopped responding. Running processes were lost.'
+                      WHEN 'configuration_changed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                        || ' UTC after its credentials or settings changed. Running processes were lost.'
+                      ELSE CASE WHEN e.error_code = $3 THEN e.error_reason END
+                    END,
+                    restarted_at = CASE WHEN prev.new_cause IS NOT NULL
+                      THEN NOW() ELSE e.restarted_at END,
+                    restart_cause = COALESCE(prev.new_cause, e.restart_cause),
+                    error_code = CASE WHEN prev.new_cause IS NOT NULL OR e.error_code = $3
+                      THEN $3 END,
+                    restart_pending_cause = NULL
+               FROM prev
+              WHERE e.id = prev.id
+          RETURNING e.org_id, e.restarted_at, prev.new_cause",
+        )
+        .bind(env_id)
+        .bind(SANDBOX_STOPPED_ERROR_CODE)
+        .bind(SANDBOX_RESTARTED_ERROR_CODE)
+        .bind(SANDBOX_REPLACING_ERROR_CODE)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(started) = started else {
+            tx.commit().await?;
+            return Ok(());
+        };
+        Self::append_log_and_journal(
+            &mut tx,
             env_id,
-            sqlx::query(
-                // The cause held since the Sandbox left running (#5997), or for
-                // a row marked before that was held, the code it left with. A
-                // failed recovery clears the code but never the held cause.
-                "UPDATE environments SET started_at = NOW(), stopped_at = NULL, last_activity_at = NOW(),
-                   error_reason = CASE COALESCE(restart_pending_cause,
-                       CASE error_code WHEN $2 THEN 'pod_failed' WHEN $4 THEN 'runtime_replaced' END)
-                     WHEN 'pod_failed' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                       || ' UTC after stopping unexpectedly. Running processes were lost.'
-                     WHEN 'runtime_replaced' THEN 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                       || ' UTC after its runtime was replaced. Running processes were lost.'
-                     ELSE CASE WHEN error_code = $3 THEN error_reason END
-                   END,
-                   restarted_at = CASE WHEN restart_pending_cause IS NOT NULL OR error_code IN ($2, $4)
-                     THEN NOW() ELSE restarted_at END,
-                   restart_cause = COALESCE(restart_pending_cause,
-                     CASE error_code WHEN $2 THEN 'pod_failed' WHEN $4 THEN 'runtime_replaced' END,
-                     restart_cause),
-                   error_code = CASE WHEN restart_pending_cause IS NOT NULL OR error_code IN ($2, $3, $4)
-                     THEN $3 END,
-                   restart_pending_cause = NULL
-                  WHERE id = $1 AND state = 'running'",
-            )
-            .bind(env_id)
-            .bind(SANDBOX_STOPPED_ERROR_CODE)
-            .bind(SANDBOX_RESTARTED_ERROR_CODE)
-            .bind(SANDBOX_REPLACING_ERROR_CODE),
             LogEntry {
                 phase: "lifecycle_checkpoint",
                 status: "completed",
@@ -80,6 +185,19 @@ impl PgLifecycleStore {
             },
         )
         .await?;
+        if let (Some(cause), Some(restarted_at)) =
+            (started.new_cause.as_deref(), started.restarted_at)
+        {
+            Self::enqueue_restart_notice_non_blocking(
+                &mut tx,
+                &started.org_id,
+                env_id,
+                cause,
+                restarted_at,
+            )
+            .await;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -174,31 +292,54 @@ impl PgLifecycleStore {
         env_id: &str,
         cause: RestartCause,
     ) -> anyhow::Result<bool> {
-        let rows = self
-            .exec_logged(
+        let mut tx = self.pool.begin().await?;
+        if let Some(authority) = &self.authority {
+            authority.lock_transaction(&mut tx).await?;
+        }
+        let restarted: Option<RestartedRow> = sqlx::query_as(
+            "UPDATE environments SET error_code = $2,
+               error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
+                 || ' UTC after ' || $3 || '. Running processes were lost.',
+               restarted_at = NOW(), restart_cause = $4
+              WHERE id = $1 AND state = 'running'
+          RETURNING org_id, restarted_at",
+        )
+        .bind(env_id)
+        .bind(SANDBOX_RESTARTED_ERROR_CODE)
+        .bind(cause.after())
+        .bind(cause.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(restarted) = restarted else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        Self::append_log_and_journal(
+            &mut tx,
+            env_id,
+            LogEntry {
+                phase: "lifecycle_checkpoint",
+                status: "completed",
+                message: format!("unplanned restart recorded ({})", cause.as_str()),
+                metadata: serde_json::json!({
+                    "kind": "unplanned_restart",
+                    "cause": cause.as_str(),
+                }),
+            },
+        )
+        .await?;
+        if let Some(restarted_at) = restarted.restarted_at {
+            Self::enqueue_restart_notice_non_blocking(
+                &mut tx,
+                &restarted.org_id,
                 env_id,
-                sqlx::query(
-                    "UPDATE environments SET error_code = $2,
-                       error_reason = 'Restarted at ' || to_char(NOW() AT TIME ZONE 'UTC', 'HH24:MI')
-                         || ' UTC after ' || $3 || '. Running processes were lost.',
-                       restarted_at = NOW(), restart_cause = $4
-                      WHERE id = $1 AND state = 'running'",
-                )
-                .bind(env_id)
-                .bind(SANDBOX_RESTARTED_ERROR_CODE)
-                .bind(cause.after())
-                .bind(cause.as_str()),
-                LogEntry {
-                    phase: "lifecycle_checkpoint",
-                    status: "completed",
-                    message: format!("unplanned restart recorded ({})", cause.as_str()),
-                    metadata: serde_json::json!({
-                        "kind": "unplanned_restart",
-                        "cause": cause.as_str(),
-                    }),
-                },
+                cause.as_str(),
+                restarted_at,
             )
-            .await?;
-        Ok(rows > 0)
+            .await;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }

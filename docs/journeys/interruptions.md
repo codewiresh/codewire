@@ -16,7 +16,7 @@ observed on Dev; none of the others is observed yet.
 
 | Path | Survey rows | What the user sees today | Journey | Gap |
 | --- | --- | --- | --- | --- |
-| A Pod deleted, failed or replaced from outside | R1, R2, R4, R15, R16, R17 | the unplanned-restart notice, for R1 and R2 | `sandbox-unplanned-restart` ([cloud-sandbox.md](cloud-sandbox.md)) | #5997, #6104 (R4, R15 record no cause), #6105 (the cause's wording), #5384 (R16) |
+| A Pod deleted, failed or replaced from outside | R1, R2, R4, R15, R16, R17 | the unplanned-restart notice and owner email outbox, for R1 and R2 (email not yet observed on Dev) | `sandbox-unplanned-restart` ([cloud-sandbox.md](cloud-sandbox.md)) | #5997 (Dev walk), #6104 (R4, R15 record no cause), #6105 (the cause's wording), #5384 (R16) |
 | A node lost, or rebooted without a drain | R3, R21 | an `error` with internal text | `reboot-restart-notice` ([node-reboot.md](node-reboot.md)) | #6104 (`node_lost` is never written), #6106 (the disk is lost with the node) |
 | A node drained or under pressure | R18, R19 | the notice, after the fact only | `reboot-restart-notice` ([node-reboot.md](node-reboot.md)) | #6097 (no notice beforehand) |
 | A release or a credential change restarts the Sandbox | R5–R9 | a notice blaming "credentials or settings" | `interrupt-release-keeps-pod`, below | #6095, #6093, #6105 |

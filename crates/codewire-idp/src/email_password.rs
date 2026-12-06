@@ -1168,6 +1168,66 @@ mod tests {
                     Some("https://codewire.sh/accept-invite?token=EXAMPLE"),
                 ),
             ),
+            (
+                "idp-sandbox-unplanned-restart",
+                crate::sandbox_restart_email::restart_email(
+                    &crate::sandbox_restart_email::OrganizationInfo {
+                        name: "Acme".into(),
+                        slug: "acme".into(),
+                    },
+                    &[crate::sandbox_restart_email::RestartEvent {
+                        environment_id: "env-example-1".into(),
+                        environment_name: Some("app".into()),
+                        cause: crate::sandbox_restart_email::RestartCause::RuntimeReplaced,
+                        restarted_at: chrono::DateTime::parse_from_rfc3339("2026-11-22T11:00:51Z")
+                            .unwrap()
+                            .to_utc(),
+                    }],
+                    "https://codewire.sh",
+                ),
+            ),
+            (
+                "idp-sandbox-unplanned-restart-batch",
+                crate::sandbox_restart_email::restart_email(
+                    &crate::sandbox_restart_email::OrganizationInfo {
+                        name: "Acme".into(),
+                        slug: "acme".into(),
+                    },
+                    &[
+                        crate::sandbox_restart_email::RestartEvent {
+                            environment_id: "env-example-1".into(),
+                            environment_name: Some("app".into()),
+                            cause: crate::sandbox_restart_email::RestartCause::RuntimeReplaced,
+                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                                "2026-11-22T11:00:51Z",
+                            )
+                            .unwrap()
+                            .to_utc(),
+                        },
+                        crate::sandbox_restart_email::RestartEvent {
+                            environment_id: "env-example-2".into(),
+                            environment_name: Some("api".into()),
+                            cause: crate::sandbox_restart_email::RestartCause::PodFailed,
+                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                                "2026-11-22T11:03:12Z",
+                            )
+                            .unwrap()
+                            .to_utc(),
+                        },
+                        crate::sandbox_restart_email::RestartEvent {
+                            environment_id: "env-example-3".into(),
+                            environment_name: Some("worker".into()),
+                            cause: crate::sandbox_restart_email::RestartCause::NodeLost,
+                            restarted_at: chrono::DateTime::parse_from_rfc3339(
+                                "2026-11-22T11:06:04Z",
+                            )
+                            .unwrap()
+                            .to_utc(),
+                        },
+                    ],
+                    "https://codewire.sh",
+                ),
+            ),
         ];
         emails.push((
             "idp-password-added",

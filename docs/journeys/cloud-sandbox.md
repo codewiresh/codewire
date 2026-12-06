@@ -1365,7 +1365,7 @@ never saw (#5950). Builds on #3772's restart notice
   ```
 
   and read the email that reaches the smoke organization's owner.
-- **Proof** (the wording waits for the owner's land-it; #5997):
+- **Proof** (wording landed on #5997):
   - `cw ls` shows the Sandbox `running` with a note under the table that it
     restarted on its own, how long ago, why, and that running processes were
     lost, then `→ cw info SANDBOX`.
@@ -1374,8 +1374,10 @@ never saw (#5950). Builds on #3772's restart notice
     lost.
   - The JSON has `restarted_at` (RFC 3339) and `restart_cause`, and so do the
     SDKs.
-  - Every owner gets one email naming the Sandbox, the organization, the time
-    in UTC, the cause, what was lost and kept, and a link to the Sandbox.
+  - Every enabled owner gets one email naming the Sandbox (and its ID), the
+    organization, the time in UTC, the cause, what was lost and kept, and a
+    link to the Sandbox; multiple unplanned restarts in one organization within
+    10 minutes share one batched email.
   - A requested restart shows none of this and sends nothing.
 - **Gotchas:**
   - The email goes to owners only, not to the member who created the

@@ -1152,3 +1152,158 @@ async fn db_a_requested_stop_or_start_clears_the_restart() -> Result<()> {
     .await;
     db.finish(result).await
 }
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct QueuedRestartNotice {
+    org_id: String,
+    environment_id: String,
+    cause: String,
+    status: String,
+}
+
+async fn queued_restart_notices(pool: &PgPool) -> Result<Vec<QueuedRestartNotice>> {
+    Ok(sqlx::query_as(
+        "SELECT org_id, environment_id, cause, status \
+         FROM sandbox_restart_notices \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Every unplanned restart cause (`runtime_replaced`, `pod_failed`,
+/// `node_lost`, `configuration_changed`) enqueues one outbox notice, and
+/// replaying `mark_started` does not enqueue a duplicate (#5997).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_unplanned_restarts_enqueue_owner_email_notices_and_replays_do_not() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        // 1. runtime_replaced via mark_sandbox_replacing -> mark_started
+        ensure!(svc.mark_sandbox_replacing(ENVIRONMENT).await?);
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        // Replay mark_started: must not enqueue a second notice.
+        svc.mark_started(ENVIRONMENT).await?;
+
+        // 2. pod_failed via mark_sandbox_stopped -> mark_started
+        stopped_and_restarted(&svc, pool).await?;
+
+        // 3. node_lost via pending cause -> mark_started
+        sqlx::query("UPDATE environments SET restart_pending_cause = 'node_lost' WHERE id = $1")
+            .bind(ENVIRONMENT)
+            .execute(pool)
+            .await?;
+        svc.mark_started(ENVIRONMENT).await?;
+
+        // 4. configuration_changed via mark_restarted
+        ensure!(
+            svc.mark_restarted(ENVIRONMENT, RestartCause::ConfigurationChanged)
+                .await?
+        );
+
+        let notices = queued_restart_notices(pool).await?;
+        let causes: Vec<&str> = notices.iter().map(|n| n.cause.as_str()).collect();
+        ensure!(
+            causes
+                == [
+                    "runtime_replaced",
+                    "pod_failed",
+                    "node_lost",
+                    "configuration_changed",
+                ],
+            "{notices:?}"
+        );
+        for notice in &notices {
+            ensure!(notice.org_id == ORGANIZATION, "{notice:?}");
+            ensure!(notice.environment_id == ENVIRONMENT, "{notice:?}");
+            ensure!(notice.status == "pending", "{notice:?}");
+        }
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Member-requested stops and starts never enqueue unplanned restart emails
+/// (#5997).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_planned_stop_and_start_enqueue_zero_restart_notices() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        svc.mark_started(ENVIRONMENT).await?;
+        set_state(pool, "stopped").await?;
+        svc.mark_stopped(ENVIRONMENT).await?;
+        let quota = StartQuota {
+            quota: OrgQuota {
+                max_concurrent_environments: -1,
+                max_concurrent_sandbox: -1,
+                max_cpu_millicores: -1,
+                max_memory_mb: -1,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            credit_enforcement: Default::default(),
+        };
+        svc.admit_start(ENVIRONMENT, ORGANIZATION, "standard", quota)
+            .await?;
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+
+        let notices = queued_restart_notices(pool).await?;
+        ensure!(notices.is_empty(), "planned stop/start queued {notices:?}");
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Even if writing the restart email outbox row fails, `mark_started` still
+/// succeeds and commits the lifecycle transition and restart record (#5997).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_restart_notice_enqueue_failure_does_not_fail_mark_started() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        let svc = Service::for_pool(pool.clone());
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION test_fail_restart_notice_insert() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'simulated outbox failure'; END; \
+             $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER test_fail_restart_notice \
+             BEFORE INSERT ON sandbox_restart_notices \
+             FOR EACH ROW EXECUTE FUNCTION test_fail_restart_notice_insert();",
+        )
+        .execute(pool)
+        .await?;
+
+        ensure!(svc.mark_sandbox_replacing(ENVIRONMENT).await?);
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+
+        let recorded = restart(pool).await?;
+        ensure!(
+            recorded == (true, Some("runtime_replaced".into())),
+            "lifecycle record must commit despite outbox failure: {recorded:?}"
+        );
+        let (_, code, _) = row(pool).await?;
+        ensure!(code.as_deref() == Some(SANDBOX_RESTARTED_ERROR_CODE));
+        ensure!(queued_restart_notices(pool).await?.is_empty());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

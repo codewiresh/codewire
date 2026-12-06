@@ -273,6 +273,14 @@ async fn serve() -> anyhow::Result<()> {
             email.clone(),
         )),
     );
+    // Unplanned Sandbox restart emails to organization owners (#5997).
+    codewire_idp::sandbox_restart_email::spawn(
+        pool.clone(),
+        std::sync::Arc::new(
+            codewire_idp::sandbox_restart_email::EmailRestartNoticeMailer(email.clone()),
+        ),
+        &idp_cfg.frontend_url,
+    );
     let two_factor_replacement = codewire_idp::two_factor::replacement_router(
         pool.clone(),
         cfg.session_secret.clone(),

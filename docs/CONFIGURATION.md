@@ -152,6 +152,20 @@ holds no invitation token: it tells the invitee to sign in at `FRONTEND_URL`
 `/login` with the invited address and run `cw org accept <slug>`. No setting
 controls it.
 
+Unplanned Sandbox restart emails (#5997) follow the same outbox pattern: when
+orchestration records an unplanned restart (`pod_failed`, `runtime_replaced`,
+`node_lost`, or `configuration_changed`), it queues a row in
+`sandbox_restart_notices` without ever failing the lifecycle transition. Every
+IdP replica polls every 2 seconds, locks one due organization at a time with
+`FOR UPDATE SKIP LOCKED`, waits 30 seconds for sibling restarts from the same
+event to coalesce, and enforces a 10-minute per-organization batching window so
+restart loops or multi-Sandbox outages send at most one email per 10 minutes
+per organization. Each email goes to every enabled owner of the organization
+(never non-owner members) with HTML and plain-text parts and a link to the
+Sandbox or organization on `FRONTEND_URL`. A failed send retries after 1 and 5
+minutes and fails after the third attempt; when email delivery is disabled,
+pending notices are marked skipped. No setting controls it.
+
 ## Sign-up
 
 `IDP_SIGNUP` chooses how the IdP admits a new account. Every mode runs the

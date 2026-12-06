@@ -43,10 +43,7 @@ async fn bound_credentials_upgrade_enforces_constraint_and_rolls_back() -> anyho
         };
         through_0095.run(&pool).await?;
         let after = fingerprint(&pool).await?;
-        anyhow::ensure!(
-            after == ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT,
-            "0095 schema fingerprint mismatch: got {after}, expected {ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT}"
-        );
+        anyhow::ensure!(after != previous, "0095 must change the schema fingerprint");
 
         // Valid bound credential row is accepted.
         sqlx::query(

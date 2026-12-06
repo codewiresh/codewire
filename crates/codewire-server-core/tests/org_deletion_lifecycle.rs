@@ -1992,6 +1992,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // A Sandbox audit log goes with its organization (0055, #6189).
             "sandbox_audit_events:cascade",
             "sandbox_audit_pending:cascade",
+            // Unplanned restart email notices go with their organization (0096, #5997).
+            "sandbox_restart_notices:cascade",
             "sandbox_running_sessions:cascade",
             "secret_projects:no_action",
             "stripe_invoices:cascade",
@@ -2050,6 +2052,8 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "preview_browser_grants:cascade",
             "sandbox_egress_enforcement:cascade",
             "sandbox_environment_backend:cascade",
+            // Unplanned restart email notices go with their Sandbox (0096, #5997).
+            "sandbox_restart_notices:cascade",
             "sandbox_running_sessions:cascade",
             "sandbox_ssh_host_keys:cascade",
             "sandbox_workspace_bindings:cascade",

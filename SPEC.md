@@ -568,10 +568,15 @@ detail; this section states the contract.
   what brings it back: the running programs were lost to the outage, not to
   the start. Until then its cause is held apart from the error the failed
   attempts record; a stop clears it, since nothing ran again.
-  `cw info`, `cw ls`, their JSON, the API and the SDKs carry both. Every owner of the
-  organization gets an email through the identity service's outbox, as
-  invitations do; unplanned restarts in one organization within 10 minutes
-  share one email. The journey is
+  `cw info`, `cw ls`, their JSON, the API and the SDKs carry both. When
+  orchestration records an unplanned restart, it queues a `sandbox_restart_notices`
+  outbox row (non-blocking: a failed enqueue never fails the lifecycle
+  transition) and every enabled owner of the organization gets an email through
+  the identity service's outbox, as invitations do; unplanned restarts in one
+  organization within 10 minutes share one batched email (with a 30-second
+  initial coalesce window so simultaneous restarts from a node drain share one
+  email, and repeated restarts of the same Sandbox deduplicated in the summary).
+  The journey is
   [`sandbox-unplanned-restart`](docs/journeys/cloud-sandbox.md#sandbox-unplanned-restart-a-restart-nobody-asked-for-is-shown-and-the-owners-are-emailed).
 - **Docker** inside a sandbox is a daemon inside the same VM
   (`DOCKER_HOST=unix:///var/run/docker/docker.sock`), never the node's.
