@@ -252,12 +252,13 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
 
     // Leaf signing still includes `api.anthropic.com` even with zero active grants.
     let empty_grants = codewire_access::AvailableGrants::default();
+    let empty_bound = codewire_access::AvailableBoundCredentialGrants::default();
     let hosts = crate::platform::bridge::interception_leaf_hosts(
         &empty_grants,
         Some(config),
         &[],
         &[],
-        &[],
+        &empty_bound,
     );
     assert_eq!(hosts, BTreeSet::from(["api.anthropic.com"]));
 
@@ -272,7 +273,7 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
         }),
         &[],
         &[],
-        &[],
+        &empty_bound,
     );
     assert_eq!(
         sign_in_hosts,
@@ -289,10 +290,43 @@ async fn live_unset_keeps_leaf_hosts_signed_while_daemon_header_sends_pure_activ
         }),
         &[],
         &[],
-        &[],
+        &empty_bound,
     );
     assert_eq!(
         codex_hosts,
         BTreeSet::from(["auth.openai.com", "chatgpt.com", "*.chatgpt.com"])
     );
+
+    // Revoked host-bound credentials still keep their hosts signed so stale
+    // placeholders reach the front door and fail closed with `credential_revoked`.
+    let revoked_id = codewire_access::CredentialId::parse("cred-revoked-bound").unwrap();
+    let revoked_binding = codewire_access::StoredBoundCredentialBinding {
+        hosts: vec!["forge.vendor.example.com".into()],
+        presentation: codewire_access::StoredPresentation::Basic {
+            username: "git-bot".into(),
+        },
+        prefix: None,
+        env_var: None,
+    }
+    .parse(&codewire_access::ReservedHosts::default())
+    .unwrap();
+    let withheld_bound = codewire_access::AvailableBoundCredentialGrants {
+        grants: Vec::new(),
+        withheld: std::collections::BTreeMap::new(),
+        withheld_bindings: vec![codewire_access::WithheldBoundCredential {
+            slot: codewire_access::BoundCredentialSlot::new(revoked_id.clone()),
+            credential_id: revoked_id,
+            owner: codewire_access::Owner::User(codewire_access::OwnerId::parse("user-1").unwrap()),
+            binding: revoked_binding,
+            reason: codewire_access::WithheldReason::Revoked,
+        }],
+    };
+    let bound_hosts = crate::platform::bridge::interception_leaf_hosts(
+        &empty_grants,
+        None,
+        &[],
+        &[],
+        &withheld_bound,
+    );
+    assert_eq!(bound_hosts, BTreeSet::from(["forge.vendor.example.com"]));
 }

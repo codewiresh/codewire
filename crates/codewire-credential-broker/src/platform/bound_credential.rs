@@ -8,11 +8,11 @@
 //! credential status, hard expiry, and host binding before releasing or reusing
 //! KEK-unwrapped material within the epoch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codewire_access::{
-    BoundCredentialPlaceholder, CredentialId, CredentialStatus, DerivedBoundCredentialGrant, Owner,
-    ReservedHosts,
+    AvailableBoundCredentialGrants, BoundCredentialPlaceholder, CredentialId, CredentialStatus,
+    Owner, ReservedHosts,
 };
 use codewire_daemon_proto::codewire::bridge::v1 as bridge_v1;
 use codewire_platform_credentials::{PlatformCredentialError, PlatformProfileError};
@@ -25,11 +25,16 @@ use crate::timing::{self, Phase};
 
 /// What an epoch admitted of its generic host-bound credentials.
 pub(crate) enum EpochBoundCredentials {
-    /// Its active bound credential grants, paired with their derived
-    /// placeholders and owning principals (`User` or `Organization`).
+    /// Its bound credential entries (active and lifecycle-withheld), paired
+    /// with their derived placeholders and owning principals (`User` or
+    /// `Organization`). Only IDs in `projected` are sent to the guest daemon in
+    /// `CredentialBridgeOpen.bound_credentials`; withheld IDs remain recognized
+    /// at the front door so stale placeholders fail closed with
+    /// `credential_revoked` or `credential_expired` across epoch rollovers.
     Granted {
         entries: Vec<EpochBoundCredential>,
         owners: BTreeMap<CredentialId, Owner>,
+        projected: BTreeSet<CredentialId>,
     },
     /// Grants exist, but the environment's placeholder key couldn't be read:
     /// fail closed on every bound credential swap rather than forwarding.
@@ -41,6 +46,7 @@ impl EpochBoundCredentials {
         Self::Granted {
             entries: Vec::new(),
             owners: BTreeMap::new(),
+            projected: BTreeSet::new(),
         }
     }
 
@@ -58,15 +64,19 @@ impl EpochBoundCredentials {
         owners.get(credential_id)
     }
 
-    /// Project the epoch's active bound credential grants into
+    /// Project only the epoch's active bound credential grants into
     /// `CredentialBridgeOpen` entries (canonical hosts, presentation, env var
     /// or username, and `cwp1_` placeholder — never the real token value).
     pub(crate) fn bridge_entries(&self) -> Vec<bridge_v1::CredentialBridgeBoundCredential> {
-        let Self::Granted { entries, .. } = self else {
+        let Self::Granted {
+            entries, projected, ..
+        } = self
+        else {
             return Vec::new();
         };
         entries
             .iter()
+            .filter(|entry| projected.contains(&entry.credential_id))
             .map(|entry| {
                 let username = match entry.binding.presentation() {
                     codewire_access::Presentation::Basic { username } => Some(username.clone()),
@@ -117,69 +127,45 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         if self.placeholders.is_none() {
             return Ok(EpochBoundCredentials::none());
         }
-        let grants = if delegated_front_door {
+        let available = if delegated_front_door {
             timing::timed(
                 Phase::Grants,
                 self.authority.owner_local_bound_grants(&self.session),
             )
             .await
             .map_err(super::runtime_error)?
-            .grants
         } else {
             self.evaluate_epoch_bound_grants().await?
         };
-        if grants.is_empty() {
+        if available.grants.is_empty() && available.withheld_bindings.is_empty() {
             return Ok(EpochBoundCredentials::none());
         }
         let Some(key) = self.environment_placeholder_key().await else {
             return Ok(EpochBoundCredentials::KeyUnavailable);
         };
         let environment = &self.session.context.environment_id;
-        let mut entries = Vec::with_capacity(grants.len());
-        let mut owners = BTreeMap::new();
-        for grant in grants {
-            let placeholder = BoundCredentialPlaceholder::derive(
-                &key,
-                environment,
-                &grant.credential_id,
-                grant.binding.prefix(),
-            );
-            owners.insert(grant.credential_id.clone(), grant.owner);
-            entries.push(EpochBoundCredential {
-                credential_id: grant.credential_id,
-                environment_id: environment.clone(),
-                binding: grant.binding,
-                placeholder,
-            });
-        }
-        Ok(EpochBoundCredentials::Granted { entries, owners })
+        Ok(build_epoch_bound_credentials(&key, environment, available))
     }
 
     async fn evaluate_epoch_bound_grants(
         &self,
-    ) -> Result<Vec<DerivedBoundCredentialGrant>, BrokerLeaseError> {
+    ) -> Result<AvailableBoundCredentialGrants, BrokerLeaseError> {
         match &self.session.identity {
-            RuntimeIdentity::Hosted { .. } => {
-                let available = timing::timed(
-                    Phase::Grants,
-                    self.profiles.evaluate_bound_credential_grants(
-                        &self.session.context,
-                        &ReservedHosts::default(),
-                    ),
-                )
-                .await
-                .map_err(profile_lease_error)?;
-                Ok(available.grants)
-            }
-            RuntimeIdentity::OwnerLocal { .. } => {
-                let available = timing::timed(
-                    Phase::Grants,
-                    self.authority.owner_local_bound_grants(&self.session),
-                )
-                .await
-                .map_err(super::runtime_error)?;
-                Ok(available.grants)
-            }
+            RuntimeIdentity::Hosted { .. } => timing::timed(
+                Phase::Grants,
+                self.profiles.evaluate_bound_credential_grants(
+                    &self.session.context,
+                    &ReservedHosts::default(),
+                ),
+            )
+            .await
+            .map_err(profile_lease_error),
+            RuntimeIdentity::OwnerLocal { .. } => timing::timed(
+                Phase::Grants,
+                self.authority.owner_local_bound_grants(&self.session),
+            )
+            .await
+            .map_err(super::runtime_error),
         }
     }
 
@@ -301,6 +287,53 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     }
 }
 
+fn build_epoch_bound_credentials(
+    key: &codewire_access::PlaceholderKey,
+    environment: &codewire_access::EnvironmentId,
+    available: AvailableBoundCredentialGrants,
+) -> EpochBoundCredentials {
+    let mut entries =
+        Vec::with_capacity(available.grants.len() + available.withheld_bindings.len());
+    let mut owners = BTreeMap::new();
+    let mut projected = BTreeSet::new();
+    for grant in available.grants {
+        let placeholder = BoundCredentialPlaceholder::derive(
+            key,
+            environment,
+            &grant.credential_id,
+            grant.binding.prefix(),
+        );
+        projected.insert(grant.credential_id.clone());
+        owners.insert(grant.credential_id.clone(), grant.owner);
+        entries.push(EpochBoundCredential {
+            credential_id: grant.credential_id,
+            environment_id: environment.clone(),
+            binding: grant.binding,
+            placeholder,
+        });
+    }
+    for withheld in available.withheld_bindings {
+        let placeholder = BoundCredentialPlaceholder::derive(
+            key,
+            environment,
+            &withheld.credential_id,
+            withheld.binding.prefix(),
+        );
+        owners.insert(withheld.credential_id.clone(), withheld.owner);
+        entries.push(EpochBoundCredential {
+            credential_id: withheld.credential_id,
+            environment_id: environment.clone(),
+            binding: withheld.binding,
+            placeholder,
+        });
+    }
+    EpochBoundCredentials::Granted {
+        entries,
+        owners,
+        projected,
+    }
+}
+
 fn map_record_error(error: PlatformCredentialError) -> BoundCredentialLeaseError {
     match error {
         PlatformCredentialError::NotFound => BoundCredentialLeaseError::NotSelected,
@@ -311,5 +344,99 @@ fn map_record_error(error: PlatformCredentialError) -> BoundCredentialLeaseError
         | PlatformCredentialError::ProviderTimedOut
         | PlatformCredentialError::ClockUnavailable => BoundCredentialLeaseError::Unavailable,
         _ => BoundCredentialLeaseError::Denied,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codewire_access::{
+        AccessProfileId, BoundCredentialSlot, EnvironmentId, GrantProfile, OwnerId, PlaceholderKey,
+        StoredBoundCredentialBinding, StoredPresentation, Withheld, WithheldBoundCredential,
+        WithheldReason,
+    };
+
+    #[test]
+    fn epoch_bound_credentials_omits_withheld_from_bridge_but_retains_placeholder_recognition() {
+        let key = PlaceholderKey::from_slice(&[0x42; 32]).unwrap();
+        let env = EnvironmentId::parse("env-1").unwrap();
+        let owner = Owner::User(OwnerId::parse("user-1").unwrap());
+        let active_id = CredentialId::parse("cred-active").unwrap();
+        let revoked_id = CredentialId::parse("cred-revoked").unwrap();
+        let active_binding = StoredBoundCredentialBinding {
+            hosts: vec!["api.vendor.example.com".into()],
+            presentation: StoredPresentation::Header {
+                headers: vec!["authorization".into()],
+                scheme: Some("Bearer".into()),
+            },
+            prefix: Some("vt_".into()),
+            env_var: Some("VENDOR_TOKEN".into()),
+        }
+        .parse(&ReservedHosts::default())
+        .unwrap();
+        let revoked_binding = StoredBoundCredentialBinding {
+            hosts: vec!["git.vendor.example.com".into()],
+            presentation: StoredPresentation::Basic {
+                username: "git-bot".into(),
+            },
+            prefix: None,
+            env_var: None,
+        }
+        .parse(&ReservedHosts::default())
+        .unwrap();
+
+        let available = AvailableBoundCredentialGrants {
+            grants: vec![codewire_access::DerivedBoundCredentialGrant {
+                environment_id: env.clone(),
+                environment_generation: 1,
+                profile: GrantProfile {
+                    id: AccessProfileId::parse("prof-1").unwrap(),
+                    revision: 1,
+                },
+                slot: BoundCredentialSlot::new(active_id.clone()),
+                credential_id: active_id.clone(),
+                owner: owner.clone(),
+                display_name: "Active".into(),
+                credential_revocation_generation: 0,
+                expires_at_unix: None,
+                binding: active_binding,
+            }],
+            withheld: BTreeMap::from([(
+                BoundCredentialSlot::new(revoked_id.clone()),
+                Withheld {
+                    credential: revoked_id.clone(),
+                    reason: WithheldReason::Revoked,
+                },
+            )]),
+            withheld_bindings: vec![WithheldBoundCredential {
+                slot: BoundCredentialSlot::new(revoked_id.clone()),
+                credential_id: revoked_id.clone(),
+                owner: owner.clone(),
+                binding: revoked_binding,
+                reason: WithheldReason::Revoked,
+            }],
+        };
+
+        let epoch = build_epoch_bound_credentials(&key, &env, available);
+
+        // Only the active credential is projected to the guest daemon.
+        let bridge = epoch.bridge_entries();
+        assert_eq!(bridge.len(), 1);
+        assert_eq!(bridge[0].hosts, vec!["api.vendor.example.com"]);
+
+        // Both active and revoked placeholders remain recognized on the front
+        // door so stale placeholders still hit `recheck_bound_record` ->
+        // `credential_revoked` after an epoch rollover.
+        let granted = epoch.granted().unwrap();
+        assert_eq!(granted.len(), 2);
+        assert_eq!(epoch.owner_for(&active_id), Some(&owner));
+        assert_eq!(epoch.owner_for(&revoked_id), Some(&owner));
+        let expected_revoked_ph = BoundCredentialPlaceholder::derive(&key, &env, &revoked_id, None);
+        assert!(granted.iter().any(|entry| {
+            entry.credential_id == revoked_id
+                && entry
+                    .placeholder
+                    .ct_eq(expected_revoked_ph.as_str().as_bytes())
+        }));
     }
 }

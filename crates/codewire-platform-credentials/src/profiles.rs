@@ -948,9 +948,8 @@ impl PlatformAccessProfileStore {
     }
 
     /// Non-secret host-bound generic credential metadata for an environment's
-    /// currently bound profile revision (#5043). Used by orchestration's
-    /// first-bind and egress services (which hold no KEK access) to derive
-    /// front-door interception hosts.
+    /// currently bound profile revision (#5043), including revoked and expired
+    /// rows so front-door interception stays active for stale placeholders.
     pub async fn bound_credential_bindings(
         &self,
         environment_id: &EnvironmentId,
@@ -960,7 +959,6 @@ impl PlatformAccessProfileStore {
             id: String,
             bound_binding: Option<String>,
         }
-        let now = i64::try_from(unix_now()?).map_err(|_| Error::ClockUnavailable)?;
         let rows: Vec<BoundBindingRow> = sqlx::query_as(
             "SELECT c.id, c.bound_binding::text AS bound_binding \
              FROM platform_environment_access_bindings b \
@@ -970,12 +968,9 @@ impl PlatformAccessProfileStore {
              WHERE b.environment_id = $1 \
                AND e.capability_slot LIKE 'bound/%' \
                AND c.provider = 'bound' \
-               AND c.status = 'active' \
-               AND (c.expires_at_unix IS NULL OR c.expires_at_unix > $2) \
              ORDER BY c.id",
         )
         .bind(environment_id.as_str())
-        .bind(now)
         .fetch_all(&self.pool)
         .await
         .map_err(database_error)?;

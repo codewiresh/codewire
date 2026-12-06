@@ -1294,3 +1294,113 @@ fn access_profile_all_credential_ids_includes_entries_and_bound_entries() {
     let ids: BTreeSet<&CredentialId> = profile.all_credential_ids().collect();
     assert_eq!(ids, BTreeSet::from([&api_id, &reg_id]));
 }
+
+#[test]
+fn derive_bound_credential_grants_keeps_withheld_bindings_and_hosts_for_revoked_and_expired() {
+    let catalog = builtin_provider_catalog();
+    let make_bound =
+        |id: &str, host: &str, status: CredentialStatus, expires: Option<u64>| CredentialMetadata {
+            id: CredentialId::parse(id).unwrap(),
+            placement: Placement::Platform,
+            owner: Owner::User(owner_id("user-one")),
+            provider: ProviderId::parse("bound").unwrap(),
+            display_name: id.into(),
+            authentication_kind: CredentialAuthKind::AccessToken,
+            account_hint: None,
+            status,
+            revocation_generation: 1,
+            expires_at_unix: expires,
+            ssh_public_key: None,
+            registry_binding: None,
+            bound_binding: Some(StoredBoundCredentialBinding {
+                hosts: vec![host.into()],
+                presentation: StoredPresentation::Basic {
+                    username: "git-bot".into(),
+                },
+                prefix: None,
+                env_var: None,
+            }),
+        };
+    let active = make_bound(
+        "cred-bound-act",
+        "active.vendor.example.com",
+        CredentialStatus::Active,
+        None,
+    );
+    let revoked = make_bound(
+        "cred-bound-rev",
+        "revoked.vendor.example.com",
+        CredentialStatus::Revoked,
+        None,
+    );
+    let expired = make_bound(
+        "cred-bound-exp",
+        "expired.vendor.example.com",
+        CredentialStatus::Active,
+        Some(1_700_000_000),
+    );
+    let credentials = BTreeMap::from([
+        (active.id.clone(), active.clone()),
+        (revoked.id.clone(), revoked.clone()),
+        (expired.id.clone(), expired.clone()),
+    ]);
+    let work = AccessProfile {
+        id: AccessProfileId::parse("profile-bound-withheld").unwrap(),
+        placement: Placement::Platform,
+        owner: Owner::User(owner_id("user-one")),
+        name: AccessProfileName::parse("work").unwrap(),
+        revision: 1,
+        entries: BTreeMap::new(),
+        bound_entries: BTreeMap::from([
+            (
+                BoundCredentialSlot::new(active.id.clone()),
+                active.id.clone(),
+            ),
+            (
+                BoundCredentialSlot::new(revoked.id.clone()),
+                revoked.id.clone(),
+            ),
+            (
+                BoundCredentialSlot::new(expired.id.clone()),
+                expired.id.clone(),
+            ),
+        ]),
+    };
+    let mut grant_context = context(credentials.keys().cloned());
+    grant_context.placement = GrantPlacement::Platform;
+    grant_context.organization_id = Some(owner_id("org-one"));
+    grant_context.allow_personal_credentials = true;
+
+    let derived = derive_bound_credential_grants(
+        &grant_context,
+        &binding(&work),
+        &work,
+        &credentials,
+        &catalog,
+        &ReservedHosts::default(),
+        1_800_000_000,
+    )
+    .unwrap();
+
+    assert_eq!(derived.grants.len(), 1);
+    assert_eq!(derived.grants[0].credential_id, active.id);
+    assert_eq!(derived.withheld.len(), 2);
+    assert_eq!(
+        derived.withheld[&BoundCredentialSlot::new(revoked.id.clone())].reason,
+        WithheldReason::Revoked
+    );
+    assert_eq!(
+        derived.withheld[&BoundCredentialSlot::new(expired.id.clone())].reason,
+        WithheldReason::Expired
+    );
+    assert_eq!(derived.withheld_bindings.len(), 2);
+    let all_hosts: BTreeSet<&str> = derived.all_hosts().collect();
+    assert_eq!(
+        all_hosts,
+        BTreeSet::from([
+            "active.vendor.example.com",
+            "revoked.vendor.example.com",
+            "expired.vendor.example.com",
+        ])
+    );
+}

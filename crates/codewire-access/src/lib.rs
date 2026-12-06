@@ -66,9 +66,9 @@ pub use front_door::{
 pub use grant::{
     AvailableBoundCredentialGrants, AvailableGrants, AvailableRegistryGrants,
     DerivedBoundCredentialGrant, DerivedGrant, DerivedRegistryGrant, GrantContext, GrantPlacement,
-    GrantProfile, UngrantedGitHub, Withheld, WithheldReason, derive_account_github_grant,
-    derive_available_grants, derive_bound_credential_grants, derive_grants, derive_registry_grants,
-    ungranted_github, validate_profile_entries,
+    GrantProfile, UngrantedGitHub, Withheld, WithheldBoundCredential, WithheldReason,
+    derive_account_github_grant, derive_available_grants, derive_bound_credential_grants,
+    derive_grants, derive_registry_grants, ungranted_github, validate_profile_entries,
 };
 pub use id::{
     AccessProfileId, AccessProfileName, AccessProfileReference, AccessProfileScope,

@@ -1170,7 +1170,7 @@ where
                 projection_config,
                 &bound,
                 &registry_grants.grants,
-                &bound_cred_grants.grants,
+                &bound_cred_grants,
             );
             tracing::Span::current().record("host_count", hosts.len());
             interception
@@ -1514,7 +1514,7 @@ fn interception_leaf_hosts<'a>(
     projection_config: Option<super::EpochProjectionConfig>,
     bound: &'a [codewire_access::FirstBindSecret],
     registry_grants: &'a [codewire_access::DerivedRegistryGrant],
-    bound_cred_grants: &'a [codewire_access::DerivedBoundCredentialGrant],
+    bound_cred_grants: &'a codewire_access::AvailableBoundCredentialGrants,
 ) -> BTreeSet<&'a str> {
     let claude_sign_in = projection_config.is_some_and(|config| {
         config.managed_credential_clients.anthropic_sign_in()
@@ -1546,11 +1546,7 @@ fn interception_leaf_hosts<'a>(
             hosts.insert(host.as_str());
         }
     }
-    for grant in bound_cred_grants {
-        for host in grant.binding.hosts() {
-            hosts.insert(host.as_str());
-        }
-    }
+    hosts.extend(bound_cred_grants.all_hosts());
     hosts
 }
 

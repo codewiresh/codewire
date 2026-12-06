@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AccessError, AccessProfile, AccessProfileId, BoundCredentialBinding, BoundCredentialSlot,
-    BoundHostConflict, BoundHostTable, CapabilitySlot, CredentialId, CredentialMetadata,
+    BoundHost, BoundHostConflict, BoundHostTable, CapabilitySlot, CredentialId, CredentialMetadata,
     CredentialStatus, EnvironmentAccessBinding, EnvironmentId, GrantPermission, Owner, OwnerId,
     Placement, ProviderCatalog, RegistryBinding, ReservedHosts,
 };
@@ -394,12 +394,42 @@ pub struct DerivedBoundCredentialGrant {
     pub binding: BoundCredentialBinding,
 }
 
+/// A selected generic host-bound credential withheld by its lifecycle
+/// (revoked, expired, or refresh-failed) (#5043). Kept separate from active
+/// `grants` so new epochs stop projecting it to guests while the front door
+/// keeps intercepting its hosts, signing its leaves, and refusing stale
+/// placeholders with `credential_revoked` or `credential_expired`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldBoundCredential {
+    pub slot: BoundCredentialSlot,
+    pub credential_id: CredentialId,
+    pub owner: Owner,
+    pub binding: BoundCredentialBinding,
+    pub reason: WithheldReason,
+}
+
 /// Admitted generic host-bound credential grants and lifecycle-withheld bound
 /// entries for one profile revision (#5043).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AvailableBoundCredentialGrants {
     pub grants: Vec<DerivedBoundCredentialGrant>,
     pub withheld: BTreeMap<BoundCredentialSlot, Withheld>,
+    pub withheld_bindings: Vec<WithheldBoundCredential>,
+}
+
+impl AvailableBoundCredentialGrants {
+    /// Every canonical host named by either an active or lifecycle-withheld
+    /// bound credential in this profile revision.
+    pub fn all_hosts(&self) -> impl Iterator<Item = &str> {
+        self.grants
+            .iter()
+            .flat_map(|grant| grant.binding.hosts().map(BoundHost::as_str))
+            .chain(
+                self.withheld_bindings
+                    .iter()
+                    .flat_map(|entry| entry.binding.hosts().map(BoundHost::as_str)),
+            )
+    }
 }
 
 /// Evaluate the generic host-bound credentials (`header` and `basic`) selected
@@ -431,6 +461,7 @@ pub fn derive_bound_credential_grants(
 
     let mut grants = Vec::with_capacity(profile.bound_entries.len());
     let mut withheld = BTreeMap::new();
+    let mut withheld_bindings = Vec::new();
     for (slot, credential_id) in &profile.bound_entries {
         if !context.authorized_credentials.contains(credential_id) {
             return Err(AccessError::CredentialNotAuthorized {
@@ -447,52 +478,6 @@ pub fn derive_bound_credential_grants(
             continue;
         }
         validate_credential_owner(context, &profile.owner, credential)?;
-        match credential.status {
-            CredentialStatus::Active => {}
-            CredentialStatus::Expired => {
-                withheld.insert(
-                    slot.clone(),
-                    Withheld {
-                        credential: credential_id.clone(),
-                        reason: WithheldReason::Expired,
-                    },
-                );
-                continue;
-            }
-            CredentialStatus::Revoked => {
-                withheld.insert(
-                    slot.clone(),
-                    Withheld {
-                        credential: credential_id.clone(),
-                        reason: WithheldReason::Revoked,
-                    },
-                );
-                continue;
-            }
-            CredentialStatus::RefreshFailed => {
-                withheld.insert(
-                    slot.clone(),
-                    Withheld {
-                        credential: credential_id.clone(),
-                        reason: WithheldReason::NeedsReconnect,
-                    },
-                );
-                continue;
-            }
-        }
-        if credential
-            .expires_at_unix
-            .is_some_and(|expires_at| expires_at <= now_unix)
-        {
-            withheld.insert(
-                slot.clone(),
-                Withheld {
-                    credential: credential_id.clone(),
-                    reason: WithheldReason::Expired,
-                },
-            );
-            continue;
-        }
         let stored_binding =
             credential
                 .bound_binding
@@ -505,6 +490,36 @@ pub fn derive_bound_credential_grants(
             .map_err(|_| AccessError::InvalidField {
                 field: "bound credential metadata",
             })?;
+        let withheld_reason = match credential.status {
+            CredentialStatus::Active
+                if credential
+                    .expires_at_unix
+                    .is_some_and(|expires_at| expires_at <= now_unix) =>
+            {
+                Some(WithheldReason::Expired)
+            }
+            CredentialStatus::Active => None,
+            CredentialStatus::Expired => Some(WithheldReason::Expired),
+            CredentialStatus::Revoked => Some(WithheldReason::Revoked),
+            CredentialStatus::RefreshFailed => Some(WithheldReason::NeedsReconnect),
+        };
+        if let Some(reason) = withheld_reason {
+            withheld.insert(
+                slot.clone(),
+                Withheld {
+                    credential: credential_id.clone(),
+                    reason,
+                },
+            );
+            withheld_bindings.push(WithheldBoundCredential {
+                slot: slot.clone(),
+                credential_id: credential_id.clone(),
+                owner: credential.owner.clone(),
+                binding: parsed,
+                reason,
+            });
+            continue;
+        }
         grants.push(DerivedBoundCredentialGrant {
             environment_id: context.environment_id.clone(),
             environment_generation: context.environment_generation,
@@ -521,7 +536,11 @@ pub fn derive_bound_credential_grants(
             binding: parsed,
         });
     }
-    Ok(AvailableBoundCredentialGrants { grants, withheld })
+    Ok(AvailableBoundCredentialGrants {
+        grants,
+        withheld,
+        withheld_bindings,
+    })
 }
 
 /// Grants for one bound profile revision, admitted one capability at a time.

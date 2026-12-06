@@ -1664,3 +1664,131 @@ async fn account_github_without_a_binding_says_why_it_has_no_grant() -> Result<(
     .await;
     db.finish(result).await
 }
+
+/// Revoking or expiring the last active bound credential on a host must not
+/// drop that host from `bound_credential_bindings` (which drives `cw-egress`
+/// interception) or `AvailableBoundCredentialGrants::all_hosts` (which drives
+/// front-door leaf signing), while `grants` stops projecting it (#5043).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn bound_credential_bindings_keeps_hosts_after_revoke_and_expiry() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let user = db.user("bound-revoke").await?;
+        let org = db.organization("bound-revoke").await?;
+        let store = db.store(Arc::new(SyntheticKek::default()));
+        let profiles = profiles(&db);
+
+        let revoked_prep = store
+            .prepare_bound_creation(
+                &user,
+                "Bound Revoke".into(),
+                codewire_access::StoredBoundCredentialBinding {
+                    hosts: vec!["forge.vendor.example.com".into()],
+                    presentation: codewire_access::StoredPresentation::Basic {
+                        username: "git-bot".into(),
+                    },
+                    prefix: None,
+                    env_var: None,
+                },
+                None,
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let expired_prep = store
+            .prepare_bound_creation(
+                &user,
+                "Bound Expired".into(),
+                codewire_access::StoredBoundCredentialBinding {
+                    hosts: vec!["api.vendor.example.com".into()],
+                    presentation: codewire_access::StoredPresentation::Header {
+                        headers: vec!["authorization".into()],
+                        scheme: Some("Bearer".into()),
+                    },
+                    prefix: None,
+                    env_var: Some("VENDOR_TOKEN".into()),
+                },
+                Some(1_000_000_000),
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let mut tx = db.pool.begin().await?;
+        let revoked_cred = store
+            .create_prepared_in(&mut tx, &user, revoked_prep)
+            .await?;
+        let expired_cred = store
+            .create_prepared_in(&mut tx, &user, expired_prep)
+            .await?;
+        tx.commit().await?;
+
+        let bound_entries = BTreeMap::from([
+            (
+                codewire_access::BoundCredentialSlot::new(revoked_cred.metadata.id.clone()),
+                revoked_cred.metadata.id.clone(),
+            ),
+            (
+                codewire_access::BoundCredentialSlot::new(expired_cred.metadata.id.clone()),
+                expired_cred.metadata.id.clone(),
+            ),
+        ]);
+        let profile = profiles
+            .create_with_bound(&user, name("bound-revoke"), BTreeMap::new(), bound_entries)
+            .await?;
+        let ctx = environment(
+            &db,
+            &user,
+            &org,
+            "bound-revoke-env",
+            &[
+                revoked_cred.metadata.id.clone(),
+                expired_cred.metadata.id.clone(),
+            ],
+        )
+        .await?;
+        profiles
+            .create_binding(
+                &ctx,
+                binding(&ctx, &profile),
+                &PersonalConfirmation::SignIn(user.id().clone()),
+            )
+            .await?;
+
+        // Revoke the only active bound credential on `forge.vendor.example`.
+        store
+            .revoke(&user, &revoked_cred.metadata.id, revoked_cred.version)
+            .await?;
+
+        // Both revoked and expired bindings stay in `bound_credential_bindings`
+        // so `cw-egress` keeps intercepting their hosts.
+        let bindings = profiles
+            .bound_credential_bindings(&ctx.environment_id)
+            .await?;
+        let binding_hosts: BTreeSet<String> = bindings
+            .iter()
+            .flat_map(|(_, b)| b.hosts.iter().cloned())
+            .collect();
+        ensure!(
+            binding_hosts
+                == BTreeSet::from([
+                    "api.vendor.example.com".to_owned(),
+                    "forge.vendor.example.com".to_owned(),
+                ])
+        );
+
+        // Neither credential is active in `grants`, yet both remain in
+        // `withheld` and `withheld_bindings` with `all_hosts()` intact.
+        let evaluated = profiles
+            .evaluate_bound_credential_grants(&ctx, &codewire_access::ReservedHosts::default())
+            .await?;
+        ensure!(evaluated.grants.is_empty());
+        ensure!(evaluated.withheld.len() == 2);
+        ensure!(evaluated.withheld_bindings.len() == 2);
+        let all_hosts: BTreeSet<&str> = evaluated.all_hosts().collect();
+        ensure!(
+            all_hosts == BTreeSet::from(["api.vendor.example.com", "forge.vendor.example.com"])
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
