@@ -10,16 +10,16 @@ and egress" defines Mesh. The user docs are
 
 The dashboard steps are written first, as the owner's rule of 2026-11-15
 (#3013) requires: a review refuses dashboard code this file does not
-describe. Every step reads "not yet observed".
+describe.
 
 ## Where the walk stands
 
-Updated 2026-11-16. A Sandbox is recorded on Dev and on Production separately.
+Updated 2026-12-06. A Sandbox is recorded on Dev and on Production separately.
 
 | ID | Issue | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
 | `mesh-cli` | #3350 | not yet observed | not yet observed | not yet observed |
-| `mesh-sandbox-network` | #5115 | not yet observed | not yet observed | not yet observed |
+| `mesh-sandbox-network` | #5115 | not yet observed | observed 2026-12-06 (`0b06869b4d`) | not yet observed |
 | `mesh-networks-page` | #5118 | not yet observed | not yet observed | not yet observed |
 | `mesh-network-on-create` | #5119 | not yet observed | not yet observed | not yet observed |
 
@@ -138,7 +138,50 @@ Issue: #5115.
   page offers no way to move it. Until #5118 lands the organization Mesh
   Networks page, the "Mesh Networks" link on a detached Sandbox points to
   `/docs/agents/mesh`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Observed on Dev, 2026-12-06, Dev running source `0b06869b4d`
+    (`codewire/deploy` `b70785d844`, including #7184 `69e74737b0`, `cw v0.4.51`,
+    synthetic `personal-walk` identity in organization `codewire-dev-personal-walk`):
+    - Created throwaway Mesh Network `mesh-walk-5115-20261206084025`, attached
+      Sandbox `mesh-walk-5115-a-084025` (`--network cloud:mesh-walk-5115-20261206084025`),
+      and detached Sandbox `mesh-walk-5115-c-084025` (`--no-network`), and
+      published port `8000` (`web-walk`) on `mesh-walk-5115-a-084025`.
+    - Confirmed `/assets/codewire/terminal-readiness-v8.js` served on the live
+      Dev Sandbox page.
+    - **Detached Sandbox (`mesh-walk-5115-c-084025`):** `cw --cloud info --output json`
+      reported `network: null`, `network_state: null`; both the title details
+      popover (`#sandbox-details-card`) and More actions menu rendered
+      `Not on a Mesh Network · Mesh Networks`, with a visible `Mesh Networks`
+      link pointing to `/docs/agents/mesh`.
+    - **Attached Sandbox (`mesh-walk-5115-a-084025`):** `cw --cloud info --output json`
+      reported `network: "mesh-walk-5115-20261206084025"`, `network_state: "attached"`
+      (also observed transitioning from `pending` to `attached` during startup);
+      both the title details popover and More actions menu rendered
+      `mesh-walk-5115-20261206084025 · attached`.
+    - **Ports dialog (Edit Sandbox → Ports):** the published port `8000`
+      (`web-walk`) row displayed `Internal port 8000 · Sandbox creator` and
+      `Members of mesh-walk-5115-20261206084025 reach this port`; the dialog
+      help displayed `cw network connect mesh-walk-5115-a-084025 8000` and
+      `Unpublished ports are reached by no one.`.
+    - **Zero polling and live revoke without reload:** over 4 s idle on the
+      open Sandbox page, 0 `/_fragments/terminal-readiness` requests were sent.
+      Running `cw --cloud network revoke --org … --network mesh-walk-5115-20261206084025 mesh-walk-5115-a-084025`
+      with the page left open triggered 1 live `/_fragments/terminal-readiness?fields=mesh`
+      request via SSE and updated both `[data-sandbox-mesh-network]` views in
+      place within 2.2 s to `mesh-walk-5115-20261206084025 · revoked by a network owner`,
+      matching `cw --cloud info --output json` (`network_state: "revoked"`).
+    - **Cleanup:** removed both scratch Sandboxes and deleted
+      `mesh-walk-5115-20261206084025`; CLI and browser sessions signed out cleanly.
+    - **Failure states (`mesh_unreachable`, `network_not_found`, `not_a_member`,
+      `node_name_taken`, `refused`):** not forced on live Dev; pinned with
+      identical server responses by
+      `sandbox_details_renders_mesh_network_attached_pending_revoked_detached_and_every_failure`
+      (`crates/codewire-dashboard-web/src/routes/environments/tests/mesh_network.rs`),
+      `Sandbox details Mesh Network line updates live across attachment states without reload`
+      (`apps/dashboard/e2e/ssr-dashboard.durable-terminal.ssr.ts`), and
+      `db_mesh_attachment_changes_emit_sandbox_live_events`
+      (`crates/codewire-orchestration/src/api/live/database_tests.rs`).
+  - Kind and Production: not yet observed.
 
 ## `mesh-networks-page`: an organization's Mesh Networks in the dashboard
 
