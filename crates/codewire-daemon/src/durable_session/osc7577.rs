@@ -5,11 +5,12 @@
 //! - Every PTY launch receives a fresh cryptographic per-PTY `OSC7577_TOKEN`
 //!   injected ONLY into the child PTY environment (never logged, never written
 //!   to disk, never returned over RPC, zeroized on drop).
-//! - Incoming `ESC ] 7577 ; ... (BEL | ST)` sequences are authenticated with
-//!   constant-time HMAC-SHA256 over the canonical fields (`v`, `pid`, `time`,
-//!   `argv`, `cwd` or `state=clear`), checked for timestamp freshness and PID
-//!   plausibility, and checked against a strict executable + flag allowlist
-//!   before persisting a sanitized `PersistedResumeSpec`.
+//! - Incoming `ESC ] 7577 ; <body> :mac=<hex> (BEL | ST)` sequences are
+//!   authenticated with constant-time SHA-256 MAC (`SHA-256(body + ":" + token)`)
+//!   per the OSC 7577 Program Resume Protocol (`pid`, `time`, comma-separated
+//!   base64 `argv`, optional base64 `cwd`, or `clear=1`), checked for timestamp
+//!   freshness and PID lineage, and checked against a strict executable + flag
+//!   allowlist before persisting a sanitized `PersistedResumeSpec`.
 //! - Persisted resume specs are re-validated against the allowlist and allowed
 //!   working-directory roots before execution on session restart.
 
@@ -42,6 +43,7 @@ impl PtyToken {
         let mut hex = String::with_capacity(64);
         for byte in a.as_bytes().iter().chain(b.as_bytes().iter()) {
             use std::fmt::Write as _;
+            // Writing hex into a String never fails.
             let _ = write!(&mut hex, "{byte:02x}");
         }
         Self(Zeroizing::new(hex))
@@ -90,6 +92,7 @@ pub(super) struct Osc7577Tracker {
     token: Option<PtyToken>,
     root_pid: Option<u32>,
     allowed_roots: Vec<PathBuf>,
+    default_cwd: Option<String>,
 }
 
 impl Osc7577Tracker {
@@ -98,12 +101,14 @@ impl Osc7577Tracker {
         token: PtyToken,
         root_pid: Option<u32>,
         allowed_roots: Vec<PathBuf>,
+        default_cwd: Option<String>,
     ) {
         self.parser = ParserState::Ground;
         self.buf.clear();
         self.token = Some(token);
         self.root_pid = root_pid;
         self.allowed_roots = allowed_roots;
+        self.default_cwd = default_cwd;
     }
 
     pub(super) fn disarm(&mut self) {
@@ -111,6 +116,7 @@ impl Osc7577Tracker {
         self.buf.clear();
         self.token = None;
         self.root_pid = None;
+        self.default_cwd = None;
     }
 
     pub(super) fn feed(&mut self, data: &[u8]) -> Option<Osc7577Update> {
@@ -195,43 +201,26 @@ impl Osc7577Tracker {
     fn finish_sequence(&mut self) -> Option<Osc7577Update> {
         let raw = std::mem::take(&mut self.buf);
         let token = self.token.as_ref()?;
-        let payload = std::str::from_utf8(&raw).ok()?.trim();
+        let payload = std::str::from_utf8(&raw).ok()?;
         let now = now_unix_seconds();
         verify_sequence(
             payload,
             token.as_str(),
             self.root_pid,
             &self.allowed_roots,
+            self.default_cwd.as_deref(),
             now,
         )
     }
 }
 
-/// Computes HMAC-SHA256 (`RFC 2104`) without adding crate dependencies.
-pub(super) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
+/// Computes the OSC 7577 suffix-keyed SHA-256 MAC (`SHA-256(body + ":" + token)`).
+pub(super) fn osc7577_mac(body: &str, token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    hasher.update(b":");
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
 }
 
 fn decode_hex_32(input: &str) -> Option<[u8; 32]> {
@@ -262,35 +251,38 @@ fn verify_sequence(
     token: &str,
     root_pid: Option<u32>,
     allowed_roots: &[PathBuf],
+    default_cwd: Option<&str>,
     now_secs: i64,
 ) -> Option<Osc7577Update> {
-    let mut version: Option<&str> = None;
+    let (body, mac_hex) = payload.rsplit_once(":mac=")?;
+    let provided_mac = decode_hex_32(mac_hex)?;
+    let expected_mac = osc7577_mac(body, token);
+    if !bool::from(expected_mac.ct_eq(&provided_mac)) {
+        return None;
+    }
+
     let mut pid_str: Option<&str> = None;
     let mut time_str: Option<&str> = None;
-    let mut state_str: Option<&str> = None;
-    let mut argv_b64: Option<&str> = None;
+    let mut clear_str: Option<&str> = None;
+    let mut argv_raw: Option<&str> = None;
     let mut cwd_b64: Option<&str> = None;
-    let mut mac_hex: Option<&str> = None;
 
-    for part in payload.split(':') {
+    for part in body.split(':') {
         let (key, value) = part.split_once('=')?;
-        match key.trim() {
-            "v" => version = Some(value.trim()),
-            "pid" => pid_str = Some(value.trim()),
-            "time" => time_str = Some(value.trim()),
-            "state" => state_str = Some(value.trim()),
-            "argv" => argv_b64 = Some(value.trim()),
-            "cwd" => cwd_b64 = Some(value.trim()),
-            "mac" => mac_hex = Some(value.trim()),
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "pid" if pid_str.is_none() => pid_str = Some(value),
+            "time" if time_str.is_none() => time_str = Some(value),
+            "clear" if clear_str.is_none() => clear_str = Some(value),
+            "argv" if argv_raw.is_none() => argv_raw = Some(value),
+            "cwd" if cwd_b64.is_none() => cwd_b64 = Some(value),
             _ => return None,
         }
     }
 
-    if version != Some("1") {
-        return None;
-    }
-    let pid_raw = pid_str?;
-    let pid: u32 = pid_raw.parse().ok()?;
+    let pid: u32 = pid_str?.parse().ok()?;
     if pid == 0 {
         return None;
     }
@@ -300,41 +292,27 @@ fn verify_sequence(
         return None;
     }
 
-    let time_raw = time_str?;
-    let time_secs: i64 = time_raw.parse().ok()?;
-    if (now_secs - time_secs).abs() > MAX_CLOCK_SKEW_SECS {
+    let time_secs: i64 = time_str?.parse().ok()?;
+    let skew = now_secs.checked_sub(time_secs)?.unsigned_abs();
+    if skew > u64::try_from(MAX_CLOCK_SKEW_SECS).ok()? {
         return None;
     }
 
-    let provided_mac = decode_hex_32(mac_hex?)?;
-
-    if state_str == Some("clear") {
-        if argv_b64.is_some() || cwd_b64.is_some() {
-            return None;
-        }
-        let canonical = format!("v=1:pid={pid_raw}:time={time_raw}:state=clear");
-        let expected_mac = hmac_sha256(token.as_bytes(), canonical.as_bytes());
-        if !bool::from(expected_mac.ct_eq(&provided_mac)) {
+    if let Some(clear) = clear_str {
+        if clear != "1" || argv_raw.is_some() || cwd_b64.is_some() {
             return None;
         }
         return Some(Osc7577Update::Cleared);
     }
 
-    if state_str.is_some() {
-        return None;
-    }
-    let argv_raw = argv_b64?;
-    let cwd_raw = cwd_b64?;
-    let canonical = format!("v=1:pid={pid_raw}:time={time_raw}:argv={argv_raw}:cwd={cwd_raw}");
-    let expected_mac = hmac_sha256(token.as_bytes(), canonical.as_bytes());
-    if !bool::from(expected_mac.ct_eq(&provided_mac)) {
-        return None;
-    }
-
-    let argv_bytes = decode_base64(argv_raw)?;
-    let cwd_bytes = decode_base64(cwd_raw)?;
-    let cwd = std::str::from_utf8(&cwd_bytes).ok()?.trim().to_owned();
-    let argv = parse_argv(&argv_bytes)?;
+    let argv = parse_comma_base64_argv(argv_raw?)?;
+    let cwd = match cwd_b64 {
+        Some(encoded) => {
+            let cwd_bytes = decode_base64(encoded)?;
+            std::str::from_utf8(&cwd_bytes).ok()?.to_owned()
+        }
+        None => default_cwd?.to_owned(),
+    };
 
     if !validate_allowlisted_resume(&argv, &cwd, allowed_roots) {
         return None;
@@ -386,26 +364,17 @@ fn linux_ppid(pid: u32) -> Option<u32> {
     fields.next()?.parse().ok()
 }
 
-fn parse_argv(raw: &[u8]) -> Option<Vec<String>> {
+fn parse_comma_base64_argv(raw: &str) -> Option<Vec<String>> {
     if raw.is_empty() || raw.len() > MAX_OSC_BYTES {
         return None;
     }
-    let items: Vec<String> = if raw.first() == Some(&b'[') {
-        serde_json::from_slice(raw).ok()?
-    } else {
-        let mut out = Vec::new();
-        for slice in raw.split(|&b| b == 0) {
-            if slice.is_empty() {
-                continue;
-            }
-            out.push(std::str::from_utf8(slice).ok()?.to_owned());
+    let mut items = Vec::new();
+    for encoded in raw.split(',') {
+        if encoded.is_empty() || items.len() >= MAX_ARGV_ITEMS {
+            return None;
         }
-        out
-    };
-    if items.is_empty() || items.len() > MAX_ARGV_ITEMS {
-        return None;
-    }
-    for arg in &items {
+        let bytes = decode_base64(encoded)?;
+        let arg = std::str::from_utf8(&bytes).ok()?.to_owned();
         if arg.is_empty()
             || arg.len() > MAX_ARG_BYTES
             || arg.chars().any(char::is_control)
@@ -413,6 +382,10 @@ fn parse_argv(raw: &[u8]) -> Option<Vec<String>> {
         {
             return None;
         }
+        items.push(arg);
+    }
+    if items.is_empty() {
+        return None;
     }
     Some(items)
 }
@@ -535,7 +508,8 @@ fn validate_nvim_args(args: &[String]) -> bool {
 fn now_unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or(0)
 }
 
@@ -612,19 +586,27 @@ mod tests {
         out
     }
 
-    fn sign_register(token: &str, pid: u32, time: i64, argv: &[&str], cwd: &str) -> String {
-        let argv_json = serde_json::to_vec(argv).unwrap();
-        let argv_b64 = b64(&argv_json);
-        let cwd_b64 = b64(cwd.as_bytes());
-        let canonical = format!("v=1:pid={pid}:time={time}:argv={argv_b64}:cwd={cwd_b64}");
-        let mac = hex_encode(&hmac_sha256(token.as_bytes(), canonical.as_bytes()));
-        format!("\x1b]7577;{canonical}:mac={mac}\x1b\\")
+    fn sign_register(token: &str, pid: u32, time: i64, argv: &[&str], cwd: Option<&str>) -> String {
+        let argv_b64 = argv
+            .iter()
+            .map(|arg| b64(arg.as_bytes()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let body = match cwd {
+            Some(dir) => {
+                let cwd_b64 = b64(dir.as_bytes());
+                format!("pid={pid}:time={time}:argv={argv_b64}:cwd={cwd_b64}")
+            }
+            None => format!("pid={pid}:time={time}:argv={argv_b64}"),
+        };
+        let mac = hex_encode(&osc7577_mac(&body, token));
+        format!("\x1b]7577;{body}:mac={mac}\x1b\\")
     }
 
     fn sign_clear(token: &str, pid: u32, time: i64) -> String {
-        let canonical = format!("v=1:pid={pid}:time={time}:state=clear");
-        let mac = hex_encode(&hmac_sha256(token.as_bytes(), canonical.as_bytes()));
-        format!("\x1b]7577;{canonical}:mac={mac}\x07")
+        let body = format!("pid={pid}:time={time}:clear=1");
+        let mac = hex_encode(&osc7577_mac(&body, token));
+        format!("\x1b]7577;{body}:mac={mac}\x07")
     }
 
     #[test]
@@ -637,11 +619,16 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_signed_allowlisted_resume_and_clear() {
+    fn accepts_valid_signed_allowlisted_resume_optional_cwd_chunked_and_clear() {
         let token = PtyToken::generate();
         let token_copy = token.as_str().to_owned();
         let mut tracker = Osc7577Tracker::default();
-        tracker.arm(token, Some(4242), vec![PathBuf::from("/workspace")]);
+        tracker.arm(
+            token,
+            Some(4242),
+            vec![PathBuf::from("/workspace")],
+            Some("/workspace/default".into()),
+        );
 
         let now = now_unix_seconds();
         let seq = sign_register(
@@ -649,18 +636,33 @@ mod tests {
             4242,
             now,
             &["claude", "--resume", "sess_123"],
-            "/workspace/app",
+            Some("/workspace/app"),
         );
-        let update = tracker
-            .feed(seq.as_bytes())
-            .expect("valid signed allowlisted sequence accepted");
+        // Feed split across small chunks to exercise streaming parser state.
+        let mut update = None;
+        for chunk in seq.as_bytes().chunks(7) {
+            if let Some(u) = tracker.feed(chunk) {
+                update = Some(u);
+            }
+        }
         assert_eq!(
-            update,
+            update.expect("valid signed allowlisted sequence accepted"),
             Osc7577Update::Registered(PersistedResumeSpec {
                 argv: vec!["claude".into(), "--resume".into(), "sess_123".into()],
                 cwd: "/workspace/app".into(),
                 recorded_at_seconds: now,
             })
+        );
+
+        // Omitting optional cwd falls back to the armed default_cwd.
+        let no_cwd = sign_register(&token_copy, 4242, now, &["nvim", "-S", "s.vim"], None);
+        assert_eq!(
+            tracker.feed(no_cwd.as_bytes()),
+            Some(Osc7577Update::Registered(PersistedResumeSpec {
+                argv: vec!["nvim".into(), "-S".into(), "s.vim".into()],
+                cwd: "/workspace/default".into(),
+                recorded_at_seconds: now,
+            }))
         );
 
         let clear = sign_clear(&token_copy, 4242, now);
@@ -672,7 +674,12 @@ mod tests {
         let token = PtyToken::generate();
         let token_copy = token.as_str().to_owned();
         let mut tracker = Osc7577Tracker::default();
-        tracker.arm(token, Some(4242), vec![PathBuf::from("/workspace")]);
+        tracker.arm(
+            token,
+            Some(4242),
+            vec![PathBuf::from("/workspace")],
+            Some("/workspace".into()),
+        );
         let now = now_unix_seconds();
 
         // Wrong MAC (signed with wrong token).
@@ -681,9 +688,22 @@ mod tests {
             4242,
             now,
             &["claude", "--resume", "abc"],
-            "/workspace",
+            Some("/workspace"),
         );
         assert!(tracker.feed(bad_mac.as_bytes()).is_none());
+
+        // Missing MAC.
+        let no_mac = format!(
+            "\x1b]7577;pid=4242:time={now}:argv={}\x1b\\",
+            b64(b"claude")
+        );
+        assert!(tracker.feed(no_mac.as_bytes()).is_none());
+
+        // Legacy bespoke v=1 / state=clear format must be refused.
+        let legacy_clear_body = format!("v=1:pid=4242:time={now}:state=clear");
+        let legacy_clear_mac = hex_encode(&osc7577_mac(&legacy_clear_body, &token_copy));
+        let legacy_clear = format!("\x1b]7577;{legacy_clear_body}:mac={legacy_clear_mac}\x1b\\");
+        assert!(tracker.feed(legacy_clear.as_bytes()).is_none());
 
         // Wrong PID (not root_pid and not a descendant).
         let bad_pid = sign_register(
@@ -691,7 +711,7 @@ mod tests {
             1,
             now,
             &["claude", "--resume", "abc"],
-            "/workspace",
+            Some("/workspace"),
         );
         assert!(tracker.feed(bad_pid.as_bytes()).is_none());
 
@@ -701,7 +721,7 @@ mod tests {
             4242,
             now - 600,
             &["claude", "--resume", "abc"],
-            "/workspace",
+            Some("/workspace"),
         );
         assert!(tracker.feed(stale.as_bytes()).is_none());
 
@@ -711,12 +731,18 @@ mod tests {
             4242,
             now,
             &["/bin/sh", "-c", "id"],
-            "/workspace",
+            Some("/workspace"),
         );
         assert!(tracker.feed(shell.as_bytes()).is_none());
 
         // Disallowed flag on allowlisted binary (nvim -c).
-        let nvim_eval = sign_register(&token_copy, 4242, now, &["nvim", "-c", "!id"], "/workspace");
+        let nvim_eval = sign_register(
+            &token_copy,
+            4242,
+            now,
+            &["nvim", "-c", "!id"],
+            Some("/workspace"),
+        );
         assert!(tracker.feed(nvim_eval.as_bytes()).is_none());
 
         // Path traversal in cwd.
@@ -725,12 +751,18 @@ mod tests {
             4242,
             now,
             &["claude", "--continue"],
-            "/workspace/../etc",
+            Some("/workspace/../etc"),
         );
         assert!(tracker.feed(bad_cwd.as_bytes()).is_none());
 
         // cwd outside allowed roots.
-        let outside_cwd = sign_register(&token_copy, 4242, now, &["claude", "--continue"], "/etc");
+        let outside_cwd = sign_register(
+            &token_copy,
+            4242,
+            now,
+            &["claude", "--continue"],
+            Some("/etc"),
+        );
         assert!(tracker.feed(outside_cwd.as_bytes()).is_none());
     }
 }

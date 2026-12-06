@@ -961,13 +961,14 @@ the Sandbox row (#7039).
   observing never wakes a suspended VM).
 - **OSC 7577 (Program Resume Protocol):** `codewire-daemon` injects a
   cryptographically random per-PTY `OSC7577_TOKEN` (never logged or returned
-  over RPC), verifies constant-time HMAC signatures on `OSC 7577` resume
-  registrations (`pid`, `time`, `argv`, `cwd`, `mac`), and enforces a strict
+  over RPC), verifies constant-time SHA-256 MAC signatures (`SHA-256(body + ":" + token)`)
+  on `OSC 7577` resume registrations (`pid`, `time`, comma-separated base64 `argv`,
+  optional base64 `cwd`, `clear=1`, trailing `mac`), and enforces a strict
   executable and flag allowlist before offering or executing session restoration
   after a Sandbox restart or daemon crash. When `cw attach` or `cw run` runs
   inside Rex or Herdr with `OSC7577_TOKEN` set, `cw` emits a signed OSC 7577
-  resume record alongside its existing OSC 7501 status record and clears it on
-  clean detach or exit.
+  resume record alongside its existing OSC 7501 status record and clears it
+  (`clear=1`) on clean detach or exit.
 
 See [docs/journeys/sidebar-sessions.md](docs/journeys/sidebar-sessions.md).
 

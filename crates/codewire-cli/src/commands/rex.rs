@@ -563,7 +563,7 @@ impl RexStatus {
     pub(crate) fn new(environment: &str, session: &str) -> Self {
         use std::io::IsTerminal as _;
         let is_tty = std::io::stdout().is_terminal();
-        let inside = std::env::var_os("REX_SESSION").is_some_and(|session| !session.is_empty());
+        let inside = inside_rex(&|name| std::env::var_os(name));
         let osc7577_token = is_tty
             .then(|| {
                 std::env::var("OSC7577_TOKEN")
@@ -646,41 +646,32 @@ impl Drop for RexStatus {
     }
 }
 
+fn inside_rex(var: &dyn Fn(&str) -> Option<OsString>) -> bool {
+    var("REX_BLOCK").is_some_and(|value| !value.is_empty())
+        || var("REX_SESSION").is_some_and(|value| !value.is_empty())
+        || var("TERM_PROGRAM").is_some_and(|value| value == "rex")
+}
+
 fn now_unix_seconds() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
         .unwrap_or(0)
 }
 
-fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+/// Computes the OSC 7577 suffix-keyed SHA-256 MAC (`SHA-256(body + ":" + token)`).
+fn osc7577_mac_hex(body: &str, token: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    let digest = outer.finalize();
+    let mut hasher = Sha256::new();
+    hasher.update(body.as_bytes());
+    hasher.update(b":");
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
+        // Writing hex into a String never fails.
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
@@ -714,18 +705,21 @@ fn osc7577_register_record(
         return None;
     }
     let argv = ["cw", "attach", environment, "--session", session];
-    let argv_json = serde_json::to_vec(&argv).ok()?;
-    let argv_b64 = base64::engine::general_purpose::STANDARD.encode(argv_json);
+    let argv_b64 = argv
+        .iter()
+        .map(|arg| base64::engine::general_purpose::STANDARD.encode(arg.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
     let cwd_b64 = base64::engine::general_purpose::STANDARD.encode(cwd.as_bytes());
-    let canonical = format!("v=1:pid={pid}:time={time_secs}:argv={argv_b64}:cwd={cwd_b64}");
-    let mac = hmac_sha256_hex(token.as_bytes(), canonical.as_bytes());
-    Some(format!("\x1b]7577;{canonical}:mac={mac}\x1b\\"))
+    let body = format!("pid={pid}:time={time_secs}:argv={argv_b64}:cwd={cwd_b64}");
+    let mac = osc7577_mac_hex(&body, token);
+    Some(format!("\x1b]7577;{body}:mac={mac}\x1b\\"))
 }
 
 fn osc7577_clear_record(token: &str, pid: u32, time_secs: i64) -> String {
-    let canonical = format!("v=1:pid={pid}:time={time_secs}:state=clear");
-    let mac = hmac_sha256_hex(token.as_bytes(), canonical.as_bytes());
-    format!("\x1b]7577;{canonical}:mac={mac}\x1b\\")
+    let body = format!("pid={pid}:time={time_secs}:clear=1");
+    let mac = osc7577_mac_hex(&body, token);
+    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
 }
 
 const RECORD: &str = "codewire/session";
@@ -900,10 +894,22 @@ mod tests {
     }
 
     #[test]
+    fn inside_rex_recognizes_rex_block_session_and_term_program() {
+        assert!(inside_rex(&vars(&[("REX_BLOCK", "block:abc")])));
+        assert!(inside_rex(&vars(&[("REX_SESSION", "session:abc")])));
+        assert!(inside_rex(&vars(&[("TERM_PROGRAM", "rex")])));
+        assert!(!inside_rex(&vars(&[("TERM_PROGRAM", "xterm")])));
+        assert!(!inside_rex(&vars(&[
+            ("REX_BLOCK", ""),
+            ("REX_SESSION", "")
+        ])));
+    }
+
+    #[test]
     fn osc7577_register_and_clear_records_are_signed_and_credential_free() {
-        let test_key = "0".repeat(64);
+        let test_key = "test-osc7577-token-val";
         let seq = osc7577_register_record(
-            &test_key,
+            test_key,
             4242,
             1_700_000_000,
             "codewire-core",
@@ -911,43 +917,56 @@ mod tests {
             "/workspace",
         )
         .expect("signed OSC 7577 register record");
-        assert!(seq.starts_with("\x1b]7577;v=1:pid=4242:time=1700000000:argv="));
+        assert!(seq.starts_with("\x1b]7577;pid=4242:time=1700000000:argv="));
         assert!(seq.ends_with("\x1b\\"));
-        assert!(
-            !seq.contains(&test_key),
-            "key must never appear in sequence"
-        );
+        assert!(!seq.contains(test_key), "key must never appear in sequence");
 
-        // Verify payload argv decodes strictly to `cw attach <env> --session <id>`.
+        // Verify payload argv decodes strictly to `cw attach <env> --session <id>`
+        // using comma-separated base64 elements per the OSC 7577 specification.
         let inner = &seq[7..seq.len() - 2];
-        let (canonical, mac_part) = inner.rsplit_once(":mac=").expect("mac suffix");
-        assert_eq!(
-            mac_part,
-            hmac_sha256_hex(test_key.as_bytes(), canonical.as_bytes())
-        );
-        let argv_b64 = canonical
+        let (body, mac_part) = inner.rsplit_once(":mac=").expect("mac suffix");
+        assert_eq!(mac_part, osc7577_mac_hex(body, test_key));
+        let argv_raw = body
             .split(':')
             .find_map(|p| p.strip_prefix("argv="))
             .expect("argv field");
-        let argv_bytes = base64::engine::general_purpose::STANDARD
-            .decode(argv_b64)
-            .expect("valid base64 argv");
-        let argv: Vec<String> = serde_json::from_slice(&argv_bytes).expect("json argv");
+        let argv: Vec<String> = argv_raw
+            .split(',')
+            .map(|item| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(item)
+                    .expect("valid base64 argv element");
+                String::from_utf8(bytes).expect("utf-8 argv element")
+            })
+            .collect();
         assert_eq!(
             argv,
             vec!["cw", "attach", "codewire-core", "--session", "session-123"]
         );
+        let cwd_raw = body
+            .split(':')
+            .find_map(|p| p.strip_prefix("cwd="))
+            .expect("cwd field");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(cwd_raw)
+                .expect("valid base64 cwd"),
+            b"/workspace"
+        );
 
-        // Clear sequence is signed and withdraws the registration.
-        let clear = osc7577_clear_record(&test_key, 4242, 1_700_000_010);
-        assert!(clear.starts_with("\x1b]7577;v=1:pid=4242:time=1700000010:state=clear:mac="));
+        // Clear sequence is signed and uses standard `clear=1`.
+        let clear = osc7577_clear_record(test_key, 4242, 1_700_000_010);
+        assert!(clear.starts_with("\x1b]7577;pid=4242:time=1700000010:clear=1:mac="));
         assert!(clear.ends_with("\x1b\\"));
-        assert!(!clear.contains(&test_key));
+        assert!(!clear.contains(test_key));
+        let clear_inner = &clear[7..clear.len() - 2];
+        let (clear_body, clear_mac) = clear_inner.rsplit_once(":mac=").expect("clear mac suffix");
+        assert_eq!(clear_mac, osc7577_mac_hex(clear_body, test_key));
 
         // Empty key or invalid identifiers emit nothing.
         assert!(osc7577_register_record("", 4242, 1_700_000_000, "env", "sess", "/tmp").is_none());
         assert!(
-            osc7577_register_record(&test_key, 4242, 1_700_000_000, "-flag", "sess", "/tmp")
+            osc7577_register_record(test_key, 4242, 1_700_000_000, "-flag", "sess", "/tmp")
                 .is_none()
         );
     }

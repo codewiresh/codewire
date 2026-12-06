@@ -90,7 +90,7 @@ Updated 2026-12-04. Written first; every step is **not yet observed**.
 
 - **Entry points:** a durable PTY session inside a running Sandbox that registers a signed OSC 7577 resume command, followed by a Sandbox Stop + Start (or daemon restart).
 - **States to exercise:**
-  - valid HMAC-signed OSC 7577 registration for an allowlisted command (`claude --resume`, `nvim`, `pi --session`, etc.);
+  - valid MAC-signed OSC 7577 registration for an allowlisted command (`claude --resume`, `nvim`, `pi --session`, etc.);
   - rejected registrations: invalid/missing MAC, wrong PID, stale timestamp, non-allowlisted binary, or disallowed shell flags;
   - `OSC7577_TOKEN` never logged, never returned by `GetSession`/`ListSessions`, and unique per PTY;
   - Sandbox Stop → Start preserving the verified resume record and allowing clean session restoration from the sidebar or `cw`.
