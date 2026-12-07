@@ -153,6 +153,7 @@ mod tests {
             workspace_root: root.to_path_buf(),
             home_root: root.to_path_buf(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new(TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,

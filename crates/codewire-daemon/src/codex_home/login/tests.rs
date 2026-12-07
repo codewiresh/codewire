@@ -921,6 +921,7 @@ fn a_daemon_with_a_bridge_and_codex_selected_runs_the_writer_for_its_own_placeme
         workspace_root: "/workspace".into(),
         home_root: "/home/codewire".into(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: DaemonAuthToken::new("synthetic-daemon-token").unwrap(),
         process_execution: crate::execution::ProcessExecution::Native,
         credential_bridge: transport.map(|transport| CredentialBridgeConfig {

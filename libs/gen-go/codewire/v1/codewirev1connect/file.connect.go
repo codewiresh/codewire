@@ -47,6 +47,10 @@ const (
 	FileServiceUploadFilePartProcedure = "/codewire.v1.FileService/UploadFilePart"
 	// FileServiceWriteFilesProcedure is the fully-qualified name of the FileService's WriteFiles RPC.
 	FileServiceWriteFilesProcedure = "/codewire.v1.FileService/WriteFiles"
+	// FileServiceMkdirProcedure is the fully-qualified name of the FileService's Mkdir RPC.
+	FileServiceMkdirProcedure = "/codewire.v1.FileService/Mkdir"
+	// FileServiceRemoveProcedure is the fully-qualified name of the FileService's Remove RPC.
+	FileServiceRemoveProcedure = "/codewire.v1.FileService/Remove"
 )
 
 // FileServiceClient is a client for the codewire.v1.FileService service.
@@ -64,6 +68,13 @@ type FileServiceClient interface {
 	// Writes 1 to 1,000 files, up to 16 MiB in all, each as UploadFile writes
 	// one. No file is put in place until every file is staged.
 	WriteFiles(context.Context, *connect.Request[v1.WriteFilesRequest]) (*connect.Response[v1.WriteFilesResponse], error)
+	// Creates a directory at path. When parents is true, creates missing parent
+	// directories and succeeds if path already exists as a directory.
+	Mkdir(context.Context, *connect.Request[v1.MkdirRequest]) (*connect.Response[v1.MkdirResponse], error)
+	// Removes a file, symlink, or directory. When recursive is true, removes a
+	// directory tree without following symlinks; when force is true, a missing
+	// path succeeds.
+	Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error)
 }
 
 // NewFileServiceClient constructs a client for the codewire.v1.FileService service. By default, it
@@ -116,6 +127,18 @@ func NewFileServiceClient(httpClient connect.HTTPClient, baseURL string, opts ..
 			connect.WithSchema(fileServiceMethods.ByName("WriteFiles")),
 			connect.WithClientOptions(opts...),
 		),
+		mkdir: connect.NewClient[v1.MkdirRequest, v1.MkdirResponse](
+			httpClient,
+			baseURL+FileServiceMkdirProcedure,
+			connect.WithSchema(fileServiceMethods.ByName("Mkdir")),
+			connect.WithClientOptions(opts...),
+		),
+		remove: connect.NewClient[v1.RemoveRequest, v1.RemoveResponse](
+			httpClient,
+			baseURL+FileServiceRemoveProcedure,
+			connect.WithSchema(fileServiceMethods.ByName("Remove")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -127,6 +150,8 @@ type fileServiceClient struct {
 	uploadFile     *connect.Client[v1.UploadFileRequest, v1.UploadFileResponse]
 	uploadFilePart *connect.Client[v1.UploadFilePartRequest, v1.UploadFilePartResponse]
 	writeFiles     *connect.Client[v1.WriteFilesRequest, v1.WriteFilesResponse]
+	mkdir          *connect.Client[v1.MkdirRequest, v1.MkdirResponse]
+	remove         *connect.Client[v1.RemoveRequest, v1.RemoveResponse]
 }
 
 // ListFiles calls codewire.v1.FileService.ListFiles.
@@ -159,6 +184,16 @@ func (c *fileServiceClient) WriteFiles(ctx context.Context, req *connect.Request
 	return c.writeFiles.CallUnary(ctx, req)
 }
 
+// Mkdir calls codewire.v1.FileService.Mkdir.
+func (c *fileServiceClient) Mkdir(ctx context.Context, req *connect.Request[v1.MkdirRequest]) (*connect.Response[v1.MkdirResponse], error) {
+	return c.mkdir.CallUnary(ctx, req)
+}
+
+// Remove calls codewire.v1.FileService.Remove.
+func (c *fileServiceClient) Remove(ctx context.Context, req *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error) {
+	return c.remove.CallUnary(ctx, req)
+}
+
 // FileServiceHandler is an implementation of the codewire.v1.FileService service.
 type FileServiceHandler interface {
 	ListFiles(context.Context, *connect.Request[v1.ListFilesRequest]) (*connect.Response[v1.ListFilesResponse], error)
@@ -174,6 +209,13 @@ type FileServiceHandler interface {
 	// Writes 1 to 1,000 files, up to 16 MiB in all, each as UploadFile writes
 	// one. No file is put in place until every file is staged.
 	WriteFiles(context.Context, *connect.Request[v1.WriteFilesRequest]) (*connect.Response[v1.WriteFilesResponse], error)
+	// Creates a directory at path. When parents is true, creates missing parent
+	// directories and succeeds if path already exists as a directory.
+	Mkdir(context.Context, *connect.Request[v1.MkdirRequest]) (*connect.Response[v1.MkdirResponse], error)
+	// Removes a file, symlink, or directory. When recursive is true, removes a
+	// directory tree without following symlinks; when force is true, a missing
+	// path succeeds.
+	Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error)
 }
 
 // NewFileServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -222,6 +264,18 @@ func NewFileServiceHandler(svc FileServiceHandler, opts ...connect.HandlerOption
 		connect.WithSchema(fileServiceMethods.ByName("WriteFiles")),
 		connect.WithHandlerOptions(opts...),
 	)
+	fileServiceMkdirHandler := connect.NewUnaryHandler(
+		FileServiceMkdirProcedure,
+		svc.Mkdir,
+		connect.WithSchema(fileServiceMethods.ByName("Mkdir")),
+		connect.WithHandlerOptions(opts...),
+	)
+	fileServiceRemoveHandler := connect.NewUnaryHandler(
+		FileServiceRemoveProcedure,
+		svc.Remove,
+		connect.WithSchema(fileServiceMethods.ByName("Remove")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.FileService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case FileServiceListFilesProcedure:
@@ -236,6 +290,10 @@ func NewFileServiceHandler(svc FileServiceHandler, opts ...connect.HandlerOption
 			fileServiceUploadFilePartHandler.ServeHTTP(w, r)
 		case FileServiceWriteFilesProcedure:
 			fileServiceWriteFilesHandler.ServeHTTP(w, r)
+		case FileServiceMkdirProcedure:
+			fileServiceMkdirHandler.ServeHTTP(w, r)
+		case FileServiceRemoveProcedure:
+			fileServiceRemoveHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -267,4 +325,12 @@ func (UnimplementedFileServiceHandler) UploadFilePart(context.Context, *connect.
 
 func (UnimplementedFileServiceHandler) WriteFiles(context.Context, *connect.Request[v1.WriteFilesRequest]) (*connect.Response[v1.WriteFilesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.FileService.WriteFiles is not implemented"))
+}
+
+func (UnimplementedFileServiceHandler) Mkdir(context.Context, *connect.Request[v1.MkdirRequest]) (*connect.Response[v1.MkdirResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.FileService.Mkdir is not implemented"))
+}
+
+func (UnimplementedFileServiceHandler) Remove(context.Context, *connect.Request[v1.RemoveRequest]) (*connect.Response[v1.RemoveResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.FileService.Remove is not implemented"))
 }

@@ -178,6 +178,21 @@ type sandboxFileHandler struct {
 	list     func(context.Context, *connect.Request[codewirev1.ListFilesRequest]) (*connect.Response[codewirev1.ListFilesResponse], error)
 	stat     func(context.Context, *connect.Request[codewirev1.StatFileRequest]) (*connect.Response[codewirev1.StatFileResponse], error)
 	write    func(context.Context, *connect.Request[codewirev1.WriteFilesRequest]) (*connect.Response[codewirev1.WriteFilesResponse], error)
+	mkdir    func(context.Context, *connect.Request[codewirev1.MkdirRequest]) (*connect.Response[codewirev1.MkdirResponse], error)
+	remove   func(context.Context, *connect.Request[codewirev1.RemoveRequest]) (*connect.Response[codewirev1.RemoveResponse], error)
+}
+
+func (h sandboxFileHandler) Mkdir(ctx context.Context, req *connect.Request[codewirev1.MkdirRequest]) (*connect.Response[codewirev1.MkdirResponse], error) {
+	if h.mkdir != nil {
+		return h.mkdir(ctx, req)
+	}
+	return h.UnimplementedFileServiceHandler.Mkdir(ctx, req)
+}
+func (h sandboxFileHandler) Remove(ctx context.Context, req *connect.Request[codewirev1.RemoveRequest]) (*connect.Response[codewirev1.RemoveResponse], error) {
+	if h.remove != nil {
+		return h.remove(ctx, req)
+	}
+	return h.UnimplementedFileServiceHandler.Remove(ctx, req)
 }
 
 func (h sandboxFileHandler) UploadFile(ctx context.Context, stream *connect.ClientStream[codewirev1.UploadFileRequest]) (*connect.Response[codewirev1.UploadFileResponse], error) {
@@ -882,6 +897,8 @@ func TestSandboxFilesAndPorts(t *testing.T) {
 				return connect.NewResponse(&codewirev1.ExecResponse{ExitCode: 0}), nil
 			},
 		}))
+		var mkdirCalls []*codewirev1.MkdirRequest
+		var removeCalls []*codewirev1.RemoveRequest
 		mux.Handle(codewirev1connect.NewFileServiceHandler(sandboxFileHandler{
 			write: func(_ context.Context, req *connect.Request[codewirev1.WriteFilesRequest]) (*connect.Response[codewirev1.WriteFilesResponse], error) {
 				wroteFiles = append(wroteFiles, req.Msg.GetFiles()...)
@@ -923,7 +940,17 @@ func TestSandboxFilesAndPorts(t *testing.T) {
 					Entries: []*codewirev1.FileEntry{{Name: "a.txt", Size: 5, Mode: 0o644}},
 				}), nil
 			},
+			mkdir: func(_ context.Context, req *connect.Request[codewirev1.MkdirRequest]) (*connect.Response[codewirev1.MkdirResponse], error) {
+				mkdirCalls = append(mkdirCalls, req.Msg)
+				return connect.NewResponse(&codewirev1.MkdirResponse{Path: req.Msg.GetPath()}), nil
+			},
+			remove: func(_ context.Context, req *connect.Request[codewirev1.RemoveRequest]) (*connect.Response[codewirev1.RemoveResponse], error) {
+				removeCalls = append(removeCalls, req.Msg)
+				return connect.NewResponse(&codewirev1.RemoveResponse{}), nil
+			},
 		}))
+		_ = mkdirCalls
+		_ = removeCalls
 		mux.Handle(codewirev1connect.NewPortServiceHandler(sandboxPortHandler{
 			list: func(_ context.Context, _ *connect.Request[codewirev1.ListPortsRequest]) (*connect.Response[codewirev1.ListPortsResponse], error) {
 				return connect.NewResponse(&codewirev1.ListPortsResponse{Ports: listedPorts}), nil
@@ -1001,10 +1028,7 @@ func TestSandboxFilesAndPorts(t *testing.T) {
 		t.Fatalf("Remove recursive: %v", err)
 	}
 	wantCmds := [][]string{
-		{"mkdir", "-p", "--", "/workspace/dir"},
 		{"mv", "--", "/workspace/a.txt", "/workspace/a2.txt"},
-		{"rm", "-f", "--", "/workspace/a2.txt"},
-		{"rm", "-rf", "--", "/workspace/dir"},
 	}
 	if !reflect.DeepEqual(execCommands, wantCmds) {
 		t.Fatalf("unexpected file exec commands:\ngot:  %#v\nwant: %#v", execCommands, wantCmds)

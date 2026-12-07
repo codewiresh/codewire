@@ -540,6 +540,7 @@ mod tests {
             workspace_root: std::path::PathBuf::from("/workspace"),
             home_root: std::path::PathBuf::from("/home/codewire"),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new("synthetic-hotsync-token").unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,

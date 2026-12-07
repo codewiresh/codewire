@@ -15,13 +15,13 @@ use crate::{
     EnvironmentSessionState, EnvironmentState, ExecRequest, ExecResponse,
     ExtendEnvironmentTtlResponse, FileEntry, GetEnvironmentRequest, GetEnvironmentResponse,
     GetSessionResponse, LaunchSessionRequest, LaunchSessionResponse, ListEnvironmentsResponse,
-    ListFilesResponse, ListPortsResponse, ListSessionsResponse, Port, PortAccess, ProtoDuration,
-    ReadSessionOutputRequest, ReadSessionOutputResponse, SendSessionInputRequest,
-    SendSessionInputResponse, Snapshot, SnapshotLiveCheckpoint, SnapshotState,
-    StartEnvironmentResponse, StatFileRequest, StatFileResponse, StaticTokenProvider,
-    StopEnvironmentResponse, StopSessionResponse, StreamExecRequest, StreamExecResponse,
-    UpdateEnvironmentLabelsResponse, UploadFileResponse, WriteFilesRequest, WriteFilesResponse,
-    download_file_response, stream_exec_response,
+    ListFilesResponse, ListPortsResponse, ListSessionsResponse, MkdirRequest, MkdirResponse, Port,
+    PortAccess, ProtoDuration, ReadSessionOutputRequest, ReadSessionOutputResponse, RemoveRequest,
+    RemoveResponse, SendSessionInputRequest, SendSessionInputResponse, Snapshot,
+    SnapshotLiveCheckpoint, SnapshotState, StartEnvironmentResponse, StatFileRequest,
+    StatFileResponse, StaticTokenProvider, StopEnvironmentResponse, StopSessionResponse,
+    StreamExecRequest, StreamExecResponse, UpdateEnvironmentLabelsResponse, UploadFileResponse,
+    WriteFilesRequest, WriteFilesResponse, download_file_response, stream_exec_response,
 };
 
 const CREATE_ENV_PATH: &str = "/codewire.v1.EnvironmentService/CreateEnvironment";
@@ -44,6 +44,8 @@ const READ_OUTPUT_PATH: &str = "/codewire.v1.EnvironmentSessionService/ReadSessi
 const DOWNLOAD_FILE_PATH: &str = "/codewire.v1.FileService/DownloadFile";
 const UPLOAD_FILE_PATH: &str = "/codewire.v1.FileService/UploadFile";
 const WRITE_FILES_PATH: &str = "/codewire.v1.FileService/WriteFiles";
+const MKDIR_PATH: &str = "/codewire.v1.FileService/Mkdir";
+const REMOVE_PATH: &str = "/codewire.v1.FileService/Remove";
 const LIST_FILES_PATH: &str = "/codewire.v1.FileService/ListFiles";
 const STAT_FILE_PATH: &str = "/codewire.v1.FileService/StatFile";
 const LIST_PORTS_PATH: &str = "/codewire.v1.PortService/ListPorts";
@@ -821,6 +823,34 @@ async fn files_and_ports_with_access_mismatch_conflict() {
         .mount(&server)
         .await;
 
+    let mkdir_calls: Arc<Mutex<Vec<MkdirRequest>>> = Arc::default();
+    let mkdir_calls_mock = mkdir_calls.clone();
+    Mock::given(method("POST"))
+        .and(path(MKDIR_PATH))
+        .respond_with(move |req: &Request| {
+            let decoded = MkdirRequest::decode_from_slice(&req.body).unwrap();
+            let p = decoded.path.clone();
+            mkdir_calls_mock.lock().unwrap().push(decoded);
+            unary(&MkdirResponse {
+                path: p,
+                ..Default::default()
+            })
+        })
+        .mount(&server)
+        .await;
+
+    let remove_calls: Arc<Mutex<Vec<RemoveRequest>>> = Arc::default();
+    let remove_calls_mock = remove_calls.clone();
+    Mock::given(method("POST"))
+        .and(path(REMOVE_PATH))
+        .respond_with(move |req: &Request| {
+            let decoded = RemoveRequest::decode_from_slice(&req.body).unwrap();
+            remove_calls_mock.lock().unwrap().push(decoded);
+            unary(&RemoveResponse::default())
+        })
+        .mount(&server)
+        .await;
+
     Mock::given(method("POST"))
         .and(path(WRITE_FILES_PATH))
         .respond_with(|req: &Request| {
@@ -967,13 +997,22 @@ async fn files_and_ports_with_access_mismatch_conflict() {
         .unwrap();
     assert_eq!(
         *exec_cmds.lock().unwrap(),
-        vec![
-            vec!["mkdir", "-p", "--", "/workspace/dir"],
-            vec!["mv", "--", "/workspace/a.txt", "/workspace/a2.txt"],
-            vec!["rm", "-f", "--", "/workspace/a2.txt"],
-            vec!["rm", "-rf", "--", "/workspace/dir"],
-        ]
+        vec![vec!["mv", "--", "/workspace/a.txt", "/workspace/a2.txt"]]
     );
+    {
+        let mkdir_seen = mkdir_calls.lock().unwrap();
+        assert_eq!(mkdir_seen.len(), 1);
+        assert_eq!(mkdir_seen[0].path, "/workspace/dir");
+        assert!(mkdir_seen[0].parents);
+        let remove_seen = remove_calls.lock().unwrap();
+        assert_eq!(remove_seen.len(), 2);
+        assert_eq!(remove_seen[0].path, "/workspace/a2.txt");
+        assert!(!remove_seen[0].recursive);
+        assert!(remove_seen[0].force);
+        assert_eq!(remove_seen[1].path, "/workspace/dir");
+        assert!(remove_seen[1].recursive);
+        assert!(remove_seen[1].force);
+    }
 
     // Ports: expose once, reuse matching access, reject mismatched access with 409
     let url1 = sb.ports().url(8080, PortUrlOptions::new()).await.unwrap();

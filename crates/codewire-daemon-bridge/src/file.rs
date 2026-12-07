@@ -42,7 +42,7 @@ use staged::StagedWrites;
 mod write_many;
 pub use write_many::{
     WRITE_FILES_MAX_CONTENT_BYTES, WRITE_FILES_MAX_FILES, WRITE_FILES_MAX_MESSAGE_BYTES,
-    WRITE_FILES_WORKER_TIMEOUT, written_files_message,
+    WRITE_FILES_QUEUE_TIMEOUT, WRITE_FILES_WORKER_TIMEOUT, written_files_message,
 };
 
 const STREAM_BUFFER: usize = 16;
@@ -152,6 +152,8 @@ pub struct FileBridge<B> {
     writes: write_many::WriteLimiter,
     /// [`WRITE_FILES_WORKER_TIMEOUT`], shorter in tests.
     write_timeout: Duration,
+    /// [`WRITE_FILES_QUEUE_TIMEOUT`], shorter in tests.
+    write_queue_timeout: Duration,
 }
 
 impl<B> FileBridge<B> {
@@ -160,12 +162,19 @@ impl<B> FileBridge<B> {
             backend,
             writes: write_many::WriteLimiter::default(),
             write_timeout: WRITE_FILES_WORKER_TIMEOUT,
+            write_queue_timeout: WRITE_FILES_QUEUE_TIMEOUT,
         }
     }
 
     #[cfg(test)]
     fn with_write_timeout(mut self, timeout: Duration) -> Self {
         self.write_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_write_queue_timeout(mut self, timeout: Duration) -> Self {
+        self.write_queue_timeout = timeout;
         self
     }
 }
@@ -312,7 +321,7 @@ where
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
         let metadata = daemon
-            .stat_file(request.path.clone(), false)
+            .stat_file(request.path.clone(), true)
             .await
             .map_err(|error| self.backend.daemon_error(error, request_id.as_deref()))?;
         if metadata.mode & GO_MODE_NON_REGULAR != 0 {
@@ -532,6 +541,146 @@ where
         request: ServiceRequest<'_, proto::WriteFilesRequest>,
     ) -> ServiceResult<proto::WriteFilesResponse> {
         write_many::write_files(self, ctx, request).await
+    }
+
+    async fn mkdir(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::MkdirRequest>,
+    ) -> ServiceResult<proto::MkdirResponse> {
+        self.backend.authorize(&ctx)?;
+        let request_id = request_id(&ctx);
+        let request = request.to_owned_message();
+        let mut violations = coordinate_violations(
+            &request.org_id,
+            &request.environment_id,
+            Some(&request.path),
+            "/org_id",
+            "/environment_id",
+            "/path",
+        );
+        let path = request.path.trim().to_owned();
+        if !path.is_empty() && invalid_path_bounds(&path) {
+            violations.push(FieldViolation {
+                path: Cow::Borrowed("/path"),
+                message: "is too long or contains an invalid character",
+            });
+        }
+        if request.mode > 0o7777 {
+            violations.push(FieldViolation {
+                path: Cow::Borrowed("/mode"),
+                message: "must be a valid POSIX permission mode (0 to 07777)",
+            });
+        }
+        if !violations.is_empty() {
+            return Err(self.backend.validation_error(violations, request_id));
+        }
+        let daemon = self
+            .backend
+            .daemon(&ctx, &request.org_id, &request.environment_id)
+            .await?;
+        daemon
+            .require_ready(&[DAEMON_CAPABILITY_FILES])
+            .await
+            .map_err(|error| self.backend.daemon_error(error, request_id))?;
+        let mode = if request.mode == 0 {
+            UPLOAD_DIRECTORY_MODE
+        } else {
+            request.mode
+        };
+        if request.parents {
+            ensure_directory_with_parents(&daemon, &path, mode, &self.backend, request_id).await?;
+        } else {
+            daemon
+                .mkdir(v1::MkdirRequest {
+                    path: path.clone(),
+                    perm: mode,
+                })
+                .await
+                .map_err(|error| self.backend.daemon_error(error, request_id))?;
+        }
+        connectrpc::Response::ok(proto::MkdirResponse {
+            path,
+            ..Default::default()
+        })
+    }
+
+    async fn remove(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::RemoveRequest>,
+    ) -> ServiceResult<proto::RemoveResponse> {
+        self.backend.authorize(&ctx)?;
+        let request_id = request_id(&ctx);
+        let request = request.to_owned_message();
+        let mut violations = coordinate_violations(
+            &request.org_id,
+            &request.environment_id,
+            Some(&request.path),
+            "/org_id",
+            "/environment_id",
+            "/path",
+        );
+        let path = request.path.trim().to_owned();
+        if !path.is_empty() && invalid_path_bounds(&path) {
+            violations.push(FieldViolation {
+                path: Cow::Borrowed("/path"),
+                message: "is too long or contains an invalid character",
+            });
+        }
+        if !violations.is_empty() {
+            return Err(self.backend.validation_error(violations, request_id));
+        }
+        let daemon = self
+            .backend
+            .daemon(&ctx, &request.org_id, &request.environment_id)
+            .await?;
+        daemon
+            .require_ready(&[DAEMON_CAPABILITY_FILES])
+            .await
+            .map_err(|error| self.backend.daemon_error(error, request_id))?;
+        let removed = daemon
+            .remove(v1::RemoveRequest {
+                path: path.clone(),
+                dir: request.recursive,
+                recursive: request.recursive,
+            })
+            .await;
+        match removed {
+            Ok(()) => connectrpc::Response::ok(proto::RemoveResponse::default()),
+            Err(DaemonClientError::Status(status))
+                if status.code() == tonic::Code::NotFound && request.force =>
+            {
+                connectrpc::Response::ok(proto::RemoveResponse::default())
+            }
+            Err(DaemonClientError::Status(status))
+                if request.recursive && is_legacy_directory_not_empty(&status) =>
+            {
+                // Fallback only for older daemons that ignore `RemoveRequest.recursive`
+                // and surface ENOTEMPTY as `Internal("Directory not empty ...")`.
+                // Never fall back on `InvalidArgument` (refused roots, platform dirs,
+                // or out-of-workspace paths) so recursive removal cannot wipe a root.
+                match daemon.stat_file(path.clone(), false).await {
+                    Ok(meta)
+                        if meta.mode & GO_MODE_DIR != 0 && meta.mode & GO_MODE_SYMLINK == 0 =>
+                    {
+                        remove_tree_via_daemon(&daemon, &path, 0)
+                            .await
+                            .map_err(|error| self.backend.daemon_error(error, request_id))?;
+                        connectrpc::Response::ok(proto::RemoveResponse::default())
+                    }
+                    Err(DaemonClientError::Status(stat_status))
+                        if stat_status.code() == tonic::Code::NotFound && request.force =>
+                    {
+                        connectrpc::Response::ok(proto::RemoveResponse::default())
+                    }
+                    _ => Err(self
+                        .backend
+                        .daemon_error(DaemonClientError::Status(status), request_id)),
+                }
+            }
+            Err(error) => Err(self.backend.daemon_error(error, request_id)),
+        }
     }
 }
 
@@ -856,7 +1005,12 @@ async fn remove_expired_parts(daemon: &DaemonClient, staging_path: &str) {
         if path == staging_path {
             continue;
         }
-        let _ = upload_mutation(daemon.remove(v1::RemoveRequest { path, dir: false })).await;
+        let _ = upload_mutation(daemon.remove(v1::RemoveRequest {
+            path,
+            dir: false,
+            recursive: false,
+        }))
+        .await;
     }
 }
 
@@ -923,10 +1077,29 @@ async fn ensure_upload_parent<B: FileBackend>(
     backend: &B,
     request_id: Option<&str>,
 ) -> Result<(), connectrpc::ConnectError> {
-    let mut missing = Vec::new();
-    let mut current = Path::new(staging_path)
+    let parent = Path::new(staging_path)
         .parent()
         .unwrap_or_else(|| Path::new(""));
+    let parent_str = parent.to_string_lossy();
+    ensure_directory_with_parents(
+        daemon,
+        &parent_str,
+        UPLOAD_DIRECTORY_MODE,
+        backend,
+        request_id,
+    )
+    .await
+}
+
+async fn ensure_directory_with_parents<B: FileBackend>(
+    daemon: &DaemonClient,
+    directory: &str,
+    mode: u32,
+    backend: &B,
+    request_id: Option<&str>,
+) -> Result<(), connectrpc::ConnectError> {
+    let mut missing = Vec::new();
+    let mut current = Path::new(directory);
 
     loop {
         let path = current.to_string_lossy().into_owned();
@@ -947,7 +1120,7 @@ async fn ensure_upload_parent<B: FileBackend>(
         match daemon
             .mkdir(v1::MkdirRequest {
                 path: path.clone(),
-                perm: UPLOAD_DIRECTORY_MODE,
+                perm: mode,
             })
             .await
         {
@@ -967,6 +1140,76 @@ async fn ensure_upload_parent<B: FileBackend>(
         }
     }
     Ok(())
+}
+
+const MAX_FALLBACK_REMOVE_DEPTH: usize = 256;
+
+fn is_legacy_directory_not_empty(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Internal
+        && status
+            .message()
+            .to_ascii_lowercase()
+            .contains("directory not empty")
+}
+
+fn remove_tree_via_daemon<'a>(
+    daemon: &'a DaemonClient,
+    path: &'a str,
+    depth: usize,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<(), DaemonClientError>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_FALLBACK_REMOVE_DEPTH {
+            return Err(DaemonClientError::Status(tonic::Status::permission_denied(
+                "directory tree exceeds maximum removal depth",
+            )));
+        }
+        let entries = daemon.list_files(path.to_owned()).await?;
+        for entry in entries {
+            let child = Path::new(path)
+                .join(&entry.name)
+                .to_string_lossy()
+                .into_owned();
+            // Never follow symlinks: remove symlink entries directly.
+            let is_dir = entry.mode & GO_MODE_DIR != 0 && entry.mode & GO_MODE_SYMLINK == 0;
+            if is_dir {
+                remove_tree_via_daemon(daemon, &child, depth + 1).await?;
+            } else {
+                match daemon
+                    .remove(v1::RemoveRequest {
+                        path: child,
+                        dir: false,
+                        recursive: false,
+                    })
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(DaemonClientError::Status(status))
+                        if status.code() == tonic::Code::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        match daemon
+            .remove(v1::RemoveRequest {
+                path: path.to_owned(),
+                dir: true,
+                recursive: false,
+            })
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(DaemonClientError::Status(status)) if status.code() == tonic::Code::NotFound => {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+fn invalid_path_bounds(path: &str) -> bool {
+    path.len() > MAX_UPLOAD_PATH_BYTES
+        || Path::new(path).components().count() > MAX_UPLOAD_PATH_COMPONENTS
+        || path.as_bytes().contains(&0)
 }
 
 struct UploadStaging {
@@ -994,6 +1237,7 @@ impl UploadStaging {
         let _ = upload_mutation(self.client.remove(v1::RemoveRequest {
             path: path.clone(),
             dir: false,
+            recursive: false,
         }))
         .await;
         self.path = None;
@@ -1012,8 +1256,12 @@ impl Drop for UploadStaging {
         let client = self.client.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ =
-                    upload_mutation(client.remove(v1::RemoveRequest { path, dir: false })).await;
+                let _ = upload_mutation(client.remove(v1::RemoveRequest {
+                    path,
+                    dir: false,
+                    recursive: false,
+                }))
+                .await;
             });
         }
     }
@@ -1205,6 +1453,7 @@ mod tests {
     mod cancellation;
     mod download;
     mod drain;
+    mod mkdir_remove;
     mod parts;
     mod stat;
     mod upload;
@@ -1319,6 +1568,8 @@ mod tests {
             proto::FILE_SERVICE_UPLOAD_FILE_SPEC,
             proto::FILE_SERVICE_UPLOAD_FILE_PART_SPEC,
             proto::FILE_SERVICE_WRITE_FILES_SPEC,
+            proto::FILE_SERVICE_MKDIR_SPEC,
+            proto::FILE_SERVICE_REMOVE_SPEC,
         ]
         .into_iter()
         .map(|spec| spec.method().to_owned())
@@ -1327,7 +1578,7 @@ mod tests {
             crate::test_support::public_service_methods("FileService"),
             expected
         );
-        assert_eq!(expected.len(), 6);
+        assert_eq!(expected.len(), 8);
     }
 
     #[test]

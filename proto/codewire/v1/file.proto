@@ -25,6 +25,13 @@ service FileService {
   // Writes 1 to 1,000 files, up to 16 MiB in all, each as UploadFile writes
   // one. No file is put in place until every file is staged.
   rpc WriteFiles(WriteFilesRequest) returns (WriteFilesResponse);
+  // Creates a directory at path. When parents is true, creates missing parent
+  // directories and succeeds if path already exists as a directory.
+  rpc Mkdir(MkdirRequest) returns (MkdirResponse);
+  // Removes a file, symlink, or directory. When recursive is true, removes a
+  // directory tree without following symlinks; when force is true, a missing
+  // path succeeds.
+  rpc Remove(RemoveRequest) returns (RemoveResponse);
 }
 
 message ListFilesRequest {
@@ -133,3 +140,31 @@ message WriteFilesResponse {
   // Each file's path and size, in the request's order.
   repeated UploadFileResponse files = 1;
 }
+
+message MkdirRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string path = 3;
+  // Create missing parent directories and succeed if path already exists as a
+  // directory.
+  bool parents = 4;
+  // POSIX permission bits (e.g. 0755). Defaults to 0755 when 0.
+  uint32 mode = 5;
+}
+
+message MkdirResponse {
+  string path = 1;
+}
+
+message RemoveRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string path = 3;
+  // Remove directories and their contents recursively without following
+  // symlinks.
+  bool recursive = 4;
+  // Succeed when path does not exist instead of returning NOT_FOUND.
+  bool force = 5;
+}
+
+message RemoveResponse {}

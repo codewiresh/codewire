@@ -94,6 +94,8 @@ export async function runSandboxTests(): Promise<void> {
   const fileStore = new Map<string, Uint8Array>([
     ["/workspace/hello.txt", enc.encode("hello world")],
   ]);
+  const mkdirCalls: Array<{ path: string; parents: boolean; mode: number }> = [];
+  const removeCalls: Array<{ path: string; recursive: boolean; force: boolean }> = [];
   const ports = new Map<number, { id: string; port: number; label: string; access: PortAccess; previewUrl: string }>();
   let createPortCalls = 0;
 
@@ -439,6 +441,18 @@ export async function runSandboxTests(): Promise<void> {
         }
         return { files: written };
       },
+      async mkdir(req) {
+        mkdirCalls.push({ path: req.path, parents: req.parents, mode: req.mode });
+        return { path: req.path };
+      },
+      async remove(req) {
+        removeCalls.push({ path: req.path, recursive: req.recursive, force: req.force });
+        if (req.path === "/workspace/fail-rm") {
+          throw new ConnectError("permission denied", Code.PermissionDenied);
+        }
+        fileStore.delete(req.path);
+        return {};
+      },
     });
 
     router.service(PortService, {
@@ -721,16 +735,16 @@ export async function runSandboxTests(): Promise<void> {
     assert.ok((await sb.files.list("/workspace")).some((e) => e.name === "a.txt"));
 
     await sb.files.makeDir("/workspace/sub/dir");
-    assert.deepEqual(execCalls.at(-1)!.command, ["mkdir", "-p", "--", "/workspace/sub/dir"]);
+    assert.deepEqual(mkdirCalls.at(-1), { path: "/workspace/sub/dir", parents: true, mode: 0 });
     await sb.files.rename("/workspace/a.txt", "/workspace/a2.txt");
     assert.deepEqual(execCalls.at(-1)!.command, ["mv", "--", "/workspace/a.txt", "/workspace/a2.txt"]);
     await sb.files.remove("/workspace/sub");
-    assert.deepEqual(execCalls.at(-1)!.command, ["rm", "-rf", "--", "/workspace/sub"]);
+    assert.deepEqual(removeCalls.at(-1), { path: "/workspace/sub", recursive: true, force: true });
     await sb.files.remove("/workspace/a2.txt", { recursive: false });
-    assert.deepEqual(execCalls.at(-1)!.command, ["rm", "-f", "--", "/workspace/a2.txt"]);
+    assert.deepEqual(removeCalls.at(-1), { path: "/workspace/a2.txt", recursive: false, force: true });
     await assert.rejects(
       sb.files.remove("/workspace/fail-rm"),
-      (error: unknown) => error instanceof CommandExitError && error.exitCode === 1,
+      (error: unknown) => error instanceof PermissionDeniedError,
     );
 
     // 10. Ports: url reuses existing port, enforces access match, and creates when absent

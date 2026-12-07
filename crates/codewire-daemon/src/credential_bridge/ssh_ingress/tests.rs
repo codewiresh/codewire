@@ -41,6 +41,7 @@ fn daemon_config(root: &Path) -> Config {
         workspace_root: root.into(),
         home_root: root.into(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: codewire_daemon_proto::DaemonAuthToken::new("synthetic-ssh-daemon-token")
             .unwrap(),
         process_execution: crate::execution::ProcessExecution::Native,

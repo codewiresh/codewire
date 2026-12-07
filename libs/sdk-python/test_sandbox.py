@@ -66,6 +66,8 @@ class _SandboxServiceHarness:
         self.run_closed_stdin = False
 
         self.files: dict[str, bytes] = {"/workspace/hello.txt": b"hello world"}
+        self.mkdir_calls: list[tuple[str, bool, int]] = []
+        self.remove_calls: list[tuple[str, bool, bool]] = []
         self.ports: dict[int, port_pb.Port] = {}
         self.create_port_calls = 0
 
@@ -388,6 +390,17 @@ class _SandboxServiceHarness:
             )
         return file_pb.WriteFilesResponse(files=written)
 
+    def mkdir(self, request, ctx):
+        self.mkdir_calls.append((request.path, request.parents, request.mode))
+        return file_pb.MkdirResponse(path=request.path)
+
+    def remove(self, request, ctx):
+        self.remove_calls.append((request.path, request.recursive, request.force))
+        if request.path == "/workspace/fail-rm":
+            raise ConnectError(Code.PERMISSION_DENIED, "permission denied")
+        self.files.pop(request.path, None)
+        return file_pb.RemoveResponse()
+
     # PortService
     def list_ports(self, request, ctx):
         return port_pb.ListPortsResponse(ports=list(self.ports.values()))
@@ -641,14 +654,14 @@ class SandboxTestCase(unittest.TestCase):
         self.assertTrue(any(e["name"] == "a.txt" for e in sb.files.list("/workspace")))
 
         sb.files.make_dir("/workspace/sub/dir")
-        self.assertEqual(list(self.harness.exec_calls[-1].command), ["mkdir", "-p", "--", "/workspace/sub/dir"])
+        self.assertEqual(self.harness.mkdir_calls[-1], ("/workspace/sub/dir", True, 0))
         sb.files.rename("/workspace/a.txt", "/workspace/a2.txt")
         self.assertEqual(list(self.harness.exec_calls[-1].command), ["mv", "--", "/workspace/a.txt", "/workspace/a2.txt"])
         sb.files.remove("/workspace/sub")
-        self.assertEqual(list(self.harness.exec_calls[-1].command), ["rm", "-rf", "--", "/workspace/sub"])
+        self.assertEqual(self.harness.remove_calls[-1], ("/workspace/sub", True, True))
         sb.files.remove("/workspace/a2.txt", recursive=False)
-        self.assertEqual(list(self.harness.exec_calls[-1].command), ["rm", "-f", "--", "/workspace/a2.txt"])
-        with self.assertRaises(CommandExitError):
+        self.assertEqual(self.harness.remove_calls[-1], ("/workspace/a2.txt", False, True))
+        with self.assertRaises(PermissionDeniedError):
             sb.files.remove("/workspace/fail-rm")
 
         # Ports: reuse, matching access, and mismatched access refusal

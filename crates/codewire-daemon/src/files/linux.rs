@@ -1,7 +1,7 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -74,9 +74,17 @@ const RESOLVE_WORKSPACE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
 
+/// Maximum cross-root or absolute symlink redirects resolved per file
+/// operation before failing with `TraversalDenied`.
+const MAX_SYMLINK_HOPS: usize = 16;
+/// Maximum directory nesting depth removed by recursive `remove_path`.
+const MAX_REMOVE_DEPTH: usize = 256;
+
 #[derive(Debug)]
 struct WorkspaceRoot {
     directory: File,
+    path: PathBuf,
+    is_declared_mount: bool,
 }
 
 #[derive(Debug)]
@@ -84,6 +92,39 @@ struct WorkspacePath {
     root: WorkspaceRoot,
     relative: PathBuf,
     display: PathBuf,
+}
+
+enum OpenResult<T> {
+    Ready(T),
+    Xdev,
+}
+
+fn path_may_contain_platform(path: &Path) -> bool {
+    path == Path::new("/")
+        || Path::new("/codewire").starts_with(path)
+        || Path::new("/run").starts_with(path)
+}
+
+fn read_proc_fd_path(fd: BorrowedFd<'_>) -> std::io::Result<PathBuf> {
+    fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+fn verify_opened_fd_with(
+    root_path: &Path,
+    fd: BorrowedFd<'_>,
+    read_fd_path: impl FnOnce(BorrowedFd<'_>) -> std::io::Result<PathBuf>,
+) -> Result<()> {
+    if !path_may_contain_platform(root_path) {
+        return Ok(());
+    }
+    let opened = read_fd_path(fd).map_err(|_| FileError::TraversalDenied)?;
+    if crate::platform_sockets::platform_directory(&opened).is_some() {
+        return Err(FileError::PlatformDirectory);
+    }
+    if super::is_kernel_pseudo_fs(&opened) {
+        return Err(FileError::TraversalDenied);
+    }
+    Ok(())
 }
 
 impl WorkspaceRoot {
@@ -106,7 +147,15 @@ impl WorkspaceRoot {
         {
             return Err(FileError::UntrustedRoot);
         }
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            path: path.to_owned(),
+            is_declared_mount: false,
+        })
+    }
+
+    fn verify_opened_fd(&self, fd: BorrowedFd<'_>) -> Result<()> {
+        verify_opened_fd_with(&self.path, fd, read_proc_fd_path)
     }
 
     /// For a declared mount: the opened root must be that exact mount's root,
@@ -149,46 +198,79 @@ impl WorkspaceRoot {
         .map_err(confined_error)?;
         let entered = Self {
             directory: File::from(directory),
+            path: self.path.join(&kept.relative),
+            is_declared_mount: true,
         };
         entered.verify_mount(Some(kept.mount_id))?;
         Ok(entered)
     }
 
-    fn open_directory(&self, relative: &Path) -> Result<File> {
+    fn try_open_directory(&self, relative: &Path) -> Result<OpenResult<File>> {
         if relative.as_os_str().is_empty() {
-            return Ok(self.directory.try_clone()?);
+            return Ok(OpenResult::Ready(self.directory.try_clone()?));
         }
-        let owned = openat2(
+        match openat2(
             self.directory.as_fd(),
             relative,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             RESOLVE_WORKSPACE,
-        )
-        .map_err(confined_error)?;
-        Ok(File::from(owned))
+        ) {
+            Ok(owned) => {
+                self.verify_opened_fd(owned.as_fd())?;
+                Ok(OpenResult::Ready(File::from(owned)))
+            }
+            Err(rustix::io::Errno::XDEV) => Ok(OpenResult::Xdev),
+            Err(error) => Err(confined_error(error)),
+        }
     }
 
-    fn open_regular(&self, relative: &Path, flags: OFlags, mode: Mode) -> Result<File> {
+    fn open_directory(&self, relative: &Path) -> Result<File> {
+        match self.try_open_directory(relative)? {
+            OpenResult::Ready(file) => Ok(file),
+            OpenResult::Xdev => Err(FileError::TraversalDenied),
+        }
+    }
+
+    #[cfg(test)]
+    fn try_open_regular(
+        &self,
+        relative: &Path,
+        flags: OFlags,
+        mode: Mode,
+    ) -> Result<OpenResult<File>> {
         require_leaf(relative)?;
         let mode = if flags.intersects(OFlags::CREATE | OFlags::TMPFILE) {
             mode
         } else {
             Mode::empty()
         };
-        let owned = openat2(
+        match openat2(
             self.directory.as_fd(),
             relative,
             flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
             mode,
             RESOLVE_WORKSPACE,
-        )
-        .map_err(confined_error)?;
-        let file = File::from(owned);
-        if !file.metadata()?.is_file() {
-            return Err(FileError::NotRegularFile);
+        ) {
+            Ok(owned) => {
+                self.verify_opened_fd(owned.as_fd())?;
+                let file = File::from(owned);
+                if !file.metadata()?.is_file() {
+                    return Err(FileError::NotRegularFile);
+                }
+                Ok(OpenResult::Ready(file))
+            }
+            Err(rustix::io::Errno::XDEV) => Ok(OpenResult::Xdev),
+            Err(error) => Err(confined_error(error)),
         }
-        Ok(file)
+    }
+
+    #[cfg(test)]
+    fn open_regular(&self, relative: &Path, flags: OFlags, mode: Mode) -> Result<File> {
+        match self.try_open_regular(relative, flags, mode)? {
+            OpenResult::Ready(file) => Ok(file),
+            OpenResult::Xdev => Err(FileError::TraversalDenied),
+        }
     }
 
     fn metadata_nofollow(&self, relative: &Path) -> Result<fs::Metadata> {
@@ -205,6 +287,7 @@ impl WorkspaceRoot {
             Mode::empty(),
         )
         .map_err(confined_error)?;
+        self.verify_opened_fd(owned.as_fd())?;
         let metadata = File::from(owned).metadata()?;
         if metadata.dev() != admitted.st_dev as u64 || metadata.ino() != admitted.st_ino as u64 {
             return Err(FileError::TraversalDenied);
@@ -260,9 +343,23 @@ fn select_root<'a>(
         })
         .max_by_key(|(root, _, _)| root.components().count())
         .or_else(|| {
-            [&config.workspace_root, &config.home_root]
+            let candidates = [&config.workspace_root, &config.home_root]
                 .into_iter()
-                .find_map(|root| Some((root.as_path(), display.strip_prefix(root).ok()?, None)))
+                .chain(config.file_roots.iter())
+                .filter_map(|root| Some((root.as_path(), display.strip_prefix(root).ok()?, None)))
+                .collect::<Vec<_>>();
+            candidates
+                .iter()
+                .copied()
+                .filter(|(root, _, _)| {
+                    fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir())
+                })
+                .max_by_key(|(root, _, _)| root.components().count())
+                .or_else(|| {
+                    candidates
+                        .into_iter()
+                        .max_by_key(|(root, _, _)| root.components().count())
+                })
         })
 }
 
@@ -420,9 +517,10 @@ impl WorkspacePath {
         let display = resolve_workspace_path(config, raw)?;
         let (root_path, relative, declared) =
             select_root(config, &display).ok_or(FileError::PathOutsideWorkspace)?;
-        let root = WorkspaceRoot::open(root_path)?;
+        let mut root = WorkspaceRoot::open(root_path)?;
         if let Some(declared) = declared {
             root.verify_mount(declared.mount_id)?;
+            root.is_declared_mount = true;
         }
         // Only a local VM's guest keeps folders on its own disk (#4139).
         if matches!(config.process_execution, ProcessExecution::Runc(_))
@@ -453,15 +551,257 @@ impl WorkspacePath {
             display,
         })
     }
+}
 
-    fn open_parent(&self) -> Result<(File, &Path)> {
-        self.root.open_parent(&self.relative)
+/// Inspects `target.relative` under `target.root` to locate an absolute or
+/// cross-root symlink that caused `openat2(..., RESOLVE_WORKSPACE)` to return
+/// `EXDEV`, and returns the validated next path inside authorized roots. Any
+/// mount crossing, escape outside authorized roots, or platform directory is
+/// refused.
+fn resolve_cross_root_symlink(
+    config: &Config,
+    target: &WorkspacePath,
+    follow_leaf: bool,
+) -> Result<PathBuf> {
+    if target.root.is_declared_mount {
+        return Err(FileError::TraversalDenied);
     }
+    let components: Vec<OsString> = target
+        .relative
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect();
+    let mut dir_fd = target.root.directory.try_clone()?;
+    let mut dir_dev = dir_fd.metadata()?.dev();
+    let mut current_dir = target.root.path.clone();
+
+    for (index, comp) in components.iter().enumerate() {
+        let is_leaf = index + 1 == components.len();
+        let meta = statat(dir_fd.as_fd(), comp.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(confined_error)?;
+        let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
+        if kind == rustix::fs::FileType::Symlink {
+            if is_leaf && !follow_leaf {
+                return Err(FileError::TraversalDenied);
+            }
+            let raw_target =
+                readlinkat(dir_fd.as_fd(), comp.as_os_str(), Vec::new()).map_err(confined_error)?;
+            let link_target = PathBuf::from(OsString::from_vec(raw_target.into_bytes()));
+            let mut next = if link_target.is_absolute() {
+                link_target
+            } else {
+                current_dir.join(link_target)
+            };
+            for rest in &components[index + 1..] {
+                next.push(rest);
+            }
+            let next_str = next.to_str().ok_or(FileError::InvalidPath)?;
+            return match resolve_workspace_path(config, next_str) {
+                Ok(cleaned) => Ok(cleaned),
+                Err(FileError::PlatformDirectory) => Err(FileError::PlatformDirectory),
+                Err(_) => Err(FileError::TraversalDenied),
+            };
+        }
+        if kind == rustix::fs::FileType::Directory && !is_leaf {
+            let next_fd = openat(
+                dir_fd.as_fd(),
+                comp.as_os_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(confined_error)?;
+            let next_file = File::from(next_fd);
+            let next_meta = next_file.metadata()?;
+            if next_meta.dev() != dir_dev {
+                return Err(FileError::TraversalDenied);
+            }
+            dir_fd = next_file;
+            dir_dev = next_meta.dev();
+            current_dir.push(comp);
+            continue;
+        }
+        return Err(FileError::TraversalDenied);
+    }
+    Err(FileError::TraversalDenied)
+}
+
+fn with_symlink_hops<T>(
+    config: &Config,
+    raw: &str,
+    follow_leaf: bool,
+    mut op: impl FnMut(&WorkspacePath) -> Result<OpenResult<T>>,
+) -> Result<(WorkspacePath, T)> {
+    let mut current = raw.to_owned();
+    for hops in 0..=MAX_SYMLINK_HOPS {
+        let target = WorkspacePath::resolve(config, &current)?;
+        match op(&target)? {
+            OpenResult::Ready(value) => return Ok((target, value)),
+            OpenResult::Xdev if hops < MAX_SYMLINK_HOPS => {
+                let next = resolve_cross_root_symlink(config, &target, follow_leaf)?;
+                current = next.to_string_lossy().into_owned();
+            }
+            OpenResult::Xdev => return Err(FileError::TraversalDenied),
+        }
+    }
+    Err(FileError::TraversalDenied)
+}
+
+struct OpenedParent {
+    target: WorkspacePath,
+    parent: File,
+    leaf: OsString,
+    real_parent: PathBuf,
+    real_target: PathBuf,
+}
+
+fn open_parent_following_ancestors(config: &Config, raw: &str) -> Result<OpenedParent> {
+    let mut current = raw.to_owned();
+    for hops in 0..=MAX_SYMLINK_HOPS {
+        let target = WorkspacePath::resolve(config, &current)?;
+        require_leaf(&target.relative)?;
+        let leaf = target
+            .relative
+            .file_name()
+            .ok_or(FileError::InvalidPath)?
+            .to_os_string();
+        let parent_rel = target.relative.parent().unwrap_or_else(|| Path::new(""));
+        match target.root.try_open_directory(parent_rel)? {
+            OpenResult::Ready(parent) => {
+                // Verify the real canonical target path (`real_parent/leaf`)
+                // after ancestor symlinks have been resolved so a relative link
+                // such as `/opt/root-link -> ..` cannot reach `/codewire`,
+                // `/run/codewire`, pseudo-fs paths, or out-of-root targets.
+                let real_parent =
+                    read_proc_fd_path(parent.as_fd()).map_err(|_| FileError::TraversalDenied)?;
+                let real_target = crate::config::clean_path(&real_parent.join(&leaf));
+                if crate::platform_sockets::platform_directory(&real_target).is_some() {
+                    return Err(FileError::PlatformDirectory);
+                }
+                if super::is_kernel_pseudo_fs(&real_target) {
+                    return Err(FileError::TraversalDenied);
+                }
+                if !super::is_allowed_workspace_path(config, &real_target) {
+                    return Err(FileError::TraversalDenied);
+                }
+                if target.root.is_declared_mount && !real_target.starts_with(&target.root.path) {
+                    return Err(FileError::TraversalDenied);
+                }
+                return Ok(OpenedParent {
+                    target,
+                    parent,
+                    leaf,
+                    real_parent,
+                    real_target,
+                });
+            }
+            OpenResult::Xdev if hops < MAX_SYMLINK_HOPS => {
+                let next = resolve_cross_root_symlink(config, &target, false)?;
+                current = next.to_string_lossy().into_owned();
+            }
+            OpenResult::Xdev => return Err(FileError::TraversalDenied),
+        }
+    }
+    Err(FileError::TraversalDenied)
+}
+
+/// Opens a regular file (or directory when `allow_dir` is true) by verifying
+/// the opened parent and resolving any leaf symlink explicitly before invoking
+/// `openat2(..., O_NOFOLLOW)`. This prevents `O_CREAT` / `O_TRUNC` from
+/// creating or truncating a file inside `/codewire` or outside authorized roots
+/// via a relative or racing symlink before descriptor verification runs.
+fn open_confined_target(
+    config: &Config,
+    raw: &str,
+    flags: OFlags,
+    mode: Mode,
+    follow_leaf: bool,
+    allow_dir: bool,
+) -> Result<(WorkspacePath, File)> {
+    let mut current = raw.to_owned();
+    for hops in 0..=MAX_SYMLINK_HOPS {
+        let opened = open_parent_following_ancestors(config, &current)?;
+        if super::is_protected_ancestor_or_root(config, &opened.real_target) {
+            return Err(FileError::InvalidPath);
+        }
+        match statat(
+            opened.parent.as_fd(),
+            opened.leaf.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(meta)
+                if rustix::fs::FileType::from_raw_mode(meta.st_mode)
+                    == rustix::fs::FileType::Symlink =>
+            {
+                if !follow_leaf {
+                    if flags.contains(OFlags::CREATE | OFlags::EXCL) {
+                        return Err(FileError::Io(std::io::Error::from_raw_os_error(
+                            libc::EEXIST,
+                        )));
+                    }
+                    return Err(FileError::TraversalDenied);
+                }
+                if hops == MAX_SYMLINK_HOPS {
+                    return Err(FileError::TraversalDenied);
+                }
+                let raw_target =
+                    readlinkat(opened.parent.as_fd(), opened.leaf.as_os_str(), Vec::new())
+                        .map_err(confined_error)?;
+                let link_target = PathBuf::from(OsString::from_vec(raw_target.into_bytes()));
+                let next = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    opened.real_parent.join(link_target)
+                };
+                let next_str = next.to_str().ok_or(FileError::InvalidPath)?;
+                let validated = match resolve_workspace_path(config, next_str) {
+                    Ok(cleaned) => cleaned,
+                    Err(FileError::PlatformDirectory) => return Err(FileError::PlatformDirectory),
+                    Err(_) => return Err(FileError::TraversalDenied),
+                };
+                if opened.target.root.is_declared_mount
+                    && !validated.starts_with(&opened.target.root.path)
+                {
+                    return Err(FileError::TraversalDenied);
+                }
+                current = validated.to_string_lossy().into_owned();
+                continue;
+            }
+            Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(confined_error(error)),
+        }
+
+        let open_mode = if flags.intersects(OFlags::CREATE | OFlags::TMPFILE) {
+            mode
+        } else {
+            Mode::empty()
+        };
+        let owned = openat2(
+            opened.parent.as_fd(),
+            opened.leaf.as_os_str(),
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            open_mode,
+            RESOLVE_WORKSPACE,
+        )
+        .map_err(confined_error)?;
+        opened.target.root.verify_opened_fd(owned.as_fd())?;
+        let file = File::from(owned);
+        let metadata = file.metadata()?;
+        if allow_dir {
+            if !metadata.is_file() && !metadata.is_dir() {
+                return Err(FileError::NotRegularFile);
+            }
+        } else if !metadata.is_file() {
+            return Err(FileError::NotRegularFile);
+        }
+        return Ok((opened.target, file));
+    }
+    Err(FileError::TraversalDenied)
 }
 
 pub fn list(config: &Config, path: &str) -> Result<Vec<v1::FileMetadata>> {
-    let target = WorkspacePath::resolve(config, path)?;
-    let directory = target.root.open_directory(&target.relative)?;
+    let (target, directory) = with_symlink_hops(config, path, true, |target| {
+        target.root.try_open_directory(&target.relative)
+    })?;
     let mut entries = Dir::read_from(&directory).map_err(confined_error)?;
     let mut result = Vec::new();
     while let Some(entry) = entries.read() {
@@ -491,32 +831,74 @@ pub fn list(config: &Config, path: &str) -> Result<Vec<v1::FileMetadata>> {
 }
 
 pub fn stat(config: &Config, path: &str, follow: bool) -> Result<v1::FileMetadata> {
+    if follow {
+        let (target, metadata) = with_symlink_hops(config, path, true, |target| {
+            if target.relative.as_os_str().is_empty() {
+                return Ok(OpenResult::Ready(target.root.directory.metadata()?));
+            }
+            match openat2(
+                target.root.directory.as_fd(),
+                &target.relative,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                RESOLVE_WORKSPACE,
+            ) {
+                Ok(opened) => {
+                    target.root.verify_opened_fd(opened.as_fd())?;
+                    Ok(OpenResult::Ready(File::from(opened).metadata()?))
+                }
+                Err(rustix::io::Errno::XDEV) => Ok(OpenResult::Xdev),
+                Err(error) => Err(confined_error(error)),
+            }
+        })?;
+        let link_target = if metadata.file_type().is_symlink() {
+            Some(target.root.read_link(&target.relative)?)
+        } else {
+            None
+        };
+        return Ok(file_metadata_from_info(
+            &target.display,
+            &metadata,
+            link_target,
+        ));
+    }
+    let display = resolve_workspace_path(config, path)?;
     let target = WorkspacePath::resolve(config, path)?;
-    let metadata = if target.relative.as_os_str().is_empty() {
-        target.root.directory.metadata()?
-    } else if follow {
-        let opened = openat2(
-            target.root.directory.as_fd(),
-            &target.relative,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-            RESOLVE_WORKSPACE,
-        )
-        .map_err(confined_error)?;
-        File::from(opened).metadata()?
-    } else {
-        target.root.metadata_nofollow(&target.relative)?
-    };
+    if target.relative.as_os_str().is_empty() {
+        let metadata = target.root.directory.metadata()?;
+        return Ok(file_metadata_from_info(&display, &metadata, None));
+    }
+    let opened = open_parent_following_ancestors(config, path)?;
+    let admitted = statat(
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(confined_error)?;
+    let owned = openat(
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
+        OFlags::PATH | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(confined_error)?;
+    opened.target.root.verify_opened_fd(owned.as_fd())?;
+    let metadata = File::from(owned).metadata()?;
+    if metadata.dev() != admitted.st_dev as u64 || metadata.ino() != admitted.st_ino as u64 {
+        return Err(FileError::TraversalDenied);
+    }
     let link_target = if metadata.file_type().is_symlink() {
-        Some(target.root.read_link(&target.relative)?)
+        let raw_target = readlinkat(opened.parent.as_fd(), opened.leaf.as_os_str(), Vec::new())
+            .map_err(confined_error)?;
+        Some(
+            OsStr::from_bytes(&raw_target.into_bytes())
+                .to_string_lossy()
+                .into_owned(),
+        )
     } else {
         None
     };
-    Ok(file_metadata_from_info(
-        &target.display,
-        &metadata,
-        link_target,
-    ))
+    Ok(file_metadata_from_info(&display, &metadata, link_target))
 }
 
 pub fn open_file(
@@ -525,7 +907,6 @@ pub fn open_file(
     options: Option<&v1::FileOpenOptions>,
     perm: u32,
 ) -> Result<()> {
-    let target = WorkspacePath::resolve(config, path)?;
     let options = options.cloned().unwrap_or_default();
     let mut flags = if options.read && (options.write || options.append) {
         OFlags::RDWR
@@ -546,11 +927,8 @@ pub fn open_file(
     if options.exclusive {
         flags |= OFlags::EXCL;
     }
-    target.root.open_regular(
-        &target.relative,
-        flags,
-        Mode::from_raw_mode(file_mode_or_default(perm, 0o644)),
-    )?;
+    let mode = Mode::from_raw_mode(file_mode_or_default(perm, 0o644));
+    let _ = open_confined_target(config, path, flags, mode, !options.exclusive, false)?;
     Ok(())
 }
 
@@ -561,10 +939,8 @@ pub fn read(config: &Config, path: &str, offset: i64, length: i64) -> Result<Vec
     if length < 0 {
         return Err(FileError::InvalidLength);
     }
-    let target = WorkspacePath::resolve(config, path)?;
-    let mut file = target
-        .root
-        .open_regular(&target.relative, OFlags::RDONLY, Mode::empty())?;
+    let (_target, mut file) =
+        open_confined_target(config, path, OFlags::RDONLY, Mode::empty(), true, false)?;
     let size = file.metadata()?.len();
     file.seek(SeekFrom::Start(offset as u64))?;
     let mut data = Vec::new();
@@ -582,21 +958,21 @@ pub fn write(config: &Config, path: &str, offset: i64, data: &[u8]) -> Result<i6
     if offset < 0 {
         return Err(FileError::InvalidOffset);
     }
-    let target = WorkspacePath::resolve(config, path)?;
-    let mut file = target
-        .root
-        .open_regular(&target.relative, OFlags::WRONLY, Mode::empty())?;
+    let (_target, mut file) =
+        open_confined_target(config, path, OFlags::WRONLY, Mode::empty(), true, false)?;
     file.seek(SeekFrom::Start(offset as u64))?;
     file.write_all(data)?;
     Ok(i64::try_from(data.len()).unwrap_or(i64::MAX))
 }
 
 pub fn mkdir(config: &Config, path: &str, perm: u32) -> Result<()> {
-    let target = WorkspacePath::resolve(config, path)?;
-    let (parent, leaf) = target.open_parent()?;
+    let opened = open_parent_following_ancestors(config, path)?;
+    if super::is_protected_ancestor_or_root(config, &opened.real_target) {
+        return Err(FileError::InvalidPath);
+    }
     mkdirat(
-        parent.as_fd(),
-        leaf,
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
         Mode::from_raw_mode(file_mode_or_default(perm, 0o755)),
     )
     .map_err(confined_error)?;
@@ -604,27 +980,135 @@ pub fn mkdir(config: &Config, path: &str, perm: u32) -> Result<()> {
 }
 
 pub fn remove(config: &Config, path: &str) -> Result<()> {
-    let target = WorkspacePath::resolve(config, path)?;
-    let (parent, leaf) = target.open_parent()?;
-    let metadata =
-        statat(parent.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(confined_error)?;
-    let flags = if rustix::fs::FileType::from_raw_mode(metadata.st_mode)
-        == rustix::fs::FileType::Directory
+    remove_path(config, path, false)
+}
+
+pub fn remove_path(config: &Config, path: &str, recursive: bool) -> Result<()> {
+    let opened = open_parent_following_ancestors(config, path)?;
+    if super::is_protected_ancestor_or_root(config, &opened.real_target) {
+        return Err(FileError::InvalidPath);
+    }
+    let metadata = statat(
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(confined_error)?;
+    let is_dir =
+        rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Directory;
+    if !is_dir {
+        unlinkat(
+            opened.parent.as_fd(),
+            opened.leaf.as_os_str(),
+            AtFlags::empty(),
+        )
+        .map_err(confined_error)?;
+        return Ok(());
+    }
+    if !recursive {
+        unlinkat(
+            opened.parent.as_fd(),
+            opened.leaf.as_os_str(),
+            AtFlags::REMOVEDIR,
+        )
+        .map_err(confined_error)?;
+        return Ok(());
+    }
+    remove_dir_recursive(config, opened.parent.as_fd(), opened.leaf.as_os_str(), 0)
+}
+
+fn remove_dir_recursive(
+    config: &Config,
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_REMOVE_DEPTH {
+        return Err(FileError::TraversalDenied);
+    }
+    // `O_NOFOLLOW` plus `RESOLVE_WORKSPACE` guarantees we never follow a
+    // symlink and never enter a nested mount point while recursively removing
+    // a directory tree.
+    let dir_fd = openat2(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        RESOLVE_WORKSPACE,
+    )
+    .map_err(confined_error)?;
+    let dir_file = File::from(dir_fd);
+    let dir_path = read_proc_fd_path(dir_file.as_fd()).map_err(|_| FileError::TraversalDenied)?;
+    if crate::platform_sockets::platform_directory(&dir_path).is_some() {
+        return Err(FileError::PlatformDirectory);
+    }
+    if super::is_kernel_pseudo_fs(&dir_path) {
+        return Err(FileError::TraversalDenied);
+    }
+    if super::is_protected_ancestor_or_root(config, &dir_path) {
+        return Err(FileError::InvalidPath);
+    }
+    let mut children = Vec::new();
     {
-        AtFlags::REMOVEDIR
-    } else {
-        AtFlags::empty()
-    };
-    unlinkat(parent.as_fd(), leaf, flags).map_err(confined_error)?;
+        let mut entries = Dir::read_from(&dir_file).map_err(confined_error)?;
+        while let Some(entry) = entries.read() {
+            let entry = entry.map_err(confined_error)?;
+            let child = OsStr::from_bytes(entry.file_name().to_bytes());
+            if child == OsStr::new(".") || child == OsStr::new("..") {
+                continue;
+            }
+            children.push(child.to_os_string());
+        }
+    }
+    for child in children {
+        let child_path = crate::config::clean_path(&dir_path.join(&child));
+        if crate::platform_sockets::platform_directory(&child_path).is_some() {
+            return Err(FileError::PlatformDirectory);
+        }
+        if super::is_kernel_pseudo_fs(&child_path) {
+            return Err(FileError::TraversalDenied);
+        }
+        if super::is_protected_ancestor_or_root(config, &child_path) {
+            return Err(FileError::InvalidPath);
+        }
+        let meta = match statat(
+            dir_file.as_fd(),
+            child.as_os_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(meta) => meta,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(error) => return Err(confined_error(error)),
+        };
+        if rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::Directory {
+            remove_dir_recursive(config, dir_file.as_fd(), child.as_os_str(), depth + 1)?;
+        } else {
+            match unlinkat(dir_file.as_fd(), child.as_os_str(), AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(confined_error(error)),
+            }
+        }
+    }
+    drop(dir_file);
+    unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(confined_error)?;
     Ok(())
 }
 
 pub fn rename(config: &Config, old_path: &str, new_path: &str) -> Result<()> {
-    let old = WorkspacePath::resolve(config, old_path)?;
-    let new = WorkspacePath::resolve(config, new_path)?;
-    let (old_parent, old_leaf) = old.open_parent()?;
-    let (new_parent, new_leaf) = new.open_parent()?;
-    renameat(old_parent.as_fd(), old_leaf, new_parent.as_fd(), new_leaf).map_err(confined_error)?;
+    let old = open_parent_following_ancestors(config, old_path)?;
+    let new = open_parent_following_ancestors(config, new_path)?;
+    if super::is_protected_ancestor_or_root(config, &old.real_target)
+        || super::is_protected_ancestor_or_root(config, &new.real_target)
+    {
+        return Err(FileError::InvalidPath);
+    }
+    renameat(
+        old.parent.as_fd(),
+        old.leaf.as_os_str(),
+        new.parent.as_fd(),
+        new.leaf.as_os_str(),
+    )
+    .map_err(confined_error)?;
     Ok(())
 }
 
@@ -632,26 +1116,14 @@ pub fn set_stat(config: &Config, request: &v1::SetStatRequest) -> Result<()> {
     if request.size.is_some_and(|size| size < 0) {
         return Err(FileError::InvalidSize);
     }
-    let target = WorkspacePath::resolve(config, &request.path)?;
-    require_leaf(&target.relative)?;
     let flags = if request.size.is_some() {
         OFlags::RDWR
     } else {
         OFlags::RDONLY
     };
-    let owned = openat2(
-        target.root.directory.as_fd(),
-        &target.relative,
-        flags | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        RESOLVE_WORKSPACE,
-    )
-    .map_err(confined_error)?;
-    let file = File::from(owned);
+    let (_target, file) =
+        open_confined_target(config, &request.path, flags, Mode::empty(), true, true)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(FileError::NotRegularFile);
-    }
     if let Some(size) = request.size {
         if !metadata.is_file() {
             return Err(FileError::NotRegularFile);
@@ -670,8 +1142,30 @@ pub fn set_stat(config: &Config, request: &v1::SetStatRequest) -> Result<()> {
 }
 
 pub fn readlink(config: &Config, path: &str) -> Result<String> {
-    let target = WorkspacePath::resolve(config, path)?;
-    target.root.read_link(&target.relative)
+    let opened = open_parent_following_ancestors(config, path)?;
+    let before = statat(
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(confined_error)?;
+    if rustix::fs::FileType::from_raw_mode(before.st_mode) != rustix::fs::FileType::Symlink {
+        return Err(FileError::NotSymlink);
+    }
+    let target = readlinkat(opened.parent.as_fd(), opened.leaf.as_os_str(), Vec::new())
+        .map_err(confined_error)?;
+    let after = statat(
+        opened.parent.as_fd(),
+        opened.leaf.as_os_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(confined_error)?;
+    if before.st_dev != after.st_dev || before.st_ino != after.st_ino {
+        return Err(FileError::TraversalDenied);
+    }
+    Ok(OsStr::from_bytes(&target.into_bytes())
+        .to_string_lossy()
+        .into_owned())
 }
 
 fn file_metadata_from_info(
@@ -878,6 +1372,7 @@ mod tests {
             workspace_root: workspace.clone(),
             home_root: home,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new("daemon-linux-files-test-token").unwrap(),
             process_execution: ProcessExecution::Native,
             credential_bridge: None,
@@ -1304,6 +1799,459 @@ mod tests {
                 Mode::from_raw_mode(0o644)
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn extra_file_roots_serve_paths_and_follow_authorized_absolute_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, mut config, workspace) = roots();
+        let tmp_root = temp.path().join("sandbox-tmp");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&tmp_root).expect("tmp root");
+        fs::create_dir(&outside).expect("outside");
+        fs::write(outside.join("secret"), b"secret").expect("secret");
+        config.file_roots = vec![tmp_root.clone()];
+
+        // Paths inside extra_file_roots work for mkdir, open, write, read, stat, list.
+        let nested_dir = tmp_root.join("nested");
+        mkdir(&config, nested_dir.to_str().unwrap(), 0o755).expect("mkdir in extra root");
+        let target_file = nested_dir.join("data.txt");
+        open_file(
+            &config,
+            target_file.to_str().unwrap(),
+            Some(&v1::FileOpenOptions {
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }),
+            0o644,
+        )
+        .expect("open in extra root");
+        write(&config, target_file.to_str().unwrap(), 0, b"hello-tmp")
+            .expect("write in extra root");
+        assert_eq!(
+            read(&config, target_file.to_str().unwrap(), 0, 0).expect("read in extra root"),
+            b"hello-tmp"
+        );
+
+        // Absolute symlinks pointing inside authorized roots (same root or cross-root) work.
+        let abs_link = workspace.join("abs-to-tmp");
+        symlink(&target_file, &abs_link).expect("cross-root abs symlink");
+        assert_eq!(
+            read(&config, abs_link.to_str().unwrap(), 0, 0).expect("read cross-root abs symlink"),
+            b"hello-tmp"
+        );
+        let followed = stat(&config, abs_link.to_str().unwrap(), true).expect("follow abs symlink");
+        assert_eq!(followed.size, 9);
+        let lstat = stat(&config, abs_link.to_str().unwrap(), false).expect("lstat abs symlink");
+        assert_ne!(lstat.mode & GO_MODE_SYMLINK, 0);
+
+        // Symlinks pointing outside authorized roots or into platform dirs remain refused.
+        let escape_link = tmp_root.join("escape");
+        symlink(outside.join("secret"), &escape_link).expect("escape symlink");
+        assert!(matches!(
+            read(&config, escape_link.to_str().unwrap(), 0, 0),
+            Err(FileError::TraversalDenied)
+        ));
+        let platform_link = tmp_root.join("platform-link");
+        symlink("/codewire/run/identity/k8s.jwt", &platform_link).expect("platform symlink");
+        assert!(matches!(
+            read(&config, platform_link.to_str().unwrap(), 0, 0),
+            Err(FileError::PlatformDirectory)
+        ));
+
+        // Symlink loops are bounded and refused.
+        let loop_a = tmp_root.join("loop-a");
+        let loop_b = tmp_root.join("loop-b");
+        symlink(&loop_b, &loop_a).expect("loop a");
+        symlink(&loop_a, &loop_b).expect("loop b");
+        assert!(matches!(
+            read(&config, loop_a.to_str().unwrap(), 0, 0),
+            Err(FileError::TraversalDenied)
+        ));
+
+        // NUL bytes and kernel pseudo-filesystems are refused.
+        assert!(matches!(
+            resolve_workspace_path(&config, "/workspace/bad\0name"),
+            Err(FileError::InvalidPath)
+        ));
+        let mut root_all = config.clone();
+        root_all.file_roots.push(PathBuf::from("/"));
+        for forbidden in [
+            "/proc/1/environ",
+            "/sys/kernel",
+            "/dev/null",
+            "/codewire/run/x",
+        ] {
+            assert!(
+                resolve_workspace_path(&root_all, forbidden).is_err(),
+                "{forbidden} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn recursive_remove_deletes_trees_without_following_symlinks_and_refuses_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, config, workspace) = roots();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, b"keep").expect("outside file");
+
+        let tree = workspace.join("tree");
+        fs::create_dir_all(tree.join("sub/deep")).expect("tree");
+        fs::write(tree.join("sub/deep/a.txt"), b"a").expect("a");
+        symlink(&outside, tree.join("sub/outside-dir-link")).expect("outside dir symlink");
+        symlink(&outside_file, tree.join("sub/outside-file-link")).expect("outside file symlink");
+
+        // Non-recursive remove on a non-empty directory fails.
+        assert!(remove_path(&config, tree.to_str().unwrap(), false).is_err());
+        assert!(tree.exists());
+
+        // Removing the workspace root itself is refused even with recursive=true.
+        assert!(matches!(
+            remove_path(&config, workspace.to_str().unwrap(), true),
+            Err(FileError::InvalidPath)
+        ));
+
+        // Recursive remove deletes the tree and unlinks symlinks without touching targets.
+        remove_path(&config, tree.to_str().unwrap(), true).expect("recursive remove");
+        assert!(!tree.exists());
+        assert_eq!(fs::read(&outside_file).expect("outside preserved"), b"keep");
+    }
+
+    #[test]
+    fn ancestor_symlink_to_root_cannot_bypass_root_or_platform_guards() {
+        use std::os::unix::fs::symlink;
+
+        // Same-mount root layout (`fake_root` contains `workspace`, `home`, and `opt`):
+        // a relative symlink `opt/root-link -> ..` resolves to `fake_root` without
+        // triggering EXDEV, so `open_parent_following_ancestors` must validate
+        // `real_parent/leaf` before any mutating or metadata operation runs.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_root = temp.path().canonicalize().expect("canonical").join("root");
+        let workspace = fake_root.join("workspace");
+        let home = fake_root.join("home");
+        let opt = fake_root.join("opt");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&home).expect("home");
+        fs::create_dir_all(&opt).expect("opt");
+        let keep = workspace.join("keep.txt");
+        fs::write(&keep, b"intact").expect("keep");
+        let src = opt.join("src.txt");
+        fs::write(&src, b"src").expect("src");
+        symlink("..", opt.join("root-link")).expect("root-link");
+
+        let mut config = Config {
+            interception: None,
+            listen_addr: "127.0.0.1:0".into(),
+            workspace_root: workspace.clone(),
+            home_root: home.clone(),
+            mount_roots: Vec::new(),
+            file_roots: vec![fake_root.clone()],
+            auth_token: crate::DaemonAuthToken::new("daemon-linux-files-test-token").unwrap(),
+            process_execution: ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+        };
+
+        let via_ws = opt.join("root-link/workspace");
+        let via_home = opt.join("root-link/home");
+        let stolen = opt.join("stolen");
+        assert!(matches!(
+            remove_path(&config, via_ws.to_str().unwrap(), true),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            remove_path(&config, via_home.to_str().unwrap(), true),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, via_ws.to_str().unwrap(), stolen.to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, src.to_str().unwrap(), via_ws.to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            mkdir(&config, via_ws.to_str().unwrap(), 0o755),
+            Err(FileError::InvalidPath)
+        ));
+        assert_eq!(fs::read(&keep).expect("keep intact"), b"intact");
+
+        // With `/` in `file_roots`, ancestor symlinks reaching `/` or `/run` must
+        // refuse platform directories and protected ancestors across all operations.
+        config.file_roots.push(PathBuf::from("/"));
+        symlink("/", opt.join("slash-link")).expect("slash-link");
+        symlink("/run", opt.join("run-link")).expect("run-link");
+        for platform_target in [
+            opt.join("slash-link/codewire"),
+            opt.join("run-link/codewire"),
+            opt.join("run-link/codewire-evil"),
+        ] {
+            let p = platform_target.to_str().unwrap();
+            assert!(
+                matches!(
+                    remove_path(&config, p, true),
+                    Err(FileError::PlatformDirectory)
+                ),
+                "remove_path({p}) must refuse platform directory"
+            );
+            assert!(
+                matches!(
+                    rename(&config, p, stolen.to_str().unwrap()),
+                    Err(FileError::PlatformDirectory)
+                ),
+                "rename({p}) must refuse platform directory"
+            );
+            assert!(
+                matches!(mkdir(&config, p, 0o755), Err(FileError::PlatformDirectory)),
+                "mkdir({p}) must refuse platform directory"
+            );
+            assert!(
+                matches!(stat(&config, p, false), Err(FileError::PlatformDirectory)),
+                "stat({p}, false) must refuse platform directory"
+            );
+            assert!(
+                matches!(readlink(&config, p), Err(FileError::PlatformDirectory)),
+                "readlink({p}) must refuse platform directory"
+            );
+        }
+        let via_run = opt.join("slash-link/run");
+        assert!(matches!(
+            remove_path(&config, via_run.to_str().unwrap(), true),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, via_run.to_str().unwrap(), stolen.to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        ));
+    }
+
+    #[test]
+    fn destructive_ops_refuse_platform_and_root_ancestors() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake_root = temp.path().canonicalize().expect("canonical").join("root");
+        let container = fake_root.join("parent");
+        let nested_root = container.join("nested-root");
+        let workspace = fake_root.join("workspace");
+        let home = fake_root.join("home");
+        fs::create_dir_all(&nested_root).expect("nested root");
+        fs::create_dir_all(&workspace).expect("workspace");
+        fs::create_dir_all(&home).expect("home");
+        let nested_keep = nested_root.join("keep.txt");
+        fs::write(&nested_keep, b"protected").expect("keep");
+
+        let config = Config {
+            interception: None,
+            listen_addr: "127.0.0.1:0".into(),
+            workspace_root: workspace,
+            home_root: home,
+            mount_roots: Vec::new(),
+            file_roots: vec![PathBuf::from("/"), fake_root.clone(), nested_root.clone()],
+            auth_token: crate::DaemonAuthToken::new("daemon-linux-files-test-token").unwrap(),
+            process_execution: ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+        };
+
+        let dst = fake_root.join("moved");
+        // `/run` is the ancestor of `/run/codewire*` and must never be removed or moved.
+        assert!(matches!(
+            remove_path(&config, "/run", true),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            remove_path(&config, "/run", false),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, "/run", dst.to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, dst.to_str().unwrap(), "/run"),
+            Err(FileError::InvalidPath) | Err(FileError::Io(_))
+        ));
+
+        // Ancestor of a configured root (`container` contains `nested_root`) must be refused.
+        assert!(matches!(
+            remove_path(&config, container.to_str().unwrap(), true),
+            Err(FileError::InvalidPath)
+        ));
+        assert!(matches!(
+            rename(&config, container.to_str().unwrap(), dst.to_str().unwrap()),
+            Err(FileError::InvalidPath)
+        ));
+        assert_eq!(
+            fs::read(&nested_keep).expect("nested keep intact"),
+            b"protected"
+        );
+
+        // Even if `remove_dir_recursive` is invoked directly on a parent containing
+        // a configured root, it refuses before touching anything inside the root.
+        let root_fd = WorkspaceRoot::open(&fake_root).expect("open fake_root");
+        let container_name = container.file_name().expect("container name");
+        assert!(matches!(
+            remove_dir_recursive(&config, root_fd.directory.as_fd(), container_name, 0),
+            Err(FileError::InvalidPath)
+        ));
+        assert_eq!(
+            fs::read(&nested_keep).expect("nested keep still intact"),
+            b"protected"
+        );
+    }
+
+    #[test]
+    fn relative_symlink_with_create_or_trunc_never_mutates_forbidden_target() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, mut config, workspace) = roots();
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).expect("outside");
+        let outside_existing = outside.join("existing.txt");
+        let outside_created = outside.join("created.txt");
+        fs::write(&outside_existing, b"outside-sentinel").expect("existing");
+
+        let rel_existing = workspace.join("rel-existing");
+        let rel_created = workspace.join("rel-created");
+        symlink("../outside/existing.txt", &rel_existing).expect("rel existing");
+        symlink("../outside/created.txt", &rel_created).expect("rel created");
+
+        let create_trunc = v1::FileOpenOptions {
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            open_file(
+                &config,
+                rel_existing.to_str().unwrap(),
+                Some(&create_trunc),
+                0o644
+            ),
+            Err(FileError::TraversalDenied)
+        ));
+        assert!(matches!(
+            open_file(
+                &config,
+                rel_created.to_str().unwrap(),
+                Some(&create_trunc),
+                0o644
+            ),
+            Err(FileError::TraversalDenied)
+        ));
+        assert_eq!(
+            fs::read(&outside_existing).expect("existing untouched"),
+            b"outside-sentinel"
+        );
+        assert!(
+            !outside_created.exists(),
+            "O_CREAT through forbidden relative symlink must not create target"
+        );
+
+        // Relative symlink targeting `/codewire/...` or `/run/codewire/...` under `/`
+        // must be refused BEFORE `O_CREAT | O_TRUNC` is passed to the kernel.
+        config.file_roots.push(PathBuf::from("/"));
+        let depth = workspace.components().count();
+        let up = "../".repeat(depth);
+        let to_codewire = workspace.join("to-codewire");
+        let to_run_codewire = workspace.join("to-run-codewire");
+        symlink(format!("{up}codewire/target"), &to_codewire).expect("codewire symlink");
+        symlink(format!("{up}run/codewire/target"), &to_run_codewire)
+            .expect("run/codewire symlink");
+
+        assert!(matches!(
+            open_file(
+                &config,
+                to_codewire.to_str().unwrap(),
+                Some(&create_trunc),
+                0o644
+            ),
+            Err(FileError::PlatformDirectory)
+        ));
+        assert!(matches!(
+            open_file(
+                &config,
+                to_run_codewire.to_str().unwrap(),
+                Some(&create_trunc),
+                0o644
+            ),
+            Err(FileError::PlatformDirectory)
+        ));
+        assert!(matches!(
+            set_stat(
+                &config,
+                &v1::SetStatRequest {
+                    path: to_codewire.to_string_lossy().into_owned(),
+                    size: Some(0),
+                    ..Default::default()
+                }
+            ),
+            Err(FileError::PlatformDirectory)
+        ));
+    }
+
+    #[test]
+    fn verify_opened_fd_fails_closed_when_proc_fd_readlink_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = File::create(temp.path().join("probe")).expect("probe file");
+
+        for root in ["/", "/codewire", "/run"] {
+            let err = verify_opened_fd_with(Path::new(root), file.as_fd(), |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "proc unavailable",
+                ))
+            });
+            assert!(
+                matches!(err, Err(FileError::TraversalDenied)),
+                "root {root} must fail closed when /proc/self/fd read_link fails: {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            verify_opened_fd_with(Path::new("/"), file.as_fd(), |_| Ok(PathBuf::from(
+                "/codewire/run/identity/k8s.jwt"
+            ))),
+            Err(FileError::PlatformDirectory)
+        ));
+        assert!(matches!(
+            verify_opened_fd_with(Path::new("/"), file.as_fd(), |_| Ok(PathBuf::from(
+                "/proc/1/environ"
+            ))),
+            Err(FileError::TraversalDenied)
+        ));
+        assert!(
+            verify_opened_fd_with(Path::new("/"), file.as_fd(), |_| Ok(PathBuf::from(
+                "/opt/safe"
+            )))
+            .is_ok()
+        );
+        // Roots that cannot contain `/codewire` or `/run` do not depend on `/proc/self/fd`.
+        assert!(
+            verify_opened_fd_with(Path::new("/workspace"), file.as_fd(), |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "should not be called",
+                ))
+            })
+            .is_ok()
         );
     }
 }

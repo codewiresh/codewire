@@ -505,6 +505,7 @@ mod tests {
             workspace_root,
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TOKEN).unwrap(),
             process_execution: ProcessExecution::Native,
             credential_bridge: None,

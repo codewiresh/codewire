@@ -340,6 +340,7 @@ fn hosted_config(bridge: &CredentialBridge, interception: bool) -> crate::Config
         workspace_root: "/workspace".into(),
         home_root: "/home/codewire".into(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: crate::DaemonAuthToken::new("daemon-placeholders-test-token").unwrap(),
         process_execution: crate::execution::ProcessExecution::Native,
         credential_bridge: bridge.config.clone(),

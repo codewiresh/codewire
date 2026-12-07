@@ -911,11 +911,10 @@ class SandboxFiles:
         """Return True if ``path`` exists, False only on ``FILE_NOT_FOUND``."""
         return self._environment.files.exists(_validate_non_empty_path(path))
 
-    def remove(self, path: str, *, recursive: bool = True) -> None:
-        """Remove a file or directory."""
+    def remove(self, path: str, *, recursive: bool = True, force: bool = True) -> None:
+        """Remove a file, symlink, or directory via ``FileService.Remove``."""
         validated = _validate_non_empty_path(path)
-        flag = "-rf" if recursive else "-f"
-        self._commands.run(["rm", flag, "--", validated], check=True)
+        self._environment.files.remove(validated, recursive=recursive, force=force)
 
     def rename(self, old_path: str, new_path: str) -> None:
         """Rename or move a file or directory."""
@@ -923,10 +922,10 @@ class SandboxFiles:
         dst = _validate_non_empty_path(new_path, "new_path")
         self._commands.run(["mv", "--", src, dst], check=True)
 
-    def make_dir(self, path: str) -> None:
-        """Create a directory and any missing parent directories."""
+    def make_dir(self, path: str, *, parents: bool = True, mode: int = 0) -> None:
+        """Create a directory and any missing parent directories via ``FileService.Mkdir``."""
         validated = _validate_non_empty_path(path)
-        self._commands.run(["mkdir", "-p", "--", validated], check=True)
+        self._environment.files.mkdir(validated, parents=parents, mode=mode)
 
 
 class SandboxPorts:

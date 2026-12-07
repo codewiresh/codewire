@@ -10,6 +10,7 @@ fn test_config(root: &Path) -> Config {
         workspace_root: root.join("workspace"),
         home_root: root.join("home"),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: crate::DaemonAuthToken::new("synthetic-osc7577-test").unwrap(),
         process_execution: ProcessExecution::Native,
         credential_bridge: None,

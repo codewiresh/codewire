@@ -10,9 +10,11 @@ import (
 
 // FileRemoveOptions configures [SandboxFiles.Remove].
 type FileRemoveOptions struct {
-	// Recursive removes directories recursively when nil or true (`rm -rf --`),
-	// or removes only non-directory targets when explicitly false (`rm -f --`).
+	// Recursive removes directories recursively when nil or true, or removes
+	// only non-directory targets/empty dirs when explicitly false.
 	Recursive *bool
+	// Force succeeds when path does not exist when nil or true.
+	Force *bool
 }
 
 // SandboxFiles provides high-level file operations on a [Sandbox].
@@ -100,18 +102,26 @@ func (f *SandboxFiles) Exists(ctx context.Context, path string) (bool, error) {
 	return f.env.Files.Exists(ctx, path)
 }
 
-// Remove deletes a file or directory. Defaults to recursive removal
-// (`rm -rf -- <path>`).
+// Remove deletes a file, symlink, or directory via FileService.Remove.
+// Defaults to recursive and force removal.
 func (f *SandboxFiles) Remove(ctx context.Context, path string, opts *FileRemoveOptions) error {
 	if err := validateNonEmptyPath(path, "path"); err != nil {
 		return err
 	}
-	flag := "-rf"
-	if opts != nil && opts.Recursive != nil && !*opts.Recursive {
-		flag = "-f"
+	recursive := true
+	force := true
+	if opts != nil {
+		if opts.Recursive != nil {
+			recursive = *opts.Recursive
+		}
+		if opts.Force != nil {
+			force = *opts.Force
+		}
 	}
-	_, err := f.commands.RunArgs(ctx, []string{"rm", flag, "--", path}, &CommandRunOptions{Check: true})
-	return err
+	return f.env.Files.Remove(ctx, path, &RemoveOptions{
+		Recursive: recursive,
+		Force:     force,
+	})
 }
 
 // Rename moves or renames a file or directory (`mv -- <oldPath> <newPath>`).
@@ -126,12 +136,12 @@ func (f *SandboxFiles) Rename(ctx context.Context, oldPath, newPath string) erro
 	return err
 }
 
-// MakeDir creates path and any missing parent directories (`mkdir -p -- <path>`).
+// MakeDir creates path and any missing parent directories via FileService.Mkdir.
 func (f *SandboxFiles) MakeDir(ctx context.Context, path string) error {
 	if err := validateNonEmptyPath(path, "path"); err != nil {
 		return err
 	}
-	_, err := f.commands.RunArgs(ctx, []string{"mkdir", "-p", "--", path}, &CommandRunOptions{Check: true})
+	_, err := f.env.Files.Mkdir(ctx, path, nil)
 	return err
 }
 

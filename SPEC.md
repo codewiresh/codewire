@@ -1724,8 +1724,21 @@ environment.
 
 ### File transfer
 
-`scp`, `sftp` and `rsync` over the SSH path; `cw cp` through the daemon's
-file RPCs, which are confined to `/workspace` and `/home/codewire`.
+`scp`, `sftp` and `rsync` over the SSH path; `cw cp` and the SDKs through the
+daemon's file RPCs (`FileService`).
+
+- **Path scope & symlinks (#7313):** A hosted sandbox's daemon serves authorized
+  sandbox paths beyond `/workspace` and `/home/codewire` (defaulting to `/`,
+  `/tmp`, `/var/tmp` and `/home`, configurable via `CODEWIRE_FILE_ROOTS`),
+  always refusing platform directories (`/codewire`, `/run/codewire`,
+  `/run/codewire-*` except `/run/codewire-docker`) and kernel pseudo-filesystems
+  (`/proc`, `/sys`, `/dev`) both by lexical path and after symlink resolution.
+  A local VM daemon stays confined to `/workspace` (including its declared live
+  mounts and kept `vm_only` folders) and `home_root`, never exposing guest init's
+  root namespace. Symlinks within authorized roots are followed on reads,
+  writes, downloads and directory traversal (bounded in depth, refusing escapes,
+  magic links and undeclared mounts), while `StatFile`, `ListFiles` and `Remove`
+  operate on a final symlink itself.
 
 `StatFile` (#5804) answers what is at one path without
 listing its folder or reading the file, for a program that checks many paths
@@ -1734,26 +1747,43 @@ in a loop. The journey is
 - It returns the entry `ListFiles` returns for that path: name, size,
   whether it is a folder, mode and modification time.
 - It describes the path itself and does not follow a final symlink, as
-  `ListFiles` and downloads don't. In the SDKs, an entry also says whether
+  `ListFiles` doesn't. In the SDKs, an entry also says whether
   it is a symlink (`is_symlink`).
 - A missing path is `not_found` with reason `FILE_NOT_FOUND`; the SDKs'
   `exists` turns only that into false.
-- It is confined as the other file RPCs are, and a path outside `/workspace`
-  and `/home/codewire` is refused as `ListFiles` refuses it.
+- It is confined as the other file RPCs are, and a path outside authorized
+  roots or inside a platform directory is refused as `ListFiles` refuses it.
 - A local VM's supervisor answers it the same way, through its file
   service. The SDKs reach only cloud environments today, so `cw` and the
   supervisor's tests are what use it there.
 - Like the other file RPCs, it needs no API key permission.
 
-`WriteFiles` (#5804) writes many small files in one call, for
+`Mkdir` and `Remove` (#7313) provide typed directory creation and file or tree
+removal without shelling out. The journey is
+[docs/journeys/sdk-files.md](docs/journeys/sdk-files.md).
+- `Mkdir` creates a directory at `path` (default mode `0755` when `mode` is 0).
+  When `parents` is true (`mkdir -p`), missing parents are created and an
+  existing directory succeeds idempotently; when `parents` is false, an existing
+  entry fails with `already_exists` and a missing parent fails with `not_found`.
+- `Remove` removes a regular file, symlink (unlinking the link itself without
+  following it), empty directory, or — when `recursive` is true — a directory
+  tree without following symlinks or crossing mount boundaries. When `force` is
+  true, a missing path succeeds instead of returning `not_found`. Removing an
+  authorized root itself is refused with `invalid_argument`.
+- Both are confined as the other file RPCs are, answered by a local VM's
+  supervisor as well, and need no API key permission.
+
+`WriteFiles` (#5804, #7313) writes many small files in one call, for
 a program that sets up a project's files before it runs something. The
 journey is [docs/journeys/sdk-files.md](docs/journeys/sdk-files.md).
 - A request names 1 to 1,000 files, each a path and its bytes, up to 16 MiB
-  of bytes in all; a larger file goes through `UploadFile`'s parts. A path
-  follows the upload rules (absolute, at most 4,096 bytes and 256 parts, not
-  a reserved upload name), and no path appears twice. A request that breaks
-  a rule is refused whole with `invalid_argument` naming the path, and
-  writes nothing.
+  of bytes in all; a larger file goes through `UploadFile` or `UploadFilePart`
+  (the SDKs transparently upload files over 64 MiB in 64 MiB `UploadFilePart`
+  parts so uploads >100 MiB cross the public edge without caller-side
+  splitting). A path follows the upload rules (absolute, at most 4,096 bytes
+  and 256 parts, not a reserved upload name), and no path appears twice. A
+  request that breaks a rule is refused whole with `invalid_argument` naming
+  the path, and writes nothing.
 - Each file is written as an upload is: staged beside its destination,
   missing parent folders made, mode `0644`, an existing file replaced. No
   file is put in place until every file is staged, so a failure while
@@ -1766,9 +1796,13 @@ journey is [docs/journeys/sdk-files.md](docs/journeys/sdk-files.md).
   compressed request or one of unknown length at its largest, and refuses
   one that doesn't fit before reading it. It also holds at most two of the
   largest for one organization, and refuses a call over that share once it
-  has read it, before writing anything. At most four calls run at once for
-  one organization and two for one environment. A refused call is
-  `resource_exhausted`.
+  has read it, before writing anything. Up to four calls run concurrently for
+  one environment and eight for one organization; additional calls queue in
+  FIFO order (up to 32 queued per environment and 64 per organization, waiting
+  up to 30 seconds while bounded by the body memory budget) rather than failing
+  immediately at concurrency 3. A canceled queued caller releases its slot and
+  body budget immediately; a call exceeding the body budget, queue cap, or
+  queue wait timeout is refused with `resource_exhausted`.
 - A call still running after two minutes is abandoned as
   `deadline_exceeded`, naming any files it had already written, and its
   staging files are removed.

@@ -70,7 +70,10 @@ from codewire.v1.file_pb2 import (
     DownloadFileResponse,
     FileEntry,
     ListFilesResponse,
+    MkdirResponse,
+    RemoveResponse,
     StatFileResponse,
+    UploadFilePartResponse,
     UploadFileResponse,
     WriteFilesResponse,
 )
@@ -316,6 +319,9 @@ class ControlPlaneFixture:
 
     uploaded_files: dict[str, bytes] = {}
     write_calls: list[list[tuple[str, bytes]]] = []
+    mkdir_calls: list[tuple[str, bool, int]] = []
+    remove_calls: list[tuple[str, bool, bool]] = []
+    part_uploads: dict[str, dict] = {}
     env_get_count = 0
     env_get_sequence: list[dict] | None = None
     last_create_isolation_tier = IsolationTier.ISOLATION_TIER_UNSPECIFIED
@@ -525,6 +531,47 @@ class ControlPlaneFixture:
         data = b"".join(chunks)
         self.uploaded_files[header.path] = data
         return UploadFileResponse(path=header.path, size=len(data))
+
+    def upload_file_part(self, request, ctx):
+        self._require_auth(ctx)
+        header = None
+        chunks: list[bytes] = []
+        for item in request:
+            if item.WhichOneof("payload") == "header":
+                header = item.header
+            else:
+                chunks.append(item.chunk)
+        assert header is not None
+        part = self.part_uploads.setdefault(
+            header.upload_id,
+            {"path": header.path, "data": bytearray(), "parts": 0, "finished": False},
+        )
+        if len(part["data"]) != header.offset:
+            raise ConnectError(
+                Code.FAILED_PRECONDITION,
+                f"the upload holds {len(part['data'])} bytes; send the part that starts there",
+            )
+        part["data"].extend(b"".join(chunks))
+        part["parts"] += 1
+        part["finished"] = header.finish
+        if header.finish:
+            self.uploaded_files[header.path] = bytes(part["data"])
+        return UploadFilePartResponse(
+            path=header.path,
+            upload_id=header.upload_id,
+            size=len(part["data"]),
+            finished=header.finish,
+        )
+
+    def mkdir(self, request, ctx):
+        self._require_auth(ctx)
+        self.mkdir_calls.append((request.path, request.parents, request.mode))
+        return MkdirResponse(path=request.path)
+
+    def remove(self, request, ctx):
+        self._require_auth(ctx)
+        self.remove_calls.append((request.path, request.recursive, request.force))
+        return RemoveResponse()
 
     def list_ports(self, request, ctx):
         self._require_auth(ctx)
@@ -1000,6 +1047,47 @@ class SDKTestCase(unittest.TestCase):
             env.files.write_many({f"/workspace/{i}.txt": b"" for i in range(1001)})
         self.assertEqual(refused.exception.status, 400)
         self.assertEqual([len(call) for call in FIXTURE.write_calls], [3, 3, 1001])
+
+    def test_environment_file_mkdir_remove_and_multipart_upload(self):
+        import io
+        from codewire.files import UPLOAD_PART_BYTES, Files
+
+        self.assertEqual(UPLOAD_PART_BYTES, 64 * 1024 * 1024)
+        env = self.cw.environments.create(project_spec=_project_input())
+
+        FIXTURE.mkdir_calls.clear()
+        self.assertEqual(env.files.mkdir("/tmp/nested/dir", mode=0o750), "/tmp/nested/dir")
+        env.files.mkdir("/tmp/leaf", parents=False)
+        self.assertEqual(
+            FIXTURE.mkdir_calls,
+            [("/tmp/nested/dir", True, 0o750), ("/tmp/leaf", False, 0)],
+        )
+
+        FIXTURE.remove_calls.clear()
+        env.files.remove("/tmp/nested", recursive=True, force=True)
+        env.files.remove("/tmp/leaf")
+        self.assertEqual(
+            FIXTURE.remove_calls,
+            [("/tmp/nested", True, True), ("/tmp/leaf", False, False)],
+        )
+
+        FIXTURE.part_uploads.clear()
+        FIXTURE.uploaded_files.clear()
+        small_part_files = Files(self.cw._context, env.id, part_bytes=1024)
+        payload = bytes((i * 19 + 3) & 0xFF for i in range(2600))
+        small_part_files.upload(payload, "/tmp/big-bytes.bin")
+        self.assertEqual(FIXTURE.uploaded_files["/tmp/big-bytes.bin"], payload)
+        self.assertEqual(len(FIXTURE.part_uploads), 1)
+        upload_rec = next(iter(FIXTURE.part_uploads.values()))
+        self.assertEqual(upload_rec["parts"], 3)
+        self.assertTrue(upload_rec["finished"])
+
+        FIXTURE.part_uploads.clear()
+        small_part_files.upload(io.BytesIO(payload), "/tmp/big-stream.bin")
+        self.assertEqual(FIXTURE.uploaded_files["/tmp/big-stream.bin"], payload)
+        stream_rec = next(iter(FIXTURE.part_uploads.values()))
+        self.assertEqual(stream_rec["parts"], 3)
+        self.assertTrue(stream_rec["finished"])
 
     def test_environment_list_ports(self):
         env = self.cw.environments.create(project_spec=_project_input())

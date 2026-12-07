@@ -13,6 +13,7 @@ fn config(directory: &Path) -> Config {
         workspace_root: "/workspace".into(),
         home_root: "/home/codewire".into(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: DaemonAuthToken::new("synthetic-bootstrap-daemon-token").unwrap(),
         process_execution: ProcessExecution::Runc(Box::new(RuncExecution {
             helper_path: "/init".into(),

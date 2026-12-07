@@ -128,11 +128,35 @@ func (h execServiceHandler) Exec(ctx context.Context, req *connect.Request[codew
 
 type fileServiceHandler struct {
 	codewirev1connect.UnimplementedFileServiceHandler
-	list     func(context.Context, *connect.Request[codewirev1.ListFilesRequest]) (*connect.Response[codewirev1.ListFilesResponse], error)
-	download func(context.Context, *connect.Request[codewirev1.DownloadFileRequest], *connect.ServerStream[codewirev1.DownloadFileResponse]) error
-	upload   func(context.Context, *connect.ClientStream[codewirev1.UploadFileRequest]) (*connect.Response[codewirev1.UploadFileResponse], error)
-	stat     func(context.Context, *connect.Request[codewirev1.StatFileRequest]) (*connect.Response[codewirev1.StatFileResponse], error)
-	write    func(context.Context, *connect.Request[codewirev1.WriteFilesRequest]) (*connect.Response[codewirev1.WriteFilesResponse], error)
+	list       func(context.Context, *connect.Request[codewirev1.ListFilesRequest]) (*connect.Response[codewirev1.ListFilesResponse], error)
+	download   func(context.Context, *connect.Request[codewirev1.DownloadFileRequest], *connect.ServerStream[codewirev1.DownloadFileResponse]) error
+	upload     func(context.Context, *connect.ClientStream[codewirev1.UploadFileRequest]) (*connect.Response[codewirev1.UploadFileResponse], error)
+	uploadPart func(context.Context, *connect.ClientStream[codewirev1.UploadFilePartRequest]) (*connect.Response[codewirev1.UploadFilePartResponse], error)
+	stat       func(context.Context, *connect.Request[codewirev1.StatFileRequest]) (*connect.Response[codewirev1.StatFileResponse], error)
+	write      func(context.Context, *connect.Request[codewirev1.WriteFilesRequest]) (*connect.Response[codewirev1.WriteFilesResponse], error)
+	mkdir      func(context.Context, *connect.Request[codewirev1.MkdirRequest]) (*connect.Response[codewirev1.MkdirResponse], error)
+	remove     func(context.Context, *connect.Request[codewirev1.RemoveRequest]) (*connect.Response[codewirev1.RemoveResponse], error)
+}
+
+func (h fileServiceHandler) Mkdir(ctx context.Context, req *connect.Request[codewirev1.MkdirRequest]) (*connect.Response[codewirev1.MkdirResponse], error) {
+	if h.mkdir != nil {
+		return h.mkdir(ctx, req)
+	}
+	return h.UnimplementedFileServiceHandler.Mkdir(ctx, req)
+}
+
+func (h fileServiceHandler) Remove(ctx context.Context, req *connect.Request[codewirev1.RemoveRequest]) (*connect.Response[codewirev1.RemoveResponse], error) {
+	if h.remove != nil {
+		return h.remove(ctx, req)
+	}
+	return h.UnimplementedFileServiceHandler.Remove(ctx, req)
+}
+
+func (h fileServiceHandler) UploadFilePart(ctx context.Context, stream *connect.ClientStream[codewirev1.UploadFilePartRequest]) (*connect.Response[codewirev1.UploadFilePartResponse], error) {
+	if h.uploadPart != nil {
+		return h.uploadPart(ctx, stream)
+	}
+	return h.UnimplementedFileServiceHandler.UploadFilePart(ctx, stream)
 }
 
 func (h fileServiceHandler) WriteFiles(ctx context.Context, req *connect.Request[codewirev1.WriteFilesRequest]) (*connect.Response[codewirev1.WriteFilesResponse], error) {

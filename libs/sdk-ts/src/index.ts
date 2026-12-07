@@ -239,6 +239,8 @@ export type {
   ExecResult,
   FileEntry,
   WrittenFile,
+  MkdirOptions,
+  RemoveOptions,
   EnvironmentPort,
   CreatePortRequest,
   SecretMetadata,

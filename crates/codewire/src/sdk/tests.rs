@@ -6,8 +6,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::*;
 use crate::{
     AccessProfile, ClientConfig, CreateEnvironmentResponse, DownloadFileResponse, FileEntry,
-    GetAccessProfileRequest, GetAccessProfileResponse, GetEnvironmentResponse, ProjectSpec,
-    StatFileResponse, UploadFileResponse, WriteFilesResponse, get_access_profile_request,
+    GetAccessProfileRequest, GetAccessProfileResponse, GetEnvironmentResponse, MkdirResponse,
+    ProjectSpec, RemoveResponse, StatFileResponse, UploadFilePartResponse, UploadFileResponse,
+    WriteFilesResponse, get_access_profile_request,
 };
 
 const CREATE_ENVIRONMENT_PATH: &str = "/codewire.v1.EnvironmentService/CreateEnvironment";
@@ -841,4 +842,109 @@ async fn write_files_sends_every_file_in_one_call_and_returns_them_in_order() {
         .map(|request| request.files.len())
         .collect::<Vec<_>>();
     assert_eq!(calls, [3, 1001]);
+}
+
+#[tokio::test]
+async fn mkdir_remove_and_multipart_upload_use_typed_rpcs() {
+    use std::sync::{Arc, Mutex};
+
+    const MKDIR_PATH: &str = "/codewire.v1.FileService/Mkdir";
+    const REMOVE_PATH: &str = "/codewire.v1.FileService/Remove";
+    const UPLOAD_PART_PATH: &str = "/codewire.v1.FileService/UploadFilePart";
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GET_ENVIRONMENT_PATH))
+        .respond_with(unary(&environment(EnvironmentState::Running)))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(MKDIR_PATH))
+        .respond_with(|req: &wiremock::Request| {
+            let decoded = MkdirRequest::decode(&mut req.body.as_slice()).expect("decode mkdir");
+            unary(&MkdirResponse {
+                path: decoded.path,
+                ..Default::default()
+            })
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path(REMOVE_PATH))
+        .respond_with(unary(&RemoveResponse::default()))
+        .mount(&server)
+        .await;
+
+    struct RecordedPart {
+        offset: i64,
+        finish: bool,
+        bytes: Vec<u8>,
+    }
+    let parts_seen: Arc<Mutex<Vec<RecordedPart>>> = Arc::default();
+    let parts_mock = Arc::clone(&parts_seen);
+    Mock::given(method("POST"))
+        .and(path(UPLOAD_PART_PATH))
+        .respond_with(move |req: &wiremock::Request| {
+            let mut cursor = req.body.as_slice();
+            let mut header = None;
+            let mut bytes = Vec::new();
+            while cursor.len() >= 5 {
+                let len = u32::from_be_bytes([cursor[1], cursor[2], cursor[3], cursor[4]]) as usize;
+                let frame = &cursor[5..5 + len];
+                cursor = &cursor[5 + len..];
+                let msg = UploadFilePartRequest::decode(&mut &*frame).expect("decode part frame");
+                match msg.payload {
+                    Some(upload_file_part_request::Payload::Header(h)) => header = Some(*h),
+                    Some(upload_file_part_request::Payload::Chunk(c)) => {
+                        bytes.extend_from_slice(&c)
+                    }
+                    None => {}
+                }
+            }
+            let h = header.expect("part header");
+            let total = h.offset + i64::try_from(bytes.len()).unwrap();
+            parts_mock.lock().unwrap().push(RecordedPart {
+                offset: h.offset,
+                finish: h.finish,
+                bytes,
+            });
+            stream(&[UploadFilePartResponse {
+                path: h.path,
+                upload_id: h.upload_id,
+                size: total,
+                finished: h.finish,
+                ..Default::default()
+            }])
+        })
+        .mount(&server)
+        .await;
+
+    let handle = codewire(&server)
+        .environment("env_test")
+        .await
+        .expect("get");
+    assert_eq!(
+        handle.mkdir("/tmp/nested/dir", true, 0o750).await.unwrap(),
+        "/tmp/nested/dir"
+    );
+    handle.remove("/tmp/nested", true, true).await.unwrap();
+
+    assert_eq!(UPLOAD_PART_BYTES, 64 * 1024 * 1024);
+    let payload: Vec<u8> = (0..2600).map(|i| ((i * 17 + 9) & 0xff) as u8).collect();
+    handle
+        .upload_with_part_bytes("/tmp/big.bin".into(), Bytes::from(payload.clone()), 1024)
+        .await
+        .expect("multipart upload");
+    let parts = parts_seen.lock().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].offset, 0);
+    assert!(!parts[0].finish);
+    assert_eq!(parts[1].offset, 1024);
+    assert!(!parts[1].finish);
+    assert_eq!(parts[2].offset, 2048);
+    assert!(parts[2].finish);
+    let reassembled: Vec<u8> = parts.iter().flat_map(|p| p.bytes.iter().copied()).collect();
+    assert_eq!(reassembled, payload);
 }

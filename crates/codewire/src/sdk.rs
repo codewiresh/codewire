@@ -29,18 +29,22 @@ use crate::{
     ClientError, CodewireClient, CreateEnvironmentRequest, CreatePortRequest, CreatePortResponse,
     DeleteEnvironmentRequest, DeletePortRequest, DownloadFileRequest, Environment,
     EnvironmentState, ExecRequest, ExecResponse, FileEntry, GetEnvironmentRequest,
-    ListFilesRequest, ListFilesResponse, ListPortsRequest, ListPortsResponse,
-    ProjectCredentialBinding, ResumeEnvironmentRequest, StartEnvironmentRequest, StatFileRequest,
-    StaticTokenProvider, StopEnvironmentRequest, SuspendEnvironmentRequest, UploadFileHeader,
-    UploadFileRequest, UploadFileResponse, WriteFile, WriteFilesRequest, download_file_response,
-    upload_file_request,
+    ListFilesRequest, ListFilesResponse, ListPortsRequest, ListPortsResponse, MkdirRequest,
+    ProjectCredentialBinding, RemoveRequest, ResumeEnvironmentRequest, StartEnvironmentRequest,
+    StatFileRequest, StaticTokenProvider, StopEnvironmentRequest, SuspendEnvironmentRequest,
+    UploadFileHeader, UploadFilePartHeader, UploadFilePartRequest, UploadFileRequest,
+    UploadFileResponse, WriteFile, WriteFilesRequest, download_file_response,
+    upload_file_part_request, upload_file_request,
 };
 
 /// How often [`EnvironmentHandle::wait_ready`] polls when the server names no
 /// interval.
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// The size of each upload frame.
-const UPLOAD_CHUNK: usize = 256 * 1024;
+const UPLOAD_CHUNK: usize = 512 * 1024;
+/// Maximum payload bytes sent in a single `UploadFile` or `UploadFilePart`
+/// request (64 MiB), well below the 100 MiB public edge request body cap.
+pub(crate) const UPLOAD_PART_BYTES: usize = 64 * 1024 * 1024;
 /// The ErrorInfo reason the platform gives a missing file, as distinct from
 /// a missing organization or environment.
 const FILE_NOT_FOUND_REASON: &str = "FILE_NOT_FOUND";
@@ -454,37 +458,140 @@ impl EnvironmentHandle {
         Ok(self.codewire.client.write_files(request).await?.files)
     }
 
-    /// Writes `contents` to `path`, replacing any file there. The contents
-    /// are held in memory; for a file too large for that, stream it with
-    /// [`CodewireClient::upload_file`].
+    /// Creates a directory at `path`. When `parents` is `true`, creates
+    /// missing parent directories and succeeds if `path` already exists as a
+    /// directory. `mode` defaults to `0o755` when `0`.
+    pub async fn mkdir(
+        &self,
+        path: impl Into<String>,
+        parents: bool,
+        mode: u32,
+    ) -> Result<String, ClientError> {
+        let mut request = MkdirRequest {
+            path: path.into(),
+            parents,
+            mode,
+            ..Default::default()
+        };
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        Ok(self.codewire.client.mkdir(request).await?.path)
+    }
+
+    /// Removes a file, symlink, or directory at `path`.
+    pub async fn remove(
+        &self,
+        path: impl Into<String>,
+        recursive: bool,
+        force: bool,
+    ) -> Result<(), ClientError> {
+        let mut request = RemoveRequest {
+            path: path.into(),
+            recursive,
+            force,
+            ..Default::default()
+        };
+        self.ids(&mut request.org_id, &mut request.environment_id);
+        self.codewire.client.remove(request).await?;
+        Ok(())
+    }
+
+    /// Writes `contents` to `path`, replacing any file there. Payloads larger
+    /// than 64 MiB are transparently uploaded in 64 MiB `UploadFilePart`
+    /// requests so files >100 MiB cross the public edge without caller-side
+    /// splitting.
     pub async fn upload(
         &self,
         path: impl Into<String>,
         contents: impl Into<Bytes>,
     ) -> Result<(), ClientError> {
-        let mut header = UploadFileHeader {
-            path: path.into(),
-            ..Default::default()
-        };
-        self.ids(&mut header.org_id, &mut header.environment_id);
-        let contents: Bytes = contents.into();
-        let header = UploadFileRequest {
-            payload: Some(upload_file_request::Payload::Header(Box::new(header))),
-            ..Default::default()
-        };
-        // Each frame copies its chunk only when the call sends it.
-        let chunks = futures_util::stream::unfold(contents, |mut rest| async move {
-            (!rest.is_empty()).then(|| {
-                let chunk = rest.split_to(rest.len().min(UPLOAD_CHUNK));
-                let frame = UploadFileRequest {
-                    payload: Some(upload_file_request::Payload::Chunk(chunk.to_vec())),
-                    ..Default::default()
-                };
-                (frame, rest)
-            })
-        });
-        let requests = futures_util::stream::once(std::future::ready(header)).chain(chunks);
-        self.codewire.client.upload_file(requests).await?;
+        self.upload_with_part_bytes(path.into(), contents.into(), UPLOAD_PART_BYTES)
+            .await
+    }
+
+    pub(crate) async fn upload_with_part_bytes(
+        &self,
+        path: String,
+        contents: Bytes,
+        part_bytes: usize,
+    ) -> Result<(), ClientError> {
+        if contents.len() <= part_bytes {
+            let mut header = UploadFileHeader {
+                path,
+                ..Default::default()
+            };
+            self.ids(&mut header.org_id, &mut header.environment_id);
+            let header = UploadFileRequest {
+                payload: Some(upload_file_request::Payload::Header(Box::new(header))),
+                ..Default::default()
+            };
+            let chunks = futures_util::stream::unfold(contents, |mut rest| async move {
+                (!rest.is_empty()).then(|| {
+                    let chunk = rest.split_to(rest.len().min(UPLOAD_CHUNK));
+                    let frame = UploadFileRequest {
+                        payload: Some(upload_file_request::Payload::Chunk(chunk.to_vec())),
+                        ..Default::default()
+                    };
+                    (frame, rest)
+                })
+            });
+            let requests = futures_util::stream::once(std::future::ready(header)).chain(chunks);
+            self.codewire.client.upload_file(requests).await?;
+            return Ok(());
+        }
+
+        let upload_id = uuid::Uuid::new_v4().simple().to_string();
+        let total = contents.len();
+        let mut offset = 0usize;
+        while offset < total {
+            let end = (offset + part_bytes).min(total);
+            let finish = end == total;
+            let part = contents.slice(offset..end);
+            let mut header = UploadFilePartHeader {
+                path: path.clone(),
+                upload_id: upload_id.clone(),
+                offset: i64::try_from(offset).map_err(|_| {
+                    ClientError::new(ErrorCode::InvalidArgument, "upload offset overflow")
+                })?,
+                finish,
+                ..Default::default()
+            };
+            self.ids(&mut header.org_id, &mut header.environment_id);
+            let header = UploadFilePartRequest {
+                payload: Some(upload_file_part_request::Payload::Header(Box::new(header))),
+                ..Default::default()
+            };
+            let chunks = futures_util::stream::unfold(part, |mut rest| async move {
+                (!rest.is_empty()).then(|| {
+                    let chunk = rest.split_to(rest.len().min(UPLOAD_CHUNK));
+                    let frame = UploadFilePartRequest {
+                        payload: Some(upload_file_part_request::Payload::Chunk(chunk.to_vec())),
+                        ..Default::default()
+                    };
+                    (frame, rest)
+                })
+            });
+            let requests = futures_util::stream::once(std::future::ready(header)).chain(chunks);
+            let response = self.codewire.client.upload_file_part(requests).await?;
+            let expected = i64::try_from(end).map_err(|_| {
+                ClientError::new(ErrorCode::InvalidArgument, "upload size overflow")
+            })?;
+            if response.size != expected {
+                return Err(ClientError::new(
+                    ErrorCode::DataLoss,
+                    format!(
+                        "upload part ended with {} bytes held; expected {expected}",
+                        response.size
+                    ),
+                ));
+            }
+            if finish && !response.finished {
+                return Err(ClientError::new(
+                    ErrorCode::DataLoss,
+                    "server did not publish file after final upload part",
+                ));
+            }
+            offset = end;
+        }
         Ok(())
     }
 

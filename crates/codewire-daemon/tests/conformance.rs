@@ -1496,6 +1496,7 @@ async fn injected_transport_file_operations_enforce_offsets_and_workspace_bounda
         .remove(v1::RemoveRequest {
             path: "boundary/renamed.bin".into(),
             dir: false,
+            recursive: false,
         })
         .await
         .expect("remove boundary file");

@@ -9,7 +9,7 @@
 //! written.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use codewire_daemon_proto::DAEMON_CAPABILITY_FILES;
 use codewire_proto::codewire::v1 as proto;
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 use futures::FutureExt as _;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use super::admission::{BodyCharge, BodyPermit};
 use super::staged::{StagedWrites, UPLOAD_WRITE_BYTES};
@@ -45,12 +45,19 @@ pub const WRITE_FILES_MAX_MESSAGE_BYTES: usize = WRITE_FILES_MAX_CONTENT_BYTES.d
     + WRITE_FILES_MAX_FILES * (MAX_UPLOAD_PATH_BYTES + WRITE_FILE_FRAMING_BYTES)
     + 64 * 1024;
 const WRITE_FILE_FRAMING_BYTES: usize = 64;
-/// Each call may hold 16 MiB until it finishes, so an environment runs at most
-/// this many at once in one process, and an organization at most
-/// [`MAX_ORGANIZATION_WRITES`] across its environments. Another is refused
-/// rather than queued.
-const MAX_ENVIRONMENT_WRITES: usize = 2;
-const MAX_ORGANIZATION_WRITES: usize = 4;
+/// Each call may hold up to 16 MiB until it finishes, while the process body
+/// budget bounds total memory across running and queued calls. An environment
+/// runs up to [`MAX_ENVIRONMENT_WRITES`] batches at once (and an organization
+/// up to [`MAX_ORGANIZATION_WRITES`]), while additional concurrent batches
+/// queue cleanly in FIFO order up to [`MAX_ENVIRONMENT_QUEUED`] /
+/// [`MAX_ORGANIZATION_QUEUED`] and [`WRITE_FILES_QUEUE_TIMEOUT`].
+pub(super) const MAX_ENVIRONMENT_WRITES: usize = 4;
+pub(super) const MAX_ORGANIZATION_WRITES: usize = 8;
+pub(super) const MAX_ENVIRONMENT_QUEUED: usize = 32;
+pub(super) const MAX_ORGANIZATION_QUEUED: usize = 64;
+/// Maximum time a queued `WriteFiles` call waits for a permit before returning
+/// `resource_exhausted`.
+pub const WRITE_FILES_QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a `WriteFiles` worker may spend checking the daemon is ready,
 /// staging its files and putting them in place. Writing 16 MiB to an
 /// in-cluster daemon takes seconds, so a worker still running after two
@@ -66,10 +73,12 @@ pub(super) const WRITES_TIMED_OUT: &str = "writing these files did not finish wi
      so Codewire stopped";
 const WRITES_RESTARTED: &str = "Codewire restarted the server writing these files before any \
      was put in place; no file was written, send them again";
-const TOO_MANY_WRITES: &str = "this environment is already writing two batches of files; \
-     send this one when one of them finishes";
-pub(super) const TOO_MANY_ORGANIZATION_WRITES: &str = "this organization is already writing four batches \
-     of files across its environments; send this one when one of them finishes";
+pub(super) const TOO_MANY_WRITES: &str = "this environment already has too many file batches \
+     queued; send this one when earlier ones finish";
+pub(super) const TOO_MANY_ORGANIZATION_WRITES: &str = "this organization already has too many \
+     file batches queued across its environments; send this one when earlier ones finish";
+pub(super) const WRITE_QUEUE_TIMED_OUT: &str = "waiting for earlier file batches to finish \
+     timed out; send this one again";
 
 /// The route `WriteFiles` is served on, which reads messages up to
 /// [`WRITE_FILES_MAX_MESSAGE_BYTES`]; every other file route keeps the
@@ -164,13 +173,21 @@ pub(super) async fn write_files<B: FileBackend>(
     let daemon = backend
         .daemon(&ctx, &request.org_id, &request.environment_id)
         .await?;
+    // Charge the organization's memory share before queuing so queued batches
+    // remain bounded by the process and organization body budgets.
+    let charge = organization_charge(&ctx, &request.org_id)?;
     // Taken only once the backend has admitted the caller to the environment,
-    // so a caller without access can never hold its permits.
+    // so a caller without access can never hold its permits or queue slots.
+    let mut restart = restart_deadline(backend);
     let permit = bridge
         .writes
-        .try_acquire(&request.org_id, &request.environment_id)
-        .map_err(connectrpc::ConnectError::resource_exhausted)?;
-    let charge = organization_charge(&ctx, &request.org_id)?;
+        .acquire(
+            &request.org_id,
+            &request.environment_id,
+            bridge.write_queue_timeout,
+            &mut restart,
+        )
+        .await?;
     // As for UploadFile, the worker owns every issued mutation until its reply
     // or the restart deadline, and the permits until its cleanup is done. At
     // its own deadline it drops both at once and cleans up by path. It holds
@@ -281,7 +298,13 @@ async fn remove_staging(daemon: &DaemonClient, paths: Vec<String>) {
     let removals = async {
         for path in paths {
             // Best effort: a name left behind is a hidden staging file.
-            let _ = daemon.remove(v1::RemoveRequest { path, dir: false }).await;
+            let _ = daemon
+                .remove(v1::RemoveRequest {
+                    path,
+                    dir: false,
+                    recursive: false,
+                })
+                .await;
         }
     };
     // Past the deadline the rest are left as hidden staging files.
@@ -563,30 +586,35 @@ impl Interrupt<'_> {
     }
 }
 
-/// How many `WriteFiles` calls run for each organization and each environment
-/// in this process.
+/// How many `WriteFiles` calls run and wait for each organization and each
+/// environment in this process.
 #[derive(Clone, Default)]
 pub(super) struct WriteLimiter {
     running: Arc<Mutex<Running>>,
+    notify: Arc<Notify>,
 }
 
 #[derive(Default)]
 struct Running {
+    next_ticket: u64,
     organizations: HashMap<String, usize>,
     environments: HashMap<(String, String), usize>,
+    queued_organizations: HashMap<String, usize>,
+    queued_environments: HashMap<(String, String), VecDeque<u64>>,
 }
 
 impl WriteLimiter {
-    /// A permit to run one call, or the reason it is refused: the environment
-    /// already runs [`MAX_ENVIRONMENT_WRITES`] or its organization
-    /// [`MAX_ORGANIZATION_WRITES`]. Dropping the permit releases both.
+    /// A permit to run one call immediately, or the reason it cannot run yet:
+    /// the environment already runs [`MAX_ENVIRONMENT_WRITES`] or its
+    /// organization [`MAX_ORGANIZATION_WRITES`]. Dropping the permit releases
+    /// both and wakes queued callers.
+    #[cfg(test)]
     pub(super) fn try_acquire(
         &self,
         org_id: &str,
         environment_id: &str,
     ) -> Result<WritePermit, &'static str> {
         let environment = (org_id.to_owned(), environment_id.to_owned());
-        // A panic while holding the lock cannot leave a count half-changed.
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.environments.get(&environment).copied().unwrap_or(0) >= MAX_ENVIRONMENT_WRITES {
             return Err(TOO_MANY_WRITES);
@@ -598,13 +626,164 @@ impl WriteLimiter {
         *running.organizations.entry(org_id.to_owned()).or_default() += 1;
         Ok(WritePermit {
             running: Arc::clone(&self.running),
+            notify: Arc::clone(&self.notify),
             environment,
         })
+    }
+
+    /// Acquires a permit to run one `WriteFiles` batch, queuing in FIFO order
+    /// when the environment or organization is at concurrency capacity until a
+    /// slot opens, `queue_timeout` elapses, the server reaches its restart
+    /// deadline, or the caller cancels.
+    pub(super) async fn acquire(
+        &self,
+        org_id: &str,
+        environment_id: &str,
+        queue_timeout: Duration,
+        restart: &mut RestartSignal,
+    ) -> Result<WritePermit, connectrpc::ConnectError> {
+        let environment = (org_id.to_owned(), environment_id.to_owned());
+        let mut guard = {
+            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            let env_queued = running
+                .queued_environments
+                .get(&environment)
+                .map_or(0, VecDeque::len);
+            let env_running = running.environments.get(&environment).copied().unwrap_or(0);
+            let org_running = running.organizations.get(org_id).copied().unwrap_or(0);
+            if env_queued == 0
+                && env_running < MAX_ENVIRONMENT_WRITES
+                && org_running < MAX_ORGANIZATION_WRITES
+            {
+                *running.environments.entry(environment.clone()).or_default() += 1;
+                *running.organizations.entry(org_id.to_owned()).or_default() += 1;
+                return Ok(WritePermit {
+                    running: Arc::clone(&self.running),
+                    notify: Arc::clone(&self.notify),
+                    environment,
+                });
+            }
+            if env_queued >= MAX_ENVIRONMENT_QUEUED {
+                return Err(connectrpc::ConnectError::resource_exhausted(
+                    TOO_MANY_WRITES,
+                ));
+            }
+            if running
+                .queued_organizations
+                .get(org_id)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_ORGANIZATION_QUEUED
+            {
+                return Err(connectrpc::ConnectError::resource_exhausted(
+                    TOO_MANY_ORGANIZATION_WRITES,
+                ));
+            }
+            let ticket = running.next_ticket;
+            running.next_ticket = running.next_ticket.wrapping_add(1);
+            running
+                .queued_environments
+                .entry(environment.clone())
+                .or_default()
+                .push_back(ticket);
+            *running
+                .queued_organizations
+                .entry(org_id.to_owned())
+                .or_default() += 1;
+            QueueGuard {
+                running: Arc::clone(&self.running),
+                notify: Arc::clone(&self.notify),
+                environment: environment.clone(),
+                ticket,
+                active: true,
+            }
+        };
+
+        let deadline = tokio::time::Instant::now() + queue_timeout;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking state so a permit drop between the
+            // check and the select cannot lose a wakeup.
+            notified.as_mut().enable();
+            {
+                let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+                let is_head = running
+                    .queued_environments
+                    .get(&environment)
+                    .and_then(VecDeque::front)
+                    .is_some_and(|head| *head == guard.ticket);
+                let env_running = running.environments.get(&environment).copied().unwrap_or(0);
+                let org_running = running.organizations.get(org_id).copied().unwrap_or(0);
+                if is_head
+                    && env_running < MAX_ENVIRONMENT_WRITES
+                    && org_running < MAX_ORGANIZATION_WRITES
+                {
+                    remove_ticket(&mut running, &environment, guard.ticket);
+                    *running.environments.entry(environment.clone()).or_default() += 1;
+                    *running.organizations.entry(org_id.to_owned()).or_default() += 1;
+                    guard.active = false;
+                    drop(running);
+                    // Wake the next queued caller in case another slot is free.
+                    self.notify.notify_waiters();
+                    return Ok(WritePermit {
+                        running: Arc::clone(&self.running),
+                        notify: Arc::clone(&self.notify),
+                        environment,
+                    });
+                }
+            }
+            tokio::select! {
+                biased;
+                () = &mut *restart => {
+                    return Err(connectrpc::ConnectError::unavailable(WRITES_RESTARTED));
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Err(connectrpc::ConnectError::resource_exhausted(
+                        WRITE_QUEUE_TIMED_OUT,
+                    ));
+                }
+                () = notified => {}
+            }
+        }
+    }
+}
+
+struct QueueGuard {
+    running: Arc<Mutex<Running>>,
+    notify: Arc<Notify>,
+    environment: (String, String),
+    ticket: u64,
+    active: bool,
+}
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        remove_ticket(&mut running, &self.environment, self.ticket);
+        drop(running);
+        self.notify.notify_waiters();
+    }
+}
+
+fn remove_ticket(running: &mut Running, environment: &(String, String), ticket: u64) {
+    if let Some(queue) = running.queued_environments.get_mut(environment) {
+        if let Some(position) = queue.iter().position(|queued| *queued == ticket) {
+            queue.remove(position);
+            release(&mut running.queued_organizations, &environment.0);
+        }
+        if queue.is_empty() {
+            running.queued_environments.remove(environment);
+        }
     }
 }
 
 pub(super) struct WritePermit {
     running: Arc<Mutex<Running>>,
+    notify: Arc<Notify>,
     environment: (String, String),
 }
 
@@ -613,6 +792,8 @@ impl Drop for WritePermit {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         release(&mut running.environments, &self.environment);
         release(&mut running.organizations, &self.environment.0);
+        drop(running);
+        self.notify.notify_waiters();
     }
 }
 

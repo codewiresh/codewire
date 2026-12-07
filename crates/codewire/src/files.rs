@@ -43,6 +43,24 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    /// Creates a directory at `request.path`.
+    pub async fn mkdir(&self, request: MkdirRequest) -> Result<MkdirResponse, ClientError> {
+        self.files
+            .mkdir_with_options(request, self.session_unary_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    /// Removes a file, symlink, or directory at `request.path`.
+    pub async fn remove(&self, request: RemoveRequest) -> Result<RemoveResponse, ClientError> {
+        self.files
+            .remove_with_options(request, self.session_unary_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     /// The file's frames as they arrive, so a caller can write a large file
     /// without holding it (#3968).
     pub async fn download_file(

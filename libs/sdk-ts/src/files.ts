@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { fromProtoFileEntry, fromProtoWrittenFile } from "./convert.js";
 import type { FileClient } from "./transport.js";
 import { CodewireError, mapConnectError } from "./types.js";
-import type { FileEntry, WrittenFile } from "./types.js";
+import type { FileEntry, MkdirOptions, RemoveOptions, WrittenFile } from "./types.js";
 
 const uploadChunkSize = 512 * 1024;
+/** Maximum bytes sent per `UploadFile` or `UploadFilePart` request (64 MiB), well under the 100 MiB edge body cap. */
+export const UPLOAD_PART_BYTES = 64 * 1024 * 1024;
 // The ErrorInfo reason the platform gives a missing file, as distinct from a
 // missing organization or environment.
 const fileNotFoundReason = "FILE_NOT_FOUND";
@@ -14,6 +17,7 @@ export class Files {
     private uploadClient: FileClient,
     private orgId: string,
     private environmentId: string,
+    private partBytes: number = UPLOAD_PART_BYTES,
   ) {}
 
   /** List files in the environment at the given path. */
@@ -78,6 +82,45 @@ export class Files {
   }
 
   /**
+   * Create a directory at `path`. When `opts.parents` is true (default),
+   * creates missing parent directories and succeeds if `path` already exists
+   * as a directory.
+   */
+  async mkdir(path: string, opts?: MkdirOptions): Promise<string> {
+    try {
+      const response = await this.client.mkdir({
+        orgId: this.orgId,
+        environmentId: this.environmentId,
+        path,
+        parents: opts?.parents ?? true,
+        mode: opts?.mode ?? 0,
+      });
+      return response.path;
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /**
+   * Remove a file, symlink, or directory. When `opts.recursive` is true,
+   * removes directories and their contents without following symlinks; when
+   * `opts.force` is true, succeeds if `path` does not exist.
+   */
+  async remove(path: string, opts?: RemoveOptions): Promise<void> {
+    try {
+      await this.client.remove({
+        orgId: this.orgId,
+        environmentId: this.environmentId,
+        path,
+        recursive: opts?.recursive ?? false,
+        force: opts?.force ?? false,
+      });
+    } catch (error) {
+      throw mapConnectError(error);
+    }
+  }
+
+  /**
    * Write every file in one call, at most 1,000 files and 16 MiB in all, each
    * as `upload` writes one: missing parent folders are made, the mode is 0644
    * and an existing file is replaced. No file is put in place until every
@@ -102,10 +145,34 @@ export class Files {
     }
   }
 
-  /** Upload a file through FileService's typed client stream. */
+  /**
+   * Upload a file through FileService's typed client stream. Payloads larger
+   * than 64 MiB are transparently uploaded in 64 MiB `UploadFilePart` requests
+   * so files >100 MiB cross the edge without caller-side splitting.
+   */
   async upload(src: Uint8Array, remotePath: string): Promise<void> {
     try {
-      await this.uploadClient.uploadFile(this.uploadRequests(src, remotePath));
+      if (src.byteLength <= this.partBytes) {
+        await this.uploadClient.uploadFile(this.uploadRequests(src, remotePath));
+        return;
+      }
+      const uploadId = randomUUID().replaceAll("-", "");
+      for (let offset = 0; offset < src.byteLength; offset += this.partBytes) {
+        const end = Math.min(offset + this.partBytes, src.byteLength);
+        const finish = end === src.byteLength;
+        const part = src.subarray(offset, end);
+        const response = await this.uploadClient.uploadFilePart(
+          this.uploadPartRequests(part, remotePath, uploadId, BigInt(offset), finish),
+        );
+        if (response.size !== BigInt(end)) {
+          throw new Error(
+            `upload part ended with ${response.size.toString()} bytes held; expected ${end}`,
+          );
+        }
+        if (finish && !response.finished) {
+          throw new Error("server did not publish file after final upload part");
+        }
+      }
     } catch (error) {
       throw mapConnectError(error);
     }
@@ -154,6 +221,36 @@ export class Files {
         payload: {
           case: "chunk" as const,
           value: src.subarray(offset, offset + uploadChunkSize),
+        },
+      };
+    }
+  }
+
+  private async *uploadPartRequests(
+    part: Uint8Array,
+    remotePath: string,
+    uploadId: string,
+    offset: bigint,
+    finish: boolean,
+  ) {
+    yield {
+      payload: {
+        case: "header" as const,
+        value: {
+          orgId: this.orgId,
+          environmentId: this.environmentId,
+          path: remotePath,
+          uploadId,
+          offset,
+          finish,
+        },
+      },
+    };
+    for (let cursor = 0; cursor < part.byteLength; cursor += uploadChunkSize) {
+      yield {
+        payload: {
+          case: "chunk" as const,
+          value: part.subarray(cursor, cursor + uploadChunkSize),
         },
       };
     }

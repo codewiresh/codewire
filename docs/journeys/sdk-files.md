@@ -8,12 +8,14 @@ supervisor's tests until they reach local VMs too. The format is in
 
 ## Where it stands
 
-Updated 2026-11-23. Built; not yet walked.
+Updated 2026-12-07. Built; not yet walked.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `files-stat` | not yet observed | not yet observed |
 | `files-write-many` | not yet observed | not yet observed |
+| `files-full-paths-mkdir-remove` | not yet observed | not yet observed |
+| `files-concurrent-and-large` | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -32,7 +34,7 @@ Updated 2026-11-23. Built; not yet walked.
 - **Driving it:** in each SDK, against `files-a`:
   1. `stat` and `exists` on `/workspace/f.txt`, `/workspace/d`,
      `/workspace/link` and `/workspace/missing`;
-  2. `stat` on `/etc/passwd`;
+  2. `stat` on `/codewire/run/identity/k8s.jwt` and `/proc/1/environ`;
   3. with an API key made with `--no-permissions`, step 1 again;
   4. `exists` on `/workspace/f.txt` with a wrong organization ID, or in an
      environment of another organization.
@@ -43,7 +45,8 @@ Updated 2026-11-23. Built; not yet walked.
     all three.
   - `missing` raises the SDK's not-found error from `stat`, with reason
     `FILE_NOT_FOUND`, and `exists` is false.
-  - `/etc/passwd` is refused with the same error `ListFiles` gives for it.
+  - `/codewire/run/identity/k8s.jwt` and `/proc/1/environ` are refused with
+    the same error `ListFiles` gives for them.
   - Step 3 gives the same answers as step 1.
   - Step 4 is an error from `exists`, not false.
 
@@ -56,7 +59,7 @@ Updated 2026-11-23. Built; not yet walked.
      that doesn't exist yet) and `/workspace/f.txt` (replacing it) in one
      call, then `stat` each and read each back with `cw exec cat`;
   2. one call holding 1,001 files; one holding 17 MiB; one naming
-     `/workspace/x.txt` twice; one naming `/etc/x` beside a good path;
+     `/workspace/x.txt` twice; one naming `/codewire/run/x` beside a good path;
   3. with an API key made with `--no-permissions`, step 1 again with new
      paths.
 - **What must be seen:**
@@ -66,3 +69,41 @@ Updated 2026-11-23. Built; not yet walked.
   - each call in step 2 is refused with `invalid_argument` naming the rule,
     and none of its files, the good path's included, exists afterwards;
   - step 3 writes as step 1 does.
+
+## `files-full-paths-mkdir-remove`: paths beyond `/workspace`, symlinks, `Mkdir` and `Remove`
+
+- **Entry points:** `files.mkdir`, `files.remove`, `files.write`,
+  `files.download`, `files.stat`, `files.list` in each SDK (`MakeDir`,
+  `Remove` in Go), over `Mkdir`, `Remove`, `WriteFiles`, `DownloadFile`,
+  `StatFile`, and `ListFiles`.
+- **Driving it:** in each SDK, against `files-a`:
+  1. `mkdir("/tmp/walk/sub/nested", parents=true)`, write `/tmp/walk/sub/nested/a.txt`,
+     `stat` and `download` `/tmp/walk/sub/nested/a.txt`, and `download` via a
+     valid symlink `/tmp/walk/link.txt -> /tmp/walk/sub/nested/a.txt`;
+  2. attempt `stat`, `download`, `mkdir`, and `remove` on `/codewire/run/identity/k8s.jwt`
+     and through a symlink `/tmp/walk/escape -> /codewire/run/identity/k8s.jwt`;
+  3. `remove("/tmp/walk/link.txt")` (removes link only, leaving target intact),
+     then `remove("/tmp/walk", recursive=true, force=true)`, then repeat
+     `remove("/tmp/walk", recursive=true, force=true)` on the now-missing path.
+- **What must be seen:**
+  - step 1 succeeds without shelling out; downloading the valid symlink returns
+    the target's bytes while `stat` describes the symlink itself;
+  - step 2 is refused with `invalid_argument`;
+  - step 3 unlinks only the symlink first, removes the directory tree
+    recursively next, and succeeds idempotently on the missing path when
+    `force=true`.
+
+## `files-concurrent-and-large`: queued concurrent writes and >100 MiB uploads
+
+- **Entry points:** `files.write` / `files.write_many` and `files.upload` in
+  each SDK, over `WriteFiles` and `UploadFilePart`.
+- **Driving it:** in each SDK, against `files-a`:
+  1. issue 8 concurrent `files.write` (`WriteFiles`) calls targeting distinct
+     files under `/tmp/conc/` (`Promise.all` / goroutines / threads);
+  2. upload a 110 MiB payload to `/tmp/large-110m.bin` via `files.upload` (or
+     `sandbox.files.write`), then verify its SHA-256 via `cw exec sha256sum`.
+- **What must be seen:**
+  - step 1: all 8 concurrent calls queue cleanly and succeed with zero
+    `resource_exhausted` errors; every file holds its expected content;
+  - step 2: the 110 MiB file uploads transparently via 64 MiB `UploadFilePart`
+    parts with no manual caller-side splitting and matches the local SHA-256.

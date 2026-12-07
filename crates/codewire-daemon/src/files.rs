@@ -19,7 +19,8 @@ use crate::config::{Config, clean_path};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    declared_mounts, list, mkdir, open_file, read, readlink, remove, rename, set_stat, stat, write,
+    declared_mounts, list, mkdir, open_file, read, readlink, remove, remove_path, rename, set_stat,
+    stat, write,
 };
 
 /// Where a local VM's state disk is mounted, and the directory on it that backs
@@ -45,7 +46,7 @@ const GO_MODE_CHAR_DEVICE: u32 = 1 << 21;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
-    #[error("path must stay under /workspace or /home/codewire")]
+    #[error("path is outside the allowed sandbox directories")]
     PathOutsideWorkspace,
     /// The platform's own directories, `/codewire/run` and its identity
     /// token files among them, are never served, whatever root is
@@ -101,7 +102,54 @@ pub fn as_workload_user<T>(config: &Config, operation: impl FnOnce() -> Result<T
     operation()
 }
 
+pub(crate) fn is_kernel_pseudo_fs(cleaned: &Path) -> bool {
+    let mut components = cleaned.components();
+    if components.next() != Some(std::path::Component::RootDir) {
+        return false;
+    }
+    matches!(
+        components.next(),
+        Some(std::path::Component::Normal(first))
+            if first == "proc" || first == "sys" || first == "dev"
+    )
+}
+
+/// Returns `true` if `cleaned` is a platform directory, kernel pseudo-fs,
+/// configured root, or an ancestor of any of them (such as `/` or `/run`).
+/// Destructive or mutating operations must refuse these paths so they can
+/// never delete, move, or replace platform directories or configured roots.
+pub(crate) fn is_protected_ancestor_or_root(config: &Config, cleaned: &Path) -> bool {
+    #[cfg(unix)]
+    if crate::platform_sockets::platform_directory(cleaned).is_some() {
+        return true;
+    }
+    if is_kernel_pseudo_fs(cleaned) {
+        return true;
+    }
+    let protected_prefixes = [
+        Path::new("/codewire"),
+        Path::new("/run/codewire"),
+        Path::new("/proc"),
+        Path::new("/sys"),
+        Path::new("/dev"),
+    ];
+    if protected_prefixes
+        .iter()
+        .any(|protected| protected.starts_with(cleaned))
+    {
+        return true;
+    }
+    [&config.workspace_root, &config.home_root]
+        .into_iter()
+        .chain(config.file_roots.iter())
+        .chain(config.mount_roots.iter().map(|mount| &mount.path))
+        .any(|root| root.starts_with(cleaned))
+}
+
 pub fn resolve_workspace_path(config: &Config, raw: &str) -> Result<PathBuf> {
+    if raw.as_bytes().contains(&0) {
+        return Err(FileError::InvalidPath);
+    }
     let trimmed = raw.trim();
     let raw_path = if trimmed.is_empty() {
         config.workspace_root.clone()
@@ -117,6 +165,9 @@ pub fn resolve_workspace_path(config: &Config, raw: &str) -> Result<PathBuf> {
     #[cfg(unix)]
     if crate::platform_sockets::platform_directory(&cleaned).is_some() {
         return Err(FileError::PlatformDirectory);
+    }
+    if is_kernel_pseudo_fs(&cleaned) {
+        return Err(FileError::PathOutsideWorkspace);
     }
     if is_allowed_workspace_path(config, &cleaned) {
         Ok(cleaned)
@@ -173,6 +224,7 @@ fn resolve_confined_path(config: &Config, path: &str, allow_leaf_symlink: bool) 
     let resolved = resolve_workspace_path(config, path)?;
     let root = [&config.workspace_root, &config.home_root]
         .into_iter()
+        .chain(config.file_roots.iter())
         .filter(|root| resolved.starts_with(root))
         .max_by_key(|root| root.components().count())
         .ok_or(FileError::PathOutsideWorkspace)?;
@@ -189,6 +241,10 @@ pub fn is_allowed_workspace_path(config: &Config, path: &Path) -> bool {
         || path.starts_with(&config.workspace_root)
         || path == config.home_root
         || path.starts_with(&config.home_root)
+        || config
+            .file_roots
+            .iter()
+            .any(|root| path == root || path.starts_with(root))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -295,6 +351,9 @@ pub fn write(config: &Config, path: &str, offset: i64, data: &[u8]) -> Result<i6
 #[cfg(not(target_os = "linux"))]
 pub fn mkdir(config: &Config, path: &str, perm: u32) -> Result<()> {
     let target = resolve_confined_path(config, path, false)?;
+    if is_protected_ancestor_or_root(config, &target) {
+        return Err(FileError::InvalidPath);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -312,21 +371,72 @@ pub fn mkdir(config: &Config, path: &str, perm: u32) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 pub fn remove(config: &Config, path: &str) -> Result<()> {
-    let target = resolve_confined_path(config, path, false)?;
-    fs::remove_file(&target).or_else(|err| {
-        if err.kind() == std::io::ErrorKind::IsADirectory {
-            fs::remove_dir(target)
-        } else {
-            Err(err)
+    remove_path(config, path, false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn remove_path(config: &Config, path: &str, recursive: bool) -> Result<()> {
+    const MAX_REMOVE_DEPTH: usize = 256;
+    let target = resolve_confined_path(config, path, true)?;
+    if is_protected_ancestor_or_root(config, &target) {
+        return Err(FileError::InvalidPath);
+    }
+    let metadata = fs::symlink_metadata(&target)?;
+    if !metadata.file_type().is_dir() {
+        fs::remove_file(&target)?;
+        return Ok(());
+    }
+    if !recursive {
+        fs::remove_dir(&target)?;
+        return Ok(());
+    }
+    fn remove_tree(config: &Config, dir: &Path, depth: usize) -> Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            return Err(FileError::TraversalDenied);
         }
-    })?;
-    Ok(())
+        let entries: Vec<PathBuf> = fs::read_dir(dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        for entry in entries {
+            let cleaned = clean_path(&entry);
+            #[cfg(unix)]
+            if crate::platform_sockets::platform_directory(&cleaned).is_some() {
+                return Err(FileError::PlatformDirectory);
+            }
+            if is_kernel_pseudo_fs(&cleaned) {
+                return Err(FileError::TraversalDenied);
+            }
+            if is_protected_ancestor_or_root(config, &cleaned) {
+                return Err(FileError::InvalidPath);
+            }
+            let meta = match fs::symlink_metadata(&entry) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_dir() {
+                remove_tree(config, &entry, depth + 1)?;
+            } else {
+                fs::remove_file(&entry)?;
+            }
+        }
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+    remove_tree(config, &target, 0)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn rename(config: &Config, old_path: &str, new_path: &str) -> Result<()> {
     let old_path = resolve_confined_path(config, old_path, false)?;
     let new_path = resolve_confined_path(config, new_path, false)?;
+    if is_protected_ancestor_or_root(config, &old_path)
+        || is_protected_ancestor_or_root(config, &new_path)
+    {
+        return Err(FileError::InvalidPath);
+    }
     fs::rename(old_path, new_path)?;
     Ok(())
 }
@@ -496,6 +606,7 @@ mod tests {
             workspace_root,
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new("daemon-files-test-token").unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -762,5 +873,52 @@ mod tests {
             check("/elsewhere/file", false),
             Err(FileError::PathOutsideWorkspace)
         ));
+    }
+
+    #[test]
+    fn protected_ancestors_and_roots_are_identified() {
+        let mut cfg = config(PathBuf::from("/workspace"), PathBuf::from("/home/codewire"));
+        cfg.file_roots = vec![
+            PathBuf::from("/"),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ];
+        for protected in [
+            "/",
+            "/run",
+            "/run/codewire",
+            "/run/codewire/bridge.sock",
+            "/run/codewire-agent",
+            "/codewire",
+            "/codewire/run/identity/k8s.jwt",
+            "/proc",
+            "/proc/1/environ",
+            "/sys",
+            "/dev",
+            "/workspace",
+            "/home",
+            "/home/codewire",
+            "/tmp",
+            "/var",
+            "/var/tmp",
+        ] {
+            assert!(
+                is_protected_ancestor_or_root(&cfg, Path::new(protected)),
+                "{protected} must be protected"
+            );
+        }
+        for allowed in [
+            "/workspace/file.txt",
+            "/home/codewire/.bashrc",
+            "/tmp/build",
+            "/var/tmp/cache",
+            "/run/myapp",
+            "/opt/app",
+        ] {
+            assert!(
+                !is_protected_ancestor_or_root(&cfg, Path::new(allowed)),
+                "{allowed} should not be treated as a protected ancestor or root"
+            );
+        }
     }
 }

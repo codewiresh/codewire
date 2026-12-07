@@ -146,6 +146,7 @@ pub(super) fn config(home: &Path) -> Config {
         workspace_root: home.to_path_buf(),
         home_root: home.to_path_buf(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: DaemonAuthToken::new("desktop-test-token").unwrap(),
         process_execution: crate::execution::ProcessExecution::Native,
         credential_bridge: None,

@@ -507,6 +507,7 @@ mod tests {
             workspace_root: workspace.clone(),
             home_root: home.clone(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new("synthetic-hotsync-token").unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: Some(CredentialBridgeConfig {

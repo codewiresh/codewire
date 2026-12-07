@@ -919,8 +919,10 @@ impl DaemonService for DaemonServiceImpl {
         self.require_guest()?;
         let request = request.into_inner();
         let _ = request.dir;
-        files::as_workload_user(&self.config, || files::remove(&self.config, &request.path))
-            .map_err(status_from_file_error)?;
+        files::as_workload_user(&self.config, || {
+            files::remove_path(&self.config, &request.path, request.recursive)
+        })
+        .map_err(status_from_file_error)?;
         Ok(Response::new(ok_status()))
     }
 
@@ -1538,7 +1540,9 @@ pub fn status_from_file_error(err: files::FileError) -> Status {
             std::io::ErrorKind::NotFound => Status::not_found(err.to_string()),
             std::io::ErrorKind::PermissionDenied => Status::permission_denied(err.to_string()),
             std::io::ErrorKind::AlreadyExists => Status::already_exists(err.to_string()),
-            std::io::ErrorKind::InvalidInput => Status::invalid_argument(err.to_string()),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::DirectoryNotEmpty => {
+                Status::invalid_argument(err.to_string())
+            }
             _ => Status::internal(err.to_string()),
         },
     }
@@ -1653,6 +1657,7 @@ mod tests {
             workspace_root,
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new("synthetic-before").unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -2065,6 +2070,7 @@ mod tests {
             .remove(v1::RemoveRequest {
                 path: "renamed.txt".into(),
                 dir: false,
+                recursive: false,
             })
             .await
             .expect("remove");
@@ -2220,6 +2226,7 @@ mod tests {
             workspace_root,
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -2254,6 +2261,7 @@ mod tests {
             workspace_root: temp.path().to_path_buf(),
             home_root: temp.path().to_path_buf(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -2306,6 +2314,7 @@ mod tests {
             workspace_root: temp.path().to_path_buf(),
             home_root: temp.path().to_path_buf(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -2378,6 +2387,7 @@ mod tests {
             workspace_root: temp.path().to_path_buf(),
             home_root: temp.path().to_path_buf(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -3211,6 +3221,7 @@ mod tests {
             workspace_root: temp.path().join("workspace"),
             home_root: temp.path().join("home"),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(TEST_AUTH_TOKEN).unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,
@@ -3415,6 +3426,7 @@ mod tests {
             workspace_root,
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(auth_token).expect("valid daemon test token"),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,

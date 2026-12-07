@@ -23,6 +23,7 @@ import {
   type FileEntry,
   type IsolationTier,
   type ListEnvironmentsParams,
+  type MkdirOptions,
   type ProjectResources,
   type ProjectSpec,
   type UpdateEnvironmentLabelsRequest,
@@ -241,6 +242,7 @@ export interface FileReadOptions {
 /** Options for `sandbox.files.remove`. */
 export interface FileRemoveOptions {
   recursive?: boolean;
+  force?: boolean;
 }
 
 /** Options for `sandbox.ports.url` and `sandbox.ports.expose`. */
@@ -989,11 +991,13 @@ export class SandboxFiles {
     return this.environment.files.exists(validateNonEmptyPath(path));
   }
 
-  /** Remove a file or directory. Defaults to recursive removal (`rm -rf -- <path>`). */
+  /** Remove a file, symlink, or directory via `FileService.Remove`. Defaults to recursive+force removal. */
   async remove(path: string, opts?: FileRemoveOptions): Promise<void> {
     const validated = validateNonEmptyPath(path);
-    const flag = opts?.recursive === false ? "-f" : "-rf";
-    await this.commands.run(["rm", flag, "--", validated], { check: true });
+    await this.environment.files.remove(validated, {
+      recursive: opts?.recursive !== false,
+      force: opts?.force !== false,
+    });
   }
 
   /** Rename or move a file or directory (`mv -- <oldPath> <newPath>`). */
@@ -1003,10 +1007,13 @@ export class SandboxFiles {
     await this.commands.run(["mv", "--", src, dst], { check: true });
   }
 
-  /** Create a directory and any missing parent directories (`mkdir -p -- <path>`). */
-  async makeDir(path: string): Promise<void> {
+  /** Create a directory and any missing parent directories via `FileService.Mkdir`. */
+  async makeDir(path: string, opts?: MkdirOptions): Promise<void> {
     const validated = validateNonEmptyPath(path);
-    await this.commands.run(["mkdir", "-p", "--", validated], { check: true });
+    await this.environment.files.mkdir(validated, {
+      parents: opts?.parents ?? true,
+      mode: opts?.mode,
+    });
   }
 }
 

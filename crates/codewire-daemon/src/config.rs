@@ -23,6 +23,7 @@ pub use broker::{BrokerPlatform, DerpAddress};
 pub const SHIM_ADDR_ENV: &str = "CODEWIRE_WORKSPACE_SHIM_ADDR";
 pub const WORKSPACE_ROOT_ENV: &str = "CODEWIRE_WORKSPACE_ROOT";
 pub const HOME_ROOT_ENV: &str = "CODEWIRE_HOME_ROOT";
+pub const FILE_ROOTS_ENV: &str = "CODEWIRE_FILE_ROOTS";
 /// How often a hosted daemon checks a delivered Codex login for rotation and
 /// revocation. Production never sets it, so the period stays
 /// [`CODEX_LOGIN_CHECK_PERIOD`]; orchestration renders it only when built for
@@ -44,6 +45,11 @@ pub const HOSTED_CREDENTIAL_SOCKET: &str = codewire_access::MANAGED_HTTP_PLATFOR
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:7777";
 pub const DEFAULT_WORKSPACE_ROOT: &str = "/workspace";
 pub const DEFAULT_HOME_ROOT: &str = "/home/codewire";
+/// Default additional file roots served by a hosted sandbox daemon when
+/// `CODEWIRE_FILE_ROOTS` is unset. Platform directories (`/codewire`,
+/// `/run/codewire`, `/run/codewire-*`) and kernel pseudo-filesystems (`/proc`,
+/// `/sys`, `/dev`) are always refused regardless of configured roots.
+pub const DEFAULT_HOSTED_FILE_ROOTS: &[&str] = &["/", "/tmp", "/var/tmp", "/home"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -54,6 +60,10 @@ pub struct Config {
     /// VM's direct shares). A file request inside one resolves from its root,
     /// because resolution never crosses a mount (#4102). Empty elsewhere.
     pub mount_roots: Vec<DeclaredMount>,
+    /// Additional authorized filesystem roots served by file RPCs beyond
+    /// `workspace_root` and `home_root` (configured via `CODEWIRE_FILE_ROOTS`).
+    /// Platform directories and kernel pseudo-filesystems remain refused.
+    pub file_roots: Vec<PathBuf>,
     pub auth_token: DaemonAuthToken,
     pub process_execution: ProcessExecution,
     /// Local/platform placement-specific guest endpoint for material-free
@@ -300,6 +310,7 @@ struct HostedPlacement {
     listen_addr: String,
     workspace_root: PathBuf,
     home_root: PathBuf,
+    file_roots: Vec<PathBuf>,
 }
 
 impl HostedPlacement {
@@ -309,6 +320,7 @@ impl HostedPlacement {
                 .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.into()),
             workspace_root: lookup_path(lookup, WORKSPACE_ROOT_ENV, DEFAULT_WORKSPACE_ROOT),
             home_root: lookup_path(lookup, HOME_ROOT_ENV, DEFAULT_HOME_ROOT),
+            file_roots: lookup_file_roots(lookup),
         }
     }
 
@@ -321,6 +333,7 @@ impl HostedPlacement {
             workspace_root: self.workspace_root,
             home_root: self.home_root,
             mount_roots: Vec::new(),
+            file_roots: self.file_roots,
             auth_token,
             process_execution: ProcessExecution::Native,
             credential_bridge: None,
@@ -329,6 +342,29 @@ impl HostedPlacement {
             host: None,
         }
     }
+}
+
+fn default_hosted_file_roots() -> Vec<PathBuf> {
+    DEFAULT_HOSTED_FILE_ROOTS
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn lookup_file_roots(lookup: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let Some(raw) = lookup(FILE_ROOTS_ENV) else {
+        return default_hosted_file_roots();
+    };
+    let Some(raw) = raw.to_str() else {
+        return Vec::new();
+    };
+    raw.split(':')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .map(clean_path)
+        .collect()
 }
 
 /// Container variables that carry environment identity. A binding-mode Pod
@@ -912,6 +948,7 @@ mod tests {
             workspace_root: DEFAULT_WORKSPACE_ROOT.into(),
             home_root: DEFAULT_HOME_ROOT.into(),
             mount_roots: Vec::new(),
+            file_roots: default_hosted_file_roots(),
             auth_token: DaemonAuthToken::new("synthetic").unwrap(),
             process_execution: ProcessExecution::Native,
             credential_bridge: None,
@@ -1849,6 +1886,7 @@ mod tests {
             workspace_root: DEFAULT_WORKSPACE_ROOT.into(),
             home_root: DEFAULT_HOME_ROOT.into(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: DaemonAuthToken::new(marker).unwrap(),
             process_execution: ProcessExecution::Native,
             credential_bridge: None,

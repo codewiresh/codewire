@@ -365,6 +365,22 @@ impl FileService for FakeFiles {
             ..Default::default()
         })
     }
+
+    async fn mkdir(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, codewire_proto::codewire::v1::MkdirRequest>,
+    ) -> ServiceResult<codewire_proto::codewire::v1::MkdirResponse> {
+        Err(ConnectError::unimplemented("unused in transfer tests"))
+    }
+
+    async fn remove(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, codewire_proto::codewire::v1::RemoveRequest>,
+    ) -> ServiceResult<codewire_proto::codewire::v1::RemoveResponse> {
+        Err(ConnectError::unimplemented("unused in transfer tests"))
+    }
 }
 
 #[tokio::test]

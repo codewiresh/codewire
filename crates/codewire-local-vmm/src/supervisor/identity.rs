@@ -538,6 +538,7 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             home_root: dir.path().to_path_buf(),
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: token.clone(),
             managed_credential_clients: Default::default(),
             interception: None,

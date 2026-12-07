@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/file.proto.
  */
 export const file_codewire_v1_file: GenFile = /*@__PURE__*/
-  fileDesc("ChZjb2Rld2lyZS92MS9maWxlLnByb3RvEgtjb2Rld2lyZS52MSJvChBMaXN0RmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXBhZ2Vfc2l6ZRgEIAEoBRISCgpwYWdlX3Rva2VuGAUgASgJIlUKEUxpc3RGaWxlc1Jlc3BvbnNlEicKB2VudHJpZXMYASADKAsyFi5jb2Rld2lyZS52MS5GaWxlRW50cnkSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJInMKCUZpbGVFbnRyeRIMCgRuYW1lGAEgASgJEgwKBHNpemUYAiABKAMSDgoGaXNfZGlyGAMgASgIEgwKBG1vZGUYBCABKA0SLAoIbW9kX3RpbWUYBSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIkcKD1N0YXRGaWxlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDAoEcGF0aBgDIAEoCSI5ChBTdGF0RmlsZVJlc3BvbnNlEiUKBWVudHJ5GAEgASgLMhYuY29kZXdpcmUudjEuRmlsZUVudHJ5IksKE0Rvd25sb2FkRmlsZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiWgoURG93bmxvYWRGaWxlUmVzcG9uc2USJgoEaW5mbxgBIAEoCzIWLmNvZGV3aXJlLnYxLkZpbGVFbnRyeUgAEg8KBWNodW5rGAIgASgMSABCCQoHcGF5bG9hZCJgChFVcGxvYWRGaWxlUmVxdWVzdBIvCgZoZWFkZXIYASABKAsyHS5jb2Rld2lyZS52MS5VcGxvYWRGaWxlSGVhZGVySAASDwoFY2h1bmsYAiABKAxIAEIJCgdwYXlsb2FkIkgKEFVwbG9hZEZpbGVIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiMAoSVXBsb2FkRmlsZVJlc3BvbnNlEgwKBHBhdGgYASABKAkSDAoEc2l6ZRgCIAEoAyJoChVVcGxvYWRGaWxlUGFydFJlcXVlc3QSMwoGaGVhZGVyGAEgASgLMiEuY29kZXdpcmUudjEuVXBsb2FkRmlsZVBhcnRIZWFkZXJIABIPCgVjaHVuaxgCIAEoDEgAQgkKB3BheWxvYWQifwoUVXBsb2FkRmlsZVBhcnRIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSEQoJdXBsb2FkX2lkGAQgASgJEg4KBm9mZnNldBgFIAEoAxIOCgZmaW5pc2gYBiABKAgiWQoWVXBsb2FkRmlsZVBhcnRSZXNwb25zZRIMCgRwYXRoGAEgASgJEhEKCXVwbG9hZF9pZBgCIAEoCRIMCgRzaXplGAMgASgDEhAKCGZpbmlzaGVkGAQgASgIImIKEVdyaXRlRmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIlCgVmaWxlcxgDIAMoCzIWLmNvZGV3aXJlLnYxLldyaXRlRmlsZSIqCglXcml0ZUZpbGUSDAoEcGF0aBgBIAEoCRIPCgdjb250ZW50GAIgASgMIkQKEldyaXRlRmlsZXNSZXNwb25zZRIuCgVmaWxlcxgBIAMoCzIfLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVSZXNwb25zZTKFBAoLRmlsZVNlcnZpY2USTwoJTGlzdEZpbGVzEh0uY29kZXdpcmUudjEuTGlzdEZpbGVzUmVxdWVzdBoeLmNvZGV3aXJlLnYxLkxpc3RGaWxlc1Jlc3BvbnNlIgOQAgESTAoIU3RhdEZpbGUSHC5jb2Rld2lyZS52MS5TdGF0RmlsZVJlcXVlc3QaHS5jb2Rld2lyZS52MS5TdGF0RmlsZVJlc3BvbnNlIgOQAgESWgoMRG93bmxvYWRGaWxlEiAuY29kZXdpcmUudjEuRG93bmxvYWRGaWxlUmVxdWVzdBohLmNvZGV3aXJlLnYxLkRvd25sb2FkRmlsZVJlc3BvbnNlIgOQAgEwARJPCgpVcGxvYWRGaWxlEh4uY29kZXdpcmUudjEuVXBsb2FkRmlsZVJlcXVlc3QaHy5jb2Rld2lyZS52MS5VcGxvYWRGaWxlUmVzcG9uc2UoARJbCg5VcGxvYWRGaWxlUGFydBIiLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVxdWVzdBojLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVzcG9uc2UoARJNCgpXcml0ZUZpbGVzEh4uY29kZXdpcmUudjEuV3JpdGVGaWxlc1JlcXVlc3QaHy5jb2Rld2lyZS52MS5Xcml0ZUZpbGVzUmVzcG9uc2VCrAEKD2NvbS5jb2Rld2lyZS52MUIJRmlsZVByb3RvUAFaQWdpdGh1Yi5jb20vY29kZXdpcmVzaC9jb2Rld2lyZS9saWJzL2dlbi1nby9jb2Rld2lyZS92MTtjb2Rld2lyZXYxogIDQ1hYqgILQ29kZXdpcmUuVjHKAgtDb2Rld2lyZVxWMeICF0NvZGV3aXJlXFYxXEdQQk1ldGFkYXRh6gIMQ29kZXdpcmU6OlYxYgZwcm90bzM", [file_google_protobuf_timestamp]);
+  fileDesc("ChZjb2Rld2lyZS92MS9maWxlLnByb3RvEgtjb2Rld2lyZS52MSJvChBMaXN0RmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXBhZ2Vfc2l6ZRgEIAEoBRISCgpwYWdlX3Rva2VuGAUgASgJIlUKEUxpc3RGaWxlc1Jlc3BvbnNlEicKB2VudHJpZXMYASADKAsyFi5jb2Rld2lyZS52MS5GaWxlRW50cnkSFwoPbmV4dF9wYWdlX3Rva2VuGAIgASgJInMKCUZpbGVFbnRyeRIMCgRuYW1lGAEgASgJEgwKBHNpemUYAiABKAMSDgoGaXNfZGlyGAMgASgIEgwKBG1vZGUYBCABKA0SLAoIbW9kX3RpbWUYBSABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wIkcKD1N0YXRGaWxlUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkSDAoEcGF0aBgDIAEoCSI5ChBTdGF0RmlsZVJlc3BvbnNlEiUKBWVudHJ5GAEgASgLMhYuY29kZXdpcmUudjEuRmlsZUVudHJ5IksKE0Rvd25sb2FkRmlsZVJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiWgoURG93bmxvYWRGaWxlUmVzcG9uc2USJgoEaW5mbxgBIAEoCzIWLmNvZGV3aXJlLnYxLkZpbGVFbnRyeUgAEg8KBWNodW5rGAIgASgMSABCCQoHcGF5bG9hZCJgChFVcGxvYWRGaWxlUmVxdWVzdBIvCgZoZWFkZXIYASABKAsyHS5jb2Rld2lyZS52MS5VcGxvYWRGaWxlSGVhZGVySAASDwoFY2h1bmsYAiABKAxIAEIJCgdwYXlsb2FkIkgKEFVwbG9hZEZpbGVIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkiMAoSVXBsb2FkRmlsZVJlc3BvbnNlEgwKBHBhdGgYASABKAkSDAoEc2l6ZRgCIAEoAyJoChVVcGxvYWRGaWxlUGFydFJlcXVlc3QSMwoGaGVhZGVyGAEgASgLMiEuY29kZXdpcmUudjEuVXBsb2FkRmlsZVBhcnRIZWFkZXJIABIPCgVjaHVuaxgCIAEoDEgAQgkKB3BheWxvYWQifwoUVXBsb2FkRmlsZVBhcnRIZWFkZXISDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSEQoJdXBsb2FkX2lkGAQgASgJEg4KBm9mZnNldBgFIAEoAxIOCgZmaW5pc2gYBiABKAgiWQoWVXBsb2FkRmlsZVBhcnRSZXNwb25zZRIMCgRwYXRoGAEgASgJEhEKCXVwbG9hZF9pZBgCIAEoCRIMCgRzaXplGAMgASgDEhAKCGZpbmlzaGVkGAQgASgIImIKEVdyaXRlRmlsZXNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIlCgVmaWxlcxgDIAMoCzIWLmNvZGV3aXJlLnYxLldyaXRlRmlsZSIqCglXcml0ZUZpbGUSDAoEcGF0aBgBIAEoCRIPCgdjb250ZW50GAIgASgMIkQKEldyaXRlRmlsZXNSZXNwb25zZRIuCgVmaWxlcxgBIAMoCzIfLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVSZXNwb25zZSJjCgxNa2RpclJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBHBhdGgYAyABKAkSDwoHcGFyZW50cxgEIAEoCBIMCgRtb2RlGAUgASgNIh0KDU1rZGlyUmVzcG9uc2USDAoEcGF0aBgBIAEoCSJnCg1SZW1vdmVSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRwYXRoGAMgASgJEhEKCXJlY3Vyc2l2ZRgEIAEoCBINCgVmb3JjZRgFIAEoCCIQCg5SZW1vdmVSZXNwb25zZTKIBQoLRmlsZVNlcnZpY2USTwoJTGlzdEZpbGVzEh0uY29kZXdpcmUudjEuTGlzdEZpbGVzUmVxdWVzdBoeLmNvZGV3aXJlLnYxLkxpc3RGaWxlc1Jlc3BvbnNlIgOQAgESTAoIU3RhdEZpbGUSHC5jb2Rld2lyZS52MS5TdGF0RmlsZVJlcXVlc3QaHS5jb2Rld2lyZS52MS5TdGF0RmlsZVJlc3BvbnNlIgOQAgESWgoMRG93bmxvYWRGaWxlEiAuY29kZXdpcmUudjEuRG93bmxvYWRGaWxlUmVxdWVzdBohLmNvZGV3aXJlLnYxLkRvd25sb2FkRmlsZVJlc3BvbnNlIgOQAgEwARJPCgpVcGxvYWRGaWxlEh4uY29kZXdpcmUudjEuVXBsb2FkRmlsZVJlcXVlc3QaHy5jb2Rld2lyZS52MS5VcGxvYWRGaWxlUmVzcG9uc2UoARJbCg5VcGxvYWRGaWxlUGFydBIiLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVxdWVzdBojLmNvZGV3aXJlLnYxLlVwbG9hZEZpbGVQYXJ0UmVzcG9uc2UoARJNCgpXcml0ZUZpbGVzEh4uY29kZXdpcmUudjEuV3JpdGVGaWxlc1JlcXVlc3QaHy5jb2Rld2lyZS52MS5Xcml0ZUZpbGVzUmVzcG9uc2USPgoFTWtkaXISGS5jb2Rld2lyZS52MS5Na2RpclJlcXVlc3QaGi5jb2Rld2lyZS52MS5Na2RpclJlc3BvbnNlEkEKBlJlbW92ZRIaLmNvZGV3aXJlLnYxLlJlbW92ZVJlcXVlc3QaGy5jb2Rld2lyZS52MS5SZW1vdmVSZXNwb25zZUKsAQoPY29tLmNvZGV3aXJlLnYxQglGaWxlUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
  * @generated from message codewire.v1.ListFilesRequest
@@ -471,6 +471,120 @@ export const WriteFilesResponseSchema: GenMessage<WriteFilesResponse> = /*@__PUR
   messageDesc(file_codewire_v1_file, 15);
 
 /**
+ * @generated from message codewire.v1.MkdirRequest
+ */
+export type MkdirRequest = Message<"codewire.v1.MkdirRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string path = 3;
+   */
+  path: string;
+
+  /**
+   * Create missing parent directories and succeed if path already exists as a
+   * directory.
+   *
+   * @generated from field: bool parents = 4;
+   */
+  parents: boolean;
+
+  /**
+   * POSIX permission bits (e.g. 0755). Defaults to 0755 when 0.
+   *
+   * @generated from field: uint32 mode = 5;
+   */
+  mode: number;
+};
+
+/**
+ * Describes the message codewire.v1.MkdirRequest.
+ * Use `create(MkdirRequestSchema)` to create a new message.
+ */
+export const MkdirRequestSchema: GenMessage<MkdirRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 16);
+
+/**
+ * @generated from message codewire.v1.MkdirResponse
+ */
+export type MkdirResponse = Message<"codewire.v1.MkdirResponse"> & {
+  /**
+   * @generated from field: string path = 1;
+   */
+  path: string;
+};
+
+/**
+ * Describes the message codewire.v1.MkdirResponse.
+ * Use `create(MkdirResponseSchema)` to create a new message.
+ */
+export const MkdirResponseSchema: GenMessage<MkdirResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 17);
+
+/**
+ * @generated from message codewire.v1.RemoveRequest
+ */
+export type RemoveRequest = Message<"codewire.v1.RemoveRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string path = 3;
+   */
+  path: string;
+
+  /**
+   * Remove directories and their contents recursively without following
+   * symlinks.
+   *
+   * @generated from field: bool recursive = 4;
+   */
+  recursive: boolean;
+
+  /**
+   * Succeed when path does not exist instead of returning NOT_FOUND.
+   *
+   * @generated from field: bool force = 5;
+   */
+  force: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.RemoveRequest.
+ * Use `create(RemoveRequestSchema)` to create a new message.
+ */
+export const RemoveRequestSchema: GenMessage<RemoveRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 18);
+
+/**
+ * @generated from message codewire.v1.RemoveResponse
+ */
+export type RemoveResponse = Message<"codewire.v1.RemoveResponse"> & {
+};
+
+/**
+ * Describes the message codewire.v1.RemoveResponse.
+ * Use `create(RemoveResponseSchema)` to create a new message.
+ */
+export const RemoveResponseSchema: GenMessage<RemoveResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_file, 19);
+
+/**
  * FileService lists and transfers files in a running sandbox environment.
  *
  * @generated from service codewire.v1.FileService
@@ -533,6 +647,29 @@ export const FileService: GenService<{
     methodKind: "unary";
     input: typeof WriteFilesRequestSchema;
     output: typeof WriteFilesResponseSchema;
+  },
+  /**
+   * Creates a directory at path. When parents is true, creates missing parent
+   * directories and succeeds if path already exists as a directory.
+   *
+   * @generated from rpc codewire.v1.FileService.Mkdir
+   */
+  mkdir: {
+    methodKind: "unary";
+    input: typeof MkdirRequestSchema;
+    output: typeof MkdirResponseSchema;
+  },
+  /**
+   * Removes a file, symlink, or directory. When recursive is true, removes a
+   * directory tree without following symlinks; when force is true, a missing
+   * path succeeds.
+   *
+   * @generated from rpc codewire.v1.FileService.Remove
+   */
+  remove: {
+    methodKind: "unary";
+    input: typeof RemoveRequestSchema;
+    output: typeof RemoveResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_codewire_v1_file, 0);

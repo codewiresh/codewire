@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .file_pb2 import DownloadFileRequest, DownloadFileResponse, ListFilesRequest, ListFilesResponse, StatFileRequest, StatFileResponse, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest, UploadFileResponse, WriteFilesRequest, WriteFilesResponse
+from .file_pb2 import DownloadFileRequest, DownloadFileResponse, ListFilesRequest, ListFilesResponse, MkdirRequest, MkdirResponse, RemoveRequest, RemoveResponse, StatFileRequest, StatFileResponse, UploadFilePartRequest, UploadFilePartResponse, UploadFileRequest, UploadFileResponse, WriteFilesRequest, WriteFilesResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -51,6 +51,12 @@ class FileService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def write_files(self, request: WriteFilesRequest, ctx: RequestContext[WriteFilesRequest, WriteFilesResponse]) -> WriteFilesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def mkdir(self, request: MkdirRequest, ctx: RequestContext[MkdirRequest, MkdirResponse]) -> MkdirResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def remove(self, request: RemoveRequest, ctx: RequestContext[RemoveRequest, RemoveResponse]) -> RemoveResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -126,6 +132,26 @@ class FileServiceASGIApplication(ConnectASGIApplication[FileService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.write_files,
+                ),
+                "/codewire.v1.FileService/Mkdir": Endpoint.unary(
+                    method=MethodInfo(
+                        name="Mkdir",
+                        service_name="codewire.v1.FileService",
+                        input=MkdirRequest,
+                        output=MkdirResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.mkdir,
+                ),
+                "/codewire.v1.FileService/Remove": Endpoint.unary(
+                    method=MethodInfo(
+                        name="Remove",
+                        service_name="codewire.v1.FileService",
+                        input=RemoveRequest,
+                        output=RemoveResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.remove,
                 ),
             },
             interceptors=interceptors,
@@ -289,6 +315,46 @@ class FileServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def mkdir(
+        self,
+        request: MkdirRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MkdirResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="Mkdir",
+                service_name="codewire.v1.FileService",
+                input=MkdirRequest,
+                output=MkdirResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def remove(
+        self,
+        request: RemoveRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RemoveResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="Remove",
+                service_name="codewire.v1.FileService",
+                input=RemoveRequest,
+                output=RemoveResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class FileServiceSync(Protocol):
     def list_files(self, request: ListFilesRequest, ctx: RequestContext[ListFilesRequest, ListFilesResponse]) -> ListFilesResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -306,6 +372,12 @@ class FileServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def write_files(self, request: WriteFilesRequest, ctx: RequestContext[WriteFilesRequest, WriteFilesResponse]) -> WriteFilesResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def mkdir(self, request: MkdirRequest, ctx: RequestContext[MkdirRequest, MkdirResponse]) -> MkdirResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def remove(self, request: RemoveRequest, ctx: RequestContext[RemoveRequest, RemoveResponse]) -> RemoveResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -379,6 +451,26 @@ class FileServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.write_files,
+                ),
+                "/codewire.v1.FileService/Mkdir": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="Mkdir",
+                        service_name="codewire.v1.FileService",
+                        input=MkdirRequest,
+                        output=MkdirResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.mkdir,
+                ),
+                "/codewire.v1.FileService/Remove": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="Remove",
+                        service_name="codewire.v1.FileService",
+                        input=RemoveRequest,
+                        output=RemoveResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.remove,
                 ),
             },
             interceptors=interceptors,
@@ -531,6 +623,44 @@ class FileServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.FileService",
                 input=WriteFilesRequest,
                 output=WriteFilesResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def mkdir(
+        self,
+        request: MkdirRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> MkdirResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="Mkdir",
+                service_name="codewire.v1.FileService",
+                input=MkdirRequest,
+                output=MkdirResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def remove(
+        self,
+        request: RemoveRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RemoveResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="Remove",
+                service_name="codewire.v1.FileService",
+                input=RemoveRequest,
+                output=RemoveResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

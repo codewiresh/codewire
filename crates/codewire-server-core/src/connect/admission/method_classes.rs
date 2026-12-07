@@ -178,6 +178,8 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.FileService/UploadFile", EveryKey),
     ("/codewire.v1.FileService/UploadFilePart", EveryKey),
     ("/codewire.v1.FileService/WriteFiles", EveryKey),
+    ("/codewire.v1.FileService/Mkdir", EveryKey),
+    ("/codewire.v1.FileService/Remove", EveryKey),
 
     // A host proves itself with its own key inside the stream; these are
     // never mounted behind a user credential.

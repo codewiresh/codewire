@@ -11,6 +11,7 @@ fn config(home_root: PathBuf) -> Config {
         workspace_root: home_root.clone(),
         home_root,
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: crate::DaemonAuthToken::new("shared-repositories-test-token").unwrap(),
         process_execution: crate::execution::ProcessExecution::Native,
         credential_bridge: None,

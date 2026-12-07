@@ -65,6 +65,9 @@ let passed = 0;
 let failed = 0;
 // Each WriteFiles call the fixture received: its files' paths and bytes.
 const writeCalls: Array<ReadonlyArray<readonly [string, Uint8Array]>> = [];
+const mkdirCalls: Array<{ path: string; parents: boolean; mode: number }> = [];
+const removeCalls: Array<{ path: string; recursive: boolean; force: boolean }> = [];
+const partUploads = new Map<string, { path: string; chunks: Uint8Array[]; size: number; finished: boolean; parts: number }>();
 
 function assert(condition: boolean, msg: string) {
   if (!condition) {
@@ -589,6 +592,55 @@ async function runTests() {
         }
       }
       return { path: "/workspace/uploaded", size: 3n };
+    },
+    async uploadFilePart(request, context) {
+      requireTestKey(context);
+      let path = "";
+      let uploadId = "";
+      let offset = 0n;
+      let finish = false;
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      for await (const message of request) {
+        if (message.payload.case === "header") {
+          path = message.payload.value.path;
+          uploadId = message.payload.value.uploadId;
+          offset = message.payload.value.offset;
+          finish = message.payload.value.finish;
+        } else if (message.payload.case === "chunk") {
+          chunks.push(message.payload.value);
+          bytes += message.payload.value.byteLength;
+        }
+      }
+      const existing = partUploads.get(uploadId) ?? {
+        path,
+        chunks: [],
+        size: 0,
+        finished: false,
+        parts: 0,
+      };
+      if (BigInt(existing.size) !== offset) {
+        throw new ConnectError(
+          `the upload holds ${existing.size} bytes; send the part that starts there`,
+          Code.FailedPrecondition,
+        );
+      }
+      existing.chunks.push(...chunks);
+      existing.size += bytes;
+      existing.parts += 1;
+      existing.finished = finish;
+      partUploads.set(uploadId, existing);
+      return { path, uploadId, size: BigInt(existing.size), finished: finish };
+    },
+    mkdir: (request, context) => {
+      requireTestKey(context);
+      mkdirCalls.push({ path: request.path, parents: request.parents, mode: request.mode });
+      return { path: request.path };
+    },
+    remove: (request, context) => {
+      requireTestKey(context);
+      removeCalls.push({ path: request.path, recursive: request.recursive, force: request.force });
+      return {};
     },
   });
 
@@ -1896,6 +1948,46 @@ async function runTests() {
       "files.writeMany does not split a larger batch",
     );
 
+    mkdirCalls.length = 0;
+    const madePath = await env2.files.mkdir("/tmp/nested/dir", { mode: 0o750 });
+    assert(madePath === "/tmp/nested/dir", "files.mkdir returns created path");
+    nodeAssert.deepEqual(mkdirCalls, [{ path: "/tmp/nested/dir", parents: true, mode: 0o750 }]);
+    await env2.files.mkdir("/tmp/leaf", { parents: false });
+    nodeAssert.deepEqual(mkdirCalls[1], { path: "/tmp/leaf", parents: false, mode: 0 });
+
+    removeCalls.length = 0;
+    await env2.files.remove("/tmp/nested", { recursive: true, force: true });
+    nodeAssert.deepEqual(removeCalls, [{ path: "/tmp/nested", recursive: true, force: true }]);
+    await env2.files.remove("/tmp/leaf");
+    nodeAssert.deepEqual(removeCalls[1], { path: "/tmp/leaf", recursive: false, force: false });
+
+    // Transparent multi-part UploadFilePart for payloads above the per-request part threshold.
+    partUploads.clear();
+    const { Files, UPLOAD_PART_BYTES } = await import("./files.js");
+    assert(UPLOAD_PART_BYTES === 64 * 1024 * 1024, "default upload part size is 64 MiB");
+    const smallPartFiles = new Files(
+      (env2.files as unknown as { client: never }).client,
+      (env2.files as unknown as { uploadClient: never }).uploadClient,
+      "org_test",
+      "env_123",
+      1024,
+    );
+    const largePayload = new Uint8Array(2500);
+    for (let i = 0; i < largePayload.byteLength; i++) largePayload[i] = (i * 13 + 5) & 0xff;
+    await smallPartFiles.upload(largePayload, "/tmp/large.bin");
+    assert(partUploads.size === 1, "multipart upload uses one upload_id");
+    const [uploadedPart] = partUploads.values();
+    assert(uploadedPart.path === "/tmp/large.bin", "multipart upload path matches");
+    assert(uploadedPart.parts === 3, "2500 bytes at 1024 part size splits into 3 parts");
+    assert(uploadedPart.finished, "multipart upload finishes on final part");
+    const reassembled = new Uint8Array(uploadedPart.size);
+    let pos = 0;
+    for (const c of uploadedPart.chunks) {
+      reassembled.set(c, pos);
+      pos += c.byteLength;
+    }
+    nodeAssert.deepEqual(reassembled, largePayload, "multipart upload bytes match exactly");
+
     // Test: Ports
     console.log("Test: Ports");
     const ports = await env2.listPorts();
@@ -1968,7 +2060,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 240;
+  const expectedAssertions = 246;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(

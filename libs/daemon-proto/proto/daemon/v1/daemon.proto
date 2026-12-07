@@ -830,6 +830,7 @@ message MkdirRequest {
 message RemoveRequest {
   string path = 1;
   bool dir = 2;
+  bool recursive = 3;
 }
 
 message RenameRequest {

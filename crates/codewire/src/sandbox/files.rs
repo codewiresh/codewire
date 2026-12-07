@@ -111,21 +111,15 @@ impl SandboxFiles {
         Ok(self.handle.file_exists(validated).await?)
     }
 
-    /// Remove a file or directory. Defaults to recursive removal
-    /// (`rm -rf -- <path>`).
+    /// Remove a file, symlink, or directory via `FileService.Remove`. Defaults
+    /// to recursive removal (`force = true`).
     pub async fn remove(
         &self,
         path: impl AsRef<str>,
         opts: FileRemoveOptions,
     ) -> Result<(), SandboxError> {
         let validated = validate_non_empty_path(path.as_ref(), "path")?;
-        let flag = if opts.recursive { "-rf" } else { "-f" };
-        self.commands
-            .run(
-                ["rm", flag, "--", validated],
-                CommandRunOptions::new().check(true),
-            )
-            .await?;
+        self.handle.remove(validated, opts.recursive, true).await?;
         Ok(())
     }
 
@@ -143,16 +137,11 @@ impl SandboxFiles {
         Ok(())
     }
 
-    /// Create a directory and any missing parent directories
-    /// (`mkdir -p -- <path>`).
+    /// Create a directory and any missing parent directories via
+    /// `FileService.Mkdir`.
     pub async fn make_dir(&self, path: impl AsRef<str>) -> Result<(), SandboxError> {
         let validated = validate_non_empty_path(path.as_ref(), "path")?;
-        self.commands
-            .run(
-                ["mkdir", "-p", "--", validated],
-                CommandRunOptions::new().check(true),
-            )
-            .await?;
+        self.handle.mkdir(validated, true, 0).await?;
         Ok(())
     }
 }

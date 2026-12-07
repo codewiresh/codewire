@@ -536,6 +536,7 @@ mod tests {
             workspace_root: PathBuf::from("/workspace"),
             home_root,
             mount_roots: Vec::new(),
+            file_roots: Vec::new(),
             auth_token: crate::DaemonAuthToken::new("daemon-env-test-token").unwrap(),
             process_execution: crate::execution::ProcessExecution::Native,
             credential_bridge: None,

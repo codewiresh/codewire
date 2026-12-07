@@ -397,6 +397,22 @@ export interface WrittenFile {
   size: number;
 }
 
+/** Options for `files.mkdir`. */
+export interface MkdirOptions {
+  /** Create missing parent directories and succeed if path already exists as a directory. Defaults to `true`. */
+  parents?: boolean;
+  /** POSIX permission bits (e.g. `0o755`). Defaults to `0o755` when omitted or 0. */
+  mode?: number;
+}
+
+/** Options for `files.remove`. */
+export interface RemoveOptions {
+  /** Remove directories and their contents recursively without following symlinks. */
+  recursive?: boolean;
+  /** Succeed when path does not exist instead of throwing 404. */
+  force?: boolean;
+}
+
 export interface CreatePortRequest {
   access?: string;
   label: string;

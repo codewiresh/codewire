@@ -1270,6 +1270,7 @@ async fn live_daemon_pty_osc7501_emits_status_and_triggers_browser_relay_notific
         workspace_root: temp.path().to_path_buf(),
         home_root: temp.path().to_path_buf(),
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: DaemonAuthToken::new(TOKEN).unwrap(),
         process_execution: codewire_daemon::execution::ProcessExecution::Native,
         credential_bridge: None,

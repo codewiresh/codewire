@@ -405,6 +405,7 @@ impl DaemonClient for DaemonSessionClient {
         let mut request = Request::new(v1::RemoveRequest {
             path: path.into(),
             dir,
+            recursive: false,
         });
         self.authorize(&mut request);
         client
@@ -985,6 +986,7 @@ mod tests {
             [v1::RemoveRequest {
                 path: "/workspace/dir".into(),
                 dir: true,
+                recursive: false,
             }]
         );
         assert_eq!(

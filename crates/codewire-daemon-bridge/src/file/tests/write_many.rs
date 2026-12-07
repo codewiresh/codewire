@@ -362,51 +362,45 @@ async fn a_failure_putting_a_file_in_place_names_the_files_already_written() {
 }
 
 #[tokio::test]
-async fn an_environment_runs_two_calls_at_once_and_refuses_a_third() {
+async fn concurrent_write_batches_queue_cleanly_and_all_succeed() {
     tokio::time::timeout(TEST_TIMEOUT, async {
-        // The first call is held at its first staging file.
+        // Hold the first call at OpenFile until all 6 concurrent batches are
+        // in flight (4 running + 2 queued).
         let gate = FileRpcGate::new(FileRpc::OpenFile, FileRpcGatePoint::BeforeExecution);
         let harness = DaemonHarness::spawn_with_file_gate(Arc::clone(&gate)).await;
         let bridge = bridge(harness.client().await, None);
         let workspace = harness.workspace_root().to_owned();
-        let held = {
+
+        let count = crate::file::write_many::MAX_ENVIRONMENT_WRITES + 4;
+        let mut tasks = Vec::with_capacity(count);
+        for index in 0..count {
             let bridge = bridge.clone();
-            let path = at(&workspace, "held.txt");
-            tokio::spawn(async move { write(&bridge, vec![(path, b"held".to_vec())]).await })
-        };
+            let path = at(&workspace, &format!("queued/file-{index}.txt"));
+            let payload = format!("payload-{index}").into_bytes();
+            tasks.push(tokio::spawn(async move {
+                write(&bridge, vec![(path, payload)]).await
+            }));
+        }
         gate.wait().await;
-        let second = bridge
-            .writes
-            .try_acquire("local", "environment")
-            .expect("a second call runs beside the first");
-
-        let error = write(&bridge, vec![(at(&workspace, "third.txt"), b"3".to_vec())])
-            .await
-            .expect_err("a third call is refused");
-        assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
-        assert!(!workspace.join("third.txt").exists());
-        // Another environment has its own two.
-        write_files(
-            &bridge,
-            request(
-                "other-environment",
-                vec![(at(&workspace, "other.txt"), b"other".to_vec())],
-            ),
-        )
-        .await
-        .expect("another environment is not refused");
-
         gate.release();
-        held.await.expect("held call").expect("held call writes");
-        drop(second);
-        // Both a finished call and a failed one give their permit back.
-        write(&bridge, vec![("/etc/x".to_owned(), b"x".to_vec())])
-            .await
-            .expect_err("a path outside the workspace");
-        let permits = [
-            bridge.writes.try_acquire("local", "environment"),
-            bridge.writes.try_acquire("local", "environment"),
-        ];
+
+        for (index, task) in tasks.into_iter().enumerate() {
+            let written = task
+                .await
+                .expect("write task")
+                .expect("queued write batch must succeed");
+            assert_eq!(written.len(), 1);
+            let path = workspace.join(format!("queued/file-{index}.txt"));
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                format!("payload-{index}").into_bytes()
+            );
+        }
+
+        // All permits are released after completion.
+        let permits: Vec<_> = (0..crate::file::write_many::MAX_ENVIRONMENT_WRITES)
+            .map(|_| bridge.writes.try_acquire("local", "environment"))
+            .collect();
         assert!(permits.iter().all(Result::is_ok));
         drop(permits);
         harness.shutdown().await;
@@ -416,32 +410,141 @@ async fn an_environment_runs_two_calls_at_once_and_refuses_a_third() {
 }
 
 #[tokio::test]
-async fn an_organization_runs_four_calls_at_once_across_its_environments() {
+async fn a_queued_write_that_times_out_or_cancels_releases_its_slot_and_budget() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let harness = DaemonHarness::spawn().await;
-        let bridge = bridge(harness.client().await, None);
+        let bridge = bridge(harness.client().await, None)
+            .with_write_queue_timeout(Duration::from_millis(120));
         let workspace = harness.workspace_root().to_owned();
-        // Two environments of one organization hold two calls each.
-        let held = ["one", "one", "two", "two"]
-            .map(|environment| bridge.writes.try_acquire("local", environment));
-        assert!(held.iter().all(Result::is_ok));
+        let budget = Arc::new(BodyBudget::new(|_| None));
+
+        // Saturate the environment's concurrent slots.
+        let held: Vec<_> = (0..crate::file::write_many::MAX_ENVIRONMENT_WRITES)
+            .map(|_| {
+                bridge
+                    .writes
+                    .try_acquire("local", "environment")
+                    .expect("within env concurrency")
+            })
+            .collect();
+
+        // Another call queues and times out with resource_exhausted, releasing
+        // its body charge cleanly.
+        let error = write_charged(
+            &bridge,
+            &budget,
+            "account",
+            2048,
+            request(
+                "environment",
+                vec![(at(&workspace, "timed-out.txt"), b"x".to_vec())],
+            ),
+        )
+        .await
+        .expect_err("queued write must time out when permits stay held");
+        assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
+        assert_eq!(
+            message(&error),
+            crate::file::write_many::WRITE_QUEUE_TIMED_OUT
+        );
+        assert_eq!(budget.held().0, 0);
+        assert!(budget.held_by_organization().is_empty());
+        assert!(!workspace.join("timed-out.txt").exists());
+
+        // Another environment has its own slots and runs immediately.
+        write_files(
+            &bridge,
+            request(
+                "other-environment",
+                vec![(at(&workspace, "other.txt"), b"other".to_vec())],
+            ),
+        )
+        .await
+        .expect("another environment is not blocked");
+
+        // A queued call that is canceled releases its slot and budget.
+        let long_bridge = bridge
+            .clone()
+            .with_write_queue_timeout(Duration::from_secs(30));
+        let canceled_task = {
+            let budget = Arc::clone(&budget);
+            let workspace = workspace.clone();
+            tokio::spawn(async move {
+                write_charged(
+                    &long_bridge,
+                    &budget,
+                    "account",
+                    4096,
+                    request(
+                        "environment",
+                        vec![(at(&workspace, "canceled.txt"), b"c".to_vec())],
+                    ),
+                )
+                .await
+            })
+        };
+        tokio::time::timeout(FILE_GATE_TIMEOUT, async {
+            while budget.held().0 != 4096 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("queued task holds budget");
+        canceled_task.abort();
+        let _ = canceled_task.await;
+        assert_eq!(budget.held().0, 0);
+        assert!(budget.held_by_organization().is_empty());
+
+        drop(held);
+        // Both a finished call and a failed one give their permit back.
+        write(&bridge, vec![("/etc/x".to_owned(), b"x".to_vec())])
+            .await
+            .expect_err("a path outside the workspace");
+        let permits: Vec<_> = (0..crate::file::write_many::MAX_ENVIRONMENT_WRITES)
+            .map(|_| bridge.writes.try_acquire("local", "environment"))
+            .collect();
+        assert!(permits.iter().all(Result::is_ok));
+        drop(permits);
+        harness.shutdown().await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn an_organization_runs_up_to_its_limit_across_environments_and_queues_additional_calls() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let harness = DaemonHarness::spawn().await;
+        let bridge = bridge(harness.client().await, None)
+            .with_write_queue_timeout(Duration::from_millis(120));
+        let workspace = harness.workspace_root().to_owned();
+        // Saturate the organization's concurrency across two environments.
+        let held: Vec<_> = (0..crate::file::write_many::MAX_ORGANIZATION_WRITES)
+            .map(|index| {
+                let env = if index % 2 == 0 { "one" } else { "two" };
+                bridge
+                    .writes
+                    .try_acquire("local", env)
+                    .expect("within org concurrency")
+            })
+            .collect();
 
         let error = write_files(
             &bridge,
             request_in(
                 "local",
                 "three",
-                vec![(at(&workspace, "fifth.txt"), b"5".to_vec())],
+                vec![(at(&workspace, "blocked.txt"), b"5".to_vec())],
             ),
         )
         .await
-        .expect_err("a fifth call in the organization is refused");
+        .expect_err("a call queued past the timeout is refused");
         assert_eq!(error.code, connectrpc::ErrorCode::ResourceExhausted);
         assert_eq!(
             message(&error),
-            crate::file::write_many::TOO_MANY_ORGANIZATION_WRITES
+            crate::file::write_many::WRITE_QUEUE_TIMED_OUT
         );
-        assert!(!workspace.join("fifth.txt").exists());
+        assert!(!workspace.join("blocked.txt").exists());
 
         write_files(
             &bridge,
@@ -452,16 +555,17 @@ async fn an_organization_runs_four_calls_at_once_across_its_environments() {
             ),
         )
         .await
-        .expect("another organization has its own four");
+        .expect("another organization has its own slots");
 
-        // Releasing one call in the organization admits another.
+        // Releasing permits admits queued and new calls in the organization.
         drop(held);
-        assert!(
-            ["one", "one", "two", "two"]
-                .map(|environment| bridge.writes.try_acquire("local", environment))
-                .iter()
-                .all(Result::is_ok)
-        );
+        let permits: Vec<_> = (0..crate::file::write_many::MAX_ORGANIZATION_WRITES)
+            .map(|index| {
+                let env = if index % 2 == 0 { "one" } else { "two" };
+                bridge.writes.try_acquire("local", env)
+            })
+            .collect();
+        assert!(permits.iter().all(Result::is_ok));
         harness.shutdown().await;
     })
     .await

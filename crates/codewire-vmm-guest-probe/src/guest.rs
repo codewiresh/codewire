@@ -582,6 +582,7 @@ pub async fn run_daemon() -> Result<()> {
         workspace_root: PathBuf::from(WORKSPACE_PATH),
         home_root: PathBuf::from(&plan.identity.home),
         mount_roots,
+        file_roots: Vec::new(),
         auth_token: codewire_daemon::DaemonAuthToken::new(seed.auth_token())
             .context("validate guest daemon auth token")?,
         managed_credential_clients: seed.managed_credential_clients(),

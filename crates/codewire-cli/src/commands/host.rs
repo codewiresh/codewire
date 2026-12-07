@@ -863,6 +863,7 @@ fn host_daemon_config(
             .map(PathBuf::from)
             .context("HOME is required for trusted host execution")?,
         mount_roots: Vec::new(),
+        file_roots: Vec::new(),
         auth_token: codewire_daemon::DaemonAuthToken::new(token)?,
         process_execution: codewire_daemon::execution::ProcessExecution::Native,
         credential_bridge: None,
