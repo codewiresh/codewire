@@ -39,6 +39,7 @@ from codewire_openhands._compat import (
     FileWriteObservation,
     OutputLimitExceededError,
     get_openhands_startup_command,
+    is_destroying_error,
     is_not_found_error,
     is_permission_denied_error,
     is_timeout_error,
@@ -711,6 +712,31 @@ class CodewireRuntime(ActionExecutionClient):
         if not ok:
             raise AgentRuntimeDisconnectedError(f"Codewire runtime is not alive: {reason}")
 
+    def _is_sandbox_stopping(self, sandbox: Any) -> bool:
+        state = str(getattr(sandbox, "state", "") or "").lower()
+        if state == "stopping":
+            return True
+        if state == "running":
+            env_obj = getattr(sandbox, "environment", None)
+            desired = str(getattr(env_obj, "desired_state", "") or "").lower()
+            return desired == "stopped"
+        return False
+
+    def _wait_until_stopped_sync(self, sandbox: Any) -> None:
+        refresh = getattr(sandbox, "refresh", None)
+        if not callable(refresh):
+            return
+        deadline = time.monotonic() + self._runtime_config.wait_timeout
+        while self._is_sandbox_stopping(sandbox):
+            if time.monotonic() >= deadline:
+                raise AgentRuntimeTimeoutError(
+                    f"Codewire sandbox {getattr(sandbox, 'id', '')} did not finish stopping "
+                    f"within {self._runtime_config.wait_timeout}s"
+                )
+            refresh()
+            if self._is_sandbox_stopping(sandbox):
+                time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+
     def pause(self) -> None:
         """Suspend (or stop) the active Codewire sandbox cleanly."""
         sandbox = self.sandbox
@@ -727,6 +753,11 @@ class CodewireRuntime(ActionExecutionClient):
             self._paused_via = "suspend"
         else:
             sandbox.stop()
+            if str(getattr(sandbox, "state", "") or "").lower() != "stopped":
+                refresh = getattr(sandbox, "refresh", None)
+                if callable(refresh):
+                    refresh()
+                    self._wait_until_stopped_sync(sandbox)
             self._paused_via = "stop"
         self._paused = True
 
@@ -738,6 +769,9 @@ class CodewireRuntime(ActionExecutionClient):
         """Resume a paused Codewire sandbox and verify action server / bridge readiness."""
         sandbox = self.sandbox
         env_obj = getattr(sandbox, "environment", None)
+
+        if self._is_sandbox_stopping(sandbox):
+            self._wait_until_stopped_sync(sandbox)
 
         state = str(getattr(sandbox, "state", "") or "").lower()
         should_resume = (
@@ -847,7 +881,7 @@ class CodewireRuntime(ActionExecutionClient):
                 try:
                     sandbox.delete()
                 except Exception as exc:
-                    if not is_not_found_error(exc):
+                    if not is_not_found_error(exc) and not is_destroying_error(exc):
                         raise
         finally:
             close_fn = getattr(sandbox, "close", None)

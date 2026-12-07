@@ -295,6 +295,7 @@ class FakeSandboxPorts:
 class FakeEnvironment:
     def __init__(self, sandbox: FakeSandbox) -> None:
         self._sandbox = sandbox
+        self.desired_state = "running"
         self.suspend_calls = 0
         self.resume_calls = 0
 
@@ -324,6 +325,9 @@ class FakeSandbox:
         self.started_calls = 0
         self.stopped_calls = 0
         self.wait_ready_calls = 0
+        self.refresh_calls = 0
+        self.refresh_states: list[str] = []
+        self.async_stop = False
         self.timeout_extensions: list[int] = []
         self.snapshots: list[str | None] = []
         self.deleted = False
@@ -369,7 +373,15 @@ class FakeSandbox:
 
     def stop(self) -> None:
         self.stopped_calls += 1
-        self.state = "stopped"
+        self.environment.desired_state = "stopped"
+        if not self.async_stop:
+            self.state = "stopped"
+
+    def refresh(self) -> FakeSandbox:
+        self.refresh_calls += 1
+        if self.refresh_states:
+            self.state = self.refresh_states.pop(0)
+        return self
 
     def wait_ready(self, *, timeout: float = 300, interval: float = 2) -> None:
         self.wait_ready_calls += 1
@@ -1294,6 +1306,38 @@ class SecurityHardeningTests(OfflineGuardTestCase):
             self.assertFalse(target.exists())
 
         rt.close()
+
+    def test_pause_stop_waits_for_stopped_and_close_ignores_409_destroying(self) -> None:
+        import asyncio
+
+        rt = CodewireRuntime(
+            sid="stop-wait",
+            mode="bridge",
+            pause_mode="stop",
+            image="python:3.12-slim",
+            wait_timeout=5.0,
+            sandbox_cls=FakeSandbox,
+        )
+        asyncio.run(rt.connect())
+        sb = FakeSandbox.instances[rt.sandbox_id]
+        sb.async_stop = True
+        sb.refresh_states = ["running", "stopping", "stopped"]
+
+        rt.pause()
+        self.assertEqual(sb.state, "stopped")
+        self.assertEqual(sb.refresh_calls, 3)
+
+        # Resume also waits if an external async stop is still transitioning.
+        sb.state = "stopping"
+        sb.refresh_states = ["stopped"]
+        rt.resume()
+        self.assertEqual(sb.refresh_calls, 4)
+        self.assertEqual(sb.started_calls, 1)
+
+        # Close treats 409 destruction-in-progress as idempotent.
+        sb.delete_error = FakeCodewireError(409, "environment destruction is in progress")
+        rt.close()
+        self.assertTrue(sb.closed)
 
 
 class RealOpenHandsCompatTests(OfflineGuardTestCase):

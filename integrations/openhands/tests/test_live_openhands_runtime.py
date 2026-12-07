@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import unittest
 import uuid
 import zipfile
@@ -51,8 +52,11 @@ class LiveCodewireOpenHandsTests(unittest.TestCase):
             timeout=600,
             restrict_paths_to_workspace=True,
         )
+        snap_id: str | None = None
+        sandbox_ref = None
         try:
             asyncio.run(rt.connect())
+            sandbox_ref = rt.sandbox
             rt.check_if_alive()
 
             # 1. Create a buggy module and unit test inside the live microVM.
@@ -103,16 +107,58 @@ class LiveCodewireOpenHandsTests(unittest.TestCase):
             self.assertIsInstance(read_after, FileReadObservation)
             self.assertIn("return a + b", read_after.content)
 
-            # 5. Snapshot and copy_from archive check.
-            snap = rt.snapshot(f"oh-{sid}")
-            self.assertTrue(getattr(snap, "id", ""))
+            # 5. Archive copy_from check while running.
             archive_path = rt.copy_from("/workspace")
             try:
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     self.assertIn("calc.py", zf.namelist())
             finally:
                 archive_path.unlink(missing_ok=True)
+
+            # 6. Hosted disk snapshots require a stopped environment; stop first,
+            #    capture snapshot, wait for ready, then clean up snapshot in finally.
+            sandbox_ref.stop()
+            sandbox_ref.refresh()
+            rt._wait_until_stopped_sync(sandbox_ref)
+            snap = rt.snapshot(f"oh-{sid}")
+            snap_id = getattr(snap, "id", "")
+            self.assertTrue(snap_id)
+
+            from codewire.v1.snapshot_pb2 import (
+                SNAPSHOT_STATE_CAPTURING,
+                SNAPSHOT_STATE_READY,
+                GetSnapshotRequest,
+            )
+
+            deadline = time.monotonic() + 180.0
+            final_state = None
+            while time.monotonic() < deadline:
+                resp = sandbox_ref._context.unary(
+                    sandbox_ref._snapshots.get_snapshot,
+                    GetSnapshotRequest(
+                        org_id=sandbox_ref._context.resolve_org_id(),
+                        snapshot_id=snap_id,
+                    ),
+                )
+                final_state = resp.snapshot.state
+                if final_state != SNAPSHOT_STATE_CAPTURING:
+                    break
+                time.sleep(2.0)
+            self.assertEqual(final_state, SNAPSHOT_STATE_READY)
         finally:
+            if snap_id and sandbox_ref is not None:
+                try:
+                    from codewire.v1.snapshot_pb2 import DeleteSnapshotRequest
+
+                    sandbox_ref._context.unary(
+                        sandbox_ref._snapshots.delete_snapshot,
+                        DeleteSnapshotRequest(
+                            org_id=sandbox_ref._context.resolve_org_id(),
+                            snapshot_id=snap_id,
+                        ),
+                    )
+                except Exception:
+                    pass
             rt.close()
 
     def test_live_action_server_mode_if_configured(self) -> None:

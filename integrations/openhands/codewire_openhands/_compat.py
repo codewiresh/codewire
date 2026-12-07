@@ -231,6 +231,14 @@ def is_not_found_error(exc: BaseException) -> bool:
     return isinstance(exc, NotFoundError)
 
 
+def is_destroying_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents a 409 destruction-in-progress error."""
+    if getattr(exc, "status", None) != 409:
+        return False
+    text = f"{getattr(exc, 'detail', '')} {exc}".lower()
+    return "destruct" in text or "delet" in text
+
+
 def is_permission_denied_error(exc: BaseException) -> bool:
     """Return True when ``exc`` represents a Codewire 403 / PermissionDeniedError."""
     if getattr(exc, "status", None) == 403:
