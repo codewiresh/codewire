@@ -149,7 +149,7 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0101.
+    // (which equals the 41-migration history it replaced), 0002 to 0102.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
         "3b86cd1b4d85c4b5e9b3922c7b98ee58904a57d816541e82b877bc95d8c3b7af";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
@@ -375,6 +375,8 @@ mod tests {
     const APPLIED_SENDBLUE_PHONE_PAIRING_CHECKSUM: &str = "5fed7f8bd4eaa7fcd156678288b7662a783944e9114aaebb48da0fafb8205b3c5d2448cb63a5c17ba08a202a45628545";
     // SHA-384 of 0101_checkpoint_restore_interception_ca.sql (#6819).
     const APPLIED_CHECKPOINT_RESTORE_INTERCEPTION_CA_CHECKSUM: &str = "aeb1cc69b7cd0459d31e8e995d0d8c15618f7c609eba8b8f335017f1ab77d6e58c5b697e891c561c4480d6b3c0a0d1a8";
+    // SHA-384 of 0102_fix_sendblue_lock_owner_org_id.sql (#6875).
+    const APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM: &str = "2416ed0050fe8a8d436adebd7537f94cbe775e54668d3135d05587a2d373e5b60dda0c8ce8cabb2836de0b30a4ecf3a3";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1559,6 +1561,7 @@ mod tests {
             (99, APPLIED_HOSTED_CHECKPOINTS_AND_RESTORES_CHECKSUM),
             (100, APPLIED_SENDBLUE_PHONE_PAIRING_CHECKSUM),
             (101, APPLIED_CHECKPOINT_RESTORE_INTERCEPTION_CA_CHECKSUM),
+            (102, APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1576,6 +1579,116 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
+    async fn sendblue_platform_lock_owner_checks_pending_and_verified_membership()
+    -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db.url)
+                .await?;
+
+            sqlx::query("INSERT INTO users (id, email) VALUES ('sb-user-1', 'sb1@example.test')")
+                .execute(&pool)
+                .await?;
+            sqlx::query("INSERT INTO users (id, email) VALUES ('sb-user-2', 'sb2@example.test')")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by, assistant_channels_enabled) \
+                 VALUES ('sb-org-on', 'SB On', 'sb-on', 'sb-user-1', TRUE)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by, assistant_channels_enabled) \
+                 VALUES ('sb-org-off', 'SB Off', 'sb-off', 'sb-user-1', FALSE)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role) \
+                 VALUES ('sb-mem-1', 'sb-org-on', 'sb-user-1', 'owner'), \
+                        ('sb-mem-2', 'sb-org-off', 'sb-user-1', 'owner')",
+            )
+            .execute(&pool)
+            .await?;
+
+            // Pending pairing in enabled org returns true for member, false for non-member.
+            sqlx::query(
+                "INSERT INTO sendblue_phone_pairings \
+                    (id, user_id, organization_id, phone_number, code_hash, status, expires_at) \
+                 VALUES ('sbp-1', 'sb-user-1', 'sb-org-on', '+15551234567', 'h1', 'pending', NOW() + interval '15 minutes'), \
+                        ('sbp-2', 'sb-user-2', 'sb-org-on', '+15550000002', 'h2', 'pending', NOW() + interval '15 minutes'), \
+                        ('sbp-3', 'sb-user-1', 'sb-org-off', '+15550000003', 'h3', 'pending', NOW() + interval '15 minutes')",
+            )
+            .execute(&pool)
+            .await?;
+
+            let pending_ok: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_pending', 'sb-user-1|+15551234567')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(pending_ok, "active org member pending pairing must return true");
+
+            let pending_non_member: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_pending', 'sb-user-2|+15550000002')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!pending_non_member, "non-member pending pairing must return false");
+
+            let pending_disabled_org: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_pending', 'sb-user-1|+15550000003')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!pending_disabled_org, "disabled-org pending pairing must return false");
+
+            // Verified phone ownership check follows the same org_members.org_id + feature gate.
+            sqlx::query(
+                "INSERT INTO verified_messaging_phones (organization_id, user_id, phone_number) \
+                 VALUES ('sb-org-on', 'sb-user-1', '+15551234567'), \
+                        ('sb-org-on', 'sb-user-2', '+15550000002'), \
+                        ('sb-org-off', 'sb-user-1', '+15550000003')",
+            )
+            .execute(&pool)
+            .await?;
+
+            let verified_ok: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_verified', 'sb-user-1|+15551234567')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(verified_ok, "active org member verified phone must return true");
+
+            let verified_non_member: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_verified', 'sb-user-2|+15550000002')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!verified_non_member, "non-member verified phone must return false");
+
+            let verified_disabled_org: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('user:sendblue_verified', 'sb-user-1|+15550000003')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!verified_disabled_org, "disabled-org verified phone must return false");
+
+            Ok(())
+        }
+        .await;
+        test_db.drop().await?;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
     async fn the_baseline_builds_the_accepted_schema_and_a_second_run_is_a_noop()
     -> anyhow::Result<()> {
         let admin_url = std::env::var("TEST_DATABASE_URL")
@@ -1589,8 +1702,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 101
-                    && first.iter().map(|migration| migration.0).eq(1..=101)
+                first.len() == 102
+                    && first.iter().map(|migration| migration.0).eq(1..=102)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

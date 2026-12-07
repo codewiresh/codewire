@@ -1176,14 +1176,18 @@ mod tests {
         .render()
         .expect("render step 2 sendblue dialog");
         assert!(html.contains("CW-AB34CD"));
-        assert!(html.contains("+15550001111"));
-        assert!(html.contains("+15551234567"));
+        assert!(html.contains("+1 (555) 000-1111"));
+        assert!(html.contains("+1 (555) 123-4567"));
         assert!(
             html.contains("sms:+15550001111?&amp;body=CW-AB34CD")
                 || html.contains("sms:+15550001111?&#38;body=CW-AB34CD")
         );
         assert!(html.contains("/settings/credentials/_actions/sendblue/complete"));
         assert!(html.contains("/settings/credentials/_actions/sendblue/cancel"));
+        assert_eq!(
+            crate::view::format_phone_for_display("+447911123456"),
+            "+447911123456"
+        );
     }
 
     #[test]
@@ -1220,6 +1224,6 @@ mod tests {
         .expect("render sandbox-inbound-channels.html");
         assert!(!html.contains("messaging_allowed_senders"));
         assert!(!html.contains("<textarea"));
-        assert!(html.contains("+15551234567"));
+        assert!(html.contains("+1 (555) 123-4567"));
     }
 }

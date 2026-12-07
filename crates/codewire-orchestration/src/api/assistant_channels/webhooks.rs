@@ -43,12 +43,12 @@ const WAKE_POLL_TIMEOUT: Duration = Duration::from_secs(90);
 type HmacSha256 = Hmac<Sha256>;
 
 /// Target Sandbox matched for an inbound channel event.
-struct InboundTarget {
-    environment_id: String,
-    organization_id: String,
-    creator_user_id: String,
-    agent: String,
-    wake_on_event: bool,
+pub struct InboundTarget {
+    pub environment_id: String,
+    pub organization_id: String,
+    pub creator_user_id: String,
+    pub agent: String,
+    pub wake_on_event: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +292,31 @@ pub async fn sendblue_webhook(
             }
             return StatusCode::OK.into_response();
         }
+        // If Sendblue redelivered an already-verified/completed pairing text,
+        // acknowledge without falling through to Sandbox routing.
+        let already_consumed: bool = match sqlx::query_scalar(
+            "SELECT EXISTS ( \
+                SELECT 1 FROM sendblue_phone_pairings \
+                WHERE phone_number = $1 \
+                  AND code_hash = $2 \
+                  AND status IN ('verified', 'completed') \
+                  AND expires_at > NOW() \
+             )",
+        )
+        .bind(&sender)
+        .bind(&code_hash)
+        .fetch_one(&mut *tx)
+        .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(%error, "failed to check Sendblue pairing replay");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        if already_consumed {
+            return StatusCode::OK.into_response();
+        }
     }
 
     // Step 2: Deduplicate regular inbound messages under provider = "messaging"
@@ -311,14 +336,43 @@ pub async fn sendblue_webhook(
     // Step 3: Route strictly to Sandboxes in the same organization whose
     // attached active personal `sendblue` credential matches `sender` AND whose
     // phone ownership is verified in `verified_messaging_phones`.
-    let rows = match sqlx::query(
+    let targets = match resolve_verified_sendblue_inbound_targets(&state.pool, &sender).await {
+        Ok(targets) => targets,
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve verified Sendblue inbound targets");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let thread_key = format!("sendblue:{sender}");
+    let prompt = format!("[Inbound iMessage/SMS from {sender}]\n{text}");
+    for target in targets {
+        let inbound = InboundEvent {
+            channel: "messaging",
+            thread_key: thread_key.clone(),
+            sender: sender.clone(),
+            prompt: prompt.clone(),
+        };
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            dispatch_inbound_event(state_clone, target, inbound).await;
+        });
+    }
+    StatusCode::OK.into_response()
+}
+
+pub async fn resolve_verified_sendblue_inbound_targets(
+    pool: &sqlx::PgPool,
+    sender: &str,
+) -> Result<Vec<InboundTarget>, sqlx::Error> {
+    let rows = sqlx::query(
         "SELECT DISTINCT \
                 ic.environment_id, ic.organization_id, e.created_by, \
                 ic.agent, ic.wake_on_event \
          FROM environment_inbound_channels ic \
          JOIN environments e \
            ON e.id = ic.environment_id \
-          AND e.organization_id = ic.organization_id \
+          AND e.org_id = ic.organization_id \
          JOIN organizations o ON o.id = ic.organization_id \
          JOIN platform_environment_access_bindings b \
            ON b.environment_id = ic.environment_id \
@@ -342,39 +396,20 @@ pub async fn sendblue_webhook(
            AND ic.messaging_enabled = TRUE \
            AND e.created_by IS NOT NULL",
     )
-    .bind(&sender)
-    .fetch_all(&state.pool)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::warn!(%error, "failed to resolve verified Sendblue inbound targets");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+    .bind(sender)
+    .fetch_all(pool)
+    .await?;
 
-    let thread_key = format!("sendblue:{sender}");
-    let prompt = format!("[Inbound iMessage/SMS from {sender}]\n{text}");
-    for row in rows {
-        let target = InboundTarget {
+    Ok(rows
+        .into_iter()
+        .map(|row| InboundTarget {
             environment_id: row.get("environment_id"),
             organization_id: row.get("organization_id"),
             creator_user_id: row.get("created_by"),
             agent: row.get("agent"),
             wake_on_event: row.get("wake_on_event"),
-        };
-        let inbound = InboundEvent {
-            channel: "messaging",
-            thread_key: thread_key.clone(),
-            sender: sender.clone(),
-            prompt: prompt.clone(),
-        };
-        let state_clone = state.clone();
-        tokio::spawn(async move {
-            dispatch_inbound_event(state_clone, target, inbound).await;
-        });
-    }
-    StatusCode::OK.into_response()
+        })
+        .collect())
 }
 
 pub fn verify_sendblue_secret(headers: &HeaderMap, expected_secret: &str) -> bool {

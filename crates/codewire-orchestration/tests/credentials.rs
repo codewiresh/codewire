@@ -315,3 +315,96 @@ async fn a_name_two_providers_share_needs_its_provider_and_reaches_only_its_owne
     .await;
     h.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn resolve_verified_sendblue_inbound_targets_matches_same_org_verified_sandbox() -> Result<()>
+{
+    let h = Harness::create().await?;
+    let result = async {
+        sqlx::query("INSERT INTO users (id, email) VALUES ('u-sb-1', 'usb1@example.test')")
+            .execute(&h.db)
+            .await?;
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by, assistant_channels_enabled) \
+             VALUES ('org-sb-1', 'SB Org', 'sb-org', 'u-sb-1', TRUE)",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, name, project_spec) \
+             VALUES ('env-sb-1', 'org-sb-1', 'u-sb-1', 'sandbox', 'sb-box', '{}'::jsonb)",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_credentials \
+                (id, user_id, organization_id, provider, authentication_kind, display_name, account_hint, status, revocation_generation, material_generation) \
+             VALUES ('cred-sb-1', 'u-sb-1', NULL, 'sendblue', 'api_key', 'iMessage', '+15551234567', 'active', 1, 1)",
+        )
+        .execute(&h.db)
+        .await?;
+        let mut profile_tx = h.db.begin().await?;
+        sqlx::query("SET CONSTRAINTS ALL DEFERRED")
+            .execute(&mut *profile_tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profiles (id, user_id, organization_id, name, current_revision) \
+             VALUES ('prof-sb-1', 'u-sb-1', NULL, 'default', 1)",
+        )
+        .execute(&mut *profile_tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profile_revisions (profile_id, revision) \
+             VALUES ('prof-sb-1', 1)",
+        )
+        .execute(&mut *profile_tx)
+        .await?;
+        profile_tx.commit().await?;
+        sqlx::query(
+            "INSERT INTO platform_access_profile_entries (profile_id, revision, capability_slot, credential_id) \
+             VALUES ('prof-sb-1', 1, 'messaging', 'cred-sb-1')",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO platform_environment_access_bindings (environment_id, profile_id, profile_revision) \
+             VALUES ('env-sb-1', 'prof-sb-1', 1)",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO verified_messaging_phones (organization_id, user_id, phone_number) \
+             VALUES ('org-sb-1', 'u-sb-1', '+15551234567')",
+        )
+        .execute(&h.db)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_inbound_channels \
+                (environment_id, organization_id, enabled, agent, wake_on_event, messaging_enabled) \
+             VALUES ('env-sb-1', 'org-sb-1', TRUE, 'claude', TRUE, TRUE)",
+        )
+        .execute(&h.db)
+        .await?;
+
+        let targets = codewire_orchestration::api::assistant_channels::webhooks::resolve_verified_sendblue_inbound_targets(
+            &h.db,
+            "+15551234567",
+        )
+        .await?;
+        ensure!(targets.len() == 1);
+        ensure!(targets[0].environment_id == "env-sb-1");
+        ensure!(targets[0].organization_id == "org-sb-1");
+        ensure!(targets[0].creator_user_id == "u-sb-1");
+
+        let unverified = codewire_orchestration::api::assistant_channels::webhooks::resolve_verified_sendblue_inbound_targets(
+            &h.db,
+            "+15559999999",
+        )
+        .await?;
+        ensure!(unverified.is_empty());
+        Ok(())
+    }
+    .await;
+    h.finish(result).await
+}

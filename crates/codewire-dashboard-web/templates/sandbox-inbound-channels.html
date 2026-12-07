@@ -26,7 +26,7 @@
   <div class="cw-field">
     <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="messaging_enabled" value="1"{% if channels.messaging_enabled %} checked{% endif %}> iMessage / SMS (Sendblue)</label>
     {% if !channels.messaging_verified_sender.is_empty() %}
-    <p class="cw-field-help">Allowed sender: <code>{{ channels.messaging_verified_sender }}</code> (from this Sandbox's attached verified iMessage credential).</p>
+    <p class="cw-field-help">Allowed sender: <code>{{ channels.display_messaging_verified_sender() }}</code> (from this Sandbox's attached verified iMessage credential).</p>
     {% else %}
     <p class="cw-field-help">Attach your verified iMessage credential to this Sandbox's credential profile to allow inbound texts from your phone number.</p>
     {% endif %}

@@ -1143,6 +1143,12 @@ fn build_settings_data_at(
                     }
                 })
                 .unwrap_or_default()
+        } else if form == "sendblue" {
+            credential
+                .account_hint
+                .as_deref()
+                .map(crate::view::format_phone_for_display)
+                .unwrap_or_default()
         } else {
             credential.account_hint.unwrap_or_default()
         };

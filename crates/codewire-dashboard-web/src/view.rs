@@ -684,9 +684,32 @@ pub(crate) struct SendbluePairingView {
     pub(crate) credential_name: String,
 }
 
+/// Format an E.164 phone number for human display.
+///
+/// NANP 11-digit `+1XXXXXXXXXX` numbers render as `+1 (XXX) XXX-XXXX` (for
+/// example `+1 (555) 123-4567`). Non-NANP numbers are returned as-is.
+pub(crate) fn format_phone_for_display(e164: &str) -> String {
+    let trimmed = e164.trim();
+    if let Some(rest) = trimmed.strip_prefix("+1")
+        && rest.len() == 10
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("+1 ({}) {}-{}", &rest[0..3], &rest[3..6], &rest[6..10]);
+    }
+    trimmed.to_owned()
+}
+
 impl SendbluePairingView {
     pub(crate) fn sms_href(&self) -> String {
         format!("sms:{}?&body={}", self.sendblue_number, self.code)
+    }
+
+    pub(crate) fn display_sendblue_number(&self) -> String {
+        format_phone_for_display(&self.sendblue_number)
+    }
+
+    pub(crate) fn display_phone_number(&self) -> String {
+        format_phone_for_display(&self.phone_number)
     }
 }
 

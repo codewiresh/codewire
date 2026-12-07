@@ -393,7 +393,13 @@ impl CredentialMutationOwner {
                 .bind(format!("{user_id}|{target_phone}"))
                 .fetch_one(&self.shared.pool)
                 .await
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|error| {
+                    tracing::warn!(
+                        %error,
+                        "Sendblue verified phone ownership lookup failed"
+                    );
+                    Error::Unavailable
+                })?;
                 if !verified {
                     return Err(Error::Denied);
                 }
@@ -509,7 +515,13 @@ impl CredentialMutationOwner {
                 .fetch_one(&self.shared.pool),
             )
             .await?
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| {
+                tracing::warn!(
+                    %error,
+                    "Sendblue pending pairing lookup failed"
+                );
+                Error::Unavailable
+            })?;
         if !has_pending {
             return Err(Error::Denied);
         }

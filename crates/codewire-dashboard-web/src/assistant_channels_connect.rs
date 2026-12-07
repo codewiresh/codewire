@@ -63,6 +63,10 @@ impl InboundChannelsView {
             messaging_verified_sender: String::new(),
         }
     }
+
+    pub(crate) fn display_messaging_verified_sender(&self) -> String {
+        crate::view::format_phone_for_display(&self.messaging_verified_sender)
+    }
 }
 
 fn from_proto(proto: EnvironmentInboundChannels) -> InboundChannelsView {
