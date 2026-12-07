@@ -36,23 +36,47 @@
     </section>
     <section class="cw-section cw-ts-how" aria-labelledby="tailscale-how-title">
       <div class="cw-section-header"><div><h2 id="tailscale-how-title" class="cw-section-title">How it works</h2></div></div>
-      <div class="cw-ts-how-grid">
-        <article class="cw-ts-how-card">
-          <span class="cw-ts-how-step">01</span>
-          <h3>Trust this organization's OIDC issuer</h3>
-          <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
-        </article>
-        <article class="cw-ts-how-card">
-          <span class="cw-ts-how-step">02</span>
-          <h3>Store only public federation metadata</h3>
-          <p>Add the federated client ID and ACL tag here. Codewire automatically registers the canonical audience and stores zero secrets.</p>
-        </article>
-        <article class="cw-ts-how-card">
-          <span class="cw-ts-how-step">03</span>
-          <h3>Join in userspace on Sandbox boot</h3>
-          <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
-        </article>
-      </div>
+      <ol class="cw-ts-how-list">
+        <li class="cw-ts-how-item">
+          <div class="cw-ts-how-rail" aria-hidden="true">
+            <span class="cw-ts-how-step">01</span>
+            <span class="cw-ts-how-connector"></span>
+          </div>
+          <div class="cw-ts-how-body">
+            <h3>Trust this organization's OIDC issuer</h3>
+            <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
+            <dl class="cw-ts-how-values">
+              <div>
+                <dt>Issuer URL</dt>
+                <dd><button class="cw-ts-copy-value" type="button" data-ts-copy="https://oidc.codewire.sh/org/00000000-0000-0000-0000-000000000001" title="Copy issuer URL"><span>https://oidc.codewire.sh/org/00000000-0000-0000-0000-000000000001</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd>
+              </div>
+              <div>
+                <dt>Subject pattern</dt>
+                <dd><button class="cw-ts-copy-value" type="button" data-ts-copy="org:00000000-0000-0000-0000-000000000001:sandbox:*" title="Copy subject pattern"><span>org:00000000-0000-0000-0000-000000000001:sandbox:*</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd>
+              </div>
+            </dl>
+          </div>
+        </li>
+        <li class="cw-ts-how-item">
+          <div class="cw-ts-how-rail" aria-hidden="true">
+            <span class="cw-ts-how-step">02</span>
+            <span class="cw-ts-how-connector"></span>
+          </div>
+          <div class="cw-ts-how-body">
+            <h3>Store only public federation metadata</h3>
+            <p>Add the federated client ID and ACL tag here. Codewire automatically registers the canonical audience and stores zero secrets.</p>
+          </div>
+        </li>
+        <li class="cw-ts-how-item">
+          <div class="cw-ts-how-rail" aria-hidden="true">
+            <span class="cw-ts-how-step">03</span>
+          </div>
+          <div class="cw-ts-how-body">
+            <h3>Join in userspace on Sandbox boot</h3>
+            <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
+          </div>
+        </li>
+      </ol>
     </section>
   </div></div></div></main>
 </body>

@@ -39,13 +39,108 @@
 .cw-ts-row-meta code { font-family: var(--font-mono); color: var(--fg-secondary); overflow-wrap: anywhere; }
 .cw-ts-row-actions { display: flex; flex: none; align-items: center; gap: var(--space-2); }
 
-/* How it works 3-card section below Connections. */
+/* How it works vertical stepped list below Connections. */
 .cw-ts-how { display: grid; gap: var(--space-3); min-width: 0; }
-.cw-ts-how-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); min-width: 0; }
-.cw-ts-how-card { display: grid; align-content: start; gap: var(--space-2); min-width: 0; padding: var(--space-4); border: var(--border-width) solid var(--border-subtle); border-radius: var(--radius-lg); background: var(--bg-secondary); }
-.cw-ts-how-step { color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); font-weight: var(--weight-semibold); }
-.cw-ts-how-card h3 { margin: 0; color: var(--fg-heading); font-size: var(--text-body); font-weight: var(--weight-semibold); }
-.cw-ts-how-card p { margin: 0; color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
+.cw-ts-how-list {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--bg-secondary);
+  overflow: hidden;
+}
+.cw-ts-how-item {
+  display: grid;
+  grid-template-columns: var(--tailscale-tile-size) minmax(0, 1fr);
+  column-gap: var(--space-3);
+  min-width: 0;
+  padding: 0 var(--space-4);
+}
+.cw-ts-how-rail {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  justify-items: center;
+  row-gap: var(--space-2);
+  padding-top: var(--space-4);
+}
+.cw-ts-how-item:last-child .cw-ts-how-rail {
+  padding-bottom: var(--space-4);
+}
+.cw-ts-how-step {
+  color: var(--fg-tertiary);
+  font-family: var(--font-mono);
+  font-size: var(--text-secondary);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-tight);
+}
+.cw-ts-how-connector {
+  width: var(--border-width);
+  height: calc(100% + var(--space-2));
+  background: var(--border-subtle);
+}
+.cw-ts-how-body {
+  display: grid;
+  align-content: start;
+  gap: var(--space-1-5);
+  min-width: 0;
+  padding: var(--space-4) 0 var(--space-5);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+}
+.cw-ts-how-item:last-child .cw-ts-how-body {
+  padding-bottom: var(--space-4);
+  border-bottom: 0;
+}
+.cw-ts-how-body h3 {
+  margin: 0;
+  color: var(--fg-heading);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.cw-ts-how-body p {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-small);
+  line-height: var(--leading-body);
+}
+.cw-ts-how-body code {
+  padding: var(--space-0-5) var(--space-1);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-small);
+  white-space: nowrap;
+}
+.cw-ts-how-values {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-1-5) var(--space-3);
+  min-width: 0;
+  margin: var(--space-1-5) 0 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-field);
+}
+.cw-ts-how-values > div { display: contents; }
+.cw-ts-how-values dt {
+  color: var(--fg-tertiary);
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.cw-ts-how-values dd {
+  margin: 0;
+  min-width: 0;
+  justify-self: start;
+  max-width: 100%;
+}
 
 /* Clickable value with small inline copy icon (used in How it works + Workspace card). */
 .cw-ts-copy-value {
@@ -144,7 +239,9 @@
 .cw-edit-ts-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 
 @media (max-width: 48rem) {
-  .cw-ts-how-grid { grid-template-columns: minmax(0, 1fr); }
   .cw-ts-provider-group { grid-template-columns: minmax(0, 1fr); }
   .cw-ts-row { flex-direction: column; align-items: flex-start; }
+  .cw-ts-how-values { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
+  .cw-ts-how-values > div { display: grid; gap: var(--space-0-5); min-width: 0; }
+  .cw-ts-how-values .cw-ts-copy-value { margin-left: calc(-1 * var(--space-1-5)); }
 }
