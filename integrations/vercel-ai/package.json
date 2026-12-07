@@ -1,0 +1,70 @@
+{
+  "name": "@codewire/ai-sdk-sandbox",
+  "version": "0.1.0",
+  "description": "Codewire network sandbox session adapter for Vercel AI SDK HarnessAgent and experimental sandbox tools",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "node scripts/lint.mjs",
+    "test": "node --test tests/security.test.ts tests/session.test.ts tests/harness-contract.test.ts",
+    "test:live": "CODEWIRE_LIVE_TESTS=1 node --test tests/live.test.ts"
+  },
+  "keywords": [
+    "codewire",
+    "vercel",
+    "ai-sdk",
+    "harness",
+    "sandbox",
+    "agent"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codewiresh/codewire.git",
+    "directory": "integrations/vercel-ai"
+  },
+  "homepage": "https://codewire.sh/docs",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@codewire/sdk": "^0.2.0"
+  },
+  "peerDependencies": {
+    "@ai-sdk/harness": ">=0.0.1",
+    "ai": ">=6.0.0 || >=7.0.0-alpha.0"
+  },
+  "peerDependenciesMeta": {
+    "@ai-sdk/harness": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "25.3.5",
+    "typescript": "5.9.3"
+  }
+}
