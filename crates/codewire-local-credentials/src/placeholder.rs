@@ -89,7 +89,7 @@ pub(crate) fn recorded_placeholder_key_entry(
 /// This root's key entry, giving the root its ID first if it has none. The
 /// caller holds the database, and the authority lock keeps every other
 /// process off this root, so a root only ever gets one ID.
-fn placeholder_key_entry(
+pub(crate) fn placeholder_key_entry(
     connection: &Connection,
 ) -> Result<ProtectedEntryId, LocalCredentialError> {
     placeholder_key_entry_for(&authority_id(connection)?)
@@ -351,7 +351,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
     /// The placeholder key, read from `entry` or created there on first use,
     /// then kept for this process. A failure keeps nothing, so the next call
     /// tries again.
-    fn load_placeholder_key(
+    pub(crate) fn load_placeholder_key(
         &self,
         entry: &ProtectedEntryId,
     ) -> Result<&PlaceholderKey, LocalCredentialError> {

@@ -22,6 +22,10 @@ use crate::{
     database_error, unix_seconds,
 };
 
+mod runtime;
+pub(crate) use runtime::LocalEpochBoundCredentials;
+pub use runtime::{BoundCredentialLeaseAdmission, BoundCredentialLeaseRefusal};
+
 /// Input for enrolling a new local host-bound credential (`header` or `basic`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewBoundCredential {

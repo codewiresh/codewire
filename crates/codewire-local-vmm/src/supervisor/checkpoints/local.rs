@@ -51,6 +51,7 @@ fn boot_bindings(
             }
             _ => None,
         },
+        bound_credential_hosts: boot.bound_credential_hosts.clone(),
     }
 }
 

@@ -1,9 +1,10 @@
 //! The local credential authority as the broker's lease provider: a local
 //! VM's operations, logins and refreshes, decided by the host's authority.
 
-use codewire_access::{EpochBoundSecret, FirstBindSecret};
+use codewire_access::{CredentialId, EpochBoundCredential, EpochBoundSecret, FirstBindSecret};
 
 use super::*;
+use crate::bound_credential::BoundCredentialLeaseError;
 use crate::bound_secret::{BoundSecretLeaseError, BoundSecretRow};
 
 #[async_trait]
@@ -100,6 +101,24 @@ where
             .await?
             .2
             .ok_or(BoundSecretLeaseError::Denied)
+    }
+
+    /// This local VM profile's generic host-bound credential grants (#5043),
+    /// both active and lifecycle-withheld, as the authority derived them when
+    /// this broker connected.
+    fn bound_credentials(&self) -> Result<&[EpochBoundCredential], BoundCredentialLeaseError> {
+        self.bound_credential_grants()
+            .ok_or(BoundCredentialLeaseError::Unavailable)
+    }
+
+    /// Admit one swap for `credential_id` on `host` against the live local
+    /// authority, then read the admitted protected-store generation directly.
+    async fn lease_bound_credential_value(
+        &self,
+        credential_id: &CredentialId,
+        host: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, BoundCredentialLeaseError> {
+        local_bound_credential_lease(self, credential_id, host).await
     }
 
     async fn lease_operation(
@@ -336,6 +355,35 @@ where
     Ok((binding, leased.value_version, leased.value))
 }
 
+/// One live lease of a generic host-bound credential through the local
+/// authority: rechecks profile selection, status, expiry, and host binding,
+/// then reads the admitted protected-store generation directly.
+async fn local_bound_credential_lease<S>(
+    client: &codewire_local_credentials::LocalCredentialBrokerLeaseClient<S>,
+    credential_id: &CredentialId,
+    host: &str,
+) -> Result<Zeroizing<Vec<u8>>, BoundCredentialLeaseError>
+where
+    S: codewire_protected_store::ProtectedStore + Clone + 'static,
+{
+    use codewire_local_credentials::BoundCredentialLeaseRefusal as Refusal;
+    client
+        .lease_bound_credential_value(credential_id, host)
+        .await
+        .map_err(|error| match error {
+            codewire_local_credentials::BrokerLeaseChannelError::Unavailable => {
+                BoundCredentialLeaseError::Unavailable
+            }
+            _ => BoundCredentialLeaseError::Denied,
+        })?
+        .map_err(|refusal| match refusal {
+            Refusal::NotBoundToHost => BoundCredentialLeaseError::NotBoundToHost,
+            Refusal::Revoked => BoundCredentialLeaseError::Revoked,
+            Refusal::Expired => BoundCredentialLeaseError::Expired,
+            Refusal::NotSelected => BoundCredentialLeaseError::NotSelected,
+        })
+}
+
 /// The authority stages the bundle (#5539); an unpublished one hands its
 /// started refresh back, so the runtime can still record its failure.
 async fn commit_local_refresh<S>(
@@ -454,6 +502,9 @@ fn map_local_lease_error(
         }
     }
 }
+
+#[cfg(test)]
+mod bound_credential_tests;
 
 #[cfg(test)]
 mod tests {

@@ -36,8 +36,8 @@ pub use binding::{
 };
 pub use bound_credential::{
     BoundCredentialBinding, BoundCredentialBindingError, BoundCredentialEnvVar,
-    BoundCredentialPlaceholder, BoundHostConflict, BoundHostTable, MAX_BOUND_ENV_VAR_LENGTH,
-    StoredBoundCredentialBinding,
+    BoundCredentialPlaceholder, BoundHostConflict, BoundHostTable, EpochBoundCredential,
+    MAX_BOUND_ENV_VAR_LENGTH, StoredBoundCredentialBinding,
 };
 pub use catalog::{
     ANTIGRAVITY_LOGIN_OPERATION, ANTIGRAVITY_LOGIN_ROUTE, CLAUDE_LOGIN_OPERATION,

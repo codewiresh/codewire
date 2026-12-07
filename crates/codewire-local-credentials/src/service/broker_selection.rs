@@ -53,6 +53,7 @@ pub(super) async fn selection_change<S: ProtectedStore + 'static>(
     if profile_advanced {
         let under_advanced_profile = LocalBrokerProcessConfig {
             managed_credential_clients: config.managed_credential_clients,
+            serves_bound_secrets: config.serves_bound_secrets,
             ..under_this_policy
         };
         if under_advanced_profile != *config || existing.platform != *asked.platform {

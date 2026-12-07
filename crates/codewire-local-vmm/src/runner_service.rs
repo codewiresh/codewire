@@ -79,10 +79,12 @@ const RUNNER_WATCH_BUFFER: usize = 8;
 //     ends the VMM (Linux only, #5529).
 // 19: StartVmRequest and CheckpointBootBindings carry image_disk_id and
 //     image_disk_build_id for shared read-only image disks (#4646, #6825).
+// 20: StartVmRequest, GetBootSecretsResponse, and CheckpointBootBindings carry
+//     bound_credential_hosts for local VM host-bound credential interception (#5043).
 /// The protocol a runner speaks, and the only one [`RunnerClient`] admits.
 /// A local credential authority reports it for the brokers it starts, which
 /// connect as that client (#5238).
-pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 19;
+pub const NATIVE_RUNNER_PROTOCOL_VERSION: u32 = 20;
 const RUNNER_PROTOCOL_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const RUNNER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 pub(crate) const RUNNER_SERVER_DRAIN_TIMEOUT: std::time::Duration =
@@ -2201,6 +2203,7 @@ mod tests {
                 crate::runner::BootRecords {
                     local: Some(Vec::new()),
                     platform: None,
+                    bound_credential_hosts: Vec::new(),
                 },
                 current_process_liveness(),
             )

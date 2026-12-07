@@ -6081,6 +6081,7 @@ async fn an_intercepting_boot_with_a_withheld_claude_sign_in_seeds_its_placehold
             platform: None,
             bound_secrets: None,
             platform_bound_secrets: None,
+            bound_credential_hosts: Vec::new(),
         };
         let seed = core
             .seed_placeholders(&egress, &environment, 2, clients)

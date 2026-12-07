@@ -17,7 +17,9 @@ use super::front_door::{FrontDoorProcess, RunningFrontDoor};
 mod bound;
 pub use bound::BootRecords;
 use bound::with_bound_hosts;
-pub(crate) use bound::{BoundSecretsRefusal, bound_hosts, records_from_proto, records_to_proto};
+pub(crate) use bound::{
+    BoundSecretsRefusal, bound_hosts_with_credentials, records_from_proto, records_to_proto,
+};
 
 /// Where an intercepting boot's front door stopped before its VM reported
 /// started (#3999, #4916). The names are closed: each is part of a runner
@@ -346,15 +348,27 @@ pub(crate) fn boot_placeholders(
 /// placeholder (#4001): without one, `clients` binds no GitHub host, and Git
 /// and `gh` keep their loopback route; a GitHub placeholder for a boot that
 /// binds no GitHub host is refused, so no guest sends it to GitHub itself.
-/// The hosts of each secret the boot `record`ed bound are bound too
-/// (#4003), only for a boot that intercepts.
+/// The hosts of each secret the boot `record`ed bound (#4003) and each
+/// selected generic host-bound credential (`bound_credential_hosts`, #5043)
+/// are bound too, only for a boot that intercepts.
+#[cfg(test)]
 pub(crate) fn boot_interception(
     intercept: bool,
     clients: codewire_access::ManagedCredentialClients,
     entries: Vec<crate::control::v1::SeedCredentialPlaceholder>,
     record: &[FirstBindSecret],
 ) -> Result<(InterceptSet, SeedPlaceholders), RunnerError> {
-    if !intercept && !record.is_empty() {
+    boot_interception_with_bound_credentials(intercept, clients, entries, record, &[])
+}
+
+pub(crate) fn boot_interception_with_bound_credentials(
+    intercept: bool,
+    clients: codewire_access::ManagedCredentialClients,
+    entries: Vec<crate::control::v1::SeedCredentialPlaceholder>,
+    record: &[FirstBindSecret],
+    bound_credential_hosts: &[String],
+) -> Result<(InterceptSet, SeedPlaceholders), RunnerError> {
+    if !intercept && (!record.is_empty() || !bound_credential_hosts.is_empty()) {
         return Err(RunnerError::InvalidRequest);
     }
     let placeholders = boot_placeholders(intercept, entries)?;
@@ -406,7 +420,10 @@ pub(crate) fn boot_interception(
     if openai && !binds_openai {
         return Err(RunnerError::InvalidRequest);
     }
-    Ok((with_bound_hosts(intercepts, record)?, placeholders))
+    Ok((
+        with_bound_hosts(intercepts, record, bound_credential_hosts)?,
+        placeholders,
+    ))
 }
 
 /// A restore across a change of the switch is refused: the restored

@@ -573,38 +573,70 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
             .platform
             .as_ref()
             .is_some_and(|binding| binding.selection.profile.is_some());
-        let (http_providers, has_grants, selected_slots, platform_delegated) =
-            run_blocking(move || {
-                let grants = authority.evaluate_selected_environment_grants(
-                    &environment_id,
-                    generation,
-                    expected_local_profile.as_ref(),
-                )?;
-                let local_profile = expected_local_profile.is_some();
-                // Provider profiles select exactly one authority. Application
-                // source placement is independent of that provider selection.
-                if platform_profile && local_profile {
-                    return Err(LocalCredentialError::StaleEnvironmentBinding);
+        let (
+            http_providers,
+            has_grants,
+            has_bound_credentials,
+            bound_reserved_keys,
+            selected_slots,
+            platform_delegated,
+        ) = run_blocking(move || {
+            let grants = authority.evaluate_selected_environment_grants(
+                &environment_id,
+                generation,
+                expected_local_profile.as_ref(),
+            )?;
+            let local_profile = expected_local_profile.is_some();
+            // Provider profiles select exactly one authority. Application
+            // source placement is independent of that provider selection.
+            if platform_profile && local_profile {
+                return Err(LocalCredentialError::StaleEnvironmentBinding);
+            }
+            if has_platform && !local_profile {
+                return Ok((
+                    BTreeSet::new(),
+                    false,
+                    false,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    true,
+                ));
+            }
+            let bound_grants = authority.evaluate_selected_bound_credential_grants(
+                &environment_id,
+                generation,
+                expected_local_profile.as_ref(),
+            )?;
+            let has_bound_credentials =
+                !bound_grants.grants.is_empty() || !bound_grants.withheld_bindings.is_empty();
+            let bound_reserved_keys: BTreeSet<String> = bound_grants
+                .grants
+                .iter()
+                .filter_map(|grant| grant.binding.env_var().map(|var| var.as_str().to_owned()))
+                .collect();
+            let has_grants = !grants.is_empty() || has_bound_credentials;
+            let mut providers = BTreeSet::new();
+            let mut selected_slots = BTreeSet::new();
+            for grant in grants {
+                selected_slots.insert(grant.capability_slot.to_string());
+                let credential = authority.get_credential(&grant.credential_id)?;
+                if let Some(provider) = codewire_access::HttpProvider::for_credential(
+                    &grant.capability_slot,
+                    &credential.metadata,
+                ) {
+                    providers.insert(provider);
                 }
-                if has_platform && !local_profile {
-                    return Ok((BTreeSet::new(), false, BTreeSet::new(), true));
-                }
-                let has_grants = !grants.is_empty();
-                let mut providers = BTreeSet::new();
-                let mut selected_slots = BTreeSet::new();
-                for grant in grants {
-                    selected_slots.insert(grant.capability_slot.to_string());
-                    let credential = authority.get_credential(&grant.credential_id)?;
-                    if let Some(provider) = codewire_access::HttpProvider::for_credential(
-                        &grant.capability_slot,
-                        &credential.metadata,
-                    ) {
-                        providers.insert(provider);
-                    }
-                }
-                Ok((providers, has_grants, selected_slots, false))
-            })
-            .await?;
+            }
+            Ok((
+                providers,
+                has_grants,
+                has_bound_credentials,
+                bound_reserved_keys,
+                selected_slots,
+                false,
+            ))
+        })
+        .await?;
         let clients =
             broker_selection::reserving_clients(&self.authority, &request, &selected_slots).await?;
         let mut reserved_keys: BTreeSet<String> = clients
@@ -612,6 +644,7 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        reserved_keys.extend(bound_reserved_keys);
         if selected_slots.contains("github") {
             reserved_keys.extend(
                 codewire_access::HttpProvider::GitHubOAuth
@@ -673,7 +706,8 @@ impl<S: ProtectedStore + 'static> BrokerProcessManager<S> {
             platform_delegated,
             network_policy_allows_github: request.network_policy_allows_github,
             network_policy_allowed_hosts: request.network_policy_allowed_hosts,
-            serves_bound_secrets: broker_child::serves_bound_secrets(request.projection.as_ref()),
+            serves_bound_secrets: broker_child::serves_bound_secrets(request.projection.as_ref())
+                || has_bound_credentials,
             managed_credential_clients,
         };
         config.validate().map_err(broker_child::invalid_config)?;
@@ -1829,6 +1863,17 @@ impl<S: ProtectedStore + 'static> LocalCredentialAuthorityService for AuthorityR
         })
         .await
         .map(Response::new)
+    }
+
+    async fn evaluate_environment_bound_credentials(
+        &self,
+        request: Request<v1::EvaluateEnvironmentBoundCredentialsRequest>,
+    ) -> Result<Response<v1::EvaluateEnvironmentBoundCredentialsResponse>, Status> {
+        bound_credential::evaluate_environment_bound_credentials(
+            &self.authority,
+            request.into_inner(),
+        )
+        .await
     }
 
     async fn get_environment_credential_placeholders(

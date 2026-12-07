@@ -39,6 +39,7 @@ mod tests {
             }],
             bound_secrets: None,
             platform_bound_secrets: None,
+            bound_credential_hosts: Vec::new(),
         };
         let debug = format!("{response:?}");
         assert!(debug.contains("[REDACTED]"), "{debug}");

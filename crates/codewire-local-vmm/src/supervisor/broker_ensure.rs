@@ -46,7 +46,7 @@ pub(super) async fn ensure_credential_broker(
         request.environment_generation,
     )
     .await?;
-    bind_boot_record(&mut request, records.local);
+    bind_boot_record(&mut request, records.local, &records.bound_credential_hosts);
     // The platform's sealed record goes back to it in the delegation's Open.
     if let Some(platform) = request.platform.as_mut() {
         platform.boot_record = records.platform;
@@ -112,15 +112,16 @@ pub(super) async fn ensure_credential_broker(
         .map_err(credential_control_error)
 }
 
-/// The boot's record of its bound secrets (#4003), from its runner: what
-/// its projection and its broker's leases are checked against, and each of
-/// its hosts the policy allows by rule, where a request that carries none of
-/// the environment's values is forwarded untouched. A local VM follows its
-/// network policy there, as for every intercepted host; it is never refused
-/// for carrying none.
+/// The boot's record of its bound secrets (#4003) and bound credential hosts
+/// (#5043), from its runner: what its projection and its broker's leases are
+/// checked against, and each of its hosts the policy allows by rule, where a
+/// request that carries none of the environment's values is forwarded
+/// untouched. A local VM follows its network policy there, as for every
+/// intercepted host; it is never refused for carrying none.
 fn bind_boot_record(
     request: &mut CredentialBrokerEnsureRequest,
     record: Option<Vec<codewire_access::FirstBindSecret>>,
+    bound_credential_hosts: &[String],
 ) {
     let allows = |host: &str| {
         request
@@ -136,6 +137,7 @@ fn bind_boot_record(
         .iter()
         .flatten()
         .flat_map(|secret| secret.hosts.iter())
+        .chain(bound_credential_hosts.iter())
         .filter(|host| allows(host))
         .cloned()
         .collect();
@@ -266,7 +268,11 @@ mod tests {
             .credential_broker_request_for_environment(&environment, 1)
             .unwrap();
         assert!(request.network_policy_allowed_hosts.is_empty());
-        bind_boot_record(&mut request, Some(record.clone()));
+        bind_boot_record(
+            &mut request,
+            Some(record.clone()),
+            &["api.fancy.com".to_owned(), "api.blocked.com".to_owned()],
+        );
         assert_eq!(
             request.network_policy_allowed_hosts,
             std::collections::BTreeSet::from(["api.fancy.com".to_owned()])
@@ -274,10 +280,23 @@ mod tests {
         let projection = request.projection.as_ref().expect("a local projection");
         assert_eq!(projection.bound_secrets.as_ref(), Some(&record));
 
+        let mut cred_only = core
+            .credential_broker_request_for_environment(&environment, 1)
+            .unwrap();
+        bind_boot_record(
+            &mut cred_only,
+            None,
+            &["api.fancy.com".to_owned(), "api.blocked.com".to_owned()],
+        );
+        assert_eq!(
+            cred_only.network_policy_allowed_hosts,
+            std::collections::BTreeSet::from(["api.fancy.com".to_owned()])
+        );
+
         let mut unrecorded = core
             .credential_broker_request_for_environment(&environment, 1)
             .unwrap();
-        bind_boot_record(&mut unrecorded, None);
+        bind_boot_record(&mut unrecorded, None, &[]);
         assert!(unrecorded.network_policy_allowed_hosts.is_empty());
         assert_eq!(
             unrecorded

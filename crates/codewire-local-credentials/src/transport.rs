@@ -22,7 +22,7 @@ use crate::{LocalCredentialError, ensure_private_root, validate_private_parent};
 // provider-catalog changes that leave the wire layout intact, with its
 // AUTHORITY_PROTOCOL_CHANGES row. An older authority in the range keeps
 // serving until a boot command finds no local VM running and replaces it.
-pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 41;
+pub(crate) const AUTHORITY_PROTOCOL_VERSION: u32 = 42;
 /// The oldest authority protocol this cw works with (v0.3.388's). A running
 /// authority in [minimum, current] keeps serving after a cw update.
 pub(crate) const MINIMUM_AUTHORITY_PROTOCOL_VERSION: u32 = 15;
@@ -135,6 +135,10 @@ const AUTHORITY_PROTOCOL_CHANGES: &[(u32, &str)] = &[
         41,
         "host-bound generic bearer and HTTP Basic credentials (store schema 10): AddBoundCredential, bound_binding on Credential, and bound/<id> entries in access profiles (#5043)",
     ),
+    (
+        42,
+        "local VM host-bound credential runtime interception: EvaluateEnvironmentBoundCredentials on the authority and GetBoundCredentialGrants / LeaseBoundCredential on the broker lease channel (#5043)",
+    ),
 ];
 const _: () = assert!(MINIMUM_AUTHORITY_PROTOCOL_VERSION <= AUTHORITY_PROTOCOL_VERSION);
 
@@ -222,10 +226,16 @@ pub enum AuthorityFeature {
     /// entries in local access profiles. An older authority lacks this RPC
     /// and rejects `bound/<id>` profile slots.
     BoundCredentials,
+    /// Local VM runtime wiring for generic host-bound credentials (#5043):
+    /// `EvaluateEnvironmentBoundCredentials` on the authority plus
+    /// `GetBoundCredentialGrants` and `LeaseBoundCredential` on the broker
+    /// lease channel. An older authority cannot intercept bound credential
+    /// hosts for local VMs.
+    BoundCredentialInterception,
 }
 
 impl AuthorityFeature {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::PlatformGithub,
         Self::ClaudeSignIn,
         Self::DefaultProfile,
@@ -246,6 +256,7 @@ impl AuthorityFeature {
         Self::PlatformBootBoundSecrets,
         Self::SecretProjectEnvironments,
         Self::BoundCredentials,
+        Self::BoundCredentialInterception,
     ];
 
     /// The protocol that introduced it.
@@ -271,6 +282,7 @@ impl AuthorityFeature {
             Self::PlatformBootBoundSecrets => 39,
             Self::SecretProjectEnvironments => 40,
             Self::BoundCredentials => 41,
+            Self::BoundCredentialInterception => 42,
         }
     }
 

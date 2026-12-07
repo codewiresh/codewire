@@ -221,6 +221,7 @@ impl Supervisor {
             platform_bound_secrets: crate::runner::BootRecords::platform_from_proto(
                 boot.platform_bound_secrets.clone(),
             ),
+            bound_credential_hosts: boot.bound_credential_hosts.clone(),
             image_disk: match (opt(&boot.image_disk_id), opt(&boot.image_disk_build_id)) {
                 (Some(image_disk_id), Some(build_id)) => {
                     Some(crate::workspace_generation::WorkspaceImageDisk {

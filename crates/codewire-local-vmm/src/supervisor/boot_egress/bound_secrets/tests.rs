@@ -222,3 +222,41 @@ fn a_platform_boot_that_records_a_local_bound_secret_is_refused_by_name() {
     assert_eq!(admit_mixed(&local, false), Ok(()));
     assert_eq!(admit_mixed(&[], true), Ok(()));
 }
+
+#[test]
+fn generic_bound_credential_hosts_require_interception_and_reject_conflicts() {
+    let hosts = vec!["forge.vendor.com".to_owned()];
+    assert_eq!(
+        admit_with_bound_credentials(&[], &hosts, &intercepted(), &anthropic()),
+        Ok(())
+    );
+
+    let not_intercepted = interception(
+        v1::InterceptionState::NotIntercepted,
+        v1::InterceptionReason::CredentialServiceOutdated,
+    );
+    let refused =
+        admit_with_bound_credentials(&[], &hosts, &not_intercepted, &InterceptSet::default())
+            .unwrap_err();
+    assert_eq!(refused.code(), "bound_credential_not_interceptable");
+    assert_eq!(
+        refused.create_code(),
+        "create_bound_credential_not_interceptable"
+    );
+
+    let overlapping = [secret("FORGE_SECRET", &["forge.vendor.com"])];
+    let conflict = admit_with_bound_credentials(
+        &overlapping,
+        &hosts,
+        &intercepted(),
+        &InterceptSet::default(),
+    )
+    .unwrap_err();
+    assert_eq!(conflict.code(), "bound_host_conflict");
+
+    let provider = vec!["api.anthropic.com".to_owned()];
+    let reserved =
+        admit_with_bound_credentials(&[], &provider, &intercepted(), &InterceptSet::default())
+            .unwrap_err();
+    assert_eq!(reserved.code(), "bound_host_reserved");
+}

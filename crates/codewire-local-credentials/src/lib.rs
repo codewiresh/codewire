@@ -51,7 +51,9 @@ mod transport;
 mod workload_secret;
 
 use authority_lock::AuthorityLock;
-pub use bound_credential::NewBoundCredential;
+pub use bound_credential::{
+    BoundCredentialLeaseAdmission, BoundCredentialLeaseRefusal, NewBoundCredential,
+};
 use bound_credential::{
     has_bound_binding_column, parse_stored_bound_binding, upgrade_bound_credentials_schema,
 };
@@ -3157,7 +3159,7 @@ fn load_all_internal_credentials(
         .collect()
 }
 
-fn load_ready_credential_metadata(
+pub(crate) fn load_ready_credential_metadata(
     connection: &Connection,
 ) -> Result<BTreeMap<CredentialId, CredentialMetadata>, LocalCredentialError> {
     load_all_internal_credentials(connection)?

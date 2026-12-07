@@ -4626,6 +4626,8 @@ impl Supervisor {
                             crate::runner::BootRecords::platform_to_proto(
                                 record.platform_bound_secrets.clone(),
                             );
+                        start_request.bound_credential_hosts =
+                            record.bound_credential_hosts.clone();
                         start_request.checkpoint = Some(record.to_checkpoint_boot());
                     }
                     Err(reason) => {

@@ -76,6 +76,10 @@ pub(in crate::supervisor) struct BootBindings {
     /// (#4646). Absent for combined-root boots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::supervisor) image_disk: Option<crate::workspace_generation::WorkspaceImageDisk>,
+    /// Canonical hosts of the captured boot's generic host-bound credentials
+    /// (#5043), which a restore keeps bound on the front door.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(in crate::supervisor) bound_credential_hosts: Vec<String>,
 }
 
 impl BootBindings {
@@ -460,6 +464,7 @@ pub(super) fn attach_boot(
     request.platform_bound_secrets = crate::runner::BootRecords::platform_to_proto(
         checkpoint.boot.platform_bound_secrets.clone(),
     );
+    request.bound_credential_hosts = checkpoint.boot.bound_credential_hosts.clone();
     request.checkpoint = Some(v1::CheckpointBoot {
         checkpoint_id: checkpoint_id.to_string(),
         source_environment_id: manifest.source.environment_id.to_string(),
@@ -504,6 +509,7 @@ pub(super) fn attach_boot(
                 .as_ref()
                 .map(|disk| disk.build_id.clone())
                 .unwrap_or_default(),
+            bound_credential_hosts: checkpoint.boot.bound_credential_hosts.clone(),
         }),
         source_generation: checkpoint.source_generation,
         state_identity: placed_state_identity(supervisor, &request.environment_id),
@@ -740,6 +746,7 @@ mod boot_binding_tests {
             bound_secrets: Some(Vec::new()),
             platform_bound_secrets: Some(record),
             image_disk: None,
+            bound_credential_hosts: Vec::new(),
         };
         let json = serde_json::to_string(&bindings).unwrap();
         assert_eq!(

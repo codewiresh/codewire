@@ -63,7 +63,8 @@ pub(crate) const WORKSPACE_EGRESS_CA_PATH: &str = "/run/codewire-host/egress-ca.
 /// The published bundle, in the control directory.
 pub(super) const CONTAINER_TRUST_BUNDLE_PATH: &str = "/run/codewire/container/ca-certificates.crt";
 /// The same bundle as the workspace sees it.
-pub(crate) const WORKSPACE_TRUST_BUNDLE_PATH: &str = "/run/codewire-host/ca-certificates.crt";
+pub(crate) const WORKSPACE_TRUST_BUNDLE_PATH: &str =
+    codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH;
 /// The hashed directory holding the CA alone, in the control directory. The
 /// workspace sees it as `/run/codewire-host/egress-ca.d`.
 pub(super) const CONTAINER_EGRESS_CA_DIR: &str = "/run/codewire/container/egress-ca.d";

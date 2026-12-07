@@ -1952,6 +1952,7 @@ async fn publish_checkpoint_with_catalog(
             bound_secrets: None,
             platform_bound_secrets: None,
             image_disk: None,
+            bound_credential_hosts: Vec::new(),
         },
         timings: crate::supervisor::checkpoints::Timings::default(),
     });
@@ -2271,6 +2272,7 @@ fn a_checkpoint_manifest_must_name_its_own_kind_and_memory() {
             bound_secrets: None,
             platform_bound_secrets: None,
             image_disk: None,
+            bound_credential_hosts: Vec::new(),
         },
         timings: crate::supervisor::checkpoints::Timings::default(),
     };

@@ -12,7 +12,7 @@ use codewire_egress_policy::intercept::InterceptSet;
 use codewire_local_credentials::AuthorityFeature;
 
 use crate::control::v1;
-use crate::runner::{BoundSecretsRefusal, bound_hosts};
+use crate::runner::{BoundSecretsRefusal, bound_hosts_with_credentials};
 
 use super::{Supervisor, SupervisorError};
 
@@ -126,6 +126,62 @@ impl Supervisor {
         .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
         .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)
     }
+
+    /// Canonical hosts of every generic host-bound credential (active or
+    /// lifecycle-withheld) selected by `broker`'s local profile (#5043).
+    /// Fails closed when the running authority predates bound credential
+    /// interception and the selected profile contains `bound/<id>` entries.
+    pub(super) async fn record_bound_credential_hosts(
+        &self,
+        broker: &super::super::CredentialBrokerEnsureRequest,
+    ) -> Result<Vec<String>, SupervisorError> {
+        let Some(local_profile) = &broker.local_profile else {
+            return Ok(Vec::new());
+        };
+        let mut client = self.access_control_client().await?;
+        let mut binding = local_profile.clone();
+        if let Ok(current) = tokio::time::timeout(
+            RECORD_CALL_BOUND,
+            client.get_environment_access_binding(&binding.environment_id),
+        )
+        .await
+        .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
+            && current.binding.environment_id == binding.environment_id
+            && current.binding.profile_id == binding.profile_id
+            && current.binding.profile_revision >= binding.profile_revision
+        {
+            binding = current.binding;
+        }
+        if AuthorityFeature::BoundCredentialInterception.served_by(client.info().protocol_version) {
+            return tokio::time::timeout(
+                RECORD_CALL_BOUND,
+                client.boot_bound_credential_hosts(
+                    &broker.environment_id,
+                    broker.environment_generation,
+                    &binding,
+                ),
+            )
+            .await
+            .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
+            .map_err(|_| SupervisorError::CredentialAuthorityUnavailable);
+        }
+        let revision = tokio::time::timeout(
+            RECORD_CALL_BOUND,
+            client.get_profile_revision(&binding.profile_id, binding.profile_revision),
+        )
+        .await
+        .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?
+        .map_err(|_| SupervisorError::CredentialAuthorityUnavailable)?;
+        if !revision.profile.bound_entries.is_empty() {
+            return Err(SupervisorError::BoundSecrets(
+                BoundSecretsRefusal::BoundCredentialNotInterceptable {
+                    host: "bound credentials".to_owned(),
+                    reason: "the running local credential service predates host-bound credential interception",
+                },
+            ));
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// Refuse a platform boot that records a local source's bound secret: its
@@ -147,21 +203,45 @@ pub(super) fn admit_mixed(
 /// Refuse a boot whose `record` can't be served: one that doesn't
 /// intercept, by the first key it would bind, or one whose hosts' union with
 /// `credentials`, the names its selected credentials bind, doesn't hold.
+#[cfg(test)]
 pub(super) fn admit(
     record: &[FirstBindSecret],
     interception: &v1::Interception,
     credentials: &InterceptSet,
 ) -> Result<(), BoundSecretsRefusal> {
-    let Some(first) = record.first() else {
-        return Ok(());
-    };
-    if interception.state != v1::InterceptionState::Intercepted as i32 {
+    admit_with_bound_credentials(record, &[], interception, credentials)
+}
+
+/// Refuse a boot whose bound secrets (`record`) or generic host-bound
+/// credentials (`bound_credential_hosts`, #5043) can't be served: one that
+/// doesn't intercept, or whose hosts' union with `credentials` conflicts or
+/// exceeds `MAX_BOUND_HOSTS_PER_ENVIRONMENT`.
+pub(super) fn admit_with_bound_credentials(
+    record: &[FirstBindSecret],
+    bound_credential_hosts: &[String],
+    interception: &v1::Interception,
+    credentials: &InterceptSet,
+) -> Result<(), BoundSecretsRefusal> {
+    if let Some(first) = record.first()
+        && interception.state != v1::InterceptionState::Intercepted as i32
+    {
         return Err(BoundSecretsRefusal::NotInterceptable {
             key: first.key.clone(),
             reason: why_not(interception),
         });
     }
-    bound_hosts(record, credentials).map(drop)
+    if let Some(first_host) = bound_credential_hosts.first()
+        && interception.state != v1::InterceptionState::Intercepted as i32
+    {
+        return Err(BoundSecretsRefusal::BoundCredentialNotInterceptable {
+            host: first_host.clone(),
+            reason: why_not(interception),
+        });
+    }
+    if record.is_empty() && bound_credential_hosts.is_empty() {
+        return Ok(());
+    }
+    bound_hosts_with_credentials(record, bound_credential_hosts, credentials).map(drop)
 }
 
 /// The names a boot's selected credentials bind, which its bound secrets'

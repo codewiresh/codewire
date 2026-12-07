@@ -126,6 +126,24 @@ impl Drop for v1::BoundSecretLeaseResponse {
     }
 }
 
+impl std::fmt::Debug for v1::BoundCredentialGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BoundCredentialGrant")
+            .field("credential_id", &self.credential_id)
+            .field("binding", &self.binding)
+            .field("placeholder", &"[REDACTED]")
+            .field("projected", &self.projected)
+            .finish()
+    }
+}
+
+impl Drop for v1::BoundCredentialGrant {
+    fn drop(&mut self) {
+        self.placeholder.zeroize();
+    }
+}
+
 impl std::fmt::Debug for v1::RevocationCredentialLeaseResponse {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

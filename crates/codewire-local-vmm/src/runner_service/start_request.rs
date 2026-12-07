@@ -22,12 +22,14 @@ pub(super) fn boot_interception(
         platform: crate::runner::BootRecords::platform_from_proto(
             request.platform_bound_secrets.take(),
         ),
+        bound_credential_hosts: std::mem::take(&mut request.bound_credential_hosts),
     };
-    let (intercepts, placeholders) = crate::runner::boot_interception(
+    let (intercepts, placeholders) = crate::runner::boot_interception_with_bound_credentials(
         request.intercept,
         clients,
         std::mem::take(&mut request.credential_placeholders),
         &records.union(),
+        &records.bound_credential_hosts,
     )
     .map_err(|_| Status::invalid_argument("invalid credential placeholders"))?;
     Ok((intercepts, placeholders, records))

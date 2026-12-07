@@ -50,6 +50,7 @@ const SKIP_DEBUG: &[&str] = &[
     ".codewire.local.credentials.v1.RepositoryCredentialLeaseResponse",
     ".codewire.local.credentials.v1.RevocationCredentialLeaseResponse",
     ".codewire.local.credentials.v1.BoundSecretLeaseResponse",
+    ".codewire.local.credentials.v1.BoundCredentialGrant",
 ];
 
 /// Reports a missing `protoc` in one line; any other failure keeps its detail.

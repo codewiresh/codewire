@@ -370,7 +370,8 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     #[cfg(feature = "local-broker-synthetic-smoke")]
     let unresolved = BTreeSet::<&'static str>::new();
     #[cfg(feature = "local-broker-synthetic-smoke")]
-    let upstream = (!http_providers.is_empty()).then_some(SyntheticOpenAiSmokeTransport);
+    let upstream = (!http_providers.is_empty() || args.serves_bound_secrets)
+        .then_some(SyntheticOpenAiSmokeTransport);
     // As in a release, a broker serving GitHub can rotate an App login; the
     // featured build answers that refresh in process.
     #[cfg(feature = "local-broker-synthetic-smoke")]
@@ -445,28 +446,6 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     if !args.platform_delegated {
         capabilities.push(codewire_daemon_proto::CREDENTIAL_BRIDGE_CAPABILITY_REQUEST_BODY_STREAM);
     }
-    // Opening the bridge sends the guest its Open, which activates the
-    // guest's epoch. A local broker opens it now. A platform relay opens it
-    // only once its delegation is admitted (#5957): a relay the platform
-    // refuses then leaves the guest no lost epoch, and the guest's startup
-    // launch waits for the successor relay instead of ending the boot.
-    let open_bridge = open_guest_bridge(
-        daemon,
-        environment_uuid,
-        args.environment_generation,
-        capabilities,
-        managed_credential_clients,
-    );
-    let (bridge, open_bridge) = if args.platform_delegated {
-        (None, Some(open_bridge))
-    } else {
-        let bridge = open_bridge.await?;
-        stage.set("bridge.admit");
-        let bridge = admit_credential_bridge(bridge, environment_uuid, args.environment_generation)
-            .await
-            .context("authenticate guest credential bridge")?;
-        (Some(bridge), None)
-    };
     // The environment's front door (#3999), when the boot binds interception.
     // It pairs before confinement, as the daemon connection does. A relay to
     // the platform broker (#4909) writes the session's Open only once the
@@ -502,12 +481,25 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     drop(boot_secrets);
     // The broker needs only the guest's bridge from this point onward. Do not
     // retain a general runner or daemon client inside the credential-bearing
-    // runtime domain: the daemon client went into `open_bridge`, and a relay
-    // carries it through confinement only for that one call, which consumes
-    // it. The bridge stream is then all that is left on its connection.
+    // runtime domain: `daemon` is consumed by `open_guest_bridge` below (or
+    // moved into `open_bridge` for a platform relay). The bridge stream is
+    // then all that is left on its connection.
     drop(runner);
     stage.set("relay.confine");
     if args.platform_delegated {
+        // Opening the bridge sends the guest its Open, which activates the
+        // guest's epoch. A platform relay opens it only once its delegation is
+        // admitted (#5957): a relay the platform refuses then leaves the guest
+        // no lost epoch, and the guest's startup launch waits for the
+        // successor relay instead of ending the boot.
+        let open_bridge = open_guest_bridge(
+            daemon,
+            environment_uuid,
+            args.environment_generation,
+            capabilities,
+            managed_credential_clients,
+            Vec::new(),
+        );
         return run_platform_relay(
             stage,
             authority_stream,
@@ -516,11 +508,10 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
             args.environment_generation,
             args.network_policy_allows_github,
             delegated_front_door,
-            open_bridge,
+            Some(open_bridge),
         )
         .await;
     }
-    let bridge = bridge.context("the guest's credential bridge is open")?;
     stage.set("broker.confine");
     // Landlock first: it admits reads of a file store's directory only, and
     // Secret Service is connected once afterwards over the session bus.
@@ -557,6 +548,29 @@ async fn run_broker(args: LocalCredentialBrokerArgs, stage: &BrokerStage) -> any
     .context("connect broker lease authority")?;
     #[cfg(target_os = "linux")]
     apply_broker_seccomp_confinement().context("seal credential broker runtime")?;
+    // Open the guest's credential bridge after loading this epoch's generic
+    // host-bound credential grants so `CredentialBridgeOpen.bound_credentials`
+    // projects active `header` env vars and `basic` Git helpers (#5043). Never
+    // project bound credentials when this broker has no paired front door.
+    let bridge_bound_credentials = if front_door.is_some() {
+        leases.bridge_bound_credentials()
+    } else {
+        Vec::new()
+    };
+    stage.set("bridge.open");
+    let bridge = open_guest_bridge(
+        daemon,
+        environment_uuid,
+        args.environment_generation,
+        capabilities,
+        managed_credential_clients,
+        bridge_bound_credentials,
+    )
+    .await?;
+    stage.set("bridge.admit");
+    let bridge = admit_credential_bridge(bridge, environment_uuid, args.environment_generation)
+        .await
+        .context("authenticate guest credential bridge")?;
     stage.set("lease.ready");
     leases
         .report_ready(
@@ -709,13 +723,17 @@ async fn open_guest_bridge(
     environment_generation: u64,
     capabilities: Vec<&'static str>,
     managed_credential_clients: Option<codewire_access::ManagedCredentialClients>,
+    bound_credentials: Vec<
+        codewire_daemon_proto::codewire::bridge::v1::CredentialBridgeBoundCredential,
+    >,
 ) -> anyhow::Result<codewire_daemon::client::CredentialBridgeConnection> {
     daemon
-        .open_credential_bridge_with_clients(
+        .open_credential_bridge_with_projection(
             environment_id,
             environment_generation,
             &capabilities,
             managed_credential_clients,
+            bound_credentials,
         )
         .await
         .context("open guest credential bridge")

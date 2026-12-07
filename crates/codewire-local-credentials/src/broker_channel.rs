@@ -41,6 +41,7 @@ use crate::{
 };
 
 mod audit;
+mod bound_credential;
 mod bound_secret;
 mod delegation;
 mod login;
@@ -149,6 +150,7 @@ pub enum BrokerLeaseChannelError {
 pub struct LocalCredentialBrokerLeaseClient<S> {
     inner: LocalCredentialBrokerLeaseServiceClient<Channel>,
     bound_secrets: Arc<bound_secret::Grants>,
+    bound_credentials: Arc<bound_credential::Grants>,
     protected_store: S,
     protected_store_operations: Arc<Semaphore>,
     channel_binding: Uuid,
@@ -161,6 +163,7 @@ impl<S: Clone> Clone for LocalCredentialBrokerLeaseClient<S> {
         Self {
             inner: self.inner.clone(),
             bound_secrets: Arc::clone(&self.bound_secrets),
+            bound_credentials: Arc::clone(&self.bound_credentials),
             protected_store: self.protected_store.clone(),
             protected_store_operations: Arc::clone(&self.protected_store_operations),
             channel_binding: self.channel_binding,
@@ -257,6 +260,7 @@ where
                 .max_decoding_message_size(MAX_BROKER_LEASE_RPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_BROKER_LEASE_RPC_MESSAGE_BYTES),
             bound_secrets: Arc::default(),
+            bound_credentials: Arc::default(),
             protected_store,
             protected_store_operations: Arc::new(Semaphore::new(
                 MAX_BROKER_PROTECTED_STORE_OPERATIONS,
@@ -266,6 +270,7 @@ where
             environment_generation,
         };
         client.load_bound_secret_grants().await?;
+        client.load_bound_credential_grants().await?;
         Ok(client)
     }
 
@@ -1398,6 +1403,26 @@ where
     ) -> Result<Response<v1::BoundSecretLeaseResponse>, Status> {
         self.require_local_mode()?;
         self.lease_recorded_secret(request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn get_bound_credential_grants(
+        &self,
+        _request: Request<v1::BoundCredentialGrantsRequest>,
+    ) -> Result<Response<v1::BoundCredentialGrants>, Status> {
+        if self.require_local_mode().is_err() {
+            return Ok(Response::new(v1::BoundCredentialGrants::default()));
+        }
+        self.bound_credential_grants().await.map(Response::new)
+    }
+
+    async fn lease_bound_credential(
+        &self,
+        request: Request<v1::BoundCredentialLeaseRequest>,
+    ) -> Result<Response<v1::BoundCredentialLeaseResponse>, Status> {
+        self.require_local_mode()?;
+        self.lease_bound_credential_admission(request.into_inner())
             .await
             .map(Response::new)
     }

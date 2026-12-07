@@ -126,6 +126,7 @@ impl RunnerRpc {
                         .as_ref()
                         .map(|disk| disk.build_id().to_owned())
                         .unwrap_or_default(),
+                    bound_credential_hosts: boot.bound_secrets.bound_credential_hosts.clone(),
                 }),
                 resume_failed: capture.resume_failed,
             };
@@ -224,6 +225,7 @@ pub(super) fn parse_checkpoint_boot(
             platform: crate::runner::BootRecords::platform_from_proto(
                 bindings.platform_bound_secrets.clone(),
             ),
+            bound_credential_hosts: bindings.bound_credential_hosts.clone(),
         },
         state_identity: boot.state_identity.as_ref().map(|identity| {
             crate::checkpoint_pin::StateIdentity {

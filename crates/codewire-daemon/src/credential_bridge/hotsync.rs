@@ -231,9 +231,22 @@ pub(super) fn apply_epoch_projection(
                 _ => {}
             }
         }
+        let default_trust_bundle = match config
+            .credential_bridge
+            .as_ref()
+            .map(|bridge| bridge.transport)
+        {
+            Some(crate::CredentialBridgeTransport::Local) => {
+                codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH
+            }
+            Some(crate::CredentialBridgeTransport::Hosted) | None => {
+                codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH
+            }
+        };
         let trust_bundle = interception
-            .github_trust_bundle()
-            .unwrap_or(codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH);
+            .bound_trust_bundle()
+            .or_else(|| interception.github_trust_bundle())
+            .unwrap_or(default_trust_bundle);
         interception.with_bound_credentials(bound_env, bound_git, trust_bundle)
     });
     if launch.managed_credential_clients != config.managed_credential_clients
@@ -1206,5 +1219,112 @@ mod tests {
 
         shutdown.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn local_vm_projects_bound_header_env_and_basic_git_helper_with_local_trust_bundle() {
+        let key = codewire_access::PlaceholderKey::from_slice(&[0x55; 32]).unwrap();
+        let env_id = codewire_access::EnvironmentId::parse("env-local-bound").unwrap();
+        let header_id = codewire_access::CredentialId::parse("cred-header").unwrap();
+        let basic_id = codewire_access::CredentialId::parse("cred-basic").unwrap();
+        let prefix = codewire_access::PlaceholderPrefix::parse("vt_").unwrap();
+        let header_ph =
+            BoundCredentialPlaceholder::derive(&key, &env_id, &header_id, Some(&prefix));
+        let basic_ph = BoundCredentialPlaceholder::derive(&key, &env_id, &basic_id, None);
+
+        let open = v1::CredentialBridgeOpen {
+            protocol_version: codewire_daemon_proto::CREDENTIAL_BRIDGE_PROTOCOL_VERSION,
+            environment_id: uuid::Uuid::new_v4().to_string(),
+            environment_generation: 1,
+            capabilities: Vec::new(),
+            placeholders: Vec::new(),
+            managed_credential_clients: String::new(),
+            projection_selection_sha256: Vec::new(),
+            registry_credentials: Vec::new(),
+            bound_credentials: vec![
+                v1::CredentialBridgeBoundCredential {
+                    hosts: vec!["forge.vendor.com".into()],
+                    presentation: "header".into(),
+                    env_var: Some("WALK_VENDOR_TOKEN".into()),
+                    username: None,
+                    prefix: Some("vt_".into()),
+                    placeholder: header_ph.as_str().to_owned(),
+                },
+                v1::CredentialBridgeBoundCredential {
+                    hosts: vec!["forge.vendor.com".into()],
+                    presentation: "basic".into(),
+                    env_var: None,
+                    username: Some("walk-git-bot".into()),
+                    prefix: None,
+                    placeholder: basic_ph.as_str().to_owned(),
+                },
+            ],
+        };
+
+        // Must fail closed if the local VM is not intercepted.
+        assert!(parse_open_projection(&open, false).is_err());
+        let projection = parse_open_projection(&open, true).unwrap();
+
+        let mut base = test_config();
+        base.credential_bridge = Some(CredentialBridgeConfig {
+            transport: CredentialBridgeTransport::Local,
+            ingress_socket: std::path::PathBuf::from("/run/credentials.sock"),
+            ingress_uid: 0,
+            ingress_gid: 0,
+            environment_id: uuid::Uuid::new_v4(),
+            environment_generation: 1,
+        });
+        // Boot seed had egress CA (bound-only profile, no GitHub/Anthropic placeholders).
+        base.interception = Some(codewire_access::Interception::new(None));
+
+        let launch = apply_epoch_projection(&base, &projection);
+        let env = crate::env::build_process_env(&launch, &[], "").unwrap();
+        let map: std::collections::BTreeMap<&str, &str> = env
+            .entries
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .collect();
+
+        assert_eq!(map.get("WALK_VENDOR_TOKEN"), Some(&header_ph.as_str()));
+        let count: usize = map
+            .get("GIT_CONFIG_COUNT")
+            .expect("GIT_CONFIG_COUNT projected for basic bound credential")
+            .parse()
+            .unwrap();
+        assert_eq!(count, 3);
+        let git_entries: Vec<(&str, &str)> = (0..count)
+            .map(|i| {
+                (
+                    *map.get(format!("GIT_CONFIG_KEY_{i}").as_str()).unwrap(),
+                    *map.get(format!("GIT_CONFIG_VALUE_{i}").as_str()).unwrap(),
+                )
+            })
+            .collect();
+        // Local VM must point Git sslCAInfo at the local VM trust bundle, not the hosted path.
+        assert!(git_entries.contains(&(
+            "http.https://forge.vendor.com/.sslCAInfo",
+            codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH,
+        )));
+        assert!(git_entries.contains(&("credential.https://forge.vendor.com.helper", "")));
+        assert!(git_entries.iter().any(|(k, v)| {
+            *k == "credential.https://forge.vendor.com.helper"
+                && v.contains("walk-git-bot")
+                && v.contains(basic_ph.as_str())
+        }));
+        assert!(
+            !git_entries.iter().any(|(k, _)| k.contains("insteadOf")),
+            "non-GitHub bound host must never get an insteadOf rewrite"
+        );
+
+        // When a successor epoch drops revoked/unset bound credentials, new launches stop projecting them.
+        let empty = EpochProjection::default();
+        let cleared_launch = apply_epoch_projection(&base, &empty);
+        let cleared_env = crate::env::build_process_env(&cleared_launch, &[], "").unwrap();
+        assert!(
+            !cleared_env
+                .entries
+                .iter()
+                .any(|e| e.starts_with("WALK_VENDOR_TOKEN=") || e.starts_with("GIT_CONFIG_COUNT="))
+        );
     }
 }

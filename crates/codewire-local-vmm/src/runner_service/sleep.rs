@@ -426,6 +426,7 @@ impl RunnerRpc {
                             .as_ref()
                             .map(|disk| disk.build_id().to_owned())
                             .unwrap_or_default(),
+                        bound_credential_hosts: boot.bound_secrets.bound_credential_hosts,
                     }),
                 })
             })

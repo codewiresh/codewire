@@ -518,5 +518,16 @@ impl BoundHostTable {
     }
 }
 
+/// One of an epoch's generic host-bound credential grants (#5043): the
+/// credential ID, owning environment, validated binding, and per-environment
+/// placeholder. Never carries the real token value.
+#[derive(Clone, Debug)]
+pub struct EpochBoundCredential {
+    pub credential_id: CredentialId,
+    pub environment_id: EnvironmentId,
+    pub binding: BoundCredentialBinding,
+    pub placeholder: BoundCredentialPlaceholder,
+}
+
 #[cfg(test)]
 mod tests;

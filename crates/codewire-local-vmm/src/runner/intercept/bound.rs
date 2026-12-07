@@ -49,6 +49,12 @@ pub enum BoundSecretsRefusal {
         "{key} is a local secret sent only to its hosts, and this VM's credentials come from the platform, whose front door can't send a local secret; set {key} on the platform instead, or start this VM with a local credential profile"
     )]
     LocalOnPlatform { key: String },
+    /// The boot selects a host-bound credential and can't intercept: it never
+    /// falls back to starting without interception (#5043).
+    #[error(
+        "a host-bound credential for {host} requires this VM's TLS front door, which this start can't run ({reason}); update the local credential service, then start it again"
+    )]
+    BoundCredentialNotInterceptable { host: String, reason: &'static str },
 }
 
 impl BoundSecretsRefusal {
@@ -60,6 +66,7 @@ impl BoundSecretsRefusal {
             Self::NotInterceptable { .. } | Self::LocalOnPlatform { .. } => {
                 "bound_secret_not_interceptable"
             }
+            Self::BoundCredentialNotInterceptable { .. } => "bound_credential_not_interceptable",
         }
     }
 
@@ -72,6 +79,9 @@ impl BoundSecretsRefusal {
             Self::NotInterceptable { .. } | Self::LocalOnPlatform { .. } => {
                 "create_bound_secret_not_interceptable"
             }
+            Self::BoundCredentialNotInterceptable { .. } => {
+                "create_bound_credential_not_interceptable"
+            }
         }
     }
 }
@@ -79,14 +89,15 @@ impl BoundSecretsRefusal {
 /// What a selected credential's binding says in a conflict: its hosts are
 /// the platform's own, so no credential name is needed.
 const SELECTED_CREDENTIAL: &str = "a selected credential";
+/// Label used in conflict errors when a generic host-bound credential owns a host.
+const BOUND_CREDENTIAL_LABEL: &str = "a host-bound credential";
 
-/// Every host `record`'s secrets bind, once the union with `credentials`,
-/// the names the boot's selected credentials bind, holds: no host a built-in
-/// credential names or the egress policy protects (a name under `example`,
-/// `test` or `invalid`, which a binding allows), no host named twice, and at most
-/// [`MAX_BOUND_HOSTS_PER_ENVIRONMENT`] of them.
-pub fn bound_hosts(
+/// Every host `record`'s bound secrets and `bound_credential_hosts` bind
+/// together on 443, checked against `credentials`, against each other, and
+/// against [`MAX_BOUND_HOSTS_PER_ENVIRONMENT`] (#4003, #5043).
+pub fn bound_hosts_with_credentials(
     record: &[FirstBindSecret],
+    bound_credential_hosts: &[String],
     credentials: &InterceptSet,
 ) -> Result<BTreeSet<String>, BoundSecretsRefusal> {
     let mut named: BTreeMap<&str, &str> = BTreeMap::new();
@@ -118,27 +129,62 @@ pub fn bound_hosts(
             }
         }
     }
+    let mut seen_bound_cred_hosts = BTreeSet::new();
+    for host in bound_credential_hosts {
+        let interceptable = InterceptBinding::new(host, codewire_access::INTERCEPT_PORT)
+            .is_ok_and(|binding| binding.hostname() == host);
+        if !interceptable || BoundHost::parse(host, &ReservedHosts::default()).is_err() {
+            return Err(BoundSecretsRefusal::HostReserved {
+                host: host.clone(),
+                key: BOUND_CREDENTIAL_LABEL.to_owned(),
+            });
+        }
+        if !seen_bound_cred_hosts.insert(host.as_str()) {
+            continue;
+        }
+        if credentials.binds_name(host) {
+            return Err(BoundSecretsRefusal::HostConflict {
+                host: host.clone(),
+                first: SELECTED_CREDENTIAL.to_owned(),
+                second: BOUND_CREDENTIAL_LABEL.to_owned(),
+            });
+        }
+        if let Some(other) = named.insert(host, BOUND_CREDENTIAL_LABEL) {
+            return Err(BoundSecretsRefusal::HostConflict {
+                host: host.clone(),
+                first: other.to_owned(),
+                second: BOUND_CREDENTIAL_LABEL.to_owned(),
+            });
+        }
+    }
     if named.len() > MAX_BOUND_HOSTS_PER_ENVIRONMENT {
+        let mut keys: Vec<String> = record.iter().map(|secret| secret.key.clone()).collect();
+        if !seen_bound_cred_hosts.is_empty() {
+            keys.push(BOUND_CREDENTIAL_LABEL.to_owned());
+        }
         return Err(BoundSecretsRefusal::TooManyHosts {
             count: named.len(),
-            keys: record.iter().map(|secret| secret.key.clone()).collect(),
+            keys,
         });
     }
     Ok(named.into_keys().map(str::to_owned).collect())
 }
 
-/// `credentials` with each of `record`'s hosts bound on 443 too, which the
-/// front door routes to the bound secrets' route. A record whose union
-/// doesn't hold, or a name that isn't a canonical interceptable one, is
-/// refused: the supervisor refused it by name before it got here.
+/// `credentials` with each of `record`'s and `bound_credential_hosts`'s hosts
+/// bound on 443 too, which the front door routes to the shared bound route.
+/// A record whose union doesn't hold, or a name that isn't a canonical
+/// interceptable one, is refused: the supervisor refused it by name before it
+/// got here.
 pub(super) fn with_bound_hosts(
     credentials: InterceptSet,
     record: &[FirstBindSecret],
+    bound_credential_hosts: &[String],
 ) -> Result<InterceptSet, RunnerError> {
-    if record.is_empty() {
+    if record.is_empty() && bound_credential_hosts.is_empty() {
         return Ok(credentials);
     }
-    let hosts = bound_hosts(record, &credentials).map_err(|_| RunnerError::InvalidRequest)?;
+    let hosts = bound_hosts_with_credentials(record, bound_credential_hosts, &credentials)
+        .map_err(|_| RunnerError::InvalidRequest)?;
     let mut bindings = credentials.bindings().to_vec();
     for host in &hosts {
         let binding = InterceptBinding::new(host, codewire_access::INTERCEPT_PORT)
@@ -262,6 +308,7 @@ fn boot_record_union(
 pub struct BootRecords {
     pub local: Option<Vec<FirstBindSecret>>,
     pub platform: Option<PlatformBootRecord>,
+    pub bound_credential_hosts: Vec<String>,
 }
 
 impl BootRecords {
@@ -297,6 +344,7 @@ impl BootRecords {
         Self {
             local: records_from_proto(response.bound_secrets.take()),
             platform: platform_record_from_proto(response.platform_bound_secrets.take()),
+            bound_credential_hosts: std::mem::take(&mut response.bound_credential_hosts),
         }
     }
 }
@@ -467,5 +515,88 @@ mod tests {
             Some(record)
         );
         assert_eq!(records_from_proto(records_to_proto(None)), None);
+    }
+
+    /// Generic host-bound credential hosts (#5043) alone start a front door,
+    /// bind port 443, route to the shared bound route, and fail closed on
+    /// conflict with bound secrets, built-in providers, non-intercepted boots,
+    /// or exceeding MAX_BOUND_HOSTS_PER_ENVIRONMENT.
+    #[test]
+    fn a_boot_binds_generic_bound_credential_hosts_and_refuses_conflicts() {
+        use super::super::boot_interception_with_bound_credentials;
+
+        let bound_hosts = vec![
+            "forge.vendor.com".to_owned(),
+            "second.vendor.com".to_owned(),
+        ];
+        let (intercepts, placeholders) = boot_interception_with_bound_credentials(
+            true,
+            clients(&[]),
+            Vec::new(),
+            &[],
+            &bound_hosts,
+        )
+        .unwrap();
+        assert!(placeholders.is_empty());
+        for host in &bound_hosts {
+            assert!(intercepts.binds(host, 443), "{host}");
+            assert!(!intercepts.binds(host, 80), "{host}");
+        }
+        let routes = RouteTable::for_intercepts(&intercepts).unwrap();
+        for host in &bound_hosts {
+            assert!(routes.serves_bound_secret(host), "{host}");
+        }
+
+        // Non-intercepted boot refuses bound credential hosts.
+        assert!(matches!(
+            boot_interception_with_bound_credentials(
+                false,
+                clients(&[]),
+                Vec::new(),
+                &[],
+                &bound_hosts
+            ),
+            Err(RunnerError::InvalidRequest)
+        ));
+
+        // Overlapping bound secret and bound credential on the same host is refused.
+        let overlapping_secret = [secret("OVERLAP_SECRET", &["forge.vendor.com"])];
+        assert!(matches!(
+            boot_interception_with_bound_credentials(
+                true,
+                clients(&[]),
+                Vec::new(),
+                &overlapping_secret,
+                &bound_hosts
+            ),
+            Err(RunnerError::InvalidRequest)
+        ));
+
+        // Reserved built-in provider host is refused.
+        assert!(matches!(
+            boot_interception_with_bound_credentials(
+                true,
+                clients(&[]),
+                Vec::new(),
+                &[],
+                &["api.anthropic.com".to_owned()]
+            ),
+            Err(RunnerError::InvalidRequest)
+        ));
+
+        // Combined bound secret + bound credential hosts exceeding 16 is refused.
+        let ten_secret_hosts: Vec<String> = (0..10).map(|i| format!("s{i}.vendor.com")).collect();
+        let ten_secret_refs: Vec<&str> = ten_secret_hosts.iter().map(String::as_str).collect();
+        let seven_cred_hosts: Vec<String> = (0..7).map(|i| format!("c{i}.vendor.com")).collect();
+        assert!(matches!(
+            boot_interception_with_bound_credentials(
+                true,
+                clients(&[]),
+                Vec::new(),
+                &[secret("MANY_SECRETS", &ten_secret_refs)],
+                &seven_cred_hosts
+            ),
+            Err(RunnerError::InvalidRequest)
+        ));
     }
 }

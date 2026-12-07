@@ -118,8 +118,12 @@ mod intercept;
 mod mesh_processes;
 use mesh_processes::{spawn_mesh_enrollment_process, spawn_mesh_transport_process};
 
-pub(crate) use intercept::{BOOT_SECRET_BYTES, BootSecrets, BoundSecretsRefusal, bound_hosts};
-pub(crate) use intercept::{BootRecords, boot_interception, records_from_proto, records_to_proto};
+pub(crate) use intercept::{
+    BOOT_SECRET_BYTES, BootSecrets, BoundSecretsRefusal, bound_hosts_with_credentials,
+};
+pub(crate) use intercept::{
+    BootRecords, boot_interception_with_bound_credentials, records_from_proto, records_to_proto,
+};
 pub use intercept::{FrontDoorFailure, FrontDoorStop, InterceptRefusal};
 mod cw_runtime_disk;
 mod disk_admission;

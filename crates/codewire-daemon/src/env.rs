@@ -121,10 +121,22 @@ fn build_managed_process_env_from(
         Some(interception)
             if !interception.bound_env().is_empty() || !interception.bound_git().is_empty() =>
         {
+            let default_trust_bundle = match config
+                .credential_bridge
+                .as_ref()
+                .map(|identity| identity.transport)
+            {
+                Some(CredentialBridgeTransport::Local) => {
+                    codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH
+                }
+                Some(CredentialBridgeTransport::Hosted) | None => {
+                    codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH
+                }
+            };
             let trust_bundle = interception
                 .bound_trust_bundle()
                 .or_else(|| interception.github_trust_bundle())
-                .unwrap_or(codewire_daemon_proto::HOSTED_EGRESS_TRUST_BUNDLE_PATH);
+                .unwrap_or(default_trust_bundle);
             managed
                 .with_intercepted_bound_credentials(
                     interception.bound_env(),

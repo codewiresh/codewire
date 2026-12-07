@@ -749,6 +749,9 @@ message CheckpointBootBindings {
   // Both empty for a combined-root boot; both set together otherwise.
   string image_disk_id = 10;
   string image_disk_build_id = 11;
+  // Canonical hosts of the captured boot's generic host-bound credentials
+  // (#5043, runner protocol 20), which a restore keeps bound on the front door.
+  repeated string bound_credential_hosts = 12;
 }
 
 message CheckpointVmResponse {
@@ -1570,6 +1573,11 @@ message StartVmRequest {
   // otherwise, and the runner admits the stored disk itself.
   string image_disk_id = 35;
   string image_disk_build_id = 36;
+  // Canonical hosts of every generic host-bound credential (active or
+  // lifecycle-withheld) selected by this boot's profile (#5043, runner
+  // protocol 20): the runner binds them on the front door on 443 and holds
+  // them for the boot's brokers and VM checkpoints.
+  repeated string bound_credential_hosts = 37;
 }
 
 // A boot's sealed record of its platform sources' secrets
@@ -1729,6 +1737,10 @@ message GetBootSecretsResponse {
   BootBoundSecrets bound_secrets = 2;
   // Its sealed platform record (#4003), for a platform broker's delegation.
   PlatformBootRecord platform_bound_secrets = 3;
+  // Canonical hosts of this boot's generic host-bound credentials (#5043),
+  // so broker ensure extends network_policy_allowed_hosts for untouched
+  // forwards matching the VM's network policy.
+  repeated string bound_credential_hosts = 4;
 }
 
 // One per-boot secret (#3999): 32 random bytes the runner mints for an

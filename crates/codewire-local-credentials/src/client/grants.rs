@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use codewire_access::{CredentialAuthKind, EnvironmentId};
+use codewire_access::{CredentialAuthKind, EnvironmentAccessBinding, EnvironmentId};
 use tonic::Status;
 
 use super::{LocalCredentialControlClient, auth_kind_from_proto};
@@ -72,5 +72,31 @@ impl LocalCredentialControlClient {
             .await?
             .into_inner()
             .platform_github_connected)
+    }
+
+    /// Canonical hosts of every generic host-bound credential (active or
+    /// lifecycle-withheld) selected by `local_profile`'s revision, for binding
+    /// on the boot's TLS front door (#5043).
+    pub async fn boot_bound_credential_hosts(
+        &mut self,
+        environment_id: &EnvironmentId,
+        environment_generation: u64,
+        local_profile: &EnvironmentAccessBinding,
+    ) -> Result<Vec<String>, Status> {
+        let response = self
+            .inner
+            .evaluate_environment_bound_credentials(
+                v1::EvaluateEnvironmentBoundCredentialsRequest {
+                    environment_id: environment_id.to_string(),
+                    environment_generation,
+                    local_profile: Some(v1::BrokerLocalProfileSelection {
+                        profile_id: local_profile.profile_id.to_string(),
+                        profile_revision: local_profile.profile_revision,
+                    }),
+                },
+            )
+            .await?
+            .into_inner();
+        Ok(response.hosts)
     }
 }

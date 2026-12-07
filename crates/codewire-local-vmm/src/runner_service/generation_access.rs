@@ -296,13 +296,17 @@ impl GenerationAccessCell {
             })
             .ok()
             .filter(|(secrets, records)| {
-                !secrets.is_empty() || records.local.is_some() || records.platform.is_some()
+                !secrets.is_empty()
+                    || records.local.is_some()
+                    || records.platform.is_some()
+                    || !records.bound_credential_hosts.is_empty()
             })
             .ok_or_else(|| Status::failed_precondition("no boot secrets"))?;
         Ok(v1::GetBootSecretsResponse {
             secrets,
             bound_secrets: crate::runner::records_to_proto(records.local),
             platform_bound_secrets: BootRecords::platform_to_proto(records.platform),
+            bound_credential_hosts: records.bound_credential_hosts,
         })
     }
 

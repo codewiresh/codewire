@@ -6,20 +6,7 @@
 //! metadata and the per-environment `cwp1_` placeholder only, never the real
 //! token.
 
-use codewire_access::{
-    BoundCredentialBinding, BoundCredentialPlaceholder, CredentialId, EnvironmentId,
-};
-
-/// One of an epoch's generic host-bound credential grants: the credential ID,
-/// owning environment, validated binding, and per-environment placeholder.
-/// Never carries the real token value.
-#[derive(Clone, Debug)]
-pub struct EpochBoundCredential {
-    pub credential_id: CredentialId,
-    pub environment_id: EnvironmentId,
-    pub binding: BoundCredentialBinding,
-    pub placeholder: BoundCredentialPlaceholder,
-}
+pub use codewire_access::EpochBoundCredential;
 
 /// Why a generic host-bound credential lease was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

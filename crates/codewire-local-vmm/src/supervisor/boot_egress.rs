@@ -44,12 +44,16 @@ pub(super) struct BootEgress {
     /// whose bound hosts were checked with the local record's; `None` when
     /// the boot isn't on the platform or the platform keeps no record.
     pub(super) platform_bound_secrets: Option<PlatformBootRecord>,
+    /// Canonical hosts of every generic host-bound credential (active or
+    /// lifecycle-withheld) selected by this boot's local profile (#5043).
+    pub(super) bound_credential_hosts: Vec<String>,
 }
 
 impl BootEgress {
     /// The fields of the boot's start request this decides: the policy it
     /// enforces, what it intercepts, the seed's `credential_placeholders`,
-    /// and its record of its bound secrets, whose hosts its runner binds.
+    /// and its record of its bound secrets and bound credentials, whose hosts
+    /// its runner binds.
     pub(super) fn start_request(
         &self,
         credential_placeholders: Vec<v1::SeedCredentialPlaceholder>,
@@ -64,6 +68,7 @@ impl BootEgress {
             platform_bound_secrets: crate::runner::BootRecords::platform_to_proto(
                 self.platform_bound_secrets.clone(),
             ),
+            bound_credential_hosts: self.bound_credential_hosts.clone(),
             ..Default::default()
         }
     }
@@ -119,22 +124,24 @@ impl Supervisor {
                 SupervisorError::PlatformPlaceholders(refusal)
             })?;
         let intercept = interception.state == v1::InterceptionState::Intercepted as i32;
-        // The platform's record is asked beside the local one, so neither
-        // waits on the other.
-        let (bound_secrets, platform_bound_secrets) = tokio::try_join!(
+        // The platform's record and local bound credential hosts are asked
+        // beside the local secret record, so none waits on the others.
+        let (bound_secrets, platform_bound_secrets, bound_credential_hosts) = tokio::try_join!(
             self.record_bound_secrets(broker),
-            self.record_platform_bound_secrets(broker)
+            self.record_platform_bound_secrets(broker),
+            self.record_bound_credential_hosts(broker)
         )?;
         bound_secrets::admit_mixed(
             bound_secrets.as_deref().unwrap_or_default(),
             broker.platform.is_some(),
         )
         .map_err(SupervisorError::BoundSecrets)?;
-        bound_secrets::admit(
+        bound_secrets::admit_with_bound_credentials(
             &crate::runner::BootRecords::union_of(
                 bound_secrets.as_deref(),
                 platform_bound_secrets.as_ref(),
             ),
+            &bound_credential_hosts,
             &interception,
             &bound_secrets::credential_intercepts(intercept, clients),
         )
@@ -148,6 +155,7 @@ impl Supervisor {
             platform: broker.platform.clone(),
             bound_secrets,
             platform_bound_secrets,
+            bound_credential_hosts,
         };
         self.settle_state_disk_for_boot(operation_id, environment_id, &egress)
             .await?;

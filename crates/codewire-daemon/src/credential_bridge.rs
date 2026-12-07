@@ -232,6 +232,8 @@ impl CredentialBridge {
             && config.interception.is_some();
         let hosted_projection = bridge_config.transport == CredentialBridgeTransport::Hosted
             && config.launch_projection.is_some();
+        let local_intercepted = bridge_config.transport == CredentialBridgeTransport::Local
+            && config.interception.is_some();
         let projection = if hosted_intercepted {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(codewire_workload_secrets::PROJECTION_REQUEST_LIFETIME_MS);
@@ -243,7 +245,7 @@ impl CredentialBridge {
             let Ok(shared) = self.shared() else {
                 return std::borrow::Cow::Borrowed(config);
             };
-            let current = if hosted_projection {
+            let current = if hosted_projection || local_intercepted {
                 shared.current_or_successor_projection().await
             } else {
                 shared.current_projection().await
