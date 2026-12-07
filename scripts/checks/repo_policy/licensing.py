@@ -215,6 +215,14 @@ def check_license_map(_args: argparse.Namespace) -> int:
             check_copy((Path(rel).parent / "LICENSE").as_posix(), expected)
 
     python_licenses = {
+        "integrations/harbor/pyproject.toml": (
+            "MIT",
+            ["LICENSE"],
+        ),
+        "integrations/inspect/pyproject.toml": (
+            "MIT",
+            ["LICENSE"],
+        ),
         "libs/sdk-python/pyproject.toml": (
             "MIT",
             ["LICENSE", "LICENSE-APACHE"],

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# The Orca and herdr plugins' own tests (integrations/), which run their
-# scripts against stub cw, ssh and herdr. Selected with the CI-script tests
-# when integrations/ changes.
+# The integration plugins' own tests (integrations/), which run against stubbed
+# CLIs and mocked SDK clients. Selected with the CI-script tests when
+# integrations/ changes.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 "$ROOT/integrations/orca/tests/test-recipes.sh"
 "$ROOT/integrations/herdr/tests/test-plugin.sh"
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/integrations/harbor" \
+  python3 -B -m unittest discover -s "$ROOT/integrations/harbor/tests" -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/integrations/inspect" \
+  python3 -B -m unittest discover -s "$ROOT/integrations/inspect/tests" -v

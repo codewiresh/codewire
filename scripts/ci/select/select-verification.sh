@@ -1687,11 +1687,11 @@ if [ "$event_selected" = false ]; then
         select_token dev_smoke_script_tests
         recognized=true
         ;;
-      integrations/*)
-        # The Orca and herdr plugins: shell scripts that drive cw. The
-        # CI-script tests run their stub tests (test-integration-plugins.sh,
-        # through ci_script_test_input) and Policy runs ShellCheck. They build
-        # into nothing else.
+      integrations/*|scripts/ci/tests/test-integration-plugins.sh)
+        # Integration plugins (Orca, herdr, Harbor, Inspect AI) and their
+        # runner script. The CI-script tests run their mocked/stub tests
+        # (test-integration-plugins.sh, through ci_script_test_input) and
+        # Policy runs ShellCheck and license/policy checks.
         recognized=true
         ;;
       apps/docs/*)

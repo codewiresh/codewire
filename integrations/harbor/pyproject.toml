@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codewire-harbor"
+version = "0.1.0"
+description = "Codewire remote sandbox environment provider for Harbor (Terminal-Bench)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "codewire>=0.1.0",
+    "harbor>=0.1.0",
+]
+keywords = ["codewire", "harbor", "terminal-bench", "sandbox", "evals", "rl"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://codewire.sh"
+Documentation = "https://codewire.sh/docs"
+Repository = "https://github.com/codewiresh/codewire"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codewire_harbor"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "codewire_harbor",
+    "LICENSE",
+    "pyproject.toml",
+    "README.md",
+]

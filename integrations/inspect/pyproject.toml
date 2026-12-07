@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "inspect-codewire"
+version = "0.1.0"
+description = "Codewire remote SandboxEnvironment provider for UK AISI Inspect AI"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "codewire>=0.1.0",
+    "inspect-ai>=0.3.0",
+]
+keywords = ["codewire", "inspect-ai", "sandbox", "evals", "safety", "rl"]
+
+[project.entry-points.inspect_ai]
+codewire = "inspect_codewire._registry"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://codewire.sh"
+Documentation = "https://codewire.sh/docs"
+Repository = "https://github.com/codewiresh/codewire"
+
+[tool.hatch.build.targets.wheel]
+packages = ["inspect_codewire"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "inspect_codewire",
+    "LICENSE",
+    "pyproject.toml",
+    "README.md",
+]
