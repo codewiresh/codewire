@@ -124,7 +124,7 @@ rustls-webpki = { version = "0.103.16", default-features = false, features = ["r
 sec1 = { version = "0.8.1", features = ["ctutils", "pem", "std", "subtle"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1.0.229", features = ["alloc", "rc"] }
-serde_json = { version = "1.0.150", features = ["alloc", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["alloc", "raw_value"] }
 sha1 = { version = "0.11.0" }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10.9" }
 sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11.0", features = ["zeroize"] }
@@ -273,7 +273,7 @@ rustls-webpki = { version = "0.103.16", default-features = false, features = ["r
 sec1 = { version = "0.8.1", features = ["ctutils", "pem", "std", "subtle"] }
 serde = { version = "1.0.229", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1.0.229", features = ["alloc", "rc"] }
-serde_json = { version = "1.0.150", features = ["alloc", "raw_value"] }
+serde_json = { version = "1.0.157", features = ["alloc", "raw_value"] }
 sha1 = { version = "0.11.0" }
 sha2-93f6ce9d446188ac = { package = "sha2", version = "0.10.9" }
 sha2-a6292c17cd707f01 = { package = "sha2", version = "0.11.0", features = ["zeroize"] }
