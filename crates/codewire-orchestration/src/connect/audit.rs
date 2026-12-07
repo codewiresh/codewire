@@ -341,6 +341,10 @@ fn proto_lifecycle(lifecycle: Lifecycle) -> AuditLifecycle {
             proto.snapshot = snapshot;
             Action::ACTION_SNAPSHOT_TAKEN
         }
+        Lifecycle::CheckpointTaken { checkpoint } => {
+            proto.checkpoint = checkpoint;
+            Action::ACTION_CHECKPOINT_TAKEN
+        }
         Lifecycle::Deleted { reason } => {
             proto.reason = proto_reason(reason).into();
             Action::ACTION_DELETED

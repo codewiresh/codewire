@@ -186,6 +186,16 @@ pub async fn destroy_organization_environments(
             );
             AppError::ServiceUnavailable("organization snapshots are not deleted yet".into())
         })?;
+    super::checkpoints::delete_organization_checkpoints(ctx, &input.organization_id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                organization_id = input.organization_id,
+                error = %error,
+                "organization deletion could not delete its checkpoints"
+            );
+            AppError::ServiceUnavailable("organization checkpoints are not deleted yet".into())
+        })?;
     advance_organization_deletion_phase(
         &ctx.pool,
         &input.operation_id,

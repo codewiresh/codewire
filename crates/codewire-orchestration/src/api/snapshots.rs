@@ -26,9 +26,9 @@ use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
 use codewire_server_core::rate_limit;
 
 const MAX_NAME_CHARS: usize = 128;
-/// Captures running at once in one organization. Each is a Kata VM and a restored
-/// volume on a shared thin pool.
-const MAX_CAPTURING_PER_ORG: i64 = 4;
+/// Captures running at once in one organization across snapshots, checkpoints,
+/// and live forks. Each is a Kata VM and a restored volume on a shared thin pool.
+pub(crate) const MAX_CAPTURING_PER_ORG: i64 = 4;
 /// Snapshots one organization may hold, failed ones included. A safety bound while
 /// nothing bills for them: the owner's "no quota" (Q7, #3046) is for billed storage,
 /// so this goes with the billing meter (H4). Production runs without H4 under this
@@ -71,6 +71,27 @@ fn not_found() -> AppError {
     )
 }
 
+/// Count captures currently in flight for `org_id` across snapshots,
+/// checkpoints, and live forks so all three share one concurrency budget.
+pub(crate) async fn count_org_capturing_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+) -> AppResult<i64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT
+             (SELECT count(*) FROM hosted_snapshots
+               WHERE org_id = $1 AND state = 'capturing')
+           + (SELECT count(*) FROM environment_checkpoints
+               WHERE org_id = $1 AND state = 'capturing')
+           + (SELECT count(*) FROM environment_fork_captures
+               WHERE org_id = $1 AND state = 'capturing')",
+    )
+    .bind(org_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count)
+}
+
 /// Insert the row, refusing a name the creator already uses.
 async fn insert_snapshot(
     pool: &PgPool,
@@ -95,9 +116,9 @@ async fn insert_snapshot(
     if credit_enforcement.is_on() {
         check_credit_in(&mut tx, org_id).await?;
     }
-    let (capturing, held): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE state = 'capturing'), count(*)
-           FROM hosted_snapshots WHERE org_id = $1 AND state <> 'deleting'",
+    let capturing = count_org_capturing_in(&mut tx, org_id).await?;
+    let held: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM hosted_snapshots WHERE org_id = $1 AND state <> 'deleting'",
     )
     .bind(org_id)
     .fetch_one(&mut *tx)
@@ -1108,5 +1129,334 @@ mod tests {
                 "({state}, {profile}): {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn checkpoint_source_allows_running_standard_only() {
+        use crate::api::checkpoints::check_checkpoint_source;
+
+        let env = |state: &str, isolation_tier: &str, runtime_profile: &str| EnvSummary {
+            id: "env-1".to_owned(),
+            state: state.to_owned(),
+            protected: false,
+            env_type: "sandbox".to_owned(),
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            isolation_tier: isolation_tier.to_owned(),
+            systemd_workspace: false,
+            runtime_profile: runtime_profile.to_owned(),
+            image: String::new(),
+        };
+
+        check_checkpoint_source(&env("running", "standard", "standard")).unwrap();
+
+        assert!(is_code(
+            check_checkpoint_source(&env("running", "confidential", "standard")).unwrap_err(),
+            "checkpoints_unavailable"
+        ));
+        assert!(is_code(
+            check_checkpoint_source(&env("running", "standard", "commodity")).unwrap_err(),
+            "checkpoints_unavailable"
+        ));
+        let stopped = check_checkpoint_source(&env("stopped", "standard", "standard")).unwrap_err();
+        assert!(
+            matches!(
+                &stopped,
+                AppError::Coded {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_state",
+                    detail,
+                } if detail.contains("create a snapshot instead")
+            ),
+            "stopped error: {stopped:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_checkpoints_enforce_caps_shared_capture_budget_scoping_and_restore_fence() {
+        use crate::api::checkpoints::{
+            MAX_CHECKPOINTS_PER_ENVIRONMENT, creators_checkpoint, creators_checkpoints,
+            insert_checkpoint, mark_deleting as mark_checkpoint_deleting,
+        };
+
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let (creator, other, org) = seed(&pool).await;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let env_a = format!("env-ckpt-a-{suffix}");
+        let env_b = format!("env-ckpt-b-{suffix}");
+        const PROJECT_SPEC: &str = r#"{"schema_version":1,"working_directory":"/workspace"}"#;
+        for env_id in [&env_a, &env_b] {
+            sqlx::query(
+                "INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+                 VALUES ($1, $2, 'Ckpt test', $1, $3::jsonb)",
+            )
+            .bind(env_id)
+            .bind(&org)
+            .bind(PROJECT_SPEC)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO environments (id, org_id, created_by, type, preset_id, project_spec)
+                 VALUES ($1, $2, $3, 'sandbox', $1, $4::jsonb)",
+            )
+            .bind(env_id)
+            .bind(&org)
+            .bind(&creator)
+            .bind(PROJECT_SPEC)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // 1. Unique name per Sandbox; same name succeeds on a second Sandbox.
+        let first = insert_checkpoint(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &env_a,
+            "before-refactor",
+        )
+        .await
+        .unwrap();
+        assert!(is_code(
+            insert_checkpoint(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_a,
+                "before-refactor",
+            )
+            .await
+            .unwrap_err(),
+            "checkpoint_name_taken"
+        ));
+        let other_env_same_name = insert_checkpoint(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &env_b,
+            "before-refactor",
+        )
+        .await
+        .unwrap();
+
+        // Creator-private scoping: `other` sees neither list nor get.
+        assert_eq!(
+            creators_checkpoints(&pool, &creator, &org, &env_a)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            creators_checkpoints(&pool, &other, &org, &env_a)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(is_code(
+            creators_checkpoint(&pool, &other, &org, &env_a, &first.id)
+                .await
+                .unwrap_err(),
+            "checkpoint_not_found"
+        ));
+
+        // 2. Shared 4-concurrent-captures/org budget across snapshots + checkpoints + forks.
+        // We already have 2 capturing checkpoints (`first`, `other_env_same_name`).
+        // Add 1 capturing snapshot and 1 capturing fork capture -> 4 total.
+        let snap = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &env_a,
+            "shared-budget-snap",
+        )
+        .await
+        .unwrap();
+        let fork_id = format!("fork-{suffix}");
+        sqlx::query(
+            "INSERT INTO environment_fork_captures
+               (id, org_id, source_environment_id, target_environment_id, created_by, state)
+             VALUES ($1, $2, $3, $4, $5, 'capturing')",
+        )
+        .bind(&fork_id)
+        .bind(&org)
+        .bind(&env_a)
+        .bind(&env_b)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(is_code(
+            insert_checkpoint(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_a,
+                "over-budget-ckpt",
+            )
+            .await
+            .unwrap_err(),
+            "too_many_captures"
+        ));
+        assert!(is_code(
+            insert_snapshot(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_a,
+                "over-budget-snap",
+            )
+            .await
+            .unwrap_err(),
+            "too_many_captures"
+        ));
+
+        // Settle the 4 captures so we can test per-Sandbox cap (10) and restore fencing.
+        sqlx::query("UPDATE environment_checkpoints SET state = 'ready' WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE hosted_snapshots SET state = 'ready' WHERE id = $1")
+            .bind(&snap.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_fork_captures WHERE id = $1")
+            .bind(&fork_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 3. Per-Sandbox 10-checkpoint limit (`first` is #1 on `env_a`).
+        for idx in 2..=MAX_CHECKPOINTS_PER_ENVIRONMENT {
+            let row = insert_checkpoint(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_a,
+                &format!("cp-{idx}"),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE environment_checkpoints SET state = 'ready' WHERE id = $1")
+                .bind(&row.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        assert!(is_code(
+            insert_checkpoint(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_a,
+                "cp-11",
+            )
+            .await
+            .unwrap_err(),
+            "checkpoint_limit_reached"
+        ));
+
+        // 4. Active restore fences both new captures (`restore_in_progress`) and
+        //    deletion of the target checkpoint (`checkpoint_in_use`).
+        let restore_id = format!("restore-{suffix}");
+        sqlx::query(
+            "INSERT INTO environment_restore_operations
+               (id, environment_id, org_id, checkpoint_id, requested_by, state,
+                previous_state, operation_generation)
+             VALUES ($1, $2, $3, $4, $5, 'staging', 'running', 1)",
+        )
+        .bind(&restore_id)
+        .bind(&env_b)
+        .bind(&org)
+        .bind(&other_env_same_name.id)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(is_code(
+            insert_checkpoint(
+                &pool,
+                CreditEnforcement::Off,
+                &creator,
+                &org,
+                &env_b,
+                "blocked-by-restore",
+            )
+            .await
+            .unwrap_err(),
+            "restore_in_progress"
+        ));
+        assert!(is_code(
+            mark_checkpoint_deleting(&pool, &creator, &org, &env_b, &other_env_same_name.id)
+                .await
+                .unwrap_err(),
+            "checkpoint_in_use"
+        ));
+
+        // Once the restore completes, deleting the checkpoint succeeds.
+        sqlx::query(
+            "UPDATE environment_restore_operations SET state = 'succeeded', completed_at = now()
+              WHERE id = $1",
+        )
+        .bind(&restore_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let deleting =
+            mark_checkpoint_deleting(&pool, &creator, &org, &env_b, &other_env_same_name.id)
+                .await
+                .unwrap();
+        assert_eq!(deleting.state, "deleting");
+
+        // Clean up in FK order.
+        sqlx::query("DELETE FROM environment_checkpoints WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM hosted_snapshots WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![creator, other])
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

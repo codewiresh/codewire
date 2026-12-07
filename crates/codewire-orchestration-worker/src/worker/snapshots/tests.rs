@@ -2060,3 +2060,431 @@ async fn db_check_marked_skips_sandbox_while_sleep_lock_is_held() {
 
     cleanup_source(&pool, &seeded).await;
 }
+
+/// Hosted checkpoint capture on a running intercepted `standard` Sandbox takes
+/// a `CaptureKind::Checkpoint` (`cw-ckpt-*`) raw snapshot in
+/// `StandardVmLiveCheckpoint` mode, persists `live_checkpoint_record`, resumes
+/// the source VM, and transitions the row to `ready` in `keep_cleared` (#6819).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_checkpoint_capture_persists_live_metadata_and_keep_cleared_sets_ready() {
+    use crate::worker::checkpoints::{RawCheckpointOpts, capture_raw_with, keep_cleared};
+
+    let pool = connect_test_db().await;
+    let seeded = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded.env_id, Some(true)).await;
+    let checkpoint_id = format!("ckpt-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state)
+         VALUES ($1, $2, $3, $4, 'before-refactor', 'capturing')",
+    )
+    .bind(&checkpoint_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let captured = sample_captured_record(1, 2_000);
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords::default(),
+            RuntimeLogRecords {
+                pause: vec![Record::Pause(PauseRecord {
+                    event: PauseEvent::Paused,
+                    generation: 1,
+                    sequence: 1,
+                    at_unix_ms: 2_000,
+                })],
+                snapshot: vec![SnapshotLogged {
+                    at_unix_ms: 2_000,
+                    record: SnapshotRecord::Captured(captured.clone()),
+                }],
+            },
+        ],
+    );
+    let placement = Placement::new("sandboxes");
+    let refusal = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer.clone(),
+        RawCheckpointOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            checkpoint_id: &checkpoint_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .expect("capture_raw_with should succeed");
+    assert_eq!(refusal, None);
+
+    let rt_calls = runtime.snapshot_calls.lock().unwrap().clone();
+    assert!(
+        rt_calls.iter().any(|call| {
+            call == &format!("raw ckpt:{checkpoint_id} StandardVmLiveCheckpoint linstor-snap")
+        }),
+        "expected raw ckpt call: {rt_calls:?}"
+    );
+    assert!(
+        quiescer
+            .calls()
+            .iter()
+            .any(|call| call == &format!("wake sandboxes {}", seeded.env_id)),
+        "active source VM must be resumed after checkpoint capture: {:?}",
+        quiescer.calls()
+    );
+
+    let stored_meta: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT live_checkpoint_record FROM environment_checkpoints WHERE id = $1",
+    )
+    .bind(&checkpoint_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let parsed = LiveCheckpointMetadata::from_metadata_json(
+        stored_meta
+            .as_ref()
+            .expect("live_checkpoint_record must be persisted"),
+    )
+    .expect("valid LiveCheckpointMetadata");
+    assert_eq!(parsed.restore_generation, captured.restore_generation);
+    assert_eq!(parsed.memory_bytes, captured.memory_bytes);
+
+    keep_cleared(&pool, &runtime, &placement, "linstor-snap", &checkpoint_id)
+        .await
+        .expect("keep_cleared should succeed");
+    let (state, size_bytes): (String, Option<i64>) =
+        sqlx::query_as("SELECT state, size_bytes FROM environment_checkpoints WHERE id = $1")
+            .bind(&checkpoint_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "ready");
+    assert!(size_bytes.is_some());
+    let rt_calls = runtime.snapshot_calls.lock().unwrap().clone();
+    assert!(
+        rt_calls
+            .iter()
+            .any(|call| call == &format!("keep ckpt:{checkpoint_id} linstor-snap")),
+        "expected keep ckpt call: {rt_calls:?}"
+    );
+    assert!(
+        rt_calls
+            .iter()
+            .any(|call| call == &format!("delete ckpt:{checkpoint_id} Retain")),
+        "expected delete ckpt Retain: {rt_calls:?}"
+    );
+
+    sqlx::query("DELETE FROM environment_checkpoints WHERE id = $1")
+        .bind(&checkpoint_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &seeded).await;
+}
+
+/// Hosted checkpoints fail closed when the source is stopped, lacks live
+/// `interception = true`, or pauses without a verified `vm.snapshot` record
+/// (#6819).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_checkpoint_capture_fails_closed_when_stopped_unintercepted_or_missing_vm_snapshot() {
+    use crate::worker::checkpoints::{
+        FAILURE_LIVE_CHECKPOINT_UNAVAILABLE, FAILURE_NOT_CHECKPOINTABLE, RawCheckpointOpts,
+        capture_raw_with,
+    };
+
+    let pool = connect_test_db().await;
+    let placement = Placement::new("sandboxes");
+
+    // 1. Stopped standard Sandbox -> environment_not_checkpointable.
+    let stopped = seed_source(&pool, "stopped", "stopped", "standard", "standard", None).await;
+    let ckpt_stopped = format!("ckpt-stopped-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state)
+         VALUES ($1, $2, $3, $4, 'stopped', 'capturing')",
+    )
+    .bind(&ckpt_stopped)
+    .bind(&stopped.org_id)
+    .bind(&stopped.env_id)
+    .bind(&stopped.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime = FakeRuntimeDriver::default();
+    let quiescer = FakeLiveQuiescer::with_logs(DaemonSuspend::Accepted, vec![]);
+    let refusal = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer,
+        RawCheckpointOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            checkpoint_id: &ckpt_stopped,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal.as_deref(), Some(FAILURE_NOT_CHECKPOINTABLE));
+    assert!(runtime.snapshot_calls.lock().unwrap().is_empty());
+    sqlx::query("DELETE FROM environment_checkpoints WHERE id = $1")
+        .bind(&ckpt_stopped)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &stopped).await;
+
+    // 2. Running standard Sandbox without interception=true -> environment_not_checkpointable.
+    let unintercepted =
+        seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &unintercepted.env_id, Some(false)).await;
+    let ckpt_unint = format!("ckpt-unint-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state)
+         VALUES ($1, $2, $3, $4, 'unint', 'capturing')",
+    )
+    .bind(&ckpt_unint)
+    .bind(&unintercepted.org_id)
+    .bind(&unintercepted.env_id)
+    .bind(&unintercepted.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime = FakeRuntimeDriver::default();
+    let quiescer = FakeLiveQuiescer::with_logs(DaemonSuspend::Accepted, vec![]);
+    let refusal = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer,
+        RawCheckpointOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            checkpoint_id: &ckpt_unint,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(refusal.as_deref(), Some(FAILURE_NOT_CHECKPOINTABLE));
+    assert!(runtime.snapshot_calls.lock().unwrap().is_empty());
+    sqlx::query("DELETE FROM environment_checkpoints WHERE id = $1")
+        .bind(&ckpt_unint)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &unintercepted).await;
+
+    // 3. Running intercepted standard Sandbox where vm.snapshot omits captured record
+    //    -> fails closed with live_checkpoint_unavailable and still resumes VM.
+    let no_mem = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &no_mem.env_id, Some(true)).await;
+    let ckpt_nomem = format!("ckpt-nomem-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state)
+         VALUES ($1, $2, $3, $4, 'nomem', 'capturing')",
+    )
+    .bind(&ckpt_nomem)
+    .bind(&no_mem.org_id)
+    .bind(&no_mem.env_id)
+    .bind(&no_mem.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        ..Default::default()
+    };
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords::default(),
+            RuntimeLogRecords {
+                pause: vec![Record::Pause(PauseRecord {
+                    event: PauseEvent::Paused,
+                    generation: 1,
+                    sequence: 1,
+                    at_unix_ms: 2_000,
+                })],
+                snapshot: vec![SnapshotLogged {
+                    at_unix_ms: 2_000,
+                    record: SnapshotRecord::CaptureFailed(CaptureFailedRecord {
+                        reason: "capture-failed".to_owned(),
+                        at_unix_ms: 2_000,
+                    }),
+                }],
+            },
+        ],
+    );
+    let refusal = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer.clone(),
+        RawCheckpointOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            checkpoint_id: &ckpt_nomem,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        refusal.as_deref(),
+        Some(FAILURE_LIVE_CHECKPOINT_UNAVAILABLE)
+    );
+    assert!(
+        runtime.snapshot_calls.lock().unwrap().is_empty(),
+        "must not take a raw VolumeSnapshot when vm.snapshot failed: {:?}",
+        runtime.snapshot_calls.lock().unwrap()
+    );
+    assert!(
+        quiescer
+            .calls()
+            .iter()
+            .any(|call| call == &format!("wake sandboxes {}", no_mem.env_id)),
+        "must still resume VM after fail-closed live_checkpoint_unavailable"
+    );
+    sqlx::query("DELETE FROM environment_checkpoints WHERE id = $1")
+        .bind(&ckpt_nomem)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &no_mem).await;
+}
+
+/// Checkpoint cascade cleanup on Sandbox destroy and organization deletion,
+/// plus reconciler sweep fencing active restore operations (#6819).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_checkpoint_cascade_delete_and_unsettled_sweep() {
+    use crate::worker::checkpoints::{
+        delete_environment_checkpoints_with, delete_organization_checkpoints_with,
+        unsettled_checkpoints,
+    };
+
+    let pool = connect_test_db().await;
+    let placement = Placement::new("sandboxes");
+    let seeded = seed_source(
+        &pool,
+        "destroyed",
+        "destroyed",
+        "standard",
+        "standard",
+        None,
+    )
+    .await;
+    let ckpt_fenced = format!("ckpt-fenced-{}", uuid::Uuid::new_v4().simple());
+    let ckpt_orphan = format!("ckpt-orphan-{}", uuid::Uuid::new_v4().simple());
+    for (id, name) in [(&ckpt_fenced, "fenced"), (&ckpt_orphan, "orphan")] {
+        sqlx::query(
+            "INSERT INTO environment_checkpoints
+               (id, org_id, environment_id, created_by, name, state)
+             VALUES ($1, $2, $3, $4, $5, 'ready')",
+        )
+        .bind(id)
+        .bind(&seeded.org_id)
+        .bind(&seeded.env_id)
+        .bind(&seeded.user_id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let restore_id = format!("restore-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_restore_operations
+           (id, environment_id, org_id, checkpoint_id, requested_by, state,
+            previous_state, operation_generation)
+         VALUES ($1, $2, $3, $4, $5, 'restoring', 'running', 1)",
+    )
+    .bind(&restore_id)
+    .bind(&seeded.env_id)
+    .bind(&seeded.org_id)
+    .bind(&ckpt_fenced)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Unsettled sweep marks destroyed Sandbox's unfenced checkpoint for deletion
+    // while leaving the actively-restored checkpoint untouched.
+    let unsettled = unsettled_checkpoints(&pool).await.unwrap();
+    assert!(
+        unsettled
+            .iter()
+            .any(|(id, state)| id == &ckpt_orphan && state == "deleting"),
+        "destroyed Sandbox checkpoint should enter deleting: {unsettled:?}"
+    );
+    assert!(
+        !unsettled.iter().any(|(id, _)| id == &ckpt_fenced),
+        "checkpoint with active restore op must be fenced from sweep: {unsettled:?}"
+    );
+
+    // Sandbox destroy cascade removes all cw-ckpt-* objects and DB rows.
+    let runtime = FakeRuntimeDriver::default();
+    let deleted = delete_environment_checkpoints_with(
+        &pool,
+        &runtime,
+        &placement,
+        &seeded.env_id,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted, 2);
+    let rt_calls = runtime.snapshot_calls.lock().unwrap().clone();
+    for id in [&ckpt_fenced, &ckpt_orphan] {
+        assert!(
+            rt_calls
+                .iter()
+                .any(|call| call == &format!("delete ckpt:{id} Delete")),
+            "missing delete_capture for {id}: {rt_calls:?}"
+        );
+    }
+
+    // Re-insert a checkpoint and verify organization cascade also clears it cleanly.
+    let ckpt_org = format!("ckpt-org-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state)
+         VALUES ($1, $2, $3, $4, 'org-cleanup', 'ready')",
+    )
+    .bind(&ckpt_org)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let org_deleted = delete_organization_checkpoints_with(
+        &pool,
+        &runtime,
+        &placement,
+        &seeded.org_id,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org_deleted, 1);
+
+    // Non-cascading FKs allow cleanup_source to delete environments + org now.
+    cleanup_source(&pool, &seeded).await;
+}

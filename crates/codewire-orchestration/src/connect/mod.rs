@@ -15,6 +15,7 @@ pub mod api_keys;
 pub mod assistant_channels;
 pub mod audit;
 pub mod automations;
+pub mod checkpoints;
 pub mod credentials;
 pub mod environment;
 pub mod environment_agent;

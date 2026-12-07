@@ -18,6 +18,7 @@ pub mod automations;
 mod base_projection_database_tests;
 #[cfg(test)]
 mod browser_router_tests;
+pub mod checkpoints;
 pub mod create;
 pub mod cw_runtime;
 pub mod env_access;

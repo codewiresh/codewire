@@ -138,6 +138,9 @@ fn detail(detail: Option<&Detail>) -> (String, Map<String, Value>) {
                 audit_lifecycle::Action::ACTION_SNAPSHOT_TAKEN => {
                     fields.insert("snapshot".into(), json!(lifecycle.snapshot));
                 }
+                audit_lifecycle::Action::ACTION_CHECKPOINT_TAKEN => {
+                    fields.insert("checkpoint".into(), json!(lifecycle.checkpoint));
+                }
                 _ => {}
             }
             name(action, "ACTION_")

@@ -163,6 +163,9 @@ pub enum Lifecycle {
     SnapshotTaken {
         snapshot: String,
     },
+    CheckpointTaken {
+        checkpoint: String,
+    },
     Deleted {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<PlatformReason>,

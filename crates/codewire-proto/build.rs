@@ -28,6 +28,7 @@ fn main() {
         "codewire/v1/api_key.proto",
         "codewire/v1/assistant_channel.proto",
         "codewire/v1/audit.proto",
+        "codewire/v1/checkpoint.proto",
         "codewire/v1/automation.proto",
         "codewire/v1/common.proto",
         "codewire/v1/credential.proto",

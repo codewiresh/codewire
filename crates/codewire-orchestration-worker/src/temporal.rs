@@ -42,6 +42,7 @@ use crate::worker::{JobPayload, WorkerContext, create, lifecycle, resize, setup}
 use options::*;
 
 mod activity_run;
+mod checkpoint;
 mod commands;
 mod continuation;
 mod host;
@@ -52,6 +53,10 @@ mod worker;
 use activity_run::{
     claim_authority_metadata, record_heartbeat, run_claim_activity,
     run_cleanup_aware_environment_activity, run_environment_activity, setup_activity_identity,
+};
+pub use checkpoint::{
+    CheckpointAbandonment, CheckpointActivities, CheckpointCaptureWorkflow, CheckpointCommand,
+    CheckpointDeleteWorkflow, checkpoint_capture_workflow_id, checkpoint_delete_workflow_id,
 };
 use commands::{ensure_workflow_environment, known_environment_action};
 pub use snapshot::{

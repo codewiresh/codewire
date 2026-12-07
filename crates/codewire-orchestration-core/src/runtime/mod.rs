@@ -41,7 +41,7 @@ pub struct ExecTarget<'a> {
 }
 use crate::sandbox::host_keys::HostKeyStore;
 pub use crate::sandbox::sidecar::PortForwardedStream as RuntimeStream;
-pub use crate::sandbox::snapshots::{ClearingOpts, SnapshotCreateOutcome, VolumeMode};
+pub use crate::sandbox::snapshots::{CaptureKind, ClearingOpts, SnapshotCreateOutcome, VolumeMode};
 use crate::sandbox::warm_pool::{ConfiguredShape, shape_label};
 pub use backend::RuntimeBackend;
 pub use observation::{
@@ -1038,9 +1038,19 @@ pub trait RuntimeStorage: Send + Sync {
 /// caller's lock on the capture, which is why this is not one call.
 #[async_trait]
 pub trait RuntimeSnapshots: Send + Sync {
-    /// Take the raw snapshot of this volume, or find it. It records the volume's
-    /// mode. The volume must not be mounted, and must not be one only its guest
-    /// can read.
+    /// Take the raw snapshot of this volume for `kind` + `capture_id`, or find
+    /// it. Records the volume's mode.
+    async fn snapshot_volume_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        source: &VolumeIdentity,
+        source_mode: VolumeMode,
+        snapshot_class: &str,
+    ) -> anyhow::Result<SnapshotCreateOutcome>;
+
+    /// Take the raw snapshot of this volume (`CaptureKind::Snapshot`).
     async fn snapshot_volume(
         &self,
         placement: &Placement,
@@ -1048,34 +1058,90 @@ pub trait RuntimeSnapshots: Send + Sync {
         source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
-    ) -> anyhow::Result<SnapshotCreateOutcome>;
+    ) -> anyhow::Result<SnapshotCreateOutcome> {
+        self.snapshot_volume_for(
+            placement,
+            CaptureKind::Snapshot,
+            snapshot_id,
+            source,
+            source_mode,
+            snapshot_class,
+        )
+        .await
+    }
 
-    /// Take the kept snapshot of the cleared volume, or find it. It is the one
-    /// volume a snapshot keeps, so call this only after `clearing_progress`
-    /// returned `Succeeded` and `stop_clearing` returned: the driver can't check
-    /// either, and a snapshot of an uncleared volume would keep its sign-ins.
+    /// Take the kept snapshot of the cleared volume for `kind` + `capture_id`.
+    async fn keep_cleared_volume_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        snapshot_class: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Take the kept snapshot of the cleared volume (`CaptureKind::Snapshot`).
     async fn keep_cleared_volume(
         &self,
         placement: &Placement,
         snapshot_id: &str,
         snapshot_class: &str,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<()> {
+        self.keep_cleared_volume_for(
+            placement,
+            CaptureKind::Snapshot,
+            snapshot_id,
+            snapshot_class,
+        )
+        .await
+    }
 
-    /// Wait until this snapshot is ready, and return its size.
+    /// Wait until this snapshot for `kind` + `capture_id` is ready, and return
+    /// its size.
+    async fn wait_snapshot_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        stage: CaptureStage,
+        timeout: Duration,
+    ) -> anyhow::Result<String>;
+
+    /// Wait until this snapshot is ready (`CaptureKind::Snapshot`).
     async fn wait_snapshot(
         &self,
         placement: &Placement,
         snapshot_id: &str,
         stage: CaptureStage,
         timeout: Duration,
-    ) -> anyhow::Result<String>;
+    ) -> anyhow::Result<String> {
+        self.wait_snapshot_for(
+            placement,
+            CaptureKind::Snapshot,
+            snapshot_id,
+            stage,
+            timeout,
+        )
+        .await
+    }
 
-    /// The source volume's mode, as the raw snapshot recorded it.
+    /// The source volume's mode, as the raw snapshot for `kind` + `capture_id`
+    /// recorded it.
+    async fn raw_snapshot_mode_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<VolumeMode>;
+
+    /// The source volume's mode (`CaptureKind::Snapshot`).
     async fn raw_snapshot_mode(
         &self,
         placement: &Placement,
         snapshot_id: &str,
-    ) -> anyhow::Result<VolumeMode>;
+    ) -> anyhow::Result<VolumeMode> {
+        self.raw_snapshot_mode_for(placement, CaptureKind::Snapshot, snapshot_id)
+            .await
+    }
 
     /// Start clearing a restore of the raw snapshot, or find it started.
     async fn start_clearing(
@@ -1084,29 +1150,65 @@ pub trait RuntimeSnapshots: Send + Sync {
         opts: &ClearingOpts<'_>,
     ) -> anyhow::Result<()>;
 
+    async fn clearing_progress_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<ClearingProgress>;
+
     async fn clearing_progress(
         &self,
         placement: &Placement,
         snapshot_id: &str,
-    ) -> anyhow::Result<ClearingProgress>;
+    ) -> anyhow::Result<ClearingProgress> {
+        self.clearing_progress_for(placement, CaptureKind::Snapshot, snapshot_id)
+            .await
+    }
 
     /// Stop the clearing and wait until the volume is unmounted.
+    async fn stop_clearing_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()>;
+
+    /// Stop the clearing (`CaptureKind::Snapshot`).
     async fn stop_clearing(
         &self,
         placement: &Placement,
         snapshot_id: &str,
         timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.stop_clearing_for(placement, CaptureKind::Snapshot, snapshot_id, timeout)
+            .await
+    }
+
+    /// Delete what a capture made for `kind` + `capture_id`, the kept snapshot
+    /// only if asked. An error never stops the rest, because the raw snapshot
+    /// holds sign-ins whole.
+    async fn delete_capture_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        kept: KeptSnapshot,
+        timeout: Duration,
     ) -> anyhow::Result<()>;
 
-    /// Delete what a capture made, the kept snapshot only if asked. An error
-    /// never stops the rest, because the raw snapshot holds sign-ins whole.
+    /// Delete what a snapshot capture made (`CaptureKind::Snapshot`).
     async fn delete_capture(
         &self,
         placement: &Placement,
         snapshot_id: &str,
         kept: KeptSnapshot,
         timeout: Duration,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<()> {
+        self.delete_capture_for(placement, CaptureKind::Snapshot, snapshot_id, kept, timeout)
+            .await
+    }
 }
 
 /// What a member shows of where and how it runs, for the trust report. Each

@@ -5,9 +5,9 @@
 use super::*;
 use crate::sandbox::shadow_warm_pool_name;
 use crate::sandbox::snapshots::{
-    ClearingOpts, LABEL_SOURCE_VOLUME_MODE, VolumeMode, clearing_name, clearing_volume_name,
-    kept_snapshot_name, raw_snapshot_name, render_clearing_claim, render_clearing_pool,
-    render_clearing_template, render_volume_snapshot,
+    CaptureKind, ClearingOpts, LABEL_SOURCE_VOLUME_MODE, VolumeMode, clearing_capture_name,
+    clearing_capture_volume_name, kept_capture_name, raw_capture_name, render_clearing_claim_for,
+    render_clearing_pool_for, render_clearing_template, render_volume_snapshot,
 };
 
 /// What a VolumeSnapshot's status says.
@@ -154,9 +154,13 @@ impl SandboxClient {
         }
     }
 
-    /// The source volume mode the raw snapshot of `snapshot_id` recorded.
-    pub async fn raw_snapshot_volume_mode(&self, snapshot_id: &str) -> anyhow::Result<VolumeMode> {
-        let name = raw_snapshot_name(snapshot_id);
+    /// The source volume mode the raw snapshot of `kind` + `capture_id` recorded.
+    pub async fn raw_capture_volume_mode(
+        &self,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<VolumeMode> {
+        let name = raw_capture_name(kind, capture_id);
         let object = self
             .volume_snapshots()
             .get(&name)
@@ -170,6 +174,12 @@ impl SandboxClient {
             .map(String::as_str);
         VolumeMode::from_label(label)
             .ok_or_else(|| anyhow::anyhow!("VolumeSnapshot {name} records an unknown volume mode"))
+    }
+
+    /// The source volume mode the raw snapshot of `snapshot_id` recorded.
+    pub async fn raw_snapshot_volume_mode(&self, snapshot_id: &str) -> anyhow::Result<VolumeMode> {
+        self.raw_capture_volume_mode(CaptureKind::Snapshot, snapshot_id)
+            .await
     }
 
     pub async fn volume_snapshot_progress(
@@ -242,10 +252,16 @@ impl SandboxClient {
         let snapshot_id = opts.snapshot_id;
         let template: DynamicObject =
             serde_json::from_value(render_clearing_template(&self.namespace, opts))?;
-        let pool: DynamicObject =
-            serde_json::from_value(render_clearing_pool(&self.namespace, snapshot_id))?;
-        let claim: DynamicObject =
-            serde_json::from_value(render_clearing_claim(&self.namespace, snapshot_id))?;
+        let pool: DynamicObject = serde_json::from_value(render_clearing_pool_for(
+            opts.kind,
+            &self.namespace,
+            snapshot_id,
+        ))?;
+        let claim: DynamicObject = serde_json::from_value(render_clearing_claim_for(
+            opts.kind,
+            &self.namespace,
+            snapshot_id,
+        ))?;
         for (kind, api, object) in [
             ("SandboxTemplate", self.templates(), &template),
             ("SandboxWarmPool", self.warm_pools(), &pool),
@@ -260,9 +276,13 @@ impl SandboxClient {
         Ok(())
     }
 
-    /// Whether the clearing container has finished. Its Pod's name is its claim's.
-    pub async fn clearing_progress(&self, snapshot_id: &str) -> anyhow::Result<ClearingProgress> {
-        let name = clearing_name(snapshot_id);
+    /// Whether the clearing container has finished for `kind` + `capture_id`.
+    pub async fn clearing_capture_progress(
+        &self,
+        kind: CaptureKind,
+        capture_id: &str,
+    ) -> anyhow::Result<ClearingProgress> {
+        let name = clearing_capture_name(kind, capture_id);
         let pod = self
             .pods()
             .get_opt(&name)
@@ -273,15 +293,21 @@ impl SandboxClient {
             .map_or(ClearingProgress::Pending, clearing_progress))
     }
 
-    /// Stop the clearing Sandbox's Pod and wait until it is gone, which is when
-    /// its filesystem is unmounted. Suspending, not deleting, so the controller
-    /// doesn't start a new one. An already absent Sandbox is done.
-    pub async fn stop_clearing_pod(
+    /// Whether the clearing container has finished. Its Pod's name is its claim's.
+    pub async fn clearing_progress(&self, snapshot_id: &str) -> anyhow::Result<ClearingProgress> {
+        self.clearing_capture_progress(CaptureKind::Snapshot, snapshot_id)
+            .await
+    }
+
+    /// Stop the clearing Sandbox's Pod for `kind` + `capture_id` and wait until
+    /// it is gone, which is when its filesystem is unmounted.
+    pub async fn stop_clearing_capture_pod(
         &self,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        let name = clearing_name(snapshot_id);
+        let name = clearing_capture_name(kind, capture_id);
         let patch = serde_json::json!({ "spec": { "operatingMode": "Suspended" } });
         match self
             .sandboxes()
@@ -309,25 +335,32 @@ impl SandboxClient {
             .map_err(|_| anyhow::anyhow!("clearing Pod was not gone in time"))?
     }
 
-    /// Delete a capture's objects: its clearing Sandbox, its volume and the raw
-    /// snapshot, and with [`KeptSnapshot::Delete`] the kept one too. Every delete
-    /// is issued before any wait, because they hold each other: the snapshot
-    /// controller keeps a PVC while a snapshot of it isn't ready, and a snapshot
-    /// while a PVC is still restoring from it (external-snapshotter v8.6.0,
-    /// `isPVCBeingUsed`, `isVolumeBeingCreatedFromSnapshot`). Waiting on one first
-    /// could leave the raw snapshot undeleted behind a stuck kept snapshot, and
-    /// the raw snapshot and an uncleared volume hold sign-ins whole. An error
-    /// never stops the rest; the first is returned, and a retry finishes the job.
-    pub async fn delete_capture_objects(
+    /// Stop the clearing Sandbox's Pod and wait until it is gone, which is when
+    /// its filesystem is unmounted. Suspending, not deleting, so the controller
+    /// doesn't start a new one. An already absent Sandbox is done.
+    pub async fn stop_clearing_pod(
         &self,
         snapshot_id: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.stop_clearing_capture_pod(CaptureKind::Snapshot, snapshot_id, timeout)
+            .await
+    }
+
+    /// Delete a capture's objects for `kind` + `capture_id`: its clearing
+    /// Sandbox, its volume and the raw snapshot, and with [`KeptSnapshot::Delete`]
+    /// the kept one too.
+    pub async fn delete_capture_objects_for(
+        &self,
+        kind: CaptureKind,
+        capture_id: &str,
         kept: KeptSnapshot,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        let name = clearing_name(snapshot_id);
-        let volume = clearing_volume_name(snapshot_id);
-        let raw = raw_snapshot_name(snapshot_id);
-        let kept_name = kept_snapshot_name(snapshot_id);
+        let name = clearing_capture_name(kind, capture_id);
+        let volume = clearing_capture_volume_name(kind, capture_id);
+        let raw = raw_capture_name(kind, capture_id);
+        let kept_name = kept_capture_name(kind, capture_id);
         let snapshots = self.volume_snapshots();
         let volumes = self.persistent_volume_claims();
         let mut first_error = None;
@@ -372,6 +405,17 @@ impl SandboxClient {
         );
         note(delete_object("clearing SandboxTemplate", &self.templates(), &name).await);
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Delete a snapshot capture's objects (`CaptureKind::Snapshot`).
+    pub async fn delete_capture_objects(
+        &self,
+        snapshot_id: &str,
+        kept: KeptSnapshot,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.delete_capture_objects_for(CaptureKind::Snapshot, snapshot_id, kept, timeout)
+            .await
     }
 }
 
@@ -422,6 +466,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::sandbox::snapshots::{
+        clearing_name, clearing_volume_name, kept_snapshot_name, raw_snapshot_name,
+    };
 
     const ID: &str = "550e8400-e29b-41d4-a716-446655440000";
 

@@ -320,6 +320,13 @@ fn lifecycle_line(line: &mut Line, lifecycle: &AuditLifecycle, actor: &str) {
             }
             done("Snapshot taken")
         }
+        Action::ACTION_CHECKPOINT_TAKEN => {
+            if !lifecycle.checkpoint.is_empty() {
+                line.details
+                    .push(vec![Piece::text(lifecycle.checkpoint.clone())]);
+            }
+            done("Checkpoint taken")
+        }
         Action::ACTION_DELETED => done("Deleted"),
         Action::ACTION_UNSPECIFIED => done("Changed"),
     };

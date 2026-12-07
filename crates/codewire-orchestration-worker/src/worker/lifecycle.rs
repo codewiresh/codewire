@@ -1403,6 +1403,17 @@ pub async fn handle_environment_destroy(
         }
     }
 
+    if let Err(error) = super::checkpoints::delete_environment_checkpoints(ctx, env_id).await {
+        record_environment_error(
+            &svc,
+            authority,
+            env_id,
+            &format!("checkpoint cleanup: {error:#}"),
+        )
+        .await?;
+        return Err(anyhow::anyhow!("delete environment checkpoints: {error:#}"));
+    }
+
     if let Err(e) = svc
         .complete_external_cleanup(env_id, env.state == "destroyed", absence_proof)
         .await

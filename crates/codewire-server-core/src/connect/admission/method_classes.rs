@@ -292,6 +292,11 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     // Local identity tokens are minted only for a person's own sign-in.
     ("/codewire.v1.SandboxIdentityService/MintLocalIdentityToken", NeverKey),
 
+    ("/codewire.v1.CheckpointService/CreateCheckpoint", Needs(P::WriteSnapshots)),
+    ("/codewire.v1.CheckpointService/ListCheckpoints", EveryKey),
+    ("/codewire.v1.CheckpointService/GetCheckpoint", EveryKey),
+    ("/codewire.v1.CheckpointService/DeleteCheckpoint", Needs(P::DeleteSnapshots)),
+
     ("/codewire.v1.SnapshotService/CreateSnapshot", Needs(P::WriteSnapshots)),
     ("/codewire.v1.SnapshotService/ListSnapshots", EveryKey),
     ("/codewire.v1.SnapshotService/GetSnapshot", EveryKey),

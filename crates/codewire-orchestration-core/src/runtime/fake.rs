@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::{
-    CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress, ExecTarget,
-    FailedLiveResize, Incarnation, KeptSnapshot, MemberEvidence, MemberReplacement, Pick,
-    Placement, PoolBornClaim, PoolPass, PoolState, RenderingIntent, ResizeState, RuntimeAccess,
-    RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember, RuntimePools, RuntimeProbe,
-    RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown,
+    CaptureKind, CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress,
+    ExecTarget, FailedLiveResize, Incarnation, KeptSnapshot, MemberEvidence, MemberReplacement,
+    Pick, Placement, PoolBornClaim, PoolPass, PoolState, RenderingIntent, ResizeState,
+    RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember, RuntimePools,
+    RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown,
     ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool,
     WantedPools,
 };
@@ -793,16 +793,22 @@ impl RuntimeStorage for FakeRuntimeDriver {
 
 #[async_trait]
 impl RuntimeSnapshots for FakeRuntimeDriver {
-    async fn snapshot_volume(
+    async fn snapshot_volume_for(
         &self,
         _placement: &Placement,
+        kind: CaptureKind,
         snapshot_id: &str,
         _source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
     ) -> anyhow::Result<super::SnapshotCreateOutcome> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
         self.snapshot_calls.lock().unwrap().push(format!(
-            "raw {snapshot_id} {} {snapshot_class}",
+            "raw {prefix}{snapshot_id} {} {snapshot_class}",
             source_mode.as_str()
         ));
         if let Some(error) = self.raw_snapshot_error.lock().unwrap().clone() {
@@ -815,16 +821,22 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         }
     }
 
-    async fn keep_cleared_volume(
+    async fn keep_cleared_volume_for(
         &self,
         _placement: &Placement,
+        kind: CaptureKind,
         snapshot_id: &str,
         snapshot_class: &str,
     ) -> anyhow::Result<()> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
         self.snapshot_calls
             .lock()
             .unwrap()
-            .push(format!("keep {snapshot_id} {snapshot_class}"));
+            .push(format!("keep {prefix}{snapshot_id} {snapshot_class}"));
         let gate = self.keep_gate.lock().unwrap().take();
         if let Some((begun, release)) = gate {
             begun.send(()).expect("the test waits for the keep");
@@ -833,17 +845,23 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         Ok(())
     }
 
-    async fn wait_snapshot(
+    async fn wait_snapshot_for(
         &self,
         _placement: &Placement,
+        kind: CaptureKind,
         snapshot_id: &str,
         stage: CaptureStage,
         timeout: Duration,
     ) -> anyhow::Result<String> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
         self.snapshot_calls
             .lock()
             .unwrap()
-            .push(format!("wait {snapshot_id} {stage:?}"));
+            .push(format!("wait {prefix}{snapshot_id} {stage:?}"));
         self.wait_snapshot_timeouts
             .lock()
             .unwrap()
@@ -867,9 +885,10 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         }
     }
 
-    async fn raw_snapshot_mode(
+    async fn raw_snapshot_mode_for(
         &self,
         _placement: &Placement,
+        _kind: CaptureKind,
         _snapshot_id: &str,
     ) -> anyhow::Result<VolumeMode> {
         anyhow::bail!("not scripted")
@@ -883,38 +902,51 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         anyhow::bail!("not scripted")
     }
 
-    async fn clearing_progress(
+    async fn clearing_progress_for(
         &self,
         _placement: &Placement,
+        _kind: CaptureKind,
         _snapshot_id: &str,
     ) -> anyhow::Result<ClearingProgress> {
         anyhow::bail!("not scripted")
     }
 
-    async fn stop_clearing(
+    async fn stop_clearing_for(
         &self,
         _placement: &Placement,
+        kind: CaptureKind,
         snapshot_id: &str,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
         self.snapshot_calls
             .lock()
             .unwrap()
-            .push(format!("stop {snapshot_id}"));
+            .push(format!("stop {prefix}{snapshot_id}"));
         Ok(())
     }
 
-    async fn delete_capture(
+    async fn delete_capture_for(
         &self,
         _placement: &Placement,
+        kind: CaptureKind,
         snapshot_id: &str,
         kept: KeptSnapshot,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
         self.snapshot_calls
             .lock()
             .unwrap()
-            .push(format!("delete {snapshot_id} {kept:?}"));
+            .push(format!("delete {prefix}{snapshot_id} {kept:?}"));
         Ok(())
     }
 }

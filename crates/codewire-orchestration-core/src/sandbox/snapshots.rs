@@ -195,6 +195,7 @@ pub fn render_volume_snapshot(
 
 /// What a clearing Sandbox needs from the deployment and the raw snapshot.
 pub struct ClearingOpts<'a> {
+    pub kind: CaptureKind,
     pub snapshot_id: &'a str,
     pub support_image: &'a str,
     pub runtime_class: &'a str,
@@ -214,7 +215,7 @@ pub struct ClearingOpts<'a> {
 /// the host never parses the guest's filesystem. Nothing mounts it, so the
 /// container holds no `SYS_ADMIN` (#4013).
 pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Value {
-    let name = clearing_name(opts.snapshot_id);
+    let name = clearing_capture_name(opts.kind, opts.snapshot_id);
     let (command, storage) = match opts.volume_mode {
         VolumeMode::Filesystem => (
             json!([SUPPORT_IMAGE_CW, CLEARING_COMMAND, CLEARING_MOUNT_PATH]),
@@ -304,7 +305,7 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
         "dataSource": {
             "apiGroup": "snapshot.storage.k8s.io",
             "kind": "VolumeSnapshot",
-            "name": raw_snapshot_name(opts.snapshot_id),
+            "name": raw_capture_name(opts.kind, opts.snapshot_id),
         },
     });
     if opts.volume_mode == VolumeMode::Block {
@@ -342,11 +343,9 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
     })
 }
 
-/// The zero-replica shadow pool a claim needs. It holds no members, so nothing
-/// can adopt from it. The pool's identity label names the snapshot, which no
-/// environment's selector ever matches.
-pub fn render_clearing_pool(namespace: &str, snapshot_id: &str) -> Value {
-    let template = clearing_name(snapshot_id);
+/// The zero-replica shadow pool a claim needs for `kind` + `snapshot_id`.
+pub fn render_clearing_pool_for(kind: CaptureKind, namespace: &str, snapshot_id: &str) -> Value {
+    let template = clearing_capture_name(kind, snapshot_id);
     let mut pool = render_sandbox_shadow_pool(
         namespace,
         &shadow_warm_pool_name(&template),
@@ -358,8 +357,15 @@ pub fn render_clearing_pool(namespace: &str, snapshot_id: &str) -> Value {
     pool
 }
 
-pub fn render_clearing_claim(namespace: &str, snapshot_id: &str) -> Value {
-    let template = clearing_name(snapshot_id);
+/// The zero-replica shadow pool a claim needs. It holds no members, so nothing
+/// can adopt from it. The pool's identity label names the snapshot, which no
+/// environment's selector ever matches.
+pub fn render_clearing_pool(namespace: &str, snapshot_id: &str) -> Value {
+    render_clearing_pool_for(CaptureKind::Snapshot, namespace, snapshot_id)
+}
+
+pub fn render_clearing_claim_for(kind: CaptureKind, namespace: &str, snapshot_id: &str) -> Value {
+    let template = clearing_capture_name(kind, snapshot_id);
     json!({
         "apiVersion": EXTENSIONS_API_VERSION,
         "kind": "SandboxClaim",
@@ -373,6 +379,10 @@ pub fn render_clearing_claim(namespace: &str, snapshot_id: &str) -> Value {
         },
         "spec": { "warmPoolRef": { "name": shadow_warm_pool_name(&template) } },
     })
+}
+
+pub fn render_clearing_claim(namespace: &str, snapshot_id: &str) -> Value {
+    render_clearing_claim_for(CaptureKind::Snapshot, namespace, snapshot_id)
 }
 
 /// A Kubernetes quantity in bytes, for the binary and plain forms a volume's
@@ -402,6 +412,7 @@ mod tests {
 
     fn opts() -> ClearingOpts<'static> {
         ClearingOpts {
+            kind: CaptureKind::Snapshot,
             snapshot_id: ID,
             support_image: "registry.example/daemon@sha256:abc",
             runtime_class: "commodity",
@@ -659,6 +670,27 @@ mod tests {
 
     #[test]
     fn a_standard_vm_live_checkpoint_restore_runs_live_checkpoint_verification() {
+        let template = render_clearing_template(
+            "dev-sandboxes",
+            &ClearingOpts {
+                kind: CaptureKind::Checkpoint,
+                volume_mode: VolumeMode::StandardVmLiveCheckpoint,
+                ..opts()
+            },
+        );
+        assert_eq!(
+            template["metadata"]["name"],
+            clearing_capture_name(CaptureKind::Checkpoint, ID)
+        );
+        assert_eq!(
+            template["spec"]["volumeClaimTemplates"][0]["spec"]["dataSource"]["name"],
+            raw_capture_name(CaptureKind::Checkpoint, ID)
+        );
+        assert_eq!(
+            render_clearing_claim_for(CaptureKind::Checkpoint, "dev-sandboxes", ID)["metadata"]["name"],
+            clearing_capture_name(CaptureKind::Checkpoint, ID)
+        );
+
         let template = render_clearing_template(
             "dev-sandboxes",
             &ClearingOpts {

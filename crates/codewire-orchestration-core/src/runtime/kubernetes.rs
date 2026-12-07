@@ -29,20 +29,24 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DynamicObject};
 
 use super::{
-    CaptureStage, ClaimCreated, ClaimRef, ClearingOpts, ClearingProgress, FailedLiveResize,
-    Incarnation, Isolation, KeptSnapshot, MemberFacts, MemberReplacement, NamedNetworkPolicy,
-    NetworkPolicyFacts, Pick, Placement, PoolBornClaim, PoolPass, PoolState, RenderingIntent,
-    ResizeState, RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts, RuntimeLifecycle,
-    RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools, RuntimeProbe,
-    RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown, ScaledDownRuntime,
-    VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
-    WorkspaceVolume,
+    CaptureKind, CaptureStage, ClaimCreated, ClaimRef, ClearingOpts, ClearingProgress,
+    FailedLiveResize, Incarnation, Isolation, KeptSnapshot, MemberFacts, MemberReplacement,
+    NamedNetworkPolicy, NetworkPolicyFacts, Pick, Placement, PoolBornClaim, PoolPass, PoolState,
+    RenderingIntent, ResizeState, RuntimeAttestation, RuntimeClaims, RuntimeDriver, RuntimeFacts,
+    RuntimeLifecycle, RuntimeMember, RuntimeObservation, RuntimeObservations, RuntimePools,
+    RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeTeardown,
+    ScaledDownRuntime, VerifiedChain, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef,
+    WantedPool, WantedPools, WorkspaceVolume,
 };
 #[cfg(test)]
 use super::{ClaimReadiness, ExecTarget};
 use crate::sandbox::client::SandboxClient;
 #[cfg(test)]
 use crate::sandbox::host_keys::HostKeyStore;
+use crate::sandbox::snapshots::{
+    clearing_capture_volume_name, kept_capture_name, raw_capture_name,
+};
+#[cfg(test)]
 use crate::sandbox::snapshots::{clearing_volume_name, kept_snapshot_name, raw_snapshot_name};
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::template::{
@@ -1305,19 +1309,20 @@ impl RuntimeStorage for KubernetesDriver {
 
 #[async_trait]
 impl RuntimeSnapshots for KubernetesDriver {
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
-    async fn snapshot_volume(
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn snapshot_volume_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         source: &VolumeIdentity,
         source_mode: VolumeMode,
         snapshot_class: &str,
     ) -> anyhow::Result<super::SnapshotCreateOutcome> {
         self.sandbox_client(placement)
             .ensure_volume_snapshot(
-                &raw_snapshot_name(snapshot_id),
-                snapshot_id,
+                &raw_capture_name(kind, capture_id),
+                capture_id,
                 &source.pvc_name,
                 snapshot_class,
                 Some(source_mode),
@@ -1325,18 +1330,19 @@ impl RuntimeSnapshots for KubernetesDriver {
             .await
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
-    async fn keep_cleared_volume(
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn keep_cleared_volume_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         snapshot_class: &str,
     ) -> anyhow::Result<()> {
         self.sandbox_client(placement)
             .ensure_volume_snapshot(
-                &kept_snapshot_name(snapshot_id),
-                snapshot_id,
-                &clearing_volume_name(snapshot_id),
+                &kept_capture_name(kind, capture_id),
+                capture_id,
+                &clearing_capture_volume_name(kind, capture_id),
                 snapshot_class,
                 None,
             )
@@ -1344,34 +1350,36 @@ impl RuntimeSnapshots for KubernetesDriver {
             .map(|_| ())
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
-    async fn wait_snapshot(
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn wait_snapshot_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         stage: CaptureStage,
         timeout: Duration,
     ) -> anyhow::Result<String> {
         let name = match stage {
-            CaptureStage::Raw => raw_snapshot_name(snapshot_id),
-            CaptureStage::Kept => kept_snapshot_name(snapshot_id),
+            CaptureStage::Raw => raw_capture_name(kind, capture_id),
+            CaptureStage::Kept => kept_capture_name(kind, capture_id),
         };
         self.sandbox_client(placement)
             .wait_for_volume_snapshot(&name, timeout)
             .await
     }
 
-    async fn raw_snapshot_mode(
+    async fn raw_snapshot_mode_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
     ) -> anyhow::Result<VolumeMode> {
         self.sandbox_client(placement)
-            .raw_snapshot_volume_mode(snapshot_id)
+            .raw_capture_volume_mode(kind, capture_id)
             .await
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %opts.snapshot_id))]
+    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %opts.snapshot_id, kind = ?opts.kind))]
     async fn start_clearing(
         &self,
         placement: &Placement,
@@ -1382,38 +1390,41 @@ impl RuntimeSnapshots for KubernetesDriver {
             .await
     }
 
-    async fn clearing_progress(
+    async fn clearing_progress_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
     ) -> anyhow::Result<ClearingProgress> {
         self.sandbox_client(placement)
-            .clearing_progress(snapshot_id)
+            .clearing_capture_progress(kind, capture_id)
             .await
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
-    async fn stop_clearing(
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn stop_clearing_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
         self.sandbox_client(placement)
-            .stop_clearing_pod(snapshot_id, timeout)
+            .stop_clearing_capture_pod(kind, capture_id, timeout)
             .await
     }
 
-    #[tracing::instrument(level = "debug", skip_all, fields(snapshot_id = %snapshot_id))]
-    async fn delete_capture(
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn delete_capture_for(
         &self,
         placement: &Placement,
-        snapshot_id: &str,
+        kind: CaptureKind,
+        capture_id: &str,
         kept: KeptSnapshot,
         timeout: Duration,
     ) -> anyhow::Result<()> {
         self.sandbox_client(placement)
-            .delete_capture_objects(snapshot_id, kept, timeout)
+            .delete_capture_objects_for(kind, capture_id, kept, timeout)
             .await
     }
 }

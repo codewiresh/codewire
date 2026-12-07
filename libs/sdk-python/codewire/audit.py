@@ -84,6 +84,7 @@ AuditLifecycle = TypedDict("AuditLifecycle", {
     "to": AuditSize | None,
     "snapshot": str,
     "idle_stop_seconds": int,
+    "checkpoint": str,
 })
 
 
@@ -225,6 +226,7 @@ def _lifecycle(value: pb.AuditLifecycle) -> AuditLifecycle:
         "to": _size(value, "to"),
         "snapshot": value.snapshot,
         "idle_stop_seconds": value.idle_stop_seconds,
+        "checkpoint": value.checkpoint,
     }
 
 

@@ -1,0 +1,276 @@
+//! Connect-RPC adapter for hosted per-Sandbox VM checkpoints (#6819).
+
+use std::sync::Arc;
+
+use buffa_types::Timestamp;
+use chrono::{DateTime, Utc};
+use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
+use codewire_proto::codewire::v1::{
+    Checkpoint, CheckpointService, CheckpointState, CreateCheckpointRequest,
+    CreateCheckpointResponse, DeleteCheckpointRequest, DeleteCheckpointResponse,
+    GetCheckpointRequest, GetCheckpointResponse, ListCheckpointsRequest, ListCheckpointsResponse,
+    SnapshotLiveCheckpoint,
+};
+use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
+use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
+
+use crate::api::ApiState;
+use crate::api::checkpoints::{
+    CheckpointRow, create_checkpoint_core, delete_checkpoint_core, get_checkpoint_core,
+    list_checkpoints_core,
+};
+
+pub fn router(state: ApiState) -> connectrpc::Router {
+    connectrpc::Router::new().add_service(Arc::new(CheckpointConnectService { state }))
+}
+
+struct CheckpointConnectService {
+    state: ApiState,
+}
+
+#[allow(refining_impl_trait)]
+impl CheckpointService for CheckpointConnectService {
+    async fn create_checkpoint(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, CreateCheckpointRequest>,
+    ) -> ServiceResult<CreateCheckpointResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let row = create_checkpoint_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let taken = crate::audit::What::Lifecycle(crate::audit::Lifecycle::CheckpointTaken {
+            checkpoint: row.name.clone(),
+        });
+        super::audit::record_action(
+            &self.state.pool,
+            auth_context(&ctx).ok(),
+            &user,
+            request.org_id,
+            request.environment_id,
+            taken,
+        )
+        .await;
+        connectrpc::Response::ok(CreateCheckpointResponse {
+            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn list_checkpoints(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListCheckpointsRequest>,
+    ) -> ServiceResult<ListCheckpointsResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let rows =
+            list_checkpoints_core(&self.state, &user, request.org_id, request.environment_id)
+                .await
+                .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListCheckpointsResponse {
+            checkpoints: rows
+                .into_iter()
+                .map(|row| self.proto_checkpoint(row))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_checkpoint(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetCheckpointRequest>,
+    ) -> ServiceResult<GetCheckpointResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let row = get_checkpoint_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.checkpoint_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(GetCheckpointResponse {
+            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn delete_checkpoint(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, DeleteCheckpointRequest>,
+    ) -> ServiceResult<DeleteCheckpointResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let row = delete_checkpoint_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.checkpoint_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(DeleteCheckpointResponse {
+            checkpoint: Some(self.proto_checkpoint(row)).into(),
+            ..Default::default()
+        })
+    }
+}
+
+impl CheckpointConnectService {
+    fn proto_checkpoint(&self, row: CheckpointRow) -> Checkpoint {
+        let current_runtime_digest = self
+            .state
+            .sandbox_cfg
+            .standard_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.runtime_image_digest());
+        proto_checkpoint(row, current_runtime_digest)
+    }
+}
+
+fn proto_state(state: &str) -> CheckpointState {
+    match state {
+        "capturing" => CheckpointState::Capturing,
+        "ready" => CheckpointState::Ready,
+        "failed" => CheckpointState::Failed,
+        "deleting" => CheckpointState::Deleting,
+        _ => CheckpointState::Unspecified,
+    }
+}
+
+fn proto_timestamp(value: DateTime<Utc>) -> Timestamp {
+    Timestamp::from_unix(
+        value.timestamp(),
+        i32::try_from(value.timestamp_subsec_nanos()).unwrap_or(0),
+    )
+}
+
+fn proto_checkpoint(row: CheckpointRow, current_runtime_digest: Option<&str>) -> Checkpoint {
+    let live_checkpoint = row
+        .live_checkpoint_record
+        .as_ref()
+        .and_then(LiveCheckpointMetadata::from_metadata_json)
+        .map(|meta| {
+            let (restorable_live, unavailable_reason) =
+                match meta.runtime_live_restore_status(current_runtime_digest) {
+                    Ok(()) => (true, String::new()),
+                    Err(reason) => (false, reason.to_owned()),
+                };
+            SnapshotLiveCheckpoint {
+                memory_bytes: meta.memory_bytes,
+                vcpu_count: u32::from(meta.vcpu_count),
+                memory_mib: meta.memory_mib,
+                disk_gib: meta.disk_gib,
+                restorable_live,
+                live_restore_unavailable_reason: unavailable_reason,
+                ..Default::default()
+            }
+        });
+    Checkpoint {
+        id: row.id,
+        org_id: row.org_id,
+        environment_id: row.environment_id,
+        name: row.name,
+        state: proto_state(&row.state).into(),
+        failure_code: row.failure_code,
+        size_bytes: row.size_bytes,
+        live_checkpoint: live_checkpoint.into(),
+        created_at: Some(proto_timestamp(row.created_at)).into(),
+        updated_at: Some(proto_timestamp(row.updated_at)).into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(live_checkpoint_record: Option<serde_json::Value>) -> CheckpointRow {
+        let now = Utc::now();
+        CheckpointRow {
+            id: "ckpt-1".to_owned(),
+            org_id: "org-1".to_owned(),
+            environment_id: "env-1".to_owned(),
+            name: "before-refactor".to_owned(),
+            state: "ready".to_owned(),
+            failure_code: None,
+            size_bytes: Some(60 << 30),
+            live_checkpoint_record,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn proto_checkpoint_maps_metadata_and_runtime_digest_compatibility() {
+        let pending = proto_checkpoint(sample_row(None), None);
+        assert!(pending.live_checkpoint.as_option().is_none());
+        assert_eq!(pending.environment_id, "env-1");
+
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        let digest_b = format!("sha256:{}", "b".repeat(64));
+        let meta = LiveCheckpointMetadata {
+            restore_generation: 2,
+            vmm_sha256: "1".repeat(64),
+            runtime_image_digest: digest_a.clone(),
+            image_disk_id: "2".repeat(64),
+            build_id: "3".repeat(32),
+            config_sha256: "4".repeat(64),
+            state_sha256: "5".repeat(64),
+            memory_bytes: 4_294_967_296,
+            vcpu_count: 4,
+            memory_mib: 8192,
+            disk_gib: 60,
+            at_unix_ms: 1_764_249_000_000,
+            ca_cert_sha256: None,
+        }
+        .to_metadata_json();
+
+        let compatible = proto_checkpoint(sample_row(Some(meta.clone())), Some(&digest_a));
+        let ckpt = compatible
+            .live_checkpoint
+            .as_option()
+            .expect("live_checkpoint populated");
+        assert_eq!(ckpt.memory_bytes, 4_294_967_296);
+        assert_eq!(ckpt.vcpu_count, 4);
+        assert_eq!(ckpt.memory_mib, 8192);
+        assert_eq!(ckpt.disk_gib, 60);
+        assert!(ckpt.restorable_live);
+        assert!(ckpt.live_restore_unavailable_reason.is_empty());
+
+        let mismatch = proto_checkpoint(sample_row(Some(meta.clone())), Some(&digest_b));
+        let ckpt = mismatch
+            .live_checkpoint
+            .as_option()
+            .expect("live_checkpoint populated");
+        assert!(!ckpt.restorable_live);
+        assert_eq!(
+            ckpt.live_restore_unavailable_reason,
+            "runtime_image_digest_mismatch"
+        );
+
+        let no_runtime = proto_checkpoint(sample_row(Some(meta)), None);
+        let ckpt = no_runtime
+            .live_checkpoint
+            .as_option()
+            .expect("live_checkpoint populated");
+        assert!(!ckpt.restorable_live);
+        assert_eq!(
+            ckpt.live_restore_unavailable_reason,
+            "standard_runtime_unavailable"
+        );
+    }
+}

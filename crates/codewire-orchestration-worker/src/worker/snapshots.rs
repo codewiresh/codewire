@@ -25,10 +25,13 @@ mod quiesce;
 #[cfg(test)]
 mod tests;
 
-use quiesce::{
+pub(super) use quiesce::{
     CaptureMode, CaptureSourceRow, LiveQuiescer, QuiesceConfig, ResumeGuard, RuntimeLiveQuiescer,
-    SnapshotLogBaseline, ask_suspend_with_retry, classify_capture_source, latest_pause_state,
-    wait_for_existing_pause, wait_for_fresh_pause,
+    classify_capture_source,
+};
+use quiesce::{
+    SnapshotLogBaseline, ask_suspend_with_retry, latest_pause_state, wait_for_existing_pause,
+    wait_for_fresh_pause,
 };
 
 use super::WorkerContext;
@@ -54,26 +57,28 @@ pub const FAILURE_CLEARING: &str = "clearing_failed";
 pub const FAILURE_CAPTURE: &str = "capture_failed";
 
 /// How long the clearing container may take to start and finish.
-const CLEARING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(super) const CLEARING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The rate a Block clearing's timeout plans for, if every range fell back to
 /// writes: a third of the 80 GiB worst case measured on Dev (211.4 s to write,
 /// 32.5 s to read back, 2026-11-01).
 const BLOCK_CLEARING_PLANNED_BYTES_PER_SECOND: u64 = 128 * 1024 * 1024;
 /// The longest a Block clearing may wait, inside its activity's 30 minutes.
 const BLOCK_CLEARING_TIMEOUT_CAP: Duration = Duration::from_secs(25 * 60);
-const CLEARING_POLL: Duration = Duration::from_secs(1);
+pub(super) const CLEARING_POLL: Duration = Duration::from_secs(1);
 /// How long one Kubernetes teardown or the kept snapshot may take.
-const OBJECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(super) const OBJECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A capture or delete untouched for this long may have no workflow.
-const STRANDED_AFTER_MINUTES: i32 = 15;
+pub(super) const STRANDED_AFTER_MINUTES: i32 = 15;
 /// How long organization deletion waits for captures in progress.
-const CAPTURE_SETTLE_LIMIT: Duration = Duration::from_secs(10 * 60);
+pub(super) const CAPTURE_SETTLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// Outer timeout for `capture_raw`, covering live `vm.snapshot` memory dump
 /// (up to `QuiesceConfig::snapshot_pause_wait_timeout`) plus raw CSI
 /// `VolumeSnapshot` creation while keeping the source lock bounded (#7242).
-const LIVE_SNAPSHOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) const LIVE_SNAPSHOT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(180);
 
-fn require_runtime(ctx: &WorkerContext) -> anyhow::Result<(&dyn RuntimeDriver, Placement)> {
+pub(super) fn require_runtime(
+    ctx: &WorkerContext,
+) -> anyhow::Result<(&dyn RuntimeDriver, Placement)> {
     let runtime = ctx
         .runtime
         .as_deref()
@@ -81,7 +86,7 @@ fn require_runtime(ctx: &WorkerContext) -> anyhow::Result<(&dyn RuntimeDriver, P
     Ok((runtime, Placement::new(&ctx.sandbox_cfg.sandbox_namespace)))
 }
 
-fn snapshot_class(ctx: &WorkerContext) -> anyhow::Result<&str> {
+pub(super) fn snapshot_class(ctx: &WorkerContext) -> anyhow::Result<&str> {
     let class = ctx.sandbox_cfg.volume_snapshot_class.as_str();
     anyhow::ensure!(!class.is_empty(), "hosted snapshots are not configured");
     Ok(class)
@@ -123,7 +128,7 @@ async fn lock_capturing_for_update(
 
 /// Whether `environment_id`'s live bound Pod ran with `interception = true`
 /// (#4002). Fails closed (`false`) if unbound, released, false, or undecided.
-async fn source_live_interception(
+pub(super) async fn source_live_interception(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     environment_id: &str,
 ) -> anyhow::Result<bool> {
@@ -221,7 +226,7 @@ fn effective_clearing_volume_mode(
 /// The RuntimeClass a clearing Pod runs under. `standard` only admits
 /// `pod-runtime`, whereas a clearing Pod runs the support image inside a Kata
 /// VM so untrusted guest filesystems are never parsed on the host.
-fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
+pub(super) fn clearing_runtime_class(profile_runtime_class: &str) -> &str {
     if profile_runtime_class == RUNTIME_CLASS_STANDARD {
         RUNTIME_CLASS_COMMODITY
     } else {
@@ -268,15 +273,15 @@ pub async fn capture_raw(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::Resu
     .await
 }
 
-struct QuiesceTarget<'a> {
-    namespace: &'a str,
-    environment_id: &'a str,
-    known_pod_name: &'a str,
+pub(super) struct QuiesceTarget<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) environment_id: &'a str,
+    pub(super) known_pod_name: &'a str,
     /// True ONLY when the live source binding has `interception = true` (#4002).
-    source_interception: bool,
+    pub(super) source_interception: bool,
 }
 
-enum QuiesceOutcome {
+pub(super) enum QuiesceOutcome {
     Proceed { captured: Option<CapturedRecord> },
     TerminalFailure(String),
 }
@@ -381,7 +386,7 @@ async fn quiesce_suspended_for_live_checkpoint(
 /// Quiesces a running `standard` source according to `mode`. Returns
 /// [`QuiesceOutcome::TerminalFailure`] with `FAILURE_NOT_STOPPED` when an older
 /// running Pod cannot suspend.
-async fn quiesce_source(
+pub(super) async fn quiesce_source(
     quiescer: &dyn LiveQuiescer,
     mode: CaptureMode,
     target: QuiesceTarget<'_>,
@@ -510,7 +515,7 @@ struct RawCaptureOpts<'a> {
 
 /// Remaining wait budget for raw CSI `VolumeSnapshot` readiness inside
 /// `capture_raw`'s outer `capture_timeout`.
-fn raw_snapshot_wait_timeout(capture_timeout: Duration, elapsed: Duration) -> Duration {
+pub(super) fn raw_snapshot_wait_timeout(capture_timeout: Duration, elapsed: Duration) -> Duration {
     capture_timeout.saturating_sub(elapsed)
 }
 
@@ -802,6 +807,7 @@ pub async fn run_clearing(
         Err(_) => cfg.workspace_storage_class.clone(),
     };
     let opts = ClearingOpts {
+        kind: crate::runtime::CaptureKind::Snapshot,
         snapshot_id,
         support_image: cfg.support_image(),
         runtime_class: clearing_runtime_class(&profile.runtime_class_name),
@@ -889,7 +895,11 @@ fn parse_standard_vm_report(report: &str) -> Option<(&str, &str, &str)> {
 /// `--standard-vm`). For Block, warns when any range was overwritten because
 /// discards didn't clear it; for StandardVm, logs `logins`, `trees` and `ms`
 /// at info level and warns if the report is missing or malformed.
-fn log_clearing_report(snapshot_id: &str, volume_mode: VolumeMode, report: Option<&str>) {
+pub(super) fn log_clearing_report(
+    snapshot_id: &str,
+    volume_mode: VolumeMode,
+    report: Option<&str>,
+) {
     match volume_mode {
         VolumeMode::Filesystem => return,
         VolumeMode::StandardVm | VolumeMode::StandardVmLiveCheckpoint => {
@@ -978,7 +988,7 @@ pub async fn keep_and_finish(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
 /// `standard` snapshot records its billed workspace disk rather than its
 /// unbilled PVC hibernate / `oci-pull` headroom (#7157).
 #[derive(sqlx::FromRow)]
-struct SourceDiskSizingRow {
+pub(super) struct SourceDiskSizingRow {
     runtime_profile: String,
     disk_gb: i32,
 }
@@ -989,7 +999,7 @@ struct SourceDiskSizingRow {
 /// billed `disk_gb` (clamped to `restore_bytes` if the source grew during
 /// clearing) keeps matching-disk restores working without inflating each
 /// generation. Non-`standard` profiles keep the CSI `restoreSize`.
-fn snapshot_recorded_size_bytes(
+pub(super) fn snapshot_recorded_size_bytes(
     source: Option<&SourceDiskSizingRow>,
     restore_bytes: Option<i64>,
 ) -> Option<i64> {

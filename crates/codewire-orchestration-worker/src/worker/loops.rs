@@ -363,6 +363,9 @@ async fn run_reconciliation(ctx: &WorkerContext) {
     if let Err(error) = super::snapshots::reconcile_snapshots(ctx).await {
         tracing::warn!(error = %error, "reconciler: hosted snapshot reconcile failed");
     }
+    if let Err(error) = super::checkpoints::reconcile_checkpoints(ctx).await {
+        tracing::warn!(error = %error, "reconciler: hosted checkpoint reconcile failed");
+    }
     // Trial expiry checks stay with the Go reconciler until the
     // billing-usage port (billing concern, not orchestration).
 }

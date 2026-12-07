@@ -193,6 +193,7 @@ message AuditLifecycle {
     ACTION_RESIZED = 5;
     ACTION_SNAPSHOT_TAKEN = 6;
     ACTION_DELETED = 7;
+    ACTION_CHECKPOINT_TAKEN = 8;
   }
   Action action = 1;
   // Why the platform did it; unspecified when a person did.
@@ -208,6 +209,8 @@ message AuditLifecycle {
   // Stopped for being idle: the idle timeout the Sandbox had then, in
   // seconds; 0 when not known.
   uint32 idle_stop_seconds = 8;
+  // Checkpoint taken (#6819).
+  string checkpoint = 9;
 }
 
 message AuditPolicyChange {

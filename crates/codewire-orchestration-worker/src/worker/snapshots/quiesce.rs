@@ -35,7 +35,7 @@ const CLOCK_SLACK_MS: i64 = 5_000;
 
 /// How a source environment's disk is captured (#3046, #7116).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CaptureMode {
+pub(in crate::worker) enum CaptureMode {
     /// Source is stopped (including hibernated); disk is captured directly.
     Stopped,
     /// Source is a running `standard` Sandbox already VM-paused
@@ -50,15 +50,15 @@ pub(super) enum CaptureMode {
 
 /// Source environment columns read under `FOR NO KEY UPDATE` during raw capture.
 #[derive(Debug, sqlx::FromRow)]
-pub(super) struct CaptureSourceRow {
-    pub(super) state: String,
-    pub(super) desired_state: String,
-    pub(super) isolation_tier: String,
-    pub(super) runtime_profile: String,
-    pub(super) suspended_at: Option<DateTime<Utc>>,
-    pub(super) cpu_millicores: i32,
-    pub(super) memory_mb: i32,
-    pub(super) disk_gb: i32,
+pub(in crate::worker) struct CaptureSourceRow {
+    pub(in crate::worker) state: String,
+    pub(in crate::worker) desired_state: String,
+    pub(in crate::worker) isolation_tier: String,
+    pub(in crate::worker) runtime_profile: String,
+    pub(in crate::worker) suspended_at: Option<DateTime<Utc>>,
+    pub(in crate::worker) cpu_millicores: i32,
+    pub(in crate::worker) memory_mb: i32,
+    pub(in crate::worker) disk_gb: i32,
 }
 
 /// Decides whether a source environment may be captured and how.
@@ -68,7 +68,7 @@ pub(super) struct CaptureSourceRow {
 /// captured directly; a running `standard` environment in `running/started` is
 /// captured live (quiesced when active, or kept paused when `suspended_at` is
 /// already set).
-pub(super) fn classify_capture_source(row: &CaptureSourceRow) -> Option<CaptureMode> {
+pub(in crate::worker) fn classify_capture_source(row: &CaptureSourceRow) -> Option<CaptureMode> {
     if row.isolation_tier == "confidential" {
         return None;
     }
@@ -88,18 +88,18 @@ pub(super) fn classify_capture_source(row: &CaptureSourceRow) -> Option<CaptureM
 
 /// Timing bounds for live snapshot quiesce and guaranteed resume.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct QuiesceConfig {
-    pub(super) suspend_busy_retry_timeout: Duration,
-    pub(super) suspend_busy_retry_interval: Duration,
-    pub(super) pause_wait_timeout: Duration,
+pub(in crate::worker) struct QuiesceConfig {
+    pub(in crate::worker) suspend_busy_retry_timeout: Duration,
+    pub(in crate::worker) suspend_busy_retry_interval: Duration,
+    pub(in crate::worker) pause_wait_timeout: Duration,
     /// Longer wait budget when `capture_memory = true` asks `pod-runtime` to
     /// seal Cloud Hypervisor `vm.snapshot` memory files before emitting
     /// `vm-pause-record {"event":"paused"}` (#7242).
-    pub(super) snapshot_pause_wait_timeout: Duration,
-    pub(super) pause_poll_interval: Duration,
-    pub(super) wake_attempt_timeout: Duration,
-    pub(super) wake_max_attempts: usize,
-    pub(super) wake_retry_backoff: Duration,
+    pub(in crate::worker) snapshot_pause_wait_timeout: Duration,
+    pub(in crate::worker) pause_poll_interval: Duration,
+    pub(in crate::worker) wake_attempt_timeout: Duration,
+    pub(in crate::worker) wake_max_attempts: usize,
+    pub(in crate::worker) wake_retry_backoff: Duration,
 }
 
 impl Default for QuiesceConfig {
@@ -184,9 +184,9 @@ pub(super) fn observed_existing_pause(records: &[Record], suspended_at: DateTime
 /// Host-observed pause and live-snapshot records parsed from one read of
 /// `cw __pod-runtime`'s container logs.
 #[derive(Debug, Clone, Default)]
-pub(super) struct RuntimeLogRecords {
-    pub(super) pause: Vec<Record>,
-    pub(super) snapshot: Vec<snapshot_records::Logged>,
+pub(in crate::worker) struct RuntimeLogRecords {
+    pub(in crate::worker) pause: Vec<Record>,
+    pub(in crate::worker) snapshot: Vec<snapshot_records::Logged>,
 }
 
 /// Cursor captured before `DaemonService/Suspend` so a live snapshot capture
@@ -244,7 +244,7 @@ pub(super) fn observed_fresh_snapshot_capture(
 /// disposable-DB tests can drive every quiesce, failure, and timeout path
 /// without a Kubernetes cluster.
 #[async_trait]
-pub(super) trait LiveQuiescer: Send + Sync {
+pub(in crate::worker) trait LiveQuiescer: Send + Sync {
     async fn resolve_pod_name(
         &self,
         namespace: &str,
@@ -272,14 +272,14 @@ pub(super) trait LiveQuiescer: Send + Sync {
 
 /// Production [`LiveQuiescer`] backed by the worker's `RuntimeDriver` and
 /// daemon RPC helpers.
-pub(super) struct RuntimeLiveQuiescer {
+pub(in crate::worker) struct RuntimeLiveQuiescer {
     pool: PgPool,
     runtime: Arc<dyn RuntimeDriver>,
     session_secret: Zeroizing<String>,
 }
 
 impl RuntimeLiveQuiescer {
-    pub(super) fn new(
+    pub(in crate::worker) fn new(
         pool: PgPool,
         runtime: Arc<dyn RuntimeDriver>,
         session_secret: String,
@@ -589,7 +589,7 @@ enum GuardAction {
 ///   was not confirmed before unwinding or cancellation.
 ///
 /// Never armed for stopped sources or disk-only suspended captures.
-pub(super) struct ResumeGuard {
+pub(in crate::worker) struct ResumeGuard {
     quiescer: Arc<dyn LiveQuiescer>,
     snapshot_id: String,
     environment_id: String,
@@ -598,7 +598,7 @@ pub(super) struct ResumeGuard {
 }
 
 impl ResumeGuard {
-    pub(super) fn disarmed(
+    pub(in crate::worker) fn disarmed(
         quiescer: Arc<dyn LiveQuiescer>,
         snapshot_id: String,
         environment_id: String,
@@ -627,7 +627,7 @@ impl ResumeGuard {
 
     /// Disarms the drop fallback and runs the armed recovery action inline
     /// (waking an active VM or re-parking a woken suspended VM).
-    pub(super) async fn resume_now(&mut self) -> anyhow::Result<()> {
+    pub(in crate::worker) async fn resume_now(&mut self) -> anyhow::Result<()> {
         match std::mem::replace(&mut self.action, GuardAction::Disarmed) {
             GuardAction::Disarmed => Ok(()),
             GuardAction::Resume(namespace) => {

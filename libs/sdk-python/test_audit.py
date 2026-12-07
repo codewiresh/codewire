@@ -123,7 +123,7 @@ class AuditTestCase(unittest.TestCase):
              **_detail(lifecycle={
                  "action": "stopped", "reason": "idle", "preset": "go", "from_snapshot": "snap-one",
                  "from": {"vcpu": 2, "memory_mib": 4096}, "to": {"vcpu": 4, "memory_mib": 8192},
-                 "snapshot": "snap-two", "idle_stop_seconds": 1800})},
+                 "snapshot": "snap-two", "idle_stop_seconds": 1800, "checkpoint": ""})},
             {"id": "event-policy", "kind": "policy", "first": None, "last": None, "count": 1,
              "actor": {"api_key": {"id": "key-one", "name": "ci"}},
              **_detail(policy={
@@ -190,7 +190,7 @@ class AuditTestCase(unittest.TestCase):
             "AuditAccess": ["surface", "client_ip"],
             "AuditSize": ["vcpu", "memory_mib"],
             "AuditLifecycle": ["action", "reason", "preset", "from_snapshot", "from", "to", "snapshot",
-                               "idle_stop_seconds"],
+                               "idle_stop_seconds", "checkpoint"],
             "AuditPolicyChange": ["action", "from", "to", "policy", "from_revision", "to_revision",
                                   "added", "removed", "revision", "failure_code"],
             "AuditRefusal": ["destination", "withheld", "address", "port", "protocol", "reason",

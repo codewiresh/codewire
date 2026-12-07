@@ -93,7 +93,7 @@ export async function runAuditTests(): Promise<void> {
       actor: { platform: {} },
       lifecycle: { action: "stopped", reason: "idle", preset: "go", from_snapshot: "snap-one",
         from: { vcpu: 2, memory_mib: 4096 }, to: { vcpu: 4, memory_mib: 8192 }, snapshot: "snap-two",
-        idle_stop_seconds: 1800 } },
+        idle_stop_seconds: 1800, checkpoint: "" } },
     { id: "event-policy", kind: "policy", ...none, count: 1, actor: { api_key: { id: "key-one", name: "ci" } },
       policy: { action: "edited", from: "open", to: "web", policy: "web", from_revision: 2, to_revision: 3,
         added: ["github.com:443"], removed: ["example.com:80"], revision: 3, failure_code: "self_check_failed" } },

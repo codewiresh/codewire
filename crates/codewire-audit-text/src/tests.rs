@@ -612,3 +612,37 @@ fn an_open_session_says_so_and_an_unknown_event_still_reads() {
         "Something happened, by the platform"
     );
 }
+
+#[test]
+fn checkpoint_taken_renders_name_or_generic() {
+    let named = event(
+        AuditEventKind::AUDIT_EVENT_KIND_LIFECYCLE,
+        at(0, 10, 15),
+        None,
+        1,
+        ana(),
+        AuditLifecycle {
+            action: audit_lifecycle::Action::ACTION_CHECKPOINT_TAKEN.into(),
+            checkpoint: "before-refactor".to_owned(),
+            ..Default::default()
+        }
+        .into(),
+    );
+    assert_eq!(
+        render(&named).plain(clock),
+        "Checkpoint taken by ana@example.com · before-refactor"
+    );
+
+    let unnamed = event(
+        AuditEventKind::AUDIT_EVENT_KIND_LIFECYCLE,
+        at(0, 10, 16),
+        None,
+        1,
+        ana(),
+        lifecycle(audit_lifecycle::Action::ACTION_CHECKPOINT_TAKEN).into(),
+    );
+    assert_eq!(
+        render(&unnamed).plain(clock),
+        "Checkpoint taken by ana@example.com"
+    );
+}

@@ -1,0 +1,91 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "codewire/v1/snapshot.proto";
+import "google/protobuf/timestamp.proto";
+
+// CheckpointService manages named per-Sandbox VM checkpoints (#6819): a live
+// save point (memory + disk) attached to one running or suspended `standard`
+// Sandbox for in-place undo. Checkpoints never leave their Sandbox and are
+// deleted automatically when their Sandbox is destroyed.
+service CheckpointService {
+  rpc CreateCheckpoint(CreateCheckpointRequest) returns (CreateCheckpointResponse);
+
+  rpc ListCheckpoints(ListCheckpointsRequest) returns (ListCheckpointsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc GetCheckpoint(GetCheckpointRequest) returns (GetCheckpointResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  rpc DeleteCheckpoint(DeleteCheckpointRequest) returns (DeleteCheckpointResponse);
+}
+
+// CheckpointState is where one checkpoint's capture or deletion stands.
+enum CheckpointState {
+  CHECKPOINT_STATE_UNSPECIFIED = 0;
+  CHECKPOINT_STATE_CAPTURING = 1;
+  CHECKPOINT_STATE_READY = 2;
+  // Nothing was kept. failure_code says why.
+  CHECKPOINT_STATE_FAILED = 3;
+  CHECKPOINT_STATE_DELETING = 4;
+}
+
+// Checkpoint is one named VM save point belonging to a single Sandbox.
+message Checkpoint {
+  string id = 1;
+  string org_id = 2;
+  string environment_id = 3;
+  string name = 4;
+  CheckpointState state = 5;
+  // Stable reason for CHECKPOINT_STATE_FAILED (for example
+  // `environment_not_checkpointable`, `live_checkpoint_unavailable`,
+  // `clearing_failed`, or `capture_failed`).
+  optional string failure_code = 6;
+  optional int64 size_bytes = 7;
+  // Verified Cloud Hypervisor live VM checkpoint metadata, set once captured.
+  SnapshotLiveCheckpoint live_checkpoint = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message CreateCheckpointRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string name = 3;
+}
+
+message CreateCheckpointResponse {
+  Checkpoint checkpoint = 1;
+}
+
+message ListCheckpointsRequest {
+  string org_id = 1;
+  string environment_id = 2;
+}
+
+message ListCheckpointsResponse {
+  repeated Checkpoint checkpoints = 1;
+}
+
+message GetCheckpointRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string checkpoint_id = 3;
+}
+
+message GetCheckpointResponse {
+  Checkpoint checkpoint = 1;
+}
+
+message DeleteCheckpointRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string checkpoint_id = 3;
+}
+
+message DeleteCheckpointResponse {
+  Checkpoint checkpoint = 1;
+}
