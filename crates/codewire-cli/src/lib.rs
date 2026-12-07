@@ -777,7 +777,7 @@ enum Command {
     Attach(AttachArgs),
     #[command(
         about = "Show session output with --session, or setup logs with --setup",
-        long_about = "Show a session's saved output, or how an environment was set up:\n  cw logs ENV --session SESSION [--follow]\n  cw logs --session SESSION        (in the selected environment)\n  cw logs ENV --setup [--follow]   (cloud environments)\n\n--setup shows how the environment was set up: provisioning, repository clones, and the install and startup steps.\n\nWithout --session or --setup, an interactive call selects the environment's only session or offers a choice; scripts must name one."
+        long_about = "Show a session's saved output, or how an environment was set up:\n  cw logs ENV --session SESSION [--follow]\n  cw logs --session SESSION        (in the selected environment)\n  cw logs ENV --setup [--follow]   (cloud or local VM; --follow on cloud)\n\n--setup shows provisioning, repository clones, and install/startup steps on cloud, or the bounded install/startup log (last 64 KiB) and exit status on a local VM.\n\nWithout --session or --setup, an interactive call selects the environment's only session or offers a choice; scripts must name one."
     )]
     Logs(LogsArgs),
     #[command(about = "Show configuration, state, and connection details")]

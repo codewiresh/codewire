@@ -1962,7 +1962,7 @@ pub(crate) struct LogsArgs {
     #[arg(
         long,
         conflicts_with = "session",
-        help = "Show how the environment was set up: provisioning, repository clones, install and startup steps (cloud)"
+        help = "Show how the environment was set up (cloud provisioning/setup logs, or a local VM's bounded install/startup log)"
     )]
     pub(crate) setup: bool,
     #[arg(short, long, help = "Follow new output")]

@@ -100,13 +100,13 @@ cw share list ENV
 cw share revoke ENV --user USER_ID
 ```
 
-## cw logs --setup, daemon, agent (cloud)
+## cw logs --setup, daemon, agent
 
 ```sh
-cw logs ENV --setup [--follow]                   # cloud provisioning & setup logs
+cw logs ENV --setup [--follow]                   # cloud provisioning & setup logs (--follow) or local VM install/startup log (last 64 KiB)
 cw daemon status|logs|repair [ENV] [--output json]
-cw agent info ENV                                # qualified managed agents
-cw agent observe ENV --request-id UUID           # inspect dropped request without replay
+cw agent info ENV                                # qualified managed agents (cloud)
+cw agent observe ENV --request-id UUID           # inspect dropped request without replay (cloud)
 ```
 
 ## cw retry (cloud)

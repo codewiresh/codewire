@@ -1,7 +1,7 @@
 ---
 title: Access
 description: CLI reference for cw run, exec, ls, attach, logs, send, wait, stop, and restart.
-updated: 2026-12-05
+updated: 2026-12-07
 weight: 3
 aliases: ["/cli/sessions"]
 ---
@@ -73,7 +73,7 @@ cw logs [ENV] --session SESSION [-f|--follow] [-t|--tail N] [--raw]
 cw logs ENV --setup [-f|--follow]
 ```
 
-Prints saved session output (retained across disconnects and stops; `--raw` keeps ANSI codes) or cloud environment setup logs (`--setup`).
+Prints saved session output (retained across disconnects and stops; `--raw` keeps ANSI codes) or setup logs (`--setup`: cloud provisioning and setup logs with optional `--follow`, or a local VM's bounded last 64 KiB `install_command`/`startup_script` output and exit status, including after a failed create).
 
 ## cw send
 

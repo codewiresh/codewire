@@ -560,4 +560,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn logs_help_documents_local_vm_setup_logs() {
+        let mut root = crate::cli_command();
+        let logs = root
+            .find_subcommand_mut("logs")
+            .expect("logs subcommand exists");
+        let help = logs.render_long_help().to_string();
+        assert!(help.contains("local VM"), "{help}");
+        assert!(!help.contains("(cloud environments)"), "{help}");
+        assert!(!help.contains("startup steps (cloud)"), "{help}");
+    }
 }

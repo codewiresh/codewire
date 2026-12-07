@@ -194,7 +194,7 @@ pub(crate) async fn handle_restart(
 }
 
 /// `cw logs [ENV] --session S` shows session output; `--setup` shows a cloud
-/// environment's setup logs. The source is always explicit for scripts.
+/// environment's or local VM's setup logs. The source is always explicit for scripts.
 pub(crate) async fn handle_logs(globals: &Globals, args: LogsArgs) -> anyhow::Result<()> {
     let LogsArgs {
         environment,
