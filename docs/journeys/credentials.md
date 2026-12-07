@@ -24,6 +24,21 @@ observed**.
   dialogs kept their modal box (1 px border, 12 px radius), fit both
   viewports, and closed cleanly with zero mutating requests; row `•••` menus
   opened and closed on `Escape` without overflow.
+- **One-step credential delete and profile detach (#7263):** observed on Dev,
+  2026-12-07 (`14:31:41Z`–`14:31:48Z`), Dev source `a2bc4cd89f` (`promote-dev`
+  #100698, carrying #7271 `3eb464e627` + migration `0098`), via
+  `with-dev-personal-walk.sh --browser-sessions 1` (headless Chromium
+  `156.0.8078.79` at `1440×900`, `cw 0.1.0`): a synthetic active Anthropic API
+  key attached to two scratch profiles (`prof-1` with an untouched OpenAI key,
+  `prof-2` with only the Anthropic key) showed **Delete** directly in its row
+  `•••` menu with plain dialog copy naming both profiles and provider-side
+  access, deleted in one step (`Credential deleted.`, 0 console/page/alert
+  errors), and atomically advanced both profiles (`prof-1` rev 2→3 keeping
+  OpenAI, `prof-2` rev 1→2 to empty); singular-profile dialog copy and
+  `cw credentials --cloud delete … --yes` one-step detach (`prof-1` rev 3→4 to
+  empty) were also observed, with all scratch credentials and profiles removed
+  by exact name and zero leftovers. Local VM delete-detach and live bound-Sandbox
+  refusal not yet observed.
 
 | ID | Linux local VM | Mac local VM | Hosted Sandbox (Dev) |
 | --- | --- | --- | --- |
@@ -223,7 +238,9 @@ only what differs.
    `cw credentials --cloud connect claude --name walk` (`--local` for a local
    VM, #5545). Not yet observed.
 5. **Remove:** `cw credentials --local|--cloud delete NAME`, or Settings →
-   Credentials → row menu → **Delete** (#7263, not yet observed on Dev).
+   Credentials → row menu → **Delete** (#7263: observed on Dev, 2026-12-07,
+   Dev source `a2bc4cd89f`, `promote-dev` #100698; local VM and live
+   bound-Sandbox refusal not yet observed).
    - A credential selected by one or more profiles (with no Sandbox or local VM
      bound to a revision selecting it) is detached from those profiles
      automatically (each affected profile advances to a new revision without it)
