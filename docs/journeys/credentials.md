@@ -48,8 +48,8 @@ observed**.
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286) and released `cw v0.4.59` (`551ffbdcce`), 2026-12-06 (#5446, #6286, #6929, #7052) in an isolated `file` store: unified 9-row `Which credential?` picker (`--local connect`, `connect --local`, `--local add`), 7-row `set` picker, Esc cancel, explicit `connect claude` screen, SSH import and paste; a completed sign-in through the picker not yet observed | not yet observed | partly observed on Dev, 2026-11-25 (#6286) and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh` (account with two saved credentials): identical 9-row `Which credential?` picker (`connect --cloud`, `--cloud connect`, `--cloud add`), identical 7-row `set` picker, Esc cancel with saved credentials, and explicit `connect claude` screen; a completed sign-in through the picker not yet observed |
 | `cred-github-notice` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `3d628e0000` (`#7175`, `promote-dev #98100` `55e8aa74`): `/settings/credentials/` renders in 16.7–26.2 ms `no-org` (med 19.7 ms) / 24.9–44.0 ms `with-org` (med 28.8 ms; `shell` 7.1–12.7 ms, `reads` 14.4–34.1 ms) with `Server-Timing` having no `github` phase, and cross-site / header-less / non-htmx requests to `/settings/credentials/_fragments/github-permissions` return 403 (earlier Dev 2026-11-22 also observed the deferred fragment running outside the page request in 406–524 ms with `outcome=ok`, and Production `v0.4.26` 2026-11-21 observed `GET /settings/credentials/` in 54 ms edge / 42.5 ms root span); pending-permission notice display itself not yet observed (needs an installation lacking required permissions) |
-| `cred-host-bound-header` | not yet observed | not yet observed | observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): enrollment refusals, `add bound`, `list --output json` metadata (zero canary bytes), forge pair selection and duplicate-host refusal, Sandbox create (`1.2s`), guest projection (`vt_cwp1_` 51 chars, `cwp1_` 48 chars, `SSL_CERT_DIR`), front-door leaf cert, header Bearer swap (`request_id=40070ade097f438cae39e3a2c0b8e82b`) + `/echo` redaction (`cec39ab1764243bea139e5867edb13aa`), unbound host passthrough (placeholder only), all 10 runtime refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`, `credential_conflict`, `selected_credential_only`), in-place rotation (`1871bf3e7de542b39859819730069e5a`), revocation (`403 credential_revoked`), and zero-canary scan passed with 0 leftovers; `locked` network policy, org-admin gate, and local VMs not yet observed |
-| `cred-host-bound-basic-git` | not yet observed | not yet observed | partly observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): `add bound --basic --username walk-git-bot`, forge pair beside `header` on `echo-walk.codewire-dev.sh`, Sandbox Git credential helper + `http.<host>/.sslCAInfo` (no `insteadOf`, unbound host empty), Basic swap (`request_id=fc5b1d546ebd401cab8a5cf7f22fe6c9`) + `/echo` redaction (`0e4b45f6767b4aa5aae4e66d4d2f3ad9`), cross-host and cross-presentation refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`), revocation staying `403 credential_revoked` past `WATCH_INTERVAL` (4s) after revoking the last active credential on the host (#7251), and zero-canary scan passed with 0 leftovers; live `git clone` against a non-GitHub forge and local VMs not yet observed |
+| `cred-host-bound-header` | observed, 2026-12-07, main `7d265ac37f` (#7270 enrollment refusals, delete-in-use gate, zero-canary guest scan) and main `58b0645b63` (#7294, isolated Linux KVM Cloud Hypervisor v54 `file` store with `58b0645b63` `seed=14` initramfs `sha256=194b2334d593a56a`): `add bound`, `list --output json` (0 canary bytes), forge pair selection (`walk-header` + `walk-basic` on `echo-walk.codewire-dev.sh`, `walk-second` on `httpbin.org`), bound-only VM boot (`walk5043-live`), guest projection (`vt_cwp1_` 51 chars, `cwp1_` 48 chars, `SSL_CERT_DIR=/etc/ssl/certs:/run/codewire-host/egress-ca.d`, `/run/codewire-host/ca-certificates.crt`), front-door leaf cert (`issuer=CN = Codewire environment egress CA`), header Bearer swap (`request_id=f9c7f694956c49cd99079e6f1c6bfc44`) + `/echo` redaction (`7e9248f7a136459a8bdf05a31999f231`), second-host `X-Api-Key`/`none` swap + redaction (`httpbin.org`, `200`, 0 canary bytes), cross-host and wrong-header refusals (`403 credential_not_bound_to_host`, `403 placeholder_outside_binding`), unbound `example.com` passthrough (`200`), in-place rotation (`b5e0730b157548f2a5074296fb1b75c9`), live revocation (`403 credential_revoked`), and clean teardown (`envs=[]`, `creds=[]`, 0 loaded units) | not yet observed | observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): enrollment refusals, `add bound`, `list --output json` metadata (zero canary bytes), forge pair selection and duplicate-host refusal, Sandbox create (`1.2s`), guest projection (`vt_cwp1_` 51 chars, `cwp1_` 48 chars, `SSL_CERT_DIR`), front-door leaf cert, header Bearer swap (`request_id=40070ade097f438cae39e3a2c0b8e82b`) + `/echo` redaction (`cec39ab1764243bea139e5867edb13aa`), unbound host passthrough (placeholder only), all 10 runtime refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`, `credential_conflict`, `selected_credential_only`), in-place rotation (`1871bf3e7de542b39859819730069e5a`), revocation (`403 credential_revoked`), and zero-canary scan passed with 0 leftovers; `locked` network policy, org-admin gate, and macOS local VMs not yet observed |
+| `cred-host-bound-basic-git` | partly observed, 2026-12-07, main `58b0645b63` (#7294, isolated Linux KVM Cloud Hypervisor v54 `file` store with `58b0645b63` `seed=14` initramfs `sha256=194b2334d593a56a`): `add bound --basic --username walk-git-bot`, forge pair beside `header` on `echo-walk.codewire-dev.sh`, guest Git credential helper + `http.https://echo-walk.codewire-dev.sh/.sslcainfo=/run/codewire-host/ca-certificates.crt` (no `insteadOf`, `git credential fill` returns `walk-git-bot` + 48-char `cwp1_` placeholder on forge host and empty on `httpbin.org`), Basic swap (`request_id=f5b6d3d82fb04884b8bc6de0187c1f2f`) + `/echo` redaction (`546a01fde0d84641bb3c396852f5d717`), cross-host and cross-presentation refusals (`403 credential_not_bound_to_host`, `403 placeholder_outside_binding`), live revocation of last active bound credential on host (`403 credential_revoked`), and clean teardown (`envs=[]`, `creds=[]`, 0 loaded units); live `git clone` against a non-GitHub forge not yet observed | not yet observed | partly observed on Dev, 2026-12-06, Dev source `fd382e303a` (`codewire/deploy` `8354a0024a`, `promote-dev` #99237, carrying #7166, #7230, #7251; `cw 0.1.0` from `d527f7bb68`), via `with-dev-personal-walk.sh` (run `walk5043-20261206165348-0a35b6`): `add bound --basic --username walk-git-bot`, forge pair beside `header` on `echo-walk.codewire-dev.sh`, Sandbox Git credential helper + `http.<host>/.sslCAInfo` (no `insteadOf`, unbound host empty), Basic swap (`request_id=fc5b1d546ebd401cab8a5cf7f22fe6c9`) + `/echo` redaction (`0e4b45f6767b4aa5aae4e66d4d2f3ad9`), cross-host and cross-presentation refusals (`credential_not_bound_to_host`, `placeholder_outside_binding`), revocation staying `403 credential_revoked` past `WATCH_INTERVAL` (4s) after revoking the last active credential on the host (#7251), and zero-canary scan passed with 0 leftovers; live `git clone` against a non-GitHub forge and macOS local VMs not yet observed |
 | `cred-first-run` | observed, main at `1b6dcccbf7` (#7150 `d2b77ca471`), 2026-12-06 (#4937): fresh scratch `HOME` signed-out and isolated local `file`-store flows (steps 1–7, PTY store picker, `--output json`, piped, `NO_COLOR=1`, and `TERM=dumb` ANSI-free) | not yet observed | observed on Dev, 2026-12-06, `cw` from main at `1b6dcccbf7` (#7150 `d2b77ca471`), via `scripts/runtime/dev/with-dev-personal-walk.sh` (empty cloud as `invitee` and populated cloud + synthetic CRUD as `personal-walk`, steps 1–2 and 5–7, #4937) |
 
 ## Before the walk
@@ -2215,8 +2215,8 @@ Issue: #4937. Approved screens: `private-docs: designs/2026-11-15-credentials-sc
 
 ## 22. `cred-host-bound-header`: add a host-bound header credential and swap it at the front door
 
-Hosted path shipped (#5043; #7159, #7166, #7230, #7251); `--local` and local
-VMs not yet shipped. The rules are in
+Hosted (#7159, #7166, #7230, #7251) and local (#7270, #7294) paths shipped
+(#5043). The rules are in
 [`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
 "Host-bound credentials: generic bearer and basic (#5043)".
 
@@ -2355,18 +2355,41 @@ VMs not yet shipped. The rules are in
       credential_revoked` on the next request;
     - zero-canary scan across `/proc/*/environ`, `$HOME`, and `/workspace`
       returned `canary_hits=0`.
-  - **Open Dev overlay note:** `identity.codewire-dev.sh` is currently refused
-    at bind time rather than `credential-service` enrollment because
-    `CODEWIRE_BOUND_HOST_RESERVED_NAMES` in `codewire/deploy` is patched onto
-    `orchestration` (`orchestration-origin-patch.yaml`) and not yet onto
-    `credential-service`.
+  - **Passed on Linux local KVM VM (`main` `7d265ac37f` #7270 and `58b0645b63` #7294, 2026-12-07):**
+    - ran in an isolated `systemd-run --user --scope` with a disposable `HOME`,
+      `local_credential_store = "file"`, Cloud Hypervisor v54, Linux
+      `6.18.48-codewire5`, and a fresh `seed=14;cw_catalog=1;net=2` initramfs
+      (`sha256=194b2334d593a56a`) and `cw` built from `58b0645b63`;
+    - `#7270` (`7d265ac37f`) verified enrollment refusals (wildcard host,
+      `api.anthropic.com`, `.internal`/`.local`, `Host`, `--basic --env-var`),
+      duplicate `header` refusal, delete-in-use gate while referenced by a
+      profile or running VM, and guest zero-canary scan (`canary_hits=0`);
+    - `#7294` (`58b0645b63`) verified bound-only VM boot (`walk5043-live`) with
+      guest projection (`WALK_VENDOR_TOKEN` 51-char `vt_cwp1_`,
+      `WALK_SECOND_TOKEN` 48-char `cwp1_`,
+      `SSL_CERT_DIR=/etc/ssl/certs:/run/codewire-host/egress-ca.d`,
+      `/run/codewire-host/ca-certificates.crt`), front-door leaf cert
+      (`subject=CN = echo-walk.codewire-dev.sh`, `issuer=CN = Codewire
+      environment egress CA`), header Bearer swap
+      (`request_id=f9c7f694956c49cd99079e6f1c6bfc44`) + `/echo` redaction
+      (`7e9248f7a136459a8bdf05a31999f231`), second-host `X-Api-Key`/`none` swap
+      + redaction (`httpbin.org`, `200`, 0 canary bytes), cross-host and
+      wrong-header refusals (`403 credential_not_bound_to_host`,
+      `403 placeholder_outside_binding`), unbound `example.com` passthrough
+      (`200`), in-place rotation (`b5e0730b157548f2a5074296fb1b75c9`), live
+      revocation (`403 credential_revoked`), and clean teardown (`envs=[]`,
+      `creds=[]`, `0 loaded units`).
+  - **Dev overlay note resolved (`codewire/deploy#514`):**
+    `CODEWIRE_BOUND_HOST_RESERVED_NAMES` is now patched onto
+    `Deployment/codewire-credential-service` in both Dev and Production overlays
+    alongside `Deployment/codewire-orchestration`.
   - **Not yet observed:** `locked` network policy refusal, organization-admin
-    ownership gate, Linux local VM, and macOS local VM.
+    ownership gate, and macOS local VM.
 
 ## 23. `cred-host-bound-basic-git`: clone a private repository from a non-GitHub forge over HTTPS through the front door
 
-Hosted path shipped (#5043; #7159, #7166, #7230, #7251); `--local` and local
-VMs not yet shipped. The rules are in
+Hosted (#7159, #7166, #7230, #7251) and local (#7270, #7294) paths shipped
+(#5043). The rules are in
 [`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
 "Host-bound credentials: generic bearer and basic (#5043)".
 
@@ -2465,5 +2488,25 @@ VMs not yet shipped. The rules are in
       `HTTP 200` (#7251);
     - zero-canary scan across `/proc/*/environ`, `$HOME`, and `/workspace`
       returned `canary_hits=0`.
+  - **Passed on Linux local KVM VM (`main` `58b0645b63` #7294, 2026-12-07):**
+    - `cw credentials --local add bound --host echo-walk.codewire-dev.sh --basic
+      --username walk-git-bot` beside `walk-header` in `walk-5043`; inside
+      `walk5043-live`, `git config --list` projected
+      `http.https://echo-walk.codewire-dev.sh/.sslcainfo=/run/codewire-host/ca-certificates.crt`
+      and `credential.https://echo-walk.codewire-dev.sh.helper` with no
+      `insteadOf`, and `git credential fill` returned `username=walk-git-bot` +
+      a 48-char `cwp1_` placeholder for `echo-walk.codewire-dev.sh` and empty
+      for `httpbin.org`;
+    - Basic swap succeeded on `echo-walk.codewire-dev.sh`
+      (`request_id=f5b6d3d82fb04884b8bc6de0187c1f2f`, received header SHA-256
+      matched `Basic base64(walk-git-bot:<canary>)`) and `/echo` redacted canary
+      bytes (`request_id=546a01fde0d84641bb3c396852f5d717`);
+    - cross-host replay to `httpbin.org` returned `403
+      credential_not_bound_to_host`; cross-presentation replay (`basic` as
+      `Bearer`) returned `403 placeholder_outside_binding`; revoking
+      `walk-basic` (after `walk-header`, leaving zero active bound credentials
+      on `echo-walk.codewire-dev.sh`) returned `403 Codewire-Refusal:
+      credential_revoked`; cleaned up with `envs=[]`, `creds=[]`, `0 loaded
+      units`.
   - **Not yet observed:** live `git clone` of a private repository against a
-    non-GitHub forge over HTTPS, Linux local VM, and macOS local VM.
+    non-GitHub forge over HTTPS and macOS local VM.
