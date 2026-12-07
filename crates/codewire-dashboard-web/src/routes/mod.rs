@@ -552,6 +552,21 @@ fn credentials_routes() -> Router<AppState> {
             get(credentials::assistant_channels::notion_callback_action),
         )
         .route(
+            "/settings/credentials/_actions/sendblue/start",
+            post(credentials::assistant_channels::start_sendblue_pairing_action)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/sendblue/complete",
+            post(credentials::assistant_channels::complete_sendblue_pairing_action)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
+            "/settings/credentials/_actions/sendblue/cancel",
+            post(credentials::assistant_channels::cancel_sendblue_pairing_action)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route(
             "/settings/credentials/_actions/credentials/ssh/generate",
             post(credentials::generate_ssh_action).layer(DefaultBodyLimit::max(8 * 1024)),
         )

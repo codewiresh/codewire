@@ -69,6 +69,7 @@ mod assistant_channels;
 pub(crate) use assistant_channels::{
     add_messaging_credential, complete_gmail_sign_in, complete_notion_sign_in,
     complete_slack_sign_in, start_gmail_sign_in, start_notion_sign_in, start_slack_sign_in,
+    verify_sendblue_contact,
 };
 mod claude_sign_in;
 pub(crate) use claude_sign_in::{

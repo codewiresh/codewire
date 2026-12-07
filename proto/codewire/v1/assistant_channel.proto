@@ -11,6 +11,13 @@ service AssistantChannelService {
   }
 
   rpc SetEnvironmentInboundChannels(SetEnvironmentInboundChannelsRequest) returns (SetEnvironmentInboundChannelsResponse);
+
+  // Text-first Sendblue phone ownership pairing (#6875).
+  rpc StartSendbluePairing(StartSendbluePairingRequest) returns (StartSendbluePairingResponse);
+  rpc CheckSendbluePairing(CheckSendbluePairingRequest) returns (CheckSendbluePairingResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc CompleteSendbluePairing(CompleteSendbluePairingRequest) returns (CompleteSendbluePairingResponse);
 }
 
 message EnvironmentInboundChannels {
@@ -24,8 +31,9 @@ message EnvironmentInboundChannels {
   bool slack_enabled = 7;
   repeated string slack_channel_ids = 8;
   bool messaging_enabled = 9;
-  // Explicit E.164 or Apple ID sender allowlist; empty means no inbound
-  // messaging events are admitted.
+  // Explicit E.164 or Apple ID sender allowlist for legacy BYO messaging
+  // webhooks; Sendblue inbound routing uses the verified sender derived from
+  // the Sandbox's attached iMessage credential (`messaging_verified_sender`).
   repeated string messaging_allowed_senders = 10;
   // Server-generated per-Sandbox webhook path for BYO Linq/Blooio inbound
   // delivery (e.g. "/api/webhooks/channels/messaging/wh_..."). Read-only.
@@ -33,6 +41,10 @@ message EnvironmentInboundChannels {
   // Whether a per-Sandbox BYO messaging webhook signing secret is saved.
   // The secret itself is never returned.
   bool messaging_webhook_secret_configured = 12;
+  // Verified E.164 phone number derived from the Sandbox's attached Sendblue
+  // iMessage credential (read-only). Empty when no verified iMessage
+  // credential is attached to the Sandbox's profile.
+  string messaging_verified_sender = 13;
 }
 
 message GetEnvironmentInboundChannelsRequest {
@@ -54,4 +66,43 @@ message SetEnvironmentInboundChannelsRequest {
 
 message SetEnvironmentInboundChannelsResponse {
   EnvironmentInboundChannels inbound_channels = 1;
+}
+
+message StartSendbluePairingRequest {
+  string org_id = 1;
+  // User's E.164 phone number (e.g. "+15551234567").
+  string phone_number = 2;
+}
+
+message StartSendbluePairingResponse {
+  string pairing_id = 1;
+  // Short-lived one-time code the user texts to `sendblue_number` (e.g. "CW-847291").
+  string code = 2;
+  // Codewire's Sendblue phone number the user should text.
+  string sendblue_number = 3;
+  // Normalized E.164 phone number bound to this pairing.
+  string phone_number = 4;
+  uint64 expires_at_unix = 5;
+}
+
+message CheckSendbluePairingRequest {
+  string org_id = 1;
+  string pairing_id = 2;
+}
+
+message CheckSendbluePairingResponse {
+  // "pending", "verified", "completed", or "expired".
+  string status = 1;
+  string phone_number = 2;
+  string sendblue_number = 3;
+  uint64 expires_at_unix = 4;
+}
+
+message CompleteSendbluePairingRequest {
+  string org_id = 1;
+  string pairing_id = 2;
+}
+
+message CompleteSendbluePairingResponse {
+  string phone_number = 1;
 }

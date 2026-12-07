@@ -584,6 +584,24 @@ impl CredentialMutationService for Service {
         })
     }
 
+    async fn verify_sendblue_contact(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::VerifySendblueContactRequest>,
+    ) -> ServiceResult<proto::VerifySendblueContactResponse> {
+        let authority = authority(&ctx)?;
+        let request = request.to_owned_message();
+        let accepted = self
+            .owner
+            .verify_sendblue_contact(authority, request.phone_number)
+            .await
+            .map_err(error)?;
+        connectrpc::Response::ok(proto::VerifySendblueContactResponse {
+            accepted,
+            ..Default::default()
+        })
+    }
+
     async fn add_registry_credential(
         &self,
         ctx: RequestContext,

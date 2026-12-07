@@ -669,6 +669,25 @@ pub(crate) struct CredentialSettingsView {
     /// granted what Codewire needs (#2712): the page asks for the notice after
     /// it has loaded, so GitHub never holds the page up (#5206).
     pub(crate) github_notice_deferred: bool,
+    /// Active text-first Sendblue pairing step rendered inside `#connect-sendblue`.
+    pub(crate) sendblue_pairing: Option<SendbluePairingView>,
+}
+
+/// Non-secret display state for an active Sendblue phone pairing step (#6875).
+/// Authoritative ownership verification is enforced server-side in orchestration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SendbluePairingView {
+    pub(crate) pairing_id: String,
+    pub(crate) code: String,
+    pub(crate) sendblue_number: String,
+    pub(crate) phone_number: String,
+    pub(crate) credential_name: String,
+}
+
+impl SendbluePairingView {
+    pub(crate) fn sms_href(&self) -> String {
+        format!("sms:{}?&body={}", self.sendblue_number, self.code)
+    }
 }
 
 /// Non-secret values retained across a rejected container registry submission.
@@ -3521,6 +3540,7 @@ mod secret_debug_tests {
             retained_name: MARKER.into(),
             retained_registry: RetainedRegistryForm::default(),
             github_notice_deferred: false,
+            sendblue_pairing: None,
         };
 
         assert_value_blind(&format!("{page:?}"));

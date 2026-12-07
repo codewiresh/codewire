@@ -508,6 +508,18 @@ class AddMessagingCredentialResponse(_message.Message):
     credential: Credential
     def __init__(self, credential: _Optional[_Union[Credential, _Mapping]] = ...) -> None: ...
 
+class VerifySendblueContactRequest(_message.Message):
+    __slots__ = ("phone_number",)
+    PHONE_NUMBER_FIELD_NUMBER: _ClassVar[int]
+    phone_number: str
+    def __init__(self, phone_number: _Optional[str] = ...) -> None: ...
+
+class VerifySendblueContactResponse(_message.Message):
+    __slots__ = ("accepted",)
+    ACCEPTED_FIELD_NUMBER: _ClassVar[int]
+    accepted: bool
+    def __init__(self, accepted: _Optional[bool] = ...) -> None: ...
+
 class AddRegistryCredentialRequest(_message.Message):
     __slots__ = ("name", "registry_hosts", "username", "token_endpoint", "preset", "password", "expires_at_unix")
     NAME_FIELD_NUMBER: _ClassVar[int]

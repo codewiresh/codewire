@@ -141,6 +141,21 @@ spec:
                 secretKeyRef:
                   name: codewire-db-app
                   key: password
+            # Sendblue Assistant channel webhook signing secret and display/from
+            # phone number (#6875); optional so environments without Sendblue
+            # stay cleanly fail-closed.
+            - name: CODEWIRE_SENDBLUE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-orchestration-assistant-channels
+                  key: CODEWIRE_SENDBLUE_WEBHOOK_SECRET
+                  optional: true
+            - name: CODEWIRE_SENDBLUE_FROM_NUMBER
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-orchestration-assistant-channels
+                  key: CODEWIRE_SENDBLUE_FROM_NUMBER
+                  optional: true
             # Temporal plane: point at the temporal frontend service.
             # Required (the service errors at startup without it).
             - name: TEMPORAL_HOST_PORT

@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    AssistantChannelServiceClient, EnvironmentInboundChannels,
-    GetEnvironmentInboundChannelsRequest, SetEnvironmentInboundChannelsRequest,
+    AssistantChannelServiceClient, CheckSendbluePairingRequest, CompleteSendbluePairingRequest,
+    EnvironmentInboundChannels, GetEnvironmentInboundChannelsRequest,
+    SetEnvironmentInboundChannelsRequest, StartSendbluePairingRequest,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -41,6 +42,7 @@ pub(crate) struct InboundChannelsView {
     pub(crate) messaging_allowed_senders: String,
     pub(crate) messaging_webhook_path: String,
     pub(crate) messaging_webhook_secret_configured: bool,
+    pub(crate) messaging_verified_sender: String,
 }
 
 impl InboundChannelsView {
@@ -58,6 +60,7 @@ impl InboundChannelsView {
             messaging_allowed_senders: String::new(),
             messaging_webhook_path: String::new(),
             messaging_webhook_secret_configured: false,
+            messaging_verified_sender: String::new(),
         }
     }
 }
@@ -80,6 +83,7 @@ fn from_proto(proto: EnvironmentInboundChannels) -> InboundChannelsView {
         messaging_allowed_senders: proto.messaging_allowed_senders.join(", "),
         messaging_webhook_path: proto.messaging_webhook_path,
         messaging_webhook_secret_configured: proto.messaging_webhook_secret_configured,
+        messaging_verified_sender: proto.messaging_verified_sender,
     }
 }
 
@@ -149,4 +153,83 @@ pub(crate) async fn set_environment_inbound_channels(
         .into_option()
         .map(from_proto)
         .unwrap_or_else(|| view.clone()))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartedSendbluePairing {
+    pub(crate) pairing_id: String,
+    pub(crate) code: String,
+    pub(crate) sendblue_number: String,
+    pub(crate) phone_number: String,
+    pub(crate) expires_at_unix: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckedSendbluePairing {
+    pub(crate) status: String,
+    pub(crate) phone_number: String,
+    pub(crate) sendblue_number: String,
+    pub(crate) expires_at_unix: u64,
+}
+
+pub(crate) async fn start_sendblue_pairing(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    phone_number: &str,
+) -> Result<StartedSendbluePairing, ConnectError> {
+    let response = client(state, cookie)
+        .start_sendblue_pairing(StartSendbluePairingRequest {
+            org_id: org_id.to_owned(),
+            phone_number: phone_number.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(StartedSendbluePairing {
+        pairing_id: response.pairing_id,
+        code: response.code,
+        sendblue_number: response.sendblue_number,
+        phone_number: response.phone_number,
+        expires_at_unix: response.expires_at_unix,
+    })
+}
+
+pub(crate) async fn check_sendblue_pairing(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    pairing_id: &str,
+) -> Result<CheckedSendbluePairing, ConnectError> {
+    let response = client(state, cookie)
+        .check_sendblue_pairing(CheckSendbluePairingRequest {
+            org_id: org_id.to_owned(),
+            pairing_id: pairing_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(CheckedSendbluePairing {
+        status: response.status,
+        phone_number: response.phone_number,
+        sendblue_number: response.sendblue_number,
+        expires_at_unix: response.expires_at_unix,
+    })
+}
+
+pub(crate) async fn complete_sendblue_pairing(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+    pairing_id: &str,
+) -> Result<String, ConnectError> {
+    let response = client(state, cookie)
+        .complete_sendblue_pairing(CompleteSendbluePairingRequest {
+            org_id: org_id.to_owned(),
+            pairing_id: pairing_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.phone_number)
 }

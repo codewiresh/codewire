@@ -5,7 +5,7 @@ use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     AddMessagingCredentialRequest, CompleteGmailSignInRequest, CompleteNotionSignInRequest,
     CompleteSlackSignInRequest, StartGmailSignInRequest, StartNotionSignInRequest,
-    StartSlackSignInRequest,
+    StartSlackSignInRequest, VerifySendblueContactRequest,
 };
 use connectrpc::ConnectError;
 
@@ -147,4 +147,19 @@ pub(crate) async fn add_messaging_credential(
         })
         .await?;
     Ok(())
+}
+
+pub(crate) async fn verify_sendblue_contact(
+    state: &AppState,
+    cookie: HeaderValue,
+    phone_number: String,
+) -> Result<bool, ConnectError> {
+    let response = mutation_client(state, cookie)
+        .verify_sendblue_contact(VerifySendblueContactRequest {
+            phone_number,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    Ok(response.accepted)
 }

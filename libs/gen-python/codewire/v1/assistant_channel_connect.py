@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .assistant_channel_pb2 import GetEnvironmentInboundChannelsRequest, GetEnvironmentInboundChannelsResponse, SetEnvironmentInboundChannelsRequest, SetEnvironmentInboundChannelsResponse
+from .assistant_channel_pb2 import CheckSendbluePairingRequest, CheckSendbluePairingResponse, CompleteSendbluePairingRequest, CompleteSendbluePairingResponse, GetEnvironmentInboundChannelsRequest, GetEnvironmentInboundChannelsResponse, SetEnvironmentInboundChannelsRequest, SetEnvironmentInboundChannelsResponse, StartSendbluePairingRequest, StartSendbluePairingResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -39,6 +39,15 @@ class AssistantChannelService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def set_environment_inbound_channels(self, request: SetEnvironmentInboundChannelsRequest, ctx: RequestContext[SetEnvironmentInboundChannelsRequest, SetEnvironmentInboundChannelsResponse]) -> SetEnvironmentInboundChannelsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def start_sendblue_pairing(self, request: StartSendbluePairingRequest, ctx: RequestContext[StartSendbluePairingRequest, StartSendbluePairingResponse]) -> StartSendbluePairingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def check_sendblue_pairing(self, request: CheckSendbluePairingRequest, ctx: RequestContext[CheckSendbluePairingRequest, CheckSendbluePairingResponse]) -> CheckSendbluePairingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def complete_sendblue_pairing(self, request: CompleteSendbluePairingRequest, ctx: RequestContext[CompleteSendbluePairingRequest, CompleteSendbluePairingResponse]) -> CompleteSendbluePairingResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -74,6 +83,36 @@ class AssistantChannelServiceASGIApplication(ConnectASGIApplication[AssistantCha
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.set_environment_inbound_channels,
+                ),
+                "/codewire.v1.AssistantChannelService/StartSendbluePairing": Endpoint.unary(
+                    method=MethodInfo(
+                        name="StartSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=StartSendbluePairingRequest,
+                        output=StartSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.start_sendblue_pairing,
+                ),
+                "/codewire.v1.AssistantChannelService/CheckSendbluePairing": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CheckSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=CheckSendbluePairingRequest,
+                        output=CheckSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.check_sendblue_pairing,
+                ),
+                "/codewire.v1.AssistantChannelService/CompleteSendbluePairing": Endpoint.unary(
+                    method=MethodInfo(
+                        name="CompleteSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=CompleteSendbluePairingRequest,
+                        output=CompleteSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.complete_sendblue_pairing,
                 ),
             },
             interceptors=interceptors,
@@ -155,11 +194,82 @@ class AssistantChannelServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def start_sendblue_pairing(
+        self,
+        request: StartSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartSendbluePairingResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=StartSendbluePairingRequest,
+                output=StartSendbluePairingResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def check_sendblue_pairing(
+        self,
+        request: CheckSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> CheckSendbluePairingResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CheckSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=CheckSendbluePairingRequest,
+                output=CheckSendbluePairingResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def complete_sendblue_pairing(
+        self,
+        request: CompleteSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteSendbluePairingResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=CompleteSendbluePairingRequest,
+                output=CompleteSendbluePairingResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class AssistantChannelServiceSync(Protocol):
     def get_environment_inbound_channels(self, request: GetEnvironmentInboundChannelsRequest, ctx: RequestContext[GetEnvironmentInboundChannelsRequest, GetEnvironmentInboundChannelsResponse]) -> GetEnvironmentInboundChannelsResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def set_environment_inbound_channels(self, request: SetEnvironmentInboundChannelsRequest, ctx: RequestContext[SetEnvironmentInboundChannelsRequest, SetEnvironmentInboundChannelsResponse]) -> SetEnvironmentInboundChannelsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def start_sendblue_pairing(self, request: StartSendbluePairingRequest, ctx: RequestContext[StartSendbluePairingRequest, StartSendbluePairingResponse]) -> StartSendbluePairingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def check_sendblue_pairing(self, request: CheckSendbluePairingRequest, ctx: RequestContext[CheckSendbluePairingRequest, CheckSendbluePairingResponse]) -> CheckSendbluePairingResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def complete_sendblue_pairing(self, request: CompleteSendbluePairingRequest, ctx: RequestContext[CompleteSendbluePairingRequest, CompleteSendbluePairingResponse]) -> CompleteSendbluePairingResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -193,6 +303,36 @@ class AssistantChannelServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.set_environment_inbound_channels,
+                ),
+                "/codewire.v1.AssistantChannelService/StartSendbluePairing": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="StartSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=StartSendbluePairingRequest,
+                        output=StartSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.start_sendblue_pairing,
+                ),
+                "/codewire.v1.AssistantChannelService/CheckSendbluePairing": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CheckSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=CheckSendbluePairingRequest,
+                        output=CheckSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.check_sendblue_pairing,
+                ),
+                "/codewire.v1.AssistantChannelService/CompleteSendbluePairing": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="CompleteSendbluePairing",
+                        service_name="codewire.v1.AssistantChannelService",
+                        input=CompleteSendbluePairingRequest,
+                        output=CompleteSendbluePairingResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.complete_sendblue_pairing,
                 ),
             },
             interceptors=interceptors,
@@ -267,6 +407,65 @@ class AssistantChannelServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.AssistantChannelService",
                 input=SetEnvironmentInboundChannelsRequest,
                 output=SetEnvironmentInboundChannelsResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def start_sendblue_pairing(
+        self,
+        request: StartSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> StartSendbluePairingResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="StartSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=StartSendbluePairingRequest,
+                output=StartSendbluePairingResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def check_sendblue_pairing(
+        self,
+        request: CheckSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> CheckSendbluePairingResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CheckSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=CheckSendbluePairingRequest,
+                output=CheckSendbluePairingResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def complete_sendblue_pairing(
+        self,
+        request: CompleteSendbluePairingRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> CompleteSendbluePairingResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="CompleteSendbluePairing",
+                service_name="codewire.v1.AssistantChannelService",
+                input=CompleteSendbluePairingRequest,
+                output=CompleteSendbluePairingResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

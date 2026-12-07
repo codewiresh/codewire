@@ -176,6 +176,225 @@ pub async fn messaging_webhook(
     StatusCode::OK.into_response()
 }
 
+/// `POST /api/webhooks/channels/sendblue`
+///
+/// Shared Sendblue `receive` webhook with constant-time `sb-signing-secret`
+/// verification and verified phone-number ownership binding (#6875):
+/// 1. If the message carries a pending one-time pairing code (`CW-XXXXXX`)
+///    matching `from_number`, marks that pairing verified and records
+///    `(organization_id, user_id, phone_number)` in `verified_messaging_phones`
+///    without waking any Sandbox.
+/// 2. Otherwise deduplicates on `("messaging", "sendblue:<message_handle>")`
+///    and dispatches only to Sandboxes that both have an attached active
+///    `sendblue` credential for `from_number` AND a matching verified ownership
+///    row in `verified_messaging_phones`.
+pub async fn sendblue_webhook(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(expected_secret) = super::sendblue_webhook_secret_env() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sendblue webhook signing secret is not configured",
+        )
+            .into_response();
+    };
+    if !verify_sendblue_secret(&headers, &expected_secret) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "invalid Sendblue webhook signing secret",
+        )
+            .into_response();
+    }
+
+    #[derive(Deserialize)]
+    struct SendblueReceivePayload {
+        #[serde(default)]
+        from_number: String,
+        #[serde(default)]
+        content: String,
+        #[serde(default)]
+        is_outbound: bool,
+        #[serde(default)]
+        message_handle: String,
+        #[serde(default)]
+        id: String,
+    }
+    let Ok(payload) = serde_json::from_slice::<SendblueReceivePayload>(&body) else {
+        return (StatusCode::BAD_REQUEST, "invalid Sendblue JSON payload").into_response();
+    };
+    if payload.is_outbound {
+        return StatusCode::OK.into_response();
+    }
+    let Some(sender) = super::normalize_e164_phone(&payload.from_number) else {
+        return StatusCode::OK.into_response();
+    };
+    let text = payload.content.trim();
+    if text.is_empty() {
+        return StatusCode::OK.into_response();
+    }
+
+    // Step 1: Check for a pending text-first pairing code from this exact phone
+    // inside a single atomic transaction so pairing state and verified phone
+    // ownership can never diverge (and DB errors trigger a 500 retry instead of
+    // silently returning 200 OK).
+    for candidate in super::extract_sendblue_pairing_candidates(text) {
+        let code_hash = super::hash_sendblue_pairing_code(&candidate);
+        let mut tx = match state.pool.begin().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                tracing::warn!(%error, "failed to begin Sendblue pairing verification transaction");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+        let matched: Option<(String, String)> = match sqlx::query_as(
+            "UPDATE sendblue_phone_pairings \
+             SET status = 'verified', verified_at = NOW() \
+             WHERE phone_number = $1 \
+               AND code_hash = $2 \
+               AND status = 'pending' \
+               AND expires_at > NOW() \
+             RETURNING user_id, organization_id",
+        )
+        .bind(&sender)
+        .bind(&code_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(%error, "failed to update Sendblue phone pairing");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        };
+
+        if let Some((user_id, organization_id)) = matched {
+            if let Err(error) = sqlx::query(
+                "INSERT INTO verified_messaging_phones \
+                    (organization_id, user_id, phone_number, verified_at) \
+                 VALUES ($1, $2, $3, NOW()) \
+                 ON CONFLICT (organization_id, user_id, phone_number) \
+                 DO UPDATE SET verified_at = NOW()",
+            )
+            .bind(&organization_id)
+            .bind(&user_id)
+            .bind(&sender)
+            .execute(&mut *tx)
+            .await
+            {
+                tracing::warn!(%error, "failed to record verified messaging phone");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            if let Err(error) = tx.commit().await {
+                tracing::warn!(%error, "failed to commit Sendblue phone verification transaction");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            return StatusCode::OK.into_response();
+        }
+    }
+
+    // Step 2: Deduplicate regular inbound messages under provider = "messaging"
+    // with `sendblue:` prefix so replays never re-prompt the agent.
+    let raw_event_id = if !payload.message_handle.trim().is_empty() {
+        payload.message_handle.trim().to_owned()
+    } else if !payload.id.trim().is_empty() {
+        payload.id.trim().to_owned()
+    } else {
+        return StatusCode::OK.into_response();
+    };
+    let dedup_key = format!("sendblue:{raw_event_id}");
+    if !record_event_once(&state, "messaging", &dedup_key).await {
+        return StatusCode::OK.into_response();
+    }
+
+    // Step 3: Route strictly to Sandboxes in the same organization whose
+    // attached active personal `sendblue` credential matches `sender` AND whose
+    // phone ownership is verified in `verified_messaging_phones`.
+    let rows = match sqlx::query(
+        "SELECT DISTINCT \
+                ic.environment_id, ic.organization_id, e.created_by, \
+                ic.agent, ic.wake_on_event \
+         FROM environment_inbound_channels ic \
+         JOIN environments e \
+           ON e.id = ic.environment_id \
+          AND e.organization_id = ic.organization_id \
+         JOIN organizations o ON o.id = ic.organization_id \
+         JOIN platform_environment_access_bindings b \
+           ON b.environment_id = ic.environment_id \
+         JOIN platform_access_profile_entries ape \
+           ON ape.profile_id = b.profile_id \
+          AND ape.revision = b.profile_revision \
+          AND ape.capability_slot = 'messaging' \
+         JOIN platform_credentials pc \
+           ON pc.id = ape.credential_id \
+          AND pc.provider = 'sendblue' \
+          AND pc.status = 'active' \
+          AND pc.user_id IS NOT NULL \
+          AND pc.account_hint = $1 \
+          AND (pc.organization_id IS NULL OR pc.organization_id = ic.organization_id) \
+         JOIN verified_messaging_phones vp \
+           ON vp.organization_id = ic.organization_id \
+          AND vp.phone_number = $1 \
+          AND vp.user_id = pc.user_id \
+         WHERE o.assistant_channels_enabled = TRUE \
+           AND ic.enabled = TRUE \
+           AND ic.messaging_enabled = TRUE \
+           AND e.created_by IS NOT NULL",
+    )
+    .bind(&sender)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve verified Sendblue inbound targets");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let thread_key = format!("sendblue:{sender}");
+    let prompt = format!("[Inbound iMessage/SMS from {sender}]\n{text}");
+    for row in rows {
+        let target = InboundTarget {
+            environment_id: row.get("environment_id"),
+            organization_id: row.get("organization_id"),
+            creator_user_id: row.get("created_by"),
+            agent: row.get("agent"),
+            wake_on_event: row.get("wake_on_event"),
+        };
+        let inbound = InboundEvent {
+            channel: "messaging",
+            thread_key: thread_key.clone(),
+            sender: sender.clone(),
+            prompt: prompt.clone(),
+        };
+        let state_clone = state.clone();
+        tokio::spawn(async move {
+            dispatch_inbound_event(state_clone, target, inbound).await;
+        });
+    }
+    StatusCode::OK.into_response()
+}
+
+pub fn verify_sendblue_secret(headers: &HeaderMap, expected_secret: &str) -> bool {
+    if expected_secret.is_empty() {
+        return false;
+    }
+    let mut values = headers.get_all("sb-signing-secret").iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    // Fail closed if duplicate `sb-signing-secret` headers are supplied.
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(provided) = first.to_str() else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected_secret.as_bytes())
+}
+
 pub fn verify_messaging_signature(headers: &HeaderMap, body: &[u8], secret: &str) -> bool {
     let Some(signature) = [
         "x-codewire-messaging-signature",
@@ -459,5 +678,18 @@ mod tests {
         assert!(verify_messaging_signature(&headers, body, secret));
         assert!(!verify_messaging_signature(&headers, b"{}", secret));
         assert!(!verify_messaging_signature(&headers, body, "wrong-secret"));
+    }
+
+    #[test]
+    fn sendblue_secret_verifies_header_and_fails_closed() {
+        let mut headers = HeaderMap::new();
+        assert!(!verify_sendblue_secret(&headers, "sb-secret"));
+        headers.insert("sb-signing-secret", HeaderValue::from_static("sb-secret"));
+        assert!(verify_sendblue_secret(&headers, "sb-secret"));
+        assert!(!verify_sendblue_secret(&headers, "wrong-secret"));
+        assert!(!verify_sendblue_secret(&headers, ""));
+        // Duplicate `sb-signing-secret` headers must fail closed.
+        headers.append("sb-signing-secret", HeaderValue::from_static("sb-secret"));
+        assert!(!verify_sendblue_secret(&headers, "sb-secret"));
     }
 }

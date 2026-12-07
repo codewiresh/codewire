@@ -11,23 +11,40 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
+use base64::Engine as _;
 use serde::Deserialize;
 
 use super::{
     CredentialQuery, QueryParameters, canonical_cookie, credential_mutation_error, mutation_cookie,
-    page_error_redirect, page_redirect, valid_credential_name,
+    page_dialog_redirect, page_error_redirect, page_redirect, valid_credential_name,
 };
 use crate::{
-    credentials_connect,
+    assistant_channels_connect, credentials_connect,
     error::WebError,
     response::{error_page, login_redirect, two_factor_redirect},
     routes::dashboard::personal_settings_shell_view,
     state::AppState,
+    view::SendbluePairingView,
 };
 
 const GMAIL_HANDLE_COOKIE: &str = "cw_gmail_sign_in";
 const SLACK_HANDLE_COOKIE: &str = "cw_slack_sign_in";
 const NOTION_HANDLE_COOKIE: &str = "cw_notion_sign_in";
+const SENDBLUE_PAIRING_COOKIE: &str = "cw_sendblue_pairing";
+
+#[derive(Deserialize)]
+pub(in crate::routes) struct StartSendbluePairingForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    name: String,
+    phone_number: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::routes) struct SendbluePairingActionForm {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+}
 
 #[derive(Deserialize)]
 pub(in crate::routes) struct AddMessagingCredentialForm {
@@ -95,31 +112,63 @@ fn assistant_channels_permitted(view: &crate::view::DashboardView, selected_slug
     }
 }
 
-async fn require_assistant_channels_enabled(
+async fn require_assistant_channels_org(
     state: &AppState,
     headers: &HeaderMap,
     query: &QueryParameters,
-) -> Option<Response> {
+) -> Result<String, Box<Response>> {
     let continuation = super::page_path(query);
     let selected_slug = resolve_selected_org(headers, &query.org);
     let view = match personal_settings_shell_view(state, headers, &selected_slug).await {
         Ok(view) => view,
-        Err(WebError::Unauthorized) => return Some(login_redirect(&continuation, headers)),
-        Err(WebError::TwoFactorRequired) => {
-            return Some(two_factor_redirect(&continuation, headers));
+        Err(WebError::Unauthorized) => {
+            return Err(Box::new(login_redirect(&continuation, headers)));
         }
-        Err(error) => return Some(error_page(error)),
+        Err(WebError::TwoFactorRequired) => {
+            return Err(Box::new(two_factor_redirect(&continuation, headers)));
+        }
+        Err(error) => return Err(Box::new(error_page(error))),
     };
     if !assistant_channels_permitted(&view, &selected_slug) {
-        return Some(
+        return Err(Box::new(
             (
                 StatusCode::FORBIDDEN,
                 "Assistant channels are not enabled for this organization.",
             )
                 .into_response(),
-        );
+        ));
     }
-    None
+    let org_id = if !selected_slug.is_empty() {
+        view.organizations
+            .iter()
+            .find(|org| org.slug == selected_slug && org.assistant_channels)
+            .map(|org| org.id.clone())
+    } else {
+        view.organizations
+            .iter()
+            .find(|org| org.assistant_channels)
+            .map(|org| org.id.clone())
+    };
+    org_id.ok_or_else(|| {
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "Assistant channels are not enabled for this organization.",
+            )
+                .into_response(),
+        )
+    })
+}
+
+async fn require_assistant_channels_enabled(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &QueryParameters,
+) -> Option<Response> {
+    require_assistant_channels_org(state, headers, query)
+        .await
+        .err()
+        .map(|response| *response)
 }
 
 /// Returns the single non-empty cookie value for `name`, failing closed if the
@@ -162,6 +211,108 @@ fn handle_cookie_header(name: &str, value: &str, max_age_secs: u64, secure: bool
         "{name}={value}; Path=/settings/credentials/_actions/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
     ))
     .expect("valid Set-Cookie header")
+}
+
+fn sendblue_pairing_cookie_header(value: &str, max_age_secs: u64, secure: bool) -> HeaderValue {
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{SENDBLUE_PAIRING_COOKIE}={value}; Path=/settings/credentials/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+    ))
+    .expect("valid Sendblue pairing Set-Cookie header")
+}
+
+fn is_valid_e164(value: &str) -> bool {
+    let Some(digits) = value.strip_prefix('+') else {
+        return false;
+    };
+    let len = digits.len();
+    (7..=15).contains(&len)
+        && matches!(digits.as_bytes()[0], b'1'..=b'9')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_pairing_id(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sbp_") else {
+        return false;
+    };
+    hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_pairing_code(value: &str) -> bool {
+    let Some(suffix) = value.strip_prefix("CW-") else {
+        return false;
+    };
+    suffix.len() == 6
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn encode_sendblue_pairing_cookie(view: &SendbluePairingView) -> String {
+    let json = serde_json::to_vec(view).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+pub(super) async fn resolve_sendblue_pairing_for_page(
+    state: &AppState,
+    cookie: HeaderValue,
+    headers: &HeaderMap,
+    dashboard: &crate::view::DashboardView,
+    query_org: &str,
+) -> Option<SendbluePairingView> {
+    let parsed = read_sendblue_pairing_cookie(headers)?;
+    let selected_slug = resolve_selected_org(headers, query_org);
+    let org_id = if !selected_slug.is_empty() {
+        dashboard
+            .organizations
+            .iter()
+            .find(|org| org.slug == selected_slug && org.assistant_channels)
+            .map(|org| org.id.clone())
+    } else {
+        dashboard
+            .organizations
+            .iter()
+            .find(|org| org.assistant_channels)
+            .map(|org| org.id.clone())
+    }?;
+    let checked = assistant_channels_connect::check_sendblue_pairing(
+        state,
+        cookie,
+        &org_id,
+        &parsed.pairing_id,
+    )
+    .await
+    .ok()?;
+    if !matches!(checked.status.as_str(), "pending" | "verified")
+        || !is_valid_e164(&checked.sendblue_number)
+        || !is_valid_e164(&checked.phone_number)
+    {
+        return None;
+    }
+    Some(SendbluePairingView {
+        pairing_id: parsed.pairing_id,
+        code: parsed.code,
+        sendblue_number: checked.sendblue_number,
+        phone_number: checked.phone_number,
+        credential_name: parsed.credential_name,
+    })
+}
+
+pub(super) fn read_sendblue_pairing_cookie(headers: &HeaderMap) -> Option<SendbluePairingView> {
+    let raw = read_cookie(headers, SENDBLUE_PAIRING_COOKIE)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw.as_bytes())
+        .ok()?;
+    let parsed: SendbluePairingView = serde_json::from_slice(&bytes).ok()?;
+    if !is_valid_pairing_id(&parsed.pairing_id)
+        || !is_valid_pairing_code(&parsed.code)
+        || !is_valid_e164(&parsed.sendblue_number)
+        || !is_valid_e164(&parsed.phone_number)
+        || !valid_credential_name(&parsed.credential_name)
+    {
+        return None;
+    }
+    Some(parsed)
 }
 
 fn normalize_phone_token(raw: &str) -> String {
@@ -223,17 +374,16 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     };
     let name = form.name.trim();
     let api_key_trimmed = form.api_key.trim();
-    let is_one_click_sendblue = form.provider == "sendblue" && api_key_trimmed.is_empty();
+    // 1-click platform-managed Sendblue requires verified text-first pairing
+    // (`/settings/credentials/_actions/sendblue/{start,complete}`). Direct
+    // submissions here must provide a BYO API key.
     if !matches!(form.provider.as_str(), "sendblue" | "linq" | "blooio")
         || !valid_credential_name(name)
-        || (!is_one_click_sendblue && api_key_trimmed.is_empty())
+        || api_key_trimmed.is_empty()
     {
         return page_error_redirect("credential-invalid", dialog, &query, &headers);
     }
-    let recipients = parse_messaging_recipients(&form.allowed_recipients, is_one_click_sendblue);
-    if is_one_click_sendblue && recipients.len() != 1 {
-        return page_error_redirect("credential-invalid", dialog, &query, &headers);
-    }
+    let recipients = parse_messaging_recipients(&form.allowed_recipients, false);
     let success_code = if form.provider == "sendblue" {
         "imessage-connected"
     } else {
@@ -252,6 +402,197 @@ pub(in crate::routes) async fn add_messaging_credential_action(
         Ok(()) => page_redirect(success_code, false, &query, &headers),
         Err(error) => credential_mutation_error(&error, false, dialog, &query, &headers),
     }
+}
+
+pub(in crate::routes) async fn start_sendblue_pairing_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<StartSendbluePairingForm>,
+) -> Response {
+    let org_id = match require_assistant_channels_org(&state, &headers, &query).await {
+        Ok(org_id) => org_id,
+        Err(response) => return *response,
+    };
+    let dialog = "connect-sendblue";
+    let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    let name = form.name.trim();
+    let phone = normalize_phone_token(&form.phone_number);
+    if !valid_credential_name(name) || !is_valid_e164(&phone) {
+        return page_error_redirect("sendblue-phone-invalid", dialog, &query, &headers);
+    }
+    let started = match assistant_channels_connect::start_sendblue_pairing(
+        &state,
+        cookie.clone(),
+        &org_id,
+        &phone,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let code = match error.code {
+                connectrpc::ErrorCode::InvalidArgument => "sendblue-phone-invalid",
+                connectrpc::ErrorCode::Unavailable => "sendblue-not-configured",
+                _ => "credential-request-failed",
+            };
+            return page_error_redirect(code, dialog, &query, &headers);
+        }
+    };
+    // Best-effort contact pre-registration so Sendblue free/shared-line plans
+    // forward the user's pairing text to Codewire's receive webhook.
+    let _ =
+        credentials_connect::verify_sendblue_contact(&state, cookie, started.phone_number.clone())
+            .await;
+
+    let secure = state.public_origin.starts_with("https://");
+    let pairing_view = SendbluePairingView {
+        pairing_id: started.pairing_id,
+        code: started.code,
+        sendblue_number: started.sendblue_number,
+        phone_number: started.phone_number,
+        credential_name: name.to_owned(),
+    };
+    let encoded = encode_sendblue_pairing_cookie(&pairing_view);
+    let mut response = page_dialog_redirect(dialog, &query, &headers);
+    apply_oauth_security_headers(&mut response);
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        sendblue_pairing_cookie_header(&encoded, 900, secure),
+    );
+    response
+}
+
+pub(in crate::routes) async fn complete_sendblue_pairing_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<SendbluePairingActionForm>,
+) -> Response {
+    let org_id = match require_assistant_channels_org(&state, &headers, &query).await {
+        Ok(org_id) => org_id,
+        Err(response) => return *response,
+    };
+    let dialog = "connect-sendblue";
+    let cookie = match mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        Ok(cookie) => cookie,
+        Err(response) => return response,
+    };
+    let secure = state.public_origin.starts_with("https://");
+    let clear = sendblue_pairing_cookie_header("", 0, secure);
+    let Some(pairing) = read_sendblue_pairing_cookie(&headers) else {
+        let mut response =
+            page_error_redirect("sendblue-pairing-expired", dialog, &query, &headers);
+        apply_oauth_security_headers(&mut response);
+        response.headers_mut().append(header::SET_COOKIE, clear);
+        return response;
+    };
+
+    let status = match assistant_channels_connect::check_sendblue_pairing(
+        &state,
+        cookie.clone(),
+        &org_id,
+        &pairing.pairing_id,
+    )
+    .await
+    {
+        Ok(status) => status,
+        Err(error) => {
+            let code = match error.code {
+                connectrpc::ErrorCode::NotFound => "sendblue-pairing-expired",
+                _ => "credential-request-failed",
+            };
+            let mut response = page_error_redirect(code, dialog, &query, &headers);
+            apply_oauth_security_headers(&mut response);
+            if code == "sendblue-pairing-expired" {
+                response.headers_mut().append(header::SET_COOKIE, clear);
+            }
+            return response;
+        }
+    };
+
+    match status.status.as_str() {
+        "pending" => {
+            let mut response =
+                page_error_redirect("sendblue-pairing-pending", dialog, &query, &headers);
+            apply_oauth_security_headers(&mut response);
+            return response;
+        }
+        "verified" => {}
+        _ => {
+            let mut response =
+                page_error_redirect("sendblue-pairing-expired", dialog, &query, &headers);
+            apply_oauth_security_headers(&mut response);
+            response.headers_mut().append(header::SET_COOKIE, clear);
+            return response;
+        }
+    }
+
+    // Create the verified 1-click Sendblue credential FIRST using the
+    // authoritative server-returned phone number (`status.phone_number`) so a
+    // transient credential-service error or name conflict never consumes the
+    // verified pairing prematurely.
+    if !is_valid_e164(&status.phone_number) {
+        let mut response =
+            page_error_redirect("sendblue-pairing-expired", dialog, &query, &headers);
+        apply_oauth_security_headers(&mut response);
+        response.headers_mut().append(header::SET_COOKIE, clear);
+        return response;
+    }
+    match credentials_connect::add_messaging_credential(
+        &state,
+        cookie.clone(),
+        "sendblue".to_owned(),
+        pairing.credential_name,
+        Vec::new(),
+        vec![status.phone_number],
+    )
+    .await
+    {
+        Ok(()) => {
+            let _ = assistant_channels_connect::complete_sendblue_pairing(
+                &state,
+                cookie,
+                &org_id,
+                &pairing.pairing_id,
+            )
+            .await;
+            let mut response = page_redirect("imessage-connected", false, &query, &headers);
+            apply_oauth_security_headers(&mut response);
+            response.headers_mut().append(header::SET_COOKIE, clear);
+            response
+        }
+        Err(error) => {
+            let mut response = credential_mutation_error(&error, false, dialog, &query, &headers);
+            apply_oauth_security_headers(&mut response);
+            response
+        }
+    }
+}
+
+pub(in crate::routes) async fn cancel_sendblue_pairing_action(
+    State(state): State<AppState>,
+    CredentialQuery(query): CredentialQuery,
+    headers: HeaderMap,
+    Form(form): Form<SendbluePairingActionForm>,
+) -> Response {
+    if let Some(response) = require_assistant_channels_enabled(&state, &headers, &query).await {
+        return response;
+    }
+    if let Err(response) = mutation_cookie(&state, &headers, &form.csrf, &query).await {
+        return response;
+    }
+    let secure = state.public_origin.starts_with("https://");
+    let mut response = page_dialog_redirect("connect-sendblue", &query, &headers);
+    apply_oauth_security_headers(&mut response);
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        sendblue_pairing_cookie_header("", 0, secure),
+    );
+    response
 }
 
 pub(in crate::routes) async fn start_gmail_sign_in_action(
@@ -778,5 +1119,107 @@ mod tests {
         ));
         // No org selected falls back to checking the caller's organizations.
         assert!(super::assistant_channels_permitted(&disabled_selected, ""));
+    }
+
+    #[test]
+    fn sendblue_pairing_cookie_validates_and_renders_step_two() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        let pairing = crate::view::SendbluePairingView {
+            pairing_id: "sbp_0123456789abcdef0123456789abcdef".into(),
+            code: "CW-AB34CD".into(),
+            sendblue_number: "+15550001111".into(),
+            phone_number: "+15551234567".into(),
+            credential_name: "iMessage".into(),
+        };
+        let encoded = super::encode_sendblue_pairing_cookie(&pairing);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("cw_sendblue_pairing={encoded}")).unwrap(),
+        );
+        assert_eq!(
+            super::read_sendblue_pairing_cookie(&headers),
+            Some(pairing.clone())
+        );
+
+        // Tampered non-E.164 phone or bad code is rejected cleanly.
+        let mut bad_pairing = pairing.clone();
+        bad_pairing.sendblue_number = "javascript:alert(1)".into();
+        let bad_encoded = super::encode_sendblue_pairing_cookie(&bad_pairing);
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("cw_sendblue_pairing={bad_encoded}")).unwrap(),
+        );
+        assert_eq!(super::read_sendblue_pairing_cookie(&bad_headers), None);
+
+        // Step 2 dialog displays pairing code, Sendblue number, sms: link, and completion form.
+        let mut view = DashboardView {
+            selected_organization_assistant_channels: true,
+            ..Default::default()
+        };
+        view.has_selected_organization = true;
+        let data = CredentialSettingsData {
+            credentials: Vec::new(),
+            profiles: Vec::new(),
+            choices: CredentialChoicesView::default(),
+        };
+        let mut page =
+            super::super::tests::page_view("connect-sendblue", "", data, "?org=acme", "");
+        page.sendblue_pairing = Some(pairing);
+        let html = CredentialSettingsTemplate {
+            view: &view,
+            page: &page,
+            delivery: None,
+        }
+        .render()
+        .expect("render step 2 sendblue dialog");
+        assert!(html.contains("CW-AB34CD"));
+        assert!(html.contains("+15550001111"));
+        assert!(html.contains("+15551234567"));
+        assert!(
+            html.contains("sms:+15550001111?&amp;body=CW-AB34CD")
+                || html.contains("sms:+15550001111?&#38;body=CW-AB34CD")
+        );
+        assert!(html.contains("/settings/credentials/_actions/sendblue/complete"));
+        assert!(html.contains("/settings/credentials/_actions/sendblue/cancel"));
+    }
+
+    #[test]
+    fn sandbox_inbound_channels_shows_read_only_verified_sender_without_textarea() {
+        let org = crate::view::OrganizationRow {
+            id: "org-1".into(),
+            name: "Acme".into(),
+            slug: "acme".into(),
+            role: "Owner",
+            can_admin: true,
+            billing_plan: "pro".into(),
+            url: "/acme/".into(),
+            joined: String::new(),
+            only_owner: false,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            cloud_activation_pending: false,
+            assistant_channels: true,
+            tailscale: false,
+        };
+        let org_ctx = crate::view::OrganizationContext::from_row(&org);
+        let mut channels = crate::assistant_channels_connect::InboundChannelsView::disabled_default(
+            "env-1".into(),
+        );
+        channels.messaging_verified_sender = "+15551234567".into();
+        let html = crate::templates::SandboxInboundChannelsTemplate {
+            organization: &org_ctx,
+            environment_id: "env-1",
+            csrf_token: "csrf",
+            channels: &channels,
+        }
+        .render()
+        .expect("render sandbox-inbound-channels.html");
+        assert!(!html.contains("messaging_allowed_senders"));
+        assert!(!html.contains("<textarea"));
+        assert!(html.contains("+15551234567"));
     }
 }

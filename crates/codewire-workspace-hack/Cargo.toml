@@ -160,7 +160,7 @@ typenum = { version = "1.20.1", default-features = false, features = ["const-gen
 url = { version = "2.5.9" }
 uuid = { version = "1.23.2", features = ["serde", "v4"] }
 x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] }
-zeroize = { version = "1.9.0", features = ["aarch64", "serde", "zeroize_derive"] }
+zeroize = { version = "1.9.0", features = ["aarch64", "derive", "serde"] }
 
 [build-dependencies]
 aead = { version = "0.5.2", features = ["alloc", "getrandom"] }
@@ -311,7 +311,7 @@ typenum = { version = "1.20.1", default-features = false, features = ["const-gen
 url = { version = "2.5.9" }
 uuid = { version = "1.23.2", features = ["serde", "v4"] }
 x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] }
-zeroize = { version = "1.9.0", features = ["aarch64", "serde", "zeroize_derive"] }
+zeroize = { version = "1.9.0", features = ["aarch64", "derive", "serde"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 aes = { version = "0.9.1", default-features = false, features = ["zeroize"] }
@@ -332,7 +332,6 @@ tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 winnow = { version = "1.0.3" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
-zeroize = { version = "1.9.0", default-features = false, features = ["derive"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 aes = { version = "0.9.1", default-features = false, features = ["zeroize"] }
@@ -353,7 +352,6 @@ tower = { version = "0.5.3", default-features = false, features = ["timeout"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["follow-redirect"] }
 winnow = { version = "1.0.3" }
 zerocopy = { version = "0.8.50", default-features = false, features = ["derive", "simd"] }
-zeroize = { version = "1.9.0", default-features = false, features = ["derive"] }
 
 [target.aarch64-apple-darwin.dependencies]
 errno = { version = "0.3.14" }

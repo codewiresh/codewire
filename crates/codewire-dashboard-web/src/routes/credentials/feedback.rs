@@ -52,6 +52,18 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
             "The Git commit identity change could not be confirmed. Reload before trying again."
         }
         "credential-invalid" => "The credential submission is invalid.",
+        "sendblue-not-configured" => {
+            "iMessage pairing is not configured on this environment yet. Ask an administrator to set Codewire's Sendblue number and webhook secret."
+        }
+        "sendblue-phone-invalid" => {
+            "Enter your phone number with country code (for example, +1 555 123 4567)."
+        }
+        "sendblue-pairing-pending" => {
+            "Codewire has not received your verification text yet. Send the code from your phone, wait a few seconds, and try again."
+        }
+        "sendblue-pairing-expired" => {
+            "That verification code expired. Enter your phone number to generate a new code."
+        }
         "registry-invalid" => "Check the registry preset or host, username, and password or token.",
         "registry-preset-invalid" => {
             "Choose Docker Hub, GitHub Container Registry, or Custom private registry."

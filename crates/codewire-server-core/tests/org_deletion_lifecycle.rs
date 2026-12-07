@@ -2007,7 +2007,11 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "sandbox_restart_notices:cascade",
             "sandbox_running_sessions:cascade",
             "secret_projects:no_action",
+            // Sendblue phone pairings go with their organization (0099, #6875).
+            "sendblue_phone_pairings:cascade",
             "stripe_invoices:cascade",
+            // Verified messaging phone ownership bindings go with their organization (0099, #6875).
+            "verified_messaging_phones:cascade",
         ]
     );
     assert_eq!(

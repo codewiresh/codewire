@@ -98,6 +98,9 @@ const (
 	// CredentialMutationServiceAddMessagingCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddMessagingCredential RPC.
 	CredentialMutationServiceAddMessagingCredentialProcedure = "/codewire.v1.CredentialMutationService/AddMessagingCredential"
+	// CredentialMutationServiceVerifySendblueContactProcedure is the fully-qualified name of the
+	// CredentialMutationService's VerifySendblueContact RPC.
+	CredentialMutationServiceVerifySendblueContactProcedure = "/codewire.v1.CredentialMutationService/VerifySendblueContact"
 	// CredentialMutationServiceAddRegistryCredentialProcedure is the fully-qualified name of the
 	// CredentialMutationService's AddRegistryCredential RPC.
 	CredentialMutationServiceAddRegistryCredentialProcedure = "/codewire.v1.CredentialMutationService/AddRegistryCredential"
@@ -395,9 +398,13 @@ type CredentialMutationServiceClient interface {
 	// Notion OAuth 2.0 sign-in for assistant channels (#6875).
 	StartNotionSignIn(context.Context, *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error)
 	CompleteNotionSignIn(context.Context, *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error)
-	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
-	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
+	// iMessage/SMS messaging credential (Sendblue, Linq, or Blooio) with an
+	// explicit E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
+	// Best-effort Sendblue contact registration (`POST /api/v2/contacts/verify`)
+	// using the platform Sendblue API credentials so shared-line inbound texts
+	// route to the pairing webhook (#6875).
+	VerifySendblueContact(context.Context, *connect.Request[v1.VerifySendblueContactRequest]) (*connect.Response[v1.VerifySendblueContactResponse], error)
 	// Write-only Docker/OCI registry credential (Docker Hub, GHCR, or private
 	// registry) bound to exact registry hosts, fixed username, and optional exact
 	// HTTPS token endpoint (#5967). Password/token is KEK-sealed and never
@@ -523,6 +530,12 @@ func NewCredentialMutationServiceClient(httpClient connect.HTTPClient, baseURL s
 			connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
 			connect.WithClientOptions(opts...),
 		),
+		verifySendblueContact: connect.NewClient[v1.VerifySendblueContactRequest, v1.VerifySendblueContactResponse](
+			httpClient,
+			baseURL+CredentialMutationServiceVerifySendblueContactProcedure,
+			connect.WithSchema(credentialMutationServiceMethods.ByName("VerifySendblueContact")),
+			connect.WithClientOptions(opts...),
+		),
 		addRegistryCredential: connect.NewClient[v1.AddRegistryCredentialRequest, v1.AddRegistryCredentialResponse](
 			httpClient,
 			baseURL+CredentialMutationServiceAddRegistryCredentialProcedure,
@@ -592,6 +605,7 @@ type credentialMutationServiceClient struct {
 	startNotionSignIn                    *connect.Client[v1.StartNotionSignInRequest, v1.StartNotionSignInResponse]
 	completeNotionSignIn                 *connect.Client[v1.CompleteNotionSignInRequest, v1.CompleteNotionSignInResponse]
 	addMessagingCredential               *connect.Client[v1.AddMessagingCredentialRequest, v1.AddMessagingCredentialResponse]
+	verifySendblueContact                *connect.Client[v1.VerifySendblueContactRequest, v1.VerifySendblueContactResponse]
 	addRegistryCredential                *connect.Client[v1.AddRegistryCredentialRequest, v1.AddRegistryCredentialResponse]
 	addBoundCredential                   *connect.Client[v1.AddBoundCredentialRequest, v1.AddBoundCredentialResponse]
 	renameCredential                     *connect.Client[v1.RenameCredentialRequest, v1.RenameCredentialResponse]
@@ -682,6 +696,11 @@ func (c *credentialMutationServiceClient) CompleteNotionSignIn(ctx context.Conte
 // AddMessagingCredential calls codewire.v1.CredentialMutationService.AddMessagingCredential.
 func (c *credentialMutationServiceClient) AddMessagingCredential(ctx context.Context, req *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
 	return c.addMessagingCredential.CallUnary(ctx, req)
+}
+
+// VerifySendblueContact calls codewire.v1.CredentialMutationService.VerifySendblueContact.
+func (c *credentialMutationServiceClient) VerifySendblueContact(ctx context.Context, req *connect.Request[v1.VerifySendblueContactRequest]) (*connect.Response[v1.VerifySendblueContactResponse], error) {
+	return c.verifySendblueContact.CallUnary(ctx, req)
 }
 
 // AddRegistryCredential calls codewire.v1.CredentialMutationService.AddRegistryCredential.
@@ -783,9 +802,13 @@ type CredentialMutationServiceHandler interface {
 	// Notion OAuth 2.0 sign-in for assistant channels (#6875).
 	StartNotionSignIn(context.Context, *connect.Request[v1.StartNotionSignInRequest]) (*connect.Response[v1.StartNotionSignInResponse], error)
 	CompleteNotionSignIn(context.Context, *connect.Request[v1.CompleteNotionSignInRequest]) (*connect.Response[v1.CompleteNotionSignInResponse], error)
-	// BYO iMessage/SMS messaging credential (Linq or Blooio) with an explicit
-	// E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
+	// iMessage/SMS messaging credential (Sendblue, Linq, or Blooio) with an
+	// explicit E.164 outbound recipient allowlist enforced at the TLS front door (#6875).
 	AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error)
+	// Best-effort Sendblue contact registration (`POST /api/v2/contacts/verify`)
+	// using the platform Sendblue API credentials so shared-line inbound texts
+	// route to the pairing webhook (#6875).
+	VerifySendblueContact(context.Context, *connect.Request[v1.VerifySendblueContactRequest]) (*connect.Response[v1.VerifySendblueContactResponse], error)
 	// Write-only Docker/OCI registry credential (Docker Hub, GHCR, or private
 	// registry) bound to exact registry hosts, fixed username, and optional exact
 	// HTTPS token endpoint (#5967). Password/token is KEK-sealed and never
@@ -907,6 +930,12 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 		connect.WithSchema(credentialMutationServiceMethods.ByName("AddMessagingCredential")),
 		connect.WithHandlerOptions(opts...),
 	)
+	credentialMutationServiceVerifySendblueContactHandler := connect.NewUnaryHandler(
+		CredentialMutationServiceVerifySendblueContactProcedure,
+		svc.VerifySendblueContact,
+		connect.WithSchema(credentialMutationServiceMethods.ByName("VerifySendblueContact")),
+		connect.WithHandlerOptions(opts...),
+	)
 	credentialMutationServiceAddRegistryCredentialHandler := connect.NewUnaryHandler(
 		CredentialMutationServiceAddRegistryCredentialProcedure,
 		svc.AddRegistryCredential,
@@ -989,6 +1018,8 @@ func NewCredentialMutationServiceHandler(svc CredentialMutationServiceHandler, o
 			credentialMutationServiceCompleteNotionSignInHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddMessagingCredentialProcedure:
 			credentialMutationServiceAddMessagingCredentialHandler.ServeHTTP(w, r)
+		case CredentialMutationServiceVerifySendblueContactProcedure:
+			credentialMutationServiceVerifySendblueContactHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddRegistryCredentialProcedure:
 			credentialMutationServiceAddRegistryCredentialHandler.ServeHTTP(w, r)
 		case CredentialMutationServiceAddBoundCredentialProcedure:
@@ -1076,6 +1107,10 @@ func (UnimplementedCredentialMutationServiceHandler) CompleteNotionSignIn(contex
 
 func (UnimplementedCredentialMutationServiceHandler) AddMessagingCredential(context.Context, *connect.Request[v1.AddMessagingCredentialRequest]) (*connect.Response[v1.AddMessagingCredentialResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.AddMessagingCredential is not implemented"))
+}
+
+func (UnimplementedCredentialMutationServiceHandler) VerifySendblueContact(context.Context, *connect.Request[v1.VerifySendblueContactRequest]) (*connect.Response[v1.VerifySendblueContactResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CredentialMutationService.VerifySendblueContact is not implemented"))
 }
 
 func (UnimplementedCredentialMutationServiceHandler) AddRegistryCredential(context.Context, *connect.Request[v1.AddRegistryCredentialRequest]) (*connect.Response[v1.AddRegistryCredentialResponse], error) {

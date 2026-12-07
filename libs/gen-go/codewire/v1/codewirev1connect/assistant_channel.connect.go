@@ -39,12 +39,25 @@ const (
 	// AssistantChannelServiceSetEnvironmentInboundChannelsProcedure is the fully-qualified name of the
 	// AssistantChannelService's SetEnvironmentInboundChannels RPC.
 	AssistantChannelServiceSetEnvironmentInboundChannelsProcedure = "/codewire.v1.AssistantChannelService/SetEnvironmentInboundChannels"
+	// AssistantChannelServiceStartSendbluePairingProcedure is the fully-qualified name of the
+	// AssistantChannelService's StartSendbluePairing RPC.
+	AssistantChannelServiceStartSendbluePairingProcedure = "/codewire.v1.AssistantChannelService/StartSendbluePairing"
+	// AssistantChannelServiceCheckSendbluePairingProcedure is the fully-qualified name of the
+	// AssistantChannelService's CheckSendbluePairing RPC.
+	AssistantChannelServiceCheckSendbluePairingProcedure = "/codewire.v1.AssistantChannelService/CheckSendbluePairing"
+	// AssistantChannelServiceCompleteSendbluePairingProcedure is the fully-qualified name of the
+	// AssistantChannelService's CompleteSendbluePairing RPC.
+	AssistantChannelServiceCompleteSendbluePairingProcedure = "/codewire.v1.AssistantChannelService/CompleteSendbluePairing"
 )
 
 // AssistantChannelServiceClient is a client for the codewire.v1.AssistantChannelService service.
 type AssistantChannelServiceClient interface {
 	GetEnvironmentInboundChannels(context.Context, *connect.Request[v1.GetEnvironmentInboundChannelsRequest]) (*connect.Response[v1.GetEnvironmentInboundChannelsResponse], error)
 	SetEnvironmentInboundChannels(context.Context, *connect.Request[v1.SetEnvironmentInboundChannelsRequest]) (*connect.Response[v1.SetEnvironmentInboundChannelsResponse], error)
+	// Text-first Sendblue phone ownership pairing (#6875).
+	StartSendbluePairing(context.Context, *connect.Request[v1.StartSendbluePairingRequest]) (*connect.Response[v1.StartSendbluePairingResponse], error)
+	CheckSendbluePairing(context.Context, *connect.Request[v1.CheckSendbluePairingRequest]) (*connect.Response[v1.CheckSendbluePairingResponse], error)
+	CompleteSendbluePairing(context.Context, *connect.Request[v1.CompleteSendbluePairingRequest]) (*connect.Response[v1.CompleteSendbluePairingResponse], error)
 }
 
 // NewAssistantChannelServiceClient constructs a client for the codewire.v1.AssistantChannelService
@@ -71,6 +84,25 @@ func NewAssistantChannelServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithSchema(assistantChannelServiceMethods.ByName("SetEnvironmentInboundChannels")),
 			connect.WithClientOptions(opts...),
 		),
+		startSendbluePairing: connect.NewClient[v1.StartSendbluePairingRequest, v1.StartSendbluePairingResponse](
+			httpClient,
+			baseURL+AssistantChannelServiceStartSendbluePairingProcedure,
+			connect.WithSchema(assistantChannelServiceMethods.ByName("StartSendbluePairing")),
+			connect.WithClientOptions(opts...),
+		),
+		checkSendbluePairing: connect.NewClient[v1.CheckSendbluePairingRequest, v1.CheckSendbluePairingResponse](
+			httpClient,
+			baseURL+AssistantChannelServiceCheckSendbluePairingProcedure,
+			connect.WithSchema(assistantChannelServiceMethods.ByName("CheckSendbluePairing")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		completeSendbluePairing: connect.NewClient[v1.CompleteSendbluePairingRequest, v1.CompleteSendbluePairingResponse](
+			httpClient,
+			baseURL+AssistantChannelServiceCompleteSendbluePairingProcedure,
+			connect.WithSchema(assistantChannelServiceMethods.ByName("CompleteSendbluePairing")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -78,6 +110,9 @@ func NewAssistantChannelServiceClient(httpClient connect.HTTPClient, baseURL str
 type assistantChannelServiceClient struct {
 	getEnvironmentInboundChannels *connect.Client[v1.GetEnvironmentInboundChannelsRequest, v1.GetEnvironmentInboundChannelsResponse]
 	setEnvironmentInboundChannels *connect.Client[v1.SetEnvironmentInboundChannelsRequest, v1.SetEnvironmentInboundChannelsResponse]
+	startSendbluePairing          *connect.Client[v1.StartSendbluePairingRequest, v1.StartSendbluePairingResponse]
+	checkSendbluePairing          *connect.Client[v1.CheckSendbluePairingRequest, v1.CheckSendbluePairingResponse]
+	completeSendbluePairing       *connect.Client[v1.CompleteSendbluePairingRequest, v1.CompleteSendbluePairingResponse]
 }
 
 // GetEnvironmentInboundChannels calls
@@ -92,11 +127,30 @@ func (c *assistantChannelServiceClient) SetEnvironmentInboundChannels(ctx contex
 	return c.setEnvironmentInboundChannels.CallUnary(ctx, req)
 }
 
+// StartSendbluePairing calls codewire.v1.AssistantChannelService.StartSendbluePairing.
+func (c *assistantChannelServiceClient) StartSendbluePairing(ctx context.Context, req *connect.Request[v1.StartSendbluePairingRequest]) (*connect.Response[v1.StartSendbluePairingResponse], error) {
+	return c.startSendbluePairing.CallUnary(ctx, req)
+}
+
+// CheckSendbluePairing calls codewire.v1.AssistantChannelService.CheckSendbluePairing.
+func (c *assistantChannelServiceClient) CheckSendbluePairing(ctx context.Context, req *connect.Request[v1.CheckSendbluePairingRequest]) (*connect.Response[v1.CheckSendbluePairingResponse], error) {
+	return c.checkSendbluePairing.CallUnary(ctx, req)
+}
+
+// CompleteSendbluePairing calls codewire.v1.AssistantChannelService.CompleteSendbluePairing.
+func (c *assistantChannelServiceClient) CompleteSendbluePairing(ctx context.Context, req *connect.Request[v1.CompleteSendbluePairingRequest]) (*connect.Response[v1.CompleteSendbluePairingResponse], error) {
+	return c.completeSendbluePairing.CallUnary(ctx, req)
+}
+
 // AssistantChannelServiceHandler is an implementation of the codewire.v1.AssistantChannelService
 // service.
 type AssistantChannelServiceHandler interface {
 	GetEnvironmentInboundChannels(context.Context, *connect.Request[v1.GetEnvironmentInboundChannelsRequest]) (*connect.Response[v1.GetEnvironmentInboundChannelsResponse], error)
 	SetEnvironmentInboundChannels(context.Context, *connect.Request[v1.SetEnvironmentInboundChannelsRequest]) (*connect.Response[v1.SetEnvironmentInboundChannelsResponse], error)
+	// Text-first Sendblue phone ownership pairing (#6875).
+	StartSendbluePairing(context.Context, *connect.Request[v1.StartSendbluePairingRequest]) (*connect.Response[v1.StartSendbluePairingResponse], error)
+	CheckSendbluePairing(context.Context, *connect.Request[v1.CheckSendbluePairingRequest]) (*connect.Response[v1.CheckSendbluePairingResponse], error)
+	CompleteSendbluePairing(context.Context, *connect.Request[v1.CompleteSendbluePairingRequest]) (*connect.Response[v1.CompleteSendbluePairingResponse], error)
 }
 
 // NewAssistantChannelServiceHandler builds an HTTP handler from the service implementation. It
@@ -119,12 +173,37 @@ func NewAssistantChannelServiceHandler(svc AssistantChannelServiceHandler, opts 
 		connect.WithSchema(assistantChannelServiceMethods.ByName("SetEnvironmentInboundChannels")),
 		connect.WithHandlerOptions(opts...),
 	)
+	assistantChannelServiceStartSendbluePairingHandler := connect.NewUnaryHandler(
+		AssistantChannelServiceStartSendbluePairingProcedure,
+		svc.StartSendbluePairing,
+		connect.WithSchema(assistantChannelServiceMethods.ByName("StartSendbluePairing")),
+		connect.WithHandlerOptions(opts...),
+	)
+	assistantChannelServiceCheckSendbluePairingHandler := connect.NewUnaryHandler(
+		AssistantChannelServiceCheckSendbluePairingProcedure,
+		svc.CheckSendbluePairing,
+		connect.WithSchema(assistantChannelServiceMethods.ByName("CheckSendbluePairing")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	assistantChannelServiceCompleteSendbluePairingHandler := connect.NewUnaryHandler(
+		AssistantChannelServiceCompleteSendbluePairingProcedure,
+		svc.CompleteSendbluePairing,
+		connect.WithSchema(assistantChannelServiceMethods.ByName("CompleteSendbluePairing")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.AssistantChannelService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AssistantChannelServiceGetEnvironmentInboundChannelsProcedure:
 			assistantChannelServiceGetEnvironmentInboundChannelsHandler.ServeHTTP(w, r)
 		case AssistantChannelServiceSetEnvironmentInboundChannelsProcedure:
 			assistantChannelServiceSetEnvironmentInboundChannelsHandler.ServeHTTP(w, r)
+		case AssistantChannelServiceStartSendbluePairingProcedure:
+			assistantChannelServiceStartSendbluePairingHandler.ServeHTTP(w, r)
+		case AssistantChannelServiceCheckSendbluePairingProcedure:
+			assistantChannelServiceCheckSendbluePairingHandler.ServeHTTP(w, r)
+		case AssistantChannelServiceCompleteSendbluePairingProcedure:
+			assistantChannelServiceCompleteSendbluePairingHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -140,4 +219,16 @@ func (UnimplementedAssistantChannelServiceHandler) GetEnvironmentInboundChannels
 
 func (UnimplementedAssistantChannelServiceHandler) SetEnvironmentInboundChannels(context.Context, *connect.Request[v1.SetEnvironmentInboundChannelsRequest]) (*connect.Response[v1.SetEnvironmentInboundChannelsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.AssistantChannelService.SetEnvironmentInboundChannels is not implemented"))
+}
+
+func (UnimplementedAssistantChannelServiceHandler) StartSendbluePairing(context.Context, *connect.Request[v1.StartSendbluePairingRequest]) (*connect.Response[v1.StartSendbluePairingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.AssistantChannelService.StartSendbluePairing is not implemented"))
+}
+
+func (UnimplementedAssistantChannelServiceHandler) CheckSendbluePairing(context.Context, *connect.Request[v1.CheckSendbluePairingRequest]) (*connect.Response[v1.CheckSendbluePairingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.AssistantChannelService.CheckSendbluePairing is not implemented"))
+}
+
+func (UnimplementedAssistantChannelServiceHandler) CompleteSendbluePairing(context.Context, *connect.Request[v1.CompleteSendbluePairingRequest]) (*connect.Response[v1.CompleteSendbluePairingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.AssistantChannelService.CompleteSendbluePairing is not implemented"))
 }

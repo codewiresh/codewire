@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse
+from .credential_pb2 import AddApiKeyCredentialRequest, AddApiKeyCredentialResponse, AddBoundCredentialRequest, AddBoundCredentialResponse, AddClaudeSubscriptionTokenCredentialRequest, AddClaudeSubscriptionTokenCredentialResponse, AddMessagingCredentialRequest, AddMessagingCredentialResponse, AddRegistryCredentialRequest, AddRegistryCredentialResponse, AddSshCredentialRequest, AddSshCredentialResponse, CompleteAntigravitySignInRequest, CompleteAntigravitySignInResponse, CompleteClaudeSignInRequest, CompleteClaudeSignInResponse, CompleteGithubAppAuthorizationRequest, CompleteGithubAppAuthorizationResponse, CompleteGmailSignInRequest, CompleteGmailSignInResponse, CompleteNotionSignInRequest, CompleteNotionSignInResponse, CompleteSlackSignInRequest, CompleteSlackSignInResponse, DeleteCredentialRequest, DeleteCredentialResponse, EnrollCodexRequest, EnrollCodexResponse, EnrollGithubRequest, EnrollGithubResponse, GenerateSshCredentialRequest, GenerateSshCredentialResponse, GetCredentialRequest, GetCredentialResponse, ListCredentialsRequest, ListCredentialsResponse, ListGithubPendingPermissionsRequest, ListGithubPendingPermissionsResponse, ListGithubRepositoriesRequest, ListGithubRepositoriesResponse, RenameCredentialRequest, RenameCredentialResponse, RevokeCredentialRequest, RevokeCredentialResponse, RotateApiKeyCredentialRequest, RotateApiKeyCredentialResponse, StartAntigravitySignInRequest, StartAntigravitySignInResponse, StartClaudeSignInRequest, StartClaudeSignInResponse, StartGmailSignInRequest, StartGmailSignInResponse, StartNotionSignInRequest, StartNotionSignInResponse, StartSlackSignInRequest, StartSlackSignInResponse, VerifySendblueContactRequest, VerifySendblueContactResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator, Mapping
@@ -567,6 +567,9 @@ class CredentialMutationService(Protocol):
     async def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    async def verify_sendblue_contact(self, request: VerifySendblueContactRequest, ctx: RequestContext[VerifySendblueContactRequest, VerifySendblueContactResponse]) -> VerifySendblueContactResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     async def add_registry_credential(self, request: AddRegistryCredentialRequest, ctx: RequestContext[AddRegistryCredentialRequest, AddRegistryCredentialResponse]) -> AddRegistryCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -764,6 +767,16 @@ class CredentialMutationServiceASGIApplication(ConnectASGIApplication[Credential
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.add_messaging_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/VerifySendblueContact": Endpoint.unary(
+                    method=MethodInfo(
+                        name="VerifySendblueContact",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=VerifySendblueContactRequest,
+                        output=VerifySendblueContactResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.verify_sendblue_contact,
                 ),
                 "/codewire.v1.CredentialMutationService/AddRegistryCredential": Endpoint.unary(
                     method=MethodInfo(
@@ -1203,6 +1216,26 @@ class CredentialMutationServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def verify_sendblue_contact(
+        self,
+        request: VerifySendblueContactRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> VerifySendblueContactResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="VerifySendblueContact",
+                service_name="codewire.v1.CredentialMutationService",
+                input=VerifySendblueContactRequest,
+                output=VerifySendblueContactResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def add_registry_credential(
         self,
         request: AddRegistryCredentialRequest,
@@ -1412,6 +1445,9 @@ class CredentialMutationServiceSync(Protocol):
     def add_messaging_credential(self, request: AddMessagingCredentialRequest, ctx: RequestContext[AddMessagingCredentialRequest, AddMessagingCredentialResponse]) -> AddMessagingCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
+    def verify_sendblue_contact(self, request: VerifySendblueContactRequest, ctx: RequestContext[VerifySendblueContactRequest, VerifySendblueContactResponse]) -> VerifySendblueContactResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
     def add_registry_credential(self, request: AddRegistryCredentialRequest, ctx: RequestContext[AddRegistryCredentialRequest, AddRegistryCredentialResponse]) -> AddRegistryCredentialResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
@@ -1607,6 +1643,16 @@ class CredentialMutationServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.add_messaging_credential,
+                ),
+                "/codewire.v1.CredentialMutationService/VerifySendblueContact": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="VerifySendblueContact",
+                        service_name="codewire.v1.CredentialMutationService",
+                        input=VerifySendblueContactRequest,
+                        output=VerifySendblueContactResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.verify_sendblue_contact,
                 ),
                 "/codewire.v1.CredentialMutationService/AddRegistryCredential": EndpointSync.unary(
                     method=MethodInfo(
@@ -2025,6 +2071,25 @@ class CredentialMutationServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CredentialMutationService",
                 input=AddMessagingCredentialRequest,
                 output=AddMessagingCredentialResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def verify_sendblue_contact(
+        self,
+        request: VerifySendblueContactRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> VerifySendblueContactResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="VerifySendblueContact",
+                service_name="codewire.v1.CredentialMutationService",
+                input=VerifySendblueContactRequest,
+                output=VerifySendblueContactResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

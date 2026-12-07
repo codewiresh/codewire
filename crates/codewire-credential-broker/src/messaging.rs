@@ -10,6 +10,7 @@
 //!   found, or if any recipient is not an exact member of `allowed_recipients`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use av_credential_proxy::{
@@ -17,7 +18,8 @@ use av_credential_proxy::{
     prepare_credentials, validate_proxy_route,
 };
 use codewire_access::{
-    BLOOIO_API_HOST, CredentialAuthKind, CredentialStatus, LINQ_API_HOST, SENDBLUE_API_HOST,
+    BLOOIO_API_HOST, CredentialAuthKind, CredentialStatus, HttpProvider, LINQ_API_HOST,
+    SENDBLUE_API_HOST,
 };
 use http::{
     HeaderMap, Method,
@@ -26,11 +28,12 @@ use http::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::network::ProviderHttpsTransport;
 use crate::runtime::token_host::{Decoded, decode_body, encoded_body};
 use crate::transparent::TransparentRequest;
-use crate::{BrokerCredentialLease, CredentialBrokerError};
+use crate::{BrokerCredentialLease, BrokerUpstreamTransport, CredentialBrokerError};
 
 const SLOT: &str = "messaging";
 pub(crate) const LINQ_PROVIDER: &str = "linq";
@@ -87,6 +90,11 @@ pub struct MessagingCredentialMaterial {
     /// Optional secondary API secret (required for Sendblue `sb-api-secret-key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_secret: Option<String>,
+    /// Optional E.164 platform Sendblue line number injected as `from_number`
+    /// on outbound Sendblue sends when omitted by the caller.
+    #[zeroize(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_number: Option<String>,
     #[zeroize(skip)]
     #[serde(default)]
     pub allowed_recipients: Vec<String>,
@@ -104,6 +112,7 @@ impl MessagingCredentialMaterial {
             Self {
                 api_key: raw.to_owned(),
                 api_secret: None,
+                from_number: None,
                 allowed_recipients: Vec::new(),
             }
         };
@@ -117,6 +126,11 @@ impl MessagingCredentialMaterial {
             && (secret.is_empty()
                 || secret.len() > MAX_KEY_BYTES
                 || !secret.bytes().all(|b| b.is_ascii_graphic()))
+        {
+            return Err(CredentialBrokerError::InvalidCredentialMaterial);
+        }
+        if let Some(from_number) = parsed.from_number.as_deref()
+            && !is_valid_e164(from_number)
         {
             return Err(CredentialBrokerError::InvalidCredentialMaterial);
         }
@@ -225,13 +239,25 @@ impl MessagingApiKeyAdapter {
             {
                 return Err(CredentialBrokerError::RequestDenied);
             }
+            let enforced_body = if request.host == SENDBLUE_API_HOST
+                && is_mutating
+                && let Some(from_number) = parsed.from_number.as_deref()
+            {
+                Some(enforce_sendblue_from_number(
+                    &request.inner.body,
+                    from_number,
+                )?)
+            } else {
+                None
+            };
+            let outbound_body = enforced_body.as_deref().unwrap_or(&request.inner.body);
             let prepared = prepare_credentials(
                 proxy_route,
                 &Material {
                     key: CREDENTIAL_KEY,
                     value: &parsed.api_key,
                 },
-                &request.inner.body,
+                outbound_body,
             )
             .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?;
             if request.host == SENDBLUE_API_HOST {
@@ -458,9 +484,103 @@ impl CredentialSource for Material<'_> {
     }
 }
 
+/// Best-effort Sendblue contact pre-registration (`POST /api/v2/contacts/verify`)
+/// over the broker's allowlisted HTTPS transport so free/shared-line Sendblue
+/// accounts forward the user's incoming pairing text to Codewire's webhook.
+pub async fn verify_sendblue_contact(
+    api_key_id: &str,
+    api_secret_key: &str,
+    phone_number: &str,
+) -> Result<bool, CredentialBrokerError> {
+    let trimmed = phone_number.trim();
+    if !is_valid_e164(trimmed) || api_key_id.is_empty() || api_secret_key.is_empty() {
+        return Err(CredentialBrokerError::InvalidCredentialMaterial);
+    }
+    let transport: Arc<dyn BrokerUpstreamTransport> = Arc::new(
+        ProviderHttpsTransport::resolve(&BTreeSet::from([HttpProvider::SendblueApiKey]))
+            .await
+            .map_err(|_| CredentialBrokerError::RequestDenied)?,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(
+        HeaderName::from_static("sb-api-key-id"),
+        HeaderValue::from_str(api_key_id)
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    headers.insert(
+        HeaderName::from_static("sb-api-secret-key"),
+        HeaderValue::from_str(api_secret_key)
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    let body = Zeroizing::new(
+        serde_json::to_vec(&serde_json::json!({ "number": trimmed }))
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    let target = format!("{SENDBLUE_BASE_URL}/api/v2/contacts/verify");
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::provider_oauth::call(&transport, Method::POST, &target, headers, body),
+    )
+    .await
+    {
+        Ok(Ok((status, _))) => Ok(status.is_success()),
+        _ => Ok(false),
+    }
+}
+
+/// Enforce `"from_number"` on every mutating Sendblue JSON object payload when
+/// the credential carries a configured platform line number. Refuses non-object
+/// JSON and unconditionally overwrites any Sandbox-supplied `from_number` so a
+/// Sandbox cannot spoof another line on the shared Sendblue account.
+fn enforce_sendblue_from_number(
+    body: &[u8],
+    from_number: &str,
+) -> Result<Vec<u8>, CredentialBrokerError> {
+    let mut parsed: Value =
+        serde_json::from_slice(body).map_err(|_| CredentialBrokerError::RequestDenied)?;
+    let obj = parsed
+        .as_object_mut()
+        .ok_or(CredentialBrokerError::RequestDenied)?;
+    obj.insert(
+        "from_number".to_owned(),
+        Value::String(from_number.to_owned()),
+    );
+    serde_json::to_vec(&parsed).map_err(|_| CredentialBrokerError::RequestDenied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sendblue_from_number_enforcement_fills_missing_overwrites_spoof_and_refuses_non_object() {
+        let injected = enforce_sendblue_from_number(
+            br#"{"number":"+15551234567","content":"hi"}"#,
+            "+15550001111",
+        )
+        .expect("injects missing from_number");
+        let value: Value = serde_json::from_slice(&injected).expect("valid json");
+        assert_eq!(value["from_number"], "+15550001111");
+        assert_eq!(value["number"], "+15551234567");
+
+        // Sandbox-supplied from_number is unconditionally overwritten.
+        let overwritten = enforce_sendblue_from_number(
+            br#"{"number":"+15551234567","from_number":"+15559998888","content":"hi"}"#,
+            "+15550001111",
+        )
+        .expect("overwrites spoofed from_number");
+        let value: Value = serde_json::from_slice(&overwritten).expect("valid json");
+        assert_eq!(value["from_number"], "+15550001111");
+
+        // Non-object JSON fails closed.
+        assert!(enforce_sendblue_from_number(br#"["not","an","object"]"#, "+15550001111").is_err());
+        assert!(enforce_sendblue_from_number(br#""string""#, "+15550001111").is_err());
+    }
 
     #[test]
     fn e164_validation_accepts_only_canonical_numbers() {

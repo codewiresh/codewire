@@ -278,6 +278,7 @@ impl EnvironmentSubmission {
                 messaging_allowed_senders: take(&mut values, "inbound_channels_messaging_senders"),
                 messaging_webhook_path: String::new(),
                 messaging_webhook_secret_configured: false,
+                messaging_verified_sender: String::new(),
             };
             Some((
                 view,

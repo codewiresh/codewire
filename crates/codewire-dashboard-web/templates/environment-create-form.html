@@ -211,7 +211,7 @@
         <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_wake_on_event" value="1" checked> Wake stopped or hibernated Sandbox on incoming message</label></div>
         <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_gmail" value="1"> Gmail</label><input class="cw-input" id="create-inbound-gmail-filter" name="inbound_channels_gmail_filter" placeholder="Optional inbox filter (e.g. label:assistant)"></div>
         <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_slack" value="1"> Slack</label><input class="cw-input" id="create-inbound-slack-channels" name="inbound_channels_slack_channels" placeholder="Optional channel IDs (e.g. C01234567)"></div>
-        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_messaging" value="1"> iMessage / SMS</label><textarea class="cw-textarea" id="create-inbound-messaging-senders" name="inbound_channels_messaging_senders" rows="2" placeholder="Phone number with country code (e.g. +15551234567)"></textarea></div>
+        <div class="cw-field"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="inbound_channels_messaging" value="1"> iMessage / SMS (Sendblue)</label><p class="cw-field-help">Uses the verified phone number from the iMessage credential on this Sandbox's credential profile.</p></div>
       </section>
       {% endif %}
       </fieldset>

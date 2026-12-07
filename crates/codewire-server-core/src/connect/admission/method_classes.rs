@@ -65,6 +65,9 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
 
     ("/codewire.v1.AssistantChannelService/GetEnvironmentInboundChannels", NeverKey),
     ("/codewire.v1.AssistantChannelService/SetEnvironmentInboundChannels", NeverKey),
+    ("/codewire.v1.AssistantChannelService/StartSendbluePairing", NeverKey),
+    ("/codewire.v1.AssistantChannelService/CheckSendbluePairing", NeverKey),
+    ("/codewire.v1.AssistantChannelService/CompleteSendbluePairing", NeverKey),
 
     ("/codewire.v1.CredentialDelegationService/DelegateCredentials", NeverKey),
     ("/codewire.v1.CredentialDelegationService/FrontDoorDelegation", NeverKey),
@@ -91,6 +94,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.CredentialMutationService/StartNotionSignIn", NeverKey),
     ("/codewire.v1.CredentialMutationService/CompleteNotionSignIn", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddMessagingCredential", NeverKey),
+    ("/codewire.v1.CredentialMutationService/VerifySendblueContact", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddRegistryCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/AddBoundCredential", NeverKey),
     ("/codewire.v1.CredentialMutationService/RenameCredential", NeverKey),

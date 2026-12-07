@@ -124,8 +124,47 @@ struct Shared {
     /// Deployment-owned hostnames refused for host-bound and registry
     /// credentials (#5967).
     reserved_hosts: codewire_access::ReservedHosts,
+    /// Per-user and per-(user, phone) rate limiter for Sendblue contact
+    /// pre-registration calls (#6875).
+    sendblue_verify_limiter: Mutex<SendblueVerifyLimiter>,
     /// The owner's workers, for work that outlives its request (#4904).
     workers: TaskTracker,
+}
+
+#[derive(Default)]
+struct SendblueVerifyLimiter {
+    by_user: std::collections::HashMap<String, Vec<Instant>>,
+    by_user_phone: std::collections::HashMap<(String, String), Instant>,
+}
+
+impl SendblueVerifyLimiter {
+    const WINDOW: Duration = Duration::from_secs(15 * 60);
+    const MAX_PER_USER_WINDOW: usize = 5;
+    const PHONE_COOLDOWN: Duration = Duration::from_secs(30);
+
+    fn admit(&mut self, user_id: &str, phone_number: &str, now: Instant) -> bool {
+        let cutoff = now.checked_sub(Self::WINDOW);
+        if let Some(cutoff) = cutoff {
+            self.by_user.retain(|_, times| {
+                times.retain(|t| *t >= cutoff);
+                !times.is_empty()
+            });
+            self.by_user_phone.retain(|_, last| *last >= cutoff);
+        }
+        let key = (user_id.to_owned(), phone_number.to_owned());
+        if let Some(last) = self.by_user_phone.get(&key)
+            && now.saturating_duration_since(*last) < Self::PHONE_COOLDOWN
+        {
+            return false;
+        }
+        let user_times = self.by_user.entry(user_id.to_owned()).or_default();
+        if user_times.len() >= Self::MAX_PER_USER_WINDOW {
+            return false;
+        }
+        user_times.push(now);
+        self.by_user_phone.insert(key, now);
+        true
+    }
 }
 
 pub use provider_revocation::RevocationTransports;
@@ -168,6 +207,7 @@ impl CredentialMutationOwner {
                 revocation: None,
                 mutation_timeout: MUTATION_TIMEOUT,
                 reserved_hosts: codewire_access::ReservedHosts::default(),
+                sendblue_verify_limiter: Mutex::new(SendblueVerifyLimiter::default()),
                 workers: workers.clone(),
             }),
             accepting: Mutex::new(true),

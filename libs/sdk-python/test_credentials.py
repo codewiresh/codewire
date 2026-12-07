@@ -121,6 +121,7 @@ class CredentialFixture:
     start_notion_sign_in = unsupported_mutation
     complete_notion_sign_in = unsupported_mutation
     add_messaging_credential = unsupported_mutation
+    verify_sendblue_contact = unsupported_mutation
     add_registry_credential = unsupported_mutation
     add_bound_credential = unsupported_mutation
     rename_credential = unsupported_mutation

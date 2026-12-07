@@ -206,7 +206,7 @@ async fn render_page(
     let (dashboard, git_identity, data) = tokio::join!(
         shell.finish(state, headers, &query.org),
         git_identity_data(state, cookie.clone()),
-        credentials_connect::settings_data(state, cookie),
+        credentials_connect::settings_data(state, cookie.clone()),
     );
     timing.mark("reads");
     let dashboard = match dashboard {
@@ -254,6 +254,10 @@ async fn render_page(
     let agy_sign_in = rejected
         .as_ref()
         .and_then(|rejected| rejected.antigravity_sign_in.as_ref());
+    let sendblue_pairing = assistant_channels::resolve_sendblue_pairing_for_page(
+        state, cookie, headers, &dashboard, &query.org,
+    )
+    .await;
     let page = CredentialSettingsView {
         claude_sign_in_code: sign_in.is_some(),
         claude_sign_in_url: sign_in.map_or_else(String::new, |step| step.authorize_url.into()),
@@ -291,6 +295,7 @@ async fn render_page(
             .and_then(|rejected| rejected.retained_registry.clone())
             .unwrap_or_default(),
         github_notice_deferred: live && github_connected,
+        sendblue_pairing,
     };
     let mut response = with_csrf_cookie(
         render_credential_settings_page_with_channels(
@@ -1532,6 +1537,10 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
             | "generate-ssh"
             | "import-ssh"
             | "create-profile"
+            | "connect-gmail"
+            | "connect-slack"
+            | "connect-notion"
+            | "connect-sendblue"
     ) || requested_row_id(requested, "credential").is_some_and(|id| {
         data.credentials.iter().any(|credential| {
             credential.id == id
@@ -1572,6 +1581,14 @@ fn page_error_redirect(
         page_feedback_target(context, "error", code, dialog),
         headers,
     )
+}
+
+fn page_dialog_redirect(dialog: &str, context: &QueryParameters, headers: &HeaderMap) -> Response {
+    let mut query = url::form_urlencoded::Serializer::new(navigation_query(context));
+    if !dialog.is_empty() {
+        query.append_pair("dialog", dialog);
+    }
+    redirect(format!("{PATH}?{}", query.finish()), headers)
 }
 
 #[cfg(test)]
@@ -1719,6 +1736,7 @@ mod tests {
             retained_name: retained_name.into(),
             retained_registry: crate::view::RetainedRegistryForm::default(),
             github_notice_deferred: false,
+            sendblue_pairing: None,
         }
     }
 

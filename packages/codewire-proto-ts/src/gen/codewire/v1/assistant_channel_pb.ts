@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/assistant_channel.proto.
  */
 export const file_codewire_v1_assistant_channel: GenFile = /*@__PURE__*/
-  fileDesc("CiNjb2Rld2lyZS92MS9hc3Npc3RhbnRfY2hhbm5lbC5wcm90bxILY29kZXdpcmUudjEi1QIKGkVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzEhYKDmVudmlyb25tZW50X2lkGAEgASgJEg8KB2VuYWJsZWQYAiABKAgSDQoFYWdlbnQYAyABKAkSFQoNd2FrZV9vbl9ldmVudBgEIAEoCBIVCg1nbWFpbF9lbmFibGVkGAUgASgIEhQKDGdtYWlsX2ZpbHRlchgGIAEoCRIVCg1zbGFja19lbmFibGVkGAcgASgIEhkKEXNsYWNrX2NoYW5uZWxfaWRzGAggAygJEhkKEW1lc3NhZ2luZ19lbmFibGVkGAkgASgIEiEKGW1lc3NhZ2luZ19hbGxvd2VkX3NlbmRlcnMYCiADKAkSHgoWbWVzc2FnaW5nX3dlYmhvb2tfcGF0aBgLIAEoCRIrCiNtZXNzYWdpbmdfd2ViaG9va19zZWNyZXRfY29uZmlndXJlZBgMIAEoCCJOCiRHZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVsc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJImoKJUdldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVzcG9uc2USQQoQaW5ib3VuZF9jaGFubmVscxgBIAEoCzInLmNvZGV3aXJlLnYxLkVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzIpsBCiRTZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVsc1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEkEKEGluYm91bmRfY2hhbm5lbHMYAiABKAsyJy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudEluYm91bmRDaGFubmVscxIgChhtZXNzYWdpbmdfd2ViaG9va19zZWNyZXQYAyABKAkiagolU2V0RW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHNSZXNwb25zZRJBChBpbmJvdW5kX2NoYW5uZWxzGAEgASgLMicuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHMysAIKF0Fzc2lzdGFudENoYW5uZWxTZXJ2aWNlEosBCh1HZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVscxIxLmNvZGV3aXJlLnYxLkdldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVxdWVzdBoyLmNvZGV3aXJlLnYxLkdldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVzcG9uc2UiA5ACARKGAQodU2V0RW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHMSMS5jb2Rld2lyZS52MS5TZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVsc1JlcXVlc3QaMi5jb2Rld2lyZS52MS5TZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVsc1Jlc3BvbnNlQrgBCg9jb20uY29kZXdpcmUudjFCFUFzc2lzdGFudENoYW5uZWxQcm90b1ABWkFnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvdjE7Y29kZXdpcmV2MaICA0NYWKoCC0NvZGV3aXJlLlYxygILQ29kZXdpcmVcVjHiAhdDb2Rld2lyZVxWMVxHUEJNZXRhZGF0YeoCDENvZGV3aXJlOjpWMWIGcHJvdG8z");
+  fileDesc("CiNjb2Rld2lyZS92MS9hc3Npc3RhbnRfY2hhbm5lbC5wcm90bxILY29kZXdpcmUudjEi+AIKGkVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzEhYKDmVudmlyb25tZW50X2lkGAEgASgJEg8KB2VuYWJsZWQYAiABKAgSDQoFYWdlbnQYAyABKAkSFQoNd2FrZV9vbl9ldmVudBgEIAEoCBIVCg1nbWFpbF9lbmFibGVkGAUgASgIEhQKDGdtYWlsX2ZpbHRlchgGIAEoCRIVCg1zbGFja19lbmFibGVkGAcgASgIEhkKEXNsYWNrX2NoYW5uZWxfaWRzGAggAygJEhkKEW1lc3NhZ2luZ19lbmFibGVkGAkgASgIEiEKGW1lc3NhZ2luZ19hbGxvd2VkX3NlbmRlcnMYCiADKAkSHgoWbWVzc2FnaW5nX3dlYmhvb2tfcGF0aBgLIAEoCRIrCiNtZXNzYWdpbmdfd2ViaG9va19zZWNyZXRfY29uZmlndXJlZBgMIAEoCBIhChltZXNzYWdpbmdfdmVyaWZpZWRfc2VuZGVyGA0gASgJIk4KJEdldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSFgoOZW52aXJvbm1lbnRfaWQYAiABKAkiagolR2V0RW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHNSZXNwb25zZRJBChBpbmJvdW5kX2NoYW5uZWxzGAEgASgLMicuY29kZXdpcmUudjEuRW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHMimwEKJFNldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSQQoQaW5ib3VuZF9jaGFubmVscxgCIAEoCzInLmNvZGV3aXJlLnYxLkVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzEiAKGG1lc3NhZ2luZ193ZWJob29rX3NlY3JldBgDIAEoCSJqCiVTZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVsc1Jlc3BvbnNlEkEKEGluYm91bmRfY2hhbm5lbHMYASABKAsyJy5jb2Rld2lyZS52MS5FbnZpcm9ubWVudEluYm91bmRDaGFubmVscyJDChtTdGFydFNlbmRibHVlUGFpcmluZ1JlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhQKDHBob25lX251bWJlchgCIAEoCSKIAQocU3RhcnRTZW5kYmx1ZVBhaXJpbmdSZXNwb25zZRISCgpwYWlyaW5nX2lkGAEgASgJEgwKBGNvZGUYAiABKAkSFwoPc2VuZGJsdWVfbnVtYmVyGAMgASgJEhQKDHBob25lX251bWJlchgEIAEoCRIXCg9leHBpcmVzX2F0X3VuaXgYBSABKAQiQQobQ2hlY2tTZW5kYmx1ZVBhaXJpbmdSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRISCgpwYWlyaW5nX2lkGAIgASgJInYKHENoZWNrU2VuZGJsdWVQYWlyaW5nUmVzcG9uc2USDgoGc3RhdHVzGAEgASgJEhQKDHBob25lX251bWJlchgCIAEoCRIXCg9zZW5kYmx1ZV9udW1iZXIYAyABKAkSFwoPZXhwaXJlc19hdF91bml4GAQgASgEIkQKHkNvbXBsZXRlU2VuZGJsdWVQYWlyaW5nUmVxdWVzdBIOCgZvcmdfaWQYASABKAkSEgoKcGFpcmluZ19pZBgCIAEoCSI3Ch9Db21wbGV0ZVNlbmRibHVlUGFpcmluZ1Jlc3BvbnNlEhQKDHBob25lX251bWJlchgBIAEoCTKFBQoXQXNzaXN0YW50Q2hhbm5lbFNlcnZpY2USiwEKHUdldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzEjEuY29kZXdpcmUudjEuR2V0RW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHNSZXF1ZXN0GjIuY29kZXdpcmUudjEuR2V0RW52aXJvbm1lbnRJbmJvdW5kQ2hhbm5lbHNSZXNwb25zZSIDkAIBEoYBCh1TZXRFbnZpcm9ubWVudEluYm91bmRDaGFubmVscxIxLmNvZGV3aXJlLnYxLlNldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVxdWVzdBoyLmNvZGV3aXJlLnYxLlNldEVudmlyb25tZW50SW5ib3VuZENoYW5uZWxzUmVzcG9uc2USawoUU3RhcnRTZW5kYmx1ZVBhaXJpbmcSKC5jb2Rld2lyZS52MS5TdGFydFNlbmRibHVlUGFpcmluZ1JlcXVlc3QaKS5jb2Rld2lyZS52MS5TdGFydFNlbmRibHVlUGFpcmluZ1Jlc3BvbnNlEnAKFENoZWNrU2VuZGJsdWVQYWlyaW5nEiguY29kZXdpcmUudjEuQ2hlY2tTZW5kYmx1ZVBhaXJpbmdSZXF1ZXN0GikuY29kZXdpcmUudjEuQ2hlY2tTZW5kYmx1ZVBhaXJpbmdSZXNwb25zZSIDkAIBEnQKF0NvbXBsZXRlU2VuZGJsdWVQYWlyaW5nEisuY29kZXdpcmUudjEuQ29tcGxldGVTZW5kYmx1ZVBhaXJpbmdSZXF1ZXN0GiwuY29kZXdpcmUudjEuQ29tcGxldGVTZW5kYmx1ZVBhaXJpbmdSZXNwb25zZUK4AQoPY29tLmNvZGV3aXJlLnYxQhVBc3Npc3RhbnRDaGFubmVsUHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw");
 
 /**
  * @generated from message codewire.v1.EnvironmentInboundChannels
@@ -64,8 +64,9 @@ export type EnvironmentInboundChannels = Message<"codewire.v1.EnvironmentInbound
   messagingEnabled: boolean;
 
   /**
-   * Explicit E.164 or Apple ID sender allowlist; empty means no inbound
-   * messaging events are admitted.
+   * Explicit E.164 or Apple ID sender allowlist for legacy BYO messaging
+   * webhooks; Sendblue inbound routing uses the verified sender derived from
+   * the Sandbox's attached iMessage credential (`messaging_verified_sender`).
    *
    * @generated from field: repeated string messaging_allowed_senders = 10;
    */
@@ -86,6 +87,15 @@ export type EnvironmentInboundChannels = Message<"codewire.v1.EnvironmentInbound
    * @generated from field: bool messaging_webhook_secret_configured = 12;
    */
   messagingWebhookSecretConfigured: boolean;
+
+  /**
+   * Verified E.164 phone number derived from the Sandbox's attached Sendblue
+   * iMessage credential (read-only). Empty when no verified iMessage
+   * credential is attached to the Sandbox's profile.
+   *
+   * @generated from field: string messaging_verified_sender = 13;
+   */
+  messagingVerifiedSender: string;
 };
 
 /**
@@ -182,6 +192,168 @@ export const SetEnvironmentInboundChannelsResponseSchema: GenMessage<SetEnvironm
   messageDesc(file_codewire_v1_assistant_channel, 4);
 
 /**
+ * @generated from message codewire.v1.StartSendbluePairingRequest
+ */
+export type StartSendbluePairingRequest = Message<"codewire.v1.StartSendbluePairingRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * User's E.164 phone number (e.g. "+15551234567").
+   *
+   * @generated from field: string phone_number = 2;
+   */
+  phoneNumber: string;
+};
+
+/**
+ * Describes the message codewire.v1.StartSendbluePairingRequest.
+ * Use `create(StartSendbluePairingRequestSchema)` to create a new message.
+ */
+export const StartSendbluePairingRequestSchema: GenMessage<StartSendbluePairingRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 5);
+
+/**
+ * @generated from message codewire.v1.StartSendbluePairingResponse
+ */
+export type StartSendbluePairingResponse = Message<"codewire.v1.StartSendbluePairingResponse"> & {
+  /**
+   * @generated from field: string pairing_id = 1;
+   */
+  pairingId: string;
+
+  /**
+   * Short-lived one-time code the user texts to `sendblue_number` (e.g. "CW-847291").
+   *
+   * @generated from field: string code = 2;
+   */
+  code: string;
+
+  /**
+   * Codewire's Sendblue phone number the user should text.
+   *
+   * @generated from field: string sendblue_number = 3;
+   */
+  sendblueNumber: string;
+
+  /**
+   * Normalized E.164 phone number bound to this pairing.
+   *
+   * @generated from field: string phone_number = 4;
+   */
+  phoneNumber: string;
+
+  /**
+   * @generated from field: uint64 expires_at_unix = 5;
+   */
+  expiresAtUnix: bigint;
+};
+
+/**
+ * Describes the message codewire.v1.StartSendbluePairingResponse.
+ * Use `create(StartSendbluePairingResponseSchema)` to create a new message.
+ */
+export const StartSendbluePairingResponseSchema: GenMessage<StartSendbluePairingResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 6);
+
+/**
+ * @generated from message codewire.v1.CheckSendbluePairingRequest
+ */
+export type CheckSendbluePairingRequest = Message<"codewire.v1.CheckSendbluePairingRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string pairing_id = 2;
+   */
+  pairingId: string;
+};
+
+/**
+ * Describes the message codewire.v1.CheckSendbluePairingRequest.
+ * Use `create(CheckSendbluePairingRequestSchema)` to create a new message.
+ */
+export const CheckSendbluePairingRequestSchema: GenMessage<CheckSendbluePairingRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 7);
+
+/**
+ * @generated from message codewire.v1.CheckSendbluePairingResponse
+ */
+export type CheckSendbluePairingResponse = Message<"codewire.v1.CheckSendbluePairingResponse"> & {
+  /**
+   * "pending", "verified", "completed", or "expired".
+   *
+   * @generated from field: string status = 1;
+   */
+  status: string;
+
+  /**
+   * @generated from field: string phone_number = 2;
+   */
+  phoneNumber: string;
+
+  /**
+   * @generated from field: string sendblue_number = 3;
+   */
+  sendblueNumber: string;
+
+  /**
+   * @generated from field: uint64 expires_at_unix = 4;
+   */
+  expiresAtUnix: bigint;
+};
+
+/**
+ * Describes the message codewire.v1.CheckSendbluePairingResponse.
+ * Use `create(CheckSendbluePairingResponseSchema)` to create a new message.
+ */
+export const CheckSendbluePairingResponseSchema: GenMessage<CheckSendbluePairingResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 8);
+
+/**
+ * @generated from message codewire.v1.CompleteSendbluePairingRequest
+ */
+export type CompleteSendbluePairingRequest = Message<"codewire.v1.CompleteSendbluePairingRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string pairing_id = 2;
+   */
+  pairingId: string;
+};
+
+/**
+ * Describes the message codewire.v1.CompleteSendbluePairingRequest.
+ * Use `create(CompleteSendbluePairingRequestSchema)` to create a new message.
+ */
+export const CompleteSendbluePairingRequestSchema: GenMessage<CompleteSendbluePairingRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 9);
+
+/**
+ * @generated from message codewire.v1.CompleteSendbluePairingResponse
+ */
+export type CompleteSendbluePairingResponse = Message<"codewire.v1.CompleteSendbluePairingResponse"> & {
+  /**
+   * @generated from field: string phone_number = 1;
+   */
+  phoneNumber: string;
+};
+
+/**
+ * Describes the message codewire.v1.CompleteSendbluePairingResponse.
+ * Use `create(CompleteSendbluePairingResponseSchema)` to create a new message.
+ */
+export const CompleteSendbluePairingResponseSchema: GenMessage<CompleteSendbluePairingResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_assistant_channel, 10);
+
+/**
  * AssistantChannelService manages per-Sandbox opt-in inbound channels for
  * Gmail, Slack, and BYO iMessage/SMS (#6875). Every RPC verifies current
  * organization membership and `organizations.assistant_channels_enabled`.
@@ -204,6 +376,32 @@ export const AssistantChannelService: GenService<{
     methodKind: "unary";
     input: typeof SetEnvironmentInboundChannelsRequestSchema;
     output: typeof SetEnvironmentInboundChannelsResponseSchema;
+  },
+  /**
+   * Text-first Sendblue phone ownership pairing (#6875).
+   *
+   * @generated from rpc codewire.v1.AssistantChannelService.StartSendbluePairing
+   */
+  startSendbluePairing: {
+    methodKind: "unary";
+    input: typeof StartSendbluePairingRequestSchema;
+    output: typeof StartSendbluePairingResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.AssistantChannelService.CheckSendbluePairing
+   */
+  checkSendbluePairing: {
+    methodKind: "unary";
+    input: typeof CheckSendbluePairingRequestSchema;
+    output: typeof CheckSendbluePairingResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.AssistantChannelService.CompleteSendbluePairing
+   */
+  completeSendbluePairing: {
+    methodKind: "unary";
+    input: typeof CompleteSendbluePairingRequestSchema;
+    output: typeof CompleteSendbluePairingResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_codewire_v1_assistant_channel, 0);

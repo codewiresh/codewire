@@ -373,47 +373,69 @@ impl CredentialMutationOwner {
                 normalized.push(trimmed.to_owned());
             }
         }
-        let (key_str, api_secret, account_hint) = if provider == "sendblue" && api_key.is_empty() {
-            // 1-click platform-managed Sendblue: uses the platform's Sendblue
-            // key pair (sandbox or dedicated line) and locks outbound sends
-            // strictly to the user's single E.164 phone number.
-            if normalized.len() != 1 {
-                return Err(Error::InvalidInput);
-            }
-            let platform_key = std::env::var("CODEWIRE_SENDBLUE_API_KEY_ID")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .ok_or(Error::Unavailable)?;
-            let platform_secret = std::env::var("CODEWIRE_SENDBLUE_API_SECRET_KEY")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .ok_or(Error::Unavailable)?;
-            let hint = normalized.first().cloned();
-            (platform_key, Some(platform_secret), hint)
-        } else {
-            if api_key.is_empty()
-                || api_key.len() > MAX_MESSAGING_KEY_BYTES
-                || !api_key.iter().all(|b| b.is_ascii_graphic())
-            {
-                return Err(Error::InvalidInput);
-            }
-            let raw = String::from_utf8(api_key.to_vec()).map_err(|_| Error::InvalidInput)?;
-            if provider == "sendblue" {
-                let Some((id, secret)) = raw.split_once(':') else {
-                    return Err(Error::InvalidInput);
-                };
-                if id.is_empty() || secret.is_empty() {
+        let (key_str, api_secret, from_number, account_hint) =
+            if provider == "sendblue" && api_key.is_empty() {
+                // 1-click platform-managed Sendblue: requires server-side proof
+                // that the caller verified ownership of this exact E.164 phone
+                // number in an active organization with Assistant channels
+                // enabled (via `verified_messaging_phones`).
+                if normalized.len() != 1 {
                     return Err(Error::InvalidInput);
                 }
-                (id.to_owned(), Some(secret.to_owned()), None)
+                let user_id = authority.user_id();
+                let target_phone = normalized.first().ok_or(Error::InvalidInput)?;
+                if user_id.is_empty() || user_id.contains('|') {
+                    return Err(Error::Denied);
+                }
+                let verified: bool = sqlx::query_scalar(
+                    "SELECT public.codewire_platform_lock_owner('user:sendblue_verified', $1)",
+                )
+                .bind(format!("{user_id}|{target_phone}"))
+                .fetch_one(&self.shared.pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+                if !verified {
+                    return Err(Error::Denied);
+                }
+                let platform_key = std::env::var("CODEWIRE_SENDBLUE_API_KEY_ID")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or(Error::Unavailable)?;
+                let platform_secret = std::env::var("CODEWIRE_SENDBLUE_API_SECRET_KEY")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or(Error::Unavailable)?;
+                let platform_from = std::env::var("CODEWIRE_SENDBLUE_FROM_NUMBER")
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty() && is_valid_e164(v));
+                let hint = Some(target_phone.clone());
+                (platform_key, Some(platform_secret), platform_from, hint)
             } else {
-                (raw, None, None)
-            }
-        };
+                if api_key.is_empty()
+                    || api_key.len() > MAX_MESSAGING_KEY_BYTES
+                    || !api_key.iter().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(Error::InvalidInput);
+                }
+                let raw = String::from_utf8(api_key.to_vec()).map_err(|_| Error::InvalidInput)?;
+                if provider == "sendblue" {
+                    let Some((id, secret)) = raw.split_once(':') else {
+                        return Err(Error::InvalidInput);
+                    };
+                    if id.is_empty() || secret.is_empty() {
+                        return Err(Error::InvalidInput);
+                    }
+                    (id.to_owned(), Some(secret.to_owned()), None, None)
+                } else {
+                    (raw, None, None, None)
+                }
+            };
         drop(api_key);
         let payload = MessagingCredentialMaterial {
             api_key: key_str,
             api_secret,
+            from_number,
             allowed_recipients: normalized,
         };
         let encoded =
@@ -454,6 +476,77 @@ impl CredentialMutationOwner {
             _ = cancelled.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep_until(deadline) => Err(Error::PublicationUnknown),
             result = receiver => result.map_err(|_| Error::PublicationUnknown)?,
+        }
+    }
+
+    /// Best-effort Sendblue contact registration (`POST /api/v2/contacts/verify`)
+    /// so shared-line Sendblue plans accept the user's incoming pairing text.
+    ///
+    /// Strictly gated server-side: requires an active non-expired pending
+    /// pairing in `sendblue_phone_pairings` for this exact `(user_id, phone)`
+    /// in an active `assistant_channels_enabled` org, plus a per-user/per-phone
+    /// rate limit.
+    pub(super) async fn verify_sendblue_contact(
+        &self,
+        authority: CredentialMutationAuthority,
+        phone_number: String,
+    ) -> Result<bool, Error> {
+        let trimmed = phone_number.trim();
+        if !is_valid_e164(trimmed) {
+            return Err(Error::InvalidInput);
+        }
+        let scope = Scope::new(authority, self.stop.child_token(), SIGN_IN_START_TIMEOUT)?;
+        let user_id = scope.authority.user_id();
+        if user_id.is_empty() || user_id.contains('|') {
+            return Err(Error::Denied);
+        }
+        let has_pending: bool = scope
+            .wait(
+                sqlx::query_scalar(
+                    "SELECT public.codewire_platform_lock_owner('user:sendblue_pending', $1)",
+                )
+                .bind(format!("{user_id}|{trimmed}"))
+                .fetch_one(&self.shared.pool),
+            )
+            .await?
+            .map_err(|_| Error::Unavailable)?;
+        if !has_pending {
+            return Err(Error::Denied);
+        }
+        {
+            let mut limiter = self
+                .shared
+                .sendblue_verify_limiter
+                .lock()
+                .map_err(|_| Error::Unavailable)?;
+            if !limiter.admit(user_id, trimmed, tokio::time::Instant::now()) {
+                return Err(Error::Denied);
+            }
+        }
+        let platform_key = std::env::var("CODEWIRE_SENDBLUE_API_KEY_ID")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::Unavailable)?;
+        let platform_secret = std::env::var("CODEWIRE_SENDBLUE_API_SECRET_KEY")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::Unavailable)?;
+
+        match codewire_credential_broker::messaging::verify_sendblue_contact(
+            &platform_key,
+            &platform_secret,
+            trimmed,
+        )
+        .await
+        {
+            Ok(accepted) => Ok(accepted),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "Sendblue contacts/verify request failed (continuing pairing)"
+                );
+                Ok(false)
+            }
         }
     }
 }

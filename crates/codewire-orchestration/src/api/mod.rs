@@ -195,6 +195,13 @@ pub fn router(state: ApiState, _auth: AuthState) -> Router {
             axum::routing::post(assistant_channels::webhooks::messaging_webhook)
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
+        // Shared Sendblue `receive` webhook with `sb-signing-secret` verification
+        // and verified phone-number ownership binding (#6875).
+        .route(
+            "/api/webhooks/channels/sendblue",
+            axum::routing::post(assistant_channels::webhooks::sendblue_webhook)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
         .with_state(state);
     never_shared_cached(routes)
 }

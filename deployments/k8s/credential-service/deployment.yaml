@@ -151,6 +151,12 @@ spec:
                   name: codewire-credential-assistant-channels
                   key: CODEWIRE_SENDBLUE_API_SECRET_KEY
                   optional: true
+            - name: CODEWIRE_SENDBLUE_FROM_NUMBER
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-credential-assistant-channels
+                  key: CODEWIRE_SENDBLUE_FROM_NUMBER
+                  optional: true
             - name: CREDENTIAL_RUNTIME_DIR
               value: /run/codewire-credentials
             - name: CREDENTIAL_BAO_ADDR

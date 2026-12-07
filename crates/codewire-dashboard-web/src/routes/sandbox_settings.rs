@@ -254,6 +254,7 @@ pub(super) async fn update_inbound_channels(
         messaging_allowed_senders: form.messaging_allowed_senders,
         messaging_webhook_path: String::new(),
         messaging_webhook_secret_configured: false,
+        messaging_verified_sender: String::new(),
     };
     match assistant_channels_connect::set_environment_inbound_channels(
         &state,
