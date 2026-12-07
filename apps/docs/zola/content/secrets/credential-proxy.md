@@ -1,7 +1,7 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-05
+updated: 2026-12-07
 weight: 4
 ---
 
@@ -19,13 +19,19 @@ All stored credentials and secrets are write-only in `cw`. Stock CLIs (`claude`,
 
 | Kind | Readable in VM? | VM holds | Add / connect |
 | --- | --- | --- | --- |
-| **Codex / Claude / Antigravity sign-in** | No | `cwp1_` in client auth file | `cw credentials --cloud connect codex\|claude\|antigravity --name NAME` |
-| **Claude token** | No | `CLAUDE_CODE_OAUTH_TOKEN` (`cwp1_`) | `cw credentials --cloud connect claude-token --name NAME` |
+| **Codex / Antigravity sign-in** | No | `cwp1_` placeholder in client auth file (unsigned JWT shape for Codex) | `cw credentials --cloud connect codex\|antigravity --name NAME` |
+| **Claude sign-in** | No | `sk-ant-oat01-cwp1_…` in `~/.claude/.credentials.json` | `cw credentials --cloud connect claude --name NAME` |
+| **Claude token** | No | `CLAUDE_CODE_OAUTH_TOKEN` (`sk-ant-oat01-cwp1_…`) | `cw credentials --cloud connect claude-token --name NAME` |
+| **Anthropic API key** | No | `ANTHROPIC_AUTH_TOKEN` (`sk-ant-oat01-cwp1_…`; `ANTHROPIC_API_KEY` unset) | `cw credentials --cloud add anthropic --name NAME` |
 | **GitHub** | No | `GH_TOKEN` (`cwp1_`) + Git HTTPS helper | `cw credentials --cloud connect github --name NAME` |
-| **Anthropic / OpenAI / Gemini API key** | No | `ANTHROPIC_AUTH_TOKEN` / `OPENAI_API_KEY` / `GEMINI_API_KEY` | `cw credentials --cloud add anthropic\|openai\|gemini --name NAME` |
+| **OpenAI / Gemini API key** | No | `OPENAI_API_KEY` / `GEMINI_API_KEY` (`cwp1_…`) | `cw credentials --cloud add openai\|gemini --name NAME` |
 | **SSH key** | No | `SSH_AUTH_SOCK` (signatures only) | `cw credentials --cloud generate ssh --name NAME` |
 | **Host-bound app secret** | No | `<prefix>cwp1_` under its key name | `cw secrets --cloud --project NAME set KEY --host HOST` |
 | **Plain app secret** | **Yes** | Real value under its key name | `cw secrets --cloud --project NAME set KEY` |
+
+{% aside(kind="note") %}
+Anthropic placeholders keep their form's provider prefix (`sk-ant-oat01-cwp1_…` in Claude Code's login file, `CLAUDE_CODE_OAUTH_TOKEN`, and `ANTHROPIC_AUTH_TOKEN`, or `sk-ant-api03-cwp1_…` for `ANTHROPIC_API_KEY`) so tools that check a key's shape accept them. Because they start with Anthropic's real token prefix, secret scanners will flag a committed placeholder, GitHub push protection may block a push containing one, and partner scanning may report it to Anthropic. All of these are harmless: a placeholder grants nothing outside its own environment's front door.
+{% end %}
 
 ## When a swap happens
 
