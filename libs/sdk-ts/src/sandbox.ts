@@ -9,6 +9,13 @@ import { RunRequestSchema } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { SnapshotState, type Snapshot } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import { Environment } from "./environment.js";
 import { Environments } from "./environments.js";
+import {
+  SandboxCodeInterpreter,
+  type CodeContext,
+  type CodeContextOptions,
+  type CodeExecution,
+  type RunCodeOptions,
+} from "./code-interpreter.js";
 import { reportOnce, resolveSettings } from "./settings.js";
 import { createCodewireClients, type CodewireClients } from "./transport.js";
 import {
@@ -1088,6 +1095,7 @@ export class Sandbox {
   readonly files: SandboxFiles;
   readonly ports: SandboxPorts;
   readonly terminal: SandboxTerminal;
+  private readonly _codeInterpreter: SandboxCodeInterpreter;
   private _environment: Environment;
 
   constructor(
@@ -1101,6 +1109,7 @@ export class Sandbox {
     this.files = new SandboxFiles(environment, this.commands);
     this.ports = new SandboxPorts(environment);
     this.terminal = new SandboxTerminal(clients, _orgId, environment.id);
+    this._codeInterpreter = new SandboxCodeInterpreter(this.commands, environment.id);
   }
 
   /** The underlying `Environment` object. */
@@ -1151,11 +1160,42 @@ export class Sandbox {
   /** Stop a running Sandbox. */
   async stop(): Promise<void> {
     await this._environment.stop();
+    this._codeInterpreter.clearLocalState();
   }
 
   /** Delete this Sandbox. */
   async delete(): Promise<void> {
     await this._environment.remove();
+    this._codeInterpreter.clearLocalState();
+  }
+
+  /**
+   * Execute Python, JavaScript, or TypeScript code inside a persistent stateful
+   * interpreter session in this Sandbox. Reuses a default per-language context
+   * unless an explicit `context` created by `createCodeContext` is passed.
+   */
+  async runCode(code: string, opts?: RunCodeOptions): Promise<CodeExecution> {
+    return this._codeInterpreter.runCode(code, opts);
+  }
+
+  /** Create an isolated persistent interpreter context inside this Sandbox. */
+  async createCodeContext(opts?: CodeContextOptions): Promise<CodeContext> {
+    return this._codeInterpreter.createContext(opts);
+  }
+
+  /** List active code interpreter contexts owned by this `Sandbox` handle. */
+  listCodeContexts(): CodeContext[] {
+    return this._codeInterpreter.listContexts();
+  }
+
+  /** Stop and remove a single code interpreter context by handle or session ID. */
+  async destroyCodeContext(context: CodeContext | string): Promise<void> {
+    return this._codeInterpreter.destroyContext(context);
+  }
+
+  /** Stop all active code interpreter contexts owned by this `Sandbox` handle. */
+  async closeCodeContexts(): Promise<void> {
+    return this._codeInterpreter.closeAll();
   }
 
   /** Extend this Sandbox's TTL by `seconds`. */

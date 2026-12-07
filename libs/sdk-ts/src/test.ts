@@ -44,6 +44,7 @@ import { runLabelTests } from "./labels.test.js";
 import { runProfileBindingTests } from "./profile-binding.test.js";
 import { runSettingsTests } from "./settings.test.js";
 import { runSandboxTests } from "./sandbox.test.js";
+import { runCodeInterpreterTests } from "./code-interpreter.test.js";
 import {
   assertAPIKeyConverterCoverage,
   assertRuntimeConverterCoverage,
@@ -2079,6 +2080,7 @@ async function runTests() {
   await runProfileBindingTests();
   await runSettingsTests();
   await runSandboxTests();
+  await runCodeInterpreterTests();
 }
 
 runTests().catch((e) => {

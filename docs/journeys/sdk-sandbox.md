@@ -7,12 +7,13 @@ What a program sees when it drives a hosted Sandbox through the native
 
 ## Where it stands
 
-Updated 2026-12-06. Built in TypeScript and Python; not yet walked on Dev.
+Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 in TypeScript; #7314); not yet walked on Dev.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `sandbox-lifecycle` | not yet observed | not yet observed |
 | `sandbox-commands` | not yet observed | not yet observed |
+| `sandbox-run-code` | not yet observed | not yet observed |
 | `sandbox-files` | not yet observed | not yet observed |
 | `sandbox-terminal` | not yet observed | not yet observed |
 | `sandbox-ports` | not yet observed | not yet observed |
@@ -64,6 +65,25 @@ Updated 2026-12-06. Built in TypeScript and Python; not yet walked on Dev.
   cleanly; the background handle reports output, accepts input, and stops on
   `kill`; `check` raises `CommandExitError` carrying the non-zero exit code
   and output.
+
+## `sandbox-run-code`: stateful code interpreter for Python and JavaScript/TypeScript
+
+- **Entry points:** `sandbox.runCode`, `sandbox.createCodeContext`,
+  `sandbox.listCodeContexts`, `sandbox.destroyCodeContext`,
+  `sandbox.closeCodeContexts` (#7314).
+- **Driving it:**
+  1. Run Python code setting a variable and importing a module (`x = 41`), then
+     run a second cell reading `x`, writing to stdout/stderr, and evaluating an
+     expression (`x + 1`).
+  2. Run JavaScript (`language: "javascript"`) and TypeScript
+     (`language: "typescript"`) cells with persistent `const`/`let` state.
+  3. Create two isolated contexts with `createCodeContext`, confirm state does
+     not leak between them, restart one context, and close both.
+  4. Trigger a cell timeout (`timeout`) and an `AbortSignal` cancellation.
+- **What must be seen:** state persists across calls within each context,
+  stdout/stderr/results/errors arrive structured and via streaming callbacks,
+  isolated contexts do not share globals, timeouts raise `TimeoutError`, and
+  cleanup stops the backing durable sessions.
 
 ## `sandbox-files`: read, write, write_many, list, stat, exists, remove, rename, make_dir
 

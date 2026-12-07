@@ -31,6 +31,15 @@ try {
   });
   console.log("exit:", result.exitCode);
 
+  // Run stateful Python or JavaScript/TypeScript code with persistent memory across calls
+  await sandbox.runCode("x = 41");
+  const exec = await sandbox.runCode("print('computing')\nx + 1");
+  console.log(exec.stdout, exec.text); // "computing\n" "42"
+  const jsCtx = await sandbox.createCodeContext({ language: "typescript" });
+  const jsExec = await sandbox.runCode("const n: number = 21; n * 2", { context: jsCtx });
+  console.log(jsExec.text); // "42"
+  await sandbox.closeCodeContexts();
+
   // Run a durable background command and control it via CommandHandle
   const bg = await sandbox.commands.run("python3 -m http.server 8000", {
     background: true,

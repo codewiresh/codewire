@@ -84,6 +84,20 @@ export {
   SandboxTerminal,
   TerminalSession,
 } from "./sandbox.js";
+export {
+  CodeContext,
+  normalizeCodeLanguage,
+} from "./code-interpreter.js";
+export type {
+  CodeLanguage,
+  NormalizedCodeLanguage,
+  ExecutionResult,
+  ExecutionError,
+  ExecutionLogs,
+  CodeExecution,
+  CodeContextOptions,
+  RunCodeOptions,
+} from "./code-interpreter.js";
 export type {
   SandboxClientLike,
   SandboxClientOptions,
