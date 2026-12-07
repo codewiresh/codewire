@@ -84,6 +84,7 @@ dashboard_changed=false
 migrations_changed=false
 dashboard_web_changed=false
 design_js_changed=false
+fixture_sidebar_changed=false
 darwin_cfg_paths=()
 
 while IFS= read -r path; do
@@ -123,6 +124,9 @@ while IFS= read -r path; do
       ;;
     packages/codewire-design/*.js)
       design_js_changed=true
+      ;;
+    packages/codewire-design/reference/fixtures/*.html | crates/codewire-dashboard-web/templates/sidebar.html | crates/codewire-dashboard-web/templates/sandbox-rail.html | scripts/checks/repo_policy/fixture_sidebar_sync.py)
+      fixture_sidebar_changed=true
       ;;
   esac
   case "$path" in
@@ -283,6 +287,9 @@ if [ "$dashboard_web_changed" = true ]; then
 fi
 if [ "$design_js_changed" = true ]; then
   step design-dom-sinks python3 scripts/checks/repo_checks.py design-dom-sinks
+fi
+if [ "$fixture_sidebar_changed" = true ]; then
+  step fixture-sidebar-sync python3 scripts/checks/repo_checks.py fixture-sidebar-sync
 fi
 if [ "${#darwin_cfg_paths[@]}" -gt 0 ]; then
   if [ "$compiles" = 1 ] && [ "$(uname -s)" = Linux ]; then

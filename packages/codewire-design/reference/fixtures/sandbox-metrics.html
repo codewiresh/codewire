@@ -15,32 +15,302 @@
   <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
     <aside class="cw-sidebar-slot">
       <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
-        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button><button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button></header>
+        <header class="cw-console-brand-row">
+          <a class="cw-brand cw-console-brand" href="index.html">
+            <img src="../../assets/console-logo.svg" alt="">
+            <span>codewire</span>
+          </a>
+          <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+          <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+        </header>
         <div class="cw-console-org-switcher">
           <details class="cw-menu cw-org-switcher">
-            <summary class="cw-button cw-button--outline cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-org-switcher-label">Personal</span><svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></summary>
-            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu"><h2 class="cw-menu-heading">Organizations</h2><ul><li><a href="#personal">Personal <span class="cw-menu-meta">owner</span></a></li></ul></section>
+            <summary class="cw-button cw-button--outline cw-button--pill">
+              <span class="cw-org-initial" aria-hidden="true">P</span>
+              <span class="cw-org-switcher-label">Personal</span>
+              <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+            </summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+              <h2 class="cw-menu-heading">Organizations</h2>
+              <ul>
+                <li><a href="#personal" aria-current="true" data-search-item data-search-text="Personal personal">Personal<span class="cw-menu-meta">owner</span></a></li>
+                <li><a href="#new-organization">＋ New Organization</a></li>
+              </ul>
+            </section>
           </details>
         </div>
-        <section class="cw-console-sandboxes" aria-label="Sandboxes">
+        <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="personal">
           <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
-          <header class="cw-console-rail-heading"><button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button><h2>Sandboxes</h2><a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a></header>
-          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false">
-            <ul class="cw-rail-list">
-              <li class="cw-rail-item"><a class="cw-rail-row" href="#quiet-mesa" aria-current="page"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">quiet-mesa</span><span class="cw-rail-state">eu</span></a></li>
-              <li class="cw-rail-item"><a class="cw-rail-row" href="#amber-loop"><span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span><span class="cw-rail-name">amber-loop</span><span class="cw-rail-state">eu</span></a></li>
-              <li class="cw-rail-item"><a class="cw-rail-row" href="#dry-harbor"><span class="cw-rail-dot" aria-hidden="true"></span><span class="cw-rail-name">dry-harbor</span><span class="cw-rail-state">us</span></a></li>
-            </ul>
+          <header class="cw-console-rail-heading">
+            <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+            <h2>Sandboxes</h2>
+            <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+            <details class="cw-menu cw-rail-filter" data-rail-filter>
+              <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+              <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+                <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+              </div>
+            </details>
+            <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+          </header>
+          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
+      <ul class="cw-rail-list">
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000001 running private">
+              <span class="cw-rail-name">quiet-mesa</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for quiet-mesa" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
+        </li>
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000002 running private">
+              <span class="cw-rail-name">amber-loop</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for amber-loop" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
+        </li>
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000003 stopped private">
+              <span class="cw-rail-name">dry-harbor</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="neutral" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for dry-harbor" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for dry-harbor" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
+        </li>
+      </ul>
           </div>
         </section>
-        <div class="cw-console-footer"><details class="cw-menu cw-account-menu"><summary class="cw-button cw-button--ghost"><span class="cw-org-initial" aria-hidden="true">N</span><span class="cw-account-name">Preview owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary><div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up"><button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span data-theme-label>Theme: System</span></button></div></details></div>
+        <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
+          <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+          <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+          <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+        </ul>
+        <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+          <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+          <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+          <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+        </div>
+        <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+        <div class="cw-console-footer">
+          <details class="cw-menu cw-account-menu">
+            <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-account-name">Preview owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+            <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+              <p class="cw-user-menu-identity">Preview owner</p>
+              <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+              <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+              <hr class="cw-menu-separator">
+              <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+            </div>
+          </details>
+        </div>
+        <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+          <form method="dialog" class="cw-command-shell">
+            <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+            <ul class="cw-command-results" data-quick-search-results>
+              <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+              <li><a href="#personal" data-search-item data-search-text="organization Personal personal">Organization · Personal</a></li>
+              <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
+              <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
+              <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
+              <li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000001 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000002 running">Sandbox · amber-loop</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000003 stopped">Sandbox · dry-harbor</a></li>
+              <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+              <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+              <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+              <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+            </ul>
+            <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+          </form>
+        </dialog>
       </nav>
     </aside>
     <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
     <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
     <aside class="cw-mobile-drawer">
       <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
-        <header class="cw-console-brand-row"><a class="cw-brand cw-console-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span>codewire</span></a><button class="cw-icon-button" type="button" data-sidebar-close aria-label="Close navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header>
+        <header class="cw-console-brand-row">
+          <a class="cw-brand cw-console-brand" href="index.html">
+            <img src="../../assets/console-logo.svg" alt="">
+            <span>codewire</span>
+          </a>
+          <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+          <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+        </header>
+        <div class="cw-console-org-switcher">
+          <details class="cw-menu cw-org-switcher">
+            <summary class="cw-button cw-button--outline cw-button--pill">
+              <span class="cw-org-initial" aria-hidden="true">P</span>
+              <span class="cw-org-switcher-label">Personal</span>
+              <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+            </summary>
+            <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+              <h2 class="cw-menu-heading">Organizations</h2>
+              <ul>
+                <li><a href="#personal" aria-current="true" data-search-item data-search-text="Personal personal">Personal<span class="cw-menu-meta">owner</span></a></li>
+                <li><a href="#new-organization">＋ New Organization</a></li>
+              </ul>
+            </section>
+          </details>
+        </div>
+        <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="personal">
+          <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+          <header class="cw-console-rail-heading">
+            <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+            <h2>Sandboxes</h2>
+            <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+            <details class="cw-menu cw-rail-filter" data-rail-filter>
+              <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+              <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+                <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+                <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+              </div>
+            </details>
+            <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+          </header>
+          <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
+      <ul class="cw-rail-list">
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000001 running private">
+              <span class="cw-rail-name">quiet-mesa</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for quiet-mesa" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
+        </li>
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000002 running private">
+              <span class="cw-rail-name">amber-loop</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for amber-loop" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
+        </li>
+        <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+          <div class="cw-rail-sandbox-head">
+            <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000003 stopped private">
+              <span class="cw-rail-name">dry-harbor</span>
+              <span class="cw-rail-meta">
+                <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+                <span class="cw-rail-count" data-rail-session-count hidden></span>
+                <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+                <span class="cw-rail-dot" data-tone="neutral" aria-hidden="true"></span>
+              </span>
+            </a>
+            <div class="cw-rail-actions">
+              <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for dry-harbor" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+              <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for dry-harbor" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+            </div>
+          </div>
+          <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
+        </li>
+      </ul>
+          </div>
+        </section>
+        <ul class="cw-console-get-started">
+          <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
+          <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+          <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+          <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+        </ul>
+        <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+          <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+          <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+          <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+        </div>
+        <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+        <div class="cw-console-footer">
+          <details class="cw-menu cw-account-menu">
+            <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">P</span><span class="cw-account-name">Preview owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+            <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+              <p class="cw-user-menu-identity">Preview owner</p>
+              <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+              <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+              <hr class="cw-menu-separator">
+              <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+            </div>
+          </details>
+        </div>
+        <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+          <form method="dialog" class="cw-command-shell">
+            <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+            <ul class="cw-command-results" data-quick-search-results>
+              <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+              <li><a href="#personal" data-search-item data-search-text="organization Personal personal">Organization · Personal</a></li>
+              <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
+              <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
+              <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
+              <li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000001 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000002 running">Sandbox · amber-loop</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000003 stopped">Sandbox · dry-harbor</a></li>
+              <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+              <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+              <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+              <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+            </ul>
+            <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+          </form>
+        </dialog>
       </nav>
     </aside>
 

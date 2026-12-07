@@ -31,6 +31,7 @@ from repo_policy.migration_integrity import check_migration_integrity
 from repo_policy.public_api_semantics import check_public_api_semantics
 from repo_policy.dashboard_security import check_dashboard_security
 from repo_policy.design_dom_sinks import check_design_dom_sinks
+from repo_policy.fixture_sidebar_sync import check_fixture_sidebar_sync
 from repo_policy.mesh import check_mesh_surface_freeze
 from repo_policy.orchestration_layer_boundary import check_orchestration_layer_boundary
 from repo_policy.orchestration_security import check_orchestration_authz
@@ -239,6 +240,11 @@ def main(argv: list[str] | None = None) -> int:
     design_dom_sinks_parser = subparsers.add_parser("design-dom-sinks")
     design_dom_sinks_parser.add_argument("--self-test", action="store_true")
     design_dom_sinks_parser.set_defaults(func=check_design_dom_sinks)
+    fixture_sidebar_sync_parser = subparsers.add_parser("fixture-sidebar-sync")
+    fixture_sidebar_sync_parser.add_argument("--self-test", action="store_true")
+    fixture_sidebar_sync_parser.add_argument("--sync", action="store_true")
+    fixture_sidebar_sync_parser.add_argument("--root", default=str(ROOT))
+    fixture_sidebar_sync_parser.set_defaults(func=check_fixture_sidebar_sync)
 
     args = parser.parse_args(argv)
     return args.func(args)

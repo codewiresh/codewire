@@ -275,13 +275,13 @@ test("the account menu's theme switch cycles system, light and dark and is kept 
   const theme = menu.locator("[data-theme-switch]");
   await expect(page.locator(".cw-console-header [data-theme-switch]")).toHaveCount(0);
   await menu.locator(":scope > summary").click();
-  await expect(theme).toHaveText("Theme: System");
+  await expect(theme.locator("[data-theme-value]")).toHaveText("System");
   await expect(html).not.toHaveAttribute("data-theme", /./);
   const background = () => page.locator("body").evaluate((body) => getComputedStyle(body).backgroundColor);
   const dark = await background();
   await theme.click();
   await expect(html).toHaveAttribute("data-theme", "light");
-  await expect(theme).toHaveText("Theme: Light");
+  await expect(theme.locator("[data-theme-value]")).toHaveText("Light");
   await expect(theme.locator(".cw-theme-icon--light")).toBeVisible();
   await expect(theme.locator(".cw-theme-icon--system")).toBeHidden();
   expect(await background()).not.toBe(dark);
@@ -289,12 +289,12 @@ test("the account menu's theme switch cycles system, light and dark and is kept 
   await expect(html).toHaveAttribute("data-theme", "light");
   await page.goto(`${origin}/reference/fixtures/sandboxes.html`);
   await menu.locator(":scope > summary").click();
-  await expect(theme).toHaveText("Theme: Light");
+  await expect(theme.locator("[data-theme-value]")).toHaveText("Light");
   await theme.click();
   await expect(html).toHaveAttribute("data-theme", "dark");
   await theme.click();
   await expect(html).not.toHaveAttribute("data-theme", /./);
-  await expect(theme).toHaveText("Theme: System");
+  await expect(theme.locator("[data-theme-value]")).toHaveText("System");
 });
 
 test("Settings Appearance selects palettes and colour mode and persists across navigation", async ({ page }) => {

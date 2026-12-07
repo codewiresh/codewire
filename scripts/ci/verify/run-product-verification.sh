@@ -895,6 +895,8 @@ run_repo_rules() {
   python3 scripts/checks/repo_checks.py dashboard-security
   python3 scripts/checks/repo_checks.py design-dom-sinks --self-test
   python3 scripts/checks/repo_checks.py design-dom-sinks
+  python3 scripts/checks/repo_checks.py fixture-sidebar-sync --self-test
+  python3 scripts/checks/repo_checks.py fixture-sidebar-sync
 STEPS
   )
 }

@@ -802,9 +802,29 @@ if (app) {
     return true;
   };
 
+  const isHiddenByAncestor = (node) => {
+    for (let el = node.parentElement; el; el = el.parentElement) {
+      if (getComputedStyle(el).display === "none") return true;
+    }
+    return false;
+  };
+
   const openQuickSearch = () => {
-    const dialog = document.querySelector("[data-quick-search]");
+    const dialogs = Array.from(document.querySelectorAll("[data-quick-search]"))
+      .filter((el) => el instanceof HTMLDialogElement);
+    const dialog = dialogs.find((el) => !isHiddenByAncestor(el)) || dialogs[0];
     if (!(dialog instanceof HTMLDialogElement)) return;
+    // sidebar.html renders the quick-search dialog inside the sidebar/drawer;
+    // at phone widths both ancestors can be display:none when '/' is pressed,
+    // which prevents showModal() from painting unless temporarily hoisted.
+    if (isHiddenByAncestor(dialog)) {
+      const placeholder = document.createComment("quick-search-home");
+      dialog.before(placeholder);
+      document.body.append(dialog);
+      dialog.addEventListener("close", () => {
+        if (placeholder.parentNode) placeholder.replaceWith(dialog);
+      }, { once: true });
+    }
     if (!dialog.open) dialog.showModal();
     const input = dialog.querySelector("[data-quick-search-input]");
     if (input instanceof HTMLInputElement) {

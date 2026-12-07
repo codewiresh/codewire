@@ -61,18 +61,16 @@ export async function expectOnAnchorLines(page: Page, label: string, container: 
 
 // The sidebar's grid (routes/dashboard.css) puts every mark on one of two
 // anchor lines: on the left the collapse icon, the organization badge, the
-// create plus, the sort icon, the rail's dots, the footer icons and the account
-// badge, with the Admin label and links starting on it; on the right the
-// chevrons, the view-all icon and the region labels. The wordmark starts on
-// the text column line beside the collapse icon. The Admin rows render only
-// for an administrator, so a check on a live page leaves them out unless its
-// account is one.
+// create plus, the sort icon, the footer icons and the account badge, with the
+// Admin label and links starting on it; on the right the chevrons, the view-all
+// icon and the rail's status dots. The wordmark starts on the text column line
+// beside the collapse icon. The Admin rows render only for an administrator, so
+// a check on a live page leaves them out unless its account is one.
 export const sidebarLeftAnchors: AnchorCheck[] = [
   { selector: "[data-sidebar-close] .cw-icon", at: "centre" },
   { selector: ".cw-org-switcher > summary .cw-org-initial", at: "centre" },
   { selector: ".cw-console-create > .cw-icon", at: "centre" },
   { selector: "[data-rail-sort] .cw-icon", at: "centre" },
-  { selector: ".cw-rail-dot", at: "centre" },
   { selector: ".cw-console-get-started .cw-nav-link > .cw-icon", at: "centre" },
   { selector: ".cw-account-menu > summary .cw-org-initial", at: "centre" },
 ];
@@ -83,6 +81,6 @@ export const sidebarAdminAnchors: AnchorCheck[] = [
 export const sidebarRightAnchors: AnchorCheck[] = [
   { selector: ".cw-org-chevron", at: "centre", side: "right" },
   { selector: "[aria-label='View all sandboxes'] .cw-icon", at: "centre", side: "right" },
-  { selector: ".cw-rail-state", at: "centre", side: "right" },
+  { selector: ".cw-rail-dot", at: "centre", side: "right" },
   { selector: ".cw-account-chevrons", at: "centre", side: "right" },
 ];

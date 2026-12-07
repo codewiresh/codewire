@@ -1142,4 +1142,323 @@ mod tests {
                 < production.find(TERMINAL_READINESS_SCRIPT_PATH)
         );
     }
+
+    #[test]
+    fn reference_fixture_sidebars_match_live_askama_sidebar() {
+        use askama::Template;
+
+        fn normalize_nav(html: &str) -> String {
+            html.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn extract_sidebar_slot(document: &str) -> &str {
+            let after_open = document
+                .split("<aside class=\"cw-sidebar-slot\">")
+                .nth(1)
+                .expect("missing cw-sidebar-slot");
+            after_open
+                .split("</aside>")
+                .next()
+                .expect("unclosed cw-sidebar-slot")
+        }
+
+        fn org_row(name: &str, slug: &str, role: &'static str) -> crate::view::OrganizationRow {
+            crate::view::OrganizationRow {
+                id: format!("org-{slug}"),
+                name: name.into(),
+                slug: slug.into(),
+                role,
+                can_admin: role.eq_ignore_ascii_case("owner"),
+                billing_plan: String::new(),
+                url: format!("/{slug}/"),
+                joined: String::new(),
+                only_owner: false,
+                agent_chat: true,
+                automations: false,
+                gvisor_environments: false,
+                tailscale: false,
+                cloud_activation_pending: false,
+                assistant_channels: false,
+            }
+        }
+
+        fn sandbox_row(
+            id: &str,
+            name: &str,
+            state: &'static str,
+            state_tone: &'static str,
+            can_start: bool,
+            can_stop: bool,
+        ) -> crate::view::EnvironmentRow {
+            crate::view::EnvironmentRow {
+                id: id.into(),
+                created_by: "user-fixture".into(),
+                visibility: "private",
+                lifecycle_only: false,
+                name: name.into(),
+                state,
+                state_tone,
+                state_symbol: "",
+                stop_reason: "",
+                idle_stop_seconds: 0,
+                suspended: false,
+                suspended_at: String::new(),
+                hibernated: false,
+                hibernate_reason: "",
+                hibernated_at: String::new(),
+                idle_hibernate_seconds: 0,
+                hibernate_fallback_reason: String::new(),
+                preset_name: String::new(),
+                isolation_tier: "standard",
+                last_event: String::new(),
+                created: String::new(),
+                deletion_state: "none",
+                shutdown_at: None,
+                shutdown_at_label: String::new(),
+                ttl_label: String::new(),
+                cost: String::new(),
+                running_seconds: 0,
+                running_time: String::new(),
+                resources: String::new(),
+                cpu_millicores: 2000,
+                memory_mb: 4096,
+                disk_gb: 20,
+                hourly_rate: String::new(),
+                can_start,
+                can_stop,
+                can_destroy: true,
+                setup_running: false,
+                setup_failure: String::new(),
+                status_message: String::new(),
+                status_tone: "neutral",
+                status_code: String::new(),
+                desired_state: state,
+                confidential_actions_allowed: true,
+                vscode_url: String::new(),
+                ports: Vec::new(),
+                sources: None,
+                network_policy: String::new(),
+                mesh_network: None,
+                tailscale: None,
+                credential_attention: Vec::new(),
+            }
+        }
+
+        fn adapt_prod_sidebar_to_fixture(
+            view: &crate::view::DashboardView,
+            replacements: &[(&str, &str)],
+        ) -> String {
+            let rendered = crate::templates::DashboardTemplate { view }
+                .render()
+                .expect("render DashboardTemplate");
+            let mut nav = extract_sidebar_slot(&rendered)
+                .replace(CONSOLE_LOGO_PATH, "../../assets/console-logo.svg")
+                .replace(ICONS_PATH, "../../assets/icons.svg")
+                .replace(
+                    r#"<a class="cw-brand cw-console-brand" href="/dashboard/">"#,
+                    r#"<a class="cw-brand cw-console-brand" href="index.html">"#,
+                )
+                .replace(
+                    r#"<form method="post" action="/settings/_actions/sign-out" data-sign-out><input type="hidden" name="_csrf" value="">"#,
+                    r#"<form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf">"#,
+                )
+                .replace(
+                    r#"<button class="cw-menu-item" type="submit"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg>"#,
+                    r#"<button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg>"#,
+                )
+                .replace(r#"href="/docs/quickstart""#, r##"href="#docs-getting-started""##)
+                .replace(r#"href="/updates""#, r#"href="dashboard-updates.html""#)
+                .replace(r#"href="/docs""#, r##"href="#docs""##)
+                .replace(r#"href="/dashboard/""#, r#"href="index.html""#)
+                .replace(r#"href="/settings/""#, r#"href="settings-account.html""#)
+                .replace(
+                    r#"href="/settings/credentials/""#,
+                    r#"href="settings-credentials.html""#,
+                )
+                .replace(
+                    r#"href="/settings/secrets/""#,
+                    r#"href="settings-secrets.html""#,
+                )
+                .replace(r#"href="/admin/""#, r##"href="#admin""##)
+                .replace(r#"href="/admin/accounts/""#, r#"href="admin-accounts.html""#)
+                .replace(
+                    r#"href="/admin/organizations/""#,
+                    r#"href="admin-organizations.html""#,
+                )
+                .replace(r#"href="/admin/audit/""#, r##"href="#admin-audit""##)
+                .replace(r#"href="/admin/feedback/""#, r##"href="#admin-feedback""##)
+                .replace(r#"href="/admin/billing/""#, r##"href="#admin-billing""##)
+                .replace(r#"href="/admin/pricing/""#, r#"href="admin-pricing.html""#);
+            for (from, to) in replacements {
+                nav = nav.replace(from, to);
+            }
+            normalize_nav(&nav)
+        }
+
+        // 1. Populated organization + Sandboxes + Admin section (terminal-tabs.html).
+        let terminal_view = crate::view::DashboardView {
+            user_name: "Example user".into(),
+            is_admin: true,
+            organizations: vec![org_row("Personal", "personal", "owner")],
+            has_organizations: true,
+            new_organization_url: "#new-organization".into(),
+            settings_url: "settings-account.html".into(),
+            has_selected_organization: true,
+            selected_organization_name: "Personal".into(),
+            selected_organization_slug: "personal".into(),
+            selected_organization_url: "#sandbox-inventory".into(),
+            sandboxes: vec![
+                sandbox_row(
+                    "00000000-0000-0000-0000-000000000001",
+                    "quiet-mesa",
+                    "running",
+                    "success",
+                    false,
+                    true,
+                ),
+                sandbox_row(
+                    "00000000-0000-0000-0000-000000000002",
+                    "amber-loop",
+                    "running",
+                    "success",
+                    false,
+                    true,
+                ),
+                sandbox_row(
+                    "00000000-0000-0000-0000-000000000003",
+                    "dry-harbor",
+                    "stopped",
+                    "neutral",
+                    true,
+                    false,
+                ),
+            ],
+            sandbox_rail_available: true,
+            updates_enabled: true,
+            ..crate::view::DashboardView::default()
+        };
+        let expected_terminal = adapt_prod_sidebar_to_fixture(
+            &terminal_view,
+            &[
+                (
+                    r##"href="#sandbox-inventorynew/" data-drawer-trigger"##,
+                    r#"href="create-sandbox.html""#,
+                ),
+                (
+                    r#"hx-get="/personal/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,
+                    r#"data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true""#,
+                ),
+                (r#"href="?org=personal""#, r##"href="#personal""##),
+                (r#"href="/personal/""#, r##"href="#personal""##),
+                (r#"href="/personal/hosts/""#, r#"href="hosts.html""#),
+                (
+                    r#"href="/personal/secrets/""#,
+                    r#"href="application-secrets.html""#,
+                ),
+                (
+                    r#"href="/personal/secrets/organization/""#,
+                    r#"href="application-secrets.html#organization-secrets""#,
+                ),
+                (
+                    r#"href="/personal/00000000-0000-0000-0000-000000000001/""#,
+                    r##"href="#quiet-mesa""##,
+                ),
+                (
+                    r#"href="/personal/00000000-0000-0000-0000-000000000002/""#,
+                    r##"href="#amber-loop""##,
+                ),
+                (
+                    r#"href="/personal/00000000-0000-0000-0000-000000000003/""#,
+                    r##"href="#dry-harbor""##,
+                ),
+            ],
+        );
+        let terminal_fixture =
+            include_str!("../../../packages/codewire-design/reference/fixtures/terminal-tabs.html");
+        assert_eq!(
+            normalize_nav(extract_sidebar_slot(terminal_fixture)),
+            expected_terminal,
+            "terminal-tabs.html sidebar drifted from live Askama sidebar.html"
+        );
+
+        // 2. Empty Sandbox rail (account-overview.html).
+        let empty_rail_view = crate::view::DashboardView {
+            user_name: "Example user".into(),
+            organizations: vec![org_row("example-org", "example-org", "Owner")],
+            has_organizations: true,
+            new_organization_url: "#new-organization".into(),
+            settings_url: "settings-account.html".into(),
+            has_selected_organization: true,
+            selected_organization_name: "example-org".into(),
+            selected_organization_slug: "example-org".into(),
+            selected_organization_url: "sandboxes-empty.html".into(),
+            sandbox_rail_available: true,
+            updates_enabled: true,
+            ..crate::view::DashboardView::default()
+        };
+        let expected_empty_rail = adapt_prod_sidebar_to_fixture(
+            &empty_rail_view,
+            &[
+                (
+                    r#"href="sandboxes-empty.htmlnew/" data-drawer-trigger"#,
+                    r#"href="create-sandbox.html""#,
+                ),
+                (
+                    r#"hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,
+                    r#"data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true""#,
+                ),
+                (r#"href="?org=example-org""#, r##"href="#example-org""##),
+                (r#"href="/example-org/""#, r##"href="#example-org""##),
+                (r#"href="/example-org/hosts/""#, r#"href="hosts.html""#),
+                (
+                    r#"href="/example-org/secrets/""#,
+                    r#"href="application-secrets.html""#,
+                ),
+                (
+                    r#"href="/example-org/secrets/organization/""#,
+                    r#"href="application-secrets.html#organization-secrets""#,
+                ),
+            ],
+        );
+        let overview_fixture = include_str!(
+            "../../../packages/codewire-design/reference/fixtures/account-overview.html"
+        );
+        assert_eq!(
+            normalize_nav(extract_sidebar_slot(overview_fixture)),
+            expected_empty_rail,
+            "account-overview.html sidebar drifted from live Askama sidebar.html"
+        );
+
+        // 3. No selected organization (settings-secrets-empty.html).
+        let no_org_view = crate::view::DashboardView {
+            user_name: "Example user".into(),
+            organizations: vec![org_row("Example organization", "example-org", "member")],
+            has_organizations: true,
+            new_organization_url: "create-organization.html".into(),
+            settings_url: "settings-account.html".into(),
+            has_selected_organization: false,
+            sandbox_rail_available: true,
+            updates_enabled: true,
+            ..crate::view::DashboardView::default()
+        };
+        let expected_no_org = adapt_prod_sidebar_to_fixture(
+            &no_org_view,
+            &[
+                (r#"href="?org=example-org""#, r#"href="sandboxes.html""#),
+                (r#"href="/example-org/""#, r#"href="sandboxes.html""#),
+            ],
+        );
+        let no_org_fixture = include_str!(
+            "../../../packages/codewire-design/reference/fixtures/settings-secrets-empty.html"
+        );
+        assert_eq!(
+            normalize_nav(extract_sidebar_slot(no_org_fixture)),
+            expected_no_org,
+            "settings-secrets-empty.html sidebar drifted from live Askama sidebar.html"
+        );
+    }
 }
