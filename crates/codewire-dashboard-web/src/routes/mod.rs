@@ -48,7 +48,7 @@ mod setup_progress;
 mod setup_retry;
 mod sidebar_sessions;
 mod sign_in_methods;
-mod snapshots;
+pub(crate) mod snapshots;
 pub(crate) mod tailscale;
 mod terminal;
 mod terminal_readiness;
@@ -827,6 +827,22 @@ fn organization_resource_routes() -> Router<AppState> {
         .route("/{slug}/hosts/", get(hosts::page))
         .route("/{slug}/snapshots", get(slash_redirect))
         .route("/{slug}/snapshots/", get(snapshots::page))
+        .route(
+            "/{slug}/snapshots/_fragments/list",
+            get(snapshots::list_fragment),
+        )
+        .route(
+            "/{slug}/snapshots/_actions/create",
+            post(snapshots::create).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/snapshots/_actions/rename",
+            post(snapshots::rename).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/snapshots/_actions/delete",
+            post(snapshots::delete).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/{slug}/automations", get(slash_redirect))
         .route("/{slug}/automations/", get(automations::list_page))
         .route(
@@ -918,6 +934,10 @@ fn sandbox_list_routes() -> Router<AppState> {
         .route(
             "/{slug}/_actions/sandboxes/snapshot",
             post(sandbox_lifecycle::create_snapshot),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/snapshot/rename",
+            post(sandbox_lifecycle::rename_snapshot),
         )
         .route(
             "/{slug}/_actions/sandboxes/snapshot/delete",

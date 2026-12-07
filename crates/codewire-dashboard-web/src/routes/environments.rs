@@ -83,6 +83,8 @@ pub(super) struct EnvironmentsQuery {
     #[serde(default)]
     resize_operation: String,
     #[serde(default)]
+    snapshot: String,
+    #[serde(default)]
     message: String,
     /// The Sandbox a Delete named, so the list can say what became of it.
     #[serde(default)]
@@ -98,6 +100,7 @@ impl EnvironmentsQuery {
             || !self.trust.is_empty()
             || !self.resize_environment.is_empty()
             || !self.resize_operation.is_empty()
+            || !self.snapshot.is_empty()
     }
 }
 
@@ -170,6 +173,7 @@ struct EnvironmentSubmission {
     tailscale_control_url: String,
     tailscale_accept_routes: bool,
     visibility: String,
+    source_snapshot_id: String,
     preset_name: String,
     save_preset: bool,
     agent_secret_supplied: bool,
@@ -296,6 +300,7 @@ impl EnvironmentSubmission {
             tailscale_control_url: take(&mut values, "tailscale_control_url"),
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
             visibility: normalize_visibility(&take(&mut values, "visibility")).to_owned(),
+            source_snapshot_id: take(&mut values, "source_snapshot_id").trim().to_owned(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
             input: CreateInput {
@@ -342,6 +347,7 @@ impl EnvironmentSubmission {
             expanded: true,
             name: input.name.trim().to_owned(),
             preset_id: input.preset_id.trim().to_owned(),
+            source_snapshot_id: self.source_snapshot_id.clone(),
             preset_name: self.preset_name.trim().to_owned(),
             preset_error: String::new(),
             preset_saved: false,
@@ -374,7 +380,9 @@ impl EnvironmentSubmission {
             github_install_url: String::new(),
             app_ports: app_port_rows(&input.app_ports),
             presets: Vec::new(),
+            snapshots: Vec::new(),
             sources,
+            snapshot_error: String::new(),
             repo_error: String::new(),
             image_error: String::new(),
             name_error: String::new(),
@@ -465,6 +473,48 @@ impl EnvironmentSubmission {
         if require_sources && (self.agent_secret_supplied || self.sources.is_err()) {
             form.form_error = PROTECTED_SECRET_ACCESS_UNAVAILABLE.to_owned();
         }
+        if !self.source_snapshot_id.is_empty() {
+            if !valid_identifier(&self.source_snapshot_id) {
+                form.snapshot_error = "Choose a valid snapshot.".to_owned();
+            }
+            if !require_sources {
+                form.preset_error =
+                    "Presets cannot include a private snapshot. Choose No snapshot first."
+                        .to_owned();
+            }
+            if self.input.isolation_tier.trim() == "confidential" {
+                form.snapshot_error =
+                    "Confidential Sandboxes cannot start from a snapshot.".to_owned();
+            }
+            if self
+                .input
+                .repositories
+                .iter()
+                .any(|repo| !repo.url.trim().is_empty())
+            {
+                form.repo_error =
+                    "A Sandbox started from a snapshot takes its files from the snapshot, not a repository."
+                        .to_owned();
+            }
+            if form
+                .presets
+                .iter()
+                .find(|preset| preset.id == self.input.preset_id.trim())
+                .is_some_and(|preset| preset.has_repositories)
+            {
+                form.snapshot_error =
+                    "This preset clones repositories, which cannot be combined with a snapshot. Choose No preset or a preset without repositories."
+                        .to_owned();
+            }
+            let min_gib = form.selected_snapshot_min_disk_gib();
+            if min_gib > 0
+                && let Ok(requested) = self.input.disk.trim().parse::<u64>()
+                && requested < min_gib
+            {
+                form.disk_error =
+                    format!("Disk must be at least {min_gib} GiB for the selected snapshot.");
+            }
+        }
         let has_errors = if require_sources {
             form.has_errors()
         } else {
@@ -489,6 +539,9 @@ impl EnvironmentSubmission {
             &default_selection
         };
         let mut request = codewire_project_proto::create_request(org_id, draft?, selection);
+        if !self.source_snapshot_id.is_empty() {
+            request.source_snapshot_id = self.source_snapshot_id.clone();
+        }
         request.tailscale = if form.tailscale_available {
             self.tailscale_selection_proto()
         } else {
@@ -1170,9 +1223,11 @@ async fn save_create_preset(
     form: &mut EnvironmentCreateFormView,
 ) {
     let name = form.preset_name.trim();
-    if !organization.can_admin || !form.preset_id.is_empty() {
+    if !organization.can_admin || !form.preset_id.is_empty() || !form.source_snapshot_id.is_empty()
+    {
         form.preset_error =
-            "Choose No preset and ask an organization admin to save these settings.".into();
+            "Choose No preset and No snapshot, and ask an organization admin to save these settings."
+                .into();
         return;
     }
     if name.is_empty() || name.chars().count() > 80 {
@@ -1995,6 +2050,29 @@ async fn build_page(
         environment_connect::mark_credential_attention(state, cookie.clone(), &mut environments),
     );
     hydrate_options(&mut form, options?);
+    if !query.snapshot.is_empty() && form.source_snapshot_id.is_empty() {
+        if valid_identifier(&query.snapshot)
+            && let Some(snapshot) = form
+                .snapshots
+                .iter()
+                .find(|snapshot| snapshot.id == query.snapshot)
+                .cloned()
+        {
+            form.source_snapshot_id = snapshot.id;
+            if snapshot.size_gib > form.disk.parse::<u64>().unwrap_or(0) {
+                form.disk = snapshot.size_gib.to_string();
+            }
+            if form.name.is_empty() {
+                let mut suggested = format!("{}-fork", snapshot.name);
+                if suggested.chars().count() > 128 {
+                    suggested = suggested.chars().take(128).collect();
+                }
+                form.name = suggested;
+            }
+        } else {
+            form.snapshot_error = "That snapshot is not ready or no longer exists.".to_owned();
+        }
+    }
     let source_editor = if valid_identifier(&query.sources) {
         environments
             .iter()
@@ -2284,6 +2362,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         expanded,
         name: String::new(),
         preset_id: String::new(),
+        source_snapshot_id: String::new(),
         preset_name: String::new(),
         preset_error: String::new(),
         preset_saved: false,
@@ -2319,7 +2398,9 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         github_install_url: String::new(),
         app_ports: Vec::new(),
         presets: Vec::new(),
+        snapshots: Vec::new(),
         sources: Default::default(),
+        snapshot_error: String::new(),
         repo_error: String::new(),
         image_error: String::new(),
         name_error: String::new(),
@@ -2339,6 +2420,7 @@ pub(super) fn hydrate_options(
 ) {
     form.preview_base_domain = options.preview_base_domain;
     form.presets = options.presets;
+    form.snapshots = options.snapshots;
     form.network_policies = options.network_policies;
     form.tailscale_connections = options.tailscale_connections;
     form.confidential_available = options.confidential_available;
@@ -2388,6 +2470,10 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
         form.account_locked = true;
         return;
     }
+    if connect_error_reason(error).as_deref() == Some("SNAPSHOT_DISK_TOO_SMALL") {
+        form.disk_error = "The disk must be at least as large as the selected snapshot.".to_owned();
+        return;
+    }
     if !form.has_errors() {
         let message = create_error_message(error).to_owned();
         if error.code == ErrorCode::AlreadyExists {
@@ -2412,6 +2498,15 @@ fn create_error_message(error: &ConnectError) -> &'static str {
         }
         Some("CREDIT_EXHAUSTED") => return page_error("credit"),
         Some("ORG_NOT_ACTIVATED") => return page_error("activation-pending"),
+        Some("SNAPSHOT_NOT_FOUND") => return page_error("snapshot-not-found"),
+        Some("SNAPSHOT_NOT_READY") => return page_error("snapshot-not-ready"),
+        Some("SNAPSHOTS_UNAVAILABLE") => return page_error("snapshot-unavailable"),
+        Some("SNAPSHOT_SOURCE_CONFIDENTIAL") => {
+            return "Confidential Sandboxes cannot start from a snapshot.";
+        }
+        Some("SNAPSHOT_SOURCE_REPOSITORY") => {
+            return "Sandboxes started from a snapshot take their files from the snapshot, not a repository.";
+        }
         _ => {}
     }
     match error.code {
@@ -2521,7 +2616,10 @@ pub(super) fn page_message(value: &str) -> &'static str {
             "Sandbox hibernate requested. Processes and files are being saved and will restore on Start."
         }
         "environment-forked" => "Forked Sandbox creation started.",
-        "snapshot-capturing" => "Disk snapshot capture started. Open Fork again once it is ready.",
+        "snapshot-capturing" => {
+            "Snapshot capture started. Open Snapshots to check progress or create a Sandbox once it is ready."
+        }
+        "snapshot-renamed" => "Snapshot renamed.",
         "snapshot-deleting" => "Snapshot deletion requested.",
         "environment-sources-unchanged" => "Sandbox sources are unchanged.",
         "environment-sources-stored" => "Sandbox sources saved. The Sandbox remains stopped.",
@@ -2738,6 +2836,7 @@ mod tests {
                     network_policies: None,
                     tailscale_connections: None,
                     presets: vec![],
+                    snapshots: vec![],
                     sources: Default::default(),
                     preview_base_domain: String::new(),
                     confidential_available: false,
@@ -3397,6 +3496,7 @@ mod tests {
             default_install_command: String::new(),
             default_startup_script: String::new(),
             default_app_ports: Vec::new(),
+            has_repositories: false,
             uses_protected_secret_bindings,
             official: false,
         }
@@ -4716,6 +4816,7 @@ mod tests {
             network_policies: None,
             tailscale_connections: None,
             presets: vec![],
+            snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
@@ -4768,6 +4869,7 @@ mod tests {
             network_policies: None,
             tailscale_connections: None,
             presets: vec![],
+            snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
@@ -4848,6 +4950,7 @@ mod tests {
             network_policies: None,
             tailscale_connections: None,
             presets: vec![],
+            snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
             credit_refusal: None,
@@ -5092,6 +5195,7 @@ mod tests {
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
+            snapshots: vec![],
             presets: vec![crate::view::EnvironmentPresetOption {
                 id: "preset-id".to_owned(),
                 name: "Preset".to_owned(),
@@ -5110,6 +5214,7 @@ mod tests {
                     access: "creator".to_owned(),
                     ..Default::default()
                 }],
+                has_repositories: false,
                 uses_protected_secret_bindings: true,
                 official: false,
             }],
@@ -5254,6 +5359,7 @@ mod tests {
             default_install_command: String::new(),
             default_startup_script: String::new(),
             default_app_ports: Vec::new(),
+            has_repositories: false,
             uses_protected_secret_bindings: false,
             official: false,
         }];
@@ -5715,6 +5821,7 @@ mod tests {
             default_install_command: String::new(),
             default_startup_script: String::new(),
             default_app_ports: Vec::new(),
+            has_repositories: false,
             uses_protected_secret_bindings: false,
             official: false,
         }];

@@ -206,6 +206,10 @@ async fn assert_auth_boundary(harness: &Harness) {
             "CreateSnapshot",
             json!({"orgId": PRIMARY_ORG, "environmentId": "env", "name": "one"}),
         ),
+        (
+            "RenameSnapshot",
+            json!({"orgId": PRIMARY_ORG, "snapshotId": "snap", "name": "two"}),
+        ),
     ] {
         let response = harness
             .connect_json(SNAPSHOT_SERVICE, method, body, Auth::None)

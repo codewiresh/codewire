@@ -308,6 +308,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.SnapshotService/CreateSnapshot", Needs(P::WriteSnapshots)),
     ("/codewire.v1.SnapshotService/ListSnapshots", EveryKey),
     ("/codewire.v1.SnapshotService/GetSnapshot", EveryKey),
+    ("/codewire.v1.SnapshotService/RenameSnapshot", Needs(P::WriteSnapshots)),
     ("/codewire.v1.SnapshotService/DeleteSnapshot", Needs(P::DeleteSnapshots)),
 
     // Organization Tailscale/Headscale connections register OIDC audiences on

@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <script src="../../theme.js"></script>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Create Sandbox from snapshot · Codewire</title>
+  <link rel="stylesheet" href="../../styles.css">
+  <link rel="stylesheet" href="../../components.css">
+  <link rel="stylesheet" href="../../routes/dashboard.css">
+  <link rel="stylesheet" href="../../routes/environments.css">
+  <script src="../../dashboard.js" defer></script>
+  <script src="../../bash-editor.js" defer></script>
+  <script src="../../sandbox-settings.js" defer></script>
+</head>
+<body class="cw-body" data-dashboard-app data-drawer-open>
+<main class="cw-main-inner">
+  <a href="snapshots.html" class="cw-muted">← Snapshots</a>
+  <h1>Create Sandbox from snapshot preview</h1>
+  <a href="create-sandbox-snapshot.html" class="cw-button cw-button--pill" data-drawer-trigger>Create Sandbox</a>
+</main>
+<div class="cw-drawer-layer" data-drawer data-create-url="/reference/fixtures/create-sandbox-snapshot.html" data-close-url="/reference/fixtures/snapshots.html">
+  <div class="cw-drawer-backdrop" data-drawer-close></div>
+  <section id="environment-create-card" class="cw-drawer cw-drawer--centered cw-environment-create cw-sandbox-settings" role="dialog" aria-modal="true" aria-labelledby="environment-create-title" tabindex="-1" data-drawer-panel>
+    <header class="cw-drawer-header">
+      <div class="cw-create-title-row">
+        <button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+        <h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>
+        <a class="cw-icon-button" href="snapshots.html" data-drawer-close aria-label="Close Create Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></a>
+      </div>
+    </header>
+    <form class="cw-environment-form" method="post" action="snapshots.html" autocomplete="off" data-environment-form data-dirty-guard data-create-options-loading="false">
+      <div class="cw-drawer-body">
+        <div class="cw-field" data-sandbox-primary>
+          <label class="cw-label" for="environment-name">Name</label>
+          <div class="cw-input-group"><input class="cw-input" id="environment-name" name="name" value="before-auth-refactor-fork" maxlength="128" placeholder="Sandbox name" autocomplete="off" autocapitalize="none" spellcheck="false"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-refresh"/></svg></button></div>
+        </div>
+
+        <div class="cw-field" data-create-preset data-sandbox-primary>
+          <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="sandbox-preview.html#presets">Manage presets</a></div>
+          <select class="cw-select" id="environment-preset" name="preset_id">
+            <option value="">No preset</option>
+            <option value="preset-compute" data-preset-has-repos="false">Heavy compute (8 vCPU · 32 GiB)</option>
+            <option value="preset-monorepo" data-preset-has-repos="true">Monorepo starter (clones repo)</option>
+          </select>
+        </div>
+
+        <div class="cw-field" data-create-snapshot data-sandbox-primary>
+          <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-snapshot">Snapshot</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="snapshots.html">Manage snapshots</a></div>
+          <select class="cw-select" id="environment-snapshot" name="source_snapshot_id">
+            <option value="">No snapshot (blank workspace)</option>
+            <option value="snap-1" data-snapshot-size-gib="20" data-snapshot-name="before-auth-refactor" selected>before-auth-refactor (20 GiB) · 12m ago</option>
+            <option value="snap-3" data-snapshot-size-gib="160" data-snapshot-name="pre-migration">pre-migration (160 GiB) · 3d ago</option>
+          </select>
+          <p class="cw-field-help" data-snapshot-selection-help>Starts with a copy of this snapshot's workspace disk instead of cloning repositories.</p>
+          <p class="cw-field-error" data-snapshot-preset-conflict role="alert" hidden>This preset clones repositories and cannot be combined with a snapshot. Choose No preset or a preset without repositories.</p>
+        </div>
+
+        <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom resources and repositories">
+          <div class="cw-sandbox-overview" data-sandbox-overview>
+            <div class="cw-sandbox-preset-divider" aria-hidden="true">or</div>
+            <section class="cw-sandbox-inline" data-create-resources aria-labelledby="create-resources-title">
+              <div class="cw-create-panel-heading"><h3 id="create-resources-title">Resources and lifetime</h3></div>
+              <div class="cw-create-resources">
+                <div class="cw-field"><label class="cw-label" for="environment-cpu">CPU</label><select class="cw-select cw-select--small" id="environment-cpu" name="cpu"><option value="1000">1 vCPU</option><option value="2000" selected>2 vCPU</option><option value="4000">4 vCPU</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-memory">Memory</label><select class="cw-select cw-select--small" id="environment-memory" name="memory"><option value="4096">4 GiB</option><option value="8192" selected>8 GiB</option><option value="16384">16 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-disk">Disk</label><select class="cw-select cw-select--small" id="environment-disk" name="disk"><option value="10">10 GiB</option><option value="20">20 GiB</option><option value="40">40 GiB</option><option value="80">80 GiB</option><option value="120" selected>120 GiB</option><option value="160">160 GiB</option><option value="200">200 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="environment-ttl">Delete after</label><input class="cw-input cw-input--small" id="environment-ttl" name="ttl" placeholder="Not scheduled"></div>
+              </div>
+              <p class="cw-field-help" data-snapshot-disk-help>Minimum 20 GiB required for the selected snapshot.</p>
+            </section>
+
+            <section class="cw-sandbox-inline" data-create-repositories aria-labelledby="create-repositories-title" hidden>
+              <div class="cw-create-section-label cw-sandbox-repository-heading"><h3 id="create-repositories-title">Repositories</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hidden data-sandbox-repository-open popovertarget="sandbox-repository-picker"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Add repository</span></button><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>Add repository by URL</button></div>
+              <div class="cw-sandbox-repository-picker" id="sandbox-repository-picker" data-sandbox-repository-picker>
+                <div class="cw-field"><label class="cw-sr-only" for="github-repository-filter">Search GitHub</label><input id="github-repository-filter" class="cw-input" type="search" placeholder="Search GitHub or paste a Git URL" data-github-filter></div>
+              </div>
+              <div class="cw-manual-repositories cw-sandbox-list-box" data-manual-repositories>
+                <div class="cw-stack" data-repository-rows></div>
+                <p class="cw-empty-inline" data-sandbox-repositories-empty>No repositories selected.</p>
+              </div>
+            </section>
+          </div>
+        </fieldset>
+
+        <div class="cw-create-stack" data-create-optional-options data-sandbox-primary>
+          <section class="cw-create-panel" aria-labelledby="isolation-tier-title">
+            <div class="cw-create-panel-heading"><h3 id="isolation-tier-title">Isolation</h3></div>
+            <div class="cw-field">
+              <select class="cw-select" id="environment-isolation-tier" name="isolation_tier" aria-label="Isolation tier">
+                <option value="standard" selected>Standard</option>
+                <option value="gvisor">gVisor (50% off compute)</option>
+                <option value="confidential">Confidential</option>
+              </select>
+            </div>
+          </section>
+        </div>
+
+        <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image and runtime">
+          <div class="cw-sandbox-overview" data-sandbox-overview>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
+              <span class="cw-sandbox-section-name">Workspace image</span>
+              <span class="cw-sandbox-section-value" data-sandbox-summary>From snapshot</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="runtime">
+              <span class="cw-sandbox-section-name">Runtime commands</span>
+              <span class="cw-sandbox-section-value" data-sandbox-summary>Not set</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+          </div>
+          <section class="cw-sandbox-inline" data-sandbox-detail="image" aria-label="Workspace image">
+            <div class="cw-field"><label class="cw-label" for="environment-image">Workspace image</label><input class="cw-input cw-mono" id="environment-image" value="ghcr.io/codewiresh/workspace@sha256:0000000000000000000000000000000000000000000000000000000000000000" disabled data-advanced-image></div>
+            <datalist id="workspace-image-options" data-create-image-options></datalist>
+            <ul class="cw-sandbox-option-list" aria-label="Available workspace images" data-sandbox-image-choices hidden></ul>
+          </section>
+          <details class="cw-create-panel cw-runtime-options cw-create-disclosure cw-disclosure" data-create-runtime data-sandbox-detail="runtime">
+            <summary>Runtime commands</summary>
+            <div class="cw-runtime-fields">
+              <div class="cw-field"><label class="cw-label" for="install-command">Install command</label><input class="cw-input cw-mono" id="install-command" name="install_command" placeholder="e.g. bun install"></div>
+              <div class="cw-field"><label class="cw-label" for="startup-script">Startup script</label><textarea class="cw-textarea cw-mono" id="startup-script" name="startup_script" rows="4" data-sandbox-bash></textarea></div>
+            </div>
+          </details>
+        </fieldset>
+      </div>
+
+      <footer class="cw-drawer-footer" data-create-footer>
+        <button class="cw-button cw-button--outline cw-button--pill" type="button" hidden data-sandbox-preset-open>Save as preset</button>
+        <button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create from snapshot</span><span class="cw-submit-busy">Creating…</span></button>
+      </footer>
+    </form>
+  </section>
+</div>
+<template id="bash-editor-template"><div class="cw-bash-editor"><div class="cw-bash-toolbar"><span class="cw-badge">Bash</span><div class="cw-bash-actions"><input type="file" accept=".bash,.sh,text/plain" data-bash-editor-file aria-label="Choose Bash script" hidden><button type="button" class="cw-button cw-button--ghost cw-button--small" data-choose-bash-file>Choose file</button><button type="button" class="cw-icon-button" data-copy-bash disabled><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></button></div></div><div class="cw-bash-rows"><div class="cw-bash-gutter" aria-hidden="true"><pre class="cw-bash-numbers"></pre></div></div><div class="cw-bash-footer"><span>Files up to 64 KB</span><span data-bash-editor-feedback role="status"></span></div></div></template>
+</body>
+</html>

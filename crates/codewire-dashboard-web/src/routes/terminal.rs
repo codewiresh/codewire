@@ -252,7 +252,7 @@ mod tests {
         );
         assert_eq!(
             detail_message("snapshot-capturing"),
-            "Disk snapshot capture started. Open Fork again once it is ready."
+            "Snapshot capture started. Open Snapshots to check progress or create a Sandbox once it is ready."
         );
         let template = include_str!("../../templates/terminal.html");
         assert!(!template.contains("data-sandbox-creation-notice"));

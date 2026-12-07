@@ -7,15 +7,17 @@ use chrono::{DateTime, Utc};
 use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
 use codewire_proto::codewire::v1::{
     CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse,
-    GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse, Snapshot,
-    SnapshotLiveCheckpoint, SnapshotService, SnapshotState,
+    GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse,
+    RenameSnapshotRequest, RenameSnapshotResponse, Snapshot, SnapshotLiveCheckpoint,
+    SnapshotService, SnapshotState,
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 
 use crate::api::ApiState;
 use crate::api::snapshots::{
-    SnapshotRow, create_snapshot_core, delete_snapshot_core, get_snapshot_core, list_snapshots_core,
+    SnapshotRow, create_snapshot_core, delete_snapshot_core, get_snapshot_core,
+    list_snapshots_core, rename_snapshot_core,
 };
 
 pub fn router(state: ApiState) -> connectrpc::Router {
@@ -92,6 +94,28 @@ impl SnapshotService for SnapshotConnectService {
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(GetSnapshotResponse {
+            snapshot: Some(self.proto_snapshot(row)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn rename_snapshot(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RenameSnapshotRequest>,
+    ) -> ServiceResult<RenameSnapshotResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let row = rename_snapshot_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.snapshot_id,
+            request.name,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RenameSnapshotResponse {
             snapshot: Some(self.proto_snapshot(row)).into(),
             ..Default::default()
         })

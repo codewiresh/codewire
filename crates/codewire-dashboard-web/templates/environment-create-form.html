@@ -36,9 +36,20 @@
         <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="{{ organization.presets_url }}">Manage presets</a></div>
         <select class="cw-select" id="environment-preset" name="preset_id"{% if form.options_loading %} disabled{% endif %}>
           <option value="">No preset</option>
-          {% for preset in form.presets %}<option value="{{ preset.id }}"{% if preset.id == form.preset_id %} selected{% endif %}>{{ preset.name }}</option>{% endfor %}
+          {% for preset in form.presets %}<option value="{{ preset.id }}" data-preset-has-repos="{{ preset.has_repositories }}"{% if preset.id == form.preset_id %} selected{% endif %}>{{ preset.name }}</option>{% endfor %}
         </select>
         {% if form.preset_saved %}<p class="cw-field-help" role="status">Preset saved.</p>{% endif %}
+      </div>
+
+      <div class="cw-field" data-create-snapshot data-sandbox-primary>
+        <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-snapshot">Snapshot</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="/{{ organization.slug }}/snapshots/">Manage snapshots</a></div>
+        <select class="cw-select" id="environment-snapshot" name="source_snapshot_id"{% if form.options_loading %} disabled{% endif %}{% if !form.snapshot_error.is_empty() %} aria-invalid="true" aria-describedby="environment-snapshot-error"{% endif %}>
+          <option value="">No snapshot (blank workspace)</option>
+          {% for snapshot in form.snapshots %}<option value="{{ snapshot.id }}" data-snapshot-size-gib="{{ snapshot.size_gib }}" data-snapshot-name="{{ snapshot.name }}"{% if snapshot.id == form.source_snapshot_id %} selected{% endif %}>{{ snapshot.name }}{% if !snapshot.size_label.is_empty() %} ({{ snapshot.size_label }}){% endif %} · {{ snapshot.created }}</option>{% endfor %}
+        </select>
+        <p class="cw-field-help" data-snapshot-selection-help{% if !form.has_selected_snapshot() %} hidden{% endif %}>Starts with a copy of this snapshot's workspace disk instead of cloning repositories.</p>
+        <p class="cw-field-error" data-snapshot-preset-conflict role="alert" hidden>This preset clones repositories and cannot be combined with a snapshot. Choose No preset or a preset without repositories.</p>
+        {% if !form.snapshot_error.is_empty() %}<p class="cw-field-error" id="environment-snapshot-error" role="alert">{{ form.snapshot_error }}</p>{% endif %}
       </div>
 
       <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom resources and repositories">
@@ -52,9 +63,10 @@
         <div class="cw-field"><div class="cw-field-label-row"><label class="cw-label" for="environment-disk">Disk</label><button class="cw-field-help-trigger" id="environment-disk-help-trigger" type="button" popovertarget="environment-disk-help" popovertargetaction="show" aria-label="About disk" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="environment-disk-help" popover="auto" role="tooltip" data-field-help-popover>Workspace disk size is measured in GiB.</p></div><select class="cw-select cw-select--small" id="environment-disk" name="disk" aria-describedby="environment-disk-help{% if !form.disk_error.is_empty() %} environment-disk-error{% endif %}"{% if !form.disk_error.is_empty() %} aria-invalid="true"{% endif %}>{% for choice in form.disk_choices() %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>{% if !form.disk_error.is_empty() %}<p class="cw-field-error" id="environment-disk-error" role="alert">{{ form.disk_error }}</p>{% endif %}</div>
         <div class="cw-field"><div class="cw-field-label-row"><label class="cw-label" for="environment-ttl">Delete after</label><button class="cw-field-help-trigger" id="environment-ttl-help-trigger" type="button" popovertarget="environment-ttl-help" popovertargetaction="show" aria-label="About automatic deletion" data-field-help-trigger>i</button><p class="cw-field-help-popover" id="environment-ttl-help" popover="auto" role="tooltip" data-field-help-popover>Schedules automatic deletion of the Sandbox and workspace files; this is not an idle timeout. Enter a duration such as 8h or 7d, or leave it empty to use the saved configuration's default lifetime; without one, the Sandbox is not scheduled for automatic deletion. Stop and activity do not cancel the deadline; setup and Start reschedule it.</p></div><input class="cw-input cw-input--small" id="environment-ttl" name="ttl" value="{{ form.ttl }}" placeholder="{{ form.ttl_placeholder() }}" inputmode="text" autocapitalize="none" spellcheck="false" aria-describedby="environment-ttl-help{% if !form.ttl_error.is_empty() %} environment-ttl-error{% endif %}"{% if !form.ttl_error.is_empty() %} aria-invalid="true"{% endif %} data-ttl-input>{% if !form.ttl_error.is_empty() %}<p class="cw-field-error" id="environment-ttl-error" role="alert">{{ form.ttl_error }}</p>{% endif %}</div>
         </div>
+        <p class="cw-field-help" data-snapshot-disk-help{% if form.selected_snapshot_min_disk_gib() == 0 %} hidden{% endif %}>Minimum {{ form.selected_snapshot_min_disk_gib() }} GiB required for the selected snapshot.</p>
       </section>
 
-      <section class="cw-sandbox-inline" aria-labelledby="create-repositories-title">
+      <section class="cw-sandbox-inline" data-create-repositories aria-labelledby="create-repositories-title"{% if form.has_selected_snapshot() %} hidden{% endif %}>
         <div class="cw-create-section-label cw-sandbox-repository-heading"><h3 id="create-repositories-title">Repositories</h3><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hidden data-sandbox-repository-open popovertarget="sandbox-repository-picker"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Add repository</span></button><button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>Add repository by URL</button></div>
         <div class="cw-sandbox-repository-picker" id="sandbox-repository-picker" data-sandbox-repository-picker>
         <section class="cw-github-browser" aria-labelledby="github-browser-title" data-github-browser data-github-state="{{ form.sources.github_connection_state() }}" data-github-account="{{ form.sources.github_connection_account() }}" data-repositories-url="/{{ organization.slug }}/_fragments/github-repositories">

@@ -36,6 +36,17 @@ impl CodewireClient {
             .map_err(ClientError::from)
     }
 
+    pub async fn rename_snapshot(
+        &self,
+        request: RenameSnapshotRequest,
+    ) -> Result<RenameSnapshotResponse, ClientError> {
+        self.snapshots
+            .rename_snapshot_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
     pub async fn delete_snapshot(
         &self,
         request: DeleteSnapshotRequest,

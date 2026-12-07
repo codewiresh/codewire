@@ -42,6 +42,9 @@ const (
 	// SnapshotServiceGetSnapshotProcedure is the fully-qualified name of the SnapshotService's
 	// GetSnapshot RPC.
 	SnapshotServiceGetSnapshotProcedure = "/codewire.v1.SnapshotService/GetSnapshot"
+	// SnapshotServiceRenameSnapshotProcedure is the fully-qualified name of the SnapshotService's
+	// RenameSnapshot RPC.
+	SnapshotServiceRenameSnapshotProcedure = "/codewire.v1.SnapshotService/RenameSnapshot"
 	// SnapshotServiceDeleteSnapshotProcedure is the fully-qualified name of the SnapshotService's
 	// DeleteSnapshot RPC.
 	SnapshotServiceDeleteSnapshotProcedure = "/codewire.v1.SnapshotService/DeleteSnapshot"
@@ -52,6 +55,7 @@ type SnapshotServiceClient interface {
 	CreateSnapshot(context.Context, *connect.Request[v1.CreateSnapshotRequest]) (*connect.Response[v1.CreateSnapshotResponse], error)
 	ListSnapshots(context.Context, *connect.Request[v1.ListSnapshotsRequest]) (*connect.Response[v1.ListSnapshotsResponse], error)
 	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
+	RenameSnapshot(context.Context, *connect.Request[v1.RenameSnapshotRequest]) (*connect.Response[v1.RenameSnapshotResponse], error)
 	DeleteSnapshot(context.Context, *connect.Request[v1.DeleteSnapshotRequest]) (*connect.Response[v1.DeleteSnapshotResponse], error)
 }
 
@@ -86,6 +90,12 @@ func NewSnapshotServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		renameSnapshot: connect.NewClient[v1.RenameSnapshotRequest, v1.RenameSnapshotResponse](
+			httpClient,
+			baseURL+SnapshotServiceRenameSnapshotProcedure,
+			connect.WithSchema(snapshotServiceMethods.ByName("RenameSnapshot")),
+			connect.WithClientOptions(opts...),
+		),
 		deleteSnapshot: connect.NewClient[v1.DeleteSnapshotRequest, v1.DeleteSnapshotResponse](
 			httpClient,
 			baseURL+SnapshotServiceDeleteSnapshotProcedure,
@@ -100,6 +110,7 @@ type snapshotServiceClient struct {
 	createSnapshot *connect.Client[v1.CreateSnapshotRequest, v1.CreateSnapshotResponse]
 	listSnapshots  *connect.Client[v1.ListSnapshotsRequest, v1.ListSnapshotsResponse]
 	getSnapshot    *connect.Client[v1.GetSnapshotRequest, v1.GetSnapshotResponse]
+	renameSnapshot *connect.Client[v1.RenameSnapshotRequest, v1.RenameSnapshotResponse]
 	deleteSnapshot *connect.Client[v1.DeleteSnapshotRequest, v1.DeleteSnapshotResponse]
 }
 
@@ -118,6 +129,11 @@ func (c *snapshotServiceClient) GetSnapshot(ctx context.Context, req *connect.Re
 	return c.getSnapshot.CallUnary(ctx, req)
 }
 
+// RenameSnapshot calls codewire.v1.SnapshotService.RenameSnapshot.
+func (c *snapshotServiceClient) RenameSnapshot(ctx context.Context, req *connect.Request[v1.RenameSnapshotRequest]) (*connect.Response[v1.RenameSnapshotResponse], error) {
+	return c.renameSnapshot.CallUnary(ctx, req)
+}
+
 // DeleteSnapshot calls codewire.v1.SnapshotService.DeleteSnapshot.
 func (c *snapshotServiceClient) DeleteSnapshot(ctx context.Context, req *connect.Request[v1.DeleteSnapshotRequest]) (*connect.Response[v1.DeleteSnapshotResponse], error) {
 	return c.deleteSnapshot.CallUnary(ctx, req)
@@ -128,6 +144,7 @@ type SnapshotServiceHandler interface {
 	CreateSnapshot(context.Context, *connect.Request[v1.CreateSnapshotRequest]) (*connect.Response[v1.CreateSnapshotResponse], error)
 	ListSnapshots(context.Context, *connect.Request[v1.ListSnapshotsRequest]) (*connect.Response[v1.ListSnapshotsResponse], error)
 	GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error)
+	RenameSnapshot(context.Context, *connect.Request[v1.RenameSnapshotRequest]) (*connect.Response[v1.RenameSnapshotResponse], error)
 	DeleteSnapshot(context.Context, *connect.Request[v1.DeleteSnapshotRequest]) (*connect.Response[v1.DeleteSnapshotResponse], error)
 }
 
@@ -158,6 +175,12 @@ func NewSnapshotServiceHandler(svc SnapshotServiceHandler, opts ...connect.Handl
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	snapshotServiceRenameSnapshotHandler := connect.NewUnaryHandler(
+		SnapshotServiceRenameSnapshotProcedure,
+		svc.RenameSnapshot,
+		connect.WithSchema(snapshotServiceMethods.ByName("RenameSnapshot")),
+		connect.WithHandlerOptions(opts...),
+	)
 	snapshotServiceDeleteSnapshotHandler := connect.NewUnaryHandler(
 		SnapshotServiceDeleteSnapshotProcedure,
 		svc.DeleteSnapshot,
@@ -172,6 +195,8 @@ func NewSnapshotServiceHandler(svc SnapshotServiceHandler, opts ...connect.Handl
 			snapshotServiceListSnapshotsHandler.ServeHTTP(w, r)
 		case SnapshotServiceGetSnapshotProcedure:
 			snapshotServiceGetSnapshotHandler.ServeHTTP(w, r)
+		case SnapshotServiceRenameSnapshotProcedure:
+			snapshotServiceRenameSnapshotHandler.ServeHTTP(w, r)
 		case SnapshotServiceDeleteSnapshotProcedure:
 			snapshotServiceDeleteSnapshotHandler.ServeHTTP(w, r)
 		default:
@@ -193,6 +218,10 @@ func (UnimplementedSnapshotServiceHandler) ListSnapshots(context.Context, *conne
 
 func (UnimplementedSnapshotServiceHandler) GetSnapshot(context.Context, *connect.Request[v1.GetSnapshotRequest]) (*connect.Response[v1.GetSnapshotResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SnapshotService.GetSnapshot is not implemented"))
+}
+
+func (UnimplementedSnapshotServiceHandler) RenameSnapshot(context.Context, *connect.Request[v1.RenameSnapshotRequest]) (*connect.Response[v1.RenameSnapshotResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.SnapshotService.RenameSnapshot is not implemented"))
 }
 
 func (UnimplementedSnapshotServiceHandler) DeleteSnapshot(context.Context, *connect.Request[v1.DeleteSnapshotRequest]) (*connect.Response[v1.DeleteSnapshotResponse], error) {

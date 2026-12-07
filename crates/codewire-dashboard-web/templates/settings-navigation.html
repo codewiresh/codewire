@@ -14,7 +14,7 @@
   <ul aria-labelledby="settings-organization-title">
     <li><a class="cw-nav-link" href="{{ view.selected_organization_url }}">Sandboxes</a></li>
     {% if view.selected_organization_automations %}<li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/automations/"{% if !settings_personal && settings_section == "automations" %} aria-current="page"{% endif %}>Automations</a></li>{% endif %}
-    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li>
+    <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/snapshots/"{% if !settings_personal && settings_section == "snapshots" %} aria-current="page"{% endif %}>Snapshots</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/presets/"{% if !settings_personal && settings_section == "presets" %} aria-current="page"{% endif %}>Presets</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/secrets/"{% if !settings_personal && settings_section == "secrets" %} aria-current="page"{% endif %}>Secrets</a></li>
     <li><a class="cw-nav-link" href="/{{ view.selected_organization_slug }}/network-policies/"{% if !settings_personal && settings_section == "network-policies" %} aria-current="page"{% endif %}>Network policies</a></li>

@@ -260,6 +260,7 @@ mod tests {
             default_install_command: String::new(),
             default_startup_script: String::new(),
             default_app_ports: Vec::new(),
+            has_repositories: false,
             uses_protected_secret_bindings: false,
             official: false,
         };
@@ -497,6 +498,7 @@ mod tests {
                         "/ListCredentials",
                         "/ListNetworkPolicies",
                         "/ListTailscaleConnections",
+                        "/ListSnapshots",
                         // Credit, read with the choices for Create's refusal.
                         "/GetBillingOverview"
                     ]

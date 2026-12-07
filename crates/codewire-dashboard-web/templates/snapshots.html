@@ -24,9 +24,84 @@
       <main class="cw-main">
         <header class="cw-console-header"><div class="cw-console-breadcrumb"><span>{{ organization.slug }}</span><span>/</span><strong>snapshots</strong></div>{% include "console-account.html" %}</header>
         <div class="cw-main-inner"><div class="cw-page cw-page--wide">
-          <header class="cw-page-header">
-            <div><h1 class="cw-page-title">Snapshots</h1><p class="cw-page-description">Snapshots are not available yet. Saved Sandbox filesystems you can reuse or restore will appear here.</p></div>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Snapshots</h1>
+              {% if !page.capturable_sandboxes.is_empty() %}
+              <button class="cw-button cw-button--accent cw-button--pill" type="button" data-dialog-open="take-snapshot" aria-haspopup="dialog" aria-controls="take-snapshot"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-plus"/></svg><span>Create snapshot</span></button>
+              {% endif %}
+            </div>
+            <p class="cw-page-description">Private workspace snapshots you captured in {{ organization.name }}. Start new Sandboxes from any ready snapshot.</p>
           </header>
+
+          {% if !page.message.is_empty() %}<p class="cw-alert cw-alert--success" role="status">{{ page.message }}</p>{% endif %}
+          {% if !page.error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ page.error }}</p>{% endif %}
+
+          {% if page.total_count > 0 || page.has_active_filters() %}
+          <form class="cw-environment-toolbar" id="snapshots-filters" method="get" action="/{{ organization.slug }}/snapshots/" hx-get="/{{ organization.slug }}/snapshots/_fragments/list" hx-target="#snapshots-list" hx-push-url="/{{ organization.slug }}/snapshots/" hx-trigger="change, submit">
+            <div class="cw-environment-filters cw-snapshots-filters">
+              <label class="cw-sr-only" for="snapshots-search">Search snapshots</label>
+              <input class="cw-input" id="snapshots-search" name="search" type="search" value="{{ page.search }}" placeholder="Search snapshots…" autocomplete="off" hx-get="/{{ organization.slug }}/snapshots/_fragments/list" hx-target="#snapshots-list" hx-include="#snapshots-filters" hx-trigger="input changed delay:250ms, search">
+              <label class="cw-sr-only" for="snapshots-state">Filter by state</label>
+              <select class="cw-select" id="snapshots-state" name="state">
+                <option value=""{% if page.state_selected("") %} selected{% endif %}>All states</option>
+                <option value="ready"{% if page.state_selected("ready") %} selected{% endif %}>Ready</option>
+                <option value="capturing"{% if page.state_selected("capturing") %} selected{% endif %}>Capturing</option>
+                <option value="failed"{% if page.state_selected("failed") %} selected{% endif %}>Failed</option>
+                <option value="deleting"{% if page.state_selected("deleting") %} selected{% endif %}>Deleting</option>
+              </select>
+              {% if !page.source_filters.is_empty() %}
+              <label class="cw-sr-only" for="snapshots-source">Filter by source Sandbox</label>
+              <select class="cw-select" id="snapshots-source" name="source">
+                <option value=""{% if page.source_selected("") %} selected{% endif %}>All Sandboxes</option>
+                {% for source in page.source_filters %}
+                <option value="{{ source.value }}"{% if page.source_selected(source.value) %} selected{% endif %}>{{ source.label }}</option>
+                {% endfor %}
+              </select>
+              {% endif %}
+            </div>
+            <div class="cw-snapshots-toolbar-actions">
+              <span class="cw-snapshots-count">{{ page.total_count }} {% if page.total_count == 1 %}snapshot{% else %}snapshots{% endif %}</span>
+              <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="{{ page.list_fragment_url }}" hx-target="#snapshots-list" hx-include="#snapshots-filters"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-refresh"/></svg><span>Refresh</span></button>
+            </div>
+          </form>
+          {% endif %}
+
+          <div id="snapshots-list" data-snapshots-list hx-get="{{ page.list_fragment_url }}" hx-trigger="codewire:snapshots-refresh, codewire:live:sandbox from:body, codewire:live:resync from:body" hx-include="#snapshots-filters" hx-swap="innerHTML">
+            {% include "snapshots-list.html" %}
+          </div>
+
+          {% if !page.capturable_sandboxes.is_empty() %}
+          <dialog class="cw-dialog" data-dialog id="take-snapshot" aria-labelledby="take-snapshot-title">
+            <header class="cw-dialog-header"><h2 id="take-snapshot-title">Create snapshot</h2></header>
+            <div class="cw-dialog-body">
+              <form class="cw-form" id="take-snapshot-form" method="post" action="/{{ organization.slug }}/snapshots/_actions/create" data-dirty-guard data-take-snapshot-form>
+                <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                <input type="hidden" name="search" value="{{ page.search }}">
+                <input type="hidden" name="state" value="{{ page.state }}">
+                <input type="hidden" name="source" value="{{ page.source }}">
+                <div class="cw-field">
+                  <label class="cw-label" for="take-snapshot-source">Sandbox</label>
+                  <select class="cw-select" id="take-snapshot-source" name="environment_id" required data-snapshot-source-select>
+                    {% for sandbox in page.capturable_sandboxes %}
+                    <option value="{{ sandbox.id }}" data-suggested-name="{{ sandbox.suggested_snapshot_name }}" data-live-capture="{{ sandbox.is_live }}">{{ sandbox.name }} ({{ sandbox.state_label }})</option>
+                    {% endfor %}
+                  </select>
+                  <p class="cw-field-help" data-snapshot-capture-help>{% if page.capturable_sandboxes[0].is_live %}Captures a private snapshot of this running Sandbox's workspace disk without stopping processes. Delivered sign-ins are cleared.{% else %}Saves this stopped Sandbox's workspace disk as a private snapshot. Delivered sign-ins are cleared.{% endif %}</p>
+                </div>
+                <div class="cw-field">
+                  <label class="cw-label" for="take-snapshot-name">Snapshot name</label>
+                  <input class="cw-input" id="take-snapshot-name" name="name" value="{{ page.capturable_sandboxes[0].suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
+                  <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
+                </div>
+              </form>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+              <button class="cw-button" type="submit" form="take-snapshot-form">Create snapshot</button>
+            </footer>
+          </dialog>
+          {% endif %}
         </div></div>
       </main>
     </div>

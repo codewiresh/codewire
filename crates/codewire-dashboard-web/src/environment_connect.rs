@@ -33,6 +33,7 @@ const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct EnvironmentCreateOptions {
     pub(crate) presets: Vec<EnvironmentPresetOption>,
+    pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) preview_base_domain: String,
@@ -344,22 +345,32 @@ pub(crate) async fn create_options(
     // Presets, sources and credit are independent reads; waiting on each in
     // turn only adds round trips before the choices appear. Credit has its
     // own short budget and never fails the choices.
-    let (setup, sources, credit, network_policies, tailscale_connections) = tokio::join!(
+    let tailscale_cookie = cookie.clone();
+    let snapshot_cookie = cookie;
+    let (setup, sources, credit, network_policies, tailscale_connections, snapshots) = tokio::join!(
         setup_client.get_environment_create_options(GetEnvironmentCreateOptionsRequest {
             org_id: org_id.to_owned(),
             ..Default::default()
         }),
-        crate::environment_sources::options(state, cookie.clone(), org_id),
-        crate::billing_connect::credit_facts(state, cookie.clone(), org_id),
-        crate::network_policies_connect::list(state, cookie.clone(), org_id),
-        async {
+        crate::environment_sources::options(state, tailscale_cookie.clone(), org_id),
+        crate::billing_connect::credit_facts(state, tailscale_cookie.clone(), org_id),
+        crate::network_policies_connect::list(state, tailscale_cookie.clone(), org_id),
+        async move {
             if tailscale_enabled {
-                crate::tailscale_connect::list(state, cookie, org_id)
+                crate::tailscale_connect::list(state, tailscale_cookie, org_id)
                     .await
                     .ok()
             } else {
                 None
             }
+        },
+        async move {
+            crate::snapshot_connect::list_snapshots(state, snapshot_cookie, org_id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|snapshot| snapshot.is_ready)
+                .collect::<Vec<_>>()
         },
     );
     let setup = setup?.into_owned();
@@ -380,6 +391,7 @@ pub(crate) async fn create_options(
                         "preset has an invalid canonical project spec: {error}"
                     ))
                 })?;
+            let has_repositories = !project_spec.repositories.is_empty();
             let uses_protected_secret_bindings =
                 project_spec_uses_protected_secret_bindings(&project_spec);
             Ok(EnvironmentPresetOption {
@@ -405,6 +417,7 @@ pub(crate) async fn create_options(
                         ..Default::default()
                     })
                     .collect(),
+                has_repositories,
                 uses_protected_secret_bindings,
                 official: preset.official,
             })
@@ -416,6 +429,7 @@ pub(crate) async fn create_options(
         .is_some_and(|facts| facts.cloud_activation_pending);
     Ok(EnvironmentCreateOptions {
         presets,
+        snapshots,
         network_policies: network_policies.ok(),
         tailscale_connections,
         preview_base_domain: validated_preview_domain(&setup.preview_base_domain),

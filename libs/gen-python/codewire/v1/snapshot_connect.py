@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .snapshot_pb2 import CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse, GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse
+from .snapshot_pb2 import CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse, GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse, RenameSnapshotRequest, RenameSnapshotResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -42,6 +42,9 @@ class SnapshotService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_snapshot(self, request: GetSnapshotRequest, ctx: RequestContext[GetSnapshotRequest, GetSnapshotResponse]) -> GetSnapshotResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def rename_snapshot(self, request: RenameSnapshotRequest, ctx: RequestContext[RenameSnapshotRequest, RenameSnapshotResponse]) -> RenameSnapshotResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def delete_snapshot(self, request: DeleteSnapshotRequest, ctx: RequestContext[DeleteSnapshotRequest, DeleteSnapshotResponse]) -> DeleteSnapshotResponse:
@@ -90,6 +93,16 @@ class SnapshotServiceASGIApplication(ConnectASGIApplication[SnapshotService]):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.get_snapshot,
+                ),
+                "/codewire.v1.SnapshotService/RenameSnapshot": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RenameSnapshot",
+                        service_name="codewire.v1.SnapshotService",
+                        input=RenameSnapshotRequest,
+                        output=RenameSnapshotResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.rename_snapshot,
                 ),
                 "/codewire.v1.SnapshotService/DeleteSnapshot": Endpoint.unary(
                     method=MethodInfo(
@@ -203,6 +216,26 @@ class SnapshotServiceClient(ConnectClient):
             use_get=use_get,
         )
 
+    async def rename_snapshot(
+        self,
+        request: RenameSnapshotRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameSnapshotResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameSnapshot",
+                service_name="codewire.v1.SnapshotService",
+                input=RenameSnapshotRequest,
+                output=RenameSnapshotResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
     async def delete_snapshot(
         self,
         request: DeleteSnapshotRequest,
@@ -231,6 +264,9 @@ class SnapshotServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def get_snapshot(self, request: GetSnapshotRequest, ctx: RequestContext[GetSnapshotRequest, GetSnapshotResponse]) -> GetSnapshotResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def rename_snapshot(self, request: RenameSnapshotRequest, ctx: RequestContext[RenameSnapshotRequest, RenameSnapshotResponse]) -> RenameSnapshotResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def delete_snapshot(self, request: DeleteSnapshotRequest, ctx: RequestContext[DeleteSnapshotRequest, DeleteSnapshotResponse]) -> DeleteSnapshotResponse:
@@ -277,6 +313,16 @@ class SnapshotServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.get_snapshot,
+                ),
+                "/codewire.v1.SnapshotService/RenameSnapshot": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RenameSnapshot",
+                        service_name="codewire.v1.SnapshotService",
+                        input=RenameSnapshotRequest,
+                        output=RenameSnapshotResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.rename_snapshot,
                 ),
                 "/codewire.v1.SnapshotService/DeleteSnapshot": EndpointSync.unary(
                     method=MethodInfo(
@@ -386,6 +432,25 @@ class SnapshotServiceClientSync(ConnectClientSync):
             headers=headers,
             timeout_ms=timeout_ms,
             use_get=use_get,
+        )
+    def rename_snapshot(
+        self,
+        request: RenameSnapshotRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RenameSnapshotResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RenameSnapshot",
+                service_name="codewire.v1.SnapshotService",
+                input=RenameSnapshotRequest,
+                output=RenameSnapshotResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
         )
     def delete_snapshot(
         self,

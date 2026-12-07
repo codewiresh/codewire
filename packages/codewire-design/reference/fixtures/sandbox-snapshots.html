@@ -1,41 +1,30 @@
-<form class="cw-form" method="post" action="/fixture-org/_actions/sandboxes/fork" data-dirty-guard>
-  <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
-  <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
-  <input type="hidden" name="return_to" value="detail">
-  <input type="hidden" name="list_search" value="quiet-mesa">
-  <input type="hidden" name="list_state" value="running">
-  <div class="cw-field">
-    <label class="cw-label" for="sandbox-fork-content-snapshot">Snapshot to fork from</label>
-    <select class="cw-select" id="sandbox-fork-content-snapshot" name="snapshot_id" required>
-      <option value="cccccccc-cccc-cccc-cccc-cccccccccccc">before-upgrade (10 GiB) · 5 min ago</option>
-    </select>
-  </div>
-  <div class="cw-field">
-    <label class="cw-label" for="sandbox-fork-content-name">New Sandbox name (optional)</label>
-    <input class="cw-input" id="sandbox-fork-content-name" name="name" maxlength="128" placeholder="Fixture Sandbox-fork" autocomplete="off">
-    <p class="cw-field-help">Starts a new standard Sandbox with a copy of the selected snapshot's workspace disk.</p>
-  </div>
-  <div><button class="cw-button" type="submit">Create fork</button></div>
-</form>
 <section aria-label="Snapshots of Fixture Sandbox">
   <div class="cw-section-header">
     <h3 class="cw-section-title">Snapshots of Fixture Sandbox</h3>
-    <button class="cw-button cw-button--outline cw-button--small" type="button" hx-get="sandbox-snapshots.html" hx-target="#sandbox-fork-content">Refresh</button>
+    <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="sandbox-snapshots.html" hx-target="#sandbox-fork-content">Refresh</button>
   </div>
   <ul class="cw-snapshot-list">
-    <li class="cw-snapshot-row">
-      <div><strong>before-upgrade</strong><small>10 GiB · 5 min ago</small></div>
+    <li class="cw-snapshot-row cw-snapshot-dialog-row">
+      <div class="cw-snapshot-row-copy"><strong>before-upgrade</strong><small>10 GiB · 5 min ago</small></div>
       <span class="cw-status cw-status--quiet" data-tone="success">ready</span>
-      <form method="post" action="/fixture-org/_actions/sandboxes/snapshot/delete" hx-post="/fixture-org/_actions/sandboxes/snapshot/delete" hx-target="#sandbox-fork-content">
-        <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
-        <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
-        <input type="hidden" name="snapshot_id" value="cccccccc-cccc-cccc-cccc-cccccccccccc">
-        <input type="hidden" name="dialog" value="true">
-        <input type="hidden" name="return_to" value="detail">
-        <input type="hidden" name="list_search" value="quiet-mesa">
-        <input type="hidden" name="list_state" value="running">
-        <button class="cw-button cw-button--outline cw-button--small cw-danger-button" type="submit" aria-label="Delete snapshot before-upgrade">Delete</button>
-      </form>
+      <div class="cw-snapshot-dialog-actions">
+        <a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="create-sandbox-snapshot.html"><span>Create Sandbox</span><span class="cw-sr-only"> from before-upgrade</span></a>
+        <button class="cw-button cw-button--ghost cw-button--pill cw-button--small" type="button" data-dialog-open="sandbox-fork-content-rename-cccccccc-cccc-cccc-cccc-cccccccccccc" aria-haspopup="dialog" aria-controls="sandbox-fork-content-rename-cccccccc-cccc-cccc-cccc-cccccccccccc"><span>Rename</span><span class="cw-sr-only"> snapshot before-upgrade</span></button>
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small cw-danger-button" type="button" data-dialog-open="sandbox-fork-content-delete-cccccccc-cccc-cccc-cccc-cccccccccccc" aria-haspopup="dialog" aria-controls="sandbox-fork-content-delete-cccccccc-cccc-cccc-cccc-cccccccccccc"><span>Delete</span><span class="cw-sr-only"> snapshot before-upgrade</span></button>
+      </div>
     </li>
   </ul>
 </section>
+<form class="cw-form cw-snapshot-inline-create" method="post" action="/fixture-org/_actions/sandboxes/snapshot" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+  <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+  <div class="cw-field-row cw-snapshot-quick-row">
+    <div class="cw-field">
+      <label class="cw-label" for="sandbox-fork-content-create-name">Create snapshot</label>
+      <input class="cw-input" id="sandbox-fork-content-create-name" name="name" value="fixture-sandbox-snapshot" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+    </div>
+    <button class="cw-button cw-button--outline cw-button--pill" type="submit">Create snapshot</button>
+  </div>
+  <p class="cw-field-help">Captures the workspace disk without stopping running processes. Delivered sign-ins are cleared.</p>
+</form>
+<p class="cw-field-help cw-snapshot-dialog-footer-link"><a class="cw-link-button" href="snapshots.html">View all snapshots in Fixture Org</a></p>

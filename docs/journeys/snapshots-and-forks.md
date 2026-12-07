@@ -42,7 +42,7 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | `ckpt-local` | `cw checkpoint create`, `ls`, `inspect` and `rm` of a running local VM (Linux or a Mac) | does not apply; observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on a Mac with `v0.4.28`, 2026-11-22 | does not apply |
 | `ckpt-restore` | `cw checkpoint restore`: a local VM back at a checkpoint's instant, in place | does not apply; a running source observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
 | `ckpt-fork` | `cw create --local --checkpoint`: a running copy beside the source | does not apply; observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
-| `snap-dashboard` | the organization's Snapshots page | hidden for launch (#4582) | hidden for launch (#4582) |
+| `snap-dashboard` | the organization's Snapshots page, Rename, live snapshot unlock, and Create Sandbox from snapshot | not yet observed | not yet observed |
 | `sandbox-menu-sleep-and-fork` | Sandbox `...` overflow menu: Suspend, Resume, Hibernate, Snapshot and Fork (#6818) | not yet observed | not yet observed |
 
 ## Before any of these
@@ -756,24 +756,18 @@ Issues: #7116, #7242.
     after `cw checkpoint rm before-refactor`, each read the marker `before`
     and returned 0. Evidence: #6355.
 
-## `snap-dashboard`: the Snapshots page
+## `snap-dashboard`: the Snapshots page and Create Sandbox from snapshot
 
-- **Entry points:** none for launch. The owner decided on 2026-11-13: "The
-  snapshots aren't done yet we don't need to show them." The dashboard hides
-  the Snapshots link and its placeholder page, and snapshots stay in `cw`
-  (#4582, recorded on #3013). A page that lists, forks and deletes snapshots
-  moves after launch (#4582).
-- **States to exercise:** the organization's settings navigation has no
-  Snapshots link, and `/{slug}/snapshots/` answers 404.
-- **Driving it:** open the organization's settings while signed in, and
-  request `/{slug}/snapshots/`.
-- **Proof:** no Snapshots link, and a 404. Until the hide lands, the link
-  shows "Soon" and the page says "Snapshots are not available yet."
-- **Gotchas:** a user who took a snapshot with `cw` sees none in the
-  dashboard. Use `cw --cloud snapshot ls`.
-- **Observed:** not yet observed. `apps/dashboard/e2e/ssr-dashboard.routes.ssr.ts`
-  covers the page on Kind today; the hide changes that spec to expect the
-  404.
+- **Entry points:** **Snapshots** in the main console sidebar (`/{slug}/snapshots/`), **Snapshots** in organization settings navigation, `Cmd+K` quick search, the per-Sandbox `•••` menu (**Create snapshot** and **Snapshots**), and the **Snapshot** selector inside the **Create Sandbox** drawer (`/{slug}/new/?snapshot={id}`).
+- **States to exercise:**
+  - empty snapshots state: shows empty card with **Create snapshot** (when an eligible Sandbox exists) or **View Sandboxes** plus `cw --cloud snapshot create <sandbox>` hint;
+  - creating a live snapshot of a running `standard` Sandbox (and a stopped non-confidential Sandbox) from either the Snapshots page `+ Create snapshot` dialog or a Sandbox's `••• → Create snapshot` / `Snapshots` dialog;
+  - populated `/{slug}/snapshots/` table: search by name/source, filter by state (`ready`, `capturing`, `failed`, `deleting`) and source Sandbox (including `Deleted Sandboxes`), inline failure reason on failed snapshots, `Used <age>` on reused snapshots;
+  - renaming a snapshot via `RenameSnapshot` from the Snapshots page `••• → Rename` dialog or per-Sandbox **Snapshots** dialog (valid rename, duplicate-name refusal, invalid-name refusal);
+  - deleting a snapshot via the confirmation dialog (verifying existing forks remain unaffected, and `capturing` snapshots hide Delete);
+  - launching a new Sandbox from a snapshot: clicking **Create Sandbox** on a ready snapshot opens `/{slug}/new/?snapshot={id}` with the snapshot pre-selected, Repositories hidden/disabled, Disk constrained to `>= snapshot size`, Confidential disabled, `Save as preset` hidden, and Preset kept orthogonal (warning if a Preset with repositories is combined with a snapshot); submitting creates a new Sandbox from the snapshot with the chosen CPU/memory/disk/TTL/credentials/secrets/privacy/network/ports.
+- **Proof:** each action completes with matching status banners, updated snapshot rows, and a newly created Sandbox booted from the selected snapshot's workspace disk.
+- **Observed:** not yet observed on Dev or Production.
 
 ## `sandbox-menu-sleep-and-fork`: Sandbox `...` menu Suspend, Resume, Hibernate, Snapshot and Fork
 

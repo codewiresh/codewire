@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(lifecycle["lifecycle"]["suspendEligible"], false);
         assert_eq!(lifecycle["lifecycle"]["resumeEligible"], true);
         assert_eq!(lifecycle["lifecycle"]["hibernateEligible"], true);
-        assert_eq!(lifecycle["lifecycle"]["snapshotEligible"], false);
+        assert_eq!(lifecycle["lifecycle"]["snapshotEligible"], true);
         assert_eq!(lifecycle["lifecycle"]["forkEligible"], true);
         assert_eq!(lifecycle["notice"]["kind"], "none");
         assert_eq!(lifecycle["notice"]["action"], "");

@@ -428,6 +428,7 @@ class SidebarFixtureSpec:
     new_organization_url: str = "#new-organization"
     selected_organization_url: str = "sandboxes.html"
     create_sandbox_href: str = "create-sandbox.html"
+    snapshots_href: str = "snapshots.html"
     hosts_href: str = "hosts.html"
     automations_href: str = "#automations"
     get_started_href: str = "#docs-getting-started"
@@ -728,6 +729,15 @@ FIXTURE_SIDEBAR_SPECS: dict[str, SidebarFixtureSpec] = {
         sandboxes=_sidebar_sessions_sandboxes(),
         user_name="noel",
     ),
+    "snapshots-empty.html": _example_org_inventory(
+        view_all="sandboxes.html",
+        slug="example-org",
+        sandboxes=[],
+    ),
+    "snapshots.html": _example_org_inventory(
+        view_all="sandboxes.html",
+        slug="example-org",
+    ),
     "terminal-tabs.html": _example_org_inventory(slug="personal", is_admin=True),
 }
 
@@ -783,6 +793,10 @@ def _adapt_rendered_sidebar_for_fixture(rendered: str, spec: SidebarFixtureSpec)
 
     if spec.selected_organization_slug:
         slug_esc = html_escape(spec.selected_organization_slug, quote=True)
+        out = out.replace(
+            f'href="/{slug_esc}/snapshots/"',
+            f'href="{html_escape(spec.snapshots_href, quote=True)}"',
+        )
         out = out.replace(
             f'href="/{slug_esc}/hosts/"',
             f'href="{html_escape(spec.hosts_href, quote=True)}"',

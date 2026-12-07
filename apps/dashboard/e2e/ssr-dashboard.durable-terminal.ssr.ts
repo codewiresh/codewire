@@ -435,7 +435,7 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   // The Sandbox's Audit log is a page of its own (#6189).
   await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
-  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Suspend", "Hibernate", "Fork", "Resize", "Delete"]);
+  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Suspend", "Hibernate", "Snapshots", "Resize", "Delete"]);
 });
 
 test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork according to Sandbox state", { tag: "@mobile" }, async ({ page }) => {
@@ -453,7 +453,7 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await assertFitsViewport(menu.locator(":scope > .cw-menu-panel"));
   await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Resume", exact: true })).toBeHidden();
-  await expect(menu.getByRole("button", { name: "Snapshot", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toBeHidden();
   await menu.getByRole("button", { name: "Hibernate", exact: true }).click();
   const hibernateDialog = page.getByRole("dialog", { name: "Hibernate Fixture Sandbox?", exact: true });
   await expect(hibernateDialog).toBeVisible();
@@ -462,14 +462,14 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await hibernateDialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(hibernateDialog).toBeHidden();
 
-  // Fork dialog loads snapshots via HTMX and displays ready snapshot + fork form.
+  // Snapshots dialog loads snapshots via HTMX and displays ready snapshot + Create Sandbox link.
   menu = await openMenu(page, "More actions");
-  await menu.getByRole("button", { name: "Fork", exact: true }).click();
-  const forkDialog = page.getByRole("dialog", { name: "Fork Fixture Sandbox", exact: true });
+  await menu.getByRole("button", { name: "Snapshots", exact: true }).click();
+  const forkDialog = page.getByRole("dialog", { name: "Snapshots of Fixture Sandbox", exact: true });
   await expect(forkDialog).toBeVisible();
   await assertFitsViewport(forkDialog);
-  await expect(forkDialog.getByLabel("Snapshot to fork from", { exact: true })).toContainText("before-upgrade");
-  await expect(forkDialog.getByRole("button", { name: "Create fork", exact: true })).toBeVisible();
+  await expect(forkDialog).toContainText("before-upgrade");
+  await expect(forkDialog.getByRole("link", { name: "Create Sandbox from before-upgrade", exact: true })).toBeVisible();
   await forkDialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(forkDialog).toBeHidden();
 
@@ -518,11 +518,11 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await expect(page.locator("[data-sleep-wake]")).toBeVisible();
   await expect(page.locator("[data-suspend-meta]")).toContainText("Processes and files saved");
   menu = await openMenu(page, "More actions");
-  await expect(menu.getByRole("button", { name: "Snapshot", exact: true })).toBeVisible();
-  await expect(menu.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Snapshots", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeHidden();
   await expect(menu.getByRole("button", { name: "Hibernate", exact: true })).toBeHidden();
-  await menu.getByRole("button", { name: "Snapshot", exact: true }).click();
+  await menu.getByRole("button", { name: "Create snapshot", exact: true }).click();
   const snapshotDialog = page.getByRole("dialog", { name: "Snapshot Fixture Sandbox", exact: true });
   await expect(snapshotDialog).toBeVisible();
   await expect(snapshotDialog.getByLabel("Snapshot name", { exact: true })).toHaveValue("fixture-sandbox-snapshot");

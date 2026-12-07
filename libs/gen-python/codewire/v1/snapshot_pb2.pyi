@@ -107,6 +107,22 @@ class GetSnapshotResponse(_message.Message):
     snapshot: Snapshot
     def __init__(self, snapshot: _Optional[_Union[Snapshot, _Mapping]] = ...) -> None: ...
 
+class RenameSnapshotRequest(_message.Message):
+    __slots__ = ("org_id", "snapshot_id", "name")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    snapshot_id: str
+    name: str
+    def __init__(self, org_id: _Optional[str] = ..., snapshot_id: _Optional[str] = ..., name: _Optional[str] = ...) -> None: ...
+
+class RenameSnapshotResponse(_message.Message):
+    __slots__ = ("snapshot",)
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    snapshot: Snapshot
+    def __init__(self, snapshot: _Optional[_Union[Snapshot, _Mapping]] = ...) -> None: ...
+
 class DeleteSnapshotRequest(_message.Message):
     __slots__ = ("org_id", "snapshot_id")
     ORG_ID_FIELD_NUMBER: _ClassVar[int]

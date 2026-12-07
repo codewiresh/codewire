@@ -16,10 +16,10 @@ use codewire_proto::codewire::v1::{
     Environment, EnvironmentSourceSelection, EnvironmentState, GetEnvironmentResponse,
     HibernateEnvironmentRequest, HibernateEnvironmentResponse, IsolationTier,
     ListEnvironmentsRequest, ListEnvironmentsResponse, ListOrganizationsResponse,
-    ListSnapshotsResponse, Organization, OrganizationMembership, ResumeEnvironmentRequest,
-    ResumeEnvironmentResponse, Snapshot, SnapshotState, StartEnvironmentRequest,
-    StartEnvironmentResponse, StopEnvironmentRequest, StopEnvironmentResponse,
-    SuspendEnvironmentRequest, SuspendEnvironmentResponse,
+    ListSnapshotsResponse, Organization, OrganizationMembership, RenameSnapshotRequest,
+    RenameSnapshotResponse, ResumeEnvironmentRequest, ResumeEnvironmentResponse, Snapshot,
+    SnapshotState, StartEnvironmentRequest, StartEnvironmentResponse, StopEnvironmentRequest,
+    StopEnvironmentResponse, SuspendEnvironmentRequest, SuspendEnvironmentResponse,
 };
 
 use super::*;
@@ -250,6 +250,24 @@ async fn mock_upstream(mode: &'static str) -> (TestServer, RecordedCalls) {
                     ..Default::default()
                 }
                 .encode_to_vec()
+            } else if path.ends_with("/RenameSnapshot") {
+                let req = RenameSnapshotRequest::decode(&mut body.as_ref()).unwrap();
+                assert_eq!(req.org_id, ORG);
+                assert_eq!(req.snapshot_id, SNAPSHOT);
+                RenameSnapshotResponse {
+                    snapshot: Some(Snapshot {
+                        id: SNAPSHOT.into(),
+                        org_id: ORG.into(),
+                        name: req.name,
+                        source_environment_id: SANDBOX.into(),
+                        state: SnapshotState::Ready.into(),
+                        size_bytes: Some(20 * (1 << 30)),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }
+                .encode_to_vec()
             } else if path.ends_with("/DeleteSnapshot") {
                 let req = DeleteSnapshotRequest::decode(&mut body.as_ref()).unwrap();
                 assert_eq!(req.org_id, ORG);
@@ -319,11 +337,17 @@ fn snapshot_row_fixture(id: &str, env_id: &str, is_ready: bool) -> SnapshotRow {
         source_environment_id: env_id.into(),
         state: if is_ready { "ready" } else { "capturing" },
         state_tone: if is_ready { "success" } else { "warning" },
+        size_gib: 10,
         size_label: "10 GiB".into(),
         created: "just now".into(),
+        created_iso: String::new(),
+        last_used: String::new(),
+        has_been_used: false,
         failure_reason: "",
         is_ready,
         is_capturing: !is_ready,
+        is_deleting: false,
+        can_rename: true,
         can_delete: is_ready,
     }
 }
@@ -519,9 +543,47 @@ async fn overflow_menu_routes_enforce_csrf_and_dispatch_all_hosted_rpcs() {
         .unwrap();
     assert_eq!(frag.status(), StatusCode::OK);
     let html = frag.text().await.unwrap();
-    assert!(html.contains("before-upgrade (20 GiB)"));
-    assert!(html.contains("Create fork"));
-    assert!(html.contains("Delete snapshot before-upgrade"));
+    assert!(html.contains("before-upgrade"));
+    assert!(html.contains("20 GiB"));
+    assert!(html.contains(&format!("/synthetic/new/?snapshot={SNAPSHOT}")));
+    assert!(html.contains("Rename"));
+    assert!(html.contains("Delete"));
+
+    // 5b. HTMX snapshot rename calls RenameSnapshot and re-renders the dialog fragment.
+    let renamed = client
+        .post(format!(
+            "{}/synthetic/_actions/sandboxes/snapshot/rename",
+            dashboard.origin
+        ))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::COOKIE, &cookie)
+        .header("hx-request", "true")
+        .form(&[
+            ("_csrf", csrf.as_str()),
+            ("environment_id", SANDBOX),
+            ("snapshot_id", SNAPSHOT),
+            ("name", "after-upgrade"),
+            ("dialog", "true"),
+            ("return_to", "detail"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), StatusCode::OK);
+    assert!(renamed.text().await.unwrap().contains("Snapshot renamed."));
+
+    // 5c. Org-wide Snapshots page lists snapshots with Create Sandbox, Rename, and Delete.
+    let snapshots_page = client
+        .get(format!("{}/synthetic/snapshots/", dashboard.origin))
+        .header(header::COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(snapshots_page.status(), StatusCode::OK);
+    let page_html = snapshots_page.text().await.unwrap();
+    assert!(page_html.contains("before-upgrade"));
+    assert!(page_html.contains(&format!("/synthetic/new/?snapshot={SNAPSHOT}")));
+    assert!(page_html.contains("Create snapshot"));
 
     // 6. Fork dispatches CreateEnvironment with source_snapshot_id and lands on the new Sandbox.
     let fork = client
@@ -582,6 +644,7 @@ async fn overflow_menu_routes_enforce_csrf_and_dispatch_all_hosted_rpcs() {
         "/HibernateEnvironment",
         "/CreateSnapshot",
         "/ListSnapshots",
+        "/RenameSnapshot",
         "/CreateEnvironment",
         "/DeleteSnapshot",
     ] {
@@ -618,7 +681,8 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
         assert!(list_html.contains(">Resume</button>"));
         assert!(!list_html.contains(">Suspend</button>"));
         assert!(list_html.contains(">Hibernate</button>"));
-        assert!(list_html.contains(">Fork</button>"));
+        assert!(list_html.contains(">Create snapshot</button>"));
+        assert!(list_html.contains(">Snapshots</button>"));
 
         let detail_html = client
             .get(format!("{}/synthetic/{SANDBOX}/", dashboard.origin))
@@ -657,8 +721,8 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
         assert!(list_html.contains("hibernated</span>"));
         assert!(list_html.contains("Restores on Start"));
         assert!(list_html.contains(">Start</button>"));
-        assert!(list_html.contains(">Snapshot</button>"));
-        assert!(list_html.contains(">Fork</button>"));
+        assert!(list_html.contains(">Create snapshot</button>"));
+        assert!(list_html.contains(">Snapshots</button>"));
         assert!(!list_html.contains(">Suspend</button>"));
         assert!(!list_html.contains(">Hibernate</button>"));
 
@@ -700,8 +764,8 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
             ">Suspend</button>",
             ">Resume</button>",
             ">Hibernate</button>",
-            ">Snapshot</button>",
-            ">Fork</button>",
+            ">Create snapshot</button>",
+            ">Snapshots</button>",
         ] {
             assert!(!list_html.contains(forbidden), "unexpected {forbidden}");
         }

@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
     CreateEnvironmentRequest, CreateSnapshotRequest, DeleteSnapshotRequest, IsolationTier,
-    ListSnapshotsRequest, Snapshot, SnapshotServiceClient, SnapshotState,
+    ListSnapshotsRequest, RenameSnapshotRequest, Snapshot, SnapshotServiceClient, SnapshotState,
 };
 use connectrpc::{ConnectError, client::ClientConfig};
 
@@ -24,11 +24,17 @@ pub(crate) struct SnapshotRow {
     pub(crate) source_environment_id: String,
     pub(crate) state: &'static str,
     pub(crate) state_tone: &'static str,
+    pub(crate) size_gib: u64,
     pub(crate) size_label: String,
     pub(crate) created: String,
+    pub(crate) created_iso: String,
+    pub(crate) last_used: String,
+    pub(crate) has_been_used: bool,
     pub(crate) failure_reason: &'static str,
     pub(crate) is_ready: bool,
     pub(crate) is_capturing: bool,
+    pub(crate) is_deleting: bool,
+    pub(crate) can_rename: bool,
     pub(crate) can_delete: bool,
 }
 
@@ -106,6 +112,29 @@ pub(crate) async fn create_snapshot(
     Ok(snapshot_row(snapshot))
 }
 
+pub(crate) async fn rename_snapshot(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    snapshot_id: String,
+    name: String,
+) -> Result<SnapshotRow, ConnectError> {
+    let response = snapshot_client(state, cookie)
+        .rename_snapshot(RenameSnapshotRequest {
+            org_id,
+            snapshot_id,
+            name,
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let snapshot = response
+        .snapshot
+        .into_option()
+        .ok_or_else(|| ConnectError::internal("snapshot rename omitted its snapshot"))?;
+    Ok(snapshot_row(snapshot))
+}
+
 pub(crate) async fn delete_snapshot(
     state: &AppState,
     cookie: HeaderValue,
@@ -148,13 +177,18 @@ pub(crate) async fn fork_from_snapshot(
 }
 
 pub(crate) fn snapshot_row(snapshot: Snapshot) -> SnapshotRow {
-    let (state, state_tone, is_ready, is_capturing, can_delete) = match snapshot.state.as_known() {
-        Some(SnapshotState::Ready) => ("ready", "success", true, false, true),
-        Some(SnapshotState::Capturing) => ("capturing", "warning", false, true, false),
-        Some(SnapshotState::Failed) => ("failed", "danger", false, false, true),
-        Some(SnapshotState::Deleting) => ("deleting", "warning", false, false, false),
-        _ => ("unknown", "neutral", false, false, false),
-    };
+    let (state, state_tone, is_ready, is_capturing, is_deleting, can_rename, can_delete) =
+        match snapshot.state.as_known() {
+            Some(SnapshotState::Ready) => ("ready", "success", true, false, false, true, true),
+            Some(SnapshotState::Capturing) => {
+                ("capturing", "warning", false, true, false, true, false)
+            }
+            Some(SnapshotState::Failed) => ("failed", "danger", false, false, false, true, true),
+            Some(SnapshotState::Deleting) => {
+                ("deleting", "warning", false, false, true, false, false)
+            }
+            _ => ("unknown", "neutral", false, false, false, false, false),
+        };
     let failure_reason = match snapshot.failure_code.as_deref() {
         Some("environment_not_stopped") => "Sandbox was not stopped during capture.",
         Some("clearing_failed") => "Delivered sign-ins could not be cleared.",
@@ -162,25 +196,57 @@ pub(crate) fn snapshot_row(snapshot: Snapshot) -> SnapshotRow {
         Some(_) => "Snapshot capture failed.",
         None => "",
     };
+    let size_gib = snapshot
+        .size_bytes
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .filter(|bytes| *bytes > 0)
+        .map(|bytes| bytes.div_ceil(1 << 30))
+        .unwrap_or(0);
+    let created_seconds = snapshot
+        .created_at
+        .as_option()
+        .map(|timestamp| timestamp.seconds);
+    let last_used_seconds = snapshot
+        .last_used_at
+        .as_option()
+        .map(|timestamp| timestamp.seconds);
+    let created = created_seconds
+        .map(past_time)
+        .unwrap_or_else(|| "—".to_owned());
+    let created_iso = created_seconds
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|dt| dt.to_rfc3339())
+        .unwrap_or_default();
+    let has_been_used = matches!(
+        (created_seconds, last_used_seconds),
+        (Some(created_s), Some(used_s)) if used_s > created_s + 5
+    );
+    let last_used = if has_been_used {
+        last_used_seconds.map(past_time).unwrap_or_default()
+    } else {
+        String::new()
+    };
     SnapshotRow {
         id: snapshot.id,
         name: snapshot.name,
         source_environment_id: snapshot.source_environment_id,
         state,
         state_tone,
+        size_gib,
         size_label: snapshot
             .size_bytes
             .filter(|bytes| *bytes > 0)
             .map(format_size_bytes)
             .unwrap_or_default(),
-        created: snapshot
-            .created_at
-            .into_option()
-            .map(|timestamp| past_time(timestamp.seconds))
-            .unwrap_or_else(|| "—".to_owned()),
+        created,
+        created_iso,
+        last_used,
+        has_been_used,
         failure_reason,
         is_ready,
         is_capturing,
+        is_deleting,
+        can_rename,
         can_delete,
     }
 }

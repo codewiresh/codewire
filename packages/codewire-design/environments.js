@@ -382,6 +382,7 @@
       // the alert fills its slot and billing replaces Create in the footer.
       const regions = ["[data-create-credit]", "[data-create-image-options]", "[data-create-preview-hint]", "[data-create-optional-options]", "[data-github-browser]", "[data-create-footer]"];
       if (form.querySelector("[data-create-preset]")) regions.push("[data-create-preset]");
+      if (form.querySelector("[data-create-snapshot]")) regions.push("[data-create-snapshot]");
       if (form.querySelector("[data-sandbox-network-options]")) regions.push("[data-sandbox-network-options]");
       const updates = regions.map((selector) => {
         const current = form.querySelectorAll(selector);

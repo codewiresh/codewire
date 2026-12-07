@@ -1580,7 +1580,7 @@ if (app) {
   };
   document.addEventListener("click", async (event) => {
     if (!(event.target instanceof Element)) return;
-    const button = event.target.closest("[data-copy-command], [data-copy-prompt]");
+    const button = event.target.closest("[data-copy-command], [data-copy-prompt], [data-copy-text]");
     if (!(button instanceof HTMLButtonElement)) return;
     const code = button.hasAttribute("data-copy-command") ? button.parentElement?.querySelector("code") : null;
     const text = code ? code.textContent : button.dataset.copyText;
@@ -1599,14 +1599,70 @@ if (app) {
       return;
     }
     const words = button.querySelector("svg") ? null : button.textContent;
+    const doneLabel = button.dataset.copyDone || "Copied";
     icon(button, "check");
-    if (label) button.setAttribute("aria-label", "Copied");
-    if (words) button.textContent = "Copied";
+    if (label) button.setAttribute("aria-label", doneLabel);
+    if (words) button.textContent = doneLabel;
     window.setTimeout(() => {
       icon(button, "copy");
       if (label) button.setAttribute("aria-label", label);
       if (words) button.textContent = words;
     }, 1600);
+  });
+})();
+
+// Take-snapshot dialog on the Snapshots page: keep the suggested name and live
+// vs stopped capture description synchronized when switching Sandboxes, and
+// skip live HTMX list refreshes while a row menu or dialog is open (#5383).
+(() => {
+  "use strict";
+  const LIVE_HELP = "Captures a private snapshot of this running Sandbox's workspace disk without stopping processes. Delivered sign-ins are cleared.";
+  const STOPPED_HELP = "Saves this stopped Sandbox's workspace disk as a private snapshot. Delivered sign-ins are cleared.";
+  const wired = new WeakSet();
+
+  const wireTakeSnapshot = (root) => {
+    root.querySelectorAll("form[data-take-snapshot-form]").forEach((form) => {
+      if (!(form instanceof HTMLFormElement) || wired.has(form)) return;
+      wired.add(form);
+      const select = form.querySelector("[data-snapshot-source-select]");
+      const nameInput = form.querySelector("[data-snapshot-name-input]");
+      const help = form.querySelector("[data-snapshot-capture-help]");
+      if (!(select instanceof HTMLSelectElement)) return;
+      let userEditedName = false;
+      if (nameInput instanceof HTMLInputElement) {
+        nameInput.addEventListener("input", () => { userEditedName = true; });
+      }
+      const sync = () => {
+        const option = select.options[select.selectedIndex];
+        if (!option) return;
+        const suggested = option.dataset.suggestedName || "";
+        const isLive = option.dataset.liveCapture === "true";
+        if (nameInput instanceof HTMLInputElement && !userEditedName && suggested) {
+          nameInput.value = suggested;
+        }
+        if (help instanceof HTMLElement) {
+          help.textContent = isLive ? LIVE_HELP : STOPPED_HELP;
+        }
+      };
+      select.addEventListener("change", sync);
+      const dialog = form.closest("dialog[data-dialog]");
+      dialog?.addEventListener("close", () => { userEditedName = false; });
+      sync();
+    });
+  };
+
+  document.addEventListener("htmx:beforeRequest", (event) => {
+    const target = event.detail?.target;
+    if (!(target instanceof HTMLElement) || !target.hasAttribute("data-snapshots-list")) return;
+    if (event.detail?.requestConfig?.triggeringEvent?.type?.startsWith("codewire:live:")
+        && target.querySelector("dialog[open], details[open]")) {
+      event.preventDefault();
+    }
+  });
+
+  wireTakeSnapshot(document);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    if (event.target instanceof Element) wireTakeSnapshot(event.target);
   });
 })();
 

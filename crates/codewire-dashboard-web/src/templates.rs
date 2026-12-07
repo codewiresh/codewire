@@ -469,6 +469,14 @@ pub(crate) struct HostsTemplate<'a> {
 pub(crate) struct SnapshotsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::snapshots::SnapshotsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "snapshots-list.html")]
+pub(crate) struct SnapshotsListTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::snapshots::SnapshotsPageView,
 }
 
 #[derive(Template)]
@@ -591,6 +599,7 @@ pub(crate) struct SandboxSnapshotsTemplate<'a> {
     pub(crate) environment_id: &'a str,
     pub(crate) environment_name: &'a str,
     pub(crate) can_snapshot: bool,
+    pub(crate) is_live_snapshot: bool,
     pub(crate) suggested_snapshot_name: &'a str,
     pub(crate) return_to: &'a str,
     pub(crate) list_context: &'a crate::view::SandboxListContext,
@@ -599,7 +608,6 @@ pub(crate) struct SandboxSnapshotsTemplate<'a> {
     pub(crate) refresh_url: &'a str,
     pub(crate) sandbox_snapshots: &'a [crate::snapshot_connect::SnapshotRow],
     pub(crate) other_ready_snapshots: &'a [crate::snapshot_connect::SnapshotRow],
-    pub(crate) has_ready_snapshots: bool,
     pub(crate) has_capturing_snapshots: bool,
     pub(crate) message: &'a str,
     pub(crate) error: &'a str,

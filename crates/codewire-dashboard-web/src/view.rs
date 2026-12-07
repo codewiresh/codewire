@@ -1540,7 +1540,13 @@ impl EnvironmentRow {
     }
 
     pub(crate) fn can_snapshot(&self) -> bool {
-        self.state == "stopped" && self.isolation_tier != "confidential"
+        self.isolation_tier != "confidential"
+            && (self.state == "stopped"
+                || (self.state == "running" && self.isolation_tier == "standard"))
+    }
+
+    pub(crate) fn is_live_snapshot_source(&self) -> bool {
+        self.state == "running" && self.isolation_tier == "standard"
     }
 
     pub(crate) fn can_fork(&self) -> bool {
@@ -1946,6 +1952,7 @@ pub(crate) struct EnvironmentPresetOption {
     pub(crate) default_install_command: String,
     pub(crate) default_startup_script: String,
     pub(crate) default_app_ports: Vec<EnvironmentAppPortFormRow>,
+    pub(crate) has_repositories: bool,
     pub(crate) uses_protected_secret_bindings: bool,
     // Retained while custom workspace image selection is disabled in the UI.
     #[allow(dead_code)]
@@ -2208,6 +2215,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) expanded: bool,
     pub(crate) name: String,
     pub(crate) preset_id: String,
+    pub(crate) source_snapshot_id: String,
     pub(crate) preset_name: String,
     pub(crate) preset_error: String,
     pub(crate) preset_saved: bool,
@@ -2237,7 +2245,9 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) github_install_url: String,
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,
     pub(crate) presets: Vec<EnvironmentPresetOption>,
+    pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
     pub(crate) sources: EnvironmentSourceFieldsView,
+    pub(crate) snapshot_error: String,
     pub(crate) repo_error: String,
     pub(crate) image_error: String,
     pub(crate) name_error: String,
@@ -2390,8 +2400,21 @@ impl EnvironmentCreateFormView {
         }
     }
 
+    pub(crate) fn has_selected_snapshot(&self) -> bool {
+        !self.source_snapshot_id.is_empty()
+    }
+
+    pub(crate) fn selected_snapshot_min_disk_gib(&self) -> u64 {
+        self.snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == self.source_snapshot_id)
+            .map(|snapshot| snapshot.size_gib)
+            .unwrap_or(0)
+    }
+
     pub(crate) fn has_non_source_errors(&self) -> bool {
-        !self.repo_error.is_empty()
+        !self.snapshot_error.is_empty()
+            || !self.repo_error.is_empty()
             || !self.image_error.is_empty()
             || !self.name_error.is_empty()
             || !self.cpu_error.is_empty()

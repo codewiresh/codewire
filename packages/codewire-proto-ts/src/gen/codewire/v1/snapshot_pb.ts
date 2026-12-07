@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/snapshot.proto.
  */
 export const file_codewire_v1_snapshot: GenFile = /*@__PURE__*/
-  fileDesc("Chpjb2Rld2lyZS92MS9zbmFwc2hvdC5wcm90bxILY29kZXdpcmUudjEiqgEKFlNuYXBzaG90TGl2ZUNoZWNrcG9pbnQSFAoMbWVtb3J5X2J5dGVzGAEgASgEEhIKCnZjcHVfY291bnQYAiABKA0SEgoKbWVtb3J5X21pYhgDIAEoDRIQCghkaXNrX2dpYhgEIAEoDRIXCg9yZXN0b3JhYmxlX2xpdmUYBSABKAgSJwofbGl2ZV9yZXN0b3JlX3VuYXZhaWxhYmxlX3JlYXNvbhgGIAEoCSKPAwoIU25hcHNob3QSCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEgwKBG5hbWUYAyABKAkSHQoVc291cmNlX2Vudmlyb25tZW50X2lkGAQgASgJEikKBXN0YXRlGAUgASgOMhouY29kZXdpcmUudjEuU25hcHNob3RTdGF0ZRIZCgxmYWlsdXJlX2NvZGUYBiABKAlIAIgBARIXCgpzaXplX2J5dGVzGAcgASgDSAGIAQESLgoKY3JlYXRlZF9hdBgIIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASMAoMbGFzdF91c2VkX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIbChNoYXNfbGl2ZV9jaGVja3BvaW50GAogASgIEjwKD2xpdmVfY2hlY2twb2ludBgLIAEoCzIjLmNvZGV3aXJlLnYxLlNuYXBzaG90TGl2ZUNoZWNrcG9pbnRCDwoNX2ZhaWx1cmVfY29kZUINCgtfc2l6ZV9ieXRlcyJNChVDcmVhdGVTbmFwc2hvdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBG5hbWUYAyABKAkiQQoWQ3JlYXRlU25hcHNob3RSZXNwb25zZRInCghzbmFwc2hvdBgBIAEoCzIVLmNvZGV3aXJlLnYxLlNuYXBzaG90IiYKFExpc3RTbmFwc2hvdHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJBChVMaXN0U25hcHNob3RzUmVzcG9uc2USKAoJc25hcHNob3RzGAEgAygLMhUuY29kZXdpcmUudjEuU25hcHNob3QiOQoSR2V0U25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSI+ChNHZXRTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QiPAoVRGVsZXRlU25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSJBChZEZWxldGVTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QqnwEKDVNuYXBzaG90U3RhdGUSHgoaU05BUFNIT1RfU1RBVEVfVU5TUEVDSUZJRUQQABIcChhTTkFQU0hPVF9TVEFURV9DQVBUVVJJTkcQARIYChRTTkFQU0hPVF9TVEFURV9SRUFEWRACEhkKFVNOQVBTSE9UX1NUQVRFX0ZBSUxFRBADEhsKF1NOQVBTSE9UX1NUQVRFX0RFTEVUSU5HEAQy+wIKD1NuYXBzaG90U2VydmljZRJZCg5DcmVhdGVTbmFwc2hvdBIiLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVxdWVzdBojLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVzcG9uc2USWwoNTGlzdFNuYXBzaG90cxIhLmNvZGV3aXJlLnYxLkxpc3RTbmFwc2hvdHNSZXF1ZXN0GiIuY29kZXdpcmUudjEuTGlzdFNuYXBzaG90c1Jlc3BvbnNlIgOQAgESVQoLR2V0U25hcHNob3QSHy5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlcXVlc3QaIC5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlc3BvbnNlIgOQAgESWQoORGVsZXRlU25hcHNob3QSIi5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlcXVlc3QaIy5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlc3BvbnNlQrABCg9jb20uY29kZXdpcmUudjFCDVNuYXBzaG90UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
+  fileDesc("Chpjb2Rld2lyZS92MS9zbmFwc2hvdC5wcm90bxILY29kZXdpcmUudjEiqgEKFlNuYXBzaG90TGl2ZUNoZWNrcG9pbnQSFAoMbWVtb3J5X2J5dGVzGAEgASgEEhIKCnZjcHVfY291bnQYAiABKA0SEgoKbWVtb3J5X21pYhgDIAEoDRIQCghkaXNrX2dpYhgEIAEoDRIXCg9yZXN0b3JhYmxlX2xpdmUYBSABKAgSJwofbGl2ZV9yZXN0b3JlX3VuYXZhaWxhYmxlX3JlYXNvbhgGIAEoCSKPAwoIU25hcHNob3QSCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEgwKBG5hbWUYAyABKAkSHQoVc291cmNlX2Vudmlyb25tZW50X2lkGAQgASgJEikKBXN0YXRlGAUgASgOMhouY29kZXdpcmUudjEuU25hcHNob3RTdGF0ZRIZCgxmYWlsdXJlX2NvZGUYBiABKAlIAIgBARIXCgpzaXplX2J5dGVzGAcgASgDSAGIAQESLgoKY3JlYXRlZF9hdBgIIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASMAoMbGFzdF91c2VkX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIbChNoYXNfbGl2ZV9jaGVja3BvaW50GAogASgIEjwKD2xpdmVfY2hlY2twb2ludBgLIAEoCzIjLmNvZGV3aXJlLnYxLlNuYXBzaG90TGl2ZUNoZWNrcG9pbnRCDwoNX2ZhaWx1cmVfY29kZUINCgtfc2l6ZV9ieXRlcyJNChVDcmVhdGVTbmFwc2hvdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBG5hbWUYAyABKAkiQQoWQ3JlYXRlU25hcHNob3RSZXNwb25zZRInCghzbmFwc2hvdBgBIAEoCzIVLmNvZGV3aXJlLnYxLlNuYXBzaG90IiYKFExpc3RTbmFwc2hvdHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJBChVMaXN0U25hcHNob3RzUmVzcG9uc2USKAoJc25hcHNob3RzGAEgAygLMhUuY29kZXdpcmUudjEuU25hcHNob3QiOQoSR2V0U25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSI+ChNHZXRTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QiSgoVUmVuYW1lU25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCRIMCgRuYW1lGAMgASgJIkEKFlJlbmFtZVNuYXBzaG90UmVzcG9uc2USJwoIc25hcHNob3QYASABKAsyFS5jb2Rld2lyZS52MS5TbmFwc2hvdCI8ChVEZWxldGVTbmFwc2hvdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhMKC3NuYXBzaG90X2lkGAIgASgJIkEKFkRlbGV0ZVNuYXBzaG90UmVzcG9uc2USJwoIc25hcHNob3QYASABKAsyFS5jb2Rld2lyZS52MS5TbmFwc2hvdCqfAQoNU25hcHNob3RTdGF0ZRIeChpTTkFQU0hPVF9TVEFURV9VTlNQRUNJRklFRBAAEhwKGFNOQVBTSE9UX1NUQVRFX0NBUFRVUklORxABEhgKFFNOQVBTSE9UX1NUQVRFX1JFQURZEAISGQoVU05BUFNIT1RfU1RBVEVfRkFJTEVEEAMSGwoXU05BUFNIT1RfU1RBVEVfREVMRVRJTkcQBDLWAwoPU25hcHNob3RTZXJ2aWNlElkKDkNyZWF0ZVNuYXBzaG90EiIuY29kZXdpcmUudjEuQ3JlYXRlU25hcHNob3RSZXF1ZXN0GiMuY29kZXdpcmUudjEuQ3JlYXRlU25hcHNob3RSZXNwb25zZRJbCg1MaXN0U25hcHNob3RzEiEuY29kZXdpcmUudjEuTGlzdFNuYXBzaG90c1JlcXVlc3QaIi5jb2Rld2lyZS52MS5MaXN0U25hcHNob3RzUmVzcG9uc2UiA5ACARJVCgtHZXRTbmFwc2hvdBIfLmNvZGV3aXJlLnYxLkdldFNuYXBzaG90UmVxdWVzdBogLmNvZGV3aXJlLnYxLkdldFNuYXBzaG90UmVzcG9uc2UiA5ACARJZCg5SZW5hbWVTbmFwc2hvdBIiLmNvZGV3aXJlLnYxLlJlbmFtZVNuYXBzaG90UmVxdWVzdBojLmNvZGV3aXJlLnYxLlJlbmFtZVNuYXBzaG90UmVzcG9uc2USWQoORGVsZXRlU25hcHNob3QSIi5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlcXVlc3QaIy5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlc3BvbnNlQrABCg9jb20uY29kZXdpcmUudjFCDVNuYXBzaG90UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
  * SnapshotLiveCheckpoint describes the verified Cloud Hypervisor memory and
@@ -264,6 +264,50 @@ export const GetSnapshotResponseSchema: GenMessage<GetSnapshotResponse> = /*@__P
   messageDesc(file_codewire_v1_snapshot, 7);
 
 /**
+ * @generated from message codewire.v1.RenameSnapshotRequest
+ */
+export type RenameSnapshotRequest = Message<"codewire.v1.RenameSnapshotRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string snapshot_id = 2;
+   */
+  snapshotId: string;
+
+  /**
+   * @generated from field: string name = 3;
+   */
+  name: string;
+};
+
+/**
+ * Describes the message codewire.v1.RenameSnapshotRequest.
+ * Use `create(RenameSnapshotRequestSchema)` to create a new message.
+ */
+export const RenameSnapshotRequestSchema: GenMessage<RenameSnapshotRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_snapshot, 8);
+
+/**
+ * @generated from message codewire.v1.RenameSnapshotResponse
+ */
+export type RenameSnapshotResponse = Message<"codewire.v1.RenameSnapshotResponse"> & {
+  /**
+   * @generated from field: codewire.v1.Snapshot snapshot = 1;
+   */
+  snapshot?: Snapshot | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.RenameSnapshotResponse.
+ * Use `create(RenameSnapshotResponseSchema)` to create a new message.
+ */
+export const RenameSnapshotResponseSchema: GenMessage<RenameSnapshotResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_snapshot, 9);
+
+/**
  * @generated from message codewire.v1.DeleteSnapshotRequest
  */
 export type DeleteSnapshotRequest = Message<"codewire.v1.DeleteSnapshotRequest"> & {
@@ -283,7 +327,7 @@ export type DeleteSnapshotRequest = Message<"codewire.v1.DeleteSnapshotRequest">
  * Use `create(DeleteSnapshotRequestSchema)` to create a new message.
  */
 export const DeleteSnapshotRequestSchema: GenMessage<DeleteSnapshotRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 8);
+  messageDesc(file_codewire_v1_snapshot, 10);
 
 /**
  * @generated from message codewire.v1.DeleteSnapshotResponse
@@ -300,7 +344,7 @@ export type DeleteSnapshotResponse = Message<"codewire.v1.DeleteSnapshotResponse
  * Use `create(DeleteSnapshotResponseSchema)` to create a new message.
  */
 export const DeleteSnapshotResponseSchema: GenMessage<DeleteSnapshotResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 9);
+  messageDesc(file_codewire_v1_snapshot, 11);
 
 /**
  * SnapshotState is where one snapshot's capture or deletion stands.
@@ -373,6 +417,14 @@ export const SnapshotService: GenService<{
     methodKind: "unary";
     input: typeof GetSnapshotRequestSchema;
     output: typeof GetSnapshotResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.SnapshotService.RenameSnapshot
+   */
+  renameSnapshot: {
+    methodKind: "unary";
+    input: typeof RenameSnapshotRequestSchema;
+    output: typeof RenameSnapshotResponseSchema;
   },
   /**
    * @generated from rpc codewire.v1.SnapshotService.DeleteSnapshot

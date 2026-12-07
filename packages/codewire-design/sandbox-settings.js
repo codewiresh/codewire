@@ -35,7 +35,11 @@
       for (const opener of openers) {
         const summary = opener.querySelector("[data-sandbox-summary]");
         if (opener.dataset.sandboxOpen === "image") {
-          if (imageLocked) {
+          const snapshotSelect = form.elements.namedItem("source_snapshot_id");
+          const hasSnapshot = Boolean(snapshotSelect?.value);
+          if (hasSnapshot) {
+            summary.textContent = "From snapshot";
+          } else if (imageLocked) {
             summary.textContent = "Codewire workspace";
           } else {
             const chosen = [...imageChoices.querySelectorAll("[data-image]")].find((choice) => choice.dataset.image === image.value);
@@ -82,9 +86,86 @@
       }
     }
 
+    function syncSnapshotConstraints() {
+      const snapshotSelect = form.elements.namedItem("source_snapshot_id");
+      const selectedOption = snapshotSelect instanceof HTMLSelectElement
+        ? snapshotSelect.options[snapshotSelect.selectedIndex]
+        : null;
+      const hasSnapshot = Boolean(snapshotSelect instanceof HTMLSelectElement && snapshotSelect.value);
+      const minDiskGib = hasSnapshot ? Number(selectedOption?.dataset.snapshotSizeGib || 0) : 0;
+
+      const snapshotHelp = form.querySelector("[data-snapshot-selection-help]");
+      if (snapshotHelp instanceof HTMLElement) snapshotHelp.hidden = !hasSnapshot;
+
+      const repositories = form.querySelector("[data-create-repositories]");
+      if (repositories instanceof HTMLElement) {
+        repositories.hidden = hasSnapshot;
+        for (const field of repositories.querySelectorAll("input, select, textarea, button")) {
+          if (field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement || field instanceof HTMLButtonElement) {
+            field.disabled = hasSnapshot;
+          }
+        }
+      }
+
+      const diskSelect = form.elements.namedItem("disk");
+      if (diskSelect instanceof HTMLSelectElement) {
+        let firstEligible = null;
+        for (const option of diskSelect.options) {
+          const gib = Number(option.value || 0);
+          const tooSmall = minDiskGib > 0 && gib > 0 && gib < minDiskGib;
+          option.disabled = tooSmall;
+          if (!tooSmall && firstEligible === null) firstEligible = option.value;
+        }
+        const currentGib = Number(diskSelect.value || 0);
+        if (minDiskGib > 0 && currentGib < minDiskGib && firstEligible !== null) {
+          diskSelect.value = firstEligible;
+        }
+      }
+
+      const diskHelp = form.querySelector("[data-snapshot-disk-help]");
+      if (diskHelp instanceof HTMLElement) {
+        diskHelp.hidden = !(minDiskGib > 0);
+        if (minDiskGib > 0) {
+          diskHelp.textContent = `Minimum ${minDiskGib} GiB required for the selected snapshot.`;
+        }
+      }
+
+      const isolationSelect = form.elements.namedItem("isolation_tier");
+      if (isolationSelect instanceof HTMLSelectElement) {
+        const confidentialOption = [...isolationSelect.options].find((option) => option.value === "confidential");
+        if (confidentialOption) {
+          if (!confidentialOption.dataset.baseDisabled) {
+            confidentialOption.dataset.baseDisabled = String(confidentialOption.disabled);
+          }
+          confidentialOption.disabled = hasSnapshot || confidentialOption.dataset.baseDisabled === "true";
+          if (hasSnapshot && isolationSelect.value === "confidential") {
+            isolationSelect.value = "standard";
+          }
+        }
+      }
+
+      const presetSelect = form.elements.namedItem("preset_id");
+      const presetOption = presetSelect instanceof HTMLSelectElement
+        ? presetSelect.options[presetSelect.selectedIndex]
+        : null;
+      const presetHasRepos = presetOption?.dataset.presetHasRepos === "true";
+      const conflictNote = form.querySelector("[data-snapshot-preset-conflict]");
+      if (conflictNote instanceof HTMLElement) {
+        conflictNote.hidden = !(hasSnapshot && presetHasRepos);
+      }
+
+      const submitIdle = form.querySelector("[data-create-footer] .cw-submit-idle");
+      if (submitIdle instanceof HTMLElement) {
+        submitIdle.textContent = hasSnapshot ? "Create from snapshot" : "Create Sandbox";
+      }
+
+      return hasSnapshot;
+    }
+
     function render() {
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
+      const hasSnapshot = syncSnapshotConstraints();
       const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
       for (const custom of customs) {
         custom.disabled = chosen;
@@ -99,7 +180,7 @@
       const footer = form.querySelector("[data-create-footer]");
       footer.toggleAttribute("data-sandbox-detail-active", Boolean(current));
       const save = footer.querySelector("[data-sandbox-preset-open]");
-      if (save) save.hidden = chosen || form.dataset.createOptionsLoading === "true";
+      if (save) save.hidden = chosen || hasSnapshot || form.dataset.createOptionsLoading === "true";
       if (saveFooter) saveFooter.hidden = current !== "preset";
       refreshDescriptions();
     }
@@ -221,7 +302,7 @@
     form.addEventListener("input", refreshDescriptions);
     form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
-      if (event.target.name === "preset_id") render();
+      if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id") render();
       else refreshDescriptions();
     });
     form.addEventListener("invalid", (event) => {

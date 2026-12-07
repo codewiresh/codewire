@@ -1,0 +1,139 @@
+{% if page.rows.is_empty() && !page.has_active_filters() %}
+<section class="cw-card cw-empty" aria-labelledby="snapshots-empty-title">
+  <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-box"/></svg></span>
+  <h2 id="snapshots-empty-title" class="cw-empty-title">No snapshots yet</h2>
+  <p class="cw-empty-copy">Capture a running standard Sandbox or a stopped Sandbox to save its workspace disk and start new Sandboxes from it later.</p>
+  {% if !page.capturable_sandboxes.is_empty() %}
+  <button class="cw-button cw-button--accent cw-button--pill" type="button" data-dialog-open="take-snapshot" aria-haspopup="dialog" aria-controls="take-snapshot">Create snapshot</button>
+  {% else %}
+  <a class="cw-button cw-button--pill" href="{{ organization.environments_url }}">View Sandboxes</a>
+  {% endif %}
+  <p class="cw-empty-hint">Or capture from the CLI: <code>cw --cloud snapshot create &lt;sandbox&gt;</code></p>
+</section>
+{% else if page.rows.is_empty() %}
+<div class="cw-table-shell cw-sandbox-table-shell cw-table-shell--plain">
+  <table class="cw-table cw-snapshots-table" aria-label="Snapshots">
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">Source</th>
+        <th scope="col">State</th>
+        <th scope="col">Size</th>
+        <th scope="col">Created</th>
+        <th scope="col"><span class="cw-sr-only">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td colspan="6">
+          <div class="cw-state">
+            <strong>No matching snapshots</strong>
+            <p>Adjust your search or filters to see your other snapshots.</p>
+            <a class="cw-button cw-button--outline cw-button--pill" href="/{{ organization.slug }}/snapshots/">Clear filters</a>
+          </div>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+{% else %}
+<div class="cw-table-shell cw-sandbox-table-shell cw-table-shell--plain">
+  <table class="cw-table cw-snapshots-table" aria-label="Snapshots">
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">Source</th>
+        <th scope="col">State</th>
+        <th scope="col">Size</th>
+        <th scope="col">Created</th>
+        <th scope="col"><span class="cw-sr-only">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for snapshot in page.rows %}
+      <tr data-snapshot-id="{{ snapshot.id }}" data-snapshot-state="{{ snapshot.state }}">
+        <td>
+          <span class="cw-snapshot-name" title="{{ snapshot.id }}">{{ snapshot.name }}</span>
+          {% if !snapshot.failure_reason.is_empty() %}<small class="cw-environment-preset cw-environment-status" data-tone="danger">{{ snapshot.failure_reason }}</small>{% else if snapshot.has_been_used %}<small class="cw-environment-preset">Used {{ snapshot.last_used }}</small>{% endif %}
+        </td>
+        <td>
+          {% if snapshot.source_exists %}
+          <a class="cw-snapshot-source-link" href="{{ snapshot.source_url }}">{{ snapshot.source_name }}</a>
+          {% else %}
+          <span class="cw-snapshot-source-deleted">Deleted</span>
+          <small class="cw-environment-preset cw-mono">{{ snapshot.source_short_id }}</small>
+          {% endif %}
+        </td>
+        <td><span class="cw-status cw-status--quiet" data-tone="{{ snapshot.state_tone }}">{{ snapshot.state }}</span></td>
+        <td class="cw-mono">{% if snapshot.size_label.is_empty() %}—{% else %}{{ snapshot.size_label }}{% endif %}</td>
+        <td><span title="{{ snapshot.created_iso }}">{{ snapshot.created }}</span></td>
+        <td class="cw-action-cell cw-snapshot-actions-cell">
+          <div class="cw-snapshot-row-controls">
+            {% if snapshot.is_ready %}
+            <a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="{{ snapshot.create_sandbox_url }}"><span>Create Sandbox</span><span class="cw-sr-only"> from {{ snapshot.name }}</span></a>
+            {% endif %}
+            <details class="cw-menu cw-row-menu">
+              <summary class="cw-icon-button" aria-label="Actions for snapshot {{ snapshot.name }}">•••</summary>
+              <div class="cw-menu-panel cw-menu-panel--end">
+                {% if snapshot.is_ready %}
+                <a href="{{ snapshot.create_sandbox_url }}">Create Sandbox from snapshot</a>
+                {% endif %}
+                {% if snapshot.can_rename %}
+                <button class="cw-menu-item" type="button" data-dialog-open="snapshot-{{ snapshot.id }}-rename" aria-haspopup="dialog" aria-controls="snapshot-{{ snapshot.id }}-rename">Rename</button>
+                {% endif %}
+                <button class="cw-menu-item" type="button" data-copy-text="{{ snapshot.id }}" data-copy-done="Copied ID">Copy snapshot ID</button>
+                {% if snapshot.can_delete %}
+                <button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="snapshot-{{ snapshot.id }}-delete" aria-haspopup="dialog" aria-controls="snapshot-{{ snapshot.id }}-delete">Delete</button>
+                {% endif %}
+              </div>
+            </details>
+          </div>
+          {% if snapshot.can_rename %}
+          <dialog class="cw-dialog" data-dialog id="snapshot-{{ snapshot.id }}-rename" aria-labelledby="snapshot-{{ snapshot.id }}-rename-title">
+            <header class="cw-dialog-header"><h2 id="snapshot-{{ snapshot.id }}-rename-title">Rename {{ snapshot.name }}</h2></header>
+            <div class="cw-dialog-body">
+              <form class="cw-form" id="snapshot-{{ snapshot.id }}-rename-form" method="post" action="/{{ organization.slug }}/snapshots/_actions/rename" data-dirty-guard>
+                <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                <input type="hidden" name="snapshot_id" value="{{ snapshot.id }}">
+                <input type="hidden" name="search" value="{{ page.search }}">
+                <input type="hidden" name="state" value="{{ page.state }}">
+                <input type="hidden" name="source" value="{{ page.source }}">
+                <div class="cw-field">
+                  <label class="cw-label" for="snapshot-{{ snapshot.id }}-rename-input">Snapshot name</label>
+                  <input class="cw-input" id="snapshot-{{ snapshot.id }}-rename-input" name="name" value="{{ snapshot.name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                  <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
+                </div>
+              </form>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+              <button class="cw-button" type="submit" form="snapshot-{{ snapshot.id }}-rename-form">Save name</button>
+            </footer>
+          </dialog>
+          {% endif %}
+          {% if snapshot.can_delete %}
+          <dialog class="cw-dialog" data-dialog id="snapshot-{{ snapshot.id }}-delete" aria-labelledby="snapshot-{{ snapshot.id }}-delete-title">
+            <header class="cw-dialog-header"><h2 id="snapshot-{{ snapshot.id }}-delete-title">Delete {{ snapshot.name }}?</h2></header>
+            <div class="cw-dialog-body">
+              <p>This permanently deletes the snapshot. Sandboxes already created from it are unaffected. This cannot be undone.</p>
+              <form id="snapshot-{{ snapshot.id }}-delete-form" method="post" action="/{{ organization.slug }}/snapshots/_actions/delete">
+                <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+                <input type="hidden" name="snapshot_id" value="{{ snapshot.id }}">
+                <input type="hidden" name="search" value="{{ page.search }}">
+                <input type="hidden" name="state" value="{{ page.state }}">
+                <input type="hidden" name="source" value="{{ page.source }}">
+              </form>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+              <button class="cw-button cw-danger-button" type="submit" form="snapshot-{{ snapshot.id }}-delete-form">Delete snapshot</button>
+            </footer>
+          </dialog>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}

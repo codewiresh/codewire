@@ -18,6 +18,8 @@ service SnapshotService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  rpc RenameSnapshot(RenameSnapshotRequest) returns (RenameSnapshotResponse);
+
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (DeleteSnapshotResponse);
 }
 
@@ -94,6 +96,16 @@ message GetSnapshotRequest {
 }
 
 message GetSnapshotResponse {
+  Snapshot snapshot = 1;
+}
+
+message RenameSnapshotRequest {
+  string org_id = 1;
+  string snapshot_id = 2;
+  string name = 3;
+}
+
+message RenameSnapshotResponse {
   Snapshot snapshot = 1;
 }
 

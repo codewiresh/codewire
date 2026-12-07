@@ -52,6 +52,21 @@ pub(super) struct SnapshotCreateSubmission {
 }
 
 #[derive(Deserialize)]
+pub(super) struct SnapshotRenameSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    environment_id: String,
+    snapshot_id: String,
+    name: String,
+    #[serde(default)]
+    dialog: bool,
+    #[serde(default)]
+    return_to: String,
+    #[serde(flatten)]
+    list_context: SandboxListContext,
+}
+
+#[derive(Deserialize)]
 pub(super) struct SnapshotDeleteSubmission {
     #[serde(rename = "_csrf")]
     csrf: String,
@@ -878,6 +893,129 @@ pub(super) async fn fork(
     }
 }
 
+pub(super) async fn rename_snapshot(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+    Form(submission): Form<SnapshotRenameSubmission>,
+) -> Response {
+    let list_context = submission.list_context.normalized();
+    let continuation = lifecycle_return_path(
+        &slug,
+        &submission.environment_id,
+        &submission.return_to,
+        &list_context,
+    );
+    let (_, organization, cookie) = match action_context(
+        &state,
+        &headers,
+        &slug,
+        &submission.csrf,
+        continuation.clone(),
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    if !valid_identifier(&submission.snapshot_id) {
+        if submission.dialog && headers.contains_key(HTMX_REQUEST) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return mutation_redirect(
+            lifecycle_feedback_path(&continuation, "", "snapshot-not-found"),
+            "",
+            "",
+            &headers,
+        );
+    }
+    let name = submission.name.trim();
+    if !snapshot_connect::valid_snapshot_name(name) {
+        if submission.dialog
+            && headers.contains_key(HTMX_REQUEST)
+            && super::terminal::canonical_environment_id(&submission.environment_id)
+        {
+            let return_to = if submission.return_to == "detail" {
+                "detail"
+            } else {
+                "list"
+            };
+            return render_snapshots_fragment(
+                &state,
+                &headers,
+                &organization,
+                cookie,
+                &submission.environment_id,
+                return_to,
+                &list_context,
+                "",
+                super::environments::page_error("snapshot-name-invalid"),
+            )
+            .await;
+        }
+        return mutation_redirect(
+            lifecycle_feedback_path(&continuation, "", "snapshot-name-invalid"),
+            "",
+            "",
+            &headers,
+        );
+    }
+    let outcome = snapshot_connect::rename_snapshot(
+        &state,
+        cookie.clone(),
+        organization.id.clone(),
+        submission.snapshot_id,
+        name.to_owned(),
+    )
+    .await;
+    if submission.dialog
+        && headers.contains_key(HTMX_REQUEST)
+        && super::terminal::canonical_environment_id(&submission.environment_id)
+    {
+        let (message, error) = match outcome {
+            Ok(_) => ("Snapshot renamed.", ""),
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return login_redirect(&continuation, &headers);
+            }
+            Err(error) => ("", super::environments::page_error(snapshot_error(&error))),
+        };
+        let return_to = if submission.return_to == "detail" {
+            "detail"
+        } else {
+            "list"
+        };
+        return render_snapshots_fragment(
+            &state,
+            &headers,
+            &organization,
+            cookie,
+            &submission.environment_id,
+            return_to,
+            &list_context,
+            message,
+            error,
+        )
+        .await;
+    }
+    match outcome {
+        Ok(_) => mutation_redirect(
+            lifecycle_feedback_path(&continuation, "snapshot-renamed", ""),
+            "",
+            "",
+            &headers,
+        ),
+        Err(error) if error.code == ErrorCode::Unauthenticated => {
+            login_redirect(&continuation, &headers)
+        }
+        Err(error) => mutation_redirect(
+            lifecycle_feedback_path(&continuation, "", snapshot_error(&error)),
+            "",
+            "",
+            &headers,
+        ),
+    }
+}
+
 pub(super) async fn delete_snapshot(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -1033,8 +1171,6 @@ async fn render_snapshots_fragment(
         Err(err) => return connect_page_error(err, &continuation, headers),
     };
     let (sandbox_snapshots, other_ready_snapshots) = partition_snapshots(snapshots, environment_id);
-    let has_ready_snapshots =
-        sandbox_snapshots.iter().any(|row| row.is_ready) || !other_ready_snapshots.is_empty();
     let has_capturing_snapshots = sandbox_snapshots.iter().any(|row| row.is_capturing);
     let csrf_token = csrf_cookie_value(headers).unwrap_or_default().to_owned();
     let target_id = if return_to == "detail" {
@@ -1051,6 +1187,7 @@ async fn render_snapshots_fragment(
             environment_id,
             environment_name: &environment.name,
             can_snapshot: environment.can_snapshot() && environment.confidential_actions_allowed,
+            is_live_snapshot: environment.is_live_snapshot_source(),
             suggested_snapshot_name: &environment.suggested_snapshot_name(),
             return_to,
             list_context,
@@ -1059,7 +1196,6 @@ async fn render_snapshots_fragment(
             refresh_url: &refresh_url,
             sandbox_snapshots: &sandbox_snapshots,
             other_ready_snapshots: &other_ready_snapshots,
-            has_ready_snapshots,
             has_capturing_snapshots,
             message,
             error,

@@ -418,6 +418,78 @@ pub async fn get_snapshot_core(
     creators_snapshot(&state.pool, &user.user_id, org_id, snapshot_id).await
 }
 
+async fn update_snapshot_name(
+    pool: &PgPool,
+    user_id: &str,
+    org_id: &str,
+    snapshot_id: &str,
+    name: &str,
+) -> AppResult<SnapshotRow> {
+    let updated = sqlx::query_as::<_, SnapshotRow>(&format!(
+        "UPDATE hosted_snapshots
+            SET name = $1, updated_at = now()
+          WHERE id = $2 AND org_id = $3 AND created_by = $4
+            AND state <> 'deleting'
+          RETURNING {COLUMNS}"
+    ))
+    .bind(name)
+    .bind(snapshot_id)
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| match &error {
+        sqlx::Error::Database(database)
+            if database.constraint() == Some("hosted_snapshots_creator_name_key")
+                || database.code().as_deref() == Some("23505") =>
+        {
+            coded(
+                StatusCode::CONFLICT,
+                "snapshot_name_taken",
+                "you already have a snapshot with this name",
+            )
+        }
+        _ => AppError::from(error),
+    })?;
+    updated.ok_or_else(not_found)
+}
+
+#[tracing::instrument(
+    level = "debug",
+    name = "rename_snapshot",
+    skip_all,
+    fields(snapshot_id = %snapshot_id)
+)]
+pub async fn rename_snapshot_core(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    snapshot_id: &str,
+    name: &str,
+) -> AppResult<SnapshotRow> {
+    require_org_member(&state.pool, user, org_id).await?;
+    if !valid_snapshot_name(name) {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_snapshot_name",
+            "a snapshot name starts with a letter or digit and holds at most 128 letters, \
+             digits, dots, underscores and hyphens",
+        ));
+    }
+    let current = creators_snapshot(&state.pool, &user.user_id, org_id, snapshot_id).await?;
+    if current.state == "deleting" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_state",
+            "this snapshot is being deleted",
+        ));
+    }
+    if current.name == name {
+        return Ok(current);
+    }
+    update_snapshot_name(&state.pool, &user.user_id, org_id, snapshot_id, name).await
+}
+
 /// Mark the snapshot for deletion and start its workflow.
 #[tracing::instrument(
     level = "debug",
@@ -1029,8 +1101,49 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let renamed = update_snapshot_name(&pool, &creator, &org, &row.id, "renamed-one")
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "renamed-one");
+        // Another creator cannot rename this snapshot.
+        assert!(is_code(
+            update_snapshot_name(&pool, &other, &org, &row.id, "hijacked")
+                .await
+                .unwrap_err(),
+            "snapshot_not_found"
+        ));
+        let second = insert_snapshot(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            "env-gone",
+            "second-name",
+        )
+        .await
+        .unwrap();
+        // Renaming onto an existing name owned by the same creator is refused.
+        assert!(is_code(
+            update_snapshot_name(&pool, &creator, &org, &row.id, "second-name")
+                .await
+                .unwrap_err(),
+            "snapshot_name_taken"
+        ));
+        sqlx::query("DELETE FROM hosted_snapshots WHERE id = $1")
+            .bind(&second.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
         let deleting = mark_deleting(&pool, &creator, &org, &row.id).await.unwrap();
         assert_eq!(deleting.state, "deleting");
+        // A deleting snapshot cannot be renamed.
+        assert!(is_code(
+            update_snapshot_name(&pool, &creator, &org, &row.id, "too-late")
+                .await
+                .unwrap_err(),
+            "snapshot_not_found"
+        ));
         // A retried delete finds it again and starts the same workflow.
         mark_deleting(&pool, &creator, &org, &row.id).await.unwrap();
 

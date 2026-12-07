@@ -508,7 +508,7 @@ mod tests {
         assert!(!suspended.can_suspend());
         assert!(suspended.can_resume());
         assert!(suspended.can_hibernate());
-        assert!(!suspended.can_snapshot());
+        assert!(suspended.can_snapshot());
         assert!(suspended.can_fork());
 
         let notice = sandbox_notice(&suspended);

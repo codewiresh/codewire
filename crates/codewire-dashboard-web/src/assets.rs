@@ -1354,6 +1354,7 @@ mod tests {
                 ),
                 (r#"href="?org=personal""#, r##"href="#personal""##),
                 (r#"href="/personal/""#, r##"href="#personal""##),
+                (r#"href="/personal/snapshots/""#, r#"href="snapshots.html""#),
                 (r#"href="/personal/hosts/""#, r#"href="hosts.html""#),
                 (
                     r#"href="/personal/secrets/""#,
@@ -1413,6 +1414,10 @@ mod tests {
                 ),
                 (r#"href="?org=example-org""#, r##"href="#example-org""##),
                 (r#"href="/example-org/""#, r##"href="#example-org""##),
+                (
+                    r#"href="/example-org/snapshots/""#,
+                    r#"href="snapshots.html""#,
+                ),
                 (r#"href="/example-org/hosts/""#, r#"href="hosts.html""#),
                 (
                     r#"href="/example-org/secrets/""#,
