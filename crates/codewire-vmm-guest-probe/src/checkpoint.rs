@@ -62,6 +62,11 @@ const VMGENID_DRIVERS: [&str; 2] = [
 /// present in a booted guest; optional mounts are synced when present.
 const REQUIRED_FREEZE_SYNC_PATHS: [&str; 2] = [super::STATE_MOUNT_PATH, super::ROOT_MOUNT_PATH];
 const OPTIONAL_FREEZE_SYNC_PATHS: [&str; 1] = [super::DOCKER_DATA_PATH];
+/// Maximum wall-clock time spent on best-effort `FITRIM` during `Freeze`.
+const PRE_FREEZE_TRIM_BUDGET: Duration = Duration::from_secs(3);
+/// Total `Freeze` hook elapsed budget within which pre-freeze `FITRIM` may
+/// run, preserving headroom under the host's 10 s `HOOK_TIMEOUT`.
+const FREEZE_HOOK_TRIM_HEADROOM: Duration = Duration::from_secs(7);
 
 /// This boot's identity: what the progress server and the hook authenticate
 /// with. `Resume` replaces it.
@@ -239,6 +244,11 @@ fn act(request: CheckpointRequest) -> CheckpointReply {
             || workload.freeze(FREEZE_TIMEOUT).map(drop),
             || workload.thaw(THAW_TIMEOUT),
             sync_filesystem_for_freeze,
+            || pre_freeze_trim_budget(started.elapsed()),
+            |budget| {
+                // Best effort: pre-freeze FITRIM must never fail snapshot capture.
+                let _ = super::trim::trim_for_freeze(budget);
+            },
         ),
         CheckpointAction::Thaw => super::hosted::admit_thaw().and_then(|()| {
             thaw_stepping_clock(
@@ -275,14 +285,27 @@ fn act(request: CheckpointRequest) -> CheckpointReply {
     reply
 }
 
-/// Freezes the workload cgroup, then flushes dirty buffers on the VM's
-/// persistent block filesystems so a subsequent hibernate fallback or crash
-/// recovery never loses files written right before freeze (#6647). Thaws the
-/// workload if any sync fails so a failed freeze never leaves it stopped.
+/// Computes the bounded wall-clock budget available for best-effort pre-freeze
+/// `FITRIM`, capping at [`PRE_FREEZE_TRIM_BUDGET`] and skipping when earlier
+/// freeze/sync work already consumed [`FREEZE_HOOK_TRIM_HEADROOM`].
+fn pre_freeze_trim_budget(elapsed: Duration) -> Duration {
+    FREEZE_HOOK_TRIM_HEADROOM
+        .saturating_sub(elapsed)
+        .min(PRE_FREEZE_TRIM_BUDGET)
+}
+
+/// Freezes the workload cgroup, flushes dirty buffers on the VM's persistent
+/// block filesystems so a subsequent hibernate fallback or crash recovery
+/// never loses files written right before freeze (#6647), and runs a bounded,
+/// best-effort `FITRIM` pass while the workload is frozen so newly freed
+/// sparse blocks are reclaimed before the VMM pauses. Thaws the workload if
+/// any sync fails so a failed freeze never leaves it stopped.
 fn freeze_and_sync_with(
     freeze: impl FnOnce() -> Result<()>,
     thaw: impl FnOnce() -> Result<()>,
     mut sync_path: impl FnMut(&Path, bool) -> Result<()>,
+    trim_budget: impl FnOnce() -> Duration,
+    trim: impl FnOnce(Duration),
 ) -> Result<()> {
     freeze()?;
     let synced = REQUIRED_FREEZE_SYNC_PATHS
@@ -298,6 +321,10 @@ fn freeze_and_sync_with(
             eprintln!("codewire guest: thaw after failed freeze sync failed: {thaw_error:#}");
         }
         return Err(error);
+    }
+    let budget = trim_budget();
+    if !budget.is_zero() {
+        trim(budget);
     }
     Ok(())
 }
@@ -766,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn freeze_syncs_persistent_filesystems_after_freezing_and_thaws_on_sync_error() {
+    fn freeze_syncs_and_trims_persistent_filesystems_and_thaws_on_sync_error() {
         let events = std::cell::RefCell::new(Vec::new());
         freeze_and_sync_with(
             || {
@@ -783,6 +810,12 @@ mod tests {
                     .push(format!("sync:{}:{required}", path.display()));
                 Ok(())
             },
+            || Duration::from_secs(2),
+            |budget| {
+                events
+                    .borrow_mut()
+                    .push(format!("trim:{}ms", budget.as_millis()));
+            },
         )
         .unwrap();
         assert_eq!(
@@ -792,6 +825,37 @@ mod tests {
                 "sync:/state:true",
                 "sync:/generation:true",
                 "sync:/var/lib/docker:false",
+                "trim:2000ms",
+            ]
+        );
+
+        // Zero remaining budget skips trim without failing or thawing.
+        freeze_and_sync_with(
+            || {
+                events.borrow_mut().push("freeze".to_owned());
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("thaw".to_owned());
+                Ok(())
+            },
+            |path, _required| {
+                events.borrow_mut().push(format!("sync:{}", path.display()));
+                Ok(())
+            },
+            || Duration::ZERO,
+            |_| {
+                events.borrow_mut().push("trim".to_owned());
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.take(),
+            [
+                "freeze",
+                "sync:/state",
+                "sync:/generation",
+                "sync:/var/lib/docker",
             ]
         );
 
@@ -811,12 +875,40 @@ mod tests {
                 }
                 Ok(())
             },
+            || Duration::from_secs(3),
+            |_| {
+                events.borrow_mut().push("trim".to_owned());
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("injected syncfs failure"));
         assert_eq!(
             events.take(),
             ["freeze", "sync:/state", "sync:/generation", "thaw"]
+        );
+    }
+
+    #[test]
+    fn pre_freeze_trim_budget_preserves_hook_timeout_headroom() {
+        assert_eq!(
+            pre_freeze_trim_budget(Duration::from_millis(50)),
+            PRE_FREEZE_TRIM_BUDGET
+        );
+        assert_eq!(
+            pre_freeze_trim_budget(Duration::from_secs(4)),
+            PRE_FREEZE_TRIM_BUDGET
+        );
+        assert_eq!(
+            pre_freeze_trim_budget(Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            pre_freeze_trim_budget(FREEZE_HOOK_TRIM_HEADROOM),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pre_freeze_trim_budget(Duration::from_secs(9)),
+            Duration::ZERO
         );
     }
 

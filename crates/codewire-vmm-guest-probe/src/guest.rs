@@ -86,6 +86,7 @@ mod oci_pull;
 mod setup_capture;
 mod shutdown;
 mod systemd_init;
+pub mod trim;
 mod vm_only;
 mod workload_execution;
 mod workspace_failure;
@@ -395,6 +396,7 @@ pub fn run_init() -> Result<()> {
     // control traffic. The child deliberately rereads it from the immutable
     // disk rather than inheriting the token through argv or environment.
     start_boot_progress(&seed, GuestBootStage::RootMounted)?;
+    trim::start()?;
     checkpoint::start()?;
     let hosted = seed.hosted().then(|| hosted::start(&seed)).transpose()?;
     let plan = if let Some(binding) = seed.setup() {
