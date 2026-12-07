@@ -63,6 +63,7 @@ mod tests {
     mod credit_ledger_outlives_organization;
     mod cw_runtime_resolution;
     mod default_access_profile;
+    mod detach_deleted_credential_from_profiles;
     mod direct_warm_pool_slots;
     mod egress_lockdown_refusal;
     mod enable_agent_chat_default;
@@ -147,7 +148,7 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0097.
+    // (which equals the 41-migration history it replaced), 0002 to 0098.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
         "9f6b67c486747ea7bb751216a78dcf9aa6af02e93b25a9c56e70d687ad92de65";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
@@ -365,6 +366,8 @@ mod tests {
     const APPLIED_SANDBOX_RESTART_NOTICES_CHECKSUM: &str = "f572f5d7b2fc8befdea64b424bda4ef0e0d023df9d66bef8ecc6577dab97432edb17cae36c18ae31a4808c87d793acf1";
     // SHA-384 of 0097_hosted_snapshot_live_checkpoint.sql (#7242).
     const APPLIED_HOSTED_SNAPSHOT_LIVE_CHECKPOINT_CHECKSUM: &str = "bc296ecbededc9a6f93af4443000172eb4a5b5560551ddca06a435fd212ece7f3399546e717591e727fb318d2f8811cb";
+    // SHA-384 of 0098_detach_deleted_credential_from_profiles.sql (#7263).
+    const APPLIED_DETACH_DELETED_CREDENTIAL_FROM_PROFILES_CHECKSUM: &str = "11dd86170735fc4e3eb919855ce44f7ce3335699d254c6b58d56a9d7ec4b49022e47edccb170174d2e69a932831ec6d6";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1545,6 +1548,7 @@ mod tests {
             (95, APPLIED_BOUND_CREDENTIALS_CHECKSUM),
             (96, APPLIED_SANDBOX_RESTART_NOTICES_CHECKSUM),
             (97, APPLIED_HOSTED_SNAPSHOT_LIVE_CHECKPOINT_CHECKSUM),
+            (98, APPLIED_DETACH_DELETED_CREDENTIAL_FROM_PROFILES_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1575,8 +1579,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 97
-                    && first.iter().map(|migration| migration.0).eq(1..=97)
+                first.len() == 98
+                    && first.iter().map(|migration| migration.0).eq(1..=98)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

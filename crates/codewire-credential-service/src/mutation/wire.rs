@@ -847,7 +847,7 @@ fn error_with_install_url(error: Error, install_url: Option<&str>) -> connectrpc
         ),
         Error::InUse => (
             ConnectCode::FailedPrecondition,
-            "credential is referenced by a profile or binding",
+            "credential is still referenced by a bound Sandbox",
         ),
         Error::MustBeRevoked => (
             ConnectCode::FailedPrecondition,

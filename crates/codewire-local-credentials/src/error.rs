@@ -103,7 +103,7 @@ pub enum LocalCredentialError {
     StaleCredentialRevision,
     #[error("local credential protected entry unexpectedly already exists")]
     ProtectedEntryCollision,
-    #[error("local credential is selected by an access profile or environment")]
+    #[error("local credential is still used by a bound environment")]
     CredentialInUse,
     #[error("local access profile was not found")]
     ProfileNotFound,

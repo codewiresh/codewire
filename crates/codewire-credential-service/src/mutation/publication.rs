@@ -428,8 +428,8 @@ pub(super) async fn lifecycle(
 }
 
 /// A revoke whose provider ask relies on `fence`; with `delete`, the same
-/// transaction also deletes the credential, or changes nothing when a
-/// profile or binding still selects it (#6211).
+/// transaction also deletes the credential (detaching unbound profiles), or
+/// changes nothing when a bound Sandbox still selects it (#6211, #7263).
 pub(super) async fn fenced_revoke(
     shared: &Shared,
     scope: &Scope,
@@ -671,6 +671,11 @@ async fn apply(
             revoke_first,
             fence,
         } => {
+            shared
+                .store
+                .lock_owner_profiles_for_delete_in(tx, &scope.owner)
+                .await
+                .map_err(store_error)?;
             let record = shared
                 .store
                 .record_for_update_in(tx, &scope.owner, &id)
@@ -688,9 +693,9 @@ async fn apply(
                 // revoke step. Revoke and forget it in this same fenced
                 // transaction; profiles are unchanged and include it again on reconnect.
                 // Any other credential is revoked here only when asked to
-                // (#6211). The in-use check below then refuses a credential
-                // a profile or binding still selects, and its refusal rolls
-                // the revoke back with the rest of this transaction.
+                // (#6211). Deleting detaches it from unbound profiles
+                // atomically, while refusing a credential a bound Sandbox still
+                // selects and rolling the revoke back with the transaction.
                 check_fence(shared, tx, &id, fence.as_ref()).await?;
                 shared
                     .store
@@ -703,7 +708,7 @@ async fn apply(
             };
             shared
                 .store
-                .delete_revoked_in(tx, &scope.owner, &id, version)
+                .delete_revoked_after_profile_lock_in(tx, &scope.owner, &id, version)
                 .await
                 .map_err(store_error)?;
             Ok(None)

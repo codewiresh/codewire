@@ -115,7 +115,7 @@ pub enum PlatformCredentialError {
     /// this many more seconds (#4975).
     #[error("credential refresh is rate-limited by the provider")]
     RefreshRateLimited { retry_after_seconds: u64 },
-    #[error("credential is referenced by a current profile or environment binding")]
+    #[error("credential is referenced by a bound environment")]
     CredentialInUse,
     #[error("credential is not active")]
     Inactive,

@@ -563,9 +563,26 @@ async fn binding_cas_and_each_runtime_admission_recheck_credentials_and_catalog(
         sqlx::query("UPDATE platform_credentials SET status='active',expires_at_unix=NULL,revocation_generation=2 WHERE id=$1")
             .bind(credential.metadata.id.as_str()).execute(&db.pool).await?;
         ensure!(profiles.evaluate_grants(&context).await?.grants[0].credential_revocation_generation == 2);
-        // Simulate corruption outside the authority API: reads still fail closed.
+        // The DB trigger refuses deleting a credential a bound environment still selects (#7263).
+        let refused = sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
+            .bind(credential.metadata.id.as_str())
+            .execute(&db.pool)
+            .await
+            .expect_err("bound credential delete must be refused by trigger");
+        ensure!(
+            refused
+                .as_database_error()
+                .and_then(|err| err.code())
+                .as_deref()
+                == Some("23503")
+        );
+        // Simulate corruption outside the trigger/authority API: reads still fail closed.
+        sqlx::query("ALTER TABLE platform_credentials DISABLE TRIGGER codewire_detach_deleted_credential_from_profiles")
+            .execute(&db.pool).await?;
         sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
             .bind(credential.metadata.id.as_str()).execute(&db.pool).await?;
+        sqlx::query("ALTER TABLE platform_credentials ENABLE TRIGGER codewire_detach_deleted_credential_from_profiles")
+            .execute(&db.pool).await?;
         ensure!(profiles.evaluate_grants(&context).await == Err(Error::NotFound));
         ensure!(profiles.get_revision(&org, &profile.id, 1).await? == profile);
         Ok(())
@@ -706,12 +723,18 @@ async fn profile_publication_holds_credential_and_owner_fences_against_deletion(
         };
         blocker.commit().await?;
         let profile = tokio::time::timeout(HANG_GUARD, task).await???;
-        ensure!(tokio::time::timeout(HANG_GUARD, deleting).await?? == Err(CredentialError::CredentialInUse));
-        begin_organization_deletion(&db.pool, &admin_user(), org.id().as_str()).await?;
+        // Deletion waited for profile publication to commit, then atomically
+        // detached the credential into revision 2 while keeping revision 1
+        // immutable in history (#7263).
+        tokio::time::timeout(HANG_GUARD, deleting).await???;
         let profiles = profiles(&db);
+        let detached = profiles.get(&org, &profile.id).await?;
+        ensure!(detached.revision == 2 && detached.entries.is_empty());
+        ensure!(profiles.get_revision(&org, &profile.id, 1).await? == profile);
+        begin_organization_deletion(&db.pool, &admin_user(), org.id().as_str()).await?;
         ensure!(profiles.get(&org, &profile.id).await == Err(Error::NotFound));
         ensure!(profiles.create(&org, name("late"), BTreeMap::new()).await == Err(Error::NotFound));
-        ensure!(profiles.update(&org, &profile.id, 1, BTreeMap::new()).await == Err(Error::NotFound));
+        ensure!(profiles.update(&org, &profile.id, 2, BTreeMap::new()).await == Err(Error::NotFound));
         Ok(())
     }.await;
     db.finish(result).await
@@ -1754,7 +1777,7 @@ async fn bound_credential_bindings_keeps_hosts_after_revoke_and_expiry() -> Resu
             .await?;
 
         // Revoke the only active bound credential on `forge.vendor.example`.
-        store
+        let revoked_record = store
             .revoke(&user, &revoked_cred.metadata.id, revoked_cred.version)
             .await?;
 
@@ -1787,6 +1810,493 @@ async fn bound_credential_bindings_keeps_hosts_after_revoke_and_expiry() -> Resu
         ensure!(
             all_hosts == BTreeSet::from(["api.vendor.example.com", "forge.vendor.example.com"])
         );
+
+        // Deleting a revoked host-bound credential while a Sandbox is bound to
+        // a profile revision selecting it is refused with CredentialInUse so
+        // front-door host interception stays active (#5043, #7251, #7263).
+        ensure!(
+            store
+                .delete_revoked(&user, &revoked_cred.metadata.id, revoked_record.version)
+                .await
+                == Err(CredentialError::CredentialInUse)
+        );
+        let still_intercepted = profiles
+            .bound_credential_bindings(&ctx.environment_id)
+            .await?;
+        ensure!(still_intercepted.len() == 2);
+
+        // Once no Sandbox is bound to a revision selecting it, deleting the
+        // credential detaches its bound slot from the profile automatically.
+        profiles
+            .delete_binding(&ctx, &binding(&ctx, &profile))
+            .await?;
+        store
+            .delete_revoked(&user, &revoked_cred.metadata.id, revoked_record.version)
+            .await?;
+        let updated = profiles.get(&user, &profile.id).await?;
+        ensure!(updated.revision == 2);
+        ensure!(
+            updated.bound_entries
+                == BTreeMap::from([(
+                    codewire_access::BoundCredentialSlot::new(expired_cred.metadata.id.clone()),
+                    expired_cred.metadata.id.clone(),
+                )])
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Deleting a credential through the restricted `codewire_credential_broker`
+/// role automatically detaches it from every unbound profile selecting it
+/// (advancing each affected profile to a new revision without that entry)
+/// while preserving other slots and historical revisions (#7263).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn restricted_broker_delete_detaches_credential_from_unbound_profiles() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let user = db.user("detach-broker-user").await?;
+        let (broker_pool, _role) = db.broker_pool().await?;
+        let broker_store = codewire_platform_credentials::PlatformCredentialStore::new(
+            broker_pool.clone(),
+            Arc::new(SyntheticKek::default()),
+            builtin_provider_catalog(),
+        );
+        let removed = broker_store
+            .create(
+                &user,
+                registration("Removed", Kind::ApiKey),
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let kept = broker_store
+            .create(
+                &user,
+                CredentialRegistration {
+                    provider: ProviderId::parse("anthropic")?,
+                    authentication_kind: Kind::ApiKey,
+                    display_name: "Kept".into(),
+                    account_hint: None,
+                    expires_at_unix: None,
+                },
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let profiles = profiles(&db);
+        let first = profiles
+            .create(
+                &user,
+                name("default"),
+                BTreeMap::from([
+                    (CapabilitySlot::openai(), removed.metadata.id.clone()),
+                    (CapabilitySlot::anthropic(), kept.metadata.id.clone()),
+                ]),
+            )
+            .await?;
+        let second = profiles
+            .create(&user, name("work"), entries(&removed.metadata.id))
+            .await?;
+        let revoked = broker_store
+            .revoke(&user, &removed.metadata.id, removed.version)
+            .await?;
+
+        broker_store
+            .delete_revoked(&user, &removed.metadata.id, revoked.version)
+            .await?;
+
+        ensure!(
+            broker_store.record(&user, &removed.metadata.id).await
+                == Err(CredentialError::NotFound)
+        );
+        let first_now = profiles.get(&user, &first.id).await?;
+        ensure!(first_now.revision == 2);
+        ensure!(
+            first_now.entries
+                == BTreeMap::from([(CapabilitySlot::anthropic(), kept.metadata.id.clone())])
+        );
+        ensure!(profiles.get_revision(&user, &first.id, 1).await? == first);
+
+        let second_now = profiles.get(&user, &second.id).await?;
+        ensure!(second_now.revision == 2 && second_now.entries.is_empty());
+        ensure!(profiles.get_revision(&user, &second.id, 1).await? == second);
+
+        broker_pool.close().await;
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Deterministic Read Committed EPQ test for trigger 0098 (#7263): when two
+/// transactions concurrently delete two credentials referenced by the same
+/// unbound profile, the second transaction blocks on `FOR UPDATE OF p` inside
+/// the trigger with a snapshot that only sees revision 1. After the first
+/// transaction commits revision 2, Postgres EPQ must still return the profile
+/// row so the second transaction detaches its credential into revision 3.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn concurrent_two_credential_deletes_detach_both_without_epq_miss() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let user = db.user("epq-detach-user").await?;
+        let store = db.store(Arc::new(SyntheticKek::default()));
+        let c1 = store
+            .create(
+                &user,
+                registration("OpenAI", Kind::ApiKey),
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let c2 = store
+            .create(
+                &user,
+                CredentialRegistration {
+                    provider: ProviderId::parse("anthropic")?,
+                    authentication_kind: Kind::ApiKey,
+                    display_name: "Anthropic".into(),
+                    account_hint: None,
+                    expires_at_unix: None,
+                },
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let _r1 = store.revoke(&user, &c1.metadata.id, c1.version).await?;
+        let _r2 = store.revoke(&user, &c2.metadata.id, c2.version).await?;
+        let profiles = profiles(&db);
+        let profile = profiles
+            .create(
+                &user,
+                name("shared"),
+                BTreeMap::from([
+                    (CapabilitySlot::openai(), c1.metadata.id.clone()),
+                    (CapabilitySlot::anthropic(), c2.metadata.id.clone()),
+                ]),
+            )
+            .await?;
+
+        // Tx1 executes DELETE for c1 (bumping profile to rev 2 and holding its
+        // FOR UPDATE row lock) without committing yet.
+        let mut tx1 = db.pool.begin().await?;
+        sqlx::query("DELETE FROM public.platform_credentials WHERE id = $1")
+            .bind(c1.metadata.id.as_str())
+            .execute(&mut *tx1)
+            .await?;
+
+        // Tx2 starts DELETE for c2 concurrently; trigger 0098 must block on
+        // Tx1's row lock on `platform_access_profiles` under a rev-1 snapshot.
+        let pool2 = db.pool.clone();
+        let c2_id = c2.metadata.id.clone();
+        let tx2_handle = tokio::spawn(async move {
+            sqlx::query("DELETE FROM public.platform_credentials WHERE id = $1")
+                .bind(c2_id.as_str())
+                .execute(&pool2)
+                .await
+        });
+
+        // Wait deterministically until Tx2 is blocked on Tx1's transactionid lock.
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_stat_activity \
+                   WHERE datname = current_database() \
+                     AND state = 'active' \
+                     AND wait_event_type = 'Lock' \
+                     AND wait_event = 'transactionid' \
+                     AND query LIKE 'DELETE FROM public.platform_credentials%' \
+                 )",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "tx2 did not block on tx1 profile lock before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Committing Tx1 wakes Tx2 via EPQ; Tx2 must detach c2 from rev 2 into rev 3.
+        tx1.commit().await?;
+        tokio::time::timeout(HANG_GUARD, tx2_handle).await???;
+
+        let rev1 = profiles.get_revision(&user, &profile.id, 1).await?;
+        let rev2 = profiles.get_revision(&user, &profile.id, 2).await?;
+        let current = profiles.get(&user, &profile.id).await?;
+        ensure!(rev1.entries.len() == 2);
+        ensure!(
+            rev2.entries == BTreeMap::from([(CapabilitySlot::anthropic(), c2.metadata.id.clone())])
+        );
+        ensure!(
+            current.revision == 3 && current.entries.is_empty(),
+            "expected rev 3 with 0 entries after concurrent deletes, got rev {} entries {:?}",
+            current.revision,
+            current.entries
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Proves credential deletion pre-locks same-owner profiles before locking
+/// `platform_credentials`, matching the global `owner -> profile -> credential`
+/// lock order so concurrent profile updates cannot AB-BA deadlock (`40P01`).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn restricted_broker_delete_locks_profiles_before_credential_preventing_deadlock()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let user = db.user("lock-order-user").await?;
+        let (broker_pool, _role) = db.broker_pool().await?;
+        let broker_store = codewire_platform_credentials::PlatformCredentialStore::new(
+            broker_pool.clone(),
+            Arc::new(SyntheticKek::default()),
+            builtin_provider_catalog(),
+        );
+        let c1 = broker_store
+            .create(
+                &user,
+                registration("First", Kind::ApiKey),
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let c2 = broker_store
+            .create(
+                &user,
+                CredentialRegistration {
+                    provider: ProviderId::parse("anthropic")?,
+                    authentication_kind: Kind::ApiKey,
+                    display_name: "Second".into(),
+                    account_hint: None,
+                    expires_at_unix: None,
+                },
+                &value(OLD_VALUE),
+            )
+            .await?;
+        let r1 = broker_store
+            .revoke(&user, &c1.metadata.id, c1.version)
+            .await?;
+        let profiles = profiles(&db);
+        let profile = profiles
+            .create(
+                &user,
+                name("ordered"),
+                BTreeMap::from([
+                    (CapabilitySlot::openai(), c1.metadata.id.clone()),
+                    (CapabilitySlot::anthropic(), c2.metadata.id.clone()),
+                ]),
+            )
+            .await?;
+
+        // Simulate a concurrent profile writer that holds FOR UPDATE on the
+        // profile row and has not yet acquired FOR SHARE on `c1`.
+        let mut profile_writer = db.pool.begin().await?;
+        let _: String = sqlx::query_scalar(
+            "SELECT id FROM public.platform_access_profiles WHERE id = $1 FOR UPDATE",
+        )
+        .bind(profile.id.as_str())
+        .fetch_one(&mut *profile_writer)
+        .await?;
+
+        let deleting = {
+            let broker_store = codewire_platform_credentials::PlatformCredentialStore::new(
+                broker_pool.clone(),
+                Arc::new(SyntheticKek::default()),
+                builtin_provider_catalog(),
+            );
+            let user = user.clone();
+            let c1_id = c1.metadata.id.clone();
+            tokio::spawn(
+                async move { broker_store.delete_revoked(&user, &c1_id, r1.version).await },
+            )
+        };
+
+        // Wait until the broker delete blocks on `profile_writer`'s lock on
+        // `platform_access_profiles`.
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_stat_activity \
+                   WHERE datname = current_database() \
+                     AND state = 'active' \
+                     AND wait_event_type = 'Lock' \
+                     AND wait_event = 'tuple' \
+                     AND query LIKE 'SELECT public.codewire_platform_lock_owner%' \
+                 ) OR EXISTS ( \
+                   SELECT 1 FROM pg_catalog.pg_stat_activity \
+                   WHERE datname = current_database() \
+                     AND state = 'active' \
+                     AND wait_event_type = 'Lock' \
+                     AND wait_event = 'transactionid' \
+                     AND query LIKE 'SELECT public.codewire_platform_lock_owner%' \
+                 )",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                break;
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "broker delete did not block on profile lock before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Because broker delete pre-locks profiles BEFORE locking `c1`,
+        // `profile_writer` can immediately acquire FOR SHARE on `c1` NOWAIT
+        // with zero deadlock risk.
+        let _: String = sqlx::query_scalar(
+            "SELECT id FROM public.platform_credentials WHERE id = $1 FOR SHARE NOWAIT",
+        )
+        .bind(c1.metadata.id.as_str())
+        .fetch_one(&mut *profile_writer)
+        .await
+        .context("credential was already locked before profiles (AB-BA deadlock risk)")?;
+
+        profile_writer.commit().await?;
+        tokio::time::timeout(HANG_GUARD, deleting).await???;
+
+        let after = profiles.get(&user, &profile.id).await?;
+        ensure!(after.revision == 2);
+        ensure!(
+            after.entries
+                == BTreeMap::from([(CapabilitySlot::anthropic(), c2.metadata.id.clone())])
+        );
+        broker_pool.close().await;
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Proves `list_with_default` returns the default profile at index 0 while
+/// locking profiles in strict `id` order (even when the default has a
+/// lexicographically larger ID), and `profiles.create` serializes cleanly
+/// against `broker_store.delete_revoked` with zero `40P01` deadlocks (#7263).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn list_with_default_and_create_serialize_with_broker_delete_without_deadlock() -> Result<()>
+{
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let user = db.user("list-create-order-user").await?;
+        let (broker_pool, _role) = db.broker_pool().await?;
+        let broker_store = codewire_platform_credentials::PlatformCredentialStore::new(
+            broker_pool.clone(),
+            Arc::new(SyntheticKek::default()),
+            builtin_provider_catalog(),
+        );
+        let profiles = profiles(&db);
+        let p_a = profiles
+            .create(&user, name("alpha"), BTreeMap::new())
+            .await?;
+        let p_b = profiles
+            .create(&user, name("beta"), BTreeMap::new())
+            .await?;
+        // Make the lexicographically larger ID the default profile so
+        // `list_with_default` must lock by `id` then move default to index 0.
+        let larger = if p_a.id.as_str() > p_b.id.as_str() {
+            &p_a
+        } else {
+            &p_b
+        };
+        let smaller = if p_a.id.as_str() > p_b.id.as_str() {
+            &p_b
+        } else {
+            &p_a
+        };
+        profiles.set_default(&user, &larger.id).await?;
+        let (listed, default_id) = profiles.list_with_default(&user, None, 10).await?;
+        ensure!(default_id.as_ref() == Some(&larger.id));
+        ensure!(listed.len() == 2 && listed[0].id == larger.id && listed[1].id == smaller.id);
+
+        // Concurrently run `list_with_default`, `profiles.create`, and
+        // `broker_store.delete_revoked` across several rounds with zero 40P01.
+        for round in 0..4 {
+            let cred = broker_store
+                .create(
+                    &user,
+                    registration(&format!("Race-{round}"), Kind::ApiKey),
+                    &value(OLD_VALUE),
+                )
+                .await?;
+            let current_larger = profiles.get(&user, &larger.id).await?;
+            profiles
+                .update(
+                    &user,
+                    &larger.id,
+                    current_larger.revision,
+                    entries(&cred.metadata.id),
+                )
+                .await?;
+            let current_smaller = profiles.get(&user, &smaller.id).await?;
+            profiles
+                .update(
+                    &user,
+                    &smaller.id,
+                    current_smaller.revision,
+                    entries(&cred.metadata.id),
+                )
+                .await?;
+            let revoked = broker_store
+                .revoke(&user, &cred.metadata.id, cred.version)
+                .await?;
+
+            let list_profiles = self::profiles(&db);
+            let list_user = user.clone();
+            let list_task =
+                tokio::spawn(
+                    async move { list_profiles.list_with_default(&list_user, None, 10).await },
+                );
+
+            let create_profiles = self::profiles(&db);
+            let create_user = user.clone();
+            let create_name = name(&format!("created-{round}"));
+            let create_entries = entries(&cred.metadata.id);
+            let create_task = tokio::spawn(async move {
+                create_profiles
+                    .create(&create_user, create_name, create_entries)
+                    .await
+            });
+
+            let del_store = codewire_platform_credentials::PlatformCredentialStore::new(
+                broker_pool.clone(),
+                Arc::new(SyntheticKek::default()),
+                builtin_provider_catalog(),
+            );
+            let del_user = user.clone();
+            let del_id = cred.metadata.id.clone();
+            let del_task = tokio::spawn(async move {
+                del_store
+                    .delete_revoked(&del_user, &del_id, revoked.version)
+                    .await
+            });
+
+            let (list_res, create_res, del_res) =
+                tokio::try_join!(list_task, create_task, del_task)?;
+            let (rows, def) = list_res?;
+            ensure!(def.as_ref() == Some(&larger.id) && rows[0].id == larger.id);
+            del_res?;
+            // `create` either ran before delete (and delete detached it) or ran
+            // after delete (and failed NotFound/Inactive); never DatabaseUnavailable (40P01).
+            match create_res {
+                Ok(created) => {
+                    let now = profiles.get(&user, &created.id).await?;
+                    ensure!(now.entries.is_empty());
+                }
+                Err(Error::NotFound) => {}
+                Err(other) => anyhow::bail!("unexpected create error in round {round}: {other:?}"),
+            }
+        }
+        broker_pool.close().await;
         Ok(())
     }
     .await;

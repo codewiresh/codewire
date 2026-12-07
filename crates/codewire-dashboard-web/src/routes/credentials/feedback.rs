@@ -86,7 +86,7 @@ pub(crate) fn approved_error(code: &str) -> &'static str {
         }
         "credential-conflict" => "The credential changed. Reload and try again.",
         "credential-in-use" => {
-            "The credential is still referenced by a profile and cannot be deleted."
+            "A Sandbox is still using this credential. Update or delete that Sandbox before deleting it."
         }
         "credential-uncertain" => {
             "The credential operation may have completed. Reload and inspect it before retrying."

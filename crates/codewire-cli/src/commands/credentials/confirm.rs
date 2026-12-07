@@ -29,9 +29,11 @@ pub(crate) struct CredentialRevokeArgs {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::commands) enum Change<'a> {
     Revoke,
-    /// An active credential is revoked first.
+    /// An active credential is revoked first; any profiles currently selecting
+    /// it are named in the prompt and detached automatically (#7263).
     Delete {
         active: bool,
+        profiles: &'a [String],
     },
     /// A credential profile, asked about in its placement's words.
     DeleteProfile {
@@ -65,7 +67,9 @@ pub(in crate::commands) fn confirm(
         RemovalConfirmation::Ask => {
             let question = match change {
                 Change::Revoke => output::revoke_question(placement, name),
-                Change::Delete { active } => output::delete_question(placement, name, active),
+                Change::Delete { active, profiles } => {
+                    output::delete_question(placement, name, active, profiles)
+                }
                 Change::DeleteProfile { question } => question.to_owned(),
                 Change::DeliverSignIn { details, question } => {
                     if let Some(details) = details {
@@ -113,7 +117,15 @@ mod tests {
     #[test]
     fn nobody_to_ask_refuses_in_the_commands_own_words() {
         assert_eq!(
-            unconfirmed("local", "work", Change::Delete { active: true }, false),
+            unconfirmed(
+                "local",
+                "work",
+                Change::Delete {
+                    active: true,
+                    profiles: &[],
+                },
+                false
+            ),
             "local credential \"work\" was not deleted: `cw credentials --local delete` asks first, and there is no terminal to ask at; add `--yes` to delete it"
         );
         assert_eq!(

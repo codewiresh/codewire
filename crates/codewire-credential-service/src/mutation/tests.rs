@@ -382,23 +382,16 @@ async fn generated_lifecycle_requires_owner_current_revision_and_revoked_unrefer
                 "failed_precondition",
             )
             .await?;
-        h.rpc
-            .lifecycle_error(
-                "DeleteCredential",
-                Auth::Alice,
-                identifier,
-                2,
-                "failed_precondition",
-            )
-            .await?;
-        manager
-            .delete(&owner, &profile.id, profile.revision)
-            .await?;
+        // Deleting a revoked credential selected only by an unbound profile
+        // detaches it atomically into revision 2 (#7263).
         let (status, value) = h
             .rpc
             .lifecycle("DeleteCredential", Auth::Alice, identifier, 2)
             .await?;
         ensure!(status.is_success() && value == json!({}) && h.count().await? == 0);
+        let detached = manager.get(&owner, &profile.id).await?;
+        ensure!(detached.revision == 2 && detached.entries.is_empty());
+        ensure!(manager.get_revision(&owner, &profile.id, 1).await? == profile);
         h.rpc
             .lifecycle_error("RevokeCredential", Auth::Alice, identifier, 2, "not_found")
             .await?;

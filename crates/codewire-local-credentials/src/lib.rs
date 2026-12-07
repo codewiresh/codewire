@@ -1285,7 +1285,7 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         // metadata connection is held (#5413).
         let connection = self.material_connection()?;
         let store = MaterialStore::new(&connection, &self.protected_store);
-        if profile_or_binding_references_credential(&connection, id)? {
+        if revocation::binding_references_credential(&connection, id)? {
             return Err(LocalCredentialError::CredentialInUse);
         }
         let mut record = load_internal_credential(&connection, id, None)?;
@@ -1302,18 +1302,17 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
             // so a profile made meanwhile on the metadata connection cannot
             // come between them. Its material is deleted only after that.
             let transaction = immediate(&connection)?;
-            if profile_or_binding_references_credential(&transaction, id)? {
+            if revocation::binding_references_credential(&transaction, id)? {
                 return Err(LocalCredentialError::CredentialInUse);
             }
+            let now =
+                i64::try_from(unix_millis()?).map_err(|_| LocalCredentialError::InvalidTime)?;
+            revocation::detach_credential_from_profiles(&transaction, id, now)?;
             let changed = transaction
                 .execute(
                     "UPDATE credentials SET material_state = 'pending_delete', updated_at_unix_ms = ?2
                      WHERE id = ?1 AND material_state = 'ready'",
-                    params![
-                        id.as_str(),
-                        i64::try_from(unix_millis()?)
-                            .map_err(|_| LocalCredentialError::InvalidTime)?
-                    ],
+                    params![id.as_str(), now],
                 )
                 .map_err(database_error)?;
             if changed != 1 {
@@ -1778,12 +1777,13 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
     ) -> Result<EnvironmentAccessBindingRecord, LocalCredentialError> {
         binding.validate()?;
         let connection = self.connection()?;
-        if environment_binding_exists(&connection, &binding.environment_id)? {
+        let transaction = immediate(&connection)?;
+        if environment_binding_exists(&transaction, &binding.environment_id)? {
             return Err(LocalCredentialError::EnvironmentBindingAlreadyExists);
         }
-        derive_local_environment_grants(&connection, &binding, 1, &self.owner_id, &self.catalog)?;
+        derive_local_environment_grants(&transaction, &binding, 1, &self.owner_id, &self.catalog)?;
         let now = unix_millis()?;
-        let changed = connection
+        let changed = transaction
             .execute(
                 "INSERT INTO environment_access_bindings(
                    environment_id, profile_id, profile_revision,
@@ -1801,7 +1801,9 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         if changed != 1 {
             return Err(LocalCredentialError::CorruptMetadata);
         }
-        load_environment_access_binding(&connection, &binding.environment_id)
+        let record = load_environment_access_binding(&transaction, &binding.environment_id)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(record)
     }
 
     pub fn replace_environment_access_binding(
@@ -1819,20 +1821,21 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         };
         replacement.validate()?;
         let connection = self.connection()?;
-        let current = load_environment_access_binding(&connection, environment_id)?;
+        let transaction = immediate(&connection)?;
+        let current = load_environment_access_binding(&transaction, environment_id)?;
         if current.binding.profile_id != *expected_profile_id
             || current.binding.profile_revision != expected_profile_revision
         {
             return Err(LocalCredentialError::StaleEnvironmentBinding);
         }
         derive_local_environment_grants(
-            &connection,
+            &transaction,
             &replacement,
             1,
             &self.owner_id,
             &self.catalog,
         )?;
-        let changed = connection
+        let changed = transaction
             .execute(
                 "UPDATE environment_access_bindings
                  SET profile_id = ?4, profile_revision = ?5, updated_at_unix_ms = ?6
@@ -1852,7 +1855,9 @@ impl<S: ProtectedStore> LocalCredentialAuthority<S> {
         if changed != 1 {
             return Err(LocalCredentialError::StaleEnvironmentBinding);
         }
-        load_environment_access_binding(&connection, environment_id)
+        let record = load_environment_access_binding(&transaction, environment_id)?;
+        transaction.commit().map_err(database_error)?;
+        Ok(record)
     }
 
     pub fn get_environment_access_binding(
@@ -3195,29 +3200,6 @@ fn delete_pending_delete(
         return Err(LocalCredentialError::CorruptMetadata);
     }
     Ok(())
-}
-
-fn profile_or_binding_references_credential(
-    connection: &Connection,
-    id: &CredentialId,
-) -> Result<bool, LocalCredentialError> {
-    connection
-        .query_row(
-            "SELECT EXISTS(
-               SELECT 1 FROM profiles p
-               JOIN profile_entries e
-                 ON e.profile_id = p.id AND e.revision = p.current_revision
-               WHERE e.credential_id = ?1
-             ) OR EXISTS(
-               SELECT 1 FROM environment_access_bindings b
-               JOIN profile_entries e
-                 ON e.profile_id = b.profile_id AND e.revision = b.profile_revision
-               WHERE e.credential_id = ?1
-             )",
-            [id.as_str()],
-            |row| row.get(0),
-        )
-        .map_err(database_error)
 }
 
 fn environment_binding_exists(

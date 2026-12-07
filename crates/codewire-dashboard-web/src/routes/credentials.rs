@@ -56,6 +56,7 @@ use super::onboarding::credentials::{
     InPlaceDialogState, OnboardingReturn, render_in_place_for_onboarding,
 };
 use feedback::{approved_error, approved_message};
+use lifecycle::{CREDENTIAL_UNCERTAIN, credential_error_code, credential_mutation_error};
 pub(super) use lifecycle::{delete_credential_action, revoke_credential_action};
 pub(super) use profiles::{create_profile_action, update_profile_action};
 
@@ -385,7 +386,7 @@ async fn registry_addition_error(
     if code == ErrorCode::Unauthenticated {
         return login_redirect(&page_path(query), headers);
     }
-    match credential_error_code(code, false) {
+    match credential_error_code(code, None, false) {
         error @ CREDENTIAL_UNCERTAIN => page_error_redirect(error, dialog, query, headers),
         error => {
             reject_registry_addition(
@@ -417,7 +418,7 @@ async fn addition_error(
     if code == ErrorCode::Unauthenticated {
         return login_redirect(&page_path(query), headers);
     }
-    match credential_error_code(code, false) {
+    match credential_error_code(code, None, false) {
         error @ CREDENTIAL_UNCERTAIN => page_error_redirect(error, dialog, query, headers),
         error => reject_addition(state, headers, query, dialog, error, name).await,
     }
@@ -751,7 +752,7 @@ pub(super) async fn rename_credential_action(
     .await
     {
         Ok(()) => page_redirect("credential-renamed", false, &query, &headers),
-        Err(error) => credential_mutation_error(error.code, false, &dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, &dialog, &query, &headers),
     }
 }
 
@@ -787,7 +788,7 @@ pub(super) async fn rotate_api_key_action(
     .await
     {
         Ok(()) => page_redirect("credential-rotated", false, &query, &headers),
-        Err(error) => credential_mutation_error(error.code, false, &dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, &dialog, &query, &headers),
     }
 }
 
@@ -835,7 +836,7 @@ pub(super) async fn github_app_authorize_action(
         )
         .await
     {
-        return credential_mutation_error(error.code, false, &dialog, &query, &headers);
+        return credential_mutation_error(&error, false, &dialog, &query, &headers);
     }
     let navigation = github_install::resolve_settings_navigation(&state, &headers, &query).await;
     let callback_state = new_csrf_token();
@@ -1014,7 +1015,7 @@ pub(super) async fn github_app_callback(
                         &headers,
                     )
                 } else {
-                    credential_mutation_error(error.code, false, &dialog, &context, &headers)
+                    credential_mutation_error(&error, false, &dialog, &context, &headers)
                 }
             }
         }
@@ -1405,46 +1406,6 @@ fn mutation_error(
     page_error_redirect(mutation_error_code(code, delete), dialog, context, headers)
 }
 
-fn credential_mutation_error(
-    code: ErrorCode,
-    delete: bool,
-    dialog: &str,
-    context: &QueryParameters,
-    headers: &HeaderMap,
-) -> Response {
-    if code == ErrorCode::Unauthenticated {
-        return login_redirect(&page_path(context), headers);
-    }
-    page_error_redirect(
-        credential_error_code(code, delete),
-        dialog,
-        context,
-        headers,
-    )
-}
-
-const CREDENTIAL_UNCERTAIN: &str = "credential-uncertain";
-
-fn credential_error_code(code: ErrorCode, delete: bool) -> &'static str {
-    if matches!(
-        code,
-        ErrorCode::Aborted | ErrorCode::AlreadyExists | ErrorCode::NotFound
-    ) {
-        "credential-conflict"
-    } else if delete && code == ErrorCode::FailedPrecondition {
-        "credential-in-use"
-    } else if matches!(
-        code,
-        ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition | ErrorCode::PermissionDenied
-    ) {
-        "credential-request-failed"
-    } else {
-        // Any transport/protocol failure can lose a successful publication
-        // acknowledgement. Never encourage an automatic or blind retry.
-        CREDENTIAL_UNCERTAIN
-    }
-}
-
 // The service reports a taken name and a stale revision with one conflict
 // code, so the rename dialog names both possible causes.
 fn rename_error_code(code: ErrorCode) -> &'static str {
@@ -1585,8 +1546,7 @@ fn approved_dialog(requested: &str, data: &credentials_connect::CredentialSettin
                     || requested == row_action_dialog("credential", id, "revoke")
                         && !credential.revoked
                         && credential.oauth_provider != "github"
-                    || requested == row_action_dialog("credential", id, "delete")
-                        && (credential.revoked || credential.oauth_provider == "github"))
+                    || requested == row_action_dialog("credential", id, "delete"))
         })
     }) || claude_sign_in::approved_dialog(requested, data)
         || antigravity_sign_in::approved_dialog(requested, data)
@@ -1645,6 +1605,7 @@ mod tests {
                 reconnect_needed: false,
                 revoked: false,
                 oauth_provider: "github",
+                used_by_profiles: Vec::new(),
             }],
             profiles: vec![CredentialProfileRowView {
                 id: "00000000-0000-4000-8000-000000000002".into(),
@@ -2045,6 +2006,7 @@ mod tests {
             reconnect_needed,
             revoked: false,
             oauth_provider: "",
+            used_by_profiles: Vec::new(),
         }
     }
 
@@ -2136,7 +2098,7 @@ mod tests {
             .skip(1)
             .map(|item| item.split('>').nth(1).unwrap().split('<').next().unwrap())
             .collect();
-        assert_eq!(items, ["Rename", "Replace token", "Revoke"]);
+        assert_eq!(items, ["Rename", "Replace token", "Revoke", "Delete"]);
         // Expiring soon still works: no row-level action yet.
         assert!(!primary.contains("cw-credential-reconnect"));
         let replace = dialogs
@@ -2636,7 +2598,7 @@ mod tests {
             "/settings/credentials/?error=credential-invalid&dialog=add-openai-api-key"
         );
         let response = credential_mutation_error(
-            ErrorCode::Unavailable,
+            &connectrpc::ConnectError::new(ErrorCode::Unavailable, "synthetic"),
             false,
             "add-openai-api-key",
             &QueryParameters::default(),

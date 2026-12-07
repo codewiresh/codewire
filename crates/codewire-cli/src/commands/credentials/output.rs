@@ -285,15 +285,7 @@ pub(in crate::commands) fn deleted(placement: &str, name: &str) -> String {
     format!("{placement} credential {name:?} deleted.")
 }
 
-/// The question before `delete`, the same in both placements: an active
-/// credential is revoked first (#4717 C6).
-pub(in crate::commands) fn delete_question(placement: &str, name: &str, active: bool) -> String {
-    if active {
-        format!("Revoke and delete {placement} credential {name:?}?")
-    } else {
-        format!("Delete {placement} credential {name:?}?")
-    }
-}
+pub(in crate::commands) use delete_refusal::{BoundHolder, BoundRevision, delete_question};
 
 /// The question before `revoke`, the same in both placements.
 pub(in crate::commands) fn revoke_question(placement: &str, name: &str) -> String {
@@ -459,6 +451,7 @@ pub(in crate::commands) fn rotation_notice(
     )
 }
 
+pub(in crate::commands) mod delete_refusal;
 pub(in crate::commands) mod save_refusal;
 pub(in crate::commands) mod withheld;
 
@@ -631,68 +624,10 @@ pub(in crate::commands) mod refusal {
     /// `rotate` on a credential that comes from a provider sign-in.
     pub(in crate::commands) const ROTATE_CONNECTED: &str = "this credential comes from a provider sign-in, so it isn't pasted; reconnect it with `cw credentials connect` and its --name";
 
-    /// `delete` of a credential a profile selects (#4717 C6).
-    pub(in crate::commands) fn in_use(
-        placement: &str,
-        name: &str,
-        profile: &str,
-        slot: &str,
-    ) -> String {
-        format!(
-            "{placement} credential {name:?} is selected by profile {profile:?}; free it with `cw credentials --{placement} --profile {profile} unset {slot}`"
-        )
-    }
-
-    /// `delete` of a credential local VMs or cloud Sandboxes still use:
-    /// each was made with an earlier revision of a profile that selected it,
-    /// and keeps it until `cw update` moves it to the profile as it is now
-    /// (#6128, #6211). `vms` is each one's name and its profile's.
-    pub(in crate::commands) fn held_by_vms(
-        placement: &str,
-        name: &str,
-        vms: &[(String, String)],
-    ) -> String {
-        let mut profiles: Vec<&str> = vms.iter().map(|(_, profile)| profile.as_str()).collect();
-        profiles.sort_unstable();
-        profiles.dedup();
-        let names = vms.iter().map(|(vm, _)| vm.as_str()).collect::<Vec<_>>();
-        let (one, several, prefix) = if placement == "local" {
-            ("local VM", "local VMs", "local")
-        } else {
-            ("Sandbox", "Sandboxes", "platform")
-        };
-        let (noun, which, vm) = match names.as_slice() {
-            [only] => (one, "it", *only),
-            _ => (several, "each", "NAME"),
-        };
-        let (made_with, profile) = match profiles.as_slice() {
-            [one] => (format!("an earlier version of profile {one:?}"), *one),
-            _ => (
-                format!(
-                    "earlier versions of profiles {}",
-                    profiles
-                        .iter()
-                        .map(|profile| format!("{profile:?}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                "PROFILE",
-            ),
-        };
-        format!(
-            "{placement} credential {name:?} is still used by {noun} {}, made with {made_with}; move {which} to the profile as it is now with `cw update {vm} --profile {prefix}:{profile}`, or remove {which} with `cw rm {vm}`",
-            names.join(", ")
-        )
-    }
-
-    /// A cloud `delete` the service refused because something still uses the
-    /// credential that the check before it did not find, such as a Sandbox
-    /// in an organization this account can't list (#6211). Nothing changed.
-    pub(in crate::commands) fn still_in_use(placement: &str, name: &str) -> String {
-        format!(
-            "{placement} credential {name:?} was not deleted: a profile or a Sandbox still uses it, and it was not revoked; free it, then delete it again"
-        )
-    }
+    pub(in crate::commands) use super::delete_refusal::{
+        held_by_vms, in_profiles_on_older_server, revoked_not_deleted, revoked_pending_removal,
+        still_in_use,
+    };
 
     /// `revoke`, `delete`, or a sign-in profile `set` with nobody to ask and no
     /// `--yes`, as `cw rm` refuses.
@@ -720,30 +655,6 @@ pub(in crate::commands) mod refusal {
             )
         };
         format!("{placement} {what} {name:?} was not {past}: {why}; add `--yes` to {action} it")
-    }
-
-    /// `delete` whose revoke succeeded and whose delete failed or may not
-    /// have reached the store: running `delete` again finishes it either way.
-    /// The command names it as `PROVIDER/NAME`, which another provider's
-    /// credential of the same name can't make ambiguous (#4928).
-    pub(in crate::commands) fn revoked_not_deleted(
-        placement: &str,
-        provider: &str,
-        name: &str,
-    ) -> String {
-        let again = crate::commands::platform_commands::shell_word(&format!("{provider}/{name}"));
-        format!(
-            "{placement} credential {name:?} was revoked, but may not have been deleted; run `cw credentials --{placement} delete {again}` again"
-        )
-    }
-
-    /// A local `delete` that revoked the credential and moved it out of the
-    /// listing, then failed to remove its stored copy: the local credential
-    /// store finishes that when it next starts (#6128).
-    pub(in crate::commands) fn revoked_pending_removal(name: &str) -> String {
-        format!(
-            "local credential {name:?} was revoked and is no longer listed, but its stored copy may not have been removed yet; the local credential store removes it when it next starts"
-        )
     }
 
     /// `unset` of a slot the profile doesn't select.
@@ -1867,39 +1778,73 @@ mod delete_tests {
     #[test]
     fn delete_asks_and_refuses_in_the_placements_words() {
         assert_eq!(
-            delete_question("local", "work", true),
+            delete_question("local", "work", true, &[]),
             "Revoke and delete local credential \"work\"?"
         );
         assert_eq!(
-            delete_question("cloud", "work", false),
+            delete_question("cloud", "work", false, &[]),
             "Delete cloud credential \"work\"?"
         );
         assert_eq!(
-            refusal::in_use("local", "work", "daily", "codex"),
-            "local credential \"work\" is selected by profile \"daily\"; free it with `cw credentials --local --profile daily unset codex`"
-        );
-        // A VM made with an earlier revision (#6128): one VM, then several
-        // across two profiles.
-        let vm = |vm: &str, profile: &str| (vm.to_owned(), profile.to_owned());
-        assert_eq!(
-            refusal::held_by_vms("local", "work", &[vm("dev", "daily")]),
-            "local credential \"work\" is still used by local VM dev, made with an earlier version of profile \"daily\"; move it to the profile as it is now with `cw update dev --profile local:daily`, or remove it with `cw rm dev`"
+            delete_question("cloud", "work", true, &["default".to_owned()]),
+            "Revoke and delete cloud credential \"work\"? It will also be removed from profile \"default\"."
         );
         assert_eq!(
-            refusal::held_by_vms("local", "work", &[vm("dev", "daily"), vm("web", "daily")]),
-            "local credential \"work\" is still used by local VMs dev, web, made with an earlier version of profile \"daily\"; move each to the profile as it is now with `cw update NAME --profile local:daily`, or remove each with `cw rm NAME`"
+            delete_question(
+                "local",
+                "work",
+                false,
+                &["default".to_owned(), "work".to_owned()]
+            ),
+            "Delete local credential \"work\"? It will also be removed from profiles \"default\", \"work\"."
+        );
+        // A VM or Sandbox holding a credential (#6128, #6211, #7263): earlier
+        // revision vs current revision, plus mixed.
+        let earlier = |vm: &str, profile: &str| BoundHolder {
+            environment: vm.to_owned(),
+            profile: profile.to_owned(),
+            revision: BoundRevision::Earlier,
+        };
+        let current = |vm: &str, profile: &str| BoundHolder {
+            environment: vm.to_owned(),
+            profile: profile.to_owned(),
+            revision: BoundRevision::Current,
+        };
+        assert_eq!(
+            refusal::held_by_vms("local", "work", &[earlier("dev", "daily")]),
+            "local credential \"work\" is still used by local VM dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile local:daily` or remove it with `cw rm dev`"
         );
         assert_eq!(
-            refusal::held_by_vms("local", "work", &[vm("dev", "same"), vm("web", "daily")]),
-            "local credential \"work\" is still used by local VMs dev, web, made with earlier versions of profiles \"daily\", \"same\"; move each to the profile as it is now with `cw update NAME --profile local:PROFILE`, or remove each with `cw rm NAME`"
+            refusal::held_by_vms(
+                "local",
+                "work",
+                &[earlier("dev", "daily"), earlier("web", "daily")]
+            ),
+            "local credential \"work\" is still used by local VMs dev, web (earlier revision of profile \"daily\"); update each with `cw update NAME --profile local:daily` or remove each with `cw rm NAME`"
         );
         assert_eq!(
-            refusal::held_by_vms("cloud", "work", &[vm("dev", "daily")]),
-            "cloud credential \"work\" is still used by Sandbox dev, made with an earlier version of profile \"daily\"; move it to the profile as it is now with `cw update dev --profile platform:daily`, or remove it with `cw rm dev`"
+            refusal::held_by_vms(
+                "local",
+                "work",
+                &[earlier("dev", "same"), earlier("web", "daily")]
+            ),
+            "local credential \"work\" is still used by local VMs dev, web (earlier revision of profiles \"daily\", \"same\"); update each with `cw update NAME --profile local:PROFILE` or remove each with `cw rm NAME`"
         );
         assert_eq!(
-            refusal::held_by_vms("cloud", "work", &[vm("dev", "daily"), vm("web", "daily")]),
-            "cloud credential \"work\" is still used by Sandboxes dev, web, made with an earlier version of profile \"daily\"; move each to the profile as it is now with `cw update NAME --profile platform:daily`, or remove each with `cw rm NAME`"
+            refusal::held_by_vms("cloud", "work", &[earlier("dev", "daily")]),
+            "cloud credential \"work\" is still used by Sandbox dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile platform:daily` or remove it with `cw rm dev`"
+        );
+        assert_eq!(
+            refusal::held_by_vms("cloud", "work", &[current("dev", "daily")]),
+            "cloud credential \"work\" is still used by Sandbox dev (profile \"daily\"); remove it from profile \"daily\", move it to another profile with `cw update dev --profile platform:OTHER_PROFILE`, or remove it with `cw rm dev`"
+        );
+        assert_eq!(
+            refusal::held_by_vms(
+                "cloud",
+                "work",
+                &[current("dev", "daily"), earlier("web", "daily")]
+            ),
+            "cloud credential \"work\" is still used by Sandboxes dev, web (profile \"daily\"); remove it from any current profile that still selects it, update each to a profile revision without it, or remove each with `cw rm NAME`"
         );
         assert_eq!(
             revoke_question("cloud", "work"),

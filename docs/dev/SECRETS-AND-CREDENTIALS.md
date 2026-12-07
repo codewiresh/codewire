@@ -446,26 +446,39 @@ silently select an identity. Profiles retain immutable revisions and current
 user/organization authorization. Editing a personal profile automatically
 advances existing environment bindings to the new revision and hot-syncs running
 environments (#6736); organization profiles keep rebind-only semantics (#6354).
-So a local credential is in use while a profile selects
-it or a local VM is bound to a profile revision that does, and
-`cw credentials --local delete` of one in use changes nothing: it is refused
-before any revoke. The refusal names the profile and the `unset` that frees
-it, or the VMs and the `cw update NAME --profile local:PROFILE` that moves each
-to the profile as it is now, or `cw rm NAME` (#6128). Otherwise one store
-step revokes it, asks its provider and removes it; if removing the stored
-copy fails after the revoke, the credential is no longer listed and the store
-finishes the removal when it next starts. `cw credentials --cloud delete` is
-the same (#6211). It is refused before the question when a profile selects
-the credential, naming the `unset`, or when a Sandbox is bound to an earlier
-revision that does, naming the `cw update NAME --profile platform:PROFILE`
-that moves it, or `cw rm NAME`. Otherwise one `DeleteCredential` with
-`revoke_first` runs the in-use check, the revoke and the delete in one
-transaction under the credential's row lock, so a credential something still
-uses is refused unrevoked (`CREDENTIAL_IN_USE`). Only then is the provider
-asked, with the token read before the transaction under the refresh fence,
-and `provider_revocation` reports its answer. A service from before
-`revoke_first` refuses an active credential's delete and changes nothing; `cw`
-then revokes and deletes in two steps after the same check. Codewire revocation stops Codewire use at once. Where
+Deleting a credential automatically detaches it from any profile whose current
+revision selects it (advancing each affected profile to a new revision without
+that entry atomically with the delete, leaving earlier revisions immutable and
+metadata-only, #7263). A credential remains in use while a local VM or hosted
+Sandbox is bound to a profile revision (current or earlier) that selects it —
+preserving runtime admission and `#5043` host-bound interception for live
+Sandboxes (#7251) — and deleting one held by a bound VM or Sandbox changes
+nothing: it is refused before any revoke. Locally, `cw credentials --local delete` names the bound VMs: when a VM is on an
+earlier revision of a profile that no longer selects the credential it suggests
+`cw update NAME --profile local:PROFILE` or `cw rm NAME`; when the profile's
+current revision still selects the credential it directs the user to remove it
+from that profile, switch to another profile (`cw update NAME --profile
+local:OTHER_PROFILE`), or run `cw rm NAME` (#6128, #7263).
+Otherwise one store step detaches affected profiles, revokes the credential,
+asks its provider and removes it; if removing the stored copy fails after the
+revoke, the credential is no longer listed and the store finishes the removal
+when it next starts. `cw credentials --cloud delete` is the same (#6211, #7263).
+It is refused before the question when a Sandbox is bound to a profile revision
+that selects the credential, giving the matching next step for earlier-revision
+vs current-revision bindings (`cw update NAME --profile platform:PROFILE` when
+the profile already moved past it, or removing it from the profile / switching
+profiles / `cw rm NAME` when the current revision still selects it). Otherwise
+one `DeleteCredential` with `revoke_first` runs the bound-Sandbox check, the
+revoke, the profile detach and the delete in one transaction under the
+credential's row lock, so a credential a bound Sandbox still uses is refused
+unrevoked (`CREDENTIAL_IN_USE`). Only then is the provider asked, with the token read
+before the transaction under the refresh fence, and `provider_revocation`
+reports its answer. The dashboard's Settings → Credentials page uses the same
+one-step `DeleteCredential` (`revoke_first` when active) for active or revoked
+credentials, naming any profiles the credential will be removed from in plain
+dialog copy (#7263). A service from before `revoke_first` refuses an active
+credential's delete and changes nothing; `cw` then revokes and deletes in two
+steps after the same check. Codewire revocation stops Codewire use at once. Where
 the provider offers a revocation Codewire can ask for, revoking also asks it,
 and `cw` reports the answer ([Revoking at the provider](#revoking-at-the-provider));
 it is never a promise of provider-side logout.

@@ -1003,12 +1003,29 @@ async fn owner_only_rpc_keeps_material_out_of_metadata_and_recovers_process_loss
     );
     assert!(!incompatible.message().contains("synthetic"));
 
+    let bound_env = EnvironmentId::parse("rpc-delete-in-use-env").unwrap();
+    client
+        .create_environment_access_binding(&EnvironmentAccessBinding {
+            environment_id: bound_env.clone(),
+            profile_id: profile.profile.id.clone(),
+            profile_revision: profile.profile.revision,
+        })
+        .await
+        .unwrap();
     let in_use = client
         .delete_credential(&credential.metadata.id)
         .await
         .unwrap_err();
     assert_eq!(in_use.code(), Code::FailedPrecondition);
     assert!(!in_use.message().contains("synthetic"));
+    client
+        .delete_environment_access_binding(
+            &bound_env,
+            &profile.profile.id,
+            profile.profile.revision,
+        )
+        .await
+        .unwrap();
 
     let rotated = client
         .rotate_credential_material(

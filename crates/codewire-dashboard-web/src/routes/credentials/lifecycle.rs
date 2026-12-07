@@ -2,15 +2,18 @@
 //! the exact revision the page showed.
 
 use axum::{Form, extract::State, http::HeaderMap, response::Response};
+use connectrpc::{ConnectError, ErrorCode};
 
 use super::{
-    CredentialQuery, CredentialRevisionSubmission, QueryParameters, credential_mutation_error,
-    mutation_cookie, page_error_redirect, page_redirect, row_action_dialog, valid_generation,
+    CredentialQuery, CredentialRevisionSubmission, QueryParameters, mutation_cookie,
+    page_error_redirect, page_path, page_redirect, row_action_dialog, valid_generation,
 };
 use crate::{
     credentials_connect::{self, DeleteError, GitHubAnswer},
     environment_source_forms::exact_id,
+    response::login_redirect,
     state::AppState,
+    view::connect_error_reason,
 };
 
 pub(in crate::routes) async fn revoke_credential_action(
@@ -81,10 +84,57 @@ async fn credential_revision_action(
             return page_error_redirect(GITHUB_REVOKED_NOT_REMOVED, &dialog, &query, &headers);
         }
         Err(DeleteError::Unchanged(error)) => {
-            return credential_mutation_error(error.code, delete, &dialog, &query, &headers);
+            return credential_mutation_error(&error, delete, &dialog, &query, &headers);
         }
     };
     page_redirect(done, false, &query, &headers)
+}
+
+pub(super) const CREDENTIAL_UNCERTAIN: &str = "credential-uncertain";
+
+pub(super) fn credential_mutation_error(
+    error: &ConnectError,
+    delete: bool,
+    dialog: &str,
+    context: &QueryParameters,
+    headers: &HeaderMap,
+) -> Response {
+    if error.code == ErrorCode::Unauthenticated {
+        return login_redirect(&page_path(context), headers);
+    }
+    let reason = connect_error_reason(error);
+    page_error_redirect(
+        credential_error_code(error.code, reason.as_deref(), delete),
+        dialog,
+        context,
+        headers,
+    )
+}
+
+pub(super) fn credential_error_code(
+    code: ErrorCode,
+    reason: Option<&str>,
+    delete: bool,
+) -> &'static str {
+    if matches!(
+        code,
+        ErrorCode::Aborted | ErrorCode::AlreadyExists | ErrorCode::NotFound
+    ) || (code == ErrorCode::FailedPrecondition && reason == Some("CREDENTIAL_REVISION_CHANGED"))
+    {
+        "credential-conflict"
+    } else if delete && code == ErrorCode::FailedPrecondition && reason == Some("CREDENTIAL_IN_USE")
+    {
+        "credential-in-use"
+    } else if matches!(
+        code,
+        ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition | ErrorCode::PermissionDenied
+    ) {
+        "credential-request-failed"
+    } else {
+        // Any transport/protocol failure can lose a successful publication
+        // acknowledgement. Never encourage an automatic or blind retry.
+        CREDENTIAL_UNCERTAIN
+    }
 }
 
 const GITHUB_REVOKED_NOT_REMOVED: &str = "github-revoked-not-removed";

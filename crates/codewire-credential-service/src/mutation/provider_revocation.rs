@@ -83,8 +83,9 @@ impl CredentialMutationOwner {
     /// Revokes the exact revision, then asks its provider to revoke its
     /// token, both in one owned worker. Codewire's own revoke failing asks
     /// nothing. With `delete`, the revoke's transaction also deletes the
-    /// credential (#6211): one a profile or binding still selects is refused
-    /// as in use, stays as it was, and its provider is not asked.
+    /// credential (detaching unbound profiles, #6211, #7263): one a bound
+    /// Sandbox still selects is refused as in use, stays as it was, and its
+    /// provider is not asked.
     pub(crate) async fn revoke(
         &self,
         authority: CredentialMutationAuthority,

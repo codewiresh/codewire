@@ -27,8 +27,8 @@ use crate::state::AppState;
 use crate::time_display::calendar_date;
 use crate::transport::BrowserTransport;
 use crate::view::{
-    CredentialAttentionView, CredentialChoiceView, CredentialChoicesView,
-    CredentialProfileEntryView, CredentialProfileRowView, CredentialRowView,
+    CredentialAttentionView, CredentialChoiceView, CredentialChoicesView, CredentialProfileRowView,
+    CredentialRowView,
 };
 
 mod lifecycle;
@@ -39,6 +39,8 @@ mod live_check;
 pub(crate) use live_check::live_check_allowed;
 mod profile_edit;
 pub(crate) use profile_edit::{EditReach, ProfileEditError, ReachedEnvironment, update_profile};
+mod profile_usage;
+use profile_usage::{IndexedCredential, build_profile_rows_and_usage};
 mod enrollment_failure;
 pub(crate) use enrollment_failure::github_authorization_feedback;
 use enrollment_failure::{failed, failed_error};
@@ -1103,14 +1105,14 @@ fn build_settings_data_at(
         }
         credential_index.insert(
             credential.id.clone(),
-            (
-                credential_display_name(&credential).to_owned(),
+            IndexedCredential {
+                display_name: credential_display_name(&credential).to_owned(),
                 slot,
                 form,
                 status,
                 status_tone,
                 withheld,
-            ),
+            },
         );
         let account_hint = if slot == "registry" {
             credential
@@ -1179,111 +1181,11 @@ fn build_settings_data_at(
             ssh_public_key,
             ssh_fingerprint,
             public_key_id: format!("credential-public-key-{index}"),
+            used_by_profiles: Vec::new(),
         });
     }
 
-    let mut seen_profiles = BTreeSet::new();
-    let github_connection = credential_index
-        .iter()
-        .find(|(_, (_, slot, _, _, _, _))| *slot == "github")
-        .map(|(id, (name, _, _, status, tone, withheld))| {
-            (id.clone(), name.clone(), *status, *tone, *withheld)
-        });
-    let mut profile_rows = Vec::with_capacity(profiles.len());
-    for profile in profiles {
-        if exact_id(&profile.id).is_err()
-            || !seen_profiles.insert(profile.id.clone())
-            || codewire_access::AccessProfileName::parse(&profile.name).is_err()
-            || profile.revision == 0
-            || profile.revision > i64::MAX as u64
-            || profile.entries.len() > 32
-        {
-            return Err(invalid_metadata());
-        }
-        let mut selected = BTreeMap::new();
-        let mut selected_registries = Vec::new();
-        let mut entries = Vec::with_capacity(profile.entries.len());
-        let mut attention = Vec::new();
-        for entry in profile.entries {
-            let Some((credential_name, credential_slot, form, status, status_tone, withheld)) =
-                credential_index.get(&entry.credential_id)
-            else {
-                return Err(invalid_metadata());
-            };
-            let is_bound_slot = entry
-                .capability_slot
-                .strip_prefix("bound/")
-                .is_some_and(|bound_id| bound_id == entry.credential_id);
-            let is_bound_registry = *credential_slot == "registry" && is_bound_slot;
-            let is_bound_token = *credential_slot == "bound" && is_bound_slot;
-            if (!(is_bound_registry || is_bound_token) && entry.capability_slot != *credential_slot)
-                || selected
-                    .insert(entry.capability_slot.clone(), entry.credential_id.clone())
-                    .is_some()
-            {
-                return Err(invalid_metadata());
-            }
-            if is_bound_registry {
-                selected_registries.push(entry.credential_id.clone());
-            }
-            let label = if is_bound_registry {
-                "Container registry"
-            } else if is_bound_token {
-                "Host-bound token"
-            } else {
-                slot_label(&entry.capability_slot).ok_or_else(invalid_metadata)?
-            };
-            entries.push(CredentialProfileEntryView {
-                slot: label,
-                credential: credential_name.clone(),
-                status,
-                status_tone,
-            });
-            if *withheld {
-                attention.push(attention_view(form, &entry.credential_id));
-            }
-        }
-        // Every profile includes the account's one GitHub connection. Show it,
-        // or show it as missing until the account connects GitHub. A missing
-        // connection grants nothing, so only an unusable one needs Reconnect.
-        let (credential, status, status_tone) = github_connection.as_ref().map_or_else(
-            || ("missing".to_owned(), "Connect GitHub", "warning"),
-            |(id, account, status, status_tone, withheld)| {
-                if *withheld {
-                    attention.push(attention_view("github", id));
-                }
-                (format!("@{account}"), *status, *status_tone)
-            },
-        );
-        entries.push(CredentialProfileEntryView {
-            slot: "GitHub",
-            credential,
-            status,
-            status_tone,
-        });
-        entries.sort_by(|a, b| a.slot.cmp(b.slot));
-        // Each notice starts with its capability, so this is the entry order.
-        attention.sort_unstable_by_key(|attention| attention.notice);
-        profile_rows.push(CredentialProfileRowView {
-            id: profile.id,
-            name: profile.name,
-            revision: profile.revision,
-            is_default: profile.is_default,
-            entries,
-            attention,
-            codex: selected.remove("codex").unwrap_or_default(),
-            openai: selected.remove("openai").unwrap_or_default(),
-            anthropic: selected.remove("anthropic").unwrap_or_default(),
-            gemini: selected.remove("gemini").unwrap_or_default(),
-            antigravity: selected.remove("antigravity").unwrap_or_default(),
-            gmail: selected.remove("gmail").unwrap_or_default(),
-            slack: selected.remove("slack").unwrap_or_default(),
-            messaging: selected.remove("messaging").unwrap_or_default(),
-            notion: selected.remove("notion").unwrap_or_default(),
-            ssh: selected.remove("ssh").unwrap_or_default(),
-            registries: selected_registries,
-        });
-    }
+    let profile_rows = build_profile_rows_and_usage(profiles, &credential_index, &mut rows)?;
 
     Ok(CredentialSettingsData {
         credentials: rows,

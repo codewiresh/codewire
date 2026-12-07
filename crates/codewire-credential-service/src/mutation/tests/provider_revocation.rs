@@ -822,7 +822,7 @@ fn refused_in_use(status: StatusCode, value: &Value) -> Result<()> {
         "{value}"
     );
     ensure!(
-        value["message"] == "credential is referenced by a profile or binding",
+        value["message"] == "credential is still referenced by a bound Sandbox",
         "{value}"
     );
     let detail = value["details"][0]["value"].as_str().unwrap_or_default();
@@ -890,14 +890,24 @@ async fn a_revoke_first_delete_revokes_deletes_and_then_asks_the_provider() -> R
 
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL, executable TMPDIR and owned Linux tmpfs"]
-async fn a_revoke_first_delete_a_profile_selects_is_refused_and_asks_nothing() -> Result<()> {
+async fn a_revoke_first_delete_detaches_unbound_profiles_and_asks_the_provider() -> Result<()> {
     let (h, provider) = Harness::with_provider_revocation(http::StatusCode::OK).await?;
     let result = async {
         let record = codex(&h).await?;
-        daily(&h, &record).await?;
+        let (manager, profile) = daily(&h, &record).await?;
         let (status, value) = delete_revoking(&h, &record).await?;
-        refused_in_use(status, &value)?;
-        unchanged(&h, &provider, &record).await
+        ensure!(status.is_success(), "{value}");
+        ensure!(
+            value
+                == json!({"providerRevocation": {"outcome": "PROVIDER_REVOCATION_OUTCOME_CONFIRMED"}}),
+            "{value}"
+        );
+        ensure!(h.count().await? == 0);
+        ensure!(provider.sent().len() == 1);
+        let detached = manager.get(&alice()?, &profile.id).await?;
+        ensure!(detached.revision == 2 && detached.entries.is_empty());
+        ensure!(manager.get_revision(&alice()?, &profile.id, 1).await? == profile);
+        Ok(())
     }
     .await;
     h.finish(result).await

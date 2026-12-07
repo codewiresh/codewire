@@ -66,10 +66,13 @@ impl From<ConnectError> for DeleteError {
     }
 }
 
-/// Deletes a revoked credential, or disconnects GitHub, the account's one
-/// connection: an active one is revoked first, as the CLI's delete does, so
-/// GitHub is asked to revoke its access token, then the revoked revision is
-/// deleted. Returns what GitHub said, for a GitHub connection that was active.
+/// Deletes an active or revoked credential, or disconnects GitHub.
+///
+/// For non-GitHub credentials, one `DeleteCredential` RPC (`revoke_first` when
+/// active) atomically revokes if needed, detaches unbound profiles, and deletes
+/// the record — or refuses unchanged if a bound Sandbox still uses it (#7263).
+/// For an active GitHub connection, revokes first so GitHub's revocation answer
+/// and partial-delete recovery stay explicit (#4717 C6).
 pub(crate) async fn delete_credential(
     state: &AppState,
     cookie: HeaderValue,
@@ -78,33 +81,45 @@ pub(crate) async fn delete_credential(
 ) -> Result<Option<GitHubAnswer>, DeleteError> {
     let current = get_exact_credential(state, cookie.clone(), &credential_id).await?;
     let active = current.status != CredentialStatus::Revoked;
-    if current.revocation_generation != expected_generation
-        || active && !is_github_connection(&current)
-    {
+    if current.revocation_generation != expected_generation {
         return Err(ConnectError::aborted("credential metadata changed").into());
     }
-    let (revision, answer) = if active {
-        let (revision, answer) =
-            revoke_github(state, cookie.clone(), current, expected_generation).await?;
-        (revision, Some(answer))
-    } else {
-        (expected_generation, None)
-    };
-    let deleted = mutation_client(state, cookie)
+    if is_github_connection(&current) {
+        let (revision, answer) = if active {
+            let (revision, answer) =
+                revoke_github(state, cookie.clone(), current, expected_generation).await?;
+            (revision, Some(answer))
+        } else {
+            (expected_generation, None)
+        };
+        let deleted = mutation_client(state, cookie)
+            .delete_credential(DeleteCredentialRequest {
+                credential_id,
+                expected_revocation_generation: revision,
+                ..Default::default()
+            })
+            .await;
+        return match deleted {
+            Ok(_) => Ok(answer),
+            // The revoke held, so the person is told GitHub is disconnected.
+            // Disconnecting again can't meet InUse: no profile entry can name a
+            // GitHub credential (`platform_access_profile_entries_slot_check`).
+            Err(_) if answer.is_some() => Err(DeleteError::RevokedNotRemoved),
+            Err(error) => Err(error.into()),
+        };
+    }
+    if active && expected_generation >= i64::MAX as u64 {
+        return Err(invalid_metadata().into());
+    }
+    mutation_client(state, cookie)
         .delete_credential(DeleteCredentialRequest {
             credential_id,
-            expected_revocation_generation: revision,
+            expected_revocation_generation: expected_generation,
+            revoke_first: active,
             ..Default::default()
         })
-        .await;
-    match deleted {
-        Ok(_) => Ok(answer),
-        // The revoke held, so the person is told GitHub is disconnected.
-        // Disconnecting again can't meet InUse: no profile entry can name a
-        // GitHub credential (`platform_access_profile_entries_slot_check`).
-        Err(_) if answer.is_some() => Err(DeleteError::RevokedNotRemoved),
-        Err(error) => Err(error.into()),
-    }
+        .await?;
+    Ok(None)
 }
 
 /// Revokes the exact GitHub revision; Codewire's revoke failing stops the

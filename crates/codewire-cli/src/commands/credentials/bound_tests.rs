@@ -238,21 +238,32 @@ async fn local_add_bound_profile_set_unset_and_delete_gate_work_end_to_end() {
         Some(&["dev".to_owned()][..])
     );
 
-    // 4. `delete` refuses while selected in profile, naming profile and `unset bound`.
+    // 4. `delete` refuses while a local VM is bound to the profile revision
+    //    selecting `forge-api`, naming the VM without a dead-end update hint (#5043, #7263).
+    let vm_env = codewire_access::EnvironmentId::parse("bound-test-vm").unwrap();
+    client
+        .create_environment_access_binding(&codewire_access::EnvironmentAccessBinding {
+            environment_id: vm_env,
+            profile_id: profiles[0].profile.id.clone(),
+            profile_revision: profiles[0].profile.revision,
+        })
+        .await
+        .expect("bind local vm");
     let delete_err = delete::delete_credential_naming_vms(
         &mut client,
         CredentialDeleteArgs {
             credential: Some("forge-api".into()),
             yes: true,
         },
-        || async { std::collections::BTreeMap::new() },
+        || async { std::collections::BTreeMap::from([("bound-test-vm".into(), "dev-vm".into())]) },
     )
     .await
     .unwrap_err();
     let msg = format!("{delete_err:#}");
     assert!(
-        msg.contains("unset bound forge-api"),
-        "delete refusal should name `unset bound forge-api`, got: {msg}"
+        msg.contains("local VM dev-vm (profile \"dev\")")
+            && !msg.contains("cw update dev-vm --profile local:dev"),
+        "delete refusal should name bound VM without dead-end update hint, got: {msg}"
     );
 
     // 5. `unset bound` without a name refuses when multiple bound entries exist.

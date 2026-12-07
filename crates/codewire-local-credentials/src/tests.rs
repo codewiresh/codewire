@@ -1758,7 +1758,7 @@ fn names_are_unique_case_insensitively_and_metadata_lifecycle_is_explicit() {
 }
 
 #[test]
-fn profile_revisions_are_immutable_and_only_current_references_block_deletion() {
+fn profile_revisions_are_immutable_and_unbound_deletion_detaches_current_revision() {
     let temp = TempDir::new().expect("temporary directory");
     let store = TestProtectedStore::new(ProtectedStorePersistence::OperatingSystem);
     let authority = LocalCredentialAuthority::open(&authority_root(&temp), store, catalog())
@@ -1775,10 +1775,6 @@ fn profile_revisions_are_immutable_and_only_current_references_block_deletion() 
             profile_entries(&first.metadata.id),
         )
         .expect("create profile");
-    assert_eq!(
-        authority.delete_credential(&first.metadata.id),
-        Err(LocalCredentialError::CredentialInUse)
-    );
 
     let revision_two = authority
         .update_profile(&profile.profile.id, 1, profile_entries(&second.metadata.id))
@@ -1822,17 +1818,28 @@ fn profile_revisions_are_immutable_and_only_current_references_block_deletion() 
             .entries[&CapabilitySlot::codex()],
         first.metadata.id
     );
+    // Deleting a credential referenced only by an unbound profile detaches it
+    // atomically into revision 3 while keeping revision 2 in history (#7263).
+    authority
+        .delete_credential(&second.metadata.id)
+        .expect("delete detaches unbound profile");
+    let detached = authority
+        .get_profile(&profile.profile.id)
+        .expect("profile remains after credential delete");
+    assert_eq!(detached.profile.revision, 3);
+    assert!(detached.profile.entries.is_empty());
     assert_eq!(
-        authority.delete_credential(&second.metadata.id),
-        Err(LocalCredentialError::CredentialInUse)
+        authority
+            .get_profile_revision(&profile.profile.id, 2)
+            .expect("previous revision survives credential deletion")
+            .profile
+            .entries[&CapabilitySlot::codex()],
+        second.metadata.id
     );
     move_default_away(&authority);
     authority
         .delete_profile(&profile.profile.id)
         .expect("delete profile");
-    authority
-        .delete_credential(&second.metadata.id)
-        .expect("delete unreferenced credential");
 }
 
 #[test]

@@ -120,6 +120,7 @@ mod rendered {
             reconnect_needed: false,
             revoked: false,
             oauth_provider: "",
+            used_by_profiles: Vec::new(),
         }
     }
 

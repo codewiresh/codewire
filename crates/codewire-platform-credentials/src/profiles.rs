@@ -32,8 +32,10 @@ use crate::model::{
 };
 mod bindings;
 mod bound;
+mod locks;
 mod revisions;
 use bound::load_bound_profile;
+use locks::{load_default, lock_owner, lock_owner_for_profile_create};
 
 /// Closed errors: database messages, catalog input and source chains never escape.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -255,7 +257,7 @@ impl PlatformAccessProfileStore {
             bound_entries,
         };
         let mut tx = self.begin_transaction().await?;
-        lock_owner(&mut tx, owner).await?;
+        lock_owner_for_profile_create(&mut tx, owner).await?;
         let credentials = load_credentials(&mut tx, &profile).await?;
         validate_profile_entries(&profile, &credentials, &self.catalog).map_err(access_error)?;
         let (user_id, organization_id) = owner_columns(owner);
@@ -433,12 +435,21 @@ impl PlatformAccessProfileStore {
         let (user_id, organization_id) = owner_columns(owner);
         let default = load_default(&mut tx, owner, false).await?;
         let default_id = default.as_ref().map(AccessProfileId::as_str);
-        let ids: Vec<String> = match after {
+        let mut ids: Vec<String> = match after {
+            // Lock in strict `id` order so concurrent credential deletion (which
+            // locks same-owner profiles `ORDER BY p.id FOR UPDATE`) cannot
+            // AB-BA deadlock when the default profile is not lexicographically
+            // first; place the default profile at index 0 after locking.
             None => sqlx::query_scalar(
-                "SELECT id FROM platform_access_profiles WHERE \
-                 (user_id=$1 OR organization_id=$2) \
-                 ORDER BY (CASE WHEN $3::text IS NOT NULL AND id=$3 THEN 0 ELSE 1 END), id \
-                 LIMIT $4 FOR SHARE",
+                "WITH page AS MATERIALIZED ( \
+                   SELECT id FROM platform_access_profiles \
+                   WHERE (user_id=$1 OR organization_id=$2) \
+                   ORDER BY (CASE WHEN $3::text IS NOT NULL AND id=$3 THEN 0 ELSE 1 END), id \
+                   LIMIT $4 \
+                 ) \
+                 SELECT p.id FROM platform_access_profiles p \
+                 JOIN page ON page.id = p.id \
+                 ORDER BY p.id FOR SHARE OF p",
             )
             .bind(user_id)
             .bind(organization_id)
@@ -473,6 +484,13 @@ impl PlatformAccessProfileStore {
             .await
             .map_err(database_error)?,
         };
+        if after.is_none()
+            && let Some(def) = default.as_ref()
+            && let Some(pos) = ids.iter().position(|id| id == def.as_str())
+        {
+            let default_row = ids.remove(pos);
+            ids.insert(0, default_row);
+        }
         let mut profiles = Vec::with_capacity(ids.len());
         for id in ids {
             let id = AccessProfileId::parse(id).map_err(|_| Error::CorruptRecord)?;
@@ -1405,43 +1423,6 @@ fn credential_metadata(
     };
     metadata.validate().map_err(|_| Error::CorruptRecord)?;
     Ok(metadata)
-}
-
-async fn load_default(
-    tx: &mut Transaction<'_, Postgres>,
-    owner: &Owner,
-    for_update: bool,
-) -> Result<Option<AccessProfileId>, Error> {
-    let Owner::User(user) = owner else {
-        return Ok(None);
-    };
-    let sql = if for_update {
-        "SELECT profile_id FROM platform_access_profile_defaults WHERE user_id=$1 FOR UPDATE"
-    } else {
-        "SELECT profile_id FROM platform_access_profile_defaults WHERE user_id=$1"
-    };
-    sqlx::query_scalar::<_, String>(sql)
-        .bind(user.as_str())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(database_error)?
-        .map(|id| AccessProfileId::parse(id).map_err(|_| Error::CorruptRecord))
-        .transpose()
-}
-
-async fn lock_owner(tx: &mut Transaction<'_, Postgres>, owner: &Owner) -> Result<(), Error> {
-    let kind = match owner {
-        Owner::User(_) => "user",
-        Owner::Organization(_) => "organization",
-    };
-    let found: bool =
-        sqlx::query_scalar("SELECT public.codewire_platform_lock_owner($1::text,$2::text)")
-            .bind(kind)
-            .bind(owner.id().as_str())
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(database_error)?;
-    if found { Ok(()) } else { Err(Error::NotFound) }
 }
 
 async fn lock_environment(

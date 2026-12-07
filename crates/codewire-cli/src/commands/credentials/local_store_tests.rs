@@ -475,13 +475,14 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
     };
     let before = client.list_credentials().await.unwrap();
 
-    // The profile selects it: its unset frees it.
+    // The VM bound to revision 1 (still current) holds it: refused before the
+    // question, naming the VM and avoiding a dead-end same-profile update hint (#7263).
     let refusal = delete::delete_credential_naming_vms(&mut client, unasked("openai/walk"), names)
         .await
         .unwrap_err();
     assert_eq!(
         format!("{refusal:#}"),
-        "local credential \"walk\" is selected by profile \"same\"; free it with `cw credentials --local --profile same unset openai`"
+        "local credential \"walk\" is still used by local VM same-vm (profile \"same\"); remove it from profile \"same\", move it to another profile with `cw update same-vm --profile local:OTHER_PROFILE`, or remove it with `cw rm same-vm`"
     );
     assert_eq!(client.list_credentials().await.unwrap(), before);
 
@@ -523,7 +524,7 @@ async fn a_delete_a_local_vm_still_holds_changes_nothing() {
         .unwrap_err();
     assert_eq!(
         format!("{refusal:#}"),
-        "local credential \"walk\" is still used by local VM same-vm, made with an earlier version of profile \"same\"; move it to the profile as it is now with `cw update same-vm --profile local:same`, or remove it with `cw rm same-vm`"
+        "local credential \"walk\" is still used by local VM same-vm (earlier revision of profile \"same\"); update it with `cw update same-vm --profile local:same` or remove it with `cw rm same-vm`"
     );
     assert_eq!(client.list_credentials().await.unwrap(), before);
     assert_eq!(

@@ -250,7 +250,7 @@ pub(in crate::routes) async fn add_messaging_credential_action(
     .await
     {
         Ok(()) => page_redirect(success_code, false, &query, &headers),
-        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, dialog, &query, &headers),
     }
 }
 
@@ -295,7 +295,7 @@ pub(in crate::routes) async fn start_gmail_sign_in_action(
             );
             response
         }
-        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, dialog, &query, &headers),
     }
 }
 
@@ -344,9 +344,7 @@ pub(in crate::routes) async fn gmail_callback_action(
     .await
     {
         Ok(()) => page_redirect("gmail-connected", false, &query, &headers),
-        Err(error) => {
-            credential_mutation_error(error.code, false, "connect-gmail", &query, &headers)
-        }
+        Err(error) => credential_mutation_error(&error, false, "connect-gmail", &query, &headers),
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);
@@ -384,7 +382,7 @@ pub(in crate::routes) async fn start_slack_sign_in_action(
             );
             response
         }
-        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, dialog, &query, &headers),
     }
 }
 
@@ -433,9 +431,7 @@ pub(in crate::routes) async fn slack_callback_action(
     .await
     {
         Ok(()) => page_redirect("slack-connected", false, &query, &headers),
-        Err(error) => {
-            credential_mutation_error(error.code, false, "connect-slack", &query, &headers)
-        }
+        Err(error) => credential_mutation_error(&error, false, "connect-slack", &query, &headers),
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);
@@ -468,7 +464,7 @@ pub(in crate::routes) async fn start_notion_sign_in_action(
             );
             response
         }
-        Err(error) => credential_mutation_error(error.code, false, dialog, &query, &headers),
+        Err(error) => credential_mutation_error(&error, false, dialog, &query, &headers),
     }
 }
 
@@ -520,9 +516,7 @@ pub(in crate::routes) async fn notion_callback_action(
     .await
     {
         Ok(()) => page_redirect("notion-connected", false, &query, &headers),
-        Err(error) => {
-            credential_mutation_error(error.code, false, "connect-notion", &query, &headers)
-        }
+        Err(error) => credential_mutation_error(&error, false, "connect-notion", &query, &headers),
     };
     apply_oauth_security_headers(&mut response);
     response.headers_mut().append(header::SET_COOKIE, clear);

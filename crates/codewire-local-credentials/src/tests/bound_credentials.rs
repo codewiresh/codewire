@@ -394,13 +394,23 @@ fn bound_profile_entries_support_forge_pair_reject_conflicts_and_gate_deletion()
         b"synthetic-forge-api-token-v2"
     );
 
-    // Delete gate refuses deleting a bound credential while selected by a profile.
+    // Delete gate refuses deleting a bound credential while a local VM is
+    // bound to a profile revision selecting it (#5043, #7263).
+    let vm_env = EnvironmentId::parse("local-bound-vm-env").expect("env id");
+    authority
+        .create_environment_access_binding(EnvironmentAccessBinding {
+            environment_id: vm_env.clone(),
+            profile_id: profile.profile.id.clone(),
+            profile_revision: 1,
+        })
+        .expect("bind local vm");
     assert_eq!(
         authority.delete_credential(&forge_api.metadata.id),
         Err(LocalCredentialError::CredentialInUse)
     );
 
-    // Unsetting forge_api leaves forge_git and openai intact, then delete succeeds.
+    // Unsetting forge_api leaves forge_git and openai intact and advances the
+    // bound VM to revision 2, then delete succeeds.
     let only_git = BTreeMap::from([(
         BoundCredentialSlot::new(forge_git.metadata.id.clone()),
         forge_git.metadata.id.clone(),
@@ -419,4 +429,19 @@ fn bound_profile_entries_support_forge_pair_reject_conflicts_and_gate_deletion()
         authority.get_credential(&forge_api.metadata.id),
         Err(LocalCredentialError::CredentialNotFound)
     );
+
+    // Once no VM is bound to the profile, deleting forge_git automatically
+    // detaches its bound entry into revision 3 while keeping fixed slots (#7263).
+    authority
+        .delete_environment_access_binding(&vm_env, &profile.profile.id, 2)
+        .expect("unbind local vm");
+    authority
+        .delete_credential(&forge_git.metadata.id)
+        .expect("delete unbound bound credential");
+    let detached = authority
+        .get_profile(&profile.profile.id)
+        .expect("profile survives");
+    assert_eq!(detached.profile.revision, 3);
+    assert_eq!(detached.profile.entries, fixed);
+    assert!(detached.profile.bound_entries.is_empty());
 }

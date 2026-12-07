@@ -1,10 +1,10 @@
-//! `cw credentials --local delete` (#4717 C6). An active credential is
+//! `cw credentials --local delete` (#4717 C6, #7263). An active credential is
 //! asked about once, then revoked and deleted as one step the store refuses
-//! before any change while a profile or a local VM's profile revision
-//! selects it (#6128); `cw` names what holds it and what frees it, read
-//! before the question in the common case, so nobody is asked first. What
-//! its provider still holds is said after, in the sentences the cloud's
-//! delete uses too.
+//! before any change while a local VM's profile revision selects it (#6128);
+//! unbound profiles are detached automatically. `cw` names what holds it and
+//! what frees it, read before the question in the common case, so nobody is
+//! asked first. What its provider still holds is said after, in the sentences
+//! the cloud's delete uses too.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -18,7 +18,7 @@ use codewire_local_credentials::{
 
 use super::super::{CredentialDeleteArgs, OutputFormat};
 use super::confirm::{self, Change};
-use super::output::{self, ProviderAnswer, refusal};
+use super::output::{self, BoundHolder, BoundRevision, ProviderAnswer, refusal};
 use super::resolve_credential;
 
 pub(super) async fn delete_credential(
@@ -58,11 +58,16 @@ where
         .await?;
     }
     // Read only, so the common case is refused before the question; the
-    // store's gate below stays the guarantee.
-    if let Some(refusal) = held(client, &record, &vm_names).await {
+    // store's gate below stays the guarantee. Profiles with no bound VM are
+    // detached automatically (#7263).
+    let (profiles, refusal) = inspect_holders(client, &record, &vm_names).await;
+    if let Some(refusal) = refusal {
         return Err(refusal);
     }
-    let change = Change::Delete { active };
+    let change = Change::Delete {
+        active,
+        profiles: &profiles,
+    };
     if !confirm::confirm("local", name, change, args.yes, OutputFormat::Text)? {
         return Ok(());
     }
@@ -132,10 +137,42 @@ where
         .unwrap_or_else(|| failed.context("delete local credential"))
 }
 
-/// The refusal naming what holds the credential and what frees it: a
-/// profile that selects it now, with its `unset`, or local VMs made with an
-/// earlier revision, with the `cw update` that moves each on. None when
-/// nothing does, or the holders can't be read.
+/// Profiles that currently select `record` (which delete detaches
+/// automatically) plus a refusal naming any bound local VMs that hold it.
+async fn inspect_holders<N, F>(
+    client: &mut LocalCredentialClient,
+    record: &CredentialRecord,
+    vm_names: &N,
+) -> (Vec<String>, Option<anyhow::Error>)
+where
+    N: Fn() -> F,
+    F: Future<Output = BTreeMap<String, String>>,
+{
+    let name = &record.metadata.display_name;
+    match holders(client, &record.metadata.id).await {
+        Ok(Holders { profiles, vms }) if !vms.is_empty() => {
+            let names = vm_names().await;
+            let vms: Vec<BoundHolder> = vms
+                .into_iter()
+                .map(|mut holder| {
+                    if let Some(display) = names.get(&holder.environment) {
+                        holder.environment = display.clone();
+                    }
+                    holder
+                })
+                .collect();
+            (
+                profiles,
+                Some(anyhow::anyhow!(refusal::held_by_vms("local", name, &vms))),
+            )
+        }
+        Ok(Holders { profiles, .. }) => (profiles, None),
+        Err(_) => (Vec::new(), None),
+    }
+}
+
+/// The refusal naming local VMs bound to a profile revision that selects the
+/// credential. None when no VM holds it or holders can't be read.
 async fn held<N, F>(
     client: &mut LocalCredentialClient,
     record: &CredentialRecord,
@@ -145,73 +182,40 @@ where
     N: Fn() -> F,
     F: Future<Output = BTreeMap<String, String>>,
 {
-    let name = &record.metadata.display_name;
-    match holders(client, &record.metadata.id, name).await {
-        Ok(Holders {
-            profile: Some((profile, slot)),
-            ..
-        }) => Some(anyhow::anyhow!(refusal::in_use(
-            "local", name, &profile, &slot
-        ))),
-        Ok(Holders { vms, .. }) if !vms.is_empty() => {
-            let names = vm_names().await;
-            let vms: Vec<(String, String)> = vms
-                .into_iter()
-                .map(|(id, profile)| (names.get(&id).cloned().unwrap_or(id), profile))
-                .collect();
-            Some(anyhow::anyhow!(refusal::held_by_vms("local", name, &vms)))
-        }
-        _ => None,
-    }
+    inspect_holders(client, record, vm_names).await.1
 }
 
-/// What holds a credential, for naming in a refused delete; the store
-/// decides. A local VM keeps the profile revision it was made with until
-/// `cw update` moves it, so an `unset` doesn't free it.
+/// What references a credential: profiles whose current revision selects it
+/// (detached automatically on delete) and local VMs bound to a profile revision
+/// that selects it (which block delete until updated or removed, #6128, #7263).
 #[derive(Default)]
 struct Holders {
-    /// A profile whose current revision selects it, and the slot.
-    profile: Option<(String, String)>,
-    /// Each local VM's environment ID and the name of the profile whose
-    /// earlier revision it is bound to.
-    vms: Vec<(String, String)>,
+    /// Profiles whose current revision selects the credential (sorted, unique).
+    profiles: Vec<String>,
+    /// Each local VM holding this credential, its profile name, and whether
+    /// that profile's current revision still selects the credential.
+    vms: Vec<BoundHolder>,
 }
 
 async fn holders(
     client: &mut LocalCredentialClient,
     id: &CredentialId,
-    name: &str,
 ) -> Result<Holders, tonic::Status> {
     let profiles = client.list_profiles().await?;
-    let profile_name = |profile_id: &codewire_access::AccessProfileId| {
-        profiles
-            .iter()
-            .find(|profile| profile.profile.id == *profile_id)
-            .map(|profile| profile.profile.name.to_string())
-    };
-    let mut found = Holders {
-        profile: profiles.iter().find_map(|profile| {
+    let mut selected_profiles: Vec<String> = profiles
+        .iter()
+        .filter(|profile| {
             profile
                 .profile
-                .entries
-                .iter()
-                .find(|(_, selected)| *selected == id)
-                .map(|(slot, _)| (profile.profile.name.to_string(), slot.as_str().to_owned()))
-                .or_else(|| {
-                    profile
-                        .profile
-                        .bound_entries
-                        .values()
-                        .any(|selected| selected == id)
-                        .then(|| {
-                            let slot = format!(
-                                "bound {}",
-                                crate::commands::platform_commands::shell_word(name)
-                            );
-                            (profile.profile.name.to_string(), slot)
-                        })
-                })
-        }),
+                .all_credential_ids()
+                .any(|selected| selected == id)
+        })
+        .map(|profile| profile.profile.name.to_string())
+        .collect();
+    selected_profiles.sort();
+    selected_profiles.dedup();
+    let mut found = Holders {
+        profiles: selected_profiles,
         ..Holders::default()
     };
     for record in client.list_environment_access_bindings().await? {
@@ -225,10 +229,27 @@ async fn holders(
                     .any(|selected| selected == id)
         });
         if selects {
-            let profile = profile_name(&binding.profile_id).unwrap_or_default();
-            found
-                .vms
-                .push((binding.environment_id.to_string(), profile));
+            let current_profile = profiles
+                .iter()
+                .find(|profile| profile.profile.id == binding.profile_id);
+            let profile = current_profile
+                .map(|profile| profile.profile.name.to_string())
+                .unwrap_or_default();
+            let current_selects = current_profile.is_some_and(|profile| {
+                profile
+                    .profile
+                    .all_credential_ids()
+                    .any(|selected| selected == id)
+            });
+            found.vms.push(BoundHolder {
+                environment: binding.environment_id.to_string(),
+                profile,
+                revision: if current_selects {
+                    BoundRevision::Current
+                } else {
+                    BoundRevision::Earlier
+                },
+            });
         }
     }
     Ok(found)

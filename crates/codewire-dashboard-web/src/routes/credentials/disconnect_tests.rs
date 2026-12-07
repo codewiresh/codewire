@@ -10,12 +10,14 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::any,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use buffa::Message as _;
 use codewire_proto::codewire::v1::{
     Credential, CredentialAuthenticationKind, CredentialStatus, DeleteCredentialRequest,
     DeleteCredentialResponse, GetCredentialResponse, ProviderRevocation, ProviderRevocationOutcome,
     RevokeCredentialRequest, RevokeCredentialResponse,
 };
+use codewire_proto::google::rpc::ErrorInfo;
 use std::sync::{Arc, Mutex};
 
 const ORIGIN: &str = "https://dashboard.synthetic.invalid";
@@ -269,4 +271,138 @@ async fn a_disconnect_whose_delete_fails_after_the_revoke_says_to_disconnect_aga
         super::super::approved_error("github-revoked-not-removed"),
         "GitHub is disconnected, but Codewire couldn't remove its record. Disconnect again to finish."
     );
+}
+
+#[derive(Clone, Copy)]
+enum DeleteErrorOutcome {
+    Ok,
+    FailedPrecondition(Option<&'static str>),
+}
+
+fn failed_precondition_response(reason: Option<&str>) -> Response {
+    let body = match reason {
+        Some(reason) => {
+            let info = ErrorInfo {
+                reason: reason.to_owned(),
+                domain: "codewire.sh".to_owned(),
+                ..Default::default()
+            };
+            let value = STANDARD_NO_PAD.encode(info.encode_to_vec());
+            serde_json::json!({
+                "code": "failed_precondition",
+                "message": "synthetic failed precondition",
+                "details": [{"type": "google.rpc.ErrorInfo", "value": value}],
+            })
+        }
+        None => serde_json::json!({
+            "code": "failed_precondition",
+            "message": "synthetic failed precondition",
+        }),
+    };
+    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+}
+
+async fn api_key_upstream(
+    status: CredentialStatus,
+    delete_outcome: DeleteErrorOutcome,
+) -> (TestServer, Calls) {
+    let calls = Calls::default();
+    let captured = calls.clone();
+    let router = Router::new().fallback(any(move |request: axum::extract::Request| {
+        let calls = captured.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let body = to_bytes(request.into_body(), 32 * 1024).await.unwrap();
+            calls.lock().unwrap().push((path.clone(), body.to_vec()));
+            match path.as_str() {
+                "/api/auth/get-session" => Json(serde_json::json!({"user": {
+                    "id": ACCOUNT, "email": "synthetic@example.test", "two_factor_enabled": true
+                }}))
+                .into_response(),
+                GET_RPC => proto(GetCredentialResponse {
+                    credential: Some(Credential {
+                        id: CREDENTIAL.into(),
+                        name: "Work OpenAI".into(),
+                        provider: "openai".into(),
+                        authentication_kind: CredentialAuthenticationKind::ApiKey.into(),
+                        status: status.into(),
+                        revocation_generation: SHOWN,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                }),
+                DELETE_RPC => match delete_outcome {
+                    DeleteErrorOutcome::Ok => proto(DeleteCredentialResponse::default()),
+                    DeleteErrorOutcome::FailedPrecondition(reason) => {
+                        failed_precondition_response(reason)
+                    }
+                },
+                _ => (StatusCode::NOT_FOUND, "unexpected").into_response(),
+            }
+        }
+    }));
+    (serve(router).await, calls)
+}
+
+#[tokio::test]
+async fn active_and_revoked_non_github_credentials_delete_in_one_step() {
+    for (status, expect_revoke_first) in [
+        (CredentialStatus::Active, true),
+        (CredentialStatus::Revoked, false),
+    ] {
+        let (services, calls) = api_key_upstream(status, DeleteErrorOutcome::Ok).await;
+        let dashboard = serve(crate::app(config(&services.origin))).await;
+        let (http_status, location) = disconnect(&dashboard).await;
+        assert_eq!(http_status, StatusCode::SEE_OTHER);
+        assert!(
+            location.contains("message=credential-deleted"),
+            "{location}"
+        );
+        let mutations = mutations(&calls);
+        assert_eq!(
+            mutations
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            [DELETE_RPC],
+            "one-step DeleteCredential without a separate RevokeCredential call"
+        );
+        let delete = DeleteCredentialRequest::decode_from_slice(&mutations[0].1).unwrap();
+        assert_eq!(delete.credential_id, CREDENTIAL);
+        assert_eq!(delete.expected_revocation_generation, SHOWN);
+        assert_eq!(delete.revoke_first, expect_revoke_first);
+    }
+}
+
+#[tokio::test]
+async fn delete_failed_precondition_classifies_error_info_reason() {
+    for (reason, expected_error) in [
+        (Some("CREDENTIAL_IN_USE"), "error=credential-in-use"),
+        (
+            Some("CREDENTIAL_REVISION_CHANGED"),
+            "error=credential-conflict",
+        ),
+        (None, "error=credential-request-failed"),
+    ] {
+        let (services, _calls) = api_key_upstream(
+            CredentialStatus::Active,
+            DeleteErrorOutcome::FailedPrecondition(reason),
+        )
+        .await;
+        let dashboard = serve(crate::app(config(&services.origin))).await;
+        let (http_status, location) = disconnect(&dashboard).await;
+        assert_eq!(http_status, StatusCode::SEE_OTHER, "{reason:?}");
+        assert!(
+            location.contains(expected_error),
+            "{reason:?}: expected {expected_error} in {location}"
+        );
+        assert!(
+            location.contains(&format!("dialog=credential-{CREDENTIAL}-delete")),
+            "{reason:?}: {location}"
+        );
+    }
+    let copy = super::super::approved_error("credential-in-use");
+    assert!(copy.contains("Sandbox"), "{copy}");
+    assert!(!copy.contains("profile"), "{copy}");
 }

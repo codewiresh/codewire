@@ -775,9 +775,50 @@ impl PlatformCredentialStore {
         Ok(())
     }
 
+    /// Pre-lock `owner` (`FOR SHARE`) and every same-owner access profile in
+    /// `id` order (`FOR UPDATE`) before locking a credential row for deletion.
+    /// Keeps credential deletion in the global `owner -> profile -> credential`
+    /// lock order used by profile writes and grant evaluation so the
+    /// `BEFORE DELETE` detach trigger cannot AB-BA deadlock (`40P01`).
+    pub async fn lock_owner_profiles_for_delete_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+    ) -> Result<(), Error> {
+        let mode = match owner {
+            Owner::User(_) => "user:delete_profiles",
+            Owner::Organization(_) => "organization:delete_profiles",
+        };
+        let found: bool =
+            sqlx::query_scalar("SELECT public.codewire_platform_lock_owner($1::text,$2::text)")
+                .bind(mode)
+                .bind(owner.id().as_str())
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(database_error)?;
+        if found { Ok(()) } else { Err(Error::NotFound) }
+    }
+
     /// Delete one already-revoked record while retaining the caller's original
     /// authentication fence through its final commit. Not a provider logout.
     pub async fn delete_revoked_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        owner: &Owner,
+        id: &CredentialId,
+        expected: CredentialVersion,
+    ) -> Result<(), Error> {
+        expected.validate()?;
+        self.lock_owner_profiles_for_delete_in(tx, owner).await?;
+        self.delete_revoked_after_profile_lock_in(tx, owner, id, expected)
+            .await
+    }
+
+    /// Variant of [`Self::delete_revoked_in`] for callers that already called
+    /// [`Self::lock_owner_profiles_for_delete_in`] before locking the
+    /// credential row, avoiding a redundant profile-lock pass after the
+    /// credential row lock is held.
+    pub async fn delete_revoked_after_profile_lock_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         owner: &Owner,
@@ -790,29 +831,40 @@ impl PlatformCredentialStore {
         if current.metadata.status != CredentialStatus::Revoked {
             return Err(Error::Inactive);
         }
-        // Profile writes hold credential SHARE while selecting references.
-        // This UPDATE lock makes deletion and current/bound references atomic;
-        // historical unbound revisions deliberately remain metadata-only.
-        let referenced: bool = sqlx::query_scalar(
+        // Profile and binding writes hold credential SHARE while selecting
+        // references. This UPDATE lock makes deletion and bound-Sandbox checks
+        // atomic: any Sandbox still bound to a profile revision selecting this
+        // credential refuses deletion (preserving runtime admission and
+        // #5043/#7251 host-bound interception), while unbound profiles are
+        // detached atomically by the BEFORE DELETE trigger into a new revision
+        // and historical unbound revisions stay metadata-only.
+        let bound: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM platform_access_profile_entries e \
-             WHERE e.credential_id=$1 AND ( \
-               EXISTS (SELECT 1 FROM platform_access_profiles p \
-                       WHERE p.id=e.profile_id AND p.current_revision=e.revision) \
-               OR EXISTS (SELECT 1 FROM platform_environment_access_bindings b \
-                          WHERE b.profile_id=e.profile_id AND b.profile_revision=e.revision)))",
+             WHERE e.credential_id=$1 AND EXISTS ( \
+               SELECT 1 FROM platform_environment_access_bindings b \
+               WHERE b.profile_id=e.profile_id AND b.profile_revision=e.revision))",
         )
         .bind(id.as_str())
         .fetch_one(&mut **tx)
         .await
         .map_err(database_error)?;
-        if referenced {
+        if bound {
             return Err(Error::CredentialInUse);
         }
         sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
             .bind(id.as_str())
             .execute(&mut **tx)
             .await
-            .map_err(database_error)?;
+            .map_err(|error| {
+                if matches!(
+                    error.as_database_error().and_then(|db| db.code()),
+                    Some(code) if code == "23503"
+                ) {
+                    Error::CredentialInUse
+                } else {
+                    database_error(error)
+                }
+            })?;
         Ok(())
     }
 

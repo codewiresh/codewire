@@ -40,15 +40,15 @@ pub(crate) fn create_profile_with_bound(
         entries,
         bound_entries,
     };
-    validate_profile_entries(
-        &profile,
-        &load_ready_credential_metadata(connection)?,
-        catalog,
-    )?;
     let now = unix_millis()?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(database_error)?;
+    validate_profile_entries(
+        &profile,
+        &load_ready_credential_metadata(&transaction)?,
+        catalog,
+    )?;
     if let Err(error) = transaction.execute(
         "INSERT INTO profiles(id, owner_id, name, current_revision, created_at_unix_ms, updated_at_unix_ms)
          VALUES (?1, ?2, ?3, 1, ?4, ?4)",
@@ -63,8 +63,9 @@ pub(crate) fn create_profile_with_bound(
     }
     insert_profile_revision(&transaction, &profile, now)?;
     make_first_profile_default(&transaction, owner_id, &profile.id)?;
+    let record = load_profile(&transaction, &profile.id)?;
     transaction.commit().map_err(database_error)?;
-    load_profile(connection, &profile.id)
+    Ok(record)
 }
 
 pub(crate) fn update_profile_with_bindings(
@@ -75,7 +76,11 @@ pub(crate) fn update_profile_with_bindings(
     entries: BTreeMap<CapabilitySlot, CredentialId>,
     bound_entries: BTreeMap<BoundCredentialSlot, CredentialId>,
 ) -> Result<LocalProfileUpdate, LocalCredentialError> {
-    let current = load_profile(connection, id)?;
+    let now = unix_millis()?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let current = load_profile(&transaction, id)?;
     if current.profile.revision != expected_revision {
         return Err(LocalCredentialError::StaleProfileRevision);
     }
@@ -92,13 +97,9 @@ pub(crate) fn update_profile_with_bindings(
     };
     validate_profile_entries(
         &profile,
-        &load_ready_credential_metadata(connection)?,
+        &load_ready_credential_metadata(&transaction)?,
         catalog,
     )?;
-    let now = unix_millis()?;
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(database_error)?;
     let changed = transaction
         .execute(
             "UPDATE profiles SET current_revision = ?3, updated_at_unix_ms = ?4
@@ -129,9 +130,10 @@ pub(crate) fn update_profile_with_bindings(
         )
         .map_err(database_error)?;
     let bound_environments = load_profile_bound_environments(&transaction, id)?;
+    let record = load_profile(&transaction, id)?;
     transaction.commit().map_err(database_error)?;
     Ok(LocalProfileUpdate {
-        record: load_profile(connection, id)?,
+        record,
         previous_entries,
         previous_bound_entries,
         bound_environments,

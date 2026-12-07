@@ -217,7 +217,7 @@ test("rows keep status and expiry visible and open focused editors straight from
   const trigger = row.locator("details.cw-menu > summary");
   await expect(trigger).toHaveAccessibleName("Actions for Work API");
   const menu = await rowMenu(row);
-  await expect(menuItems(menu)).toHaveText(["Rename", "Rotate API key", "Revoke"]);
+  await expect(menuItems(menu)).toHaveText(["Rename", "Rotate API key", "Revoke", "Delete"]);
   await action(menu, "Rotate API key").click();
   const rotate = dialog(page, "Rotate Work API");
   await footer(rotate, "Rotate API key");
@@ -282,7 +282,7 @@ test("a Claude subscription token reads its expiry and is replaced by paste from
   // Expiring soon still works, so its actions stay in the menu.
   await expect(row.locator(".cw-credential-identity .cw-credential-reconnect")).toHaveCount(0);
   const menu = await rowMenu(row);
-  await expect(menuItems(menu)).toHaveText(["Rename", "Replace token", "Revoke"]);
+  await expect(menuItems(menu)).toHaveText(["Rename", "Replace token", "Revoke", "Delete"]);
   await action(menu, "Replace token").click();
   const replace = dialog(page, "Replace Claude Max");
   await footer(replace, "Replace token");
@@ -526,13 +526,24 @@ test("reconnect consent and destructive confirms preserve exact authority and ne
     _csrf: "design-fixture-only", credential_id: "fixture-github", expected_revocation_generation: "1",
   } });
   await action(removal, "Cancel").click();
-  // A revoked credential offers Delete in place of Revoke.
+  await github.locator(":scope > summary").click();
+  // An active non-GitHub credential offers Delete directly alongside Revoke (#7263).
+  const active = await rowMenu(page.locator(".cw-credential-row").filter({ hasText: "Work Codex" }));
+  await expect(menuItems(active)).toHaveText(["Rename", "Reconnect", "Revoke", "Delete"]);
+  await action(active, "Delete").click();
+  const activeDeleted = dialog(page, "Delete Work Codex?");
+  await footer(activeDeleted, "Delete credential", true);
+  await expect(activeDeleted).toContainText("removes it from profile work.");
+  await expect(activeDeleted).toContainText("It may stay valid at the provider until you revoke it there.");
+  await action(activeDeleted, "Cancel").click();
+  // A revoked credential offers Delete without Revoke, with plain copy naming affected profiles.
   const revoked = await rowMenu(page.locator(".cw-credential-row").filter({ hasText: "Old Anthropic" }));
   await expect(menuItems(revoked)).toHaveText(["Rename", "Rotate API key", "Delete"]);
   await action(revoked, "Delete").click();
   const deleted = dialog(page, "Delete Old Anthropic?");
   await footer(deleted, "Delete credential", true);
-  await expect(deleted).toContainText("no profile uses");
+  await expect(deleted).toContainText("from your Codewire account and from profile work.");
+  await expect(deleted).not.toContainText("Only revoked credentials");
   await action(deleted, "Cancel").click();
   expect(posts).toHaveLength(1);
 });

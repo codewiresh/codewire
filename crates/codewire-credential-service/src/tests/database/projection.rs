@@ -857,9 +857,37 @@ async fn credential_needing_reconnect_withholds_only_its_capability_and_launches
         ensure!(reconnected.with_material(|material| material == b"synthetic-codex-reconnected"));
 
         // A selected credential that no longer exists is integrity damage the
-        // product cannot create (bound credentials cannot be deleted): it still
-        // refuses the whole runtime, as before.
-        sqlx::query("DELETE FROM platform_credentials WHERE id=$1").bind(codex.as_str()).execute(&f.db.pool).await?;
+        // product cannot create (trigger 0098 refuses deleting a bound
+        // credential, #7263): verify the DB guard first, then simulate
+        // out-of-band integrity damage and confirm it still refuses the whole
+        // runtime, as before.
+        let refused = sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
+            .bind(codex.as_str())
+            .execute(&f.db.pool)
+            .await
+            .expect_err("bound credential delete must be refused by trigger 0098");
+        ensure!(
+            refused
+                .as_database_error()
+                .and_then(|err| err.code())
+                .as_deref()
+                == Some("23503"),
+            "unexpected error refusing bound credential delete: {refused}"
+        );
+        sqlx::query(
+            "ALTER TABLE platform_credentials DISABLE TRIGGER codewire_detach_deleted_credential_from_profiles",
+        )
+        .execute(&f.db.pool)
+        .await?;
+        sqlx::query("DELETE FROM platform_credentials WHERE id=$1")
+            .bind(codex.as_str())
+            .execute(&f.db.pool)
+            .await?;
+        sqlx::query(
+            "ALTER TABLE platform_credentials ENABLE TRIGGER codewire_detach_deleted_credential_from_profiles",
+        )
+        .execute(&f.db.pool)
+        .await?;
         ensure!(authority.current_session().await.is_err());
         ensure!(admitted(&f, Arc::new(ObservedProvider::default())).await.is_err());
         Ok(())

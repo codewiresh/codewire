@@ -121,8 +121,8 @@ async function pageTitle(header: Locator, title: string): Promise<void> {
 }
 
 // GitHub reconnects or disconnects; other credentials rename, optionally
-// reconnect, rotate or replace their token, then revoke while active or delete once revoked.
-const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Replace token)?,(?:Revoke|Delete))$/;
+// reconnect, rotate or replace their token, then revoke (while active) and delete (#7263).
+const CREDENTIAL_MENU = /^(?:(?:Configure GitHub access,)?Reconnect,Disconnect GitHub|Rename(?:,Reconnect)?(?:,Rotate API key)?(?:,Replace token)?(?:,Revoke)?,Delete)$/;
 const menuItems = (rows: Locator) => rows.evaluateAll((nodes) => nodes.map((row) => Array.from(
   row.querySelectorAll(":scope > details.cw-menu .cw-menu-item"), (item) => item.textContent?.trim()).join(",")));
 

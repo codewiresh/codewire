@@ -222,12 +222,23 @@ only what differs.
    'walk' in profile work is revoked` with the indented reconnect command
    `cw credentials --cloud connect claude --name walk` (`--local` for a local
    VM, #5545). Not yet observed.
-5. **Remove:** `cw credentials --local|--cloud delete NAME`.
-   - A credential a profile selects is refused, with the exact
-     `--profile P unset SLOT` that frees it.
-   - Otherwise `cw` asks once ("Revoke and delete local credential "NAME"?"
-     for an active one). `--yes` goes ahead without asking. With no terminal,
-     or with `--output json`, it refuses and names `--yes`.
+5. **Remove:** `cw credentials --local|--cloud delete NAME`, or Settings →
+   Credentials → row menu → **Delete** (#7263, not yet observed on Dev).
+   - A credential selected by one or more profiles (with no Sandbox or local VM
+     bound to a revision selecting it) is detached from those profiles
+     automatically (each affected profile advances to a new revision without it)
+     and deleted in one step, whether active or already revoked.
+   - A credential still held by a bound Sandbox or local VM (including `#5043`
+     host-bound credentials whose hosts must remain intercepted while the
+     Sandbox is bound) is refused unchanged, naming the Sandbox or VM rather
+     than blaming a profile.
+   - In the CLI, `cw` asks once ("Revoke and delete local credential "NAME"?"
+     for an active one, naming any profiles it will be removed from). `--yes`
+     goes ahead without asking. With no terminal, it refuses and names `--yes`.
+   - In the dashboard, an active or revoked non-GitHub credential offers
+     **Delete** directly in its row menu, with plain dialog copy explaining
+     what deleting does, naming any profiles it will be removed from, and
+     noting provider-side access.
    - An active credential is revoked first, then deleted. If the revoke
      succeeds and the delete fails or may not have landed, `cw` says it was
      revoked but may not have been deleted, and to run `delete` again.

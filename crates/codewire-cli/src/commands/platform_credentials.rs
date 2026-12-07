@@ -1,9 +1,13 @@
 //! Personal platform credential commands: write-only keys and managed OAuth.
 
 mod bound;
+mod delete;
 mod registry;
 
 pub(super) use bound::{complete_guided_bound, resolve_bound_input};
+#[cfg(test)]
+use delete::CREDENTIAL_IN_USE;
+use delete::delete_credential;
 pub(super) use registry::complete_guided_registry;
 
 use codewire_client::{self as rpc, CodewireClient};
@@ -1190,191 +1194,6 @@ async fn print_listing(
     )
 }
 
-/// `cw credentials --cloud delete` (#4717 C6, #6211), as the local delete: a
-/// credential a profile selects, or a Sandbox made with an earlier revision
-/// still uses, is refused before the question, naming what frees it. An
-/// active one is then revoked and deleted in one step on the service, which
-/// refuses it unchanged if anything still uses it, and asks its provider
-/// too; then the provider's answer is said.
-async fn delete_credential(
-    client: &CodewireClient,
-    current: rpc::Credential,
-    yes: bool,
-) -> anyhow::Result<()> {
-    use super::credentials::confirm;
-    use super::credentials::output::{self, refusal};
-    let profiles = super::platform_profiles::list_profiles(client)
-        .await
-        .context("list cloud profiles before deleting a credential")?;
-    let selected = profiles.iter().find_map(|profile| {
-        profile
-            .entries
-            .iter()
-            .find(|entry| entry.credential_id == current.id)
-            .map(|entry| (profile.name.as_str(), entry.capability_slot.as_str()))
-    });
-    if let Some((profile, slot)) = selected {
-        anyhow::bail!(refusal::in_use("cloud", &current.name, profile, slot));
-    }
-    let sandboxes = held_by_sandboxes(client, &current.id, &profiles).await?;
-    if !sandboxes.is_empty() {
-        anyhow::bail!(refusal::held_by_vms("cloud", &current.name, &sandboxes));
-    }
-    let active = current.status != rpc::CredentialStatus::Revoked;
-    let change = confirm::Change::Delete { active };
-    if !confirm::confirm("cloud", &current.name, change, yes, OutputFormat::Text)? {
-        return Ok(());
-    }
-    let deleted = client
-        .delete_credential(rpc::DeleteCredentialRequest {
-            credential_id: current.id.clone(),
-            expected_revocation_generation: current.revocation_generation,
-            revoke_first: active,
-            ..Default::default()
-        })
-        .await;
-    let answer = match deleted {
-        Ok(response) => provider_answer(response.provider_revocation.as_option()),
-        Err(error) if service_reason(&error) == Some(CREDENTIAL_IN_USE) => {
-            anyhow::bail!(refusal::still_in_use("cloud", &current.name))
-        }
-        // A service from before the one-step delete: revoke, then delete,
-        // after the same check.
-        Err(error) if active && refuses_active_delete(&error) => {
-            revoke_then_delete(client, &current).await?
-        }
-        Err(error) => {
-            return Err(anyhow::Error::from(error).context(
-                "delete exact cloud credential revision; inspect metadata before retrying an uncertain result",
-            ));
-        }
-    };
-    output::print_done(&output::deleted("cloud", &current.name));
-    // It is deleted: a kind this cw cannot name only drops the line after.
-    if let Some(line) = output::CredentialView::cloud(&current)
-        .ok()
-        .and_then(|view| output::after_deleted(view.provider(), view.authentication_kind(), answer))
-    {
-        eprintln!("{line}");
-    }
-    Ok(())
-}
-
-/// The service's in-use refusal (#6211); nothing changed.
-const CREDENTIAL_IN_USE: &str = "CREDENTIAL_IN_USE";
-
-/// A service that predates `revoke_first` refuses an active credential's
-/// delete, with no reason, and changes nothing.
-fn refuses_active_delete(error: &rpc::ClientError) -> bool {
-    error.code() == rpc::ErrorCode::FailedPrecondition
-        && service_reason(error).is_none()
-        && error.message() == "credential must be revoked before deletion"
-}
-
-/// The two steps a service that predates `revoke_first` needs: the revoke
-/// asks the provider, and a delete that then fails says to run it again.
-async fn revoke_then_delete(
-    client: &CodewireClient,
-    current: &rpc::Credential,
-) -> anyhow::Result<super::credentials::output::ProviderAnswer> {
-    use super::credentials::output::refusal;
-    // Codewire's own revoke failing stops here: nothing is deleted.
-    let revoked = client.revoke_credential(rpc::RevokeCredentialRequest {
-        credential_id: current.id.clone(),
-        expected_revocation_generation: current.revocation_generation,
-        ..Default::default()
-    }).await.context("revoke exact cloud credential revision; inspect metadata before retrying an uncertain result")?;
-    let revision = revoked
-        .credential
-        .as_option()
-        .context("the cloud omitted revoked metadata")?
-        .revocation_generation;
-    client
-        .delete_credential(rpc::DeleteCredentialRequest {
-            credential_id: current.id.clone(),
-            expected_revocation_generation: revision,
-            ..Default::default()
-        })
-        .await
-        .context(refusal::revoked_not_deleted(
-            "cloud",
-            &current.provider,
-            &current.name,
-        ))?;
-    Ok(provider_answer(revoked.provider_revocation.as_option()))
-}
-
-/// The Sandboxes, by name with their profile's, still bound to an earlier
-/// revision of one of `profiles` that selected the credential: an `unset`
-/// doesn't free them (#6211). Each organization's environments are listed
-/// once, and a profile's revisions only when a Sandbox is on an earlier one.
-async fn held_by_sandboxes(
-    client: &CodewireClient,
-    credential_id: &str,
-    profiles: &[rpc::AccessProfile],
-) -> anyhow::Result<Vec<(String, String)>> {
-    let organizations = client
-        .list_organizations(rpc::ListOrganizationsRequest::default())
-        .await
-        .context("list organizations before deleting a credential")?
-        .organizations;
-    let mut earlier = Vec::new();
-    for organization in organizations
-        .into_iter()
-        .filter_map(|membership| membership.organization.into_option())
-    {
-        let environments = client
-            .list_environments(rpc::ListEnvironmentsRequest {
-                org_id: organization.id,
-                ..Default::default()
-            })
-            .await
-            .context("list Sandboxes before deleting a credential")?
-            .environments;
-        for environment in environments {
-            let Some(selection) = environment.source_selection.as_option() else {
-                continue;
-            };
-            let (Some(binding), Some(revision)) = (
-                selection.credentials.as_option(),
-                selection.profile_revision,
-            ) else {
-                continue;
-            };
-            let Some(profile) = profiles.iter().find(|profile| {
-                binding.profile.strip_prefix("platform:id:") == Some(profile.id.as_str())
-            }) else {
-                continue;
-            };
-            if revision != profile.revision {
-                earlier.push((environment.name, profile, revision));
-            }
-        }
-    }
-    let mut revisions = BTreeMap::new();
-    let mut holders = Vec::new();
-    for (environment, profile, revision) in earlier {
-        if !revisions.contains_key(&profile.id) {
-            let listed = super::platform_profiles::list_revisions(client, &profile.id).await?;
-            revisions.insert(profile.id.clone(), listed);
-        }
-        let selects = revisions[&profile.id]
-            .iter()
-            .filter_map(|listed| listed.access_profile.as_option())
-            .any(|listed| {
-                listed.revision == revision
-                    && listed
-                        .entries
-                        .iter()
-                        .any(|entry| entry.credential_id == credential_id)
-            });
-        if selects {
-            holders.push((environment, profile.name.clone()));
-        }
-    }
-    Ok(holders)
-}
-
 /// `cw credentials --cloud revoke` (#4717 C6): asked once, then revoked at
 /// the observed revision, which asks its provider too; then what it did is
 /// said, in the sentences the delete uses.
@@ -2122,7 +1941,7 @@ mod tests {
         let error = execute(&client(&server), delete("work")).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "cloud credential \"work\" is still used by Sandbox dev, made with an earlier version of profile \"daily\"; move it to the profile as it is now with `cw update dev --profile platform:daily`, or remove it with `cw rm dev`"
+            "cloud credential \"work\" is still used by Sandbox dev (earlier revision of profile \"daily\"); update it with `cw update dev --profile platform:daily` or remove it with `cw rm dev`"
         );
         // Checked before the question: no revoke and no delete.
         server.verify().await;
@@ -2154,7 +1973,7 @@ mod tests {
         let error = execute(&client(&server), delete("work")).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "cloud credential \"work\" was not deleted: a profile or a Sandbox still uses it, and it was not revoked; free it, then delete it again"
+            "cloud credential \"work\" was not deleted: a Sandbox still uses it, and it was not revoked; update or remove it, then delete the credential again"
         );
         // No revoke follows the refusal.
         server.verify().await;
@@ -2162,7 +1981,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn platform_delete_of_a_selected_credential_names_the_unset_and_changes_nothing() {
+    async fn platform_delete_of_a_selected_credential_with_no_sandbox_proceeds_and_with_sandbox_refuses()
+     {
+        // Selected by an unbound profile: proceeds to DeleteCredential (which
+        // detaches the profile atomically, #7263).
         let server = MockServer::start().await;
         let client = client(&server);
         expect_metadata(
@@ -2171,20 +1993,22 @@ mod tests {
             rpc::CredentialStatus::Active,
         )
         .await;
-        expect_profiles(
+        expect_profiles(&server, vec![daily(1, &[ID])]).await;
+        expect_sandboxes(&server, Vec::new()).await;
+        unary(
             &server,
-            vec![rpc::AccessProfile {
-                name: "daily".into(),
-                entries: vec![rpc::AccessProfileEntry {
-                    capability_slot: "codex".into(),
-                    credential_id: ID.into(),
-                    ..Default::default()
-                }],
+            "CredentialMutationService",
+            "DeleteCredential",
+            rpc::DeleteCredentialRequest {
+                credential_id: ID.into(),
+                expected_revocation_generation: REVISION,
+                revoke_first: true,
                 ..Default::default()
-            }],
+            },
+            rpc::DeleteCredentialResponse::default(),
         )
         .await;
-        let error = execute(
+        execute(
             &client,
             CredentialsCommand::Delete(CredentialDeleteArgs {
                 credential: Some("work".into()),
@@ -2192,17 +2016,84 @@ mod tests {
             }),
         )
         .await
+        .unwrap();
+        server.verify().await;
+
+        // Selected by a profile with a Sandbox bound to its current revision:
+        // refused before asking, naming the Sandbox, without calling delete.
+        let server = MockServer::start().await;
+        let bound_client = self::client(&server);
+        expect_metadata(
+            &server,
+            rpc::get_credential_request::Selector::Name("work".into()),
+            rpc::CredentialStatus::Active,
+        )
+        .await;
+        expect_profiles(&server, vec![daily(1, &[ID])]).await;
+        expect_sandboxes(&server, vec![sandbox("dev", 1)]).await;
+        let error = execute(
+            &bound_client,
+            CredentialsCommand::Delete(CredentialDeleteArgs {
+                credential: Some("work".into()),
+                yes: false,
+            }),
+        )
+        .await
         .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("`cw credentials --cloud --profile daily unset codex`"),
-            "{error}"
+        assert_eq!(
+            error.to_string(),
+            "cloud credential \"work\" is still used by Sandbox dev (profile \"daily\"); remove it from profile \"daily\", move it to another profile with `cw update dev --profile platform:OTHER_PROFILE`, or remove it with `cw rm dev`"
         );
         assert_eq!(
             server.received_requests().await.unwrap().len(),
-            2,
-            "no revoke and no delete"
+            4,
+            "no revoke, no delete, and no list_revisions needed for current revision"
+        );
+
+        // Pre-`revoke_first` server with an unbound profile still selecting the
+        // credential refuses before revoking so the credential is not left revoked.
+        let server = MockServer::start().await;
+        let legacy_client = self::client(&server);
+        expect_metadata(
+            &server,
+            rpc::get_credential_request::Selector::Name("work".into()),
+            rpc::CredentialStatus::Active,
+        )
+        .await;
+        expect_profiles(&server, vec![daily(1, &[ID])]).await;
+        expect_sandboxes(&server, Vec::new()).await;
+        delete_answer(
+            &server,
+            rpc::DeleteCredentialRequest {
+                credential_id: ID.into(),
+                expected_revocation_generation: REVISION,
+                revoke_first: true,
+                ..Default::default()
+            },
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "code": "failed_precondition",
+                "message": "credential must be revoked before deletion"
+            })),
+        )
+        .await;
+        let error = execute(
+            &legacy_client,
+            CredentialsCommand::Delete(CredentialDeleteArgs {
+                credential: Some("work".into()),
+                yes: true,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cloud credential \"work\" was not deleted: this server requires removing it from profile \"daily\" first, and it was not revoked"
+        );
+        server.verify().await;
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            5,
+            "no RevokeCredential call after legacy server refuses active delete for profile-selected credential"
         );
     }
 
