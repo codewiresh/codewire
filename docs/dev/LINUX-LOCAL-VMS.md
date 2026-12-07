@@ -856,10 +856,13 @@ the workspace image's documentation says:
   seccomp filter is installed for the workload, so none depends on
   no-new-privileges.
 
-With `--no-docker` the workload stays confined, as the Docker guide offers:
-no root, the image's root stays `nosuid`, and `sudo` refuses with "no new
-privileges". Create the VM with
-Docker on to use `sudo`.
+With `--no-docker` on a custom non-systemd `--image`, the workload stays
+confined, as the Docker guide offers: no root, the image's root stays `nosuid`,
+and `sudo` refuses with "no new privileges". On the default unified systemd
+workspace image (`docs/dev/SYSTEMD-WORKSPACE.md`, "On local VMs", #6880),
+`systemd` runs as container PID 1 with `allow_root` active even when
+`--no-docker` is passed, so `systemctl` and `sudo` continue to work inside the
+VM boundary. Create a custom non-systemd VM with Docker on to use `sudo`.
 
 Observed on a Linux host and on a Mac, 2026-11-19 (#5464), in a session;
 an `install_command` and a startup script are not yet observed. Before this

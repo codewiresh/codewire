@@ -6149,10 +6149,28 @@ working_directory: /workspace/github
         assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
         let spec: codewire_project::ProjectSpec = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(spec.image, CANONICAL_WORKSPACE_IMAGE);
+        assert_eq!(spec.image, codewire_workspace_image::PUBLIC_IMAGE);
+        assert!(
+            spec.image.starts_with(&format!(
+                "{}@sha256:",
+                codewire_workspace_image::PUBLIC_REPOSITORY
+            )),
+            "local VM default image must be the digest-pinned public unified workspace image: {}",
+            spec.image
+        );
         assert_eq!(spec.resources.cpu_millicores, Some(2_000));
         assert_eq!(spec.resources.memory_mib, Some(16 * 1024));
         assert_eq!(spec.resources.disk_gib, Some(40));
         assert_eq!(spec.canonical_json().unwrap(), bytes);
+
+        assert_eq!(
+            canonical_native_workspace_image("workspace").unwrap(),
+            codewire_workspace_image::PUBLIC_IMAGE
+        );
+        assert_eq!(
+            canonical_native_workspace_image("   ").unwrap(),
+            codewire_workspace_image::PUBLIC_IMAGE
+        );
     }
 
     #[test]
@@ -6165,6 +6183,12 @@ working_directory: /workspace/github
             canonical_native_project_intent(spec, 2, 4096, 20 * 1024 * 1024 * 1024).unwrap();
         let spec: codewire_project::ProjectSpec = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(spec.image, "docker.io/library/ubuntu:24.04");
+
+        let custom_digest = format!("ghcr.io/example/custom@sha256:{}", "a".repeat(64));
+        assert_eq!(
+            canonical_native_workspace_image(&custom_digest).unwrap(),
+            custom_digest
+        );
 
         let invalid = codewire_project::ProjectSpec {
             image: "https://registry.example/workspace:latest".to_owned(),

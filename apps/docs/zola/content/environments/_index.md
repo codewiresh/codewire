@@ -33,6 +33,7 @@ cw create --local --type host --name app --path . # trusted host session
 | SSH, `scp`, VS Code | `cw-cloud-NAME` | `cw-local-NAME` | `cw shell` |
 | Ports | HTTPS preview URLs | `127.0.0.1` + `*.cw.localhost` | n/a |
 | Docker inside | Yes | Yes | Your host Docker |
+| `systemd` (PID 1) | Yes | Yes (default image) | Host |
 | Resize | Yes | Yes | n/a |
 | Codewire Mesh | n/a | Opt-in (`--network`) | As a member |
 
@@ -44,7 +45,7 @@ Hosted-only extras: auto-expiry with `--ttl` / `cw extend`, deletion protection 
 
 ### Local VM
 
-`cw create --local` runs the same workspace image and daemon inside a local VM (Cloud Hypervisor on Linux, Virtualization.framework on macOS). Your project directory mounts live by default, while heavy folders in `workspace.vm_only` (`node_modules`, `target`, `.venv`) stay on the VM's own disk.
+`cw create --local` runs the same unified `systemd` workspace image and daemon inside a local VM (Cloud Hypervisor on Linux, Virtualization.framework on macOS), booting `systemd` as workspace PID 1 by default (custom non-systemd `--image` overrides boot in ordinary image mode). Your project directory mounts live by default, while heavy folders in `workspace.vm_only` (`node_modules`, `target`, `.venv`) stay on the VM's own disk.
 
 Local credentials stay in your Secret Service or Keychain and reach the VM only through the host broker. On macOS, Time Machine excludes local VM disks, so keep important work in Git or the mounted folder.
 
@@ -58,7 +59,7 @@ A trusted host session has no isolation. An agent running there can read and mod
 
 ## What's inside an environment
 
-- **Image:** the Codewire workspace image (`workspace`) by default—with Docker, common toolchains, Claude Code, and Codex—or any OCI image.
+- **Image:** the Codewire workspace image (`workspace`) by default—with `systemd`, Docker, common toolchains, Claude Code, and Codex—or any OCI image.
 - **Persistent storage:** `/workspace` and `/home/codewire` survive `cw stop` and `cw start`.
 - **Sessions & ports:** durable terminals, background commands, managed agent conversations, and published ports.
 - **Daemon:** a `cw` daemon runs inside every environment to serve sessions, SSH/SFTP/SCP (port 2222), and file transfer. Inspect or fix it with `cw daemon status ENV` and `cw daemon repair ENV`.

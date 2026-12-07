@@ -1,7 +1,7 @@
 ---
 title: Docker inside an environment
 description: Every cloud sandbox and local VM runs its own isolated Docker daemon with no access to your host's Docker socket.
-updated: 2026-12-05
+updated: 2026-12-07
 weight: 7
 aliases: ["/guides/docker"]
 ---
@@ -19,7 +19,7 @@ On cloud sandboxes, Docker finishes starting moments after the sandbox is reacha
 | Flag on `cw create --local` | Meaning |
 | --- | --- |
 | `--docker-disk SIZE` | Separate Docker data disk (default `8 GiB`) |
-| `--no-docker` | Disables Docker and removes guest root/sudo (required for images without Docker tooling) |
+| `--no-docker` | Disables Docker (and removes guest root/sudo on custom non-systemd images; required for images without Docker tooling) |
 
 ## Ports from containers
 
@@ -29,7 +29,7 @@ A container's `-p` port binds inside the VM. Publish it from the environment lik
 
 In a local VM with Docker enabled, the `codewire` user is in the `docker` group and has passwordless `sudo`, so code inside the VM can act as root **inside the VM**.
 
-The VM itself remains the security boundary: guest root can reach only the VM's disks and folders you mounted into it, and outbound traffic is still enforced by the host [egress broker](@/secrets/egress.md). Pass `--no-docker` to remove both Docker and root privileges (`sudo` is refused with "no new privileges").
+The VM itself remains the security boundary: guest root can reach only the VM's disks and folders you mounted into it, and outbound traffic is still enforced by the host [egress broker](@/secrets/egress.md). Pass `--no-docker` to disable Docker; on custom non-systemd images this also removes root privileges (`sudo` is refused with "no new privileges"), while the default `systemd` workspace image keeps `sudo` and `systemctl` working inside the VM boundary.
 
 ## Related
 

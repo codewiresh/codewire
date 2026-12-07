@@ -1,7 +1,7 @@
 ---
 title: Rex
 description: Run a persistent Rex server inside any Codewire environment over SSH, or drive environments from Rex's command palette with the Codewire plugin.
-updated: 2026-12-05
+updated: 2026-12-07
 weight: 1
 aliases: ["/access/rex"]
 ---
@@ -22,7 +22,7 @@ rex -S my-rex new work
 rex -S my-rex ls
 ```
 
-Cloud sandboxes run `systemd`, so the Rex server starts automatically on `cw start`. Local VMs have no `systemd`; Rex starts the server automatically on your first `rex -S` connection.
+Cloud sandboxes and default local VMs run `systemd`, so the Rex server starts automatically on `cw start`. Custom non-systemd `--image` local VMs have no `systemd`; there, Rex starts the server automatically on your first `rex -S` connection.
 
 ## Install the Codewire plugin
 

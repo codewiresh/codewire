@@ -27,7 +27,7 @@ Creates a cloud sandbox (default) or local VM (`--local`) from the nearest [`cod
 | `--path PATH` | Local: project folder (default `.`) |
 | `--path-mode mount\|copy\|clone\|empty` | Local: live mount (default), one-time copy, Git clone, or empty. Use `clone`/`copy` for untrusted code |
 | `--cpu`, `--memory`, `--disk` | Resources (e.g. `--cpu 2 --memory 8GB --disk 40GB`; cloud disk ≤ 200 GiB) |
-| `--docker-disk SIZE`, `--no-docker` | Local: Docker disk size (default 8 GiB) or disable Docker + root |
+| `--docker-disk SIZE`, `--no-docker` | Local: Docker disk size (default 8 GiB) or disable Docker (and root on non-systemd images) |
 | `--install CMD`, `--startup CMD` | One-time install command and per-start script |
 | `--env KEY=VALUE` | Cloud: plain saved env vars (repeatable; use `cw secrets` for secrets) |
 | `--profile NAME`, `--no-profile` | Credential profile (`NAME`, `local:NAME`, `platform:NAME`) or none |

@@ -8,7 +8,7 @@ walk observed on macOS 27 and on macOS 26. The format is in
 
 ## Where it stands
 
-Updated 2026-12-01.
+Updated 2026-12-07.
 
 | ID | macOS 27 | macOS 26 |
 | --- | --- | --- |
@@ -543,8 +543,8 @@ The contract is [../dev/SYSTEMD-WORKSPACE.md](../dev/SYSTEMD-WORKSPACE.md)
   2. `cw run --in mac-systemd --no-tty -- sh -c 'ps -p 1 -o comm=; systemctl is-system-running; systemctl --user is-system-running; systemctl is-enabled codewire-daemon.service || true'`
   3. `cw --local stop mac-systemd && cw --local start mac-systemd`
   4. `cw run --in mac-systemd --no-tty -- systemctl --user is-system-running`
-  5. `cw create --local --name mac-custom --image alpine:3.20 --path-mode empty --yes && cw run --in mac-custom --no-tty -- echo custom-ok`
-  6. `cw --local rm mac-systemd mac-custom`
+  5. `cw create --local --name mac-custom --image alpine:3.20 --no-docker --path-mode empty --yes && cw run --in mac-custom --no-tty -- echo custom-ok`
+  6. `cw --local rm --yes <mac-systemd-id> && cw --local rm --yes <mac-custom-id>`
 - **Proof:**
   - `ps -p 1 -o comm=` prints `systemd`;
   - `systemctl is-system-running` and `systemctl --user is-system-running` both succeed on first boot and after `stop`/`start`;

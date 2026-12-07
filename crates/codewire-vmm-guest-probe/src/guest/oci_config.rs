@@ -424,6 +424,33 @@ mod tests {
                 .iter()
                 .any(|mount| mount["destination"] == "/codewire/run")
         );
+
+        // By contrast, a custom non-systemd local VM with `--no-docker`
+        // (`workload_may_become_root = false, systemd_workspace = false`)
+        // stays in ordinary image mode with `noNewPrivileges: true` and no
+        // `/run/lock` or `container=oci`.
+        let custom_no_docker: serde_json::Value = serde_json::from_slice(
+            &workspace_oci_config_with_options(&plan, true, false, false, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            custom_no_docker["process"]["args"],
+            serde_json::json!([CONTAINER_INIT_PATH, "workspace-init"])
+        );
+        assert!(
+            !custom_no_docker["process"]["env"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("container=oci"))
+        );
+        assert_eq!(custom_no_docker["process"]["noNewPrivileges"], true);
+        assert!(
+            !custom_no_docker["mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mount| mount["destination"] == "/run/lock")
+        );
     }
 
     #[test]
