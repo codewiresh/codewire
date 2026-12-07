@@ -36,10 +36,10 @@ usage() {
   printf '%s\n' \
     'usage:' \
     '  build-local-vmm-initramfs.sh --probe ABSOLUTE_PATH --output ABSOLUTE_PATH' \
-    '  build-local-vmm-initramfs.sh --verify [--target TARGET] [--output ABSOLUTE_PATH]' \
+    '  build-local-vmm-initramfs.sh --verify [--target TARGET] [--serial] [--output ABSOLUTE_PATH]' \
     '  build-local-vmm-initramfs.sh --verify-root --busybox ABSOLUTE_PATH' \
     '    --busybox-sha256 SHA256 --runc ABSOLUTE_PATH' \
-    '    --runc-sha256 SHA256 [--target TARGET]' \
+    '    --runc-sha256 SHA256 [--target TARGET] [--serial]' \
     '    [--output ABSOLUTE_PATH]' \
     '' \
     '--probe/--output creates a deterministic archive from caller-supplied bytes.' \
@@ -47,9 +47,10 @@ usage() {
     '--verify accepts only x86_64-unknown-linux-musl (the default) or' \
     'aarch64-unknown-linux-musl. It requires exact Rust 1.100.0, libprotoc' \
     '35.1, the selected installed musl standard library, and readelf. It builds' \
-    'each required binary twice and fails closed on any drift. With --output,' \
-    'the verified archive' \
-    'is published atomically' \
+    'each required binary twice and fails closed on any drift. Pass --serial to' \
+    'build the two independent target trees one after another and reclaim each' \
+    'tree as soon as its verified binaries are extracted, bounding peak scratch' \
+    'disk usage. With --output, the verified archive is published atomically' \
     'after comparison. --verify-root applies the same proof and adds static' \
     'target-architecture BusyBox and official runc 1.5.1 binaries. Exact' \
     'lowercase SHA-256 values must be supplied; runc must match the built-in' \
@@ -252,6 +253,37 @@ require_no_c_build() {
 $tree"
 }
 
+extract_and_verify_probe() {
+  local built="$1" dest="$2"
+  [[ -x "$built" ]] || die "static guest build did not produce expected binary: $built"
+  verify_static_elf 'guest probe' "$built" "$TARGET"
+  verify_guest_runtime_abi "$built"
+  mv -- "$built" "$dest"
+}
+
+extract_and_verify_packer() {
+  local built="$1" dest="$2"
+  [[ -x "$built" ]] || die "static archive build did not produce expected host packer: $built"
+  verify_static_elf 'archive packer' "$built" "$DEFAULT_TARGET"
+  mv -- "$built" "$dest"
+}
+
+# build_serial_tree TARGET_DIR PROBE_DEST PACKER_DEST: build one independent
+# target tree completely, extract its verified static binaries, and reclaim the
+# tree before the second independent build starts so peak scratch disk never
+# holds more than one target tree at a time (#7308).
+build_serial_tree() {
+  local target_dir="$1" probe_dest="$2" packer_dest="$3"
+  build_one "$target_dir" "$TARGET"
+  extract_and_verify_probe "$target_dir/$TARGET/release/$BINARY" "$probe_dest"
+  if [[ "$TARGET" != "$DEFAULT_TARGET" ]]; then
+    rm -rf -- "${target_dir:?}/$TARGET"
+    build_one "$target_dir" "$DEFAULT_TARGET"
+    extract_and_verify_packer "$target_dir/$DEFAULT_TARGET/release/$BINARY" "$packer_dest"
+  fi
+  rm -rf -- "$target_dir"
+}
+
 verify_reproducible() {
   local requested_output="$1" root_busybox="$2" root_busybox_sha256="$3"
   local root_runc="$4" root_runc_sha256="$5"
@@ -288,38 +320,52 @@ verify_reproducible() {
     fi
   fi
   VERIFY_WORK="$(mktemp -d "${TMPDIR:-/tmp}/codewire-local-vmm-initramfs.XXXXXX")"
+  VERIFY_WORK="$(cd "$VERIFY_WORK" && pwd -P)"
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   target_a="$VERIFY_WORK/target-a"
   target_b="$VERIFY_WORK/target-b"
-  archive_a="$VERIFY_WORK/initramfs-a.cpio"
-  archive_b="$VERIFY_WORK/initramfs-b.cpio"
-
-  build_both "$TARGET"
-  binary_a="$target_a/$TARGET/release/$BINARY"
-  binary_b="$target_b/$TARGET/release/$BINARY"
-  [[ -x "$binary_a" && -x "$binary_b" ]] || die "static guest build did not produce both binaries"
-  verify_static_elf 'guest probe' "$binary_a" "$TARGET"
-  verify_static_elf 'guest probe' "$binary_b" "$TARGET"
-  verify_guest_runtime_abi "$binary_a"
-  verify_guest_runtime_abi "$binary_b"
-  cmp -s "$binary_a" "$binary_b" || die "independent static guest builds are not byte-identical"
-
+  binary_a="$VERIFY_WORK/probe-a"
+  binary_b="$VERIFY_WORK/probe-b"
   packer_a="$binary_a"
   packer_b="$binary_b"
   if [[ "$TARGET" != "$DEFAULT_TARGET" ]]; then
-    # A cross-built guest cannot execute on this sealed x86_64 build host. Build
-    # the deterministic newc writer from the same source for the host target in
-    # each independent tree, compare those packers, and use each only to package
-    # the corresponding already-verified target payload.
-    build_both "$DEFAULT_TARGET"
-    packer_a="$target_a/$DEFAULT_TARGET/release/$BINARY"
-    packer_b="$target_b/$DEFAULT_TARGET/release/$BINARY"
-    [[ -x "$packer_a" && -x "$packer_b" ]] || die "static archive build did not produce both host packers"
-    verify_static_elf 'archive packer' "$packer_a" "$DEFAULT_TARGET"
-    verify_static_elf 'archive packer' "$packer_b" "$DEFAULT_TARGET"
-    cmp -s "$packer_a" "$packer_b" || die "independent static archive packers are not byte-identical"
+    packer_a="$VERIFY_WORK/packer-a"
+    packer_b="$VERIFY_WORK/packer-b"
+  fi
+  archive_a="$VERIFY_WORK/initramfs-a.cpio"
+  archive_b="$VERIFY_WORK/initramfs-b.cpio"
+
+  if [[ "$SERIAL" -eq 1 ]]; then
+    build_serial_tree "$target_a" "$binary_a" "$packer_a"
+    build_serial_tree "$target_b" "$binary_b" "$packer_b"
+    cmp -s "$binary_a" "$binary_b" || die "independent static guest builds are not byte-identical"
+    if [[ "$TARGET" != "$DEFAULT_TARGET" ]]; then
+      cmp -s "$packer_a" "$packer_b" || die "independent static archive packers are not byte-identical"
+    fi
+  else
+    build_both "$TARGET"
+    extract_and_verify_probe "$target_a/$TARGET/release/$BINARY" "$binary_a"
+    extract_and_verify_probe "$target_b/$TARGET/release/$BINARY" "$binary_b"
+    cmp -s "$binary_a" "$binary_b" || die "independent static guest builds are not byte-identical"
+
+    if [[ "$TARGET" == "$DEFAULT_TARGET" ]]; then
+      rm -rf -- "$target_a" "$target_b"
+    else
+      # A cross-built guest cannot execute on this sealed x86_64 build host.
+      # Reclaim both multi-GB cross-target trees first (keeping each tree's host
+      # build-script/proc-macro artifacts), then build the deterministic newc
+      # writer from the same source for the host target in each independent
+      # tree, compare those packers, and use each only to package the
+      # corresponding already-verified target payload (#7308).
+      rm -rf -- "${target_a:?}/$TARGET" "${target_b:?}/$TARGET"
+      build_both "$DEFAULT_TARGET"
+      extract_and_verify_packer "$target_a/$DEFAULT_TARGET/release/$BINARY" "$packer_a"
+      extract_and_verify_packer "$target_b/$DEFAULT_TARGET/release/$BINARY" "$packer_b"
+      rm -rf -- "$target_a" "$target_b"
+      cmp -s "$packer_a" "$packer_b" || die "independent static archive packers are not byte-identical"
+    fi
   fi
 
   if [[ -n "$root_busybox" ]]; then
@@ -391,6 +437,7 @@ runc_sha256=''
 output=''
 TARGET="$DEFAULT_TARGET"
 target_set=0
+SERIAL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --verify)
@@ -450,6 +497,10 @@ while [[ $# -gt 0 ]]; do
       target_set=1
       shift 2
       ;;
+    --serial)
+      SERIAL=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -471,7 +522,7 @@ case "$mode" in
     verify_reproducible "$output" "$busybox" "$busybox_sha256" "$runc" "$runc_sha256"
     ;;
   archive)
-    [[ -n "$probe" && -n "$output" && -z "$busybox" && -z "$busybox_sha256" && -z "$runc" && -z "$runc_sha256" && "$target_set" -eq 0 ]] || { usage; exit 2; }
+    [[ -n "$probe" && -n "$output" && -z "$busybox" && -z "$busybox_sha256" && -z "$runc" && -z "$runc_sha256" && "$target_set" -eq 0 && "$SERIAL" -eq 0 ]] || { usage; exit 2; }
     build_archive_only "$probe" "$output"
     ;;
   *)

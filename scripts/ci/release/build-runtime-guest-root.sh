@@ -159,7 +159,7 @@ log_disk_usage() {
   df -i "$parent" 2>/dev/null || true
 }
 
-# The build's scratch (Cargo home, staging) and output share one writable
+# The build's scratch (Cargo home, tmp, staging) and output share one writable
 # directory beside the output, on the job's workspace in CI.
 sweep_orphaned_scratch_dirs "$parent"
 log_disk_usage start
@@ -197,11 +197,12 @@ unzip -q "$PROTOC_ZIP" -d /opt/protoc
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home"
-chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home"
+mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tmp"
+chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tmp"
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
-  env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" PATH="/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" \
-  "$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh" --verify-root --target "$TARGET" \
+  env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" TMPDIR="$SCRATCH/tmp" \
+  PATH="/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" \
+  "$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh" --verify-root --serial --target "$TARGET" \
   --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
   --runc "$RUNC" --runc-sha256 "$RUNC_SHA256" --output "$OUTPUT"
 '
@@ -225,7 +226,7 @@ docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY -e CARGO_BUILD_JOBS \
   "$image" bash -c "$inner" ||
   die "guest root build failed"
-chmod -R u+w "${scratch:?}/cargo-home" "${scratch:?}/home" 2>/dev/null || true
-rm -rf "${scratch:?}/cargo-home" "${scratch:?}/home"
+chmod -R u+w "${scratch:?}/cargo-home" "${scratch:?}/home" "${scratch:?}/tmp" 2>/dev/null || true
+rm -rf "${scratch:?}/cargo-home" "${scratch:?}/home" "${scratch:?}/tmp"
 [ -f "$output" ] || die "the build left no guest root"
 echo "build-runtime-guest-root: built in $(( $(date +%s) - started ))s sha256=$(sha256sum "$output" | cut -c1-64)"

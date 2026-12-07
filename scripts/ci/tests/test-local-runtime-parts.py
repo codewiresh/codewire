@@ -949,6 +949,10 @@ class ScratchDiskBoundTest(unittest.TestCase):
             self.assertIn(expected, result.stdout)
         guest_script = (ROOT / "scripts/ci/release/build-runtime-guest-root.sh").read_text()
         self.assertIn("rm -rf /tmp/rust-std-extract/*", guest_script)
+        self.assertIn('mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tmp"', guest_script)
+        self.assertIn('TMPDIR="$SCRATCH/tmp"', guest_script)
+        self.assertIn('build-local-vmm-initramfs.sh" --verify-root --serial --target "$TARGET"', guest_script)
+        self.assertIn('rm -rf "${scratch:?}/cargo-home" "${scratch:?}/home" "${scratch:?}/tmp"', guest_script)
 
     def test_cw_runtime_seeds_only_compact_cargo_cache_and_cleans_target_before_packing(self):
         base = fx.scratch("runtime-cw-cache.")
@@ -1350,6 +1354,207 @@ class ScratchDiskBoundTest(unittest.TestCase):
         cws = [r for r in records if r["kind"] == "cw"]
         self.assertEqual(len(cws), 1, f"second cw_runtime should fail fast after first fails: {cws}")
         self.assertEqual(cws[0]["jobs"], "3")
+
+    def _make_fake_initramfs_toolchain(self, base):
+        bin_dir = base / "fake-bin"
+        bin_dir.mkdir(parents=True)
+        sysroot = base / "fake-sysroot"
+        host = "x86_64-unknown-linux-gnu"
+        rust_tools = sysroot / "lib" / "rustlib" / host / "bin"
+        rust_tools.mkdir(parents=True)
+        lld = rust_tools / "rust-lld"
+        lld.write_text("#!/bin/sh\nexit 0\n")
+        lld.chmod(0o755)
+        for target in ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"):
+            libdir = sysroot / "lib" / "rustlib" / target / "lib"
+            libdir.mkdir(parents=True)
+            (libdir / "libstd-fake.rlib").write_bytes(b"rlib\n")
+
+        rustc = bin_dir / "rustc"
+        rustc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"sysroot = {str(sysroot)!r}\n"
+            f"host = {host!r}\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['-Vv']:\n"
+            "    print('rustc 1.100.0 (fake)')\n"
+            "    print('release: 1.100.0')\n"
+            "    print(f'host: {host}')\n"
+            "elif args == ['--print', 'sysroot']:\n"
+            "    print(sysroot)\n"
+            "elif len(args) == 4 and args[0] == '--target' and args[2:] == ['--print', 'target-libdir']:\n"
+            "    print(f'{sysroot}/lib/rustlib/{args[1]}/lib')\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        rustc.chmod(0o755)
+
+        protoc = bin_dir / "protoc"
+        protoc.write_text("#!/bin/sh\necho 'libprotoc 35.1'\n")
+        protoc.chmod(0o755)
+
+        readelf = bin_dir / "readelf"
+        readelf.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "flag, path = sys.argv[1], Path(sys.argv[2])\n"
+            "data = path.read_bytes()\n"
+            "if flag == '-hW':\n"
+            "    if b'ARCH:aarch64-unknown-linux-musl' in data:\n"
+            "        print('  Machine: AArch64')\n"
+            "    elif b'ARCH:x86_64-unknown-linux-musl' in data:\n"
+            "        print('  Machine: Advanced Micro Devices X86-64')\n"
+            "    else:\n"
+            "        sys.exit(1)\n"
+        )
+        readelf.chmod(0o755)
+
+        trace = base / "cargo-trace.jsonl"
+        cargo = bin_dir / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']:\n"
+            "    print('cargo 1.100.0 (fake)')\n"
+            "    sys.exit(0)\n"
+            "if args and args[0] == 'tree':\n"
+            "    sys.exit(0)\n"
+            "if not (args and args[0] == 'build'):\n"
+            "    sys.exit(2)\n"
+            "target = args[args.index('--target') + 1]\n"
+            "target_dir = Path(os.environ['CARGO_TARGET_DIR'])\n"
+            "verify_work = target_dir.parent\n"
+            "snapshot = {}\n"
+            "for tree_name in ('target-a', 'target-b'):\n"
+            "    tree = verify_work / tree_name\n"
+            "    if tree.exists():\n"
+            "        snapshot[tree_name] = sorted(p.name for p in tree.iterdir())\n"
+            "record = {\n"
+            "    'tree': target_dir.name,\n"
+            "    'target': target,\n"
+            "    'target_dir': str(target_dir),\n"
+            "    'rustflags': os.environ.get('RUSTFLAGS', ''),\n"
+            "    'existing_before': snapshot,\n"
+            "}\n"
+            f"with open({str(trace)!r}, 'a') as fh:\n"
+            "    fh.write(json.dumps(record) + '\\n')\n"
+            "(target_dir / 'release').mkdir(parents=True, exist_ok=True)\n"
+            "(target_dir / 'release' / 'host-proc-macro.so').write_bytes(b'host-cache\\n')\n"
+            "out_bin = target_dir / target / 'release' / 'codewire-vmm-guest-probe'\n"
+            "out_bin.parent.mkdir(parents=True, exist_ok=True)\n"
+            "(target_dir / target / 'release' / 'big.rmeta').write_bytes(b'x' * 1024)\n"
+            "drift = (os.environ.get('FAKE_DRIFT') == '1' and target_dir.name == 'target-b'\n"
+            "         and target == 'aarch64-unknown-linux-musl')\n"
+            "if target == 'aarch64-unknown-linux-musl':\n"
+            "    payload = b'ARCH:aarch64-unknown-linux-musl\\n'\n"
+            "    payload += b'\\x00CWGUESTABI\\x00seed=14;cw_catalog=1;net=2\\x00\\n'\n"
+            "    if drift:\n"
+            "        payload += b'DRIFT\\n'\n"
+            "    out_bin.write_bytes(payload)\n"
+            "else:\n"
+            "    script = (\n"
+            "        '#!/usr/bin/env python3\\n'\n"
+            "        '# ARCH:x86_64-unknown-linux-musl\\n'\n"
+            "        'import sys\\n'\n"
+            "        'from pathlib import Path\\n'\n"
+            "        'assert sys.argv[1] == \"newc\"\\n'\n"
+            "        'Path(sys.argv[3]).write_bytes(b\"NEWC:\" + Path(sys.argv[2]).read_bytes())\\n'\n"
+            "    )\n"
+            "    out_bin.write_text(script)\n"
+            "out_bin.chmod(0o755)\n"
+        )
+        cargo.chmod(0o755)
+        return bin_dir, trace
+
+    def test_initramfs_verify_serial_uses_tmpdir_reclaims_each_target_and_keeps_reproducibility(self):
+        base = fx.scratch("initramfs-serial.")
+        self.addCleanup(shutil.rmtree, base)
+        bin_dir, trace = self._make_fake_initramfs_toolchain(base)
+        cargo_home = base / "cargo-home"
+        cargo_home.mkdir()
+        custom_tmp = base / "workspace-tmp"
+        custom_tmp.mkdir()
+        out_dir = base / "out"
+        out_dir.mkdir()
+        output = out_dir / "initramfs.cpio"
+        script = str(ROOT / "scripts/ci/verify/build-local-vmm-initramfs.sh")
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(base),
+            "CARGO_HOME": str(cargo_home),
+            "TMPDIR": str(custom_tmp),
+        }
+
+        result = subprocess.run(
+            ["bash", script, "--verify", "--serial", "--target", "aarch64-unknown-linux-musl",
+             "--output", str(output)],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("static-musl reproducibility OK", result.stdout)
+        self.assertTrue(output.is_file())
+        records = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+        self.assertEqual(
+            [(r["tree"], r["target"]) for r in records],
+            [
+                ("target-a", "aarch64-unknown-linux-musl"),
+                ("target-a", "x86_64-unknown-linux-musl"),
+                ("target-b", "aarch64-unknown-linux-musl"),
+                ("target-b", "x86_64-unknown-linux-musl"),
+            ],
+        )
+        # All target trees sit under TMPDIR (never /tmp) and carry matching remap flags.
+        resolved_tmp = str(custom_tmp.resolve())
+        for r in records:
+            self.assertTrue(r["target_dir"].startswith(resolved_tmp + "/codewire-local-vmm-initramfs."), r)
+            self.assertIn(f"--remap-path-prefix={r['target_dir']}=/codewire-target", r["rustflags"])
+        # Serial mode bounds peak disk to at most one target tree at a time:
+        # 1) before target-a packer, aarch64 subtree is gone while host release/ stays;
+        # 2) before target-b starts, target-a is completely gone;
+        # 3) before target-b packer, aarch64 subtree is gone and target-a is still gone.
+        self.assertEqual(records[0]["existing_before"], {})
+        self.assertEqual(records[1]["existing_before"], {"target-a": ["release"]})
+        self.assertEqual(records[2]["existing_before"], {})
+        self.assertEqual(records[3]["existing_before"], {"target-b": ["release"]})
+        self.assertEqual(list(custom_tmp.iterdir()), [])
+
+        # Reproducibility still fails closed when tree B drifts from tree A.
+        trace.unlink()
+        drifted = subprocess.run(
+            ["bash", script, "--verify", "--serial", "--target", "aarch64-unknown-linux-musl"],
+            capture_output=True, text=True, check=False, env={**env, "FAKE_DRIFT": "1"}, timeout=30,
+        )
+        self.assertEqual(drifted.returncode, 1)
+        self.assertIn("independent static guest builds are not byte-identical", drifted.stderr)
+        self.assertEqual(list(custom_tmp.iterdir()), [])
+
+        # Parallel mode (default) also reclaims both cross-target subtrees before building host packers.
+        trace.unlink()
+        parallel = subprocess.run(
+            ["bash", script, "--verify", "--target", "aarch64-unknown-linux-musl"],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(parallel.returncode, 0, parallel.stderr + parallel.stdout)
+        par_records = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+        packer_records = [r for r in par_records if r["target"] == "x86_64-unknown-linux-musl"]
+        self.assertEqual(len(packer_records), 2)
+        for r in packer_records:
+            for entries in r["existing_before"].values():
+                self.assertNotIn("aarch64-unknown-linux-musl", entries, r)
+        self.assertEqual(list(custom_tmp.iterdir()), [])
+
+        # --serial is rejected in archive-only mode.
+        probe_file = base / "probe"
+        probe_file.write_bytes(b"probe\n")
+        bad = subprocess.run(
+            ["bash", script, "--probe", str(probe_file), "--output", str(out_dir / "bad.cpio"), "--serial"],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(bad.returncode, 2)
 
 
 class SourcesTest(unittest.TestCase):
