@@ -28,7 +28,16 @@ Issue: #5304. Code: `crates/codewire-dashboard-web/templates/admin-overview.html
   - With every Sandbox deleted, the number is 0.
 - **Gotchas:** a deleted Sandbox keeps its row, so any count of the
   `environments` table without a state filter is the lifetime count.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, Dev running source `ea9855ea7d` (`codewire/deploy`
+    `a5a87821`, `dashboard` `sha256:00de0ada002e`, `services`
+    `sha256:599047805aeb`, #5304): signed in as dedicated synthetic Dev-only
+    platform admin (`success+codewire-dev-admin-walk@simulator.amazonses.com`,
+    2FA enrolled for the walk and demoted/disabled afterwards), `GET /admin/`
+    (HTTP 200 at `1440×900` and `390×844`) rendered **Active Sandboxes `1`**,
+    matching `AdminService/GetStats` (`activeEnvironments: "1"`,
+    `totalEnvironments: "8019"`) and the live read-only Dev DB `environments`
+    count (`1` running, `1` stopped, `4` error, `8013` destroyed).
 
 ## `admin-overview-month`: this month's cost and hours, from what organizations see
 
@@ -93,6 +102,29 @@ Issue: #5318. Code: `monthly_usage` in
       (`crates/codewire-orchestration/src/api/admin/credit_database_tests.rs`)
       and `admin_overview_shows_the_month_s_cost_in_dollars_from_compute_credit`
       (`crates/codewire-dashboard-web/src/tests.rs`).
+  - Observed end-to-end on Dev, 2026-12-07, Dev running source `ea9855ea7d`
+    (`codewire/deploy` `a5a87821`, `dashboard` `sha256:00de0ada002e`,
+    `services` `sha256:599047805aeb`, `cw v0.4.51`, #5318; owner approval on
+    #3013):
+    - Authenticated as dedicated synthetic Dev-only platform admin
+      (`success+codewire-dev-admin-walk@simulator.amazonses.com`, 2FA enrolled,
+      demoted/disabled after walk): `GET /admin/` returned HTTP 200 in headless
+      Chromium at `1440×900` and `390×844` with zero console/page errors and
+      zero horizontal overflow (`1440/1440`, `390/390`).
+    - Rendered cards: **Active Sandboxes `1`**, **Monthly Cost `$1.784583`**
+      (`$` present; zero `€` or `EUR` signs on the page), **CPU Hours `892.1`**,
+      and **Memory GB-Hours `4104.8`**.
+    - Direct `POST /codewire.admin.v1.AdminService/GetStats` returned
+      `{"totalEnvironments":"8019","activeEnvironments":"1","monthlyCpuHours":892.0977947663889,"monthlyMemoryGbHours":4104.875028451389,"monthlyUsageNanoEur":"1784583200"}`.
+    - Live read-only Dev DB check reconciled every figure: December 2026
+      `billing_credit_ledger` (`entry_kind = 'usage'`) summed
+      `1,784,583,200` nano-USD (`$1.784583`) across 3 organizations
+      (`codewire-dev-personal-walk` `$1.770161` matching its `cw cost`
+      `This month $1.770161`, `w6934-vis-vb1dylx` `$0.014388`, and
+      `w6934-vis-vb1nuoz` `$0.000034`); `sandbox_running_sessions` held
+      `1317` `running` sessions (`892.0858` CPU hrs, `4104.8510` GiB-hrs),
+      excluding `28` `paused` sessions (`0.7812` raw CPU hrs, `1.4675` raw
+      GiB-hrs) and `5` `hibernated` sessions (`0.0000`).
 
 ## `admin-organizations-sandboxes`: each organization's Sandboxes are counted
 
@@ -133,4 +165,32 @@ Issue: #6086. Code: `crates/codewire-dashboard-web/templates/admin-organizations
     sideways.
 - **Gotchas:** the counts come from one query for every organization, not one
   per row; a deleted Sandbox keeps its row, so Created never goes down.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, Dev running source `ea9855ea7d` (`codewire/deploy`
+    `a5a87821`, `dashboard` `sha256:00de0ada002e`, `services`
+    `sha256:599047805aeb`, #6086; owner approval on #3013):
+    - Authenticated as dedicated synthetic Dev-only platform admin
+      (`success+codewire-dev-admin-walk@simulator.amazonses.com`, demoted and
+      disabled after the walk): `GET /admin/organizations/` returned HTTP 200
+      in headless Chromium at `1440×900` and `390×844` with zero console/page
+      errors.
+    - Five totals above "All organizations" rendered **8019** created, **1**
+      running, **1** stopped, **4** failed, and **8013** deleted
+      (`1 + 1 + 4 + 8013 = 8019`), matching the live read-only Dev DB
+      `environments` aggregate exactly.
+    - Two-row layout per organization (`25` organizations / `50` `<tbody>`
+      rows): `Codewire Dev Smoke` (`codewire-dev-smoke`) showed **4398**
+      created, **1** running, **0** stopped, **3** failed, **4394** deleted,
+      and Last Sandbox `Dec 7, 2026, 18:01 UTC`, matching the direct Dev DB
+      count (`4398 | 1 | 0 | 3 | 4394 | 2026-12-07 18:01:03Z`) exactly.
+      Zero-sandbox organizations (such as `codewire-dev-billing-rehearsal-2`
+      and `cli-refusal-walk`) showed `0` across all five columns and `Never`
+      for Last Sandbox.
+    - At `390×844`, the table scrolled inside its card container
+      (`overflow-x: auto`, `scrollWidth = 795`, `clientWidth = 366`) while the
+      page had zero horizontal overflow (`scrollWidth = 390`,
+      `innerWidth = 390`).
+    - Non-admin refusal verified as synthetic `personal-walk`:
+      `GET /admin/organizations/` redirected `303` to `/dashboard/`, and
+      `POST /codewire.admin.v1.AdminService/ListOrganizationSandboxCounts`
+      returned HTTP `403` (`permission_denied`).

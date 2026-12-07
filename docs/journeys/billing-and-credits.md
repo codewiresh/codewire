@@ -9,7 +9,7 @@ same steps on Production. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-06. Production does not enforce credit yet: it starts with
+Updated 2026-12-07. Production does not enforce credit yet: it starts with
 the first Production release after codewire/deploy#245.
 
 - **Dashboard Billing layout (#6350):** observed on Dev, 2026-12-06, Dev
@@ -42,7 +42,7 @@ the first Production release after codewire/deploy#245.
 | `billing-zero-refusal` | observed 2026-11-11 and 2026-11-13 (#3381) | not yet observed |
 | `billing-admin-adjust` | not yet observed | not yet observed |
 | `billing-banner` | not yet observed | not yet observed |
-| `billing-admin-prices` | not yet observed | not yet observed |
+| `billing-admin-prices` | observed 2026-12-07 at `ea9855ea7d` (#5782) | not yet observed |
 | `billing-operator-notice` | not yet observed (#5358) | not yet observed |
 | `billing-notice` | sent once observed 2026-11-13 (#4087); failure backoff not observed | not yet observed |
 | `billing-stripe-delivery` | observed 2026-10-24 (#3263) | endpoint created 2026-10-24; delivery not yet observed |
@@ -473,7 +473,52 @@ Issue: #5782. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
   - the first draw after the change uses the new price, and the draws
     before it keep their amounts in the ledger;
   - setting it back does the same in reverse.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, Dev running source `ea9855ea7d` (`codewire/deploy`
+    `a5a87821`, `dashboard` `sha256:00de0ada002e`, `services`
+    `sha256:599047805aeb`, `cw v0.4.51`, #5782; owner approval on #3013):
+    - Non-admin refusal verified as synthetic `personal-walk`:
+      `GET /admin/pricing/` redirected `303` to `/dashboard/`, and
+      `POST /codewire.admin.v1.BillingCatalogService/ListRateCards` returned
+      HTTP `403` (`permission_denied`).
+    - Signed in as dedicated synthetic Dev-only platform admin
+      (`success+codewire-dev-admin-walk@simulator.amazonses.com`, demoted and
+      disabled after the walk): `/admin/pricing/` (HTTP 200) showed Regular
+      (`$0.05` vCPU, `$0.016` memory, `$0.0001` disk, `$0` suspended/hibernated
+      storage), Discounted, and Unlimited fixed at `$0` with no edit form
+      ("Unlimited is never charged.").
+    - Started metered Sandbox `price-walk-5782`
+      (`0687834e-d3b8-4292-9a28-84e2813eb91c`, 8 vCPU / 16 GiB RAM / 120 GiB
+      disk) in `codewire-dev-billing-rehearsal` (Regular card). First metering
+      draw before the change (`billing_credit_ledger` id `9268`, `18:08:55Z`,
+      `42.188296 s`) drew `-7,828,272` nano-USD (`$0.668/h` at `$0.05` vCPU).
+    - Raised Regular's vCPU rate from `$0.05` to `$0.06` (`50,000,000` →
+      `60,000,000` nano-USD/h) via `/admin/pricing/` review-and-save: review
+      screen displayed `vCPU, per hour | Now $0.05 | New $0.06` before saving;
+      saving at `18:09:28Z` wrote audit entry
+      `e348ab15-fde1-413e-8b4b-98f9504ca97e` (`admin.billing.rate_card_updated`,
+      `rate_card: "regular"`, `previous_value: 50000000`, `value: 60000000`).
+    - Immediately after save, `GetPublicRates` returned
+      `cpuNanoEurPerVcpuHour: "60000000"`, `cw cost` reported
+      `$0.06 per vCPU-hour`, the Billing page
+      (`/codewire-dev-personal-walk/billing/`) displayed `$0.06`, and within
+      32 s public `/pricing` refreshed to `data-rate-cpu="0.06"`.
+    - Next metering draw while `price-walk-5782` stayed running
+      (`billing_credit_ledger` id `9269`, `18:09:55Z`, `59.968267 s`) drew
+      `-12,460,073` nano-USD (exact `$0.748/h` at `$0.06` vCPU), while prior
+      ledger row `9268` stayed unchanged at `-7,828,272`.
+    - Restored Regular's vCPU rate from `$0.06` back to `$0.05` via the same
+      review-and-save flow (`Now $0.06 | New $0.05`) at `18:10:50Z` (raised
+      window 82 s; audit entry `5ac206c3-78e7-403f-b8cc-1acf6d6832ec`,
+      `previous_value: 60000000`, `value: 50000000`). `GetPublicRates` returned
+      `50000000`, public `/pricing` returned to `data-rate-cpu="0.05"` within
+      15 s, the post-restore draw (`billing_credit_ledger` id `9270`,
+      `18:10:55Z`, `60.032935 s`) drew `-11,139,444` nano-USD (exact `$0.668/h`
+      at `$0.05` vCPU) while rows `9268` and `9269` remained unchanged, and
+      `price-walk-5782` was deleted cleanly (`state: destroyed`).
+  - Billing-outage fallback ("Prices can't be shown right now."): covered by
+    dashboard unit tests, not induced on live Dev.
+  - Production: not yet observed.
 
 ## 11. `billing-operator-notice`: the operator is told when credit is bought
 

@@ -95,7 +95,7 @@ Issue: #3586. Not yet observed.
 
 ## `org-admin-delete`: a platform admin deletes an organization
 
-Issue: #4541. Partly observed (non-admin and signed-out refusals on Dev `224d1a029f`; platform-admin 2FA deletion not yet observed). Code:
+Issue: #4541. Observed on Dev (`ea9855ea7d`, 2026-12-07); Production not yet observed. Code:
 `crates/codewire-server-core/src/org_deletion/admin.rs`,
 `crates/codewire-idp/src/organization_admin_delete.rs`,
 `crates/codewire-dashboard-web/src/admin_organization_deletion.rs`, and
@@ -161,3 +161,40 @@ the purge".
     wrong-slug / wrong-TOTP / hourly-limit refusals, idempotent repeat visit,
     and `delete_failed` retry (requires platform-admin Dev 2FA session);
     Production not yet observed.
+  - **Observed end-to-end on Dev, 2026-12-07**, Dev source `ea9855ea7d`
+    (`codewire/deploy` `a5a87821`, `dashboard` `sha256:00de0ada002e`,
+    `services` `sha256:599047805aeb`, #4541; owner approval on #3013), signed in
+    as dedicated synthetic Dev-only platform admin
+    (`b52ff2a80349fe5da0abc187c7c5720c`, TOTP 2FA enrolled for the walk and
+    demoted/disabled afterwards):
+    - Deleted all four empty Dev scratch organizations listed on #4541 by exact
+      ID through `/admin/organizations/{org_id}/delete` using fresh 30-second
+      TOTP steps:
+      - `154335266f6940c2ab9bd8840c2d6c8c` (`cwt-del-4823-a`): plan showed
+        `1 member · 0 Sandboxes` with zero currency symbols; wrong slug
+        returned `"The slug you typed is not this organization's. Nothing was
+        deleted."` leaving TOTP unspent; wrong TOTP code returned `"Your
+        password or code is incorrect. Nothing was deleted."` and audited
+        `admin.organization.deletion_refused` (`proof_rejected`); confirmed
+        submit redirected to
+        `/admin/organizations/?message=deletion-started&deleted=154335266f6940c2ab9bd8840c2d6c8c`;
+        immediate revisit rendered `"Scratch cwt-del-4823-a is already being
+        deleted"` with no form; operation
+        `organization-deletion/154335266f6940c2ab9bd8840c2d6c8c/1` reached
+        `completed`/`completed` (`18:12:56Z` → `18:13:26Z`).
+      - `0c062aff47c9476094d8d67f62685fb2` (`cwt-del-4823-b`): operation
+        `organization-deletion/0c062aff47c9476094d8d67f62685fb2/1` reached
+        `completed`/`completed` (`18:13:01Z` → `18:13:26Z`).
+      - `8c9abb9181ee45c7b0b01a55f5ec2413` (`cwt-del-4823-c`): operation
+        `organization-deletion/8c9abb9181ee45c7b0b01a55f5ec2413/1` reached
+        `completed`/`completed` (`18:13:31Z` → `18:13:56Z`).
+      - `fca1cfc3459144acb7ca8684440c23e6` (`cwt-del-4823-d`): operation
+        `organization-deletion/fca1cfc3459144acb7ca8684440c23e6/1` reached
+        `completed`/`completed` (`18:14:00Z` → `18:14:26Z`).
+    - Read-only Dev DB verification confirmed `0` rows remaining in
+      `organizations` for all four IDs, and for each organization exact audit
+      rows `org.deletion_requested` (`initiator: "admin"`),
+      `admin.organization.deletion_requested` (`proof: "authenticator"`), and
+      `org.deleted` (`state: "completed"`).
+    - Not induced on live Dev: hourly limit (`10`/h) and `delete_failed` retry
+      (covered by unit/DB tests). Production not yet observed.

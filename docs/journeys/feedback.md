@@ -13,7 +13,7 @@ The limits and the refusal wording are in
 
 ## Where it stands
 
-Updated 2026-11-20. Nothing here is observed on Production. The owner
+Updated 2026-12-07. Nothing here is observed on Production. The owner
 checks feedback on Production in person (owner, 2026-11-14, #4061): no walk
 sends feedback there, and the Production column is the owner's to fill.
 
@@ -23,7 +23,7 @@ sends feedback there, and the Production column is the owner's to fill.
 | `feedback-anonymous` | observed 2026-11-14, the stored row included (#4061); the reply address with `--email` 2026-11-20 (#5466) | not yet observed |
 | `feedback-limits` | anonymous limit observed 2026-11-11 (#4061); account limit and ceiling not yet observed | not yet observed |
 | `feedback-operator-email` | observed 2026-11-20, the operator's inbox included (#5466); the cap and failure states not yet observed | not yet observed |
-| `feedback-admin-page` | not yet observed | not yet observed |
+| `feedback-admin-page` | observed 2026-12-07 at `ea9855ea7d` (#4061) | not yet observed |
 
 ## Before the walk
 
@@ -258,13 +258,42 @@ the rules are in `docs/CONFIGURATION.md`, "Operator notices".
 
 ## `feedback-admin-page`: a platform admin reads the feedback
 
-- **Entry points:** the dashboard's admin section. No command yet: the page
-  is not on `main` (#4061). The admin API behind it, `ListFeedback`, shipped
-  with `cw feedback`.
+- **Entry points:** Admin → **Feedback** (`/admin/feedback/`, shipped in #4793,
+  `0215fec56`), backed by the admin RPC `AdminService/ListFeedback`.
 - **States to exercise:** the list newest first; signed-in and anonymous
-  messages told apart; an account that is not a platform admin, which is
-  refused; no feedback at all.
+  messages told apart; sender filters (`Everyone`, `Signed in`, `Anonymous`);
+  signed-in `mailto:` and **View account** links; an account that is not a
+  platform admin, which is refused; no feedback at all.
 - **Proof:** a message sent in the steps above appears with its time, its
   sender or "Anonymous", its text and what `cw` attached. A member who is
   not a platform admin cannot open the page or call the API.
-- **Observed:** not yet observed on Dev or Production.
+- **Observed:**
+  - Dev, 2026-12-07, Dev running source `ea9855ea7d` (`codewire/deploy`
+    `a5a87821`, `dashboard` `sha256:00de0ada002e`, `services`
+    `sha256:599047805aeb`, #4061; owner approval on #3013):
+    - Authenticated as dedicated synthetic Dev-only platform admin
+      (`success+codewire-dev-admin-walk@simulator.amazonses.com`, demoted and
+      disabled after the walk): `GET /admin/feedback/` returned HTTP 200 in
+      headless Chromium at `1440×900` and `390×844` with zero console/page
+      errors and zero horizontal overflow (`1440/1440`, `390/390`).
+    - Listed all `15` Dev feedback rows newest-first (`4` signed-in, `11`
+      anonymous), including both 2026-11-14 walk rows (`cw v0.4.17`,
+      `linux x86_64`) and 2026-11-20 rows, with timestamps, message text, and
+      attached CLI version/platform metadata.
+    - Sender filter dropdown (`select[name="sender"]`) worked cleanly across
+      all three states: `Everyone` (`?sender=`) showed all `15` rows (`4`
+      signed-in + `11` anonymous); `Signed in` (`?sender=signed-in`) narrowed
+      to only the `4` signed-in rows; `Anonymous` (`?sender=anonymous`)
+      narrowed to only the `11` anonymous rows (`0` `mailto:` or account links).
+    - Signed-in rows showed percent-encoded
+      `mailto:codewire-dev-smoke@codewire-dev.sh?subject=Re%3A%20your%20Codewire%20feedback`
+      and **View account** linking to
+      `/admin/accounts/?account=2ffeb7bc80c2809ede623c36394ff14a` (HTTP 200,
+      narrowed to `Codewire Dev Smoke` with `"One account. Show all accounts"`).
+      Anonymous rows showed `"Anonymous"` with no links. The header **Support**
+      button linked to `mailto:support@codewire.sh?subject=%5BSupport%5D`.
+    - Non-admin refusal verified as synthetic `personal-walk`:
+      `GET /admin/feedback/` redirected `303` to `/dashboard/`, and
+      `POST /codewire.admin.v1.AdminService/ListFeedback` returned HTTP `403`
+      (`permission_denied`).
+  - Production: not yet observed (owner checks Production feedback in person).

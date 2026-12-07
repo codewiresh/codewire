@@ -11,7 +11,7 @@ Production. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-23.
+Updated 2026-12-07.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ Updated 2026-11-23.
 | `signup-provider` | buttons, start, cancel and state refusals observed 2026-11-17 at `5c6631406` (#4062); a real provider sign-in reported working by the owner 2026-11-14, not walked | buttons, start, cancel and state refusals observed 2026-11-17 at v0.4.22 (#4062); a GitHub sign-up through review, a second GitHub sign-in, and Disconnect and Connect Google observed 2026-11-21 at v0.4.26 (#5646) |
 | `signup-gates` | not yet observed | not yet observed |
 | `account-password-reset` | not yet observed | not yet observed |
-| `account-admin-delete` | observed 2026-11-18 on Kind at `a4a3c815d`, stand-in (#4541) | not yet observed; a self-service deletion of an account with 2FA completed 2026-11-21 at v0.4.27 (#5767) |
+| `account-admin-delete` | observed 2026-12-07 on Dev at `ea9855ea7d` (#4541) | not yet observed; a self-service deletion of an account with 2FA completed 2026-11-21 at v0.4.27 (#5767) |
 | `signup-unverified-purge` | observed 2026-11-15 at b183980df, a seeded account and a one-hour lifetime | observed 2026-11-20 at v0.4.25: 3 unverified simulator sign-ups purged after 7 days (#4541) |
 | `account-receipt-email` | not yet observed | Stripe's receipt for a real €5 purchase observed 2026-11-21 (#4816) |
 | `login-default-org` | observed on Kind 2026-11-22, a build of 167dda50a0 (#5873); not on Dev | not yet observed |
@@ -575,6 +575,51 @@ the purge". The page names no money (owner, 2026-11-15, #3013).
     way: Settings → Delete account, after a demotion;
   - each admin may start 10 deletions an hour, a count no setting raises.
 - **Observed:**
+  - Dev, 2026-12-07, Dev running source `ea9855ea7d` (`codewire/deploy`
+    `a5a87821`, `dashboard` `sha256:00de0ada002e`, `services`
+    `sha256:599047805aeb`, #4541; owner approval on #3013):
+    - Provisioned fresh verified scratch account
+      `fc7d4375b1b720f487e91d230634de68`
+      (`success+cw-scratch-admin-delete-20261207@simulator.amazonses.com`) via
+      `scripts/runtime/dev/provision-dev-scratch-account.sh --verified --label
+      admin-delete-20261207`.
+    - Signed in as dedicated synthetic Dev-only platform admin
+      (`b52ff2a80349fe5da0abc187c7c5720c`,
+      `success+codewire-dev-admin-walk@simulator.amazonses.com`, real TOTP 2FA
+      enrolled via `/api/auth/two-factor/enable` + `verify`, demoted and
+      disabled after the walk): `/admin/accounts/` rendered heading **"Manage
+      account access"**, showed `"Your account. Delete it in Settings."` on the
+      walker's row (no delete link), `"An admin. Demote them first."` on the
+      other admin's row (no delete link), and **Delete account** on the scratch
+      target's row.
+    - `/admin/accounts/fc7d4375b1b720f487e91d230634de68/delete` showed the
+      deletion plan with zero currency symbols (`$`, `€`), `"Everything listed
+      is removed permanently. This can't be undone."`, and an HTML5 `pattern`
+      matching the target email.
+    - Wrong email submission (with `novalidate` to test server enforcement)
+      returned `"The address you typed is not this account's. Nothing was
+      deleted."` and left the TOTP step unspent. Wrong TOTP code returned
+      `"Your password or code is incorrect. Nothing was deleted."` and audited
+      `admin.account.deletion_refused` (`{"reason": "proof_rejected"}`).
+    - Confirmed submission with matching email, password, and fresh TOTP code
+      redirected to
+      `/admin/accounts/?message=deletion-started&deleted=fc7d4375b1b720f487e91d230634de68`
+      with `"Deletion started for
+      success+cw-scratch-admin-delete-20261207@simulator.amazonses.com."` and
+      row state `Disabled` / `Deleting`. Reopening the delete URL during the
+      run showed `"is already being deleted — It can no longer sign in."`
+      without the form.
+    - Read-only Dev DB verification confirmed operation
+      `account-deletion/52b01292be3a4f18aafcb2dfa0adda0d` reached
+      `state = completed`, `phase = completed` in 12 s (`18:12:14Z` →
+      `18:12:26Z`) with `initiator = admin`,
+      `actor_user_id = b52ff2a80349fe5da0abc187c7c5720c`,
+      `actor_email = success+codewire-dev-admin-walk@simulator.amazonses.com`,
+      `notify_email = true`, and `user_id` cleared; audit trail recorded
+      `admin.account.deletion_refused`, `account.deletion_requested`
+      (`initiator: "admin"`), `admin.account.deletion_requested`
+      (`proof: "authenticator"`), and `account.deleted`; `users` had `0` rows
+      remaining for the target ID or email.
   - Kind, 2026-11-18, at `a4a3c815d`: working, as a stand-in for Dev
     (cw-accounts). The list rows, the refused only-owner case, the plan
     (a personal organization and a shared membership), steps 3 to 5 and the
