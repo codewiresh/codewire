@@ -63,7 +63,7 @@ def scan(files: dict[str, str], pin_path: str, pin: dict) -> list[str]:
     pinned.update(item.removeprefix("sha256:") for item in pin["previous_digests"])
     failures: list[str] = []
     for path, text in sorted(files.items()):
-        if path == pin_path:
+        if path in (pin_path, "crates/codewire-workspace-image/pin.sigstore.json"):
             continue
         for match in HEX64.finditer(text):
             if match.group(1) in pinned:
@@ -232,6 +232,21 @@ def check_workspace_image_pin(args: argparse.Namespace) -> int:
     except tool.PinError as error:
         print(f"workspace image pin: {error}", file=sys.stderr)
         return 1
+    bundle_path = ROOT / tool.PIN_BUNDLE
+    if bundle_path.exists() or bundle_path.is_symlink():
+        if bundle_path.is_symlink() or not bundle_path.is_file():
+            print(f"workspace image pin: {tool.PIN_BUNDLE} is not a regular file", file=sys.stderr)
+            return 1
+        try:
+            tool.verify_sigstore_bundle(
+                bundle_path.read_bytes(),
+                ROOT / tool.SUPPORT_PUBLIC_KEY,
+                pin["digest"],
+                pin["source_sha"],
+            )
+        except tool.PinError as error:
+            print(f"workspace image pin: {error}", file=sys.stderr)
+            return 1
     failures = scan(tracked_text_files(), tool.PIN, pin)
     if failures:
         for failure in failures:

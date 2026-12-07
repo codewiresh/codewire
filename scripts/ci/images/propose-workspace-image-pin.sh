@@ -15,6 +15,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 readonly BRANCH='automation/workspace-image-pin'
 readonly PIN='crates/codewire-workspace-image/src/pin.rs'
+readonly PIN_BUNDLE='crates/codewire-workspace-image/pin.sigstore.json'
 readonly TOOL="$ROOT/scripts/ci/images/workspace-image-pin.py"
 readonly PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-support-signing.pub"
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
@@ -117,6 +118,22 @@ pin verify-signature \
   --match-inputs-of "$main_sha" >/dev/null ||
   die "ghcr.io/codewiresh/workspace@${digest} has no valid main-CI-verified support signature for ${GITHUB_SHA}"
 
+# Fetch the exact Sigstore v0.3 bundle anonymously from the public GHCR mirror
+# and verify it offline against the committed support key so source-approval.yml
+# can verify the pin PR offline with zero egress widening (#5425).
+bundle="$work/pin.sigstore.json"
+bundle_registry_args=()
+if [[ -n "${WORKSPACE_PIN_BUNDLE_REGISTRY_URL:-}" ]]; then
+  bundle_registry_args=(--registry-url "$WORKSPACE_PIN_BUNDLE_REGISTRY_URL")
+fi
+pin fetch-bundle \
+  --digest "$digest" \
+  --source-sha "$GITHUB_SHA" \
+  --public-key "$PUBLIC_KEY" \
+  --output "$bundle" \
+  "${bundle_registry_args[@]}" >/dev/null ||
+  die "cannot fetch verified Sigstore bundle for ghcr.io/codewiresh/workspace@${digest}"
+
 # An open proposal that already pins an image of this definition stays as it
 # is, so its CI runs to the end. Replacing it would cancel that run for an
 # image that differs only in the cw it carries, which is refreshed through its
@@ -136,9 +153,17 @@ fi
 
 git switch -q --force-create "$BRANCH" "$main_sha"
 pin render --digest "$digest" --source-sha "$GITHUB_SHA" --platforms "$platforms"
+install -m 0644 "$bundle" "$PIN_BUNDLE"
+pin verify-bundle \
+  --bundle "$PIN_BUNDLE" \
+  --public-key "$PUBLIC_KEY" \
+  --digest "$digest" \
+  --source-sha "$GITHUB_SHA" >/dev/null
 pin check
-[[ "$(git status --porcelain)" == " M $PIN" ]] || die 'the proposal changed more than the pin'
-git add "$PIN"
+changed_files="$(git status --porcelain | awk '{print $2}' | sort)"
+expected_files="$(printf '%s\n%s\n' "$PIN_BUNDLE" "$PIN" | sort)"
+[[ "$changed_files" == "$expected_files" ]] || die 'the proposal changed more than the pin and its signature bundle'
+git add "$PIN" "$PIN_BUNDLE"
 GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
   GIT_COMMITTER_NAME="$BOT_NAME" GIT_COMMITTER_EMAIL="$BOT_EMAIL" \
   git -c commit.gpgsign=false commit -q \
@@ -155,7 +180,7 @@ jq -n --arg branch "$BRANCH" --arg digest "$digest" --arg source "$GITHUB_SHA" -
   head: $branch,
   base: "main",
   title: "chore(workspace): pin the published workspace image",
-  body: ("support-images.yaml published `\($digest)` from `\($source)`. This pull request changes only `crates/codewire-workspace-image/src/pin.rs`; every consumer reads the pin.\n\nAgent versions in the image definition: \($agents).\n\nThe workspace-pin bot opened this pull request, so CI runs on it like any other. Merge on green; the bot cannot merge. Later publications update this branch.")
+  body: ("support-images.yaml published `\($digest)` from `\($source)`. This pull request changes only `crates/codewire-workspace-image/src/pin.rs` and its signed Cosign bundle `crates/codewire-workspace-image/pin.sigstore.json`; every consumer reads the pin and the Supply-chain scan verifies the bundle offline from protected base.\n\nAgent versions in the image definition: \($agents).\n\nThe workspace-pin bot opened this pull request, so CI runs on it like any other. Merge on green; the bot cannot merge. Later publications update this branch.")
 }' >"$work/pull.json"
 curl --config "$work/api.curl" "${CURL_BOUNDS[@]}" --output "$work/created.json" \
   --header 'Content-Type: application/json' --data-binary @"$work/pull.json" "${api}/pulls"

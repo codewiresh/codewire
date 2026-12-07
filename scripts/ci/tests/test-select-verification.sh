@@ -2285,6 +2285,9 @@ run_paths_case cw_release_delivery_tests pull_request refs/pull/2255/head false 
 run_paths_case workspace_image_pin pull_request refs/pull/2255/head false \
   'policy change_class_workspace_pin' \
   crates/codewire-workspace-image/src/pin.rs
+run_paths_case workspace_image_pin_with_bundle pull_request refs/pull/5425/head false \
+  'policy change_class_workspace_pin' \
+  crates/codewire-workspace-image/src/pin.rs crates/codewire-workspace-image/pin.sigstore.json
 run_paths_case workspace_image_pin_push push refs/heads/main false \
   'policy change_class_workspace_pin' \
   crates/codewire-workspace-image/src/pin.rs

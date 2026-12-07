@@ -258,7 +258,7 @@ ci_script_test_input() {
     proto/buf.gen.*.yaml|proto/README.md|docs/dev/PROTO-STYLE.md|\
     libs/gen-go/codewire/internal/v1/internalv1connect/coordinate.connect.go|\
     tests/contract/go.mod|tests/contract/billing/*|\
-    crates/codewire-workspace-image/src/pin.rs|\
+    crates/codewire-workspace-image/src/pin.rs|crates/codewire-workspace-image/pin.sigstore.json|\
     crates/codewire-orchestration-core/src/sandbox/template/mod.rs|\
     crates/codewire-cw-release/src/local_runtime.rs|\
     crates/codewire-local-vmm/src/artifact.rs|crates/codewire-local-vmm/src/cw_runtime.rs|\
@@ -377,7 +377,8 @@ change_class() {
     [ -n "$path" ] || continue
     count=$((count + 1))
     case "$path" in
-      crates/codewire-workspace-image/src/pin.rs) path_class=workspace-pin ;;
+      crates/codewire-workspace-image/src/pin.rs|crates/codewire-workspace-image/pin.sigstore.json)
+        path_class=workspace-pin ;;
       images/workspace/agents/package.json|images/workspace/agents/package-lock.json)
         path_class=workspace-agents-lock ;;
       nix/release.json|nix/SHA256SUMS|nix/SHA256SUMS.asc)

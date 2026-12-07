@@ -18,7 +18,15 @@ fail() {
 pass() { CASES=$((CASES + 1)); }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/propose-workspace-image-pin.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+registry_pid=''
+cleanup() {
+  if [[ -n "$registry_pid" ]]; then
+    kill "$registry_pid" 2>/dev/null || true
+    wait "$registry_pid" 2>/dev/null || true
+  fi
+  rm -rf "$work"
+}
+trap cleanup EXIT
 readonly TOKEN='synthetic-workspace-pin-bot-token-0123456789'
 printf '%s' "$TOKEN" >"$work/bot-token"
 chmod 0600 "$work/bot-token"
@@ -37,7 +45,11 @@ mkdir -p "$repo/scripts/ci/images" "$repo/scripts/ci/trust" "$repo/images/worksp
   "$repo/crates/codewire-workspace-image/src"
 install -m 755 "$ROOT/scripts/ci/images/workspace-image-pin.py" "$repo/scripts/ci/images/"
 install -m 755 "$ROOT/scripts/ci/images/propose-workspace-image-pin.sh" "$repo/scripts/ci/images/"
-install -m 644 "$ROOT/scripts/ci/trust/codewire-support-signing.pub" "$repo/scripts/ci/trust/"
+# Generate a disposable ECDSA P-256 support keypair for real offline Sigstore
+# bundle signing and verification inside the synthetic test registry (#5425).
+openssl ecparam -name prime256v1 -genkey -noout -out "$work/support.key" 2>/dev/null
+openssl pkey -in "$work/support.key" -pubout -out "$repo/scripts/ci/trust/codewire-support-signing.pub" 2>/dev/null
+chmod 0644 "$repo/scripts/ci/trust/codewire-support-signing.pub"
 cat >"$repo/scripts/ci/images/verify-support-image-signatures.sh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -136,6 +148,128 @@ printf '%s' "${FAKE_INDEX:?}"
 MOCK
 chmod +x "$work/bin/skopeo-runner"
 
+# Local HTTP OCI registry serving real ECDSA-signed Sigstore v0.3 bundles via
+# GHCR's OCI 1.1 fallback referrer tag (sha256-<hex>). A single state file
+# ($work/registry-bundles.json) maps digest -> list of source SHAs to sign.
+printf '{"%s": ["%s"]}\n' "$NEW" "$published" >"$work/registry-bundles.json"
+python3 - "$repo/scripts/ci/images/workspace-image-pin.py" \
+  "$work/support.key" "$repo/scripts/ci/trust/codewire-support-signing.pub" \
+  "$work/registry-bundles.json" "$work/registry-port" <<'PY' &
+import base64, hashlib, http.server, importlib.util, json, socketserver, subprocess, sys
+from pathlib import Path
+
+tool_path, priv_path, pub_path, state_path, port_path = (Path(a) for a in sys.argv[1:6])
+spec = importlib.util.spec_from_file_location("ws_pin_srv", tool_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+bundle_cache: dict[tuple[str, str], bytes] = {}
+
+
+def sign_bundle(digest: str, source_sha: str) -> bytes:
+    key = (digest, source_sha)
+    if key in bundle_cache:
+        return bundle_cache[key]
+    stmt = {
+        "_type": mod.INTOTO_STATEMENT_TYPE,
+        "subject": [{
+            "digest": {"sha256": digest.removeprefix("sha256:")},
+            "annotations": {
+                "dev.codewire.image-family": "workspace",
+                "dev.codewire.source-sha": source_sha,
+                "dev.codewire.verified": "main-ci",
+            },
+        }],
+        "predicateType": mod.COSIGN_SIGN_PREDICATE_TYPE,
+        "predicate": {},
+    }
+    payload = json.dumps(stmt, separators=(",", ":")).encode("utf-8")
+    pae = mod.dsse_pae(mod.DSSE_PAYLOAD_TYPE, payload)
+    res = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(priv_path)],
+        input=pae, capture_output=True, check=True,
+    )
+    bundle = {
+        "mediaType": mod.SIGSTORE_BUNDLE_MEDIA_TYPE,
+        "verificationMaterial": {"publicKey": {"hint": mod.public_key_hint(pub_path)}},
+        "dsseEnvelope": {
+            "payload": base64.b64encode(payload).decode("ascii"),
+            "payloadType": mod.DSSE_PAYLOAD_TYPE,
+            "signatures": [{"sig": base64.b64encode(res.stdout).decode("ascii")}],
+        },
+    }
+    encoded = json.dumps(bundle, separators=(",", ":")).encode("utf-8")
+    bundle_cache[key] = encoded
+    return encoded
+
+
+def build_routes() -> dict[str, bytes]:
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    routes: dict[str, bytes] = {}
+    for digest, sources in state.items():
+        hexpart = digest.removeprefix("sha256:")
+        descs = []
+        for src in sources:
+            blob = sign_bundle(digest, src)
+            ldig = "sha256:" + hashlib.sha256(blob).hexdigest()
+            manifest = json.dumps({
+                "schemaVersion": 2,
+                "mediaType": mod.OCI_MANIFEST_MEDIA_TYPE,
+                "artifactType": mod.SIGSTORE_BUNDLE_MEDIA_TYPE,
+                "config": {"mediaType": "application/vnd.oci.empty.v1+json", "size": 2, "digest": "sha256:" + "0" * 64},
+                "layers": [{"mediaType": mod.SIGSTORE_BUNDLE_MEDIA_TYPE, "size": len(blob), "digest": ldig}],
+            }).encode("utf-8")
+            mdig = "sha256:" + hashlib.sha256(manifest).hexdigest()
+            routes[f"/v2/codewiresh/workspace/manifests/{mdig}"] = manifest
+            routes[f"/v2/codewiresh/workspace/blobs/{ldig}"] = blob
+            descs.append({
+                "mediaType": mod.OCI_MANIFEST_MEDIA_TYPE,
+                "size": len(manifest),
+                "digest": mdig,
+                "artifactType": mod.SIGSTORE_BUNDLE_MEDIA_TYPE,
+            })
+        routes[f"/v2/codewiresh/workspace/manifests/sha256-{hexpart}"] = json.dumps({
+            "schemaVersion": 2,
+            "mediaType": mod.OCI_INDEX_MEDIA_TYPE,
+            "manifests": descs,
+        }).encode("utf-8")
+    return routes
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        body = build_routes().get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class Server(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+srv = Server(("127.0.0.1", 0), Handler)
+port_path.write_text(str(srv.server_address[1]), encoding="utf-8")
+srv.serve_forever()
+PY
+registry_pid=$!
+for _ in $(seq 1 100); do
+  [[ -s "$work/registry-port" ]] && break
+  sleep 0.05
+done
+[[ -s "$work/registry-port" ]] || fail 'synthetic OCI bundle registry did not start'
+BUNDLE_REGISTRY_URL="http://127.0.0.1:$(<"$work/registry-port")"
+readonly BUNDLE_REGISTRY_URL
+
 # propose REF [NAME=VALUE...]: run the proposal for REF with extra environment.
 propose() {
   local ref="$1"
@@ -148,6 +282,7 @@ propose() {
       RUNNER_TEMP="$work" FAKE_CURL_CALLS="$work/curl-calls" FAKE_SKOPEO_CALLS="$work/skopeo-calls" \
       FAKE_VERIFY_CALLS="$work/verify-calls" \
       FAKE_SIGNED_SOURCES="$published" \
+      WORKSPACE_PIN_BUNDLE_REGISTRY_URL="$BUNDLE_REGISTRY_URL" \
       SKOPEO_RUNNER="$work/bin/skopeo-runner" \
       FAKE_INDEX="$TWO_PLATFORMS" \
       FAKE_CREATED_BODY="$work/created-body.json" "$@" \
@@ -155,14 +290,23 @@ propose() {
   )
 }
 
-# The published image is proposed on the automation branch, changing only the pin.
+# The published image is proposed on the automation branch, changing only the
+# pin and its signed offline Cosign bundle.
 : >"$work/curl-calls"
 : >"$work/verify-calls"
 propose "registry.example.invalid/codewire/workspace@$NEW" >"$work/propose.out" 2>&1 ||
   fail "proposal failed: $(cat "$work/propose.out")"
 grep -Fq 'opened proposal #7' "$work/propose.out" || fail 'the proposal was not opened'
-[[ "$(git -C "$origin" diff --name-only main automation/workspace-image-pin)" == \
-  crates/codewire-workspace-image/src/pin.rs ]] || fail 'the proposal changed more than the pin'
+expected_diff="$(printf '%s\n%s' crates/codewire-workspace-image/pin.sigstore.json crates/codewire-workspace-image/src/pin.rs)"
+[[ "$(git -C "$origin" diff --name-only main automation/workspace-image-pin | sort)" == "$expected_diff" ]] ||
+  fail "the proposal changed unexpected files: $(git -C "$origin" diff --name-only main automation/workspace-image-pin)"
+git -C "$origin" show automation/workspace-image-pin:crates/codewire-workspace-image/pin.sigstore.json >"$work/committed-bundle.json"
+python3 "$repo/scripts/ci/images/workspace-image-pin.py" verify-bundle \
+  --bundle "$work/committed-bundle.json" \
+  --public-key "$repo/scripts/ci/trust/codewire-support-signing.pub" \
+  --digest "$NEW" \
+  --source-sha "$published" >/dev/null ||
+  fail 'committed pin.sigstore.json failed offline verification'
 proposed="$(git -C "$origin" show automation/workspace-image-pin:crates/codewire-workspace-image/src/pin.rs)"
 grep -Fq "pub const DIGEST: &str = \"$NEW\";" <<<"$proposed" || fail 'the proposal does not pin the published digest'
 grep -Fq "pub const SOURCE_SHA: &str = \"$published\";" <<<"$proposed" || fail 'the proposal does not record its source'
@@ -210,6 +354,7 @@ write_definition 2.1.0
 git -C "$repo" commit -qam 'change the definition while the proposal is open'
 git -C "$repo" push -q origin main
 newer="$(git -C "$repo" rev-parse HEAD)"
+printf '{"%s": ["%s", "%s"]}\n' "$NEW" "$published" "$newer" >"$work/registry-bundles.json"
 propose "registry.example.invalid/codewire/workspace@$NEW" GITHUB_SHA="$newer" FAKE_SIGNED_SOURCES="$newer" FAKE_OPEN_PULLS="$OPEN" \
   >"$work/update.out" 2>&1 || fail "update failed: $(cat "$work/update.out")"
 grep -Fq "updated the open proposal" "$work/update.out" || fail "the open proposal was not updated: $(cat "$work/update.out")"
@@ -340,6 +485,20 @@ for sig_case in "unsigned::" "foreign::$foreign" "side-branch::$side_only" "wron
     fail "$label pushed the automation branch"
   pass
 done
+
+# When the online Cosign verifier passes but the public mirror serves no valid
+# Sigstore v0.3 bundle for the digest, the proposal fails closed before pushing.
+calls_before="$(wc -l <"$work/curl-calls")"
+if propose "registry.example.invalid/codewire/workspace@$NEW_SIG" FAKE_INDEX="$TWO_PLATFORMS_SIG" \
+    GITHUB_SHA="$current" FAKE_SIGNED_SOURCES="$current" >"$work/sig-no-bundle.out" 2>&1; then
+  fail 'an image without a downloadable Sigstore bundle was proposed'
+fi
+grep -Fq 'cannot fetch verified Sigstore bundle' "$work/sig-no-bundle.out" ||
+  fail "missing bundle refusal does not say why: $(cat "$work/sig-no-bundle.out")"
+[[ "$(wc -l <"$work/curl-calls")" -eq "$calls_before" ]] || fail 'missing bundle reached the API'
+[[ "$(git -C "$origin" rev-parse automation/workspace-image-pin)" == "$before" ]] ||
+  fail 'missing bundle pushed the automation branch'
+pass
 
 # Only an exact Harbor workspace digest is accepted.
 for ref in "ghcr.io/codewiresh/workspace@$NEW" "registry.example.invalid/codewire/workspace:latest" \

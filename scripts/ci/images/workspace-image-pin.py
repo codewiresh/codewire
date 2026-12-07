@@ -31,22 +31,51 @@ Commands:
                    [--expected-source-sha S] [--match-inputs-of REV]
                                    require a valid main-CI support signature
                                    naming an ancestor commit of REV
+  verify-bundle --bundle PATH --public-key PATH --digest D --source-sha S
+                                   offline cryptographic proof of a Sigstore
+                                   v0.3 DSSE bundle against the support key
+  verify-offline --base DIR --candidate DIR --public-key PATH
+                 [--history DIR --base-sha SHA]
+                                   offline protected-base proof of a candidate
+                                   pin and its Sigstore bundle as data
+  fetch-bundle --digest D --source-sha S --public-key PATH --output PATH
+                                   fetch and verify the public GHCR Sigstore
+                                   v0.3 bundle anonymously (no credentials)
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PIN = "crates/codewire-workspace-image/src/pin.rs"
+PIN_BUNDLE = "crates/codewire-workspace-image/pin.sigstore.json"
+SUPPORT_PUBLIC_KEY = "scripts/ci/trust/codewire-support-signing.pub"
 PUBLIC_REPOSITORY = "ghcr.io/codewiresh/workspace"
+PUBLIC_REGISTRY_URL = "https://ghcr.io"
+PUBLIC_REPO_PATH = "codewiresh/workspace"
+SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+OCI_INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
+OCI_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
+DSSE_PAYLOAD_TYPE = "application/vnd.in-toto+json"
+INTOTO_STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
+COSIGN_SIGN_PREDICATE_TYPE = "https://sigstore.dev/cosign/sign/v1"
+MAX_PIN_BYTES = 64 * 1024
+MAX_BUNDLE_BYTES = 64 * 1024
+MAX_OCI_JSON_BYTES = 1024 * 1024
+MAX_REFERRER_MANIFESTS = 32
 INPUT_PATHS = ("images/base", "images/workspace")
 # Agent name -> the npm package the workspace image installs it from.
 AGENT_PACKAGES = {
@@ -315,6 +344,367 @@ def is_ancestor(root: Path, ancestor: str, descendant: str) -> bool:
     return result.returncode == 0
 
 
+def tree_regular_file(root: Path, rel: str, max_bytes: int = MAX_PIN_BYTES) -> bytes | None:
+    """Read `rel` under `root` as data, rejecting symlinks at any path component."""
+    require(root.is_dir() and not root.is_symlink(), f"tree root is not a regular directory: {root}")
+    root_real = root.resolve()
+    current = root_real
+    parts = Path(rel).parts
+    require(bool(parts) and not Path(rel).is_absolute() and ".." not in parts,
+            f"invalid relative path: {rel}")
+    for idx, part in enumerate(parts):
+        current = current / part
+        if current.is_symlink():
+            raise PinError(f"{rel} is missing or a symlink")
+        if idx < len(parts) - 1:
+            if not current.exists():
+                return None
+            require(current.is_dir(), f"{rel} parent is not a directory")
+        else:
+            if not current.exists():
+                return None
+            require(current.is_file(), f"{rel} is not a regular file")
+    resolved = current.resolve()
+    require(resolved.is_relative_to(root_real), f"{rel} resolves outside {root}")
+    data = resolved.read_bytes()
+    require(len(data) <= max_bytes, f"{rel} exceeds maximum size ({max_bytes} bytes)")
+    return data
+
+
+def public_key_hint(public_key: Path) -> str:
+    """Cosign/Sigstore v0.3 publicKey.hint: base64(SHA-256(SubjectPublicKeyInfo DER))."""
+    require(public_key.is_file() and not public_key.is_symlink(),
+            f"support signing public key is missing or a symbolic link: {public_key}")
+    try:
+        completed = subprocess.run(
+            ["openssl", "pkey", "-pubin", "-in", str(public_key), "-outform", "DER"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise PinError("openssl timed out reading support signing public key") from None
+    except FileNotFoundError:
+        raise PinError("openssl is required for offline support signature verification") from None
+    require(completed.returncode == 0 and bool(completed.stdout),
+            f"support signing public key is invalid: {completed.stderr.decode('utf-8', 'replace').strip()}")
+    return base64.b64encode(hashlib.sha256(completed.stdout).digest()).decode("ascii")
+
+
+def dsse_pae(payload_type: str, payload: bytes) -> bytes:
+    """DSSEv1 Pre-Authentication Encoding over payloadType and decoded payload bytes."""
+    pt = payload_type.encode("utf-8")
+    return (
+        b"DSSEv1 "
+        + str(len(pt)).encode("ascii")
+        + b" "
+        + pt
+        + b" "
+        + str(len(payload)).encode("ascii")
+        + b" "
+        + payload
+    )
+
+
+def verify_sigstore_bundle(
+    bundle_bytes: bytes,
+    public_key: Path,
+    digest: str,
+    source_sha: str,
+    *,
+    family: str = "workspace",
+) -> dict:
+    """Verify a Cosign Sigstore v0.3 DSSE bundle offline against `public_key`."""
+    require(bool(DIGEST_RE.match(digest)), f"not a sha256 digest: {digest!r}")
+    require(bool(SHA_RE.match(source_sha)), f"not a full source commit SHA: {source_sha!r}")
+    require(0 < len(bundle_bytes) <= MAX_BUNDLE_BYTES,
+            f"Sigstore bundle size is invalid ({len(bundle_bytes)} bytes)")
+    expected_hint = public_key_hint(public_key)
+    try:
+        bundle = json.loads(bundle_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PinError(f"Sigstore bundle is not valid UTF-8 JSON: {error}") from None
+    require(isinstance(bundle, dict), "Sigstore bundle must be a JSON object")
+    require(bundle.get("mediaType") == SIGSTORE_BUNDLE_MEDIA_TYPE,
+            f"Sigstore bundle has unsupported mediaType: {bundle.get('mediaType')!r}")
+
+    verif = bundle.get("verificationMaterial")
+    require(isinstance(verif, dict), "Sigstore bundle is missing verificationMaterial")
+    pub_mat = verif.get("publicKey")
+    require(isinstance(pub_mat, dict), "Sigstore bundle verificationMaterial is missing publicKey")
+    hint = pub_mat.get("hint")
+    require(isinstance(hint, str) and hint == expected_hint,
+            "Sigstore bundle publicKey.hint does not match the trusted support signing key")
+
+    envelope = bundle.get("dsseEnvelope")
+    require(isinstance(envelope, dict), "Sigstore bundle is missing dsseEnvelope")
+    payload_type = envelope.get("payloadType")
+    require(payload_type == DSSE_PAYLOAD_TYPE,
+            f"Sigstore bundle has unexpected DSSE payloadType: {payload_type!r}")
+    payload_b64 = envelope.get("payload")
+    require(isinstance(payload_b64, str) and bool(payload_b64),
+            "Sigstore bundle dsseEnvelope is missing payload")
+    try:
+        payload_bytes = base64.b64decode(payload_b64, validate=True)
+    except ValueError as error:
+        raise PinError(f"Sigstore bundle payload is not valid base64: {error}") from None
+    require(0 < len(payload_bytes) <= 32768,
+            f"Sigstore bundle decoded payload size is invalid ({len(payload_bytes)} bytes)")
+
+    signatures = envelope.get("signatures")
+    require(isinstance(signatures, list) and len(signatures) == 1,
+            "Sigstore bundle dsseEnvelope must contain exactly one signature")
+    sig_entry = signatures[0]
+    require(isinstance(sig_entry, dict) and isinstance(sig_entry.get("sig"), str) and bool(sig_entry["sig"]),
+            "Sigstore bundle signature entry is malformed")
+    try:
+        sig_bytes = base64.b64decode(sig_entry["sig"], validate=True)
+    except ValueError as error:
+        raise PinError(f"Sigstore bundle signature is not valid base64: {error}") from None
+    require(0 < len(sig_bytes) <= 1024,
+            f"Sigstore bundle signature length is invalid ({len(sig_bytes)} bytes)")
+
+    pae = dsse_pae(payload_type, payload_bytes)
+    with tempfile.TemporaryDirectory(prefix="codewire-bundle-verify-") as tmp:
+        os.chmod(tmp, 0o700)
+        pae_path = Path(tmp) / "pae.bin"
+        sig_path = Path(tmp) / "sig.der"
+        pae_path.write_bytes(pae)
+        sig_path.write_bytes(sig_bytes)
+        try:
+            verified = subprocess.run(
+                [
+                    "openssl", "dgst", "-sha256",
+                    "-verify", str(public_key),
+                    "-signature", str(sig_path),
+                    str(pae_path),
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            raise PinError("openssl timed out verifying Sigstore bundle signature") from None
+    require(verified.returncode == 0 and verified.stdout.strip() == "Verified OK",
+            "Sigstore bundle cryptographic signature failed verification against the trusted support key")
+
+    try:
+        statement = json.loads(payload_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PinError(f"Sigstore bundle DSSE payload is not valid JSON: {error}") from None
+    require(isinstance(statement, dict), "Sigstore bundle statement must be a JSON object")
+    require(statement.get("_type") == INTOTO_STATEMENT_TYPE,
+            f"Sigstore bundle statement has unexpected _type: {statement.get('_type')!r}")
+    require(statement.get("predicateType") == COSIGN_SIGN_PREDICATE_TYPE,
+            f"Sigstore bundle statement has unexpected predicateType: {statement.get('predicateType')!r}")
+    subjects = statement.get("subject")
+    require(isinstance(subjects, list) and len(subjects) == 1 and isinstance(subjects[0], dict),
+            "Sigstore bundle statement must name exactly one subject")
+    subject = subjects[0]
+    subj_digest = subject.get("digest")
+    expected_hex = digest.removeprefix("sha256:")
+    require(isinstance(subj_digest, dict) and subj_digest.get("sha256") == expected_hex,
+            f"Sigstore bundle subject digest does not match pinned digest {digest}")
+    annotations = subject.get("annotations")
+    require(isinstance(annotations, dict), "Sigstore bundle subject is missing annotations")
+    require(annotations.get("dev.codewire.image-family") == family,
+            f"Sigstore bundle image-family is {annotations.get('dev.codewire.image-family')!r}, expected {family!r}")
+    require(annotations.get("dev.codewire.verified") == "main-ci",
+            f"Sigstore bundle is not main-CI verified: {annotations.get('dev.codewire.verified')!r}")
+    require(annotations.get("dev.codewire.source-sha") == source_sha,
+            f"Sigstore bundle source-sha {annotations.get('dev.codewire.source-sha')!r} does not match pin {source_sha}")
+    return bundle
+
+
+def verify_offline(
+    base: Path,
+    candidate: Path,
+    public_key: Path,
+    *,
+    history: Path | None = None,
+    base_sha: str | None = None,
+) -> tuple[bool, dict | None]:
+    """Prove a candidate workspace pin and its Sigstore bundle offline from protected base."""
+    base_pin_bytes = tree_regular_file(base, PIN)
+    cand_pin_bytes = tree_regular_file(candidate, PIN)
+    base_bundle_bytes = tree_regular_file(base, PIN_BUNDLE, MAX_BUNDLE_BYTES)
+    cand_bundle_bytes = tree_regular_file(candidate, PIN_BUNDLE, MAX_BUNDLE_BYTES)
+    if cand_pin_bytes == base_pin_bytes and cand_bundle_bytes == base_bundle_bytes:
+        return False, None
+
+    # A pull request that changes the workspace pin may not also change the
+    # trust key that proves it.
+    require(
+        tree_regular_file(candidate, SUPPORT_PUBLIC_KEY) == tree_regular_file(base, SUPPORT_PUBLIC_KEY),
+        f"a pull request that changes the workspace pin may not also change {SUPPORT_PUBLIC_KEY}",
+    )
+    require(cand_pin_bytes is not None, f"candidate {PIN} is missing")
+    require(cand_bundle_bytes is not None,
+            f"candidate {PIN_BUNDLE} is missing; every workspace pin update must carry its signed Cosign bundle")
+
+    cand_pin = parse(cand_pin_bytes.decode("utf-8"))
+    missing_plat = [p for p in RELEASE_PLATFORMS if p not in cand_pin["platforms"]]
+    require(not missing_plat, f"candidate pin does not serve {', '.join(missing_plat)}")
+
+    if base_pin_bytes is not None:
+        base_pin = parse(base_pin_bytes.decode("utf-8"))
+        if cand_pin["digest"] != base_pin["digest"]:
+            require(
+                bool(cand_pin["previous_digests"]) and cand_pin["previous_digests"][0] == base_pin["digest"],
+                "previous digest did not rotate cleanly from base",
+            )
+
+    require(
+        history is not None and history.is_dir() and not history.is_symlink()
+        and isinstance(base_sha, str) and bool(SHA_RE.match(base_sha)),
+        "protected base git history and BASE_SHA are required to prove a changed workspace pin",
+    )
+    src = cand_pin["source_sha"]
+    require(is_ancestor(history, src, base_sha),
+            f"SOURCE_SHA {src} is not an ancestor of protected base {base_sha}")
+    expected_inputs = inputs_sha256(history, src)
+    require(cand_pin["inputs_sha256"] == expected_inputs, f"INPUTS_SHA256 mismatch for {src}")
+    expected_agents = dict(sorted(agent_versions(history, src).items()))
+    require(cand_pin["agents"] == expected_agents, f"AGENT_VERSIONS mismatch for {src}")
+
+    verify_sigstore_bundle(cand_bundle_bytes, public_key, cand_pin["digest"], src)
+    return True, cand_pin
+
+
+def _http_get_bounded(url: str, headers: dict[str, str], max_bytes: int, timeout: float = 30.0) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read(max_bytes + 1)
+            require(len(data) <= max_bytes, f"registry response from {url} exceeded {max_bytes} bytes")
+            return resp.status, data
+    except urllib.error.HTTPError as error:
+        return error.code, b""
+    except urllib.error.URLError as error:
+        raise PinError(f"anonymous registry request to {url} failed: {error.reason}") from None
+
+
+def fetch_bundle(
+    digest: str,
+    source_sha: str,
+    public_key: Path,
+    output: Path,
+    *,
+    registry_url: str = PUBLIC_REGISTRY_URL,
+    repository: str = PUBLIC_REPO_PATH,
+) -> dict:
+    """Fetch and verify the public GHCR Sigstore v0.3 bundle anonymously (zero credentials)."""
+    require(bool(DIGEST_RE.match(digest)), f"not a sha256 digest: {digest!r}")
+    require(bool(SHA_RE.match(source_sha)), f"not a full source commit SHA: {source_sha!r}")
+    parsed = urllib.parse.urlparse(registry_url)
+    host = parsed.hostname or ""
+    if parsed.scheme == "https":
+        require(host == "ghcr.io", f"unsupported HTTPS registry host for anonymous bundle fetch: {host!r}")
+    elif parsed.scheme == "http":
+        require(host in ("127.0.0.1", "localhost"),
+                f"HTTP bundle fetch is only allowed against loopback test registries, got {host!r}")
+    else:
+        raise PinError(f"unsupported registry URL scheme: {parsed.scheme!r}")
+    require(bool(re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._/-]+", repository)),
+            f"invalid repository path: {repository!r}")
+    base_url = registry_url.rstrip("/")
+
+    headers: dict[str, str] = {}
+    if parsed.scheme == "https":
+        tok_url = f"{base_url}/token?service={urllib.parse.quote(host)}&scope={urllib.parse.quote(f'repository:{repository}:pull')}"
+        status, tok_body = _http_get_bounded(tok_url, {}, MAX_OCI_JSON_BYTES)
+        require(status == 200, f"anonymous registry token request failed with HTTP {status}")
+        try:
+            tok = json.loads(tok_body.decode("utf-8")).get("token", "")
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise PinError(f"malformed anonymous registry token response: {error}") from None
+        require(isinstance(tok, str) and bool(tok), "anonymous registry token response contained no token")
+        headers["Authorization"] = f"Bearer {tok}"
+
+    accept_index = f"{OCI_INDEX_MEDIA_TYPE}, {OCI_MANIFEST_MEDIA_TYPE}"
+    ref_status, ref_body = _http_get_bounded(
+        f"{base_url}/v2/{repository}/referrers/{digest}",
+        {**headers, "Accept": accept_index},
+        MAX_OCI_JSON_BYTES,
+    )
+    if ref_status == 404:
+        fallback_tag = f"sha256-{digest.removeprefix('sha256:')}"
+        ref_status, ref_body = _http_get_bounded(
+            f"{base_url}/v2/{repository}/manifests/{fallback_tag}",
+            {**headers, "Accept": accept_index},
+            MAX_OCI_JSON_BYTES,
+        )
+    require(ref_status == 200, f"no OCI referrers index found for {repository}@{digest} (HTTP {ref_status})")
+    try:
+        index = json.loads(ref_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PinError(f"OCI referrers index is not valid JSON: {error}") from None
+    manifests = index.get("manifests") if isinstance(index, dict) else None
+    require(isinstance(manifests, list) and bool(manifests),
+            f"OCI referrers index for {repository}@{digest} lists no referrer manifests")
+    require(len(manifests) <= MAX_REFERRER_MANIFESTS,
+            f"OCI referrers index has too many manifests ({len(manifests)})")
+
+    last_error = "no Sigstore v0.3 bundle referrer found"
+    for desc in manifests:
+        if not isinstance(desc, dict) or desc.get("artifactType") != SIGSTORE_BUNDLE_MEDIA_TYPE:
+            continue
+        mdigest = desc.get("digest")
+        if not isinstance(mdigest, str) or not DIGEST_RE.match(mdigest):
+            continue
+        mtype = desc.get("mediaType") or OCI_MANIFEST_MEDIA_TYPE
+        m_status, m_body = _http_get_bounded(
+            f"{base_url}/v2/{repository}/manifests/{mdigest}",
+            {**headers, "Accept": str(mtype)},
+            MAX_OCI_JSON_BYTES,
+        )
+        if m_status != 200:
+            last_error = f"referrer manifest {mdigest} returned HTTP {m_status}"
+            continue
+        if f"sha256:{hashlib.sha256(m_body).hexdigest()}" != mdigest:
+            last_error = f"referrer manifest {mdigest} failed digest check"
+            continue
+        try:
+            manifest = json.loads(m_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            last_error = f"referrer manifest {mdigest} is not valid JSON"
+            continue
+        layers = manifest.get("layers") if isinstance(manifest, dict) else None
+        if not isinstance(layers, list):
+            continue
+        for layer in layers:
+            if not isinstance(layer, dict) or layer.get("mediaType") != SIGSTORE_BUNDLE_MEDIA_TYPE:
+                continue
+            ldigest = layer.get("digest")
+            if not isinstance(ldigest, str) or not DIGEST_RE.match(ldigest):
+                continue
+            b_status, blob = _http_get_bounded(
+                f"{base_url}/v2/{repository}/blobs/{ldigest}",
+                headers,
+                MAX_BUNDLE_BYTES,
+            )
+            if b_status != 200:
+                last_error = f"bundle blob {ldigest} returned HTTP {b_status}"
+                continue
+            if f"sha256:{hashlib.sha256(blob).hexdigest()}" != ldigest:
+                last_error = f"bundle blob {ldigest} failed digest check"
+                continue
+            try:
+                bundle = verify_sigstore_bundle(blob, public_key, digest, source_sha)
+            except PinError as error:
+                last_error = str(error)
+                continue
+            canonical = (json.dumps(bundle, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            verify_sigstore_bundle(canonical, public_key, digest, source_sha)
+            require(not output.is_symlink(), f"output path must not be a symbolic link: {output}")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(canonical)
+            return bundle
+
+    raise PinError(f"could not fetch a verified main-CI support Sigstore bundle for {repository}@{digest}: {last_error}")
+
+
 def verify_signature(
     root: Path,
     commit: str,
@@ -402,6 +792,24 @@ def main(argv: list[str] | None = None) -> int:
     verify_parser.add_argument("--registry", default="")
     verify_parser.add_argument("--expected-source-sha")
     verify_parser.add_argument("--match-inputs-of")
+    bundle_parser = commands.add_parser("verify-bundle")
+    bundle_parser.add_argument("--bundle", required=True)
+    bundle_parser.add_argument("--public-key", required=True)
+    bundle_parser.add_argument("--digest", required=True)
+    bundle_parser.add_argument("--source-sha", required=True)
+    offline_parser = commands.add_parser("verify-offline")
+    offline_parser.add_argument("--base", required=True)
+    offline_parser.add_argument("--candidate", required=True)
+    offline_parser.add_argument("--public-key", required=True)
+    offline_parser.add_argument("--history")
+    offline_parser.add_argument("--base-sha")
+    fetch_parser = commands.add_parser("fetch-bundle")
+    fetch_parser.add_argument("--digest", required=True)
+    fetch_parser.add_argument("--source-sha", required=True)
+    fetch_parser.add_argument("--public-key", required=True)
+    fetch_parser.add_argument("--output", required=True)
+    fetch_parser.add_argument("--registry-url", default=PUBLIC_REGISTRY_URL)
+    fetch_parser.add_argument("--repository", default=PUBLIC_REPO_PATH)
     args = parser.parse_args(argv)
     root = Path(args.root)
     try:
@@ -475,6 +883,39 @@ def main(argv: list[str] | None = None) -> int:
                 match_inputs_of=args.match_inputs_of,
             )
             print(f"workspace image pin: {args.digest} carries a main-CI-verified support signature from {accepted}")
+        elif args.command == "verify-bundle":
+            bundle_path = Path(args.bundle)
+            require(bundle_path.is_file() and not bundle_path.is_symlink(),
+                    f"Sigstore bundle is missing or a symbolic link: {bundle_path}")
+            verify_sigstore_bundle(
+                bundle_path.read_bytes(),
+                Path(args.public_key),
+                args.digest,
+                args.source_sha,
+            )
+            print(f"workspace image pin: verified offline Sigstore bundle for {args.digest} from {args.source_sha[:12]}")
+        elif args.command == "verify-offline":
+            proved, cand_pin = verify_offline(
+                Path(args.base),
+                Path(args.candidate),
+                Path(args.public_key),
+                history=Path(args.history) if args.history else None,
+                base_sha=args.base_sha,
+            )
+            if not proved or cand_pin is None:
+                print("workspace image pin: unchanged from base; nothing to prove")
+            else:
+                print(f"workspace image pin: proved {cand_pin['digest']} from {cand_pin['source_sha'][:12]} (offline Cosign bundle verified)")
+        elif args.command == "fetch-bundle":
+            fetch_bundle(
+                args.digest,
+                args.source_sha,
+                Path(args.public_key),
+                Path(args.output),
+                registry_url=args.registry_url,
+                repository=args.repository,
+            )
+            print(f"workspace image pin: fetched and verified Sigstore bundle for {args.digest} from {args.source_sha[:12]}")
     except PinError as error:
         print(f"workspace image pin: {error}", file=sys.stderr)
         return 1
