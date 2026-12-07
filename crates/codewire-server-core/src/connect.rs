@@ -568,6 +568,7 @@ pub struct ConnectAuthLayer {
     admin_methods: BTreeSet<String>,
     synthetic_user_ids: BTreeSet<String>,
     sandbox_api_secret: Option<Arc<str>>,
+    audit_write_timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -590,6 +591,7 @@ impl ConnectAuthLayer {
             admin_methods: BTreeSet::new(),
             synthetic_user_ids: BTreeSet::new(),
             sandbox_api_secret: None,
+            audit_write_timeout: admission::DEFAULT_AUDIT_WRITE_TIMEOUT,
         }
     }
 
@@ -712,6 +714,17 @@ impl ConnectAuthLayer {
         self
     }
 
+    /// Overrides the timeout for recording `api_key.refused` audit rows
+    /// (default: 2 seconds). Production mounts keep the default so a slow
+    /// database never stalls a 403 refusal; integration tests under heavy host
+    /// contention can align this with their request bound so transient pauses
+    /// do not silently drop asserted audit rows.
+    #[must_use]
+    pub fn with_audit_write_timeout(mut self, timeout: Duration) -> Self {
+        self.audit_write_timeout = timeout;
+        self
+    }
+
     /// Applies this layer to `router` as axum middleware. Used by
     /// [`connect_router_with_auth`]; public so DB-backed integration tests
     /// (and, later, self-contained harnesses) can wrap a minimal router in
@@ -798,7 +811,12 @@ async fn authorize_and_dispatch(
             api_key_refusal,
         }) => {
             if let Some(refusal) = api_key_refusal.as_deref() {
-                admission::record_api_key_refused(&layer.state.pool, refusal).await;
+                admission::record_api_key_refused(
+                    &layer.state.pool,
+                    refusal,
+                    layer.audit_write_timeout,
+                )
+                .await;
             }
             let mut resp = rejection_response(&error, request_id.as_deref(), &request_headers);
             // Authentication succeeded even though authorization failed, so

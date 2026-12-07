@@ -109,34 +109,41 @@ async fn seed_keys(pool: &PgPool, tag: &str) -> Keys {
     }
 }
 
-async fn start_passthrough(pool: PgPool) -> SocketAddr {
-    let layer = ConnectAuthLayer::authenticated(AuthState { pool });
+struct Passthrough {
+    addr: SocketAddr,
+    client: reqwest::Client,
+}
+
+async fn start_passthrough(pool: PgPool) -> Passthrough {
+    init_log_capture();
+    let layer = ConnectAuthLayer::authenticated(AuthState { pool })
+        .with_audit_write_timeout(REQUEST_TIMEOUT);
     let app = layer.apply(axum::Router::new().fallback(|| async { "passed" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     tokio::spawn(codewire_server_core::serve_with_listener(app, listener));
-    addr
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .unwrap();
+    Passthrough { addr, client }
 }
 
 /// Calls `path` and returns the status and, for a refusal, the Connect code
 /// and message.
 async fn call(
-    addr: SocketAddr,
+    server: &Passthrough,
     path: &str,
     cookie: Option<&str>,
     bearer: Option<&str>,
 ) -> (u16, String, String) {
-    let client = reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .unwrap();
     let resp = tokio::time::timeout(
         REQUEST_TIMEOUT,
         post_ping(
-            &client,
-            &format!("http://{addr}{path}"),
+            &server.client,
+            &format!("http://{}{path}", server.addr),
             "{}",
             cookie,
             bearer,
@@ -162,7 +169,17 @@ async fn database() -> Option<PgPool> {
         eprintln!("DATABASE_URL unset — skipping API key permission test");
         return None;
     };
-    Some(PgPool::connect(&url).await.expect("connect"))
+    // Keep two warm connections so `record_api_key_refused` does not race with
+    // the detached `last_used_at` touch to open a cold connection, while
+    // capping pool size across parallel `connect_auth` tests.
+    Some(
+        PgPoolOptions::new()
+            .min_connections(2)
+            .max_connections(5)
+            .connect(&url)
+            .await
+            .expect("connect"),
+    )
 }
 
 const DELETE_ENVIRONMENT: &str = "/codewire.v1.EnvironmentService/DeleteEnvironment";
@@ -171,10 +188,10 @@ const DELETE_ENVIRONMENT: &str = "/codewire.v1.EnvironmentService/DeleteEnvironm
 async fn a_key_is_refused_a_method_whose_permission_it_lacks_naming_it() {
     let Some(pool) = database().await else { return };
     let keys = seed_keys(&pool, "lacks").await;
-    let addr = start_passthrough(pool).await;
+    let server = start_passthrough(pool).await;
 
     let (status, code, message) = call(
-        addr,
+        &server,
         DELETE_ENVIRONMENT,
         None,
         Some(&keys.write_environments),
@@ -184,7 +201,7 @@ async fn a_key_is_refused_a_method_whose_permission_it_lacks_naming_it() {
     assert!(message.contains("delete:environments"), "{message}");
 
     let (status, ..) = call(
-        addr,
+        &server,
         DELETE_ENVIRONMENT,
         None,
         Some(&keys.delete_environments),
@@ -196,7 +213,7 @@ async fn a_key_is_refused_a_method_whose_permission_it_lacks_naming_it() {
     );
 
     let (status, ..) = call(
-        addr,
+        &server,
         "/codewire.v1.EnvironmentService/StopEnvironment",
         None,
         Some(&keys.write_environments),
@@ -209,7 +226,7 @@ async fn a_key_is_refused_a_method_whose_permission_it_lacks_naming_it() {
 async fn a_key_with_no_permissions_still_reads_and_uses_environments() {
     let Some(pool) = database().await else { return };
     let keys = seed_keys(&pool, "none").await;
-    let addr = start_passthrough(pool).await;
+    let server = start_passthrough(pool).await;
 
     for path in [
         "/codewire.v1.ExecService/Exec",
@@ -219,11 +236,11 @@ async fn a_key_with_no_permissions_still_reads_and_uses_environments() {
         "/codewire.v1.EnvironmentService/ListEnvironments",
         "/codewire.v1.ApiKeyService/ListApiKeys",
     ] {
-        let (status, code, message) = call(addr, path, None, Some(&keys.none)).await;
+        let (status, code, message) = call(&server, path, None, Some(&keys.none)).await;
         assert_eq!(status, 200, "{path}: {code} {message}");
     }
     let (status, code, message) = call(
-        addr,
+        &server,
         "/codewire.v1.EnvironmentService/CreateEnvironment",
         None,
         Some(&keys.none),
@@ -237,7 +254,7 @@ async fn a_key_with_no_permissions_still_reads_and_uses_environments() {
 async fn a_key_made_before_permissions_passes_every_permission() {
     let Some(pool) = database().await else { return };
     let keys = seed_keys(&pool, "existing").await;
-    let addr = start_passthrough(pool).await;
+    let server = start_passthrough(pool).await;
 
     // One method for each of the twelve permissions.
     for path in [
@@ -254,7 +271,7 @@ async fn a_key_made_before_permissions_passes_every_permission() {
         "/codewire.v1.HostService/EnrollHost",
         "/codewire.v1.OrganizationService/RemoveMember",
     ] {
-        let (status, code, message) = call(addr, path, None, Some(&keys.existing)).await;
+        let (status, code, message) = call(&server, path, None, Some(&keys.existing)).await;
         assert_eq!(status, 200, "{path}: {code} {message}");
     }
 }
@@ -263,14 +280,14 @@ async fn a_key_made_before_permissions_passes_every_permission() {
 async fn no_key_makes_a_key_and_a_method_missing_from_the_table_is_refused_to_keys_only() {
     let Some(pool) = database().await else { return };
     let keys = seed_keys(&pool, "never").await;
-    let addr = start_passthrough(pool).await;
+    let server = start_passthrough(pool).await;
 
     for path in [
         "/codewire.v1.ApiKeyService/CreateApiKey",
         "/codewire.v1.ApiKeyService/NoSuchMethod",
         "/codewire.v1.NoSuchService/Anything",
     ] {
-        let (status, code, message) = call(addr, path, None, Some(&keys.existing)).await;
+        let (status, code, message) = call(&server, path, None, Some(&keys.existing)).await;
         assert_eq!(
             (status, code.as_str()),
             (403, "permission_denied"),
@@ -278,7 +295,7 @@ async fn no_key_makes_a_key_and_a_method_missing_from_the_table_is_refused_to_ke
         );
         assert!(message.contains(path), "{path}: {message}");
 
-        let (status, ..) = call(addr, path, Some(&keys.session_token), None).await;
+        let (status, ..) = call(&server, path, Some(&keys.session_token), None).await;
         assert_eq!(status, 200, "a sign-in passes the layer for {path}");
     }
 }
@@ -294,12 +311,12 @@ struct RefusedAuditRow {
 async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_method() {
     let Some(pool) = database().await else { return };
     let keys = seed_keys(&pool, "refused-audit").await;
-    let addr = start_passthrough(pool.clone()).await;
+    let server = start_passthrough(pool.clone()).await;
 
     // Two identical refusals within one minute write a single audit row.
     for _ in 0..2 {
         let (status, code, _) = call(
-            addr,
+            &server,
             DELETE_ENVIRONMENT,
             None,
             Some(&keys.write_environments),
@@ -310,7 +327,7 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
 
     // An allowed call writes no refusal row.
     let (status, ..) = call(
-        addr,
+        &server,
         "/codewire.v1.EnvironmentService/StopEnvironment",
         None,
         Some(&keys.write_environments),
@@ -320,7 +337,7 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
 
     // A different refused method writes its own row.
     let (status, code, _) = call(
-        addr,
+        &server,
         "/codewire.v1.ApiKeyService/CreateApiKey",
         None,
         Some(&keys.write_environments),
@@ -334,7 +351,7 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
         "/codewire.v1.NoSuchService/Alpha",
         "/codewire.v1.NoSuchService/Beta",
     ] {
-        let (status, code, _) = call(addr, path, None, Some(&keys.write_environments)).await;
+        let (status, code, _) = call(&server, path, None, Some(&keys.write_environments)).await;
         assert_eq!((status, code.as_str()), (403, "permission_denied"));
     }
 
@@ -350,8 +367,21 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
         .unwrap()
     };
 
+    let audit_error_logs = || {
+        String::from_utf8_lossy(&init_log_capture().lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(&keys.write_environments_id))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let rows = fetch_rows().await;
-    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(
+        rows.len(),
+        3,
+        "{rows:?}\naudit logs:\n{}",
+        audit_error_logs()
+    );
 
     assert_eq!(rows[0].user_id.as_deref(), Some(keys.user_id.as_str()));
     assert_eq!(rows[0].severity, "warn");
@@ -402,7 +432,7 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
     assert_eq!(updated.rows_affected(), 1);
 
     let (status, code, _) = call(
-        addr,
+        &server,
         DELETE_ENVIRONMENT,
         None,
         Some(&keys.write_environments),
@@ -411,7 +441,12 @@ async fn a_refused_api_key_call_writes_one_audit_row_per_minute_per_key_and_meth
     assert_eq!((status, code.as_str()), (403, "permission_denied"));
 
     let rows = fetch_rows().await;
-    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(
+        rows.len(),
+        4,
+        "{rows:?}\naudit logs:\n{}",
+        audit_error_logs()
+    );
     assert_eq!(rows[3].metadata["method"], DELETE_ENVIRONMENT);
 
     // Neither the raw key nor its prefix appears in any audit row.

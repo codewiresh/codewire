@@ -12,7 +12,9 @@ use crate::sandbox_api_token::{
 
 mod key_audit;
 mod method_classes;
-pub(super) use key_audit::{ApiKeyRefusal, KeyRefusalReason, record_api_key_refused};
+pub(super) use key_audit::{
+    ApiKeyRefusal, DEFAULT_AUDIT_WRITE_TIMEOUT, KeyRefusalReason, record_api_key_refused,
+};
 use method_classes::{MethodClass, method_class};
 
 /// Caller admitted by [`admit`].

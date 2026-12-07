@@ -14,9 +14,9 @@ use sqlx::PgPool;
 use crate::auth::ApiKeyPermission;
 use crate::rate_limit;
 
-/// Upper bound on recording a refusal audit row so a slow database never
-/// stalls a 403 refusal response.
-const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default upper bound on recording a refusal audit row so a slow database
+/// never stalls a 403 refusal response.
+pub(in crate::connect) const DEFAULT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum length of a recorded method path in `audit_logs.metadata`, bounding
 /// storage for arbitrary unclassified paths.
@@ -108,8 +108,12 @@ fn bounded_method(method: &str) -> &str {
 ///
 /// Errors and timeouts are logged and swallowed: audit recording never alters
 /// the 403 refusal returned to the caller.
-pub(in crate::connect) async fn record_api_key_refused(pool: &PgPool, refusal: &ApiKeyRefusal) {
-    let outcome = tokio::time::timeout(AUDIT_WRITE_TIMEOUT, async {
+pub(in crate::connect) async fn record_api_key_refused(
+    pool: &PgPool,
+    refusal: &ApiKeyRefusal,
+    timeout: Duration,
+) {
+    let outcome = tokio::time::timeout(timeout, async {
         let mut connection = pool.acquire().await?;
         let subject = refusal.rate_limit_subject();
         let decision = rate_limit::take_fixed(
