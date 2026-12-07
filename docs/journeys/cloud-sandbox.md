@@ -12,7 +12,7 @@ yet; its owner adds it. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-06.
+Updated 2026-12-07.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ Updated 2026-12-06.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | not yet observed | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (#5997, #7275, Dev source `51eab92721`): direct warm-pool (`cw-dpool-*`) Pod delete (`runtime_replaced`), >60 s container crash auto-recovery (`pod_failed`), <60 s early crash + manual `cw start` (`pod_failed`), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery (`sandbox_restart_notices` + `codewire-idp`); `node_lost`, `configuration_changed`, inbox rendering, and R15/R16/R7–R9 not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1385,34 +1385,135 @@ never saw (#5950). Builds on #3772's restart notice
     Sandbox, unless they are an owner.
   - A deleted Pod stands in for a node drain on Dev; a lost node is walked on
     Kind or in a planned drill, never by taking a Production node away.
-- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f`
-  (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from
-  `224d1a029f`, `#5997`):
-  - **Live CLI and JSON rendering** (read-only on standing
-    `acceptance-continuity`): `cw --cloud ls` printed `! acceptance-continuity
-    restarted on its own 3 d ago: its runtime was replaced. Programs that were
-    running stopped.` followed by `-> cw info acceptance-continuity`;
-    `cw --cloud info acceptance-continuity` printed `Restarted: 3 Dec 13:27
-    (3 d ago) on its own: its runtime was replaced. Files are safe; programs
-    that were running stopped.`; and `cw --cloud info acceptance-continuity
-    --output json` returned `"restarted_at": "2026-12-03T12:27:56Z"` and
-    `"restart_cause": "runtime_replaced"`.
-  - **Fresh direct warm-pool (`cw-dpool-*`) failure walk found a recovery bug:**
-    on throwaway Dev Sandboxes backed by direct warm-pool Pods (no
-    `SandboxClaim`), deleting the Pod moved the Sandbox to `state=error`
-    (`error_reason="sandbox claim missing"`, `recoverable=true`) without
-    auto-recovery within 180 s, and crashing the `workspace` container after
-    70 s uptime (`pod.phase=Failed`) moved the Sandbox to `state=error`
-    (`error_reason="environment runtime reconciliation failed: direct warm-Pod
-    runtime is not current for running environment"`, `recoverable=true`),
-    after which `cw --cloud start` failed with `Replace terminal pod: resolve
-    sandbox name: SandboxClaim not found for env ...`. Both throwaway Sandboxes
-    were deleted cleanly.
-  - **Not yet observed:** fresh `pod_failed` / `runtime_replaced` / `node_lost`
-    / `configuration_changed` recovery on a non-direct-warm-pool Sandbox (or
-    after the direct warm-pool recovery bug is fixed), planned `cw stop` +
-    `cw start` clearing the notice, SDK environment fields, and batched owner
-    email delivery; Production not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, partly observed (`#7275`, `#5997`): Dev ran exact source
+    `51eab92721e87349c5209d530c64fb829729cc5c` (carrying `#7280` `10e6795478`,
+    deployed by `codewire/deploy` `4dabb4fc`, services digest
+    `sha256:a9a5e9a3dc7f0c87a7f041a8c5a057d5561eb4fd4ef0b3b288db506270db6e40`
+    verified live on `codewire-orchestration` and `codewire-idp`); `cw v0.4.51`,
+    under the synthetic Dev smoke identity (`scripts/runtime/dev/with-dev-smoke-auth.sh`):
+    - **Direct warm-pool Pod delete (`runtime_replaced`, R1) + planned
+      stop/start clearing:** created `w7275-poddel-122138`
+      (`0b8d4905-d952-4cd7-baa2-f9b8481112b8`, 2000m/8192MB/120GB) backed by
+      `cw-dpool-2000m-8192mi-120gi-7d304215-a1cca12e` (initial `podUid`
+      `6599ef1c-c6b0-4545-a34a-2def9f2e9c38`, `workspacePvcUid`
+      `54a9eedf-5950-4826-892b-1020a5f86ca2`, zero `SandboxClaim`). Wrote
+      `/workspace/persist-check.txt` (`poddel-ok-122138`) and deleted the Pod
+      at `12:22:51Z`. Within 11 s (`12:23:02Z`), orchestration auto-recovered
+      the Sandbox to `state=running` on replacement `podUid`
+      `b880a4cd-aba3-49c5-9d26-a55a9bb7f40c` with zero `SandboxClaim` created
+      and `/workspace/persist-check.txt` intact (`poddel-ok-122138`), resolving
+      the `224d1a029f` base-commit symptom (`state=error`, `"sandbox claim
+      missing"`). `cw --cloud ls` showed the row `running` with `!
+      w7275-poddel-122138 restarted on its own just now: its runtime was
+      replaced. Programs that were running stopped.` and `-> cw info
+      w7275-poddel-122138`; `cw --cloud info` showed `Restarted: 7 Dec 13:23
+      (just now) on its own: its runtime was replaced. Files are safe; programs
+      that were running stopped.`; and both `cw info --output json` and `cw ls
+      --output json` carried `"restarted_at": "2026-12-07T12:23:02Z"` and
+      `"restart_cause": "runtime_replaced"`. Planned `cw --cloud stop` cleared
+      `restarted_at`, `restart_cause` and `error_reason` to `null`; planned
+      `cw --cloud start` returned `state=running` with all three still `null`,
+      no `Restarted:` notice in `cw info` or `cw ls`, and no additional
+      `sandbox_restart_notices` row.
+    - **Direct warm-pool container crash auto-recovery after >60 s uptime
+      (`pod_failed`, R2):** created `w7275-dpool-crash-122138`
+      (`5923f5e7-7dcf-41dc-97b0-3421ebd43620`, 1000m/1024MB/120GB) backed by
+      `cw-dpool-1000m-1024mi-120gi-829f6168-ae32da2c` (initial `podUid`
+      `c27a48ea-0bb2-4e92-9676-ae89fd44c64b`, `workspacePvcUid`
+      `d637e5d0-0f1d-461f-b92c-4636eb8354a7`, zero `SandboxClaim`,
+      `started_at=12:22:37Z`). Wrote `/workspace/crash-persist.txt`
+      (`crash-ok-122138`), waited past `CRASH_RECOVERY_MIN_RUNNING` (149 s
+      uptime), and terminated the `cloud-hypervisor` process inside the
+      `workspace` container (`12:25:06Z`, container terminated `Error`,
+      `exitCode=1`). The Sandbox transitioned automatically through
+      `state=starting` ("This sandbox stopped unexpectedly and is restarting.")
+      and returned to `state=running` at `12:25:27Z` (21 s) on replacement
+      `podUid` `d13fe70b-781b-42e4-a60e-0413ffe7d7e5` with zero `SandboxClaim`
+      and `/workspace/crash-persist.txt` intact (`crash-ok-122138`), resolving
+      the `224d1a029f` base-commit symptom (`direct warm-Pod runtime is not
+      current for running environment`). `cw --cloud ls` printed `!
+      w7275-dpool-crash-122138 restarted on its own just now: it stopped
+      unexpectedly. Programs that were running stopped.`; `cw --cloud info`
+      printed `Restarted: 7 Dec 13:25 (just now) on its own: it stopped
+      unexpectedly. Files are safe; programs that were running stopped.`; and
+      JSON carried `"restarted_at": "2026-12-07T12:25:27Z"`,
+      `"restart_cause": "pod_failed"`.
+    - **Direct warm-pool early container crash (<60 s uptime, crash-loop guard)
+      + manual `cw --cloud start` recovery (`pod_failed`):** created
+      `w7275-dpool-manual-122138` (`3ff98712-2c95-426a-967e-436b68ba5b92`,
+      1000m/1024MB/120GB) backed by
+      `cw-dpool-1000m-1024mi-120gi-829f6168-fd275344` (initial `podUid`
+      `362c2939-7db1-4e30-b618-0abe18ce3da7`, `workspacePvcUid`
+      `87ffd312-7eaf-4e7d-9604-1ecd3ba201b5`, zero `SandboxClaim`,
+      `started_at=12:25:53Z`) and crashed its `cloud-hypervisor` process at
+      20 s uptime (`12:26:13Z`, `pod.phase=Failed`, `exitCode=1`). The
+      crash-loop guard cleanly moved it to `state=error` (`recoverable=true`)
+      without looping. Running manual `cw --cloud start
+      w7275-dpool-manual-122138` replaced the terminal direct warm-pool Pod in
+      14 s (`+ Replace terminal pod 14s`) without failing on `SandboxClaim not
+      found` (resolving the `224d1a029f` base-commit symptom), restored
+      `state=running` at `12:26:47Z` on replacement `podUid`
+      `45894a12-5aa3-40a9-94f3-e4162a6ee1de` (same `workspacePvcUid`, zero
+      `SandboxClaim`), and preserved `restart_pending_cause` into
+      `"restarted_at": "2026-12-07T12:26:47Z"` and
+      `"restart_cause": "pod_failed"` across the error/manual-start boundary.
+      Side observation: the `cw --cloud start` CLI progress stream stayed open
+      after `+ Replace terminal pod 14s` because `EnvironmentSetupActivity`
+      returns early when `setup_complete` is already `true` without emitting a
+      terminal stream event, even though the Sandbox is already `running`.
+    - **Live SDK fields:** querying live Dev with both TypeScript
+      (`libs/sdk-ts`) and Python (`libs/sdk-python`) SDKs returned
+      `restarted_at` and `restart_cause: "pod_failed"` on both crashed
+      Sandboxes and omitted both fields on `w7275-poddel-122138` after planned
+      stop+start.
+    - **Owner email outbox, single send, 10-minute batching window, and batched
+      delivery:** `sandbox_restart_notices` recorded all three restarts. After
+      the 30 s `COALESCE_DELAY`, `codewire-idp` delivered the first notice
+      (`acfc5bbd-795e-4b77-bff9-299dec264ef3`, `runtime_replaced`, created
+      `12:23:02.517937Z`) at `12:23:34.002715Z` (`status=sent`, `attempts=1`,
+      log `sent unplanned restart email to organization owners`,
+      `notice_count=1`, `owners_sent=1`, `owners_total=1`). The two subsequent
+      `pod_failed` notices (`239fc0cb-b495-4f45-99e5-dde8e6a07137` at
+      `12:25:27.831725Z` and `c43c939e-f0ad-4cbb-89fb-4049801f0ae4` at
+      `12:26:47.418956Z`) remained `pending` for the full 600 s `BATCH_WINDOW`
+      and were then delivered together in one batched email at
+      `12:33:34.618681Z` (`status=sent`, `attempts=1`, log `sent unplanned
+      restart email to organization owners`, `notice_count=2`, `owners_sent=1`,
+      `owners_total=1`), with zero duplicate sends across the two `codewire-idp`
+      replicas.
+    - **Cleanup:** all scratch Sandboxes (`w7275-poddel-122138`,
+      `w7275-dpool-crash-122138`, `w7275-dpool-manual-122138`, plus an initial
+      non-dpool `w7275-crash-122138`) were removed by exact name and confirmed
+      `destroyed` with zero leftover Pods or `SandboxClaim`s; standing
+      `acceptance-continuity` remained untouched.
+    - **Not yet observed:** `node_lost` (depends on `#6104`) and
+      `configuration_changed` causes, inbox rendering / `text/plain` inspection
+      of delivered restart emails, and R15/R16/R7–R9 interruption matrix checks
+      (see [interruptions.md](interruptions.md)); Production not yet observed.
+  - Dev, 2026-12-06, partly observed (base-commit symptoms before `#7280`),
+    Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `promote-dev`
+    `99548`, built `cw` from `224d1a029f`, `#5997`):
+    - **Live CLI and JSON rendering** (read-only on standing
+      `acceptance-continuity`): `cw --cloud ls` printed `! acceptance-continuity
+      restarted on its own 3 d ago: its runtime was replaced. Programs that were
+      running stopped.` followed by `-> cw info acceptance-continuity`;
+      `cw --cloud info acceptance-continuity` printed `Restarted: 3 Dec 13:27
+      (3 d ago) on its own: its runtime was replaced. Files are safe; programs
+      that were running stopped.`; and `cw --cloud info acceptance-continuity
+      --output json` returned `"restarted_at": "2026-12-03T12:27:56Z"` and
+      `"restart_cause": "runtime_replaced"`.
+    - **Fresh direct warm-pool (`cw-dpool-*`) failure walk found `#7275`:**
+      on throwaway Dev Sandboxes backed by direct warm-pool Pods (no
+      `SandboxClaim`), deleting the Pod moved the Sandbox to `state=error`
+      (`error_reason="sandbox claim missing"`, `recoverable=true`) without
+      auto-recovery within 180 s, and crashing the `workspace` container after
+      70 s uptime (`pod.phase=Failed`) moved the Sandbox to `state=error`
+      (`error_reason="environment runtime reconciliation failed: direct warm-Pod
+      runtime is not current for running environment"`, `recoverable=true`),
+      after which `cw --cloud start` failed with `Replace terminal pod: resolve
+      sandbox name: SandboxClaim not found for env ...`. Both throwaway
+      Sandboxes were deleted cleanly.
 
 ## `sandbox-attach-repaint`: a full-screen program is left clean after a reconnect
 

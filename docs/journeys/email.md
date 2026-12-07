@@ -6,7 +6,7 @@ Every email Codewire sends, in one plain layout with a plain-text part, from
 journeys that send each email hold its own steps; this one checks how each
 looks when it arrives.
 
-Updated 2026-11-23.
+Updated 2026-12-07.
 
 | Email (preview name) | Sent when | Dev | Production |
 | --- | --- | --- | --- |
@@ -22,7 +22,7 @@ Updated 2026-11-23.
 | `idp-password-added` | a password is added to a provider-only account | not yet observed | not yet observed |
 | `idp-two-factor-replaced`, `idp-two-factor-regenerated` | an authenticator is replaced, or recovery codes are made again | not yet observed | not yet observed |
 | `idp-organization-invitation` | someone is invited to an organization | not yet observed | not yet observed |
-| `idp-sandbox-unplanned-restart`, `idp-sandbox-unplanned-restart-batch` | a running Sandbox restarts without a member asking, to every enabled owner (#5997) | not yet observed | not yet observed |
+| `idp-sandbox-unplanned-restart`, `idp-sandbox-unplanned-restart-batch` | a running Sandbox restarts without a member asking, to every enabled owner (#5997) | sent on Dev 2026-12-07 (`51eab92721`, `#5997`): single (`notice_count=1`) and 10-min batched (`notice_count=2`) deliveries recorded `status=sent` by `codewire-idp`; inbox layout and `text/plain` part not yet inspected | not yet observed |
 | `idp-operator-access-request`, `idp-operator-more-waiting` | a sign-up, to the operator address (#5358) | not yet observed | a GitHub access request's notice observed 2026-11-21 at v0.4.26 (#5358); layout and text part not checked |
 | `billing-receipt`, `billing-receipt-top-up` | a paid invoice, when billing sends receipts rather than Stripe (#4816) | not yet observed | Stripe sends Production's receipts |
 | `billing-payment-failed` | a charge fails | not yet observed | not yet observed |
