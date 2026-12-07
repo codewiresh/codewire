@@ -15,7 +15,7 @@ Updated 2026-12-07. `sdk-config` and `cli-env` observed on Dev; `user-token` and
 | ID | Dev | Production |
 | --- | --- | --- |
 | `sdk-config` | observed 2026-12-07 (`94aa53e8b8`, `#5687`) across Python (`0.1.0`), TypeScript (`0.1.1`), Go (`codewire.sh/sdk-go`), and Rust (`0.1.0`) SDKs (full precedence, code-arg override, `.env`/`.env.local`, warning, redaction, and pre-request refusal matrices) | not yet observed |
-| `user-token` | observed 2026-11-26 (#5688), except a password reset and an account disable | not yet observed |
+| `user-token` | observed 2026-11-26 and re-verified 2026-12-07 (`2176b94711`, `codewire/deploy` `1e3e126c37`, `#5688`, `#7337`) including the redesigned Settings → User tokens UI, except a password reset and an account disable | not yet observed |
 | `user-token-bind` | partly observed 2026-11-26 through `cw` (#5688), 2026-12-06 (`224d1a029f`), and 2026-12-07 (`94aa53e8b8`, `#5687`, `#5109`) across Python, TypeScript, Go, and Rust SDKs (one-call profile bind, placeholders + front-door interception, and all refusal legs); real Active Claude/Codex OAuth sign-in placeholder-login comparison (direct delivery of real tokens retired in `#4002`; requires real provider accounts forbidden on the synthetic Dev walk account) not yet observed | not yet observed |
 | `cli-env` | observed 2026-12-06 (`224d1a029f`, `#5687`) | not yet observed |
 
@@ -129,6 +129,30 @@ Updated 2026-12-07. `sdk-config` and `cli-env` observed on Dev; `user-token` and
   `unauthenticated` after it. Settings shows its last use. The audit log has
   a row for each one issued and each revocation. A capture of the walk's
   terminal holds no token.
+- **Observed:** observed on Dev, 2026-11-26 and re-verified 2026-12-07 on Dev
+  source `2176b94711` (`codewire/deploy` `1e3e126c37`, `cw 0.1.0`, `#5688`,
+  `#7337`) via `scripts/runtime/dev/with-dev-personal-walk.sh --browser-sessions
+  1` (headless Chromium, zero console, page, or 5xx errors):
+  - `cw auth token` attached to a PTY was refused non-zero with no token
+    printed; piped `cw auth token` (default 1 day), `--expires 30`, and
+    `--expires never` each issued distinct tokens without printing secrets.
+  - Using the 30-day token against `ListEnvironments` returned HTTP `200`;
+    calling `CreateApiKey` returned HTTP `403` `permission_denied`
+    (`USER_TOKEN_NOT_ALLOWED`, `a user token can't do this; sign in with cw
+    login or the dashboard`); re-presenting it to `/api/oauth/token` token
+    exchange returned HTTP `400` `invalid_grant`.
+  - Settings → API keys → User tokens (`/settings/api-keys/#user-tokens`)
+    rendered the redesigned 3-column table (`Token | Expires | Actions`) with
+    all three tokens (`8f57027fc79b079b4c4719c5df93c1a7` expiring in 1 day,
+    `bd70f43a2c6dabc83d84f68dfd3da1ed` showing the `Never expires` badge, and
+    `dc35682f4d664563357b12c10dbafe5a` showing `Last used Dec 7, 2026, 22:38
+    UTC` and `Jan 6, 2027, 22:38 UTC`).
+  - Clicking `Cancel` in the `Revoke user token?` dialog left the token active
+    (`200`); confirming `Revoke token` on each row showed `User token
+    revoked.`, caused immediate HTTP `401` refusal on all three tokens, and
+    returned the section to `You have no user tokens.` (`strayUserTokens=0`).
+  - **Not yet observed:** password reset and account disable on Dev (covered by
+    #6391 database tests), and Production.
 
 ## `user-token-bind`: binding a profile with a user token
 
