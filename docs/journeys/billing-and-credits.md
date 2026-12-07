@@ -50,7 +50,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-allowance-draw` | not yet observed (#6659) | not yet observed |
 | `billing-plan-switch-and-cancel` | not yet observed (#6659) | not yet observed |
 | `billing-plan-quotas` | not yet observed (#6659) | not yet observed |
-| `billing-create-rate-limits` | not yet observed (#7338) | not yet observed |
+| `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
 
 ## Before the walk
 
@@ -681,4 +681,43 @@ Issue: #7338. The configuration and precedence rules are in
   sandbox creates a minute"; the paid/card-on-file organization admits up to
   120/min and 1,000/hr with zero Stripe API calls on the create path, and an
   explicit `rate_limit_overrides` row still overrides the effective cap.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, Dev running source `2176b94711` (`codewire/deploy`
+    `1e3e126c37`, `services` `sha256:acc5f6c8dae2`, migration `0103` applied,
+    `cw v0.4.51`, #7338):
+    - Verified `rate_limit_settings` was empty (0 rows) and neither walk user
+      had any `sandbox_create` or `sandbox_create_hourly` row in
+      `rate_limit_overrides`.
+    - Free / no-card tier (`codewire-dev-personal-walk`,
+      `ceaeefbb5a984ef52e41825cc5535207`, `billing_plan=none`,
+      `billing_status=none`, `billing_exempt=false`,
+      `has_payment_method=false`, `rate_card=regular`, via
+      `scripts/runtime/dev/with-dev-personal-walk.sh` as
+      `success+codewire-dev-personal-walk@simulator.amazonses.com`): 10 creates
+      (`walk-7338-free-01`..`10`, each deleted immediately with
+      `cw rm --cloud --yes`) admitted in 8 s; 11th create (`walk-7338-free-11`)
+      refused at `t=+8s` with HTTP `429` (`resource_exhausted`,
+      `create environment: at most 10 sandbox creates a minute; try again after 22:31:00 UTC`,
+      trace `08f47e1896cecff3f3ec148ea2507ed8`, 5.5 ms). Postgres `rate_limit`
+      recorded `env_create` count `11` while `env_create_hourly` incremented
+      only for the 10 admitted creates.
+    - Card-on-file tier (`codewire-dev-billing-rehearsal`,
+      `ac24107c5c428018bafeec2228e1c9d9`, `billing_plan=none`,
+      `billing_status=none`, `billing_exempt=false`,
+      `has_payment_method=true`, `rate_card=regular`, via
+      `scripts/runtime/dev/with-dev-smoke-auth.sh --openbao-path apps/codewire/dev/ci-billing-rehearsal`
+      as `codewire-dev-billing-rehearsal@codewire-dev.sh`, zero
+      `rate_limit_overrides` rows): 15 creates (`walk-7338-paid-01`..`15`, 3
+      concurrent waves of 5, each wave deleted immediately) admitted in 4 s
+      with 0 refusals, proving automatic elevation above 10/min without manual
+      `rate_limit_overrides` SQL. Postgres `rate_limit` recorded
+      `env_create = 15` and `env_create_hourly = 15`.
+    - Cleanup verified: all 25 scratch sandboxes (`walk-7338-free-01`..`10` and
+      `walk-7338-paid-01`..`15`) confirmed `state = destroyed` in Postgres and
+      `cw ls --cloud` returned `[]` (0 active/non-destroyed sandboxes
+      remaining) in both organizations.
+    - Not yet observed live on Dev (covered by Postgres DB/unit tests in
+      #7339): removing the last saved card to return to 10/min, hourly 60 vs.
+      1,000 cap exhaustion, 100-way concurrent burst, and explicit
+      `rate_limit_overrides` precedence.
+  - Production: not yet observed.
