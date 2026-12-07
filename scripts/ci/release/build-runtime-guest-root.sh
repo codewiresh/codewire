@@ -103,16 +103,30 @@ runc_sha256="$(pin initramfs_inputs "$target" runc sha256)"
 uid="$(id -u)" gid="$(id -g)"
 
 # Seed only compact Cargo cache directories so per-container scratch never
-# duplicates unpacked registry/src or git/checkouts trees (#7308).
+# duplicates unpacked registry/src or git/checkouts trees (#7308). Hardlink on
+# the same filesystem (falling back to copy) so concurrent builds do not
+# multiply registry/cache and git/db bytes on bounded CI volumes.
 seed_cargo_home_cache() {
-  local src="$1" dst="$2" subdir parent_dir
+  local src="$1" dst="$2" subdir parent_dir src_dev dst_dev same_fs=0
   mkdir -p "$dst"
+  src_dev="$(stat -c '%d' "$src" 2>/dev/null || true)"
+  dst_dev="$(stat -c '%d' "$dst" 2>/dev/null || true)"
+  if [ -n "$src_dev" ] && [ "$src_dev" = "$dst_dev" ]; then
+    same_fs=1
+  fi
   for subdir in registry/cache registry/index git/db; do
     parent_dir="$(dirname "$subdir")"
     [ ! -L "$src/$parent_dir" ] || continue
     if [ -d "$src/$subdir" ] && [ ! -L "$src/$subdir" ]; then
       mkdir -p "$dst/$parent_dir"
-      cp -a "$src/$subdir" "$dst/$subdir"
+      if [ "$same_fs" -eq 1 ]; then
+        cp -al "$src/$subdir" "$dst/$subdir" 2>/dev/null || {
+          rm -rf "${dst:?}/$subdir"
+          cp -a "$src/$subdir" "$dst/$subdir"
+        }
+      else
+        cp -a "$src/$subdir" "$dst/$subdir"
+      fi
     fi
   done
 }
@@ -171,10 +185,13 @@ inner='
 set -euo pipefail
 sysroot="$(rustc --print sysroot)"
 # Root-owned files stay in the container, never in the shared scratch.
+mkdir -p /tmp/rust-std-extract
 for entry in $MEMBERS; do
-  tar -xJf "${entry%%=*}" -C /tmp "${entry#*=}"
-  cp -R "/tmp/${entry#*=}" "$sysroot/lib/rustlib/"
+  tar -xJf "${entry%%=*}" -C /tmp/rust-std-extract "${entry#*=}"
+  cp -R "/tmp/rust-std-extract/${entry#*=}" "$sysroot/lib/rustlib/"
+  rm -rf /tmp/rust-std-extract/*
 done
+rmdir /tmp/rust-std-extract
 mkdir /opt/protoc
 unzip -q "$PROTOC_ZIP" -d /opt/protoc
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true

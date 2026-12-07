@@ -369,10 +369,14 @@ side_by_side() {
 # inside the pinned Rust image so both target chains reuse them read-only
 # instead of repeating cargo-zigbuild compilation and four crates.io fetches.
 prepare_rust_cache() {
-  local prep="$work/rust-cache" image zigbuild uid gid started
+  local prep="$work/rust-cache" image zigbuild uid gid started fetch_targets
   image="$(pin guest_root_builder image)"
   zigbuild="$(pin cw_runtime_builder cargo_zigbuild)"
   uid="$(id -u)" gid="$(id -g)"
+  fetch_targets="x86_64-unknown-linux-gnu x86_64-unknown-linux-musl"
+  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
+    fetch_targets="$fetch_targets aarch64-unknown-linux-musl"
+  fi
   mkdir -m 0700 "$prep"
   # shellcheck disable=SC2016 # expanded inside the container
   local inner='
@@ -385,7 +389,11 @@ exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$PREP/home" CARGO_HOME="$PREP/cargo-home" \
   bash -c "
 set -euo pipefail
-cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
+fetch_args=()
+for fetch_target in \$FETCH_TARGETS; do
+  fetch_args+=(--target \"\$fetch_target\")
+done
+cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\" \"\${fetch_args[@]}\"
 cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$PREP/tools\"
 rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
 "
@@ -398,6 +406,7 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
   started="$(date +%s)"
   docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
     -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$root" -e PREP="$prep" \
+    -e FETCH_TARGETS="$fetch_targets" \
     -e ZIGBUILD="$zigbuild" -e JOBS="${LOCAL_RUNTIME_JOBS:-4}" \
     -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
     "$image" bash -c "$inner" || die "shared Cargo cache and cargo-zigbuild preparation failed"
@@ -415,7 +424,8 @@ guest_root() {
   mkdir "$work/busybox-$target"
   tar -xzf "$work/busybox-$target.apk" -C "$work/busybox-$target" "$member" 2>/dev/null ||
     die "the $target BusyBox package holds no $member"
-  "$release_dir/build-runtime-guest-root.sh" --target "$target" --busybox "$work/busybox-$target/$member" \
+  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${LOCAL_RUNTIME_JOBS:-4}}" \
+    "$release_dir/build-runtime-guest-root.sh" --target "$target" --busybox "$work/busybox-$target/$member" \
     --runc "$work/runc-$target" "${rust_std[@]}" --protoc-zip "$work/protoc.zip" \
     --cargo-cache "$work/rust-cache/cargo-home" \
     --output "$file" ${job_container_args[@]+"${job_container_args[@]}"}
@@ -423,19 +433,32 @@ guest_root() {
 }
 
 # The sealed TARGET cw runtime in DIR, a cw of the release version built from
-# this checkout with no local runtime embedded.
+# this checkout with no local runtime embedded. Serialize cw_runtime across
+# target chains so at most one musl release target/ tree sits on disk at once
+# (#7308), while still letting each target's guest root overlap beside it.
 cw_runtime() {
-  local target="$1" dir="$2"
-  log "building the $target cw runtime"
-  "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
-    --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
-    --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
-    --output "$dir" --jobs "${LOCAL_RUNTIME_JOBS:-4}" ${job_container_args[@]+"${job_container_args[@]}"}
+  local target="$1" dir="$2" jobs="${LOCAL_RUNTIME_JOBS:-4}"
+  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
+    jobs="${LOCAL_RUNTIME_JOBS:-8}"
+  fi
+  (
+    flock 9
+    [ ! -e "$work/cw-runtime.failed" ] || exit 1
+    log "building the $target cw runtime (jobs=$jobs)"
+    if ! "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
+      --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
+      --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
+      --output "$dir" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}; then
+      : >"$work/cw-runtime.failed"
+      exit 1
+    fi
+  ) 9>>"$work/cw-runtime.lock"
 }
 
 # The two targets' guest roots and sealed cw runtimes, one chain per target.
-# Each chain runs its cw build when the other's guest root builds, so the two
-# Rust builds overlap for a minute or two rather than end to end.
+# Each target's guest root overlaps beside the other's cw build, while
+# cw_runtime holds $work/cw-runtime.lock so two musl release target/ trees
+# never coexist on disk (#7308).
 aarch64-parts() {
   guest_root aarch64-unknown-linux-musl "$output/initramfs.cpio"
   cw_runtime aarch64-unknown-linux-musl "$output/cw-runtime-aarch64"

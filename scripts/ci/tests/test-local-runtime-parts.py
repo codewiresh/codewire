@@ -851,11 +851,15 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "scratch = Path(env_map['SCRATCH'])\n"
             "cargo_home = scratch / 'cargo-home'\n"
             "seeded = {}\n"
+            "seeded_inodes = {}\n"
             "if cargo_home.exists():\n"
             "    for p in sorted(cargo_home.rglob('*')):\n"
             "        if p.is_file() or p.is_symlink():\n"
-            "            seeded[p.relative_to(cargo_home).as_posix()] = p.read_text(errors='replace')\n"
-            f"Path({str(report_path)!r}).write_text(json.dumps({{'seeded': seeded, 'mounts': mounts, 'env': env_map}}))\n"
+            "            rel = p.relative_to(cargo_home).as_posix()\n"
+            "            seeded[rel] = p.read_text(errors='replace')\n"
+            "            st = p.lstat()\n"
+            "            seeded_inodes[rel] = [st.st_dev, st.st_ino]\n"
+            f"Path({str(report_path)!r}).write_text(json.dumps({{'seeded': seeded, 'seeded_inodes': seeded_inodes, 'mounts': mounts, 'env': env_map}}))\n"
             f"if {mode!r} == 'guest-root':\n"
             "    Path(env_map['OUTPUT']).write_bytes(b'synthetic-initramfs\\n')\n"
             f"elif {mode!r} == 'cw':\n"
@@ -864,6 +868,9 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "    target_bin.write_bytes(b'synthetic-target-artifact\\n')\n"
             "    build_dir = scratch / 'build'\n"
             "    build_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    zig_cache = build_dir / 'home' / '.cache' / 'zig' / 'obj'\n"
+            "    zig_cache.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    zig_cache.write_bytes(b'synthetic-zig-cache\\n')\n"
             "    (build_dir / 'cw').write_bytes(b'admitted-cw\\n')\n"
             "    (build_dir / 'managed-agent-cw.json').write_text(json.dumps({'path': str(build_dir / 'cw')}))\n"
         )
@@ -926,6 +933,13 @@ class ScratchDiskBoundTest(unittest.TestCase):
                 "git/db/regorus-1234/HEAD": "ref: refs/heads/main\n",
             },
         )
+        # On the same filesystem, compact cache files are hardlinked (zero duplicated blocks)
+        # and cleaning the container scratch leaves the shared source cache intact.
+        for rel, expected_bytes in data["seeded"].items():
+            src_path = cache / rel
+            src_st = src_path.lstat()
+            self.assertEqual(data["seeded_inodes"][rel], [src_st.st_dev, src_st.st_ino], rel)
+            self.assertEqual(src_path.read_text(), expected_bytes, rel)
         self.assertFalse(any(str(cache) in m for m in data["mounts"]), data["mounts"])
         for orphan in orphans_and_live[:3]:
             self.assertFalse(orphan.exists(), f"orphan was not swept: {orphan}")
@@ -933,6 +947,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out_parent.iterdir()), [".guest-root.live", "initramfs.cpio"])
         for expected in ("(start): df -h", "(start): df -i", "(end): df -h", "(end): df -i"):
             self.assertIn(expected, result.stdout)
+        guest_script = (ROOT / "scripts/ci/release/build-runtime-guest-root.sh").read_text()
+        self.assertIn("rm -rf /tmp/rust-std-extract/*", guest_script)
 
     def test_cw_runtime_seeds_only_compact_cargo_cache_and_cleans_target_before_packing(self):
         base = fx.scratch("runtime-cw-cache.")
@@ -959,6 +975,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "        'cargo_home_exists': (scratch / 'cargo-home').exists(),\n"
             "        'tools_exists': (scratch / 'tools').exists(),\n"
             "        'home_exists': (scratch / 'home').exists(),\n"
+            "        'build_home_exists': (scratch / 'build' / 'home').exists(),\n"
             "        'artifact_exists': artifact.is_file(),\n"
             "    }))\n"
             "    out.mkdir(parents=True, exist_ok=True)\n"
@@ -1010,6 +1027,11 @@ class ScratchDiskBoundTest(unittest.TestCase):
                 "git/db/regorus-1234/HEAD": "ref: refs/heads/main\n",
             },
         )
+        for rel, expected_bytes in data["seeded"].items():
+            src_path = cache / rel
+            src_st = src_path.lstat()
+            self.assertEqual(data["seeded_inodes"][rel], [src_st.st_dev, src_st.st_ino], rel)
+            self.assertEqual(src_path.read_text(), expected_bytes, rel)
         self.assertFalse(any(str(cache) in m for m in data["mounts"]), data["mounts"])
         check = json.loads(pack_check.read_text())
         self.assertEqual(
@@ -1019,6 +1041,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
                 "cargo_home_exists": False,
                 "tools_exists": False,
                 "home_exists": False,
+                "build_home_exists": False,
                 "artifact_exists": True,
             },
         )
@@ -1028,6 +1051,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out_parent.iterdir()), [".guest-root.live", "cw-runtime-x86_64"])
         for expected in ("(start): df -h", "(start): df -i", "(end): df -h", "(end): df -i"):
             self.assertIn(expected, result.stdout)
+        cw_script = (ROOT / "scripts/ci/release/build-runtime-cw.sh").read_text()
+        self.assertIn("rm -rf /tmp/rust-std-extract/*", cw_script)
 
     def test_compact_cache_seeding_handles_missing_git_and_skips_symlinks(self):
         base = fx.scratch("runtime-cache-edge.")
@@ -1138,6 +1163,193 @@ class ScratchDiskBoundTest(unittest.TestCase):
         orchestrator = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
         self.assertIn('rm -rf \\"\\$PREP/cargo-home/registry/src\\" \\"\\$PREP/cargo-home/git/checkouts\\"', orchestrator)
         self.assertIn('rm -rf "${work:?}/rust-cache"', orchestrator)
+
+    def _make_orchestrator_harness(self, base, *, fail_first_cw=False):
+        repo = base / "repo"
+        for rel in (
+            "scripts/ci/release/build-local-runtime.sh",
+            "scripts/ci/release/runtime-container.sh",
+            "scripts/ci/release/local-runtime-sources.json",
+            "scripts/dev/cpu-slice.sh",
+        ):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+
+        events = base / "events.jsonl"
+        (repo / "scripts/ci/release/local_runtime_parts.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'recipe':\n"
+            "    print('a' * 64)\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'fetch':\n"
+            "    d = Path(sys.argv[sys.argv.index('--dir') + 1])\n"
+            "    d.mkdir(parents=True, exist_ok=True)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        fetch_pinned = repo / "scripts/ci/release/fetch-pinned.sh"
+        fetch_pinned.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "target=\"$3\"\n"
+            "case \"$target\" in\n"
+            "  *.apk)\n"
+            "    tmp=\"$(mktemp -d)\"\n"
+            "    mkdir -p \"$tmp/bin\"\n"
+            "    printf 'busybox\\n' >\"$tmp/bin/busybox.static\"\n"
+            "    tar -czf \"$target\" -C \"$tmp\" bin/busybox.static\n"
+            "    rm -rf \"$tmp\" ;;\n"
+            "  *) printf 'fetched\\n' >\"$target\" ;;\n"
+            "esac\n"
+        )
+        fetch_pinned.chmod(0o755)
+        (repo / "scripts/ci/release/local_runtime_sources.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+        )
+        (repo / "scripts/dev/linux-local-runtime.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+        )
+        guest_stub = repo / "scripts/ci/release/build-runtime-guest-root.sh"
+        guest_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "target = sys.argv[sys.argv.index('--target') + 1]\n"
+            "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "out.write_bytes(b'initramfs\\n')\n"
+            f"with open({str(events)!r}, 'a') as fh:\n"
+            "    fh.write(json.dumps({'kind': 'guest-root', 'target': target, "
+            "'cargo_build_jobs': os.environ.get('CARGO_BUILD_JOBS', '')}) + '\\n')\n"
+        )
+        guest_stub.chmod(0o755)
+        active_file = base / "cw-active"
+        cw_stub = repo / "scripts/ci/release/build-runtime-cw.sh"
+        cw_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "target = sys.argv[sys.argv.index('--target') + 1]\n"
+            "jobs = sys.argv[sys.argv.index('--jobs') + 1]\n"
+            "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            f"active = Path({str(active_file)!r})\n"
+            "overlap = active.exists()\n"
+            "active.write_text(target)\n"
+            "time.sleep(0.25)\n"
+            "active.unlink(missing_ok=True)\n"
+            f"with open({str(events)!r}, 'a') as fh:\n"
+            "    fh.write(json.dumps({'kind': 'cw', 'target': target, 'jobs': jobs, 'overlap': overlap}) + '\\n')\n"
+            f"if {fail_first_cw!r}:\n"
+            "    sys.exit(1)\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'cw-runtime.lock.json').write_text('{}')\n"
+            "(out / 'runtime.pack').write_bytes(b'pack\\n')\n"
+        )
+        cw_stub.chmod(0o755)
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        docker = bin_dir / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "env_map = {}\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    if args[i] == '-e' and i + 1 < len(args):\n"
+            "        if '=' in args[i + 1]:\n"
+            "            k, v = args[i + 1].split('=', 1)\n"
+            "            env_map[k] = v\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        i += 1\n"
+            "prep = Path(env_map['PREP'])\n"
+            "(prep / 'cargo-home').mkdir(parents=True, exist_ok=True)\n"
+            "(prep / 'tools' / 'bin').mkdir(parents=True, exist_ok=True)\n"
+            "zb = prep / 'tools' / 'bin' / 'cargo-zigbuild'\n"
+            "zb.write_text('#!/bin/sh\\nexit 0\\n')\n"
+            "zb.chmod(0o755)\n"
+            f"with open({str(events)!r}, 'a') as fh:\n"
+            "    fh.write(json.dumps({'kind': 'prepare', 'fetch_targets': env_map.get('FETCH_TARGETS', '')}) + '\\n')\n"
+        )
+        docker.chmod(0o755)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        return repo, bin_dir, head, events
+
+    def test_orchestrator_serializes_cw_runtime_bounds_jobs_and_scopes_fetch(self):
+        base = fx.scratch("runtime-orchestrator-serial.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, bin_dir, head, events_path = self._make_orchestrator_harness(base)
+        out_parent = base / "out-parent"
+        out_parent.mkdir()
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(base),
+            "CI": "true",
+        }
+        result = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3", "--output", str(out_parent / "out")],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+        prep = [r for r in records if r["kind"] == "prepare"]
+        self.assertEqual(len(prep), 1)
+        self.assertEqual(
+            prep[0]["fetch_targets"],
+            "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl",
+        )
+        guests = {r["target"]: r for r in records if r["kind"] == "guest-root"}
+        self.assertEqual(set(guests), {"aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"})
+        for r in guests.values():
+            self.assertEqual(r["cargo_build_jobs"], "4")
+        cws = [r for r in records if r["kind"] == "cw"]
+        self.assertEqual({r["target"] for r in cws}, {"aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"})
+        for r in cws:
+            self.assertFalse(r["overlap"], f"cw_runtime builds overlapped: {cws}")
+            self.assertEqual(r["jobs"], "8")
+
+    def test_orchestrator_serialized_cw_runtime_fails_fast(self):
+        base = fx.scratch("runtime-orchestrator-failfast.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, bin_dir, head, events_path = self._make_orchestrator_harness(base, fail_first_cw=True)
+        out_parent = base / "out-parent"
+        out_parent.mkdir()
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(base),
+            "CI": "true",
+            "LOCAL_RUNTIME_JOBS": "3",
+        }
+        result = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3", "--output", str(out_parent / "out")],
+            capture_output=True, text=True, check=False, env=env, timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+        cws = [r for r in records if r["kind"] == "cw"]
+        self.assertEqual(len(cws), 1, f"second cw_runtime should fail fast after first fails: {cws}")
+        self.assertEqual(cws[0]["jobs"], "3")
 
 
 class SourcesTest(unittest.TestCase):
