@@ -7,13 +7,13 @@ What a program sees when it drives a hosted Sandbox through the native
 
 ## Where it stands
 
-Updated 2026-12-07. Built in TypeScript and Python (including `sandbox-run-code`; #7314). `sandbox-run-code` TypeScript SDK observed on Dev (`4dc3b452df`); Python SDK `run_code` and the remaining steps are not yet observed on Dev.
+Updated 2026-12-07. Built in TypeScript and Python (including `sandbox-run-code`; #7314). `sandbox-run-code` observed on Dev in both TypeScript (`4dc3b452df`) and Python (`838cb532fb`); the remaining steps are not yet observed on Dev.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `sandbox-lifecycle` | not yet observed | not yet observed |
 | `sandbox-commands` | not yet observed | not yet observed |
-| `sandbox-run-code` | partly observed (`4dc3b452df`, 2026-12-07; TypeScript Slice 1) | not yet observed |
+| `sandbox-run-code` | observed (TS `4dc3b452df`, Python `838cb532fb`, 2026-12-07) | not yet observed |
 | `sandbox-files` | not yet observed | not yet observed |
 | `sandbox-terminal` | not yet observed | not yet observed |
 | `sandbox-ports` | not yet observed | not yet observed |
@@ -103,8 +103,24 @@ Updated 2026-12-07. Built in TypeScript and Python (including `sandbox-run-code`
     global leakage, `restart()` clearing globals, `destroyCodeContext`),
     `timeout: 2` raising `TimeoutError` (HTTP 504), `AbortSignal` raising
     `AbortError`, and `closeCodeContexts()` stopping all 4 backing durable
-    sessions. **Remaining gap:** `libs/sdk-python` `run_code` is built and
-    unit-tested, not yet walked on Dev.
+    sessions.
+  - **Dev (`838cb532fb`, 2026-12-07, #7314 — Python SDK observed):** ran
+    `libs/sdk-python` (#7348) against a live `workspace` Sandbox on Dev
+    (Python 3.12.3, Node.js v22.23.4) and verified Python stateful persistence
+    across 7 cells (`import math, json, sys, os`, persistent variables and
+    functions, `stdout`/`stderr`, main expression result `42`, streaming
+    `on_stdout`/`on_stderr`/`on_result`, rich `display()` HTML output,
+    structured `ZeroDivisionError` + `on_error` + post-error state survival
+    `141`, and per-call `env`/`cwd` scoping and restoration), JavaScript
+    persistent `const`/`let` + `require("node:path")` + `stderr` + structured
+    `TypeError` recovery (`15` -> `16`), TypeScript typed persistent state
+    (`7` -> `14`), isolated contexts (`create_code_context`,
+    `list_code_contexts`, zero global leakage, `restart()` clearing globals,
+    `destroy_code_context`), `timeout=2` raising `TimeoutError` (HTTP 504) with
+    state preserved (`43`), cooperative `cancel` (`threading.Event`) raising
+    `CancelledError` (HTTP 499) with auto-recovery, and `close_code_contexts()`
+    stopping all 7 tracked durable sessions (verified via
+    `sandbox.commands.list()` and zero leftover sandboxes in `cw ls --cloud`).
 
 ## `sandbox-files`: read, write, write_many, list, stat, exists, remove, rename, make_dir
 
