@@ -394,8 +394,35 @@ verify_kind_build_cache_contract() {
   fi
 }
 
+verify_debian_snapshot_origin_contract() {
+  local dockerfile deb_block architecture
+  # The trusted CI BuildKit egress policy admits snapshot.debian.org only;
+  # security.debian.org and deb.debian.org time out during deploy-dev builds.
+  for dockerfile in "$ROOT"/deployments/docker/*.Dockerfile; do
+    if grep -qE '(security|deb)\.debian\.org' "$dockerfile"; then
+      fail "$(basename "$dockerfile") references a Debian origin blocked by the trusted CI builder (use immutable snapshot.debian.org URLs)"
+    fi
+  done
+  for dockerfile in \
+      "$DAEMON_DOCKERFILE" \
+      "$DERP_DOCKERFILE" \
+      "$ROOT/deployments/docker/egress.Dockerfile" \
+      "$ROOT/deployments/docker/kvm-device-plugin.Dockerfile" \
+      "$MESH_DOCKERFILE" \
+      "$SERVICES_DOCKERFILE"; do
+    for architecture in amd64 arm64; do
+      deb_block="$(sed -n "/^FROM scratch AS debian-security-debs-$architecture\$/,/^FROM /p" "$dockerfile")"
+      [[ "$(grep -cF 'ADD --checksum=sha256:' <<<"$deb_block")" -eq 6 ]] ||
+        fail "$(basename "$dockerfile") $architecture security-deb stage does not checksum-pin all 6 updates"
+      [[ "$(grep -cF 'https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/' <<<"$deb_block")" -eq 6 ]] ||
+        fail "$(basename "$dockerfile") $architecture security-deb stage does not use the reviewed immutable debian-security snapshot"
+    done
+  done
+}
+
 verify_services_dockerfile_contract
 verify_kind_build_cache_contract
+verify_debian_snapshot_origin_contract
 # The cases fall into four parts that share only the fixture built below, so
 # the release family runs them side by side. With no argument every part runs,
 # in order.

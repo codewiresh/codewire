@@ -29,33 +29,34 @@ ARG TARGETARCH
 
 # Checksum-pinned bookworm-security updates for the minimal Debian runtime
 # (zlib1g CVE-2026-85091, pam CVE-2025-6020/CVE-2024-22365, libzstd1 CVE-2026-124851).
+# Immutable snapshot.debian.org URLs use the Debian origin admitted by the trusted CI builder.
 FROM scratch AS debian-security-debs-amd64
 ADD --checksum=sha256:ad9f1ea0537a32c9eaecc619563a9db596a5dee33afce8393b1083f22d301e1d \
-    https://security.debian.org/debian-security/pool/updates/main/z/zlib/zlib1g_1.2.13.dfsg-1+deb12u1_amd64.deb /debs/zlib1g.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/z/zlib/zlib1g_1.2.13.dfsg-1%2Bdeb12u1_amd64.deb /debs/zlib1g.deb
 ADD --checksum=sha256:2cc3411d70739d7f09ee8f1dd145903320294e36bf6bda3cb56dd25eb9a8505f \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam0g_1.5.2-6+deb12u3_amd64.deb /debs/libpam0g.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam0g_1.5.2-6%2Bdeb12u3_amd64.deb /debs/libpam0g.deb
 ADD --checksum=sha256:085074025fc11242d320d0aea861f614e075cf80a273024666b950ffe0411f51 \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-modules-bin_1.5.2-6+deb12u3_amd64.deb /debs/libpam-modules-bin.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-modules-bin_1.5.2-6%2Bdeb12u3_amd64.deb /debs/libpam-modules-bin.deb
 ADD --checksum=sha256:70df6c0f65623896680c3b1199b980fdac9f2274bdfcb24685eca1100644db1d \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-modules_1.5.2-6+deb12u3_amd64.deb /debs/libpam-modules.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-modules_1.5.2-6%2Bdeb12u3_amd64.deb /debs/libpam-modules.deb
 ADD --checksum=sha256:7781327aaebee1fc215eeb280385385122a424b964169ca48763f26390aba509 \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-runtime_1.5.2-6+deb12u3_all.deb /debs/libpam-runtime.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-runtime_1.5.2-6%2Bdeb12u3_all.deb /debs/libpam-runtime.deb
 ADD --checksum=sha256:67dc1ee693e5c22b1a2be2bb70d8244b040836ce3f5dd79e006f7806bc3d9f1c \
-    https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5+deb12u1_amd64.deb /debs/libzstd1.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/libz/libzstd/libzstd1_1.5.4%2Bdfsg2-5%2Bdeb12u1_amd64.deb /debs/libzstd1.deb
 
 FROM scratch AS debian-security-debs-arm64
 ADD --checksum=sha256:61477d8059daf1765683a73099cc17941e1970acb520fd238646dedf99eb16f6 \
-    https://security.debian.org/debian-security/pool/updates/main/z/zlib/zlib1g_1.2.13.dfsg-1+deb12u1_arm64.deb /debs/zlib1g.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/z/zlib/zlib1g_1.2.13.dfsg-1%2Bdeb12u1_arm64.deb /debs/zlib1g.deb
 ADD --checksum=sha256:e473d380b9018bf483cc1f1414191f9b753e9c236e56fd18ddb2fe5b115f50e3 \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam0g_1.5.2-6+deb12u3_arm64.deb /debs/libpam0g.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam0g_1.5.2-6%2Bdeb12u3_arm64.deb /debs/libpam0g.deb
 ADD --checksum=sha256:85ef9de09c26c9f920b1375912251810184ec5414fc4018c93eb19c31b7cdc1f \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-modules-bin_1.5.2-6+deb12u3_arm64.deb /debs/libpam-modules-bin.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-modules-bin_1.5.2-6%2Bdeb12u3_arm64.deb /debs/libpam-modules-bin.deb
 ADD --checksum=sha256:12363acbcdd24d487cd9fca7ae641920ed53562e57623dfbdade8aea2c6ed41f \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-modules_1.5.2-6+deb12u3_arm64.deb /debs/libpam-modules.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-modules_1.5.2-6%2Bdeb12u3_arm64.deb /debs/libpam-modules.deb
 ADD --checksum=sha256:7781327aaebee1fc215eeb280385385122a424b964169ca48763f26390aba509 \
-    https://security.debian.org/debian-security/pool/updates/main/p/pam/libpam-runtime_1.5.2-6+deb12u3_all.deb /debs/libpam-runtime.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/p/pam/libpam-runtime_1.5.2-6%2Bdeb12u3_all.deb /debs/libpam-runtime.deb
 ADD --checksum=sha256:2032e10b4dd01ec97d157aa1f6474efd6320bb70c6a7cae003e1b8eba3b566f8 \
-    https://security.debian.org/debian-security/pool/updates/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5+deb12u1_arm64.deb /debs/libzstd1.deb
+    https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/libz/libzstd/libzstd1_1.5.4%2Bdfsg2-5%2Bdeb12u1_arm64.deb /debs/libzstd1.deb
 
 FROM debian-security-debs-${TARGETARCH} AS debian-security-debs
 
