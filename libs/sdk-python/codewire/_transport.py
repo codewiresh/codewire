@@ -16,6 +16,7 @@ from connectrpc.client import ConnectClientSync
 
 ClientT = TypeVar("ClientT", bound=ConnectClientSync)
 ResponseT = TypeVar("ResponseT")
+_UNSET = object()
 
 
 class _HttpxResponse:
@@ -120,13 +121,20 @@ class ConnectTransport:
             _HttpxClient(http_client) if http_client is not None else None
         )
 
-    def client(self, client_type: type[ClientT]) -> ClientT:
+    def client(
+        self,
+        client_type: type[ClientT],
+        *,
+        send_compression: Any = _UNSET,
+    ) -> ClientT:
         """Construct one generated synchronous client with the SDK deadline."""
-        return client_type(
-            self._address,
-            timeout_ms=self._timeout_ms,
-            http_client=self._http_client,
-        )
+        kwargs: dict[str, Any] = {
+            "timeout_ms": self._timeout_ms,
+            "http_client": self._http_client,
+        }
+        if send_compression is not _UNSET:
+            kwargs["send_compression"] = send_compression
+        return client_type(self._address, **kwargs)
 
     def unary(
         self,

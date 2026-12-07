@@ -1432,6 +1432,30 @@ class SDKTestCase(unittest.TestCase):
             ],
         )
 
+    def test_write_many_sends_identity_encoding_with_content_length(self):
+        ControlPlaneFixture.write_calls.clear()
+        transport = RecordingHTTPTransport()
+        with httpx.Client(base_url=self.base_url, transport=transport) as http_client:
+            with Codewire(
+                api_key="test-key",
+                org_id="org_test",
+                base_url=self.base_url,
+                http_client=http_client,
+            ) as client:
+                environment = client.environments.get("env_123")
+                environment.files.write_many({"/tmp/a.txt": b"hello"})
+
+        write_requests = [
+            req
+            for req in transport.requests
+            if req.url.path == "/codewire.v1.FileService/WriteFiles"
+        ]
+        self.assertEqual(len(write_requests), 1)
+        headers = write_requests[0].headers
+        self.assertEqual(headers.get("content-encoding", "identity").lower(), "identity")
+        self.assertNotIn("connect-content-encoding", headers)
+        self.assertGreater(int(headers["content-length"]), 0)
+
     def test_timeout_constructor(self):
         cw = Codewire(
             api_key="cw_test",

@@ -44,7 +44,14 @@ class Files:
     ):
         self._context = context
         self._environment_id = environment_id
-        self._client = context.transport.client(FileServiceClientSync)
+        # Send uncompressed requests on FileService so WriteFiles carries an
+        # exact Content-Length with identity encoding (the server's body-budget
+        # admission charges compressed WriteFiles calls at the 26.6 MiB max
+        # message size, refusing concurrency >= 3 per account) and large
+        # UploadFile/UploadFilePart streams skip client-side gzip overhead.
+        self._client = context.transport.client(
+            FileServiceClientSync, send_compression=None
+        )
         self._part_bytes = part_bytes
 
     def list(self, path: str = "/") -> list[dict]:

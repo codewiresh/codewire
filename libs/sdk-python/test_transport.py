@@ -132,6 +132,26 @@ class TransportTestCase(unittest.TestCase):
         self.assertEqual(client.timeout_ms, 12_500)
         self.assertIsNone(client.http_client)
 
+    def test_forwards_explicit_send_compression_override(self) -> None:
+        captured: dict[str, object] = {}
+
+        class CompressionAwareDouble(GeneratedClientDouble):
+            def __init__(
+                self,
+                address: str,
+                *,
+                timeout_ms: int | None = None,
+                http_client: object | None = None,
+                send_compression: object = "unset",
+            ) -> None:
+                super().__init__(
+                    address, timeout_ms=timeout_ms, http_client=http_client
+                )
+                captured["send_compression"] = send_compression
+
+        self.transport.client(CompressionAwareDouble, send_compression=None)
+        self.assertIsNone(captured["send_compression"])
+
     def test_unary_forwards_bearer_metadata_and_per_call_deadline(self) -> None:
         observed: dict[str, object] = {}
 
