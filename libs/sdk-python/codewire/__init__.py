@@ -7,11 +7,22 @@ __path__ = extend_path(__path__, __name__)
 from codewire.client import Codewire
 from codewire.environment import Environment
 from codewire.errors import (
+    CancelledError,
     CodewireError,
     CommandExitError,
     NotFoundError,
     PermissionDeniedError,
     TimeoutError,
+)
+from codewire.code_interpreter import (
+    CodeContext,
+    CodeExecution,
+    CodeLanguage,
+    ExecutionError,
+    ExecutionLogs,
+    ExecutionResult,
+    NormalizedCodeLanguage,
+    normalize_code_language,
 )
 from codewire.sandbox import (
     CommandHandle,
@@ -102,7 +113,16 @@ __all__ = [
     "NotFoundError",
     "PermissionDeniedError",
     "TimeoutError",
+    "CancelledError",
     "CommandExitError",
+    "CodeContext",
+    "CodeExecution",
+    "CodeLanguage",
+    "NormalizedCodeLanguage",
+    "ExecutionResult",
+    "ExecutionError",
+    "ExecutionLogs",
+    "normalize_code_language",
     "Sandbox",
     "Sandboxes",
     "SandboxCommands",

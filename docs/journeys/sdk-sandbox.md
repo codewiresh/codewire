@@ -7,7 +7,7 @@ What a program sees when it drives a hosted Sandbox through the native
 
 ## Where it stands
 
-Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 in TypeScript; #7314). `sandbox-run-code` Slice 1 (TypeScript) observed on Dev (`4dc3b452df`); Python SDK `run_code` and the remaining steps are not yet observed on Dev.
+Updated 2026-12-07. Built in TypeScript and Python (including `sandbox-run-code`; #7314). `sandbox-run-code` TypeScript SDK observed on Dev (`4dc3b452df`); Python SDK `run_code` and the remaining steps are not yet observed on Dev.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -68,22 +68,28 @@ Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 i
 
 ## `sandbox-run-code`: stateful code interpreter for Python and JavaScript/TypeScript
 
-- **Entry points:** `sandbox.runCode`, `sandbox.createCodeContext`,
-  `sandbox.listCodeContexts`, `sandbox.destroyCodeContext`,
-  `sandbox.closeCodeContexts` (#7314).
-- **Driving it:**
+- **Entry points:** `sandbox.run_code` / `runCode`,
+  `sandbox.create_code_context` / `createCodeContext`,
+  `sandbox.list_code_contexts` / `listCodeContexts`,
+  `sandbox.destroy_code_context` / `destroyCodeContext`,
+  `sandbox.close_code_contexts` / `closeCodeContexts` (#7314).
+- **Driving it:** in both TypeScript and Python:
   1. Run Python code setting a variable and importing a module (`x = 41`), then
      run a second cell reading `x`, writing to stdout/stderr, and evaluating an
      expression (`x + 1`).
-  2. Run JavaScript (`language: "javascript"`) and TypeScript
-     (`language: "typescript"`) cells with persistent `const`/`let` state.
-  3. Create two isolated contexts with `createCodeContext`, confirm state does
-     not leak between them, restart one context, and close both.
-  4. Trigger a cell timeout (`timeout`) and an `AbortSignal` cancellation.
+  2. Run JavaScript (`language="javascript"` / `language: "javascript"`) and
+     TypeScript (`language="typescript"` / `language: "typescript"`) cells with
+     persistent `const`/`let` state.
+  3. Create two isolated contexts with `create_code_context` /
+     `createCodeContext`, confirm state does not leak between them, restart one
+     context, and close both.
+  4. Trigger a cell timeout (`timeout`) and cooperative cancellation (`cancel`
+     `threading.Event` / `AbortSignal`).
 - **What must be seen:** state persists across calls within each context,
   stdout/stderr/results/errors arrive structured and via streaming callbacks,
-  isolated contexts do not share globals, timeouts raise `TimeoutError`, and
-  cleanup stops the backing durable sessions.
+  isolated contexts do not share globals, timeouts raise `TimeoutError`,
+  cancellation raises `CancelledError` / `AbortError`, and cleanup stops the
+  backing durable sessions.
 - **Observed:**
   - **Dev (`4dc3b452df`, 2026-12-07, #7314 — TypeScript Slice 1 observed):**
     ran `libs/sdk-ts` against a live `standard` Sandbox on Dev and verified
@@ -97,8 +103,8 @@ Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 i
     global leakage, `restart()` clearing globals, `destroyCodeContext`),
     `timeout: 2` raising `TimeoutError` (HTTP 504), `AbortSignal` raising
     `AbortError`, and `closeCodeContexts()` stopping all 4 backing durable
-    sessions. **Remaining gap:** `libs/sdk-python` `run_code` is not yet built
-    or walked.
+    sessions. **Remaining gap:** `libs/sdk-python` `run_code` is built and
+    unit-tested, not yet walked on Dev.
 
 ## `sandbox-files`: read, write, write_many, list, stat, exists, remove, rename, make_dir
 

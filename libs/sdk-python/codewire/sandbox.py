@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +18,14 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from codewire._context import ConnectContext
 from codewire._settings import report_once, resolve_settings
 from codewire._transport import ConnectTransport
+from codewire.code_interpreter import (
+    CodeContext,
+    CodeExecution,
+    CodeLanguage,
+    ExecutionError,
+    ExecutionResult,
+    _SandboxCodeInterpreter,
+)
 from codewire.environment import Environment
 from codewire.environments import Environments
 from codewire.errors import (
@@ -1006,6 +1015,7 @@ class Sandbox:
         self.files = SandboxFiles(environment, self.commands)
         self.ports = SandboxPorts(environment)
         self.terminal = SandboxTerminal(context, environment.id)
+        self._code_interpreter = _SandboxCodeInterpreter(self.commands, environment.id)
 
     @property
     def environment(self) -> Environment:
@@ -1153,10 +1163,73 @@ class Sandbox:
     def stop(self) -> None:
         """Stop a running Sandbox."""
         self._environment.stop()
+        self._code_interpreter.clear_local_state()
 
     def delete(self) -> None:
         """Delete this Sandbox."""
         self._environment.remove()
+        self._code_interpreter.clear_local_state()
+
+    def run_code(
+        self,
+        code: str,
+        *,
+        language: CodeLanguage | None = None,
+        context: CodeContext | None = None,
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+        cancel: threading.Event | None = None,
+        on_stdout: Callable[[str], Any] | None = None,
+        on_stderr: Callable[[str], Any] | None = None,
+        on_result: Callable[[ExecutionResult], Any] | None = None,
+        on_error: Callable[[ExecutionError], Any] | None = None,
+    ) -> CodeExecution:
+        """Execute Python, JavaScript, or TypeScript code inside a persistent stateful
+        interpreter session in this Sandbox. Reuses a default per-language context
+        unless an explicit ``context`` created by ``create_code_context`` is passed.
+        """
+        return self._code_interpreter.run_code(
+            code,
+            language=language,
+            context=context,
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+            cancel=cancel,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            on_result=on_result,
+            on_error=on_error,
+        )
+
+    def create_code_context(
+        self,
+        *,
+        language: CodeLanguage = "python",
+        cwd: str | None = None,
+        env: Mapping[str, str] | None = None,
+        request_timeout: float | None = None,
+    ) -> CodeContext:
+        """Create an isolated persistent interpreter context inside this Sandbox."""
+        return self._code_interpreter.create_context(
+            language=language,
+            cwd=cwd,
+            env=env,
+            request_timeout=request_timeout,
+        )
+
+    def list_code_contexts(self) -> list[CodeContext]:
+        """List active code interpreter contexts owned by this ``Sandbox`` handle."""
+        return self._code_interpreter.list_contexts()
+
+    def destroy_code_context(self, context: CodeContext | str) -> None:
+        """Stop and remove a single code interpreter context by handle or session ID."""
+        self._code_interpreter.destroy_context(context)
+
+    def close_code_contexts(self) -> None:
+        """Stop all active code interpreter contexts owned by this ``Sandbox`` handle."""
+        self._code_interpreter.close_all()
 
     def set_timeout(self, seconds: int) -> None:
         """Extend this Sandbox's TTL by ``seconds``."""

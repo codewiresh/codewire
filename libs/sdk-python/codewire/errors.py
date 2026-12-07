@@ -67,6 +67,19 @@ class TimeoutError(CodewireError):  # noqa: A001 - intentional SDK error name
         super().__init__(504, detail, request_id, violations, reason)
 
 
+class CancelledError(CodewireError):
+    """Raised when an operation is cooperatively cancelled by the caller."""
+
+    def __init__(
+        self,
+        detail: str = "operation was cancelled",
+        request_id: str = "",
+        violations: list[dict[str, str]] | None = None,
+        reason: str = "CANCELLED",
+    ):
+        super().__init__(499, detail, request_id, violations, reason)
+
+
 class CommandExitError(CodewireError):
     """Raised when a command exits non-zero and ``check=True`` is enabled."""
 

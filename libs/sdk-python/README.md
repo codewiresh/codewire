@@ -13,6 +13,25 @@ from codewire import Codewire
 client = Codewire()
 ```
 
+## Stateful code execution
+
+`Sandbox` supports persistent Python and JavaScript/TypeScript code interpreter contexts across calls:
+
+```python
+from codewire import Sandbox
+
+with Sandbox.create() as sandbox:
+    sandbox.run_code("x = 41")
+    result = sandbox.run_code("print('computing')\nx + 1")
+    print(result.stdout, result.text)  # "computing\n" "42"
+
+    with sandbox.create_code_context(language="typescript") as ts_ctx:
+        ts_exec = sandbox.run_code("const n: number = 21; n * 2", context=ts_ctx)
+        print(ts_exec.text)  # "42"
+
+    sandbox.close_code_contexts()
+```
+
 ## Settings
 
 Each setting comes from the client's arguments, then the process environment, then `.env.local` and `.env` in the working directory, then its default:
