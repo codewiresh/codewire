@@ -8,14 +8,14 @@ supervisor's tests until they reach local VMs too. The format is in
 
 ## Where it stands
 
-Updated 2026-12-07. Built; not yet walked.
+Updated 2026-12-07. `files-full-paths-mkdir-remove` and `files-concurrent-and-large` partly observed on Dev (`4dc3b452df`, #7313); remaining gaps noted under each step (`pod-runtime` pin past `51eab92721e8` for `/tmp` and symlink downloads on `standard`, Python SDK `send_compression=None` fix in #7344, and Rust SDK walk).
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `files-stat` | not yet observed | not yet observed |
 | `files-write-many` | not yet observed | not yet observed |
-| `files-full-paths-mkdir-remove` | not yet observed | not yet observed |
-| `files-concurrent-and-large` | not yet observed | not yet observed |
+| `files-full-paths-mkdir-remove` | partly observed (`4dc3b452df`, 2026-12-07) | not yet observed |
+| `files-concurrent-and-large` | partly observed (`4dc3b452df`, 2026-12-07) | not yet observed |
 
 ## Before the walk
 
@@ -92,6 +92,21 @@ Updated 2026-12-07. Built; not yet walked.
   - step 3 unlinks only the symlink first, removes the directory tree
     recursively next, and succeeds idempotently on the missing path when
     `force=true`.
+- **Observed:**
+  - **Dev (`4dc3b452df`, 2026-12-07, #7313 — partly observed):** in TypeScript,
+    Python, and Go SDKs on `standard` sandboxes, verified typed `Mkdir`
+    (`parents=true` nested & idempotent, `parents=false` missing parent returning
+    `404 FILE_NOT_FOUND`), `Remove` (symlink-only unlink leaving target intact,
+    recursive tree removal, idempotent `force=true`, `404 FILE_NOT_FOUND` on
+    `force=false`), `/home/codewire` read/write/mkdir/remove, symlink `stat`
+    describing the symlink itself, and `400 INVALID_PATH` refusals on
+    `/codewire/run/identity/k8s.jwt`, `/proc/1/environ`, and through escape
+    symlinks. **Remaining gap:** Dev `standard` sandboxes still boot the pinned
+    `pod-runtime` image from `51eab92721e8` (pre-#7322, missing
+    `CODEWIRE_FILE_ROOTS`), so `/tmp` paths still return `400 INVALID_PATH` and
+    valid symlink `DownloadFile` is not yet active on `standard` until
+    `deployments/k8s/orchestration/pod-runtime-image.digest` is pinned past
+    `f532c28235` and promoted to Dev; Rust SDK walk also pending.
 
 ## `files-concurrent-and-large`: queued concurrent writes and >100 MiB uploads
 
@@ -107,3 +122,14 @@ Updated 2026-12-07. Built; not yet walked.
     `resource_exhausted` errors; every file holds its expected content;
   - step 2: the 110 MiB file uploads transparently via 64 MiB `UploadFilePart`
     parts with no manual caller-side splitting and matches the local SHA-256.
+- **Observed:**
+  - **Dev (`4dc3b452df`, 2026-12-07, #7313 — partly observed):** in TypeScript
+    and Go SDKs (and in the Python SDK with #7344 disabling default request gzip
+    compression on `FileService`), all 8 concurrent `WriteFiles` calls succeeded
+    with zero `resource_exhausted` and verified contents, and a 110 MiB
+    (115,343,360 bytes) payload uploaded transparently via 64 MiB
+    `UploadFilePart` parts, matched remote `sha256sum`, and round-tripped back
+    through `DownloadFile` with identical SHA-256. **Remaining gap:** stock
+    Python SDK prior to #7344 hit HTTP 429 at concurrency 3 because
+    `connectrpc` sent `Content-Encoding: gzip` (fixed in #7344); Rust SDK walk
+    and `/tmp` paths on `standard` pending the post-#7322 `pod-runtime` pin.

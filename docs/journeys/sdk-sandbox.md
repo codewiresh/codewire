@@ -7,13 +7,13 @@ What a program sees when it drives a hosted Sandbox through the native
 
 ## Where it stands
 
-Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 in TypeScript; #7314); not yet walked on Dev.
+Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 in TypeScript; #7314). `sandbox-run-code` Slice 1 (TypeScript) observed on Dev (`4dc3b452df`); Python SDK `run_code` and the remaining steps are not yet observed on Dev.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `sandbox-lifecycle` | not yet observed | not yet observed |
 | `sandbox-commands` | not yet observed | not yet observed |
-| `sandbox-run-code` | not yet observed | not yet observed |
+| `sandbox-run-code` | partly observed (`4dc3b452df`, 2026-12-07; TypeScript Slice 1) | not yet observed |
 | `sandbox-files` | not yet observed | not yet observed |
 | `sandbox-terminal` | not yet observed | not yet observed |
 | `sandbox-ports` | not yet observed | not yet observed |
@@ -84,6 +84,21 @@ Updated 2026-12-07. Built in TypeScript and Python (`sandbox-run-code` Slice 1 i
   stdout/stderr/results/errors arrive structured and via streaming callbacks,
   isolated contexts do not share globals, timeouts raise `TimeoutError`, and
   cleanup stops the backing durable sessions.
+- **Observed:**
+  - **Dev (`4dc3b452df`, 2026-12-07, #7314 — TypeScript Slice 1 observed):**
+    ran `libs/sdk-ts` against a live `standard` Sandbox on Dev and verified
+    Python stateful persistence across 4 calls (`import math, json, sys`,
+    persistent variables/functions, `stdout`/`stderr`, main expression result
+    `42`, streaming `onStdout`/`onStderr`/`onResult`, structured
+    `ZeroDivisionError` + `onError` + post-error state survival `141`),
+    JavaScript persistent `const`/`let` + `require("node:path")` + `stderr` +
+    structured `TypeError` recovery, TypeScript typed persistent state (`7` ->
+    `14`), isolated contexts (`createCodeContext`, `listCodeContexts`, zero
+    global leakage, `restart()` clearing globals, `destroyCodeContext`),
+    `timeout: 2` raising `TimeoutError` (HTTP 504), `AbortSignal` raising
+    `AbortError`, and `closeCodeContexts()` stopping all 4 backing durable
+    sessions. **Remaining gap:** `libs/sdk-python` `run_code` is not yet built
+    or walked.
 
 ## `sandbox-files`: read, write, write_many, list, stat, exists, remove, rename, make_dir
 
