@@ -140,20 +140,7 @@ async fn reconcile_running_runtime_identity(
         anyhow::bail!("environment runtime backend is unavailable");
     }
     if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
-        let runtime = ctx
-            .runtime
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("environment runtime is unavailable"))?;
-        let probe = runtime
-            .probe(&Placement::new(&backend.namespace), &environment.id)
-            .await?;
-        anyhow::ensure!(
-            start_runtime_is_ready(&probe)
-                && backend.pod_uid.as_deref() == Some(probe.pod_uid.as_str())
-                && backend.pod_name == probe.pod_name,
-            "direct warm-Pod runtime is not current for running environment"
-        );
-        return Ok(());
+        return direct::check_direct_running_identity(ctx, environment, &backend).await;
     }
     let runtime = ctx
         .runtime
@@ -1480,7 +1467,16 @@ pub async fn handle_environment_reconcile(
             Ok(ReconcileOutcome::Destroyed)
         }
         Action::Noop => {
-            reconcile_in_desired_state(ctx, &env, authority, &svc, setup_identity).await
+            reconcile_in_desired_state(
+                ctx,
+                &env,
+                payload,
+                authority,
+                &svc,
+                setup_identity,
+                activity_ctx,
+            )
+            .await
         }
         Action::Create => {
             // D3 (Temporal-only): create chains setup inline rather than
@@ -1580,14 +1576,29 @@ pub async fn handle_environment_reconcile(
 async fn reconcile_in_desired_state(
     ctx: &WorkerContext,
     env: &super::env_data::EnvironmentRow,
+    payload: &JobPayload,
     authority: &ActivityAuthority,
     svc: &Service<PgLifecycleStore>,
     setup_identity: super::setup_lease::SetupActivityIdentity,
+    activity_ctx: ActivityContext,
 ) -> anyhow::Result<ReconcileOutcome> {
     if !requires_running_runtime_identity(&env.state, &env.desired_state) {
         return Ok(ReconcileOutcome::Continue);
     }
-    release_stale_claimed_owner(authority, setup_identity).await?;
+    release_stale_claimed_owner(authority, setup_identity.clone()).await?;
+    if direct::try_reconcile_direct_running(
+        ctx,
+        env,
+        payload,
+        authority,
+        svc,
+        setup_identity,
+        &activity_ctx,
+    )
+    .await?
+    {
+        return Ok(ReconcileOutcome::Continue);
+    }
     if let Err(error) = reconcile_running_runtime_identity(ctx, env, authority).await {
         if is_lifecycle_control_loss(&error) {
             return Err(error);

@@ -800,6 +800,9 @@ async fn run_environment_create(
     // #6790: on an inline warm create, the brand-new environment has no Claim
     // immediately after EnsureNamespace, so skip one guaranteed-404 probe.
     let mut skip_next_probe = false;
+    // One direct warm-Pod recreation per create attempt; prevents looping on a
+    // persistently unhealthy replacement Pod.
+    let mut direct_pod_recreated = false;
 
     loop {
         let mut active_inline_seed = inline_seed.take();
@@ -850,7 +853,10 @@ async fn run_environment_create(
                 && !b.namespace.is_empty()
             {
                 if let Some(runtime) = &ctx.runtime {
-                    match runtime.probe(&Placement::new(&b.namespace), env_id).await {
+                    match runtime
+                        .probe_known(&Placement::new(&b.namespace), env_id, &b.pod_name)
+                        .await
+                    {
                         Ok(p) => probe = p,
                         Err(e) => {
                             tracing::warn!(env = env_id, error = %e, "probe failed, assuming empty");
@@ -873,17 +879,29 @@ async fn run_environment_create(
             StartPath::from_launch_type(Some(probe.launch_type.as_str())),
         );
         let mut action = next_create_action(&env.state, backend.as_ref(), setup_complete, &probe);
-        if env.state == "creating"
-            && backend.as_ref().is_some_and(|b| {
-                crate::sandbox::direct_pool::is_direct_claim_name(&b.claim_name)
-                    && b.pod_uid.is_none()
-            })
-        {
-            // A direct warm-Pod create whose TX1 leased a slot (and possibly
-            // patched Pod identity labels) but has not yet committed TX2's
-            // workspace binding must resume through `try_direct_warm_create`,
-            // never jump to `MarkRunning` unbound.
-            action = CreateAction::CreateClaim;
+        match direct_warm::direct_create_recovery_action(&env, backend.as_ref(), &probe) {
+            direct_warm::DirectCreateRecovery::RecreatePod
+                if routes == Routes::Any && !direct_pod_recreated =>
+            {
+                if let Some(backend_row) = backend.as_ref() {
+                    direct_warm::recover_direct_warm_pod_in_create(
+                        ctx,
+                        &env,
+                        backend_row,
+                        &probe,
+                        authority,
+                        &svc,
+                    )
+                    .await?;
+                    direct_pod_recreated = true;
+                    continue;
+                }
+            }
+            direct_warm::DirectCreateRecovery::ResumeLease => {
+                action = CreateAction::CreateClaim;
+            }
+            direct_warm::DirectCreateRecovery::None
+            | direct_warm::DirectCreateRecovery::RecreatePod => {}
         }
         if action == CreateAction::ResumeWorkspace && workspace_resumed {
             // One resume per attempt. A Sandbox suspended again meanwhile must
@@ -2529,6 +2547,11 @@ pub(super) async fn reconcile_or_refresh_runtime_identity(
         }
         Err(error) if allow_recovery && error.is::<WorkspaceBootstrapMismatch>() => {}
         Err(error) => return Err(error),
+    }
+    if crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        direct_warm::refresh_direct_warm_pod_bootstrap(ctx, env, backend, authority, states)
+            .await?;
+        return Ok(true);
     }
     let mut intent =
         load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;

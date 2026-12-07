@@ -236,3 +236,64 @@ async fn invalid_terminating_or_ambiguous_direct_warm_pods_fail_closed() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn failed_and_succeeded_direct_warm_pods_report_terminal_phase_reasons() {
+    // A crashed workspace container leaves phase=Failed while Ready=False still
+    // carries ContainersNotReady; terminal phase must win so liveness classifies
+    // it as PodFailed.
+    let failed = direct_warm_pod(
+        "cw-dpool-2000m-8192mi-120gi-44f0fd83-aaaa1111",
+        "env-1",
+        "Failed",
+        false,
+        "ContainersNotReady",
+    );
+    let (driver, _) = driver_with_direct_pods(vec![failed]);
+    assert_eq!(
+        driver
+            .claim_readiness(&Placement::new("dev-sandboxes"), "env-1")
+            .await
+            .unwrap(),
+        ClaimReadiness::NotReady {
+            reason: "PodFailed".into()
+        }
+    );
+
+    let mut evicted = direct_warm_pod(
+        "cw-dpool-2000m-8192mi-120gi-44f0fd83-bbbb2222",
+        "env-1",
+        "Failed",
+        false,
+        "ContainersNotReady",
+    );
+    evicted["status"]["reason"] = json!("Evicted");
+    let (driver, _) = driver_with_direct_pods(vec![evicted]);
+    assert_eq!(
+        driver
+            .claim_readiness(&Placement::new("dev-sandboxes"), "env-1")
+            .await
+            .unwrap(),
+        ClaimReadiness::NotReady {
+            reason: "Evicted".into()
+        }
+    );
+
+    let succeeded = direct_warm_pod(
+        "cw-dpool-2000m-8192mi-120gi-44f0fd83-cccc3333",
+        "env-1",
+        "Succeeded",
+        false,
+        "PodCompleted",
+    );
+    let (driver, _) = driver_with_direct_pods(vec![succeeded]);
+    assert_eq!(
+        driver
+            .claim_readiness(&Placement::new("dev-sandboxes"), "env-1")
+            .await
+            .unwrap(),
+        ClaimReadiness::NotReady {
+            reason: "PodSucceeded".into()
+        }
+    );
+}

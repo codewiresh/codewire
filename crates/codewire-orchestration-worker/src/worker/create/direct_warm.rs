@@ -16,8 +16,10 @@ use tokio::sync::watch;
 use super::super::activity_authority::{
     ActivityAuthority, await_external_mutation, is_authority_lost,
 };
-use super::super::env_data::EnvironmentRow;
+use super::super::env_data::{BackendRow, EnvironmentRow};
+use super::super::env_log::emit_authoritative_environment_log_for_states;
 use super::super::environment_auth::WorkspaceCredentialScope;
+use super::super::lifecycle::{direct as direct_lifecycle, start_runtime_is_ready};
 use super::super::start_timing::{
     duration_ms, record_create_milestone, since_accepted, start_profile, with_since_accepted,
 };
@@ -28,12 +30,14 @@ use super::super::workspace_binding::{
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, DaemonRead,
-    ReconciledRuntime, SandboxWorkerCfg, elapsed_meta, front_door_hosts, observe_create_stage,
-    pool_route, readiness_wait, ready_timeout_for_environment, validate_template_metadata,
+    ReconciledRuntime, SandboxWorkerCfg, duration_meta, elapsed_meta, front_door_hosts,
+    observe_create_stage, pool_route, readiness_wait, ready_timeout_for_environment, record_error,
+    validate_template_metadata,
 };
+use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools;
-use crate::runtime::{BoundPodHint, Placement, RenderingIntent};
+use crate::runtime::{BoundPodHint, Placement, RenderingIntent, RuntimeProbe};
 use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
     direct_claim_name, direct_warm_pool_enabled, identity_label_json_patch,
@@ -706,6 +710,168 @@ pub(crate) fn direct_create_authority_lost(error: &anyhow::Error) -> bool {
     is_authority_lost(error)
 }
 
+/// Recovery decision for a direct warm-Pod environment inside `run_environment_create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirectCreateRecovery {
+    /// Continue with the ordinary create state machine.
+    None,
+    /// TX1 leased a direct warm-Pod slot whose Pod is still live before TX2
+    /// committed its workspace binding: resume through `try_direct_warm_create`.
+    ResumeLease,
+    /// A direct warm-Pod with a retained slot + PVC has a missing, terminal,
+    /// unready, or mismatched Pod: recreate it directly on the retained PVC
+    /// instead of calling `SandboxClaim` APIs or leasing a fresh warm slot.
+    RecreatePod,
+}
+
+pub(super) fn direct_create_recovery_action(
+    env: &EnvironmentRow,
+    backend: Option<&BackendRow>,
+    probe: &RuntimeProbe,
+) -> DirectCreateRecovery {
+    let Some(backend) = backend else {
+        return DirectCreateRecovery::None;
+    };
+    if !crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        return DirectCreateRecovery::None;
+    }
+    let has_retained_slot = backend
+        .pod_name
+        .trim()
+        .starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX)
+        && backend
+            .workspace_pvc_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && backend
+            .workspace_pvc_uid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+    let previously_bound = backend.pod_uid.is_some() || !env.never_ran;
+    if !previously_bound {
+        if has_retained_slot
+            && (!probe.pod_exists || matches!(probe.pod_phase.as_str(), "Failed" | "Succeeded"))
+        {
+            return DirectCreateRecovery::RecreatePod;
+        }
+        return if matches!(env.state.as_str(), "pending" | "creating") {
+            DirectCreateRecovery::ResumeLease
+        } else {
+            DirectCreateRecovery::None
+        };
+    }
+    if !has_retained_slot {
+        return DirectCreateRecovery::None;
+    }
+    if !start_runtime_is_ready(probe)
+        || backend.pod_uid.as_deref() != Some(probe.pod_uid.as_str())
+        || backend.pod_name != probe.pod_name
+    {
+        return DirectCreateRecovery::RecreatePod;
+    }
+    DirectCreateRecovery::None
+}
+
+/// Replace a missing, failed, or unready direct warm-Pod during `create`
+/// recovery (for example manual `cw start` from `state = 'error'` or
+/// `reconcile` before `setup_complete`) without touching `SandboxClaim` APIs.
+pub(super) async fn recover_direct_warm_pod_in_create(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    probe: &RuntimeProbe,
+    authority: &ActivityAuthority,
+    svc: &Service<PgLifecycleStore>,
+) -> anyhow::Result<()> {
+    let env_id = env.id.as_str();
+    if env.state == "pending"
+        && let Err(error) = svc.transition(env_id, "pending", "creating").await
+    {
+        authority.ensure().await?;
+        tracing::warn!(env = env_id, error = %error, "CAS pending->creating for direct warm recovery failed");
+    }
+    let replacing_terminal =
+        probe.pod_exists && matches!(probe.pod_phase.as_str(), "Failed" | "Succeeded");
+    let started = std::time::Instant::now();
+    if replacing_terminal {
+        emit_authoritative_environment_log_for_states(
+            authority,
+            CREATE_MUTATION_STATES,
+            "replace_terminal_pod",
+            "started",
+            "",
+            None,
+        )
+        .await?;
+    }
+    match direct_lifecycle::recreate_direct_pod_and_bind(
+        ctx,
+        env,
+        backend,
+        authority,
+        CREATE_MUTATION_STATES,
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(_) => {
+            if replacing_terminal {
+                emit_authoritative_environment_log_for_states(
+                    authority,
+                    CREATE_MUTATION_STATES,
+                    "replace_terminal_pod",
+                    "completed",
+                    "",
+                    duration_meta(started),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if is_authority_lost(&error) {
+                return Err(error);
+            }
+            if replacing_terminal {
+                emit_authoritative_environment_log_for_states(
+                    authority,
+                    CREATE_MUTATION_STATES,
+                    "replace_terminal_pod",
+                    "failed",
+                    &format!("{error:#}"),
+                    duration_meta(started),
+                )
+                .await?;
+            }
+            record_error(
+                svc,
+                authority,
+                env_id,
+                &format!("replace terminal workspace Pod: {error:#}"),
+            )
+            .await?;
+            Err(error)
+        }
+    }
+}
+
+/// Refresh a stale-bootstrap direct warm-Pod by recreating it on its retained
+/// slot + PVC under the current operation generation.
+pub(super) async fn refresh_direct_warm_pod_bootstrap(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    authority: &ActivityAuthority,
+    states: &[&str],
+) -> anyhow::Result<()> {
+    direct_lifecycle::recreate_direct_pod_and_bind(
+        ctx, env, backend, authority, states, None, false,
+    )
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,6 +920,125 @@ mod tests {
         assert_eq!(
             *runtime.ensure_access_calls.lock().unwrap(),
             vec!["ensure_pre_bind_access_for_create", "ensure_access"]
+        );
+    }
+
+    fn direct_env(state: &str, never_ran: bool) -> EnvironmentRow {
+        EnvironmentRow {
+            id: "env-direct".into(),
+            org_id: "org-1".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            state: state.into(),
+            desired_state: "started".into(),
+            external_cleanup_completed_at: None,
+            cpu_millicores: 2000,
+            memory_mb: 8192,
+            disk_gb: 120,
+            source_snapshot_id: None,
+            isolation_tier: "standard".into(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            systemd_environments_enabled: false,
+            never_ran,
+            ttl_seconds: None,
+            project_spec: codewire_project::ProjectSpec::default(),
+            operation_generation: 2,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(codewire_access::ManagedCredentialClients::default()),
+        }
+    }
+
+    fn direct_backend_row(pod_uid: Option<&str>) -> BackendRow {
+        BackendRow {
+            namespace: "dev-sandboxes".into(),
+            claim_name: direct_claim_name("env-direct"),
+            claim_uid: pod_uid.unwrap_or("pod-uid-1").into(),
+            pod_name: "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b".into(),
+            pod_ip: "10.92.0.10".into(),
+            pod_uid: pod_uid.map(str::to_owned),
+            workspace_pvc_name: Some(
+                "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b-workspace".into(),
+            ),
+            workspace_pvc_uid: Some("pvc-uid-1".into()),
+            setup_complete: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn direct_create_recovery_action_routes_deleted_and_failed_direct_pods_to_recreation() {
+        let env = direct_env("pending", false);
+        let backend = direct_backend_row(Some("pod-uid-1"));
+
+        // Deleted direct Pod on manual `cw start` (state=pending) -> RecreatePod.
+        assert_eq!(
+            direct_create_recovery_action(&env, Some(&backend), &RuntimeProbe::default()),
+            DirectCreateRecovery::RecreatePod
+        );
+
+        // Crashed workspace container (phase=Failed) on manual `cw start` -> RecreatePod
+        // instead of WaitForReady -> replace_terminal_workspace_pod (SandboxClaim lookup).
+        let failed_probe = RuntimeProbe {
+            claim_exists: true,
+            claim_ready: false,
+            claim_reason: "PodFailed".into(),
+            pod_exists: true,
+            pod_phase: "Failed".into(),
+            pod_name: backend.pod_name.clone(),
+            pod_uid: "pod-uid-1".into(),
+            pod_ip: backend.pod_ip.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_create_recovery_action(&env, Some(&backend), &failed_probe),
+            DirectCreateRecovery::RecreatePod
+        );
+
+        // Healthy matching direct Pod -> None (proceed straight to MarkRunning).
+        let healthy_probe = RuntimeProbe {
+            claim_exists: true,
+            claim_ready: true,
+            pod_exists: true,
+            pod_phase: "Running".into(),
+            pod_name: backend.pod_name.clone(),
+            pod_uid: "pod-uid-1".into(),
+            pod_ip: backend.pod_ip.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            direct_create_recovery_action(&env, Some(&backend), &healthy_probe),
+            DirectCreateRecovery::None
+        );
+
+        // SandboxClaim-backed environments are never routed to direct recovery.
+        let mut claim_backend = backend.clone();
+        claim_backend.claim_name = "sandbox-env-direct".into();
+        assert_eq!(
+            direct_create_recovery_action(&env, Some(&claim_backend), &failed_probe),
+            DirectCreateRecovery::None
+        );
+
+        // Unbound initial create interrupted between TX1 and TX2:
+        // live Pod -> ResumeLease; deleted/failed Pod -> RecreatePod.
+        let creating_env = direct_env("creating", true);
+        let unbound_backend = direct_backend_row(None);
+        assert_eq!(
+            direct_create_recovery_action(&creating_env, Some(&unbound_backend), &healthy_probe),
+            DirectCreateRecovery::ResumeLease
+        );
+        assert_eq!(
+            direct_create_recovery_action(&creating_env, Some(&unbound_backend), &failed_probe),
+            DirectCreateRecovery::RecreatePod
+        );
+        assert_eq!(
+            direct_create_recovery_action(
+                &creating_env,
+                Some(&unbound_backend),
+                &RuntimeProbe::default()
+            ),
+            DirectCreateRecovery::RecreatePod
         );
     }
 }

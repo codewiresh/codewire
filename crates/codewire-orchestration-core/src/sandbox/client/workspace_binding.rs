@@ -1226,6 +1226,20 @@ fn direct_warm_pod_ready_status(pod: &Pod) -> (bool, String) {
         return (true, String::new());
     }
     let status = pod.status.as_ref();
+    // Terminal Pod phases take precedence over generic Ready=False condition
+    // reasons (such as `ContainersNotReady`) so liveness and claim readiness
+    // classify failed/succeeded direct warm-Pods identically to SandboxClaims.
+    if let Some(phase) = status
+        .and_then(|s| s.phase.as_deref())
+        .filter(|p| matches!(*p, "Failed" | "Succeeded"))
+    {
+        let reason = status
+            .and_then(|s| s.reason.as_deref())
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Pod{phase}"));
+        return (false, reason);
+    }
     let condition_reason = status
         .and_then(|s| s.conditions.as_deref())
         .unwrap_or_default()

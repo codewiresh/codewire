@@ -40,7 +40,7 @@ const SANDBOX_TRANSITIONAL_LIVENESS_GRACE: Duration = Duration::from_secs(60);
 /// A sandbox that stops this soon after reaching `running` waits for the
 /// stuck-state sweep instead of restarting at once, so one that can't stay up
 /// doesn't restart in a tight loop (#3851).
-const CRASH_RECOVERY_MIN_RUNNING: Duration = Duration::from_secs(60);
+pub(super) const CRASH_RECOVERY_MIN_RUNNING: Duration = Duration::from_secs(60);
 const RECOVERY_ACTIVITY_WINDOW_SECS: i32 = 300; // environmentRecoveryActivityWindow
 const PENDING_CREATE_RECOVERY_SECS: i32 = 60;
 const DESTROY_WITHOUT_BACKEND_RECOVERY_SECS: i32 = 60;
@@ -934,6 +934,7 @@ pub(super) struct LivenessRow {
     pub(super) operation_generation: i64,
     pub(super) state_changed_at: chrono::DateTime<chrono::Utc>,
     pub(super) namespace: String,
+    pub(super) claim_name: String,
     pub(super) pod_name: String,
     pub(super) pod_ip: String,
     /// The bound workspace Pod UID (Program #2238 design §10).
@@ -943,6 +944,12 @@ pub(super) struct LivenessRow {
     /// A runtime mutation, such as a daemon repair, holds the environment: it
     /// owns any replacement of its runtime (#3944, #4311).
     pub(super) runtime_mutation_active: bool,
+}
+
+impl LivenessRow {
+    fn is_direct_warm(&self) -> bool {
+        crate::sandbox::direct_pool::is_direct_claim_name(&self.claim_name)
+    }
 }
 
 async fn sandbox_liveness_loop(ctx: Arc<WorkerContext>, leadership: Arc<Leadership>) {
@@ -982,6 +989,7 @@ pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<Liv
         r#"SELECT e.id, e.state, e.desired_state, e.state_changed_at,
                   e.environment_operation_generation,
                   COALESCE(b.namespace, '') AS namespace,
+                  COALESCE(b.sandbox_claim_name, '') AS claim_name,
                   COALESCE(b.pod_name, '') AS pod_name,
                   COALESCE(b.pod_ip, '') AS pod_ip,
                   b.pod_uid AS bound_pod_uid,
@@ -1020,6 +1028,7 @@ pub(super) async fn sandbox_liveness_rows(pool: &PgPool) -> sqlx::Result<Vec<Liv
                 .unwrap_or_default(),
             state_changed_at: state_changed_at.and_utc(),
             namespace: row.try_get("namespace").unwrap_or_default(),
+            claim_name: row.try_get("claim_name").unwrap_or_default(),
             pod_name: row.try_get("pod_name").unwrap_or_default(),
             pod_ip: row.try_get("pod_ip").unwrap_or_default(),
             bound_pod_uid: row.try_get("bound_pod_uid").unwrap_or(None),
@@ -1088,7 +1097,7 @@ pub(super) async fn observe_sandbox_liveness(
     }
 
     let probe = match runtime
-        .probe(&Placement::new(&row.namespace), &row.id)
+        .probe_known(&Placement::new(&row.namespace), &row.id, &row.pod_name)
         .await
     {
         Ok(p) => p,
@@ -1192,7 +1201,7 @@ fn running_pod_replaced(row: &LivenessRow, probe: &RuntimeProbe) -> bool {
 fn running_runtime_recovery_required(row: &LivenessRow, probe: &RuntimeProbe) -> bool {
     if row.state != "running"
         || row.desired_state != "started"
-        || !probe.claim_exists
+        || (!probe.claim_exists && !row.is_direct_warm())
         || (is_terminal_claim_reason(&probe.claim_reason)
             && !claim_failure_is_of_an_earlier_pod(probe))
         || matches!(probe.pod_phase.as_str(), "Failed" | "Succeeded")
@@ -1272,7 +1281,11 @@ fn sandbox_liveness_reason(
     match row.state.as_str() {
         "running" => {
             if !probe.claim_exists {
-                Some("sandbox claim missing".to_string())
+                if row.is_direct_warm() {
+                    Some("sandbox pod missing".to_string())
+                } else {
+                    Some("sandbox claim missing".to_string())
+                }
             } else if !probe.claim_ready && !is_transient_claim_reason(&probe.claim_reason) {
                 if probe.claim_reason.is_empty() {
                     Some("sandbox claim not ready".to_string())
@@ -1299,7 +1312,11 @@ fn sandbox_liveness_reason(
                 return None;
             }
             if !probe.claim_exists {
-                Some(format!("sandbox claim missing during {state}"))
+                if row.is_direct_warm() {
+                    Some(format!("sandbox pod missing during {state}"))
+                } else {
+                    Some(format!("sandbox claim missing during {state}"))
+                }
             } else if probe.pod_phase == "Failed" || probe.pod_phase == "Succeeded" {
                 Some(format!(
                     "sandbox pod entered {} during {state}",
@@ -1514,6 +1531,7 @@ mod tests {
             operation_generation: 1,
             state_changed_at: chrono::Utc::now() - chrono::Duration::seconds(age_secs),
             namespace: "ns".into(),
+            claim_name: String::new(),
             pod_name: "p".into(),
             pod_ip: "10.0.0.1".into(),
             bound_pod_uid: None,
@@ -1834,6 +1852,48 @@ mod tests {
                 &probe(false, false, "", false, "", "")
             ),
             None
+        );
+    }
+
+    #[test]
+    fn direct_warm_liveness_recovers_deleted_pod_instead_of_sandbox_claim_missing() {
+        let now = chrono::Utc::now();
+        let mut direct_running = row("running", 300);
+        direct_running.claim_name = crate::sandbox::direct_pool::direct_claim_name("env-1");
+        direct_running.pod_name = "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b".into();
+        direct_running.bound_pod_uid = Some("pod-uid-1".into());
+
+        // Direct warm-Pod deleted: probe has no claim and no pod.
+        let deleted = RuntimeProbe::default();
+        assert!(running_runtime_recovery_required(&direct_running, &deleted));
+        assert!(running_pod_replaced(&direct_running, &deleted));
+        assert_eq!(
+            sandbox_liveness_reason(now, &direct_running, &deleted),
+            Some("sandbox pod missing".into())
+        );
+
+        // Ordinary SandboxClaim-backed row still treats missing claim as error.
+        let claim_running = row("running", 300);
+        assert!(!running_runtime_recovery_required(&claim_running, &deleted));
+        assert_eq!(
+            sandbox_liveness_reason(now, &claim_running, &deleted),
+            Some("sandbox claim missing".into())
+        );
+
+        // Direct warm-Pod container crash (phase=Failed) routes to pod_failed,
+        // not running_runtime_recovery_required.
+        let mut failed = probe(true, false, "PodFailed", true, "Failed", "10.0.0.1");
+        failed.pod_name = direct_running.pod_name.clone();
+        failed.pod_uid = "pod-uid-1".into();
+        assert!(!running_runtime_recovery_required(&direct_running, &failed));
+        assert!(sandbox_pod_failed_on_its_node(&direct_running, &failed));
+
+        // Starting past grace without a Pod reports missing pod, not missing claim.
+        let mut direct_starting = direct_running;
+        direct_starting.state = "starting".into();
+        assert_eq!(
+            sandbox_liveness_reason(now, &direct_starting, &deleted),
+            Some("sandbox pod missing during starting".into())
         );
     }
 

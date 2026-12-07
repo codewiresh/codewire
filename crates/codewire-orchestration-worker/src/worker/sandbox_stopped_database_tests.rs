@@ -231,6 +231,7 @@ fn liveness_row(generation: i64, running_for: chrono::Duration) -> LivenessRow {
         operation_generation: generation,
         state_changed_at: chrono::Utc::now() - running_for,
         namespace: "stopped-sandboxes".into(),
+        claim_name: String::new(),
         pod_name: "sandbox-stopped".into(),
         pod_ip: "10.0.0.1".into(),
         bound_pod_uid: Some("pod-uid".into()),
@@ -1302,6 +1303,479 @@ async fn db_restart_notice_enqueue_failure_does_not_fail_mark_started() -> Resul
         let (_, code, _) = row(pool).await?;
         ensure!(code.as_deref() == Some(SANDBOX_RESTARTED_ERROR_CODE));
         ensure!(queued_restart_notices(pool).await?.is_empty());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+const DIRECT_SLOT: &str = "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b";
+const DIRECT_PVC: &str = "cw-dpool-2000m-8192mi-120gi-44f0fd83-1dcea65b-workspace";
+const DIRECT_POD_UID: &str = "22222222-3333-4444-8555-666666666666";
+const DIRECT_PVC_UID: &str = "11111111-2222-4333-8444-555555555555";
+
+async fn seed_direct_backend(pool: &PgPool, setup_complete: bool) -> Result<()> {
+    let claim_name = crate::sandbox::direct_pool::direct_claim_name(ENVIRONMENT);
+    sqlx::query(
+        "INSERT INTO sandbox_workspace_bindings \
+         (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid, \
+          workspace_pvc_uid, operation_generation, managed_credential_clients, credential_scope) \
+         VALUES ($1, $2, 'dev-sandboxes', $3, $1, $1, $4, 1, '', 'pod')",
+    )
+    .bind(DIRECT_POD_UID)
+    .bind(ENVIRONMENT)
+    .bind(DIRECT_SLOT)
+    .bind(DIRECT_PVC_UID)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO sandbox_environment_backend \
+         (environment_id, namespace, sandbox_claim_name, sandbox_claim_uid, \
+          pod_name, pod_ip, pod_uid, bound_at, workspace_pvc_name, workspace_pvc_uid, setup_complete) \
+         VALUES ($1, 'dev-sandboxes', $2, $3, $4, '10.92.0.10', $3, NOW(), $5, $6, $7)",
+    )
+    .bind(ENVIRONMENT)
+    .bind(claim_name)
+    .bind(DIRECT_POD_UID)
+    .bind(DIRECT_SLOT)
+    .bind(DIRECT_PVC)
+    .bind(DIRECT_PVC_UID)
+    .bind(setup_complete)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// #7275: deleting a running direct warm-Pod (no SandboxClaim) must transition
+/// to `starting` (`sandbox_replacing`) and trigger immediate auto-recovery with
+/// #5997 `runtime_replaced` accounting — never `state=error ("sandbox claim missing")`.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_direct_warm_pod_deleted_triggers_auto_recovery_and_runtime_replaced_accounting()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        seed_direct_backend(pool, true).await?;
+        let op_gen = generation(pool).await?;
+        sqlx::query(
+            "UPDATE environments SET state_changed_at = NOW() - INTERVAL '10 minutes' WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+
+        let rows = sandbox_liveness_rows(pool).await?;
+        ensure!(rows.len() == 1, "expected 1 liveness row, got {}", rows.len());
+        ensure!(
+            rows[0].claim_name == crate::sandbox::direct_pool::direct_claim_name(ENVIRONMENT),
+            "liveness row must carry direct-* claim_name: {}",
+            rows[0].claim_name
+        );
+
+        // Pod deleted -> probe has no claim and no pod.
+        let deleted_runtime = FakeRuntimeDriver::default();
+        let asked =
+            observe_sandbox_liveness(pool, &deleted_runtime, chrono::Utc::now(), &rows[0]).await;
+        ensure!(
+            asked == Some("workspace runtime is being replaced"),
+            "deleted direct Pod must trigger immediate recovery reconcile, got {asked:?}"
+        );
+        replacing(pool).await?;
+
+        // Recovery start completes -> records runtime_replaced + owner notice.
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::capture_required(
+                pool,
+                ENVIRONMENT,
+                "started",
+                op_gen,
+            )
+            .await?;
+        let svc = Service::for_activity(pool.clone(), authority);
+        svc.complete_start(ENVIRONMENT).await?;
+        svc.mark_started(ENVIRONMENT).await?;
+
+        ensure!(
+            restart(pool).await? == (true, Some("runtime_replaced".into())),
+            "direct Pod deletion recovery must record runtime_replaced"
+        );
+        let notices = queued_restart_notices(pool).await?;
+        ensure!(
+            notices.len() == 1 && notices[0].cause == "runtime_replaced",
+            "{notices:?}"
+        );
+
+        // Planned stop + start clears the restart record and queues no notice.
+        set_state(pool, "stopped").await?;
+        svc.mark_stopped(ENVIRONMENT).await?;
+        let quota = StartQuota {
+            quota: OrgQuota {
+                max_concurrent_environments: -1,
+                max_concurrent_sandbox: -1,
+                max_cpu_millicores: -1,
+                max_memory_mb: -1,
+            },
+            env_type: "sandbox",
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            credit_enforcement: Default::default(),
+        };
+        Service::for_pool(pool.clone())
+            .admit_start(ENVIRONMENT, ORGANIZATION, "standard", quota)
+            .await?;
+        set_state(pool, "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+        ensure!(
+            restart(pool).await? == (false, None),
+            "planned stop+start must clear restart record"
+        );
+        ensure!(
+            queued_restart_notices(pool).await?.len() == 1,
+            "planned stop+start must not queue another notice"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// #7275: crashing the workspace container on a direct warm-Pod (`pod.phase=Failed`)
+/// must classify as `pod_failed` (both in liveness and in running-reconcile) and
+/// preserve #5997 accounting across both automatic and manual (`reset_for_retry`)
+/// replacement.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_direct_warm_pod_failed_reconciles_and_preserves_pod_failed_accounting() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        seed_direct_backend(pool, true).await?;
+        let op_gen = generation(pool).await?;
+        sqlx::query(
+            "UPDATE environments SET state_changed_at = NOW() - INTERVAL '10 minutes' WHERE id = $1",
+        )
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+
+        let env = crate::worker::env_data::load_environment(pool, ENVIRONMENT).await?;
+        let backend = crate::worker::env_data::load_backend_row(pool, ENVIRONMENT).await?;
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::capture_required(
+                pool,
+                ENVIRONMENT,
+                "started",
+                op_gen,
+            )
+            .await?;
+        let svc = Service::for_activity(pool.clone(), authority.clone());
+
+        let failed_runtime = FakeRuntimeDriver {
+            probe: RuntimeProbe {
+                claim_exists: true,
+                claim_ready: false,
+                claim_reason: "PodFailed".into(),
+                pod_exists: true,
+                pod_name: DIRECT_SLOT.into(),
+                pod_uid: DIRECT_POD_UID.into(),
+                pod_ip: "10.92.0.10".into(),
+                pod_phase: "Failed".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let outcome = crate::worker::lifecycle::direct::reconcile_direct_running_runtime(
+            pool,
+            &failed_runtime,
+            &env,
+            &backend,
+            &authority,
+            &svc,
+            None,
+        )
+        .await?;
+        ensure!(
+            outcome == crate::worker::lifecycle::direct::DirectRunningOutcome::StartNow,
+            "crashed direct Pod after min running time must trigger immediate start: {outcome:?}"
+        );
+        let (state, code, reason) = row(pool).await?;
+        ensure!(state == "error", "{state}");
+        ensure!(code.as_deref() == Some(SANDBOX_STOPPED_ERROR_CODE), "{code:?}");
+        ensure!(reason.as_deref() == Some(SANDBOX_STOPPED_MESSAGE), "{reason:?}");
+
+        // Manual `cw start` from `state=error` runs `reset_for_retry` (error -> pending)
+        // followed by create recovery -> `creating` -> `running` -> `mark_started`,
+        // which must still record `pod_failed`.
+        Service::for_pool(pool.clone())
+            .reset_for_retry(ENVIRONMENT)
+            .await?;
+        svc.transition(ENVIRONMENT, "pending", "creating").await?;
+        svc.transition(ENVIRONMENT, "creating", "running").await?;
+        svc.mark_started(ENVIRONMENT).await?;
+
+        ensure!(
+            restart(pool).await? == (true, Some("pod_failed".into())),
+            "manual retry recovery after direct Pod crash must record pod_failed"
+        );
+        let notices = queued_restart_notices(pool).await?;
+        ensure!(
+            notices.len() == 1 && notices[0].cause == "pod_failed",
+            "{notices:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// #7275: running-reconcile on a direct warm-Pod whose Pod was deleted marks
+/// `sandbox_replacing` (`runtime_replaced`) and requests immediate start, while
+/// respecting an active runtime mutation lease and crash-loop protection.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_direct_warm_reconcile_running_handles_deleted_pod_lease_and_crash_loop_guard()
+-> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "running").await?;
+        let pool = &db.pool;
+        seed_direct_backend(pool, true).await?;
+        let op_gen = generation(pool).await?;
+
+        let env = crate::worker::env_data::load_environment(pool, ENVIRONMENT).await?;
+        let backend = crate::worker::env_data::load_backend_row(pool, ENVIRONMENT).await?;
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::capture_required(
+                pool,
+                ENVIRONMENT,
+                "started",
+                op_gen,
+            )
+            .await?;
+        let svc = Service::for_activity(pool.clone(), authority.clone());
+
+        // Active runtime mutation lease prevents reconcile from marking replacing.
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO organization_mutation_leases \
+             (id, organization_id, mutation_class, deadline_at, environment_id) \
+             VALUES ($1, $2, 'environment_runtime_dispatch', NOW() + INTERVAL '5 minutes', $3)",
+        )
+        .bind(&lease_id)
+        .bind(ORGANIZATION)
+        .bind(ENVIRONMENT)
+        .execute(pool)
+        .await?;
+        let deleted_runtime = FakeRuntimeDriver::default();
+        let outcome = crate::worker::lifecycle::direct::reconcile_direct_running_runtime(
+            pool,
+            &deleted_runtime,
+            &env,
+            &backend,
+            &authority,
+            &svc,
+            None,
+        )
+        .await?;
+        ensure!(
+            outcome == crate::worker::lifecycle::direct::DirectRunningOutcome::Continue,
+            "active runtime mutation lease must block replacing: {outcome:?}"
+        );
+        ensure!(row(pool).await?.0 == "running");
+
+        // Once the lease ends, deleted Pod marks replacing + StartNow.
+        sqlx::query(
+            "UPDATE organization_mutation_leases SET state = 'released', released_at = NOW() WHERE id = $1",
+        )
+        .bind(&lease_id)
+        .execute(pool)
+        .await?;
+        let outcome = crate::worker::lifecycle::direct::reconcile_direct_running_runtime(
+            pool,
+            &deleted_runtime,
+            &env,
+            &backend,
+            &authority,
+            &svc,
+            None,
+        )
+        .await?;
+        ensure!(
+            outcome == crate::worker::lifecycle::direct::DirectRunningOutcome::StartNow,
+            "deleted direct Pod without active lease must trigger StartNow: {outcome:?}"
+        );
+        replacing(pool).await?;
+
+        // Crash <60s after reaching running marks pod_failed without tight-loop StartNow.
+        set_state(pool, "running").await?;
+        sqlx::query("UPDATE environments SET state_changed_at = NOW(), error_code = NULL, error_reason = NULL, restart_pending_cause = NULL WHERE id = $1")
+            .bind(ENVIRONMENT)
+            .execute(pool)
+            .await?;
+        let failed_runtime = FakeRuntimeDriver {
+            probe: RuntimeProbe {
+                claim_exists: true,
+                claim_ready: false,
+                claim_reason: "PodFailed".into(),
+                pod_exists: true,
+                pod_name: DIRECT_SLOT.into(),
+                pod_uid: DIRECT_POD_UID.into(),
+                pod_ip: "10.92.0.10".into(),
+                pod_phase: "Failed".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let outcome = crate::worker::lifecycle::direct::reconcile_direct_running_runtime(
+            pool,
+            &failed_runtime,
+            &env,
+            &backend,
+            &authority,
+            &svc,
+            None,
+        )
+        .await?;
+        ensure!(
+            outcome == crate::worker::lifecycle::direct::DirectRunningOutcome::Continue,
+            "crash inside CRASH_RECOVERY_MIN_RUNNING must defer to sweep/manual start: {outcome:?}"
+        );
+        let (state, code, _) = row(pool).await?;
+        ensure!(state == "error" && code.as_deref() == Some(SANDBOX_STOPPED_ERROR_CODE));
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// #7275: `delete_direct_pod_and_wait_absent` deletes a terminal direct warm-Pod
+/// matched by `LABEL_ENV_ID` (even if its UID differs from the recorded backend
+/// UID), waits until Kubernetes reports 404, and issues zero `SandboxClaim` calls.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_delete_direct_pod_waits_for_label_matched_pod_without_sandbox_claim_lookup()
+-> Result<()> {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+    use serde_json::json;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, "starting").await?;
+        let pool = &db.pool;
+        seed_direct_backend(pool, true).await?;
+        let op_gen = generation(pool).await?;
+        let authority =
+            crate::worker::activity_authority::ActivityAuthority::capture_required(
+                pool,
+                ENVIRONMENT,
+                "started",
+                op_gen,
+            )
+            .await?;
+
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let requests_srv = Arc::clone(&requests);
+        let gets_after_delete = Arc::new(AtomicUsize::new(0));
+        let gets_srv = Arc::clone(&gets_after_delete);
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let deleted_srv = Arc::clone(&deleted);
+
+        let failed_pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": DIRECT_SLOT,
+                "namespace": "dev-sandboxes",
+                "uid": "newer-failed-pod-uid",
+                "labels": {
+                    (crate::sandbox::DIRECT_WARM_POOL_LABEL): "cw-pool-2000m-8192mi-120gi-44f0fd83",
+                    (crate::sandbox::LABEL_ENV_ID): ENVIRONMENT,
+                    (crate::sandbox::LABEL_TYPE): "workspace"
+                }
+            },
+            "status": {
+                "phase": "Failed"
+            }
+        });
+
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let requests = Arc::clone(&requests_srv);
+            let gets = Arc::clone(&gets_srv);
+            let deleted = Arc::clone(&deleted_srv);
+            let pod_json = failed_pod.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                requests.lock().unwrap().push(format!("{method} {path}"));
+                let (status, body) = if method == Method::DELETE && path.ends_with(DIRECT_SLOT) {
+                    deleted.store(true, Ordering::SeqCst);
+                    (StatusCode::OK, pod_json)
+                } else if method == Method::GET && path.ends_with(DIRECT_SLOT) {
+                    if deleted.load(Ordering::SeqCst) {
+                        // Return the terminating Pod once after DELETE, then 404 on the next poll
+                        // to prove we wait for the label-matched Pod even though its UID != expected_uid.
+                        if gets.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (StatusCode::OK, pod_json)
+                        } else {
+                            (
+                                StatusCode::NOT_FOUND,
+                                json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404}),
+                            )
+                        }
+                    } else {
+                        (StatusCode::OK, pod_json)
+                    }
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404}),
+                    )
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
+            }
+        });
+        let kube = kube::Client::new(service, "default");
+
+        crate::worker::lifecycle::direct::delete_direct_pod_and_wait_absent(
+            &kube,
+            "dev-sandboxes",
+            DIRECT_SLOT,
+            Some("older-recorded-pod-uid"),
+            ENVIRONMENT,
+            &authority,
+            &["starting"],
+            std::time::Duration::from_secs(10),
+        )
+        .await?;
+
+        let seen = requests.lock().unwrap().clone();
+        ensure!(
+            seen.iter().all(|req| !req.contains("sandboxclaims")),
+            "direct Pod deletion must never look up SandboxClaim: {seen:?}"
+        );
+        ensure!(
+            seen.iter().any(|req| req.starts_with("DELETE ")),
+            "expected DELETE for failed direct Pod: {seen:?}"
+        );
+        ensure!(
+            gets_after_delete.load(Ordering::SeqCst) >= 2,
+            "expected poll loop to wait for label-matched Pod to reach 404: {seen:?}"
+        );
         Ok(())
     }
     .await;

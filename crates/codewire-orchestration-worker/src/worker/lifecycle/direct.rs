@@ -23,12 +23,13 @@ use tokio::sync::watch;
 
 use super::super::activity_authority::ActivityAuthority;
 use super::super::create::{
-    front_door_hosts, load_environment_rendering_intent, ready_timeout_for_environment,
-    run_template_mutation,
+    front_door_hosts, load_environment_rendering_intent, publish_backend_probe,
+    ready_timeout_for_environment, run_template_mutation,
 };
 use super::super::env_data::{BackendRow, EnvironmentRow};
 use super::super::env_log::emit_authoritative_environment_log_for_states;
 use super::super::environment_auth::WorkspaceCredentialScope;
+use super::super::loops::{CRASH_RECOVERY_MIN_RUNNING, enqueue_environment_reconcile};
 use super::super::port_dns;
 use super::super::setup::{handle_post_start_configuration, wait_for_sidecar};
 use super::super::setup_lease::SetupActivityIdentity;
@@ -38,24 +39,28 @@ use super::super::workspace_binding::{
 };
 use super::super::{JobPayload, WorkerContext};
 use super::{
-    DELETED_TIMEOUT, START_MUTATION_STATES, STOP_MUTATION_STATES, await_reconcile_or_cancel,
-    emit_start_log, is_lifecycle_control_loss, observe_resume_stage, record_environment_error,
-    stage_meta,
+    DELETED_TIMEOUT, RUNNING_MUTATION_STATES, RUNNING_RUNTIME_RECOVERY_POLL,
+    RUNNING_RUNTIME_RECOVERY_TIMEOUT, START_MUTATION_STATES, STOP_MUTATION_STATES,
+    await_reconcile_or_cancel, is_lifecycle_control_loss, observe_resume_stage,
+    record_environment_error, stage_meta, start_runtime_is_ready,
 };
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::observation::member_facts;
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
-use crate::runtime::{BoundPodHint, Isolation, Placement, RuntimeDriver};
+use crate::runtime::{
+    BoundPodHint, Isolation, Placement, RuntimeDriver, RuntimeFacts, RuntimeProbe,
+};
 use crate::sandbox::client::WorkspacePvc;
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
     pod_is_ready, pod_terminally_failed,
 };
 use crate::sandbox::direct_pool::{
-    DIRECT_SLOT_PREFIX, StartIdentity, pod_live_identity, render_direct_slot_objects,
+    DIRECT_SLOT_PREFIX, DirectSlotObjects, StartIdentity, pod_live_identity,
+    render_direct_slot_objects,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
-use crate::sandbox::template::render_sandbox_template;
+use crate::sandbox::template::{TemplateOpts, render_sandbox_template};
 use crate::sandbox::warm_pool::pool_revision;
 use crate::sandbox::{
     DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID,
@@ -168,19 +173,532 @@ pub(super) async fn stop_direct_environment(
     Ok(())
 }
 
-/// Start a stopped direct warm-Pod environment by recreating the Pod under the
-/// exact retained slot name (`backend.pod_name`) mounting the retained 1:1 PVC.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn start_direct_environment(
+/// Outcome of recreating a direct warm-Pod on its retained slot + PVC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecreatedDirectPod {
+    pub slot_name: String,
+    pub pod_uid: String,
+    pub pod_ip: String,
+}
+
+/// Classification of a live probe for a `running` direct warm-Pod environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectRunningProbeAction {
+    /// Current direct Pod is Running, Ready, and matches the recorded UID and name.
+    Healthy,
+    /// Same Pod incarnation is still Running/Pending and not yet Ready; keep polling.
+    Wait,
+    /// Direct Pod entered terminal `Failed` phase on a live node (`pod_failed`).
+    PodFailed,
+    /// Direct Pod is absent, terminating, or replaced by a different incarnation
+    /// (`runtime_replaced`).
+    RuntimeReplaced,
+    /// Direct Pod exited unexpectedly without a recoverable node-local crash
+    /// (`Succeeded`, `NodeLost`, `NodeDeleted`, `Evicted`).
+    UnexpectedExit,
+}
+
+/// Outcome of reconciling a `running` direct warm-Pod environment in desired state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectRunningOutcome {
+    /// Runtime is healthy or was transitioned without needing an immediate recovery.
+    Continue,
+    /// Runtime was marked `sandbox_stopped` (after min running time) or
+    /// `sandbox_replacing` and setup already completed: start replacement now.
+    StartNow,
+    /// Runtime was marked `sandbox_stopped` or `sandbox_replacing` before setup
+    /// completed: enqueue a reconcile so the create+setup path recovers it.
+    EnqueueReconcile(&'static str),
+}
+
+pub(crate) fn classify_direct_running_probe(
+    backend: &BackendRow,
+    probe: &RuntimeProbe,
+) -> DirectRunningProbeAction {
+    if start_runtime_is_ready(probe)
+        && backend.pod_uid.as_deref() == Some(probe.pod_uid.as_str())
+        && backend.pod_name == probe.pod_name
+    {
+        return DirectRunningProbeAction::Healthy;
+    }
+    if !probe.pod_exists || probe.pod_deleting_at.is_some() {
+        return DirectRunningProbeAction::RuntimeReplaced;
+    }
+    if matches!(
+        probe.claim_reason.as_str(),
+        "NodeLost" | "NodeDeleted" | "Evicted"
+    ) {
+        return DirectRunningProbeAction::UnexpectedExit;
+    }
+    if probe.pod_phase == "Failed" || probe.claim_reason == "PodFailed" {
+        return DirectRunningProbeAction::PodFailed;
+    }
+    if probe.pod_phase == "Succeeded" {
+        return DirectRunningProbeAction::UnexpectedExit;
+    }
+    if probe.pod_uid.is_empty()
+        || backend
+            .pod_uid
+            .as_deref()
+            .is_some_and(|uid| uid != probe.pod_uid)
+        || (!backend.pod_name.is_empty() && backend.pod_name != probe.pod_name)
+    {
+        return DirectRunningProbeAction::RuntimeReplaced;
+    }
+    DirectRunningProbeAction::Wait
+}
+
+/// Single-shot identity check for a running direct warm-Pod (used by `stop`
+/// when it skips a `running` environment whose desired state is `started`).
+pub(super) async fn check_direct_running_identity(
     ctx: &WorkerContext,
+    environment: &EnvironmentRow,
+    backend: &BackendRow,
+) -> anyhow::Result<()> {
+    let runtime = ctx
+        .runtime
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("environment runtime is unavailable"))?;
+    let probe = runtime
+        .probe_known(
+            &Placement::new(&backend.namespace),
+            &environment.id,
+            &backend.pod_name,
+        )
+        .await?;
+    anyhow::ensure!(
+        classify_direct_running_probe(backend, &probe) == DirectRunningProbeAction::Healthy,
+        "direct warm-Pod runtime is not current for running environment"
+    );
+    Ok(())
+}
+
+/// Reconcile a `running` environment in its desired state when it is backed by
+/// a direct warm-Pod (`direct-*`). Returns `Ok(true)` if handled as a direct
+/// warm-Pod environment, `Ok(false)` for ordinary `SandboxClaim` environments.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn try_reconcile_direct_running(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    payload: &JobPayload,
+    authority: &ActivityAuthority,
+    svc: &Service<PgLifecycleStore>,
+    setup_identity: SetupActivityIdentity,
+    activity_ctx: &ActivityContext,
+) -> anyhow::Result<bool> {
+    let Ok(backend) = super::load_backend_row(&ctx.pool, &env.id).await else {
+        return Ok(false);
+    };
+    if !crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name) {
+        return Ok(false);
+    }
+    let runtime = match ctx.runtime.as_deref() {
+        Some(runtime) => runtime,
+        None => {
+            svc.mark_error_for_states(
+                &env.id,
+                "environment runtime reconciliation failed: environment runtime is unavailable",
+                RUNNING_MUTATION_STATES,
+            )
+            .await?;
+            return Ok(true);
+        }
+    };
+    match reconcile_direct_running_runtime(
+        &ctx.pool,
+        runtime,
+        env,
+        &backend,
+        authority,
+        svc,
+        Some(activity_ctx),
+    )
+    .await
+    {
+        Ok(DirectRunningOutcome::Continue) => Ok(true),
+        Ok(DirectRunningOutcome::StartNow) => {
+            await_reconcile_or_cancel(
+                activity_ctx,
+                Box::pin(super::handle_environment_start(
+                    ctx,
+                    payload,
+                    authority,
+                    setup_identity,
+                    activity_ctx.clone(),
+                )),
+            )
+            .await?;
+            Ok(true)
+        }
+        Ok(DirectRunningOutcome::EnqueueReconcile(reason)) => {
+            enqueue_environment_reconcile(ctx, &env.id, true, reason).await?;
+            Ok(true)
+        }
+        Err(error) => {
+            if is_lifecycle_control_loss(&error) {
+                return Err(error);
+            }
+            svc.mark_error_for_states(
+                &env.id,
+                &format!("environment runtime reconciliation failed: {error:#}"),
+                RUNNING_MUTATION_STATES,
+            )
+            .await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Reconcile a `running` direct warm-Pod environment whose desired state is
+/// `started`. Polls transient unready states up to
+/// [`RUNNING_RUNTIME_RECOVERY_TIMEOUT`], classifies terminal container crashes
+/// (`pod_failed`) and deleted/replaced Pods (`runtime_replaced`) without
+/// losing `#5997` restart accounting, and requests immediate replacement when
+/// warranted.
+pub(crate) async fn reconcile_direct_running_runtime(
+    pool: &sqlx::PgPool,
+    runtime: &dyn RuntimeDriver,
     env: &EnvironmentRow,
     backend: &BackendRow,
     authority: &ActivityAuthority,
     svc: &Service<PgLifecycleStore>,
-    payload: &JobPayload,
-    setup_identity: SetupActivityIdentity,
-    activity_ctx: ActivityContext,
-) -> anyhow::Result<()> {
+    activity_ctx: Option<&ActivityContext>,
+) -> anyhow::Result<DirectRunningOutcome> {
+    let placement = Placement::new(&backend.namespace);
+    let deadline = tokio::time::Instant::now() + RUNNING_RUNTIME_RECOVERY_TIMEOUT;
+
+    let (action, probe) = await_or_cancel(
+        activity_ctx,
+        authority.run_while_authoritative_for_states(RUNNING_MUTATION_STATES, async {
+            loop {
+                match runtime
+                    .probe_known(&placement, &env.id, &backend.pod_name)
+                    .await
+                {
+                    Ok(probe) => {
+                        let action = classify_direct_running_probe(backend, &probe);
+                        if action != DirectRunningProbeAction::Wait {
+                            break Ok((action, probe));
+                        }
+                        tracing::debug!(
+                            environment_id = env.id,
+                            claim_reason = probe.claim_reason,
+                            pod_phase = probe.pod_phase,
+                            "waiting for running direct warm-Pod runtime to settle"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            environment_id = env.id,
+                            error = %error,
+                            "retrying direct warm-Pod runtime probe"
+                        );
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("direct warm-Pod runtime recovery timed out");
+                }
+                tokio::time::sleep(RUNNING_RUNTIME_RECOVERY_POLL).await;
+            }
+        }),
+    )
+    .await?;
+
+    match action {
+        DirectRunningProbeAction::Healthy => {
+            if !probe.pod_ip.is_empty() && probe.pod_ip != backend.pod_ip {
+                publish_backend_probe(authority, RUNNING_MUTATION_STATES, &probe).await?;
+            }
+            Ok(DirectRunningOutcome::Continue)
+        }
+        DirectRunningProbeAction::PodFailed => {
+            // Read `state_changed_at` before `mark_sandbox_stopped` overwrites it.
+            let state_changed_at: Option<chrono::NaiveDateTime> =
+                sqlx::query_scalar("SELECT state_changed_at FROM environments WHERE id = $1")
+                    .bind(&env.id)
+                    .fetch_optional(pool)
+                    .await?;
+            let recover_now = state_changed_at.is_some_and(|changed| {
+                chrono::Utc::now() - changed.and_utc()
+                    >= chrono::Duration::from_std(CRASH_RECOVERY_MIN_RUNNING).unwrap()
+            });
+            if !svc.mark_sandbox_stopped(&env.id).await? {
+                return Ok(DirectRunningOutcome::Continue);
+            }
+            // Infra's unplanned-restart alert matches this line's text.
+            tracing::warn!(
+                environment_id = env.id,
+                pod_phase = probe.pod_phase,
+                claim_reason = probe.claim_reason,
+                "direct runtime reconcile: running sandbox stopped unexpectedly"
+            );
+            if !recover_now {
+                return Ok(DirectRunningOutcome::Continue);
+            }
+            if backend.setup_complete {
+                Ok(DirectRunningOutcome::StartNow)
+            } else {
+                Ok(DirectRunningOutcome::EnqueueReconcile(
+                    "sandbox stopped unexpectedly",
+                ))
+            }
+        }
+        DirectRunningProbeAction::RuntimeReplaced => {
+            if !svc.mark_sandbox_replacing(&env.id).await? {
+                return Ok(DirectRunningOutcome::Continue);
+            }
+            // Infra's unplanned-restart alert matches this line's text.
+            tracing::warn!(
+                environment_id = env.id,
+                pod_exists = probe.pod_exists,
+                "direct runtime reconcile: running sandbox's runtime is being replaced"
+            );
+            if backend.setup_complete {
+                Ok(DirectRunningOutcome::StartNow)
+            } else {
+                Ok(DirectRunningOutcome::EnqueueReconcile(
+                    "workspace runtime is being replaced",
+                ))
+            }
+        }
+        DirectRunningProbeAction::UnexpectedExit => {
+            anyhow::bail!(
+                "direct warm-Pod entered terminal state unexpectedly (phase={}, reason={})",
+                probe.pod_phase,
+                probe.claim_reason
+            );
+        }
+        DirectRunningProbeAction::Wait => unreachable!("wait loops until settled or timed out"),
+    }
+}
+
+async fn await_or_cancel<T, F>(
+    activity_ctx: Option<&ActivityContext>,
+    future: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match activity_ctx {
+        Some(ctx) => await_reconcile_or_cancel(ctx, future).await,
+        None => future.await,
+    }
+}
+
+struct DirectSlotAnchor<'a> {
+    ns: &'a str,
+    slot_name: &'a str,
+    pvc_name: &'a str,
+    pvc_uid: &'a str,
+}
+
+struct PreparedDirectSlot {
+    pool_name: String,
+    revision: String,
+    opts: TemplateOpts,
+    expected_runtime: RuntimeFacts,
+    objects: DirectSlotObjects,
+    intent: crate::runtime::RenderingIntent,
+}
+
+async fn render_and_prepare_direct_slot(
+    ctx: &WorkerContext,
+    kube: &kube::Client,
+    runtime: &dyn RuntimeDriver,
+    env: &EnvironmentRow,
+    slot: &DirectSlotAnchor<'_>,
+    authority: &ActivityAuthority,
+) -> anyhow::Result<PreparedDirectSlot> {
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), slot.ns);
+    let pvc = pvcs_api.get_opt(slot.pvc_name).await?.ok_or_else(|| {
+        anyhow::anyhow!("retained direct workspace PVC {} is missing", slot.pvc_name)
+    })?;
+    if let Err(reason) = attest_bound_direct_pvc(&pvc, slot.pvc_name, slot.pvc_uid) {
+        anyhow::bail!(
+            "retained direct workspace PVC {} failed verification: {reason}",
+            slot.pvc_name
+        );
+    }
+    let pool_name = pvc
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "retained direct workspace PVC {} missing pool label",
+                slot.pvc_name
+            )
+        })?;
+
+    let intent =
+        load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
+    runtime.check_rendering(&intent)?;
+    if let Err(reason) = runtime.check_runtime_profile(&intent) {
+        anyhow::bail!(reason);
+    }
+
+    let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
+    let opts = render_cfg.environment(&intent)?;
+    let template = render_sandbox_template(slot.ns, &opts);
+    let revision = pool_revision(&template["spec"]);
+    let expected_runtime = expected_runtime_facts_from_template(&template);
+
+    let objects = render_direct_slot_objects(
+        slot.ns,
+        &pool_name,
+        &revision,
+        slot.slot_name,
+        &template,
+        Some(StartIdentity {
+            environment_id: &env.id,
+            organization_id: &env.org_id,
+            operation_generation: authority.operation_generation(),
+        }),
+    )?;
+    anyhow::ensure!(
+        objects.pvc_name == slot.pvc_name,
+        "direct slot PVC name mismatch: rendered {} vs recorded {}",
+        objects.pvc_name,
+        slot.pvc_name
+    );
+
+    Ok(PreparedDirectSlot {
+        pool_name,
+        revision,
+        opts,
+        expected_runtime,
+        objects,
+        intent,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attest_and_bind_recreated_pod(
+    ctx: &WorkerContext,
+    runtime: &dyn RuntimeDriver,
+    env: &EnvironmentRow,
+    slot: &DirectSlotAnchor<'_>,
+    new_pod_uid: &str,
+    live_pod: &Pod,
+    prepared: &PreparedDirectSlot,
+    authority: &ActivityAuthority,
+    states: &[&str],
+) -> anyhow::Result<(String, String)> {
+    let env_id = env.id.as_str();
+    let slot_name = slot.slot_name;
+    let pvc_name = slot.pvc_name;
+    let pvc_uid = slot.pvc_uid;
+    let placement = Placement::new(slot.ns);
+    let (pod_uid, pod_ip) = pod_live_identity(live_pod)
+        .filter(|(uid, _)| uid == new_pod_uid)
+        .ok_or_else(|| anyhow::anyhow!("direct start Pod {slot_name} missing live UID/IP"))?;
+
+    let member = member_facts(live_pod)?;
+    let hosted_egress = ctx.sandbox_cfg.hosted_egress.enabled;
+    let direct_pool_policy_ok = if hosted_egress {
+        verify_direct_policy(runtime, &placement).await?
+    } else {
+        true
+    };
+    let expected_gen = authority.operation_generation().to_string();
+    anyhow::ensure!(
+        member.controllers.is_empty()
+            && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
+            && member.labels.get(LABEL_ORG_ID).map(String::as_str) == Some(env.org_id.as_str())
+            && member
+                .labels
+                .get(LABEL_OPERATION_GENERATION)
+                .map(String::as_str)
+                == Some(expected_gen.as_str())
+            && member
+                .labels
+                .get(DIRECT_WARM_POOL_LABEL)
+                .map(String::as_str)
+                == Some(prepared.pool_name.as_str())
+            && member
+                .annotations
+                .get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION)
+                .map(String::as_str)
+                == Some(prepared.revision.as_str())
+            && crate::sandbox::direct_pool::attest::workspace_has_exact_pool_revision_env(
+                &member,
+                &prepared.revision,
+            ),
+        "recreated direct Pod {slot_name} identity labels, revision, or ownership mismatch"
+    );
+    if let Err(reason) = attest_direct_member_security(
+        &member,
+        &prepared.expected_runtime,
+        &prepared.opts,
+        hosted_egress,
+        direct_pool_policy_ok,
+    ) {
+        anyhow::bail!("recreated direct Pod {slot_name} failed security attestation: {reason}");
+    }
+    let claimed_pvc = WorkspacePvc::Claim {
+        name: pvc_name.to_owned(),
+        uid: pvc_uid.to_owned(),
+        bound: true,
+    };
+    anyhow::ensure!(
+        volume_matches(&member, &claimed_pvc),
+        "recreated direct Pod {slot_name} does not mount retained PVC {pvc_name}"
+    );
+
+    let mut tx = authority.pool().begin().await?;
+    let locked_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, states)
+        .await?;
+    let captured = pod_scope_capture(&locked_env).ok_or_else(|| {
+        anyhow::anyhow!("environment projection capture unavailable for direct start")
+    })?;
+    sqlx::query(
+        r#"UPDATE sandbox_environment_backend
+              SET sandbox_claim_uid = $1, pod_ip = $2, pod_name = $3
+            WHERE environment_id = $4"#,
+    )
+    .bind(&pod_uid)
+    .bind(&pod_ip)
+    .bind(slot_name)
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await?;
+    let record = BindingRecord {
+        environment_id: env_id.to_owned(),
+        organization_id: locked_env.org_id.clone(),
+        pod_uid: pod_uid.clone(),
+        namespace: slot.ns.to_owned(),
+        pod_name: slot_name.to_owned(),
+        claim_uid: pod_uid.clone(),
+        sandbox_uid: pod_uid.clone(),
+        workspace_pvc_uid: Some(pvc_uid.to_owned()),
+        operation_generation: captured.operation_generation,
+        projection_selection_sha256: captured.projection_selection_sha256,
+        managed_credential_clients: captured.managed_credential_clients,
+        credential_scope: WorkspaceCredentialScope::Pod,
+    };
+    write_binding(&mut tx, &record).await?;
+    tx.commit().await?;
+
+    Ok((pod_uid, pod_ip))
+}
+
+/// Recreate a direct warm-Pod under its retained slot name (`backend.pod_name`)
+/// mounting its retained 1:1 PVC, verify full security invariants, commit the
+/// updated backend pointer + Pod-scoped workspace binding, and prove SSH access.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recreate_direct_pod_and_bind(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    authority: &ActivityAuthority,
+    states: &[&str],
+    activity_ctx: Option<&ActivityContext>,
+    observe_resume: bool,
+) -> anyhow::Result<RecreatedDirectPod> {
     let env_id = env.id.as_str();
     let ns = backend.namespace.as_str();
     let runtime = ctx.require_runtime()?;
@@ -209,9 +727,8 @@ pub(super) async fn start_direct_environment(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("direct start requires recorded workspace_pvc_uid"))?;
 
-    // Ensure no leftover Pod incarnation remains and release any stale binding.
-    await_reconcile_or_cancel(
-        &activity_ctx,
+    await_or_cancel(
+        activity_ctx,
         delete_direct_pod_and_wait_absent(
             kube,
             ns,
@@ -219,98 +736,57 @@ pub(super) async fn start_direct_environment(
             backend.pod_uid.as_deref(),
             env_id,
             authority,
-            START_MUTATION_STATES,
+            states,
             DELETED_TIMEOUT,
         ),
     )
     .await?;
-    release_workspace_binding(runtime, authority, START_MUTATION_STATES).await?;
+    release_workspace_binding(runtime, authority, states).await?;
 
-    // Verify retained PVC is live, Bound, unowned, and matches recorded UID.
-    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), ns);
-    let pvc = pvcs_api
-        .get_opt(pvc_name)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("retained direct workspace PVC {pvc_name} is missing"))?;
-    if let Err(reason) = attest_bound_direct_pvc(&pvc, pvc_name, pvc_uid) {
-        anyhow::bail!("retained direct workspace PVC {pvc_name} failed verification: {reason}");
-    }
-    let pool_name = pvc
-        .metadata
-        .labels
-        .as_ref()
-        .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .ok_or_else(|| {
-            anyhow::anyhow!("retained direct workspace PVC {pvc_name} missing pool label")
-        })?;
-
-    let intent =
-        load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
-    runtime.check_rendering(&intent)?;
-    if let Err(reason) = runtime.check_runtime_profile(&intent) {
-        anyhow::bail!(reason);
-    }
-
-    let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
-    let opts = render_cfg.environment(&intent)?;
-    let template = render_sandbox_template(ns, &opts);
-    let revision = pool_revision(&template["spec"]);
-    let expected_runtime = expected_runtime_facts_from_template(&template);
-
-    let objects = render_direct_slot_objects(
+    let slot = DirectSlotAnchor {
         ns,
-        &pool_name,
-        &revision,
         slot_name,
-        &template,
-        Some(StartIdentity {
-            environment_id: env_id,
-            organization_id: &env.org_id,
-            operation_generation: authority.operation_generation(),
-        }),
-    )?;
-    anyhow::ensure!(
-        objects.pvc_name == pvc_name,
-        "direct slot PVC name mismatch: rendered {} vs recorded {}",
-        objects.pvc_name,
-        pvc_name
-    );
+        pvc_name,
+        pvc_uid,
+    };
+    let prepared =
+        render_and_prepare_direct_slot(ctx, kube, runtime, env, &slot, authority).await?;
 
     // Ensure access stack exists before creating/binding the Pod (#6836).
-    if let Err(error) = await_reconcile_or_cancel(
-        &activity_ctx,
+    await_or_cancel(
+        activity_ctx,
         run_template_mutation(
             authority,
-            &intent,
-            START_MUTATION_STATES,
-            runtime.ensure_access(&placement, &intent),
+            &prepared.intent,
+            states,
+            runtime.ensure_access(&placement, &prepared.intent),
         ),
     )
     .await
-    {
+    .map_err(|error| {
         if is_lifecycle_control_loss(&error) {
-            return Err(error);
+            error
+        } else {
+            error.context("access objects")
         }
-        record_environment_error(
-            svc,
-            authority,
-            env_id,
-            &format!("access objects: {error:#}"),
-        )
-        .await?;
-        return Err(error);
-    }
+    })?;
 
     let ready_started = std::time::Instant::now();
-    emit_start_log(authority, "wait_for_ready", "started", "", None).await?;
+    emit_authoritative_environment_log_for_states(
+        authority,
+        states,
+        "wait_for_ready",
+        "started",
+        "",
+        None,
+    )
+    .await?;
     let pods_api: Api<Pod> = Api::namespaced(kube.clone(), ns);
-    let created_pod = await_reconcile_or_cancel(
-        &activity_ctx,
-        authority.run_external_mutation(START_MUTATION_STATES, async {
+    let created_pod = await_or_cancel(
+        activity_ctx,
+        authority.run_external_mutation(states, async {
             pods_api
-                .create(&PostParams::default(), &objects.pod)
+                .create(&PostParams::default(), &prepared.objects.pod)
                 .await
                 .map_err(|error| anyhow::anyhow!("create direct start Pod {slot_name}: {error}"))
         }),
@@ -323,10 +799,10 @@ pub(super) async fn start_direct_environment(
         .ok_or_else(|| anyhow::anyhow!("created direct start Pod {slot_name} missing UID"))?;
 
     let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
-    let live_pod = match await_reconcile_or_cancel(
-        &activity_ctx,
+    let live_pod = match await_or_cancel(
+        activity_ctx,
         authority.run_while_authoritative_for_states(
-            START_MUTATION_STATES,
+            states,
             wait_direct_pod_ready(&pods_api, slot_name, &new_pod_uid, ready_timeout),
         ),
     )
@@ -334,123 +810,46 @@ pub(super) async fn start_direct_environment(
     {
         Ok(pod) => pod,
         Err(error) => {
-            if is_lifecycle_control_loss(&error) {
-                return Err(error);
+            if !is_lifecycle_control_loss(&error) {
+                emit_authoritative_environment_log_for_states(
+                    authority,
+                    states,
+                    "wait_for_ready",
+                    "failed",
+                    &format!("{error:#}"),
+                    Some(stage_meta(ready_started.elapsed())),
+                )
+                .await?;
             }
-            emit_start_log(
-                authority,
-                "wait_for_ready",
-                "failed",
-                &format!("{error:#}"),
-                Some(stage_meta(ready_started.elapsed())),
-            )
-            .await?;
-            record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
             return Err(error);
         }
     };
     let ready_elapsed = ready_started.elapsed();
-    emit_start_log(
+    emit_authoritative_environment_log_for_states(
         authority,
+        states,
         "wait_for_ready",
         "completed",
         "",
         Some(stage_meta(ready_elapsed)),
     )
     .await?;
-    observe_resume_stage(StartStage::WaitForReady, profile, ready_elapsed);
-
-    let (pod_uid, pod_ip) = pod_live_identity(&live_pod)
-        .filter(|(uid, _)| uid == &new_pod_uid)
-        .ok_or_else(|| anyhow::anyhow!("direct start Pod {slot_name} missing live UID/IP"))?;
-
-    // Re-verify full security invariants on the recreated Pod before binding.
-    let member = member_facts(&live_pod)?;
-    let hosted_egress = ctx.sandbox_cfg.hosted_egress.enabled;
-    let direct_pool_policy_ok = if hosted_egress {
-        verify_direct_policy(runtime, &placement).await?
-    } else {
-        true
-    };
-    let expected_gen = authority.operation_generation().to_string();
-    anyhow::ensure!(
-        member.controllers.is_empty()
-            && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
-            && member.labels.get(LABEL_ORG_ID).map(String::as_str) == Some(env.org_id.as_str())
-            && member
-                .labels
-                .get(LABEL_OPERATION_GENERATION)
-                .map(String::as_str)
-                == Some(expected_gen.as_str())
-            && member
-                .labels
-                .get(DIRECT_WARM_POOL_LABEL)
-                .map(String::as_str)
-                == Some(pool_name.as_str())
-            && member
-                .annotations
-                .get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION)
-                .map(String::as_str)
-                == Some(revision.as_str())
-            && crate::sandbox::direct_pool::attest::workspace_has_exact_pool_revision_env(
-                &member, &revision,
-            ),
-        "recreated direct Pod {slot_name} identity labels, revision, or ownership mismatch"
-    );
-    if let Err(reason) = attest_direct_member_security(
-        &member,
-        &expected_runtime,
-        &opts,
-        hosted_egress,
-        direct_pool_policy_ok,
-    ) {
-        anyhow::bail!("recreated direct Pod {slot_name} failed security attestation: {reason}");
+    if observe_resume {
+        observe_resume_stage(StartStage::WaitForReady, profile, ready_elapsed);
     }
-    let claimed_pvc = WorkspacePvc::Claim {
-        name: pvc_name.to_owned(),
-        uid: pvc_uid.to_owned(),
-        bound: true,
-    };
-    anyhow::ensure!(
-        volume_matches(&member, &claimed_pvc),
-        "recreated direct Pod {slot_name} does not mount retained PVC {pvc_name}"
-    );
 
-    // Commit updated backend pointer + new Pod-scoped workspace binding.
-    let mut tx = authority.pool().begin().await?;
-    let locked_env = authority
-        .lock_transaction_for_states_with_env(&mut tx, START_MUTATION_STATES)
-        .await?;
-    let captured = pod_scope_capture(&locked_env).ok_or_else(|| {
-        anyhow::anyhow!("environment projection capture unavailable for direct start")
-    })?;
-    sqlx::query(
-        r#"UPDATE sandbox_environment_backend
-              SET sandbox_claim_uid = $1, pod_ip = $2, pod_name = $3
-            WHERE environment_id = $4"#,
+    let (pod_uid, pod_ip) = attest_and_bind_recreated_pod(
+        ctx,
+        runtime,
+        env,
+        &slot,
+        &new_pod_uid,
+        &live_pod,
+        &prepared,
+        authority,
+        states,
     )
-    .bind(&pod_uid)
-    .bind(&pod_ip)
-    .bind(slot_name)
-    .bind(env_id)
-    .execute(&mut *tx)
     .await?;
-    let record = BindingRecord {
-        environment_id: env_id.to_owned(),
-        organization_id: locked_env.org_id.clone(),
-        pod_uid: pod_uid.clone(),
-        namespace: ns.to_owned(),
-        pod_name: slot_name.to_owned(),
-        claim_uid: pod_uid.clone(),
-        sandbox_uid: pod_uid.clone(),
-        workspace_pvc_uid: Some(pvc_uid.to_owned()),
-        operation_generation: captured.operation_generation,
-        projection_selection_sha256: captured.projection_selection_sha256,
-        managed_credential_clients: captured.managed_credential_clients,
-        credential_scope: WorkspaceCredentialScope::Pod,
-    };
-    write_binding(&mut tx, &record).await?;
-    tx.commit().await?;
 
     let (_bound_tx, bound_rx) = watch::channel(Some(BoundPodHint {
         pod_name: slot_name.to_owned(),
@@ -461,11 +860,10 @@ pub(super) async fn start_direct_environment(
         notifications.notify(&pod_uid);
     }
 
-    // Prove SSH access on the recreated Pod before marking running.
-    if let Err(error) = await_reconcile_or_cancel(
-        &activity_ctx,
+    await_or_cancel(
+        activity_ctx,
         authority.run_while_authoritative_for_states(
-            START_MUTATION_STATES,
+            states,
             front_door_hosts::prove_access_fast(
                 ctx,
                 &placement,
@@ -477,14 +875,60 @@ pub(super) async fn start_direct_environment(
         ),
     )
     .await
-    {
+    .map_err(|error| {
         if is_lifecycle_control_loss(&error) {
+            error
+        } else {
+            error.context("gateway stack")
+        }
+    })?;
+
+    Ok(RecreatedDirectPod {
+        slot_name: slot_name.to_owned(),
+        pod_uid,
+        pod_ip,
+    })
+}
+
+/// Start a stopped or recovering direct warm-Pod environment by recreating the
+/// Pod under the exact retained slot name (`backend.pod_name`) mounting the
+/// retained 1:1 PVC.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn start_direct_environment(
+    ctx: &WorkerContext,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    authority: &ActivityAuthority,
+    svc: &Service<PgLifecycleStore>,
+    payload: &JobPayload,
+    setup_identity: SetupActivityIdentity,
+    activity_ctx: ActivityContext,
+) -> anyhow::Result<()> {
+    let env_id = env.id.as_str();
+    let ns = backend.namespace.as_str();
+    let profile = start_profile(&ctx.sandbox_cfg, env);
+
+    let recreated = match recreate_direct_pod_and_bind(
+        ctx,
+        env,
+        backend,
+        authority,
+        START_MUTATION_STATES,
+        Some(&activity_ctx),
+        true,
+    )
+    .await
+    {
+        Ok(recreated) => recreated,
+        Err(error) => {
+            if is_lifecycle_control_loss(&error) {
+                return Err(error);
+            }
+            record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
             return Err(error);
         }
-        record_environment_error(svc, authority, env_id, &format!("gateway stack: {error:#}"))
-            .await?;
-        return Err(error);
-    }
+    };
+    let pod_ip = recreated.pod_ip;
 
     if let Err(error) = svc.complete_start(env_id).await {
         record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
@@ -615,7 +1059,7 @@ pub(super) async fn cleanup_direct_slot_row(pool: &sqlx::PgPool, env_id: &str) {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn delete_direct_pod_and_wait_absent(
+pub(crate) async fn delete_direct_pod_and_wait_absent(
     kube: &kube::Client,
     namespace: &str,
     pod_name: &str,
@@ -669,7 +1113,14 @@ async fn delete_direct_pod_and_wait_absent(
                     None => return Ok(()),
                     Some(pod) => {
                         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
-                        if expected_uid.is_some_and(|expected| expected != uid) {
+                        let label_matches = pod
+                            .metadata
+                            .labels
+                            .as_ref()
+                            .and_then(|l| l.get(LABEL_ENV_ID))
+                            .map(String::as_str)
+                            == Some(env_id);
+                        if !label_matches && expected_uid.is_some_and(|expected| expected != uid) {
                             return Ok(());
                         }
                         if tokio::time::Instant::now() >= deadline {
@@ -758,3 +1209,7 @@ where
         )
         .await
 }
+
+#[cfg(test)]
+#[path = "direct_tests.rs"]
+mod tests;
