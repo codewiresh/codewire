@@ -1,17 +1,29 @@
 name: Release an SDK
 
-# The owner dispatches this on main to publish one version of the TypeScript
-# SDK to npm (@codewire/sdk), the Python SDK to PyPI (codewire), or the Rust SDK
-# to crates.io (codewire-proto, then codewire), by trusted publishing
-# (codewire#3512, codewire#3511). Neither registry trusts Forgejo, so this runs on
-# GitHub's mirror of main, which Forgejo ignores: it reads only .gitea/workflows.
+# Publishes the TypeScript SDK to npm (@codewire/sdk), the Python SDK to PyPI
+# (codewire), and the Rust SDK to crates.io (codewire-proto, then codewire) by
+# trusted publishing (codewire#3512, codewire#3511, codewire#7318). Neither
+# registry trusts Forgejo, so this runs on GitHub's mirror of main, which
+# Forgejo ignores: it reads only .gitea/workflows.
+#
+# On push to refs/heads/main on codewiresh/codewire touching an SDK manifest,
+# the detect job compares each SDK's HEAD version against its registry's
+# read-only JSON endpoint and builds/publishes only versions not yet published,
+# so reruns and mirror catch-ups are idempotent. Manual workflow_dispatch stays
+# restricted to noeljackson on main for dry-runs (publish: false) and re-runs.
 # Each registry trusts exactly this workflow file in its own environment, and
 # each environment admits only main. npm only stages a version; it goes live
-# when the owner approves it on npm with 2FA. Only the owner may dispatch it, and the
-# build job refuses any other actor. No registry token exists.
-# With publish false the run builds and checks the package and keeps it as the
-# run's sdk-dist artifact.
+# when the owner approves it on npm with 2FA. No registry token exists.
 on:
+  push:
+    branches: [main]
+    paths:
+      - libs/sdk-ts/package.json
+      - libs/sdk-python/pyproject.toml
+      - Cargo.toml
+      - crates/codewire/Cargo.toml
+      - crates/codewire-proto/Cargo.toml
+      - .github/workflows/sdk-release.yml
   workflow_dispatch:
     inputs:
       sdk:
@@ -35,12 +47,239 @@ on:
 permissions: {}
 
 concurrency:
-  group: sdk-release-${{ inputs.sdk }}
+  group: sdk-release
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build and check the ${{ inputs.sdk }} SDK
+  detect:
+    name: Detect SDK releases
+    if: github.repository == 'codewiresh/codewire' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      typescript: ${{ steps.plan.outputs.typescript }}
+      typescript_version: ${{ steps.plan.outputs.typescript_version }}
+      python: ${{ steps.plan.outputs.python }}
+      python_version: ${{ steps.plan.outputs.python_version }}
+      rust: ${{ steps.plan.outputs.rust }}
+      rust_version: ${{ steps.plan.outputs.rust_version }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Authorize trigger and select SDKs to release
+        id: plan
+        env:
+          INPUT_SDK: ${{ inputs.sdk }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import time
+          import tomllib
+          import urllib.error
+          import urllib.request
+
+          SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+          USER_AGENT = "codewire-sdk-release (+https://github.com/codewiresh/codewire)"
+
+
+          def fail(message: str) -> None:
+              print(f"::error::{message}")
+              raise SystemExit(1)
+
+
+          def require_semver(label: str, value: object) -> str:
+              if not isinstance(value, str) or not SEMVER.fullmatch(value):
+                  fail(f"{label} version is not MAJOR.MINOR.PATCH: {value!r}")
+              return value
+
+
+          def read_ts_version(root: pathlib.Path) -> str:
+              data = json.loads((root / "libs/sdk-ts/package.json").read_text(encoding="utf-8"))
+              return require_semver("typescript", data.get("version"))
+
+
+          def read_python_version(root: pathlib.Path) -> str:
+              with (root / "libs/sdk-python/pyproject.toml").open("rb") as handle:
+                  data = tomllib.load(handle)
+              return require_semver("python", data.get("project", {}).get("version"))
+
+
+          def read_rust_version(root: pathlib.Path) -> str:
+              with (root / "Cargo.toml").open("rb") as handle:
+                  workspace = tomllib.load(handle)
+              ws_version = workspace.get("workspace", {}).get("package", {}).get("version")
+              versions = set()
+              for crate in ("codewire-proto", "codewire"):
+                  with (root / f"crates/{crate}/Cargo.toml").open("rb") as handle:
+                      manifest = tomllib.load(handle)
+                  raw = manifest.get("package", {}).get("version")
+                  resolved = ws_version if isinstance(raw, dict) and raw.get("workspace") is True else raw
+                  versions.add(require_semver(crate, resolved))
+              if len(versions) != 1:
+                  fail(f"codewire-proto and codewire versions differ: {sorted(versions)}")
+              return next(iter(versions))
+
+
+          def fetch_json(url: str) -> tuple[int, object | None]:
+              req = urllib.request.Request(
+                  url,
+                  headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+                  method="GET",
+              )
+              last_error = ""
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          return resp.status, json.loads(resp.read().decode("utf-8"))
+                  except urllib.error.HTTPError as err:
+                      if err.code == 404:
+                          return 404, None
+                      last_error = f"HTTP {err.code} from {url}"
+                      if err.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                          fail(last_error)
+                  except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+                      last_error = f"failed to query {url}: {err}"
+                      if attempt == 2:
+                          fail(last_error)
+                  time.sleep(2 * (attempt + 1))
+              fail(last_error)
+
+
+          def npm_published(version: str) -> bool:
+              status, data = fetch_json(f"https://registry.npmjs.org/@codewire%2fsdk/{version}")
+              if status == 404:
+                  return False
+              if not isinstance(data, dict) or data.get("name") != "@codewire/sdk" or data.get("version") != version:
+                  fail(f"unexpected npm metadata for @codewire/sdk@{version}")
+              return True
+
+
+          def pypi_published(version: str) -> bool:
+              status, data = fetch_json(f"https://pypi.org/pypi/codewire/{version}/json")
+              if status == 404:
+                  return False
+              info = data.get("info") if isinstance(data, dict) else None
+              urls = data.get("urls") if isinstance(data, dict) else None
+              if not isinstance(info, dict) or info.get("name") != "codewire" or info.get("version") != version:
+                  fail(f"unexpected PyPI metadata for codewire=={version}")
+              return bool(urls)
+
+
+          def crate_published(crate: str, version: str) -> bool:
+              status, data = fetch_json(f"https://crates.io/api/v1/crates/{crate}/{version}")
+              if status == 404:
+                  return False
+              ver = data.get("version") if isinstance(data, dict) else None
+              if not isinstance(ver, dict) or ver.get("crate") != crate or ver.get("num") != version:
+                  fail(f"unexpected crates.io metadata for {crate} {version}")
+              return True
+
+
+          def rust_published(version: str) -> bool:
+              proto = crate_published("codewire-proto", version)
+              sdk = crate_published("codewire", version)
+              if proto != sdk:
+                  fail(
+                      f"partial crates.io state for {version}: "
+                      f"codewire-proto published={proto}, codewire published={sdk}"
+                  )
+              return proto and sdk
+
+
+          def main() -> None:
+              event = os.environ.get("GITHUB_EVENT_NAME", "")
+              ref = os.environ.get("GITHUB_REF", "")
+              actor = os.environ.get("GITHUB_ACTOR", "")
+              repo = os.environ.get("GITHUB_REPOSITORY", "")
+              if repo != "codewiresh/codewire" or ref != "refs/heads/main":
+                  fail("SDK releases run only on codewiresh/codewire refs/heads/main")
+              if event == "workflow_dispatch":
+                  if actor != "noeljackson":
+                      fail("only the owner dispatches an SDK release, from main")
+              elif event != "push":
+                  fail(f"unsupported trigger event {event!r}")
+
+              root = pathlib.Path(".")
+              readers = {
+                  "typescript": read_ts_version,
+                  "python": read_python_version,
+                  "rust": read_rust_version,
+              }
+              versions = {"typescript": "", "python": "", "rust": ""}
+              selected = {"typescript": False, "python": False, "rust": False}
+              notes = []
+
+              if event == "workflow_dispatch":
+                  sdk = os.environ.get("INPUT_SDK", "")
+                  requested = os.environ.get("INPUT_VERSION", "")
+                  if sdk not in readers:
+                      fail(f"unknown SDK {sdk!r}")
+                  package_version = readers[sdk](root)
+                  if requested != package_version:
+                      fail(
+                          f"the package is {package_version}, not {requested}; "
+                          "raise its version in a pull request first"
+                      )
+                  versions[sdk] = package_version
+                  selected[sdk] = True
+                  publish = os.environ.get("INPUT_PUBLISH", "false") == "true"
+                  notes.append(f"- {sdk} {package_version}: manual dispatch (publish={str(publish).lower()})")
+              else:
+                  publish = True
+                  checks = {
+                      "typescript": npm_published,
+                      "python": pypi_published,
+                      "rust": rust_published,
+                  }
+                  for sdk, reader in readers.items():
+                      version = reader(root)
+                      versions[sdk] = version
+                      if checks[sdk](version):
+                          notes.append(f"- {sdk} {version}: already published, skipping")
+                      else:
+                          selected[sdk] = True
+                          notes.append(f"- {sdk} {version}: not yet published, queued for release")
+
+              output_path = os.environ.get("GITHUB_OUTPUT")
+              if not output_path:
+                  fail("GITHUB_OUTPUT is not set")
+              with open(output_path, "a", encoding="utf-8") as handle:
+                  for sdk in ("typescript", "python", "rust"):
+                      handle.write(f"{sdk}={'true' if selected[sdk] else 'false'}\n")
+                      handle.write(f"{sdk}_version={versions[sdk]}\n")
+                  handle.write(f"publish={'true' if publish else 'false'}\n")
+
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as handle:
+                      handle.write("### SDK release detection\n" + "\n".join(notes) + "\n")
+              for line in notes:
+                  print(line)
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+  build-typescript:
+    name: Build and check the typescript SDK
+    needs: detect
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.typescript == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -50,53 +289,85 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Refuse anything but the owner's dispatch of main at the package's version
-        env:
-          SDK: ${{ inputs.sdk }}
-          REQUESTED_VERSION: ${{ inputs.version }}
-        run: |
-          [[ "$GITHUB_EVENT_NAME|$GITHUB_REF|$GITHUB_ACTOR|$GITHUB_REPOSITORY" == 'workflow_dispatch|refs/heads/main|noeljackson|codewiresh/codewire' ]] || {
-            echo '::error::only the owner dispatches an SDK release, from main'
-            exit 1
-          }
-          case "$SDK" in
-            typescript) package_version="$(jq -er .version libs/sdk-ts/package.json)" ;;
-            python) package_version="$(python3 -c 'import tomllib; print(tomllib.load(open("libs/sdk-python/pyproject.toml", "rb"))["project"]["version"])')" ;;
-            # The two crates release together, at one version.
-            rust) package_version="$(cargo metadata --locked --no-deps --format-version 1 |
-              jq -r '[.packages[] | select(.name == "codewire" or .name == "codewire-proto") | .version] | unique | join(" ")')" ;;
-            *) echo "::error::unknown SDK $SDK"; exit 1 ;;
-          esac
-          [[ "$REQUESTED_VERSION" == "$package_version" ]] || {
-            echo "::error::the package is $package_version, not $REQUESTED_VERSION; raise its version in a pull request first"
-            exit 1
-          }
-
       - name: Node.js
-        if: ${{ inputs.sdk == 'typescript' }}
         run: scripts/ci/setup/setup-node.sh 22.23.4
 
       - name: Build and check the package
-        env:
-          SDK: ${{ inputs.sdk }}
-        run: |
-          case "$SDK" in
-            typescript) scripts/ci/release/package-sdk-ts.sh "$RUNNER_TEMP/sdk-dist" ;;
-            python) scripts/ci/release/package-sdk-python.sh "$RUNNER_TEMP/sdk-dist" ;;
-            rust) scripts/ci/release/package-sdk-rust.sh "$RUNNER_TEMP/sdk-dist" ;;
-          esac
+        run: scripts/ci/release/package-sdk-ts.sh "$RUNNER_TEMP/sdk-dist"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sdk-dist
+          name: sdk-dist-typescript
+          path: ${{ runner.temp }}/sdk-dist
+          if-no-files-found: error
+          retention-days: 14
+
+  build-python:
+    name: Build and check the python SDK
+    needs: detect
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and check the package
+        run: scripts/ci/release/package-sdk-python.sh "$RUNNER_TEMP/sdk-dist"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-dist-python
+          path: ${{ runner.temp }}/sdk-dist
+          if-no-files-found: error
+          retention-days: 14
+
+  build-rust:
+    name: Build and check the rust SDK
+    needs: detect
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and check the package
+        run: scripts/ci/release/package-sdk-rust.sh "$RUNNER_TEMP/sdk-dist"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-dist-rust
           path: ${{ runner.temp }}/sdk-dist
           if-no-files-found: error
           retention-days: 14
 
   npm:
     name: Stage @codewire/sdk on npm
-    needs: build
-    if: ${{ inputs.sdk == 'typescript' && inputs.publish }}
+    needs: [detect, build-typescript]
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.typescript == 'true' &&
+      needs.detect.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: npm
@@ -114,7 +385,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sdk-dist
+          name: sdk-dist-typescript
           path: ${{ runner.temp }}/sdk-dist
 
       # The trusted publisher allows only staged publishing: the version waits
@@ -122,8 +393,14 @@ jobs:
       # private repository's GitHub environments cannot require.
       - name: Stage for the owner's approval
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.detect.outputs.typescript_version }}
         run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid version: $VERSION"; exit 1; }
+          package_version="$(jq -er .version libs/sdk-ts/package.json)"
+          [[ "$VERSION" == "$package_version" ]] || {
+            echo "::error::package.json is $package_version, not $VERSION"
+            exit 1
+          }
           tarball="$RUNNER_TEMP/sdk-dist/codewire-sdk-$VERSION.tgz"
           [[ -f "$tarball" ]] || { echo "::error::the build wrote no codewire-sdk-$VERSION.tgz"; exit 1; }
           npm stage publish "$tarball" --access public
@@ -134,8 +411,14 @@ jobs:
 
   pypi:
     name: Publish codewire to PyPI
-    needs: build
-    if: ${{ inputs.sdk == 'python' && inputs.publish }}
+    needs: [detect, build-python]
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.python == 'true' &&
+      needs.detect.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: pypi
@@ -144,13 +427,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sdk-dist
+          name: sdk-dist-python
           path: ${{ runner.temp }}/sdk-dist
 
       - name: Refuse anything but this version's sdist and wheel
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.detect.outputs.python_version }}
         run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid version: $VERSION"; exit 1; }
           cd "$RUNNER_TEMP/sdk-dist"
           files="$(find . -type f -printf '%f\n' | sort)"
           [[ "$files" == "codewire-$VERSION-py3-none-any.whl"$'\n'"codewire-$VERSION.tar.gz" ]] || {
@@ -164,8 +448,14 @@ jobs:
 
   crates-io:
     name: Publish codewire-proto and codewire to crates.io
-    needs: build
-    if: ${{ inputs.sdk == 'rust' && inputs.publish }}
+    needs: [detect, build-rust]
+    if: >-
+      github.repository == 'codewiresh/codewire' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && github.actor == 'noeljackson')) &&
+      needs.detect.outputs.rust == 'true' &&
+      needs.detect.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
@@ -176,6 +466,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Verify crate versions match
+        env:
+          VERSION: ${{ needs.detect.outputs.rust_version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::invalid version: $VERSION"; exit 1; }
+          package_version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '[.packages[] | select(.name == "codewire" or .name == "codewire-proto") | .version] | unique | join(" ")')"
+          [[ "$VERSION" == "$package_version" ]] || {
+            echo "::error::crate versions are $package_version, not $VERSION"
+            exit 1
+          }
 
       # crates.io trades this workflow's OIDC token for a publish token that
       # lasts 30 minutes, and this job revokes it when it ends. The exchange is
@@ -198,7 +500,7 @@ jobs:
       - name: Publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.token.outputs.token }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.detect.outputs.rust_version }}
         run: |
           mkdir "$RUNNER_TEMP/sdk-source"
           scripts/ci/release/stage-sdk-rust-source.sh "$RUNNER_TEMP/sdk-source"
