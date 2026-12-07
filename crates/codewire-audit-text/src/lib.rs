@@ -327,6 +327,18 @@ fn lifecycle_line(line: &mut Line, lifecycle: &AuditLifecycle, actor: &str) {
             }
             done("Checkpoint taken")
         }
+        Action::ACTION_RESTORED => {
+            if !lifecycle.checkpoint.is_empty() {
+                line.details
+                    .push(vec![Piece::text(lifecycle.checkpoint.clone())]);
+            }
+            match lifecycle.restored_live {
+                Some(true) => line.details.push(vec![Piece::text("live")]),
+                Some(false) => line.details.push(vec![Piece::text("cold boot")]),
+                None => {}
+            }
+            done("Restored from checkpoint")
+        }
         Action::ACTION_DELETED => done("Deleted"),
         Action::ACTION_UNSPECIFIED => done("Changed"),
     };

@@ -38,7 +38,7 @@ use crate::worker::organization_deletion::{
     OrganizationDeletionWorkflowInput,
 };
 use crate::worker::setup_lease::SetupActivityIdentity;
-use crate::worker::{JobPayload, WorkerContext, create, lifecycle, resize, setup};
+use crate::worker::{JobPayload, WorkerContext, create, lifecycle, resize, restore, setup};
 use options::*;
 
 mod activity_run;
@@ -636,6 +636,48 @@ impl EnvironmentActivities {
         .await
     }
 
+    #[activity(name = "EnvironmentRestoreActivity")]
+    pub async fn restore(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        cmd: EnvironmentActivityCommand,
+    ) -> Result<(), ActivityError> {
+        let span = activity_span(
+            "EnvironmentRestoreActivity",
+            &cmd.environment_id,
+            &cmd.trace_context,
+            &ctx,
+        );
+        async move {
+            let attempt = ctx.info().attempt;
+            let Some(authority) = self.required_authority(&ctx, &cmd, "restored").await? else {
+                return Ok(());
+            };
+            if host::ran(
+                &self.wctx,
+                &ctx,
+                &authority,
+                host::Step::Unsupported("Restore"),
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            run_environment_activity(
+                ctx,
+                restore::run_environment_restore(
+                    &self.wctx,
+                    &cmd.environment_id,
+                    &authority,
+                    attempt >= 3,
+                ),
+            )
+            .await
+        }
+        .instrument(span)
+        .await
+    }
+
     #[activity(name = "EnvironmentReconcileActivity")]
     pub async fn reconcile(
         self: Arc<Self>,
@@ -826,6 +868,14 @@ impl EnvironmentWorkflow {
                 "resize" => {
                     ctx.execute_activity(
                         EnvironmentActivities::resize,
+                        activity_cmd,
+                        environment_activity_opts(),
+                    )
+                    .await?;
+                }
+                "restore" => {
+                    ctx.execute_activity(
+                        EnvironmentActivities::restore,
                         activity_cmd,
                         environment_activity_opts(),
                     )

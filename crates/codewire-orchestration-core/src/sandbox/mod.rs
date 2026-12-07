@@ -136,6 +136,10 @@ pub struct ClaimOpts {
     pub cpu_millicores: i64,
     pub memory_mib: i64,
     pub disk_gib: i64,
+    /// Optional explicit Kubernetes `SandboxClaim` name (used by in-place
+    /// checkpoint restore to stage `sandbox-<env_id>-r<gen>` alongside the
+    /// untouched prior incarnation, #6819). Defaults to `claim_name(&environment_id)`.
+    pub claim_name_override: Option<String>,
 }
 
 /// Build `sandbox-` + environment ID, truncated to the 63-character
@@ -149,6 +153,21 @@ pub fn claim_name(env_id: &str) -> String {
         env_id
     };
     format!("{PREFIX}{env_id}")
+}
+
+/// Generation-scoped `SandboxClaim` name for a staged in-place checkpoint
+/// restore (`sandbox-<env_id>-r<gen>`, #6819), keeping the prior incarnation's
+/// claim and PVC untouched until the restored Pod proves healthy.
+pub fn restore_claim_name(env_id: &str, operation_generation: i64) -> String {
+    const PREFIX: &str = "sandbox-";
+    let suffix = format!("-r{operation_generation}");
+    let max_env_len = 63usize.saturating_sub(PREFIX.len() + suffix.len());
+    let truncated = if env_id.len() > max_env_len {
+        env_id[..max_env_len].trim_end_matches('-')
+    } else {
+        env_id
+    };
+    format!("{PREFIX}{truncated}{suffix}")
 }
 
 pub fn environment_pod_selector(env_id: &str) -> BTreeMap<String, String> {
@@ -246,11 +265,15 @@ pub fn render_sandbox_claim(namespace: &str, opts: &ClaimOpts) -> Value {
         );
     }
 
+    let claim = opts
+        .claim_name_override
+        .clone()
+        .unwrap_or_else(|| claim_name(&opts.environment_id));
     json!({
         "apiVersion": EXTENSIONS_API_VERSION,
         "kind": "SandboxClaim",
         "metadata": {
-            "name": claim_name(&opts.environment_id),
+            "name": claim,
             "namespace": namespace,
             "labels": {
                 LABEL_ENV_ID: opts.environment_id,
@@ -344,6 +367,11 @@ mod tests {
         assert_eq!(name.len(), 63);
         assert!(name.starts_with("sandbox-"));
         assert_eq!(claim_name("env-1"), "sandbox-env-1");
+        assert_eq!(
+            restore_claim_name("550e8400-e29b-41d4-a716-446655440000", 7),
+            "sandbox-550e8400-e29b-41d4-a716-446655440000-r7"
+        );
+        assert!(restore_claim_name(&long, 99999).len() <= 63);
     }
 
     #[test]
@@ -386,5 +414,29 @@ mod tests {
             got["spec"]["additionalPodMetadata"]["labels"]["fixture"],
             "preserve"
         );
+    }
+
+    #[test]
+    fn pick_preferred_sandbox_claim_prefers_highest_restore_generation_deterministically() {
+        let make = |name: &str| {
+            let mut obj = kube::api::DynamicObject::new(
+                name,
+                &kube::discovery::ApiResource::from_gvk(&kube::core::GroupVersionKind::gvk(
+                    "extensions.agents.x-k8s.io",
+                    "v1alpha1",
+                    "SandboxClaim",
+                )),
+            );
+            obj.metadata.name = Some(name.to_owned());
+            obj
+        };
+        let picked = client::pick_preferred_sandbox_claim(vec![
+            make("sandbox-env-1-r2"),
+            make("sandbox-env-1-r10"),
+            make("sandbox-env-1"),
+            make("sandbox-env-1-r3"),
+        ])
+        .expect("preferred claim");
+        assert_eq!(picked.metadata.name.as_deref(), Some("sandbox-env-1-r10"));
     }
 }

@@ -129,9 +129,9 @@ type AuditSize struct {
 }
 
 // AuditLifecycle is a lifecycle change. Action is "created", "started",
-// "stopped", "restarted", "resized", "snapshot_taken", "checkpoint_taken" or
-// "deleted". Reason is why the platform did it, such as "idle", and "" when a
-// person did.
+// "stopped", "restarted", "resized", "snapshot_taken", "checkpoint_taken",
+// "restored" or "deleted". Reason is why the platform did it, such as "idle",
+// and "" when a person did.
 type AuditLifecycle struct {
 	Action       string     `json:"action"`
 	Reason       string     `json:"reason"`
@@ -144,6 +144,7 @@ type AuditLifecycle struct {
 	// then; 0 when not known.
 	IdleStopSeconds uint32 `json:"idle_stop_seconds"`
 	Checkpoint      string `json:"checkpoint"`
+	RestoredLive    *bool  `json:"restored_live,omitempty"`
 }
 
 // AuditPolicyChange is a network policy change. Action is "selected",
@@ -256,7 +257,7 @@ func ensureAuditConverterCoverage() error {
 			{"AuditSize", map[protoreflect.FieldNumber]protoreflect.Name{1: "vcpu", 2: "memory_mib"}},
 			{"AuditLifecycle", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "action", 2: "reason", 3: "preset", 4: "from_snapshot", 5: "from", 6: "to", 7: "snapshot",
-				8: "idle_stop_seconds", 9: "checkpoint"}},
+				8: "idle_stop_seconds", 9: "checkpoint", 10: "restored_live"}},
 			{"AuditPolicyChange", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "action", 2: "from", 3: "to", 4: "policy", 5: "from_revision", 6: "to_revision",
 				7: "added", 8: "removed", 9: "revision", 10: "failure_code"}},
@@ -321,7 +322,8 @@ func fromProtoAuditEvent(event *codewirev1.AuditEvent) AuditEvent {
 			Reason: auditEnumName(value.GetReason(), "AUDIT_PLATFORM_REASON_"), Preset: value.GetPreset(),
 			FromSnapshot: value.GetFromSnapshot(), From: fromProtoAuditSize(value.GetFrom()),
 			To: fromProtoAuditSize(value.GetTo()), Snapshot: value.GetSnapshot(),
-			IdleStopSeconds: value.GetIdleStopSeconds(), Checkpoint: value.GetCheckpoint()}
+			IdleStopSeconds: value.GetIdleStopSeconds(), Checkpoint: value.GetCheckpoint(),
+			RestoredLive: value.RestoredLive}
 	case *codewirev1.AuditEvent_Policy:
 		value := detail.Policy
 		result.Policy = &AuditPolicyChange{Action: auditEnumName(value.GetAction(), "ACTION_"),

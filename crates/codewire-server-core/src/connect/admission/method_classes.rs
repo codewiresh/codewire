@@ -299,6 +299,8 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.CheckpointService/CreateCheckpoint", Needs(P::WriteSnapshots)),
     ("/codewire.v1.CheckpointService/ListCheckpoints", EveryKey),
     ("/codewire.v1.CheckpointService/GetCheckpoint", EveryKey),
+    ("/codewire.v1.CheckpointService/RestoreCheckpoint", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.CheckpointService/GetCheckpointRestoreOperation", EveryKey),
     ("/codewire.v1.CheckpointService/DeleteCheckpoint", Needs(P::DeleteSnapshots)),
 
     ("/codewire.v1.SnapshotService/CreateSnapshot", Needs(P::WriteSnapshots)),

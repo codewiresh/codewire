@@ -645,4 +645,42 @@ fn checkpoint_taken_renders_name_or_generic() {
         render(&unnamed).plain(clock),
         "Checkpoint taken by ana@example.com"
     );
+
+    let restored_live = event(
+        AuditEventKind::AUDIT_EVENT_KIND_LIFECYCLE,
+        at(0, 10, 17),
+        None,
+        1,
+        ana(),
+        AuditLifecycle {
+            action: audit_lifecycle::Action::ACTION_RESTORED.into(),
+            checkpoint: "before-refactor".to_owned(),
+            restored_live: Some(true),
+            ..Default::default()
+        }
+        .into(),
+    );
+    assert_eq!(
+        render(&restored_live).plain(clock),
+        "Restored from checkpoint by ana@example.com · before-refactor · live"
+    );
+
+    let restored_cold = event(
+        AuditEventKind::AUDIT_EVENT_KIND_LIFECYCLE,
+        at(0, 10, 18),
+        None,
+        1,
+        ana(),
+        AuditLifecycle {
+            action: audit_lifecycle::Action::ACTION_RESTORED.into(),
+            checkpoint: "before-refactor".to_owned(),
+            restored_live: Some(false),
+            ..Default::default()
+        }
+        .into(),
+    );
+    assert_eq!(
+        render(&restored_cold).plain(clock),
+        "Restored from checkpoint by ana@example.com · before-refactor · cold boot"
+    );
 }

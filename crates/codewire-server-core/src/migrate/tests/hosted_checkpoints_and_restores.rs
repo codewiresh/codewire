@@ -255,3 +255,282 @@ async fn hosted_checkpoints_and_restores_upgrade_constrains_and_rolls_back() -> 
     .await;
     result.and(db.drop().await)
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn checkpoint_restore_interception_ca_parks_hands_off_mismatches_and_rolls_back()
+-> anyhow::Result<()> {
+    let db = TestDatabase::create(&std::env::var("TEST_DATABASE_URL")?).await?;
+    let result = async {
+        let mut connection = PgConnection::connect(&db.url).await?;
+        through(100).run(&mut connection).await?;
+        connection.close().await?;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db.url)
+            .await?;
+        let previous = fingerprint(&pool).await?;
+
+        through(101).run(&pool).await?;
+        let trigger_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_trigger
+                  WHERE tgname = 'codewire_interception_ca_clear_restore' AND NOT tgisinternal
+             )",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(
+            trigger_exists,
+            "0101 must install codewire_interception_ca_clear_restore"
+        );
+
+        let pod_1 = "7c9e6679-7425-40de-944b-e07fc1f90ae1";
+        let pod_2 = "0f8fad5b-d9cb-469f-a165-708677289502";
+        let pod_3 = "3f2504e0-4f89-41d3-9a0c-0305e82c3303";
+        let pod_4 = "9a1f8f0c-2f2e-4f17-9e6d-1234567890a4";
+        let cert_hex = "30aa";
+
+        seed_platform_credential_owners(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO organizations(id,name,slug,created_by) \
+             VALUES ('ca-restore-org','Org','ca-restore-org','credential-user-a'); \
+             INSERT INTO environments(id,org_id,created_by,name,type,state,desired_state,project_spec,runtime_profile) \
+             VALUES ('ca-restore-env','ca-restore-org','credential-user-a','env','sandbox','running','started','{}'::jsonb,'standard');",
+        )
+        .execute(&pool)
+        .await?;
+
+        let ca_sql = |pod: &str, hex: &str| {
+            format!(
+                "INSERT INTO platform_interception_cas (pod_uid, pod_namespace, pod_name, \
+                 certificate_der, not_before, not_after, kek_provider, key_name, key_version, \
+                 wrapped_dek, wrapped_format, ciphertext, nonce, format) VALUES ('{pod}', 'sandboxes', \
+                 'workspace', decode('{hex}', 'hex'), now(), now() + interval '1 day', \
+                 'openbao-transit', 'codewire-credentials', 1, '\\x01', 1, \
+                 decode(repeat('00', 154), 'hex'), decode(repeat('00', 12), 'hex'), 1)"
+            )
+        };
+        let bind_sql = |pod: &str| {
+            format!(
+                "INSERT INTO sandbox_workspace_bindings(pod_uid, environment_id, namespace, pod_name, \
+                 claim_uid, sandbox_uid, operation_generation, managed_credential_clients, \
+                 credential_scope) VALUES ('{pod}', 'ca-restore-env', 'sandboxes', 'pod-{pod}', \
+                 '{}', '{}', 7, '', 'pod')",
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4()
+            )
+        };
+
+        // 1. Matching ca_cert_sha256: releasing POD_1 while restoring parks the CA,
+        //    and binding POD_2 hands it off atomically with key_pod_uid = POD_1.
+        sqlx::query(&ca_sql(pod_1, cert_hex)).execute(&pool).await?;
+        sqlx::query(&bind_sql(pod_1)).execute(&pool).await?;
+        let cert_sha: String = sqlx::query_scalar(
+            "SELECT encode(sha256(certificate_der), 'hex') FROM platform_interception_cas WHERE pod_uid = $1",
+        )
+        .bind(pod_1)
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_checkpoints(id,org_id,environment_id,created_by,name,state,live_checkpoint_record) \
+             VALUES ('ca-ckpt-match','ca-restore-org','ca-restore-env','credential-user-a','match','ready',jsonb_build_object('ca_cert_sha256', $1))",
+        )
+        .bind(&cert_sha)
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(
+            "UPDATE environments SET state = 'restoring' WHERE id = 'ca-restore-env'; \
+             INSERT INTO environment_restore_operations(id,environment_id,org_id,checkpoint_id,requested_by,state,previous_state,operation_generation) \
+             VALUES ('ca-op-1','ca-restore-env','ca-restore-org','ca-ckpt-match','credential-user-a','stopping','running',2);",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_1)
+            .execute(&pool)
+            .await?;
+
+        let parked: (String, bool) = sqlx::query_as(
+            "SELECT pod_uid, hibernated_at IS NOT NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(parked == (pod_1.to_owned(), true), "matching CA must park on release");
+
+        sqlx::query("UPDATE environment_restore_operations SET state = 'restoring' WHERE id = 'ca-op-1'")
+            .execute(&pool)
+            .await?;
+        sqlx::query(&bind_sql(pod_2)).execute(&pool).await?;
+        let handed: (String, Option<String>, bool) = sqlx::query_as(
+            "SELECT pod_uid, key_pod_uid, hibernated_at IS NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(
+            handed == (pod_2.to_owned(), Some(pod_1.to_owned()), true),
+            "matching parked CA must hand off to restoring Pod: {handed:?}"
+        );
+        sqlx::query("UPDATE environment_restore_operations SET state = 'succeeded', completed_at = now() WHERE id = 'ca-op-1'")
+            .execute(&pool)
+            .await?;
+
+        // 2. Failed restore clears any parked CA so rollback never strands it.
+        sqlx::raw_sql(
+            "INSERT INTO environment_restore_operations(id,environment_id,org_id,checkpoint_id,requested_by,state,previous_state,operation_generation) \
+             VALUES ('ca-op-fail','ca-restore-env','ca-restore-org','ca-ckpt-match','credential-user-a','stopping','running',3);",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_2)
+            .execute(&pool)
+            .await?;
+        let parked_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM platform_interception_cas WHERE environment_id = 'ca-restore-env' AND hibernated_at IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(parked_count == 1);
+        sqlx::query("UPDATE environment_restore_operations SET state = 'failed', completed_at = now() WHERE id = 'ca-op-fail'")
+            .execute(&pool)
+            .await?;
+        let after_fail: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(after_fail == 0, "failed restore must clear parked CA");
+
+        // 3. Mismatched ca_cert_sha256: releasing POD_3 deletes the CA immediately (never parks).
+        sqlx::query(&ca_sql(pod_3, "30bb")).execute(&pool).await?;
+        sqlx::query(&bind_sql(pod_3)).execute(&pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO environment_restore_operations(id,environment_id,org_id,checkpoint_id,requested_by,state,previous_state,operation_generation) \
+             VALUES ('ca-op-mismatch','ca-restore-env','ca-restore-org','ca-ckpt-match','credential-user-a','stopping','running',4);",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_3)
+            .execute(&pool)
+            .await?;
+        let after_mismatch: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(after_mismatch == 0, "mismatched CA must be deleted, never parked");
+        sqlx::query("UPDATE environment_restore_operations SET state = 'failed', completed_at = now() WHERE id = 'ca-op-mismatch'")
+            .execute(&pool)
+            .await?;
+
+        // 4. Hibernated Sandbox with parked CA_hib restoring a checkpoint with a
+        //    mismatched ca_cert_sha256:
+        //    - binding the staged Pod must NOT hand off CA_hib and must NOT delete CA_hib;
+        //    - minting and releasing a fresh staged CA on pre-commit rollback must delete
+        //      only the staged CA and keep CA_hib intact;
+        //    - committing a subsequent restore (clearing hibernated_at = NULL) clears CA_hib.
+        let pod_hib = "11111111-7425-40de-944b-e07fc1f90ae1";
+        let pod_staged_2 = "22222222-7425-40de-944b-e07fc1f90ae2";
+        sqlx::raw_sql(
+            "UPDATE environments \
+                SET state = 'stopped', desired_state = 'stopped', \
+                    hibernated_at = now(), hibernate_record = '{\"v\":1}'::jsonb, \
+                    hibernate_reason = 'user' \
+              WHERE id = 'ca-restore-env'",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(&ca_sql(pod_hib, "30cc")).execute(&pool).await?;
+        sqlx::query(&bind_sql(pod_hib)).execute(&pool).await?;
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_hib)
+            .execute(&pool)
+            .await?;
+        // Enter restoring against ca-ckpt-match (which expects cert_hex "30aa", NOT "30cc").
+        sqlx::raw_sql(
+            "UPDATE environments SET state = 'restoring' WHERE id = 'ca-restore-env'; \
+             INSERT INTO environment_restore_operations(id,environment_id,org_id,checkpoint_id,requested_by,state,previous_state,operation_generation) \
+             VALUES ('ca-op-hib-mismatch','ca-restore-env','ca-restore-org','ca-ckpt-match','credential-user-a','restoring','stopped',5);",
+        )
+        .execute(&pool)
+        .await?;
+        // Staged Pod binds without pre-existing CA -> ELSE branch: no handoff, CA_hib preserved.
+        sqlx::query(&bind_sql(pod_4)).execute(&pool).await?;
+        let hib_row: (String, bool) = sqlx::query_as(
+            "SELECT pod_uid, hibernated_at IS NOT NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(
+            hib_row == (pod_hib.to_owned(), true),
+            "mismatched restore on hibernated Sandbox must not hand off or delete CA_hib: {hib_row:?}"
+        );
+        // Release pod_4 before testing branch 1 with pod_staged_2 (unique live binding per env).
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_4)
+            .execute(&pool)
+            .await?;
+        // Even if the staged Pod already minted its own CA before binding (branch 1) and
+        // then rolls back, CA_hib must stay untouched and only the staged CA is deleted.
+        sqlx::query(&ca_sql(pod_staged_2, "30dd")).execute(&pool).await?;
+        sqlx::query(&bind_sql(pod_staged_2)).execute(&pool).await?;
+        sqlx::query("UPDATE sandbox_workspace_bindings SET released_at = now() WHERE pod_uid = $1")
+            .bind(pod_staged_2)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE environment_restore_operations SET state = 'failed', completed_at = now() WHERE id = 'ca-op-hib-mismatch'")
+            .execute(&pool)
+            .await?;
+        let after_hib_rollback: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT pod_uid, hibernated_at IS NOT NULL FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        anyhow::ensure!(
+            after_hib_rollback == vec![(pod_hib.to_owned(), true)],
+            "rollback on hibernated Sandbox must preserve CA_hib and delete staged CA: {after_hib_rollback:?}"
+        );
+        // Commit clears hibernated_at = NULL -> 0086 trigger discards unused CA_hib.
+        sqlx::raw_sql(
+            "UPDATE environments SET state = 'running', hibernated_at = NULL, \
+                    hibernate_record = NULL, hibernate_reason = NULL \
+              WHERE id = 'ca-restore-env'",
+        )
+        .execute(&pool)
+        .await?;
+        let after_hib_commit: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM platform_interception_cas WHERE environment_id = 'ca-restore-env'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        anyhow::ensure!(after_hib_commit == 0, "commit clearing hibernated_at must discard unused CA_hib");
+
+        // 5. Rollback drops the new trigger/function and restores 0086's two functions,
+        //    matching the exact pre-0101 schema fingerprint.
+        sqlx::raw_sql(
+            "DROP TRIGGER codewire_interception_ca_clear_restore ON public.environment_restore_operations; \
+             DROP FUNCTION public.codewire_interception_ca_clear_restore();",
+        )
+        .execute(&pool)
+        .await?;
+        // Re-apply 0086's exact attach and release function definitions.
+        let m0086 = include_str!("../../../migrations/0086_hibernate_interception_ca.sql");
+        let start = m0086
+            .find("CREATE OR REPLACE FUNCTION public.codewire_interception_ca_attach()")
+            .expect("attach in 0086");
+        let end = m0086
+            .find("-- Sweep: never forget a parked hibernate CA.")
+            .expect("sweep in 0086");
+        sqlx::raw_sql(&m0086[start..end]).execute(&pool).await?;
+        anyhow::ensure!(
+            fingerprint(&pool).await? == previous,
+            "rollback must restore pre-0101 schema fingerprint"
+        );
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+    result.and(db.drop().await)
+}

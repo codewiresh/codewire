@@ -856,6 +856,17 @@ impl RuntimeObservations for KubernetesDriver {
             .await
     }
 
+    async fn set_claim_vm_restore_generation(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .set_vm_restore_generation_named(claim_name, generation)
+            .await
+    }
+
     async fn delete_refused_member(
         &self,
         placement: &Placement,
@@ -913,6 +924,17 @@ impl RuntimeLifecycle for KubernetesDriver {
     ) -> anyhow::Result<RuntimeProbe> {
         self.sandbox_client(placement)
             .probe_environment_with_hint(environment_id, known_member)
+            .await
+    }
+
+    async fn probe_claim(
+        &self,
+        placement: &Placement,
+        _environment_id: &str,
+        claim_name: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        self.sandbox_client(placement)
+            .probe_named_sandbox_claim(claim_name)
             .await
     }
 
@@ -1019,6 +1041,31 @@ impl RuntimeLifecycle for KubernetesDriver {
     ) -> anyhow::Result<()> {
         self.sandbox_client(placement)
             .wait_for_ready(environment_id, timeout)
+            .await
+    }
+
+    async fn wait_claim_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        claim_name: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .wait_for_ready_named(environment_id, claim_name, timeout)
+            .await
+    }
+
+    async fn delete_incarnation(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+        known_member: &str,
+        recorded_pvc_name: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.sandbox_client(placement)
+            .delete_incarnation_resources(claim_name, known_member, recorded_pvc_name, timeout)
             .await
     }
 
@@ -1834,7 +1881,7 @@ mod tests {
 
         assert_eq!(readiness, ClaimReadiness::Absent);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert_eq!(requests.len(), 3, "{requests:?}");
         assert!(
             requests[0].starts_with("GET ")
                 && requests[0].ends_with("/namespaces/dev-sandboxes/sandboxclaims/sandbox-env-1"),
@@ -1842,7 +1889,12 @@ mod tests {
         );
         assert!(
             requests[1].starts_with("GET ")
-                && requests[1].ends_with("/namespaces/dev-sandboxes/pods"),
+                && requests[1].ends_with("/namespaces/dev-sandboxes/sandboxclaims"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[2].starts_with("GET ")
+                && requests[2].ends_with("/namespaces/dev-sandboxes/pods"),
             "{requests:?}"
         );
     }
@@ -3005,10 +3057,15 @@ mod tests {
 
         assert!(!probe.claim_exists);
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(
             requests[0].starts_with("GET ")
                 && requests[0].contains("/namespaces/dev-sandboxes/sandboxclaims/"),
+            "{requests:?}"
+        );
+        assert!(
+            requests[1].starts_with("GET ")
+                && requests[1].ends_with("/namespaces/dev-sandboxes/sandboxclaims"),
             "{requests:?}"
         );
     }
@@ -3159,6 +3216,7 @@ mod tests {
                 earlier_projection_selection_sha256: Vec::new(),
                 managed_credential_clients: Default::default(),
                 source_snapshot_id: None,
+                source_capture_kind: None,
                 vm_restore_generation: None,
                 confidential_storage_manifest_uri: String::new(),
             },

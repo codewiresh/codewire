@@ -41,6 +41,7 @@ pub mod organization_deletion;
 pub mod port_dns;
 pub mod postgres_secrets;
 pub mod resize;
+pub mod restore;
 #[cfg(test)]
 mod sandbox_stopped_database_tests;
 pub mod scripts;
@@ -213,6 +214,12 @@ mod tests {
             (
                 "resize",
                 future_size(&|| resize::run_environment_resize(never(), never(), never(), never())),
+            ),
+            (
+                "restore",
+                future_size(&|| {
+                    restore::run_environment_restore(never(), never(), never(), never())
+                }),
             ),
         ];
         for (activity, size) in sizes {

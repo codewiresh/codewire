@@ -75,6 +75,16 @@ pub const SNAPSHOT_CREATE: Limit = Limit {
     per_user: true,
 };
 
+/// In-place checkpoint restores per user (#6819). Not in [`LIMITS`], so no
+/// admin setting can disable it.
+pub const ENVIRONMENT_RESTORE: Limit = Limit {
+    name: "environment_restore",
+    key_prefix: "env_restore",
+    window_secs: 60,
+    default_max: 10,
+    per_user: true,
+};
+
 /// Account deletions one admin may ask for in an hour (#4541). Not in
 /// [`LIMITS`], so no admin setting or override can raise it: it bounds what a
 /// stolen admin session can do.

@@ -345,6 +345,14 @@ fn proto_lifecycle(lifecycle: Lifecycle) -> AuditLifecycle {
             proto.checkpoint = checkpoint;
             Action::ACTION_CHECKPOINT_TAKEN
         }
+        Lifecycle::Restored {
+            checkpoint,
+            restored_live,
+        } => {
+            proto.checkpoint = checkpoint;
+            proto.restored_live = restored_live;
+            Action::ACTION_RESTORED
+        }
         Lifecycle::Deleted { reason } => {
             proto.reason = proto_reason(reason).into();
             Action::ACTION_DELETED

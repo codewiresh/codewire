@@ -141,6 +141,12 @@ fn detail(detail: Option<&Detail>) -> (String, Map<String, Value>) {
                 audit_lifecycle::Action::ACTION_CHECKPOINT_TAKEN => {
                     fields.insert("checkpoint".into(), json!(lifecycle.checkpoint));
                 }
+                audit_lifecycle::Action::ACTION_RESTORED => {
+                    fields.insert("checkpoint".into(), json!(lifecycle.checkpoint));
+                    if let Some(restored_live) = lifecycle.restored_live {
+                        fields.insert("restored_live".into(), json!(restored_live));
+                    }
+                }
                 _ => {}
             }
             name(action, "ACTION_")

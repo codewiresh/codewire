@@ -192,6 +192,90 @@ impl LiveCheckpointMetadata {
     }
 }
 
+/// Stable reason why a `standard` checkpoint cannot be restored live into its
+/// target Sandbox (`allow_cold_fallback = false` refuses before stopping the
+/// Sandbox with this code, #6819).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointLiveRestoreIncompatibility {
+    UnsupportedRuntime,
+    StandardRuntimeUnavailable,
+    MissingMetadata,
+    RuntimeImageDigestMismatch,
+    ShapeMismatch,
+    ImageDiskMismatch,
+}
+
+impl CheckpointLiveRestoreIncompatibility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedRuntime => "unsupported_runtime",
+            Self::StandardRuntimeUnavailable => "standard_runtime_unavailable",
+            Self::MissingMetadata => "live_checkpoint_metadata_missing",
+            Self::RuntimeImageDigestMismatch => "runtime_image_digest_mismatch",
+            Self::ShapeMismatch => "shape_mismatch",
+            Self::ImageDiskMismatch => "image_disk_mismatch",
+        }
+    }
+}
+
+/// Target Sandbox shape and runtime attributes evaluated against a checkpoint's
+/// `live_checkpoint_record` (#6819).
+#[derive(Debug, Clone, Copy)]
+pub struct LiveRestoreTarget<'a> {
+    pub runtime_profile: &'a str,
+    pub isolation_tier: &'a str,
+    pub image: &'a str,
+    pub cpu_millicores: i64,
+    pub memory_mib: i64,
+    pub disk_gib: i64,
+}
+
+/// Evaluates whether a checkpoint's `live_checkpoint_record` can restore live
+/// Cloud Hypervisor RAM into a target Sandbox (#6819, shared by API admission
+/// and the worker restore planner so both decide identically).
+pub fn plan_checkpoint_live_restore(
+    target: &LiveRestoreTarget<'_>,
+    standard_runtime: Option<&crate::sandbox::template::StandardRuntime>,
+    live_checkpoint_record: Option<&serde_json::Value>,
+) -> Result<u64, CheckpointLiveRestoreIncompatibility> {
+    if target.runtime_profile != crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        || target.isolation_tier != "standard"
+    {
+        return Err(CheckpointLiveRestoreIncompatibility::UnsupportedRuntime);
+    }
+    let Some(runtime) = standard_runtime else {
+        return Err(CheckpointLiveRestoreIncompatibility::StandardRuntimeUnavailable);
+    };
+    let Some(current_runtime_digest) = runtime.runtime_image_digest() else {
+        return Err(CheckpointLiveRestoreIncompatibility::StandardRuntimeUnavailable);
+    };
+    let Some(meta) = live_checkpoint_record.and_then(LiveCheckpointMetadata::from_metadata_json)
+    else {
+        return Err(CheckpointLiveRestoreIncompatibility::MissingMetadata);
+    };
+    if meta.runtime_image_digest != current_runtime_digest {
+        return Err(CheckpointLiveRestoreIncompatibility::RuntimeImageDigestMismatch);
+    }
+    if crate::sandbox::template::standard_vcpus_for_millicores(target.cpu_millicores)
+        != i64::from(meta.vcpu_count)
+        || target.memory_mib != i64::from(meta.memory_mib)
+        || target.disk_gib != i64::from(meta.disk_gib)
+    {
+        return Err(CheckpointLiveRestoreIncompatibility::ShapeMismatch);
+    }
+    if runtime.uses_oci_pull(target.image) {
+        if meta.image_disk_id != CUSTOM_IMAGE_DISK_ID_SENTINEL {
+            return Err(CheckpointLiveRestoreIncompatibility::ImageDiskMismatch);
+        }
+    } else {
+        let disk = runtime.disk_for_or_primary(target.image);
+        if disk.verity_root_hash() != meta.image_disk_id || disk.verity_salt() != meta.build_id {
+            return Err(CheckpointLiveRestoreIncompatibility::ImageDiskMismatch);
+        }
+    }
+    Ok(meta.restore_generation)
+}
+
 /// A host-observed record emitted when live snapshot `vm.snapshot` failed or
 /// timed out and `pod-runtime` cleaned up partial files, leaving the VM paused
 /// for disk-only capture.

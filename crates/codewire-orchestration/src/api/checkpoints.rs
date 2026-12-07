@@ -25,13 +25,72 @@ use super::environments::{
     require_environment_access, require_org_member, take_user_rate_limit,
 };
 use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in, valid_snapshot_name};
-use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+use crate::sandbox::template::{RUNTIME_PROFILE_STANDARD, StandardRuntime};
+use crate::worker::restore::PreviousBackendSnapshot;
+use codewire_orchestration_core::snapshot_records::{
+    LiveCheckpointMetadata, LiveRestoreTarget, plan_checkpoint_live_restore,
+};
 
 /// Maximum non-deleting checkpoints retained on a single Sandbox (#6819).
 pub(crate) const MAX_CHECKPOINTS_PER_ENVIRONMENT: i64 = 10;
 
 const COLUMNS: &str = "id, org_id, environment_id, name, state, failure_code, size_bytes, \
                        live_checkpoint_record, created_at, updated_at";
+const RESTORE_COLUMNS: &str = "id, org_id, environment_id, checkpoint_id, state, previous_state, \
+                               allow_cold_fallback, restored_live, fallback_reason, error_code, \
+                               error_message, created_at, updated_at, completed_at";
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CheckpointRestoreOperationRow {
+    pub id: String,
+    pub org_id: String,
+    pub environment_id: String,
+    pub checkpoint_id: String,
+    pub state: String,
+    pub previous_state: String,
+    pub allow_cold_fallback: bool,
+    pub restored_live: Option<bool>,
+    pub fallback_reason: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, FromRow)]
+struct RestoreTargetEnv {
+    state: String,
+    deletion_requested: bool,
+    isolation_tier: String,
+    runtime_profile: String,
+    cpu_millicores: i32,
+    memory_mb: i32,
+    disk_gb: i32,
+    operation_generation: i64,
+    image: String,
+}
+
+#[derive(Debug, FromRow)]
+struct RestoreBackendSnapshotRow {
+    namespace: String,
+    sandbox_claim_name: String,
+    sandbox_claim_uid: String,
+    pod_name: String,
+    pod_uid: Option<String>,
+    pod_ip: Option<String>,
+    workspace_pvc_name: Option<String>,
+    workspace_pvc_uid: Option<String>,
+    setup_complete: bool,
+    setup_failed: bool,
+    setup_owner_present: bool,
+}
+
+#[derive(Debug, FromRow)]
+struct RestoreCheckpointRow {
+    state: String,
+    live_checkpoint_record: Option<serde_json::Value>,
+}
 
 #[derive(Clone, Debug, FromRow)]
 pub struct CheckpointRow {
@@ -498,5 +557,425 @@ pub async fn delete_checkpoint_core(
             Err(error) => Err(error.into()),
         }
     })
+    .await
+}
+
+fn restore_op_not_found() -> AppError {
+    coded(
+        StatusCode::NOT_FOUND,
+        "restore_operation_not_found",
+        "checkpoint restore operation not found",
+    )
+}
+
+async fn load_and_check_restore_target_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: &str,
+    environment_id: &str,
+) -> AppResult<(RestoreTargetEnv, Option<RestoreBackendSnapshotRow>)> {
+    let env: RestoreTargetEnv = sqlx::query_as(
+        "SELECT e.state,
+                e.deletion_requested_at IS NOT NULL AS deletion_requested,
+                e.isolation_tier,
+                e.runtime_profile,
+                e.cpu_millicores,
+                e.memory_mb,
+                e.disk_gb,
+                e.environment_operation_generation AS operation_generation,
+                COALESCE(
+                    NULLIF(btrim(stc.image_ref), ''),
+                    NULLIF(btrim(e.project_spec->>'image'), ''),
+                    NULLIF(btrim(p.project_spec->>'image'), ''),
+                    ''
+                ) AS image
+           FROM environments e
+           LEFT JOIN sandbox_template_config stc ON stc.preset_id = e.preset_id
+           LEFT JOIN environment_presets p ON p.id = e.preset_id
+          WHERE e.id = $1 AND e.org_id = $2
+          FOR UPDATE OF e",
+    )
+    .bind(environment_id)
+    .bind(org_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        coded(
+            StatusCode::NOT_FOUND,
+            "environment_not_found",
+            "environment not found",
+        )
+    })?;
+
+    if env.isolation_tier == "confidential" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoints_unavailable",
+            "confidential environments do not support checkpoints",
+        ));
+    }
+    if env.runtime_profile != RUNTIME_PROFILE_STANDARD {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoints_unavailable",
+            "only standard environments support checkpoints",
+        ));
+    }
+    if env.deletion_requested {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "environment is being deleted",
+        ));
+    }
+    if !matches!(env.state.as_str(), "running" | "stopped") {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "environment must be running or stopped to restore a checkpoint",
+        ));
+    }
+
+    let backend: Option<RestoreBackendSnapshotRow> = sqlx::query_as(
+        "SELECT namespace,
+                sandbox_claim_name,
+                sandbox_claim_uid,
+                pod_name,
+                pod_uid,
+                pod_ip,
+                workspace_pvc_name,
+                workspace_pvc_uid,
+                setup_complete,
+                COALESCE(btrim(setup_error), '') <> '' AS setup_failed,
+                setup_owner_status IS NOT NULL AS setup_owner_present
+           FROM sandbox_environment_backend
+          WHERE environment_id = $1
+          FOR UPDATE",
+    )
+    .bind(environment_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if env.state == "running"
+        && backend
+            .as_ref()
+            .is_some_and(|b| b.setup_owner_present || (!b.setup_complete && !b.setup_failed))
+    {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "environment setup is still in progress; try again when it finishes",
+        ));
+    }
+
+    let active_restore: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM environment_restore_operations
+              WHERE environment_id = $1
+                AND state IN ('pending', 'stopping', 'staging', 'restoring')
+         )",
+    )
+    .bind(environment_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if active_restore {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "restore_in_progress",
+            "a checkpoint restore is already in progress for this environment",
+        ));
+    }
+
+    let capturing: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM environment_checkpoints
+              WHERE environment_id = $1 AND state = 'capturing'
+         ) OR EXISTS (
+             SELECT 1 FROM environment_fork_captures
+              WHERE source_environment_id = $1 AND state = 'capturing'
+         )",
+    )
+    .bind(environment_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if capturing {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "checkpoint_in_progress",
+            "a capture is already in progress for this environment",
+        ));
+    }
+
+    Ok((env, backend))
+}
+
+/// Admit an in-place checkpoint restore in a single transaction, validating
+/// state, setup lease, disk sizing, and live compatibility before mutating
+/// `environments.state` to `'restoring'` (#6819).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn admit_checkpoint_restore(
+    pool: &PgPool,
+    credit_enforcement: CreditEnforcement,
+    standard_runtime: Option<&StandardRuntime>,
+    user_id: &str,
+    org_id: &str,
+    environment_id: &str,
+    checkpoint_id: &str,
+    confirm_discard_state: bool,
+    allow_cold_fallback: bool,
+) -> AppResult<CheckpointRestoreOperationRow> {
+    if !confirm_discard_state {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "restoring a checkpoint discards current sandbox state; confirm to proceed",
+        ));
+    }
+
+    let mut tx = pool.begin().await?;
+    check_not_suspended_in(&mut tx, org_id).await?;
+    if credit_enforcement.is_on() {
+        check_credit_in(&mut tx, org_id).await?;
+    }
+
+    let (env, backend) = load_and_check_restore_target_in(&mut tx, org_id, environment_id).await?;
+
+    let checkpoint: RestoreCheckpointRow = sqlx::query_as(
+        "SELECT state, live_checkpoint_record
+           FROM environment_checkpoints
+          WHERE id = $1 AND environment_id = $2 AND org_id = $3 AND created_by = $4
+          FOR SHARE",
+    )
+    .bind(checkpoint_id)
+    .bind(environment_id)
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+
+    if checkpoint.state != "ready" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoint_not_ready",
+            "checkpoint is not ready to restore",
+        ));
+    }
+
+    if let Some(meta) = checkpoint
+        .live_checkpoint_record
+        .as_ref()
+        .and_then(LiveCheckpointMetadata::from_metadata_json)
+        && i64::from(env.disk_gb) < i64::from(meta.disk_gib)
+    {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoint_disk_too_small",
+            "the sandbox disk is smaller than the checkpoint disk",
+        ));
+    }
+
+    let target = LiveRestoreTarget {
+        runtime_profile: &env.runtime_profile,
+        isolation_tier: &env.isolation_tier,
+        image: &env.image,
+        cpu_millicores: i64::from(env.cpu_millicores),
+        memory_mib: i64::from(env.memory_mb),
+        disk_gib: i64::from(env.disk_gb),
+    };
+    if let Err(reason) = plan_checkpoint_live_restore(
+        &target,
+        standard_runtime,
+        checkpoint.live_checkpoint_record.as_ref(),
+    ) && !allow_cold_fallback
+    {
+        return Err(AppError::Coded {
+            status: StatusCode::CONFLICT,
+            code: "checkpoint_not_live_restorable",
+            detail: format!(
+                "checkpoint cannot be restored live ({}); set allow_cold_fallback to restore disk via cold boot",
+                reason.as_str()
+            )
+            .into(),
+        });
+    }
+
+    let previous_backend = backend
+        .as_ref()
+        .map(|row| {
+            serde_json::to_value(PreviousBackendSnapshot {
+                namespace: row.namespace.clone(),
+                claim_name: row.sandbox_claim_name.clone(),
+                claim_uid: row.sandbox_claim_uid.clone(),
+                pod_name: row.pod_name.clone(),
+                pod_uid: row.pod_uid.clone(),
+                pod_ip: row.pod_ip.clone(),
+                workspace_pvc_name: row.workspace_pvc_name.clone(),
+                workspace_pvc_uid: row.workspace_pvc_uid.clone(),
+            })
+        })
+        .transpose()
+        .map_err(|error| {
+            AppError::Internal(anyhow::anyhow!("serialize previous_backend: {error}"))
+        })?;
+
+    let next_generation = env.operation_generation + 1;
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'restoring',
+                desired_state = 'started',
+                environment_operation_generation = $2
+          WHERE id = $1",
+    )
+    .bind(environment_id)
+    .bind(next_generation)
+    .execute(&mut *tx)
+    .await?;
+
+    let operation = sqlx::query_as::<_, CheckpointRestoreOperationRow>(&format!(
+        "INSERT INTO environment_restore_operations
+             (environment_id, org_id, checkpoint_id, requested_by, state, previous_state,
+              allow_cold_fallback, operation_generation, previous_backend)
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
+         RETURNING {RESTORE_COLUMNS}"
+    ))
+    .bind(environment_id)
+    .bind(org_id)
+    .bind(checkpoint_id)
+    .bind(user_id)
+    .bind(&env.state)
+    .bind(allow_cold_fallback)
+    .bind(next_generation)
+    .bind(previous_backend)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(operation)
+}
+
+#[tracing::instrument(
+    level = "debug",
+    name = "restore_checkpoint",
+    skip_all,
+    fields(environment_id = %environment_id, checkpoint_id = %checkpoint_id, operation_id = tracing::field::Empty)
+)]
+pub async fn restore_checkpoint_core(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+    checkpoint_id: &str,
+    confirm_discard_state: bool,
+    allow_cold_fallback: bool,
+) -> AppResult<CheckpointRestoreOperationRow> {
+    require_org_member(&state.pool, user, org_id).await?;
+    require_environment_access(
+        &state.pool,
+        user,
+        environment_id,
+        org_id,
+        "owner",
+        "only the environment's creator can restore a checkpoint",
+    )
+    .await?;
+    require_environment_creator(&state.pool, &user.user_id, org_id, environment_id).await?;
+    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "checkpoints_unavailable",
+            "this deployment does not offer hosted checkpoints",
+        ));
+    }
+    take_user_rate_limit(
+        &state.pool,
+        &rate_limit::ENVIRONMENT_RESTORE,
+        &user.user_id,
+        "checkpoint restores",
+    )
+    .await?;
+
+    let dispatch_ambiguous = AtomicBool::new(false);
+    let owned_state = state.clone();
+    let owned_user_id = user.user_id.clone();
+    let owned_org_id = org_id.to_owned();
+    let owned_environment_id = environment_id.to_owned();
+    let owned_checkpoint_id = checkpoint_id.to_owned();
+    run_environment_runtime_mutation(&state.pool, org_id, environment_id, async move {
+        let result: AppResult<CheckpointRestoreOperationRow> = async {
+            let op = admit_checkpoint_restore(
+                &owned_state.pool,
+                owned_state.credit_enforcement,
+                owned_state.sandbox_cfg.standard_runtime.as_ref(),
+                &owned_user_id,
+                &owned_org_id,
+                &owned_environment_id,
+                &owned_checkpoint_id,
+                confirm_discard_state,
+                allow_cold_fallback,
+            )
+            .await?;
+            tracing::Span::current().record("operation_id", op.id.as_str());
+            if owned_state
+                .temporal_trigger
+                .trigger_environment(&owned_environment_id, "restore")
+                .await
+                .is_err()
+            {
+                dispatch_ambiguous.store(true, Ordering::Release);
+                return Err(coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to start the checkpoint restore",
+                ));
+            }
+            Ok(op)
+        }
+        .await;
+        match result {
+            Ok(op) => Ok(op),
+            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
+                Err(OrganizationRuntimeMutationError::ambiguous(error))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+}
+
+pub(crate) async fn creators_restore_operation(
+    pool: &PgPool,
+    user_id: &str,
+    org_id: &str,
+    environment_id: &str,
+    operation_id: &str,
+) -> AppResult<CheckpointRestoreOperationRow> {
+    sqlx::query_as::<_, CheckpointRestoreOperationRow>(&format!(
+        "SELECT {RESTORE_COLUMNS} FROM environment_restore_operations
+          WHERE id = $1 AND environment_id = $2 AND org_id = $3 AND requested_by = $4"
+    ))
+    .bind(operation_id)
+    .bind(environment_id)
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(restore_op_not_found)
+}
+
+pub async fn get_checkpoint_restore_operation_core(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+    operation_id: &str,
+) -> AppResult<CheckpointRestoreOperationRow> {
+    require_org_member(&state.pool, user, org_id).await?;
+    creators_restore_operation(
+        &state.pool,
+        &user.user_id,
+        org_id,
+        environment_id,
+        operation_id,
+    )
     .await
 }

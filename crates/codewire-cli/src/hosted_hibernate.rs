@@ -314,10 +314,12 @@ impl HostedHibernate {
         } else {
             None
         };
-        // On a snapshot fork, `environment_id` differs from the source
-        // recorded in `~/.codewire/login-environment`: clear Codewire
-        // placeholder logins and update the marker before serving (#7242).
-        codewire_daemon::login_cleanup::clear_logins_for_bound_environment_roots(
+        // Always clear Codewire-owned placeholder logins on restore (both
+        // cross-environment snapshot forks and same-Sandbox in-place
+        // checkpoint restores, #7242, #6819) so slots removed from the
+        // Sandbox's profile since capture never retain stale placeholders;
+        // `credential_relay` re-delivers current slots immediately.
+        codewire_daemon::login_cleanup::reconcile_logins_after_restore_roots(
             &self.config.home_root,
             &self.config.workspace_root,
             bound.binding.environment_id(),

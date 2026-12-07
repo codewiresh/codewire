@@ -166,6 +166,11 @@ pub enum Lifecycle {
     CheckpointTaken {
         checkpoint: String,
     },
+    Restored {
+        checkpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restored_live: Option<bool>,
+    },
     Deleted {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<PlatformReason>,

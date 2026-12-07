@@ -45,8 +45,12 @@ pub struct RenderingIdentity {
     pub earlier_projection_selection_sha256: Vec<[u8; 32]>,
     /// Exact clients selected by the captured immutable profile revision.
     pub managed_credential_clients: codewire_access::ManagedCredentialClients,
-    /// The hosted snapshot a new workspace volume restores from.
+    /// The hosted snapshot or checkpoint a new workspace volume restores from.
     pub source_snapshot_id: Option<String>,
+    /// Which CSI capture family [`Self::source_snapshot_id`] belongs to
+    /// (`cw-snap-` for snapshots, `cw-ckpt-` for checkpoints, `cw-fork-` for
+    /// live forks, #6819). Defaults to [`crate::runtime::CaptureKind::Snapshot`].
+    pub source_capture_kind: Option<crate::runtime::CaptureKind>,
     /// Positive Cloud Hypervisor restore generation (`CODEWIRE_VM_RESTORE_GENERATION`)
     /// for a newly created `standard` fork whose source snapshot carries a
     /// compatible live checkpoint (#7242); `None` for cold boots.

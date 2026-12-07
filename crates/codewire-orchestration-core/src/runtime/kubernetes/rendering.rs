@@ -279,10 +279,14 @@ impl KubernetesRenderConfig {
             managed_credential_clients: identity.managed_credential_clients,
             confidential_storage_manifest_uri: identity.confidential_storage_manifest_uri.clone(),
             codex_login_check_period_seconds: self.codex_login_check_period_seconds,
-            workspace_source_snapshot: identity
-                .source_snapshot_id
-                .as_deref()
-                .map(crate::sandbox::snapshots::kept_snapshot_name),
+            workspace_source_snapshot: identity.source_snapshot_id.as_deref().map(|id| {
+                crate::sandbox::snapshots::kept_capture_name(
+                    identity
+                        .source_capture_kind
+                        .unwrap_or(crate::runtime::CaptureKind::Snapshot),
+                    id,
+                )
+            }),
             vm_restore_generation: identity.vm_restore_generation,
             systemd_workspace: intent.systemd_workspace,
             ..self.shape(&intent.image, &runtime_spec, intent.shape)

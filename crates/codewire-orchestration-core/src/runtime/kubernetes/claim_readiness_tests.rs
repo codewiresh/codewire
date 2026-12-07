@@ -108,12 +108,17 @@ async fn ready_direct_warm_pod_is_claim_ready_when_claim_is_absent() {
 
     assert_eq!(readiness, ClaimReadiness::Ready);
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests.len(), 3, "{requests:?}");
     assert!(
         requests[0].starts_with("GET ") && requests[0].contains("/sandboxclaims/sandbox-env-1")
     );
     assert!(
-        requests[1].starts_with("GET /api/v1/namespaces/dev-sandboxes/pods?"),
+        requests[1].starts_with("GET ")
+            && requests[1].contains("/namespaces/dev-sandboxes/sandboxclaims?"),
+        "{requests:?}"
+    );
+    assert!(
+        requests[2].starts_with("GET /api/v1/namespaces/dev-sandboxes/pods?"),
         "{requests:?}"
     );
 }

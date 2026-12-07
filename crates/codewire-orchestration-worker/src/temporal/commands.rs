@@ -11,6 +11,7 @@ pub(super) fn known_environment_action(action: &str) -> bool {
             | "stop"
             | "destroy"
             | "resize"
+            | "restore"
             | "restart_sources"
             | "reconcile"
             | "retry_setup"

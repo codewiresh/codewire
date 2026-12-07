@@ -472,6 +472,18 @@ pub trait RuntimeLifecycle: Send + Sync {
         self.probe(placement, environment_id).await
     }
 
+    /// Probe one exact `SandboxClaim` by name (e.g. `sandbox-<env_id>-r<gen>`
+    /// while both old and staged claims coexist during a checkpoint restore).
+    async fn probe_claim(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        claim_name: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        self.probe_known(placement, environment_id, claim_name)
+            .await
+    }
+
     /// Every runtime at a placement, as it stands now.
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>>;
 
@@ -518,6 +530,40 @@ pub trait RuntimeLifecycle: Send + Sync {
         environment_id: &str,
         timeout: Duration,
     ) -> anyhow::Result<()>;
+
+    /// Wait until a specific named claim (`sandbox-<env_id>-r<gen>`, #6819)
+    /// reports Ready.
+    async fn wait_claim_ready(
+        &self,
+        placement: &Placement,
+        environment_id: &str,
+        claim_name: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let _ = claim_name;
+        self.wait_ready(placement, environment_id, timeout).await
+    }
+
+    /// Remove ONLY one specific incarnation (`claim_name` + its Sandbox CR +
+    /// Pod + PVC) and wait until absent, leaving any sibling incarnation for
+    /// the same environment untouched (#6819).
+    async fn delete_incarnation(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+        known_member: &str,
+        recorded_pvc_name: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let _ = (
+            placement,
+            claim_name,
+            known_member,
+            recorded_pvc_name,
+            timeout,
+        );
+        Ok(())
+    }
 
     /// Whether a placement still exists at all.
     async fn placement_exists(&self, placement: &Placement) -> anyhow::Result<bool>;
@@ -748,6 +794,19 @@ pub trait RuntimeObservations: Send + Sync {
         environment_id: &str,
         generation: Option<u64>,
     ) -> anyhow::Result<()>;
+
+    /// Sets or clears `CODEWIRE_VM_RESTORE_GENERATION` on the `Sandbox` bound
+    /// to one exact `SandboxClaim` name (avoiding dual-claim ambiguity during
+    /// staged checkpoint restores, #6819).
+    async fn set_claim_vm_restore_generation(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let _ = (placement, claim_name, generation);
+        Ok(())
+    }
 
     /// Delete exactly this incarnation, only while it holds this UID (§5.6).
     async fn delete_refused_member(
@@ -1248,6 +1307,17 @@ pub trait RuntimeAccess: Send + Sync {
         placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<String>;
+
+    /// The address of the member bound to one exact `SandboxClaim` name
+    /// (avoiding dual-claim ambiguity during staged checkpoint restores, #6819).
+    async fn claim_member_address(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+    ) -> anyhow::Result<String> {
+        let _ = (placement, claim_name);
+        anyhow::bail!("claim_member_address is not implemented by this driver")
+    }
 
     async fn ensure_access(
         &self,

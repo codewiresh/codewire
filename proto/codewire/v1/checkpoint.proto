@@ -20,6 +20,15 @@ service CheckpointService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  // Rewind the checkpoint's Sandbox in place to this checkpoint's captured
+  // state, swapping into a staged incarnation so the prior disk stays intact
+  // until the restored Sandbox proves healthy.
+  rpc RestoreCheckpoint(RestoreCheckpointRequest) returns (RestoreCheckpointResponse);
+
+  rpc GetCheckpointRestoreOperation(GetCheckpointRestoreOperationRequest) returns (GetCheckpointRestoreOperationResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
   rpc DeleteCheckpoint(DeleteCheckpointRequest) returns (DeleteCheckpointResponse);
 }
 
@@ -88,4 +97,63 @@ message DeleteCheckpointRequest {
 
 message DeleteCheckpointResponse {
   Checkpoint checkpoint = 1;
+}
+
+// CheckpointRestoreState is where one in-place checkpoint restore stands.
+enum CheckpointRestoreState {
+  CHECKPOINT_RESTORE_STATE_UNSPECIFIED = 0;
+  CHECKPOINT_RESTORE_STATE_PENDING = 1;
+  CHECKPOINT_RESTORE_STATE_STOPPING = 2;
+  CHECKPOINT_RESTORE_STATE_STAGING = 3;
+  CHECKPOINT_RESTORE_STATE_RESTORING = 4;
+  CHECKPOINT_RESTORE_STATE_SUCCEEDED = 5;
+  CHECKPOINT_RESTORE_STATE_FAILED = 6;
+}
+
+// CheckpointRestoreOperation tracks one durable in-place restore of a Sandbox.
+message CheckpointRestoreOperation {
+  string id = 1;
+  string org_id = 2;
+  string environment_id = 3;
+  string checkpoint_id = 4;
+  CheckpointRestoreState state = 5;
+  // Prior lifecycle state ("running" or "stopped") before restore began.
+  string previous_state = 6;
+  bool allow_cold_fallback = 7;
+  // Set once the restored VM outcome is observed (true = live memory restore,
+  // false = clean cold boot from the checkpoint disk).
+  optional bool restored_live = 8;
+  optional string fallback_reason = 9;
+  optional string error_code = 10;
+  optional string error_message = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+  google.protobuf.Timestamp completed_at = 14;
+}
+
+message RestoreCheckpointRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string checkpoint_id = 3;
+  // Must be true to confirm discarding the Sandbox's current memory and disk
+  // state since the checkpoint.
+  bool confirm_discard_state = 4;
+  // When false (default), refuses before stopping the Sandbox if live memory
+  // restore is unavailable (for example after a runtime upgrade or shape
+  // change). When true, restores the checkpoint's disk via clean cold boot.
+  bool allow_cold_fallback = 5;
+}
+
+message RestoreCheckpointResponse {
+  CheckpointRestoreOperation operation = 1;
+}
+
+message GetCheckpointRestoreOperationRequest {
+  string org_id = 1;
+  string environment_id = 2;
+  string operation_id = 3;
+}
+
+message GetCheckpointRestoreOperationResponse {
+  CheckpointRestoreOperation operation = 1;
 }

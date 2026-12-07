@@ -36,6 +36,16 @@ impl RuntimeAccess for KubernetesDriver {
             .await
     }
 
+    async fn claim_member_address(
+        &self,
+        placement: &Placement,
+        claim_name: &str,
+    ) -> anyhow::Result<String> {
+        self.sandbox_client(placement)
+            .get_pod_ip_named(claim_name)
+            .await
+    }
+
     async fn ensure_access(
         &self,
         placement: &Placement,

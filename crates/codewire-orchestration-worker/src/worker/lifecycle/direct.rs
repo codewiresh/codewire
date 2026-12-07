@@ -1044,7 +1044,7 @@ pub(super) async fn start_direct_environment(
 
 /// Remove any `warm_pool_slots` row owned by `env_id` after Destroy has proven
 /// its Pod and PVC absent.
-pub(super) async fn cleanup_direct_slot_row(pool: &sqlx::PgPool, env_id: &str) {
+pub(crate) async fn cleanup_direct_slot_row(pool: &sqlx::PgPool, env_id: &str) {
     if let Err(error) = sqlx::query("DELETE FROM warm_pool_slots WHERE leased_environment_id = $1")
         .bind(env_id)
         .execute(pool)

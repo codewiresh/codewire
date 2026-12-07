@@ -2488,3 +2488,530 @@ async fn db_checkpoint_cascade_delete_and_unsettled_sweep() {
     // Non-cascading FKs allow cleanup_source to delete environments + org now.
     cleanup_source(&pool, &seeded).await;
 }
+
+/// In-place checkpoint restore:
+/// 1. Pre-stop VolumeSnapshot failure leaves `running` Sandbox + `previous_backend` untouched.
+/// 2. Mid-restore failure deletes ONLY staged `sandbox-<env>-r<gen>` and restores `previous_backend`.
+/// 3. Successful live restore swaps to `sandbox-<env>-r<gen>`, clears `CODEWIRE_VM_RESTORE_GENERATION`,
+///    commits `running` + `succeeded`, deletes old incarnation, and records `ACTION_RESTORED` audit (#6819).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_checkpoint_restore_commits_staged_incarnation_and_rolls_back_without_data_loss() {
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+    use crate::sandbox::template::StandardRuntime;
+    use crate::worker::activity_authority::ActivityAuthority;
+    use crate::worker::create::SandboxWorkerCfg;
+    use crate::worker::restore::{
+        PreviousBackendSnapshot, execute_environment_restore_with,
+        rollback_environment_restore_with,
+    };
+
+    let pool = connect_test_db().await;
+    sqlx::query("SELECT codewire_ensure_sandbox_audit_partitions(now())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let seeded = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let ws_img = format!("registry.example/ws@sha256:{}", "1".repeat(64));
+    let disk_img = format!("registry.example/disk@sha256:{}", "2".repeat(64));
+    let root_hash = "c".repeat(64);
+    let salt = "d".repeat(32);
+    let std_rt = StandardRuntime::from_config(
+        &format!("registry.example/pod-runtime@{digest}"),
+        &[WorkspaceDiskConfig {
+            workspace_image: ws_img.clone(),
+            disk_image: disk_img,
+            verity_root_hash: root_hash.clone(),
+            verity_salt: salt.clone(),
+        }],
+    )
+    .unwrap();
+    let project_spec = serde_json::json!({
+        "schema_version": 1,
+        "working_directory": "/workspace",
+        "image": ws_img,
+    });
+    sqlx::query(
+        "UPDATE environments
+            SET preset_id = NULL,
+                project_spec = $2,
+                cpu_millicores = 2000,
+                memory_mb = 4096,
+                disk_gb = 20,
+                state = 'restoring',
+                desired_state = 'started',
+                environment_operation_generation = 4
+          WHERE id = $1",
+    )
+    .bind(&seeded.env_id)
+    .bind(&project_spec)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let old_claim = format!("sandbox-{}", seeded.env_id);
+    let old_pvc_uid = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "UPDATE sandbox_environment_backend
+            SET sandbox_claim_name = $2,
+                sandbox_claim_uid = 'claim-uid-old',
+                pod_name = $2,
+                workspace_pvc_name = 'pvc-old',
+                workspace_pvc_uid = $3
+          WHERE environment_id = $1",
+    )
+    .bind(&seeded.env_id)
+    .bind(&old_claim)
+    .bind(&old_pvc_uid)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let prev_json = serde_json::to_value(PreviousBackendSnapshot {
+        namespace: "sandboxes".to_owned(),
+        claim_name: old_claim.clone(),
+        claim_uid: "claim-uid-old".to_owned(),
+        pod_name: old_claim.clone(),
+        pod_uid: None,
+        pod_ip: Some("10.0.0.10".to_owned()),
+        workspace_pvc_name: Some("pvc-old".to_owned()),
+        workspace_pvc_uid: Some(old_pvc_uid.clone()),
+    })
+    .unwrap();
+    let ckpt_id = format!("ckpt-restore-{}", uuid::Uuid::new_v4().simple());
+    let meta = LiveCheckpointMetadata {
+        restore_generation: 7,
+        vmm_sha256: "e".repeat(64),
+        runtime_image_digest: digest,
+        image_disk_id: root_hash,
+        build_id: salt,
+        config_sha256: "f".repeat(64),
+        state_sha256: "9".repeat(64),
+        memory_bytes: 2_147_483_648,
+        vcpu_count: 2,
+        memory_mib: 4096,
+        disk_gib: 20,
+        at_unix_ms: 1_764_249_000_000,
+        ca_cert_sha256: None,
+    }
+    .to_metadata_json();
+    sqlx::query(
+        "INSERT INTO environment_checkpoints
+           (id, org_id, environment_id, created_by, name, state, live_checkpoint_record)
+         VALUES ($1, $2, $3, $4, 'before-upgrade', 'ready', $5)",
+    )
+    .bind(&ckpt_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&seeded.user_id)
+    .bind(&meta)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let sandbox_cfg = SandboxWorkerCfg {
+        sandbox_namespace: "sandboxes".to_owned(),
+        standard_runtime: Some(std_rt.clone()),
+        ..Default::default()
+    };
+
+    // Case 1: Mid-restore failure rolls back staged claim and restores untouched previous_backend.
+    let op_fail = format!("op-fail-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_restore_operations
+           (id, environment_id, org_id, checkpoint_id, requested_by, state,
+            previous_state, allow_cold_fallback, operation_generation, previous_backend)
+         VALUES ($1, $2, $3, $4, $5, 'pending', 'running', false, 4, $6)",
+    )
+    .bind(&op_fail)
+    .bind(&seeded.env_id)
+    .bind(&seeded.org_id)
+    .bind(&ckpt_id)
+    .bind(&seeded.user_id)
+    .bind(&prev_json)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fail_rt = FakeRuntimeDriver {
+        restore_scripted: true.into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        wait_claim_ready_error: Some("staged pod scheduling timeout".to_owned()).into(),
+        ..Default::default()
+    };
+    let authority = ActivityAuthority::capture(&pool, &seeded.env_id, 4)
+        .await
+        .unwrap();
+    let err = execute_environment_restore_with(
+        &pool,
+        &sandbox_cfg,
+        None,
+        &fail_rt,
+        None,
+        &seeded.env_id,
+        &authority,
+    )
+    .await
+    .expect_err("staged pod failure must error");
+    assert!(err.to_string().contains("scheduling timeout"), "{err}");
+    rollback_environment_restore_with(
+        &pool,
+        &sandbox_cfg,
+        Some(&fail_rt),
+        &seeded.env_id,
+        &authority,
+        "restore_failed",
+        "boom",
+    )
+    .await
+    .expect("rollback must succeed");
+
+    let staged_name = crate::sandbox::restore_claim_name(&seeded.env_id, 4);
+    assert!(
+        fail_rt
+            .incarnation_deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.contains(&staged_name)),
+        "rollback must delete staged claim {staged_name}: {:?}",
+        fail_rt.incarnation_deletes.lock().unwrap()
+    );
+    #[derive(sqlx::FromRow)]
+    struct RestoredBackendCheck {
+        sandbox_claim_name: String,
+        workspace_pvc_uid: Option<String>,
+        pod_uid: Option<String>,
+        pod_ip: Option<String>,
+        bound_at: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    let restored: RestoredBackendCheck = sqlx::query_as(
+        "SELECT sandbox_claim_name, workspace_pvc_uid, pod_uid, pod_ip, bound_at
+           FROM sandbox_environment_backend WHERE environment_id = $1",
+    )
+    .bind(&seeded.env_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(restored.sandbox_claim_name, old_claim);
+    assert_eq!(
+        restored.workspace_pvc_uid.as_deref(),
+        Some(old_pvc_uid.as_str())
+    );
+    assert!(restored.pod_uid.is_none());
+    assert!(restored.pod_ip.is_none());
+    assert!(restored.bound_at.is_none());
+    let env_state_after_fail: (String, String) =
+        sqlx::query_as("SELECT state, desired_state FROM environments WHERE id = $1")
+            .bind(&seeded.env_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            env_state_after_fail.0.as_str(),
+            env_state_after_fail.1.as_str()
+        ),
+        ("stopped", "stopped"),
+        "post-stop rollback must settle cleanly to stopped rather than advertising running without binding/access"
+    );
+    let op_fail_state: String =
+        sqlx::query_scalar("SELECT state FROM environment_restore_operations WHERE id = $1")
+            .bind(&op_fail)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(op_fail_state, "failed");
+
+    // Case 2: Missing host vm-snapshot-record fails CLOSED when allow_cold_fallback = false,
+    //         persists staged_pvc_name BEFORE verification, and rollback deletes BOTH staged
+    //         claim and staged PVC without touching the old PVC.
+    sqlx::query(
+        "UPDATE environments SET state = 'restoring', environment_operation_generation = 5 WHERE id = $1",
+    )
+    .bind(&seeded.env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let op_unconfirmed = format!("op-unconfirmed-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_restore_operations
+           (id, environment_id, org_id, checkpoint_id, requested_by, state,
+            previous_state, allow_cold_fallback, operation_generation, previous_backend)
+         VALUES ($1, $2, $3, $4, $5, 'pending', 'running', false, 5, $6)",
+    )
+    .bind(&op_unconfirmed)
+    .bind(&seeded.env_id)
+    .bind(&seeded.org_id)
+    .bind(&ckpt_id)
+    .bind(&seeded.user_id)
+    .bind(&prev_json)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unconfirmed_rt = FakeRuntimeDriver {
+        restore_scripted: true.into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        runtime_log: Some(Ok(
+            b"2026-12-07T00:00:00Z booted without restore record\n".to_vec()
+        ))
+        .into(),
+        ..Default::default()
+    };
+    let authority_unconfirmed = ActivityAuthority::capture(&pool, &seeded.env_id, 5)
+        .await
+        .unwrap();
+    let unconfirmed_err = execute_environment_restore_with(
+        &pool,
+        &sandbox_cfg,
+        None,
+        &unconfirmed_rt,
+        None,
+        &seeded.env_id,
+        &authority_unconfirmed,
+    )
+    .await
+    .expect_err("missing host restore confirmation must fail closed");
+    assert!(
+        unconfirmed_err
+            .to_string()
+            .contains("vm-snapshot-record restore confirmation"),
+        "{unconfirmed_err}"
+    );
+    let staged_unconfirmed = crate::sandbox::restore_claim_name(&seeded.env_id, 5);
+    let expected_staged_pvc = format!("pvc-{staged_unconfirmed}");
+    let (persisted_claim, persisted_pvc): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT staged_claim_name, staged_pvc_name FROM environment_restore_operations WHERE id = $1",
+    )
+    .bind(&op_unconfirmed)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        persisted_claim.as_deref(),
+        Some(staged_unconfirmed.as_str())
+    );
+    assert_eq!(persisted_pvc.as_deref(), Some(expected_staged_pvc.as_str()));
+    rollback_environment_restore_with(
+        &pool,
+        &sandbox_cfg,
+        Some(&unconfirmed_rt),
+        &seeded.env_id,
+        &authority_unconfirmed,
+        "live_restore_unconfirmed",
+        "no host confirmation",
+    )
+    .await
+    .expect("rollback after verify failure must succeed");
+    assert!(
+        unconfirmed_rt
+            .incarnation_deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.contains(&staged_unconfirmed) && d.contains(&expected_staged_pvc)),
+        "rollback must delete BOTH staged claim and staged PVC: {:?}",
+        unconfirmed_rt.incarnation_deletes.lock().unwrap()
+    );
+
+    // Case 3: Successful live restore commits staged claim, targets ONLY the staged claim
+    //         for probe/clear-gen/member-address, emits ACTION_RESTORED audit, and deletes
+    //         ONLY the old incarnation.
+    sqlx::query(
+        "UPDATE environments SET state = 'restoring', environment_operation_generation = 6 WHERE id = $1",
+    )
+    .bind(&seeded.env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let op_ok = format!("op-ok-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_restore_operations
+           (id, environment_id, org_id, checkpoint_id, requested_by, state,
+            previous_state, allow_cold_fallback, operation_generation, previous_backend)
+         VALUES ($1, $2, $3, $4, $5, 'pending', 'running', false, 6, $6)",
+    )
+    .bind(&op_ok)
+    .bind(&seeded.env_id)
+    .bind(&seeded.org_id)
+    .bind(&ckpt_id)
+    .bind(&seeded.user_id)
+    .bind(&prev_json)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let ok_rt = FakeRuntimeDriver {
+        restore_scripted: true.into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        runtime_log: Some(Ok(format!(
+            "2026-12-07T00:00:00Z {}{{\"event\":\"restored\",\"restore_generation\":7,\"at_unix_ms\":1764249005000}}\n",
+            crate::snapshot_records::RECORD_MARKER
+        )
+        .into_bytes()))
+        .into(),
+        ..Default::default()
+    };
+    let authority_ok = ActivityAuthority::capture(&pool, &seeded.env_id, 6)
+        .await
+        .unwrap();
+    execute_environment_restore_with(
+        &pool,
+        &sandbox_cfg,
+        None,
+        &ok_rt,
+        None,
+        &seeded.env_id,
+        &authority_ok,
+    )
+    .await
+    .expect("live restore must succeed");
+
+    let staged_ok = crate::sandbox::restore_claim_name(&seeded.env_id, 6);
+    let env_state: String = sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+        .bind(&seeded.env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(env_state, "running");
+    let backend_claim: String = sqlx::query_scalar(
+        "SELECT sandbox_claim_name FROM sandbox_environment_backend WHERE environment_id = $1",
+    )
+    .bind(&seeded.env_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(backend_claim, staged_ok);
+    let (op_state, restored_live): (String, Option<bool>) = sqlx::query_as(
+        "SELECT state, restored_live FROM environment_restore_operations WHERE id = $1",
+    )
+    .bind(&op_ok)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (op_state.as_str(), restored_live),
+        ("succeeded", Some(true))
+    );
+    assert_eq!(
+        ok_rt.probe_claim_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&staged_ok),
+        "must probe the staged claim explicitly rather than sandbox-<env_id>"
+    );
+    assert_eq!(
+        ok_rt
+            .claim_vm_restore_generation_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[(staged_ok.clone(), None)],
+        "must clear CODEWIRE_VM_RESTORE_GENERATION on the staged claim explicitly"
+    );
+    assert_eq!(
+        ok_rt.claim_member_address_calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&staged_ok),
+        "must read member address from the staged claim explicitly"
+    );
+    assert!(
+        ok_rt.vm_restore_generation_calls.lock().unwrap().is_empty(),
+        "must not call ambiguous env-id set_vm_restore_generation during dual-claim restore"
+    );
+    assert!(
+        ok_rt
+            .incarnation_deletes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.contains(&old_claim) && d.contains("pvc-old")),
+        "must delete old incarnation after commit: {:?}",
+        ok_rt.incarnation_deletes.lock().unwrap()
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sandbox_audit_events
+          WHERE environment_id = $1 AND action = 'restored'",
+    )
+    .bind(&seeded.env_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "must record ACTION_RESTORED audit event");
+
+    sqlx::query("DELETE FROM environment_checkpoints WHERE id = $1")
+        .bind(&ckpt_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &seeded).await;
+}
+
+#[tokio::test]
+async fn verify_restore_outcome_fails_closed_on_log_error_missing_record_or_generation_mismatch() {
+    use crate::runtime::Placement;
+    use crate::worker::restore::verify_restore_outcome;
+
+    let placement = Placement::new("sandboxes");
+
+    // 1. Log read error propagates for retry (never fails open as restored_live = true).
+    let rt_err = FakeRuntimeDriver {
+        runtime_log: Some(Err("apiserver timeout".to_owned())).into(),
+        ..Default::default()
+    };
+    let err = verify_restore_outcome(&rt_err, &placement, "pod-staged", Some(7), false)
+        .await
+        .expect_err("log read error must propagate");
+    assert!(err.to_string().contains("runtime log"), "{err}");
+
+    // 2. Missing vm-snapshot-record fails closed when allow_cold_fallback = false.
+    let rt_missing = FakeRuntimeDriver {
+        runtime_log: Some(Ok(b"boot ok\n".to_vec())).into(),
+        ..Default::default()
+    };
+    let err = verify_restore_outcome(&rt_missing, &placement, "pod-staged", Some(7), false)
+        .await
+        .expect_err("missing record must fail closed");
+    assert!(err.to_string().contains("restore confirmation"), "{err}");
+
+    // 3. Mismatched restore_generation fails closed when allow_cold_fallback = false.
+    let rt_wrong_gen = FakeRuntimeDriver {
+        runtime_log: Some(Ok(format!(
+            "2026-12-07T00:00:00Z {}{{\"event\":\"restored\",\"restore_generation\":6,\"at_unix_ms\":1764249005000}}\n",
+            crate::snapshot_records::RECORD_MARKER
+        )
+        .into_bytes()))
+        .into(),
+        ..Default::default()
+    };
+    let err = verify_restore_outcome(&rt_wrong_gen, &placement, "pod-staged", Some(7), false)
+        .await
+        .expect_err("wrong generation must fail closed");
+    assert!(err.to_string().contains("instead of expected 7"), "{err}");
+
+    // 4. Matching restore_generation succeeds with restored_live = true.
+    let rt_ok = FakeRuntimeDriver {
+        runtime_log: Some(Ok(format!(
+            "2026-12-07T00:00:00Z {}{{\"event\":\"restored\",\"restore_generation\":7,\"at_unix_ms\":1764249005000}}\n",
+            crate::snapshot_records::RECORD_MARKER
+        )
+        .into_bytes()))
+        .into(),
+        ..Default::default()
+    };
+    let ok = verify_restore_outcome(&rt_ok, &placement, "pod-staged", Some(7), false)
+        .await
+        .expect("matching record must succeed");
+    assert!(ok.restored_live);
+    assert_eq!(ok.fallback_reason, None);
+
+    // 5. Fallback record succeeds with restored_live = false when allow_cold_fallback = true.
+    let rt_fb = FakeRuntimeDriver {
+        runtime_log: Some(Ok(format!(
+            "2026-12-07T00:00:00Z {}{{\"event\":\"fallback\",\"restore_generation\":7,\"reason\":\"vmm-digest-mismatch\",\"at_unix_ms\":1764249005000}}\n",
+            crate::snapshot_records::RECORD_MARKER
+        )
+        .into_bytes()))
+        .into(),
+        ..Default::default()
+    };
+    let fb = verify_restore_outcome(&rt_fb, &placement, "pod-staged", Some(7), true)
+        .await
+        .expect("fallback allowed");
+    assert!(!fb.restored_live);
+    assert_eq!(fb.fallback_reason, Some("vmm_digest_mismatch"));
+}

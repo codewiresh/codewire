@@ -194,6 +194,7 @@ message AuditLifecycle {
     ACTION_SNAPSHOT_TAKEN = 6;
     ACTION_DELETED = 7;
     ACTION_CHECKPOINT_TAKEN = 8;
+    ACTION_RESTORED = 9;
   }
   Action action = 1;
   // Why the platform did it; unspecified when a person did.
@@ -209,8 +210,12 @@ message AuditLifecycle {
   // Stopped for being idle: the idle timeout the Sandbox had then, in
   // seconds; 0 when not known.
   uint32 idle_stop_seconds = 8;
-  // Checkpoint taken (#6819).
+  // Checkpoint taken or restored (#6819).
   string checkpoint = 9;
+  // Restored from a checkpoint (#6819): whether live VM memory was restored
+  // (true) or the Sandbox fell back to a clean cold boot from the checkpoint
+  // disk (false).
+  optional bool restored_live = 10;
 }
 
 message AuditPolicyChange {

@@ -180,6 +180,37 @@ fn first_start_running_at(container: &ContainerStatus) -> Option<Timestamp> {
     Some(started_at.0)
 }
 
+/// Extract the numeric restore generation from a staged restore claim name
+/// (`sandbox-<env_id>-r<gen>` -> `Some(gen)`, bare `sandbox-<env_id>` -> `None`).
+fn parse_restore_claim_generation(name: &str) -> Option<u64> {
+    let (_, suffix) = name.rsplit_once("-r")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok()
+}
+
+/// Deterministically choose the newest claim when multiple claims carry the
+/// same `codewire.sh/environment-id` label (e.g. during a staged restore swap
+/// or after repeated restores `-r2` -> `-r10`, #6819).
+pub(crate) fn pick_preferred_sandbox_claim(
+    mut claims: Vec<DynamicObject>,
+) -> Option<DynamicObject> {
+    claims.sort_by(|a, b| {
+        let a_name = a.metadata.name.as_deref().unwrap_or("");
+        let b_name = b.metadata.name.as_deref().unwrap_or("");
+        let a_gen = parse_restore_claim_generation(a_name);
+        let b_gen = parse_restore_claim_generation(b_name);
+        let a_ts = a.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        let b_ts = b.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        a_gen
+            .cmp(&b_gen)
+            .then_with(|| a_ts.cmp(&b_ts))
+            .then_with(|| a_name.cmp(b_name))
+    });
+    claims.pop()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePodIdentity {
     pub name: String,
@@ -2562,7 +2593,10 @@ impl SandboxClient {
         namespace: &str,
         opts: &ClaimOpts,
     ) -> anyhow::Result<(String, String, Option<String>, bool)> {
-        let name = claim_name(&opts.environment_id);
+        let name = opts
+            .claim_name_override
+            .clone()
+            .unwrap_or_else(|| claim_name(&opts.environment_id));
         let rendered = render_sandbox_claim(namespace, opts);
         let obj: DynamicObject = serde_json::from_value(rendered)?;
 
@@ -2589,21 +2623,57 @@ impl SandboxClient {
         }
     }
 
-    /// Mirrors `GetSandboxClaim`: Ok(None) when absent.
-    pub async fn get_sandbox_claim(&self, env_id: &str) -> anyhow::Result<Option<DynamicObject>> {
-        let name = claim_name(env_id);
-        match self.claims.get(&name).await {
+    /// List every `SandboxClaim` carrying `codewire.sh/environment-id=<env_id>`,
+    /// including staged restore claims (`sandbox-<env_id>-r<gen>`, #6819).
+    pub(crate) async fn list_environment_sandbox_claims(
+        &self,
+        env_id: &str,
+    ) -> anyhow::Result<Vec<DynamicObject>> {
+        let selector = format!("{LABEL_ENV_ID}={env_id}");
+        match self
+            .claims
+            .list(&ListParams::default().labels(&selector))
+            .await
+        {
+            Ok(list) => Ok(list.items),
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(Vec::new()),
+            Err(e) => Err(anyhow::anyhow!("list SandboxClaims for {env_id}: {e}")),
+        }
+    }
+
+    /// Fetch one exact `SandboxClaim` by name (`Ok(None)` on 404).
+    pub async fn get_sandbox_claim_named(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<DynamicObject>> {
+        match self.claims.get(name).await {
             Ok(obj) => Ok(Some(obj)),
             Err(kube::Error::Api(e)) if e.code == 404 => Ok(None),
             Err(e) => Err(anyhow::anyhow!("get SandboxClaim {name}: {e}")),
         }
     }
 
-    /// Mirrors `RemoveDeletionProtectionFinalizer`: no-op when the claim
-    /// or the finalizer is absent.
-    pub async fn remove_deletion_protection_finalizer(&self, env_id: &str) -> anyhow::Result<()> {
+    /// Mirrors `GetSandboxClaim`: Ok(None) when absent. Falls back to the
+    /// environment-id label selector so restored Sandboxes using
+    /// `sandbox-<env_id>-r<gen>` resolve deterministically (#6819).
+    pub async fn get_sandbox_claim(&self, env_id: &str) -> anyhow::Result<Option<DynamicObject>> {
         let name = claim_name(env_id);
-        let obj = match self.claims.get(&name).await {
+        match self.claims.get(&name).await {
+            Ok(obj) => Ok(Some(obj)),
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                let claims = self.list_environment_sandbox_claims(env_id).await?;
+                Ok(pick_preferred_sandbox_claim(claims))
+            }
+            Err(e) => Err(anyhow::anyhow!("get SandboxClaim {name}: {e}")),
+        }
+    }
+
+    /// Remove the deletion-protection finalizer from a specific named claim.
+    pub async fn remove_deletion_protection_finalizer_named(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let obj = match self.claims.get(name).await {
             Ok(obj) => obj,
             Err(kube::Error::Api(e)) if e.code == 404 => return Ok(()),
             Err(e) => {
@@ -2622,21 +2692,32 @@ impl SandboxClient {
         }
         let patch: Value = serde_json::json!({ "metadata": { "finalizers": filtered } });
         self.claims
-            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .patch(name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
             .map_err(|e| anyhow::anyhow!("remove finalizer from SandboxClaim {name}: {e}"))?;
         tracing::info!(name, "removed deletion-protection finalizer");
         Ok(())
     }
 
-    /// Deletes the claim; NotFound is success, like the Go delete paths.
-    pub async fn delete_sandbox_claim(&self, env_id: &str) -> anyhow::Result<()> {
-        let name = claim_name(env_id);
-        match self.claims.delete(&name, &DeleteParams::default()).await {
+    /// Mirrors `RemoveDeletionProtectionFinalizer`: no-op when the claim
+    /// or the finalizer is absent.
+    pub async fn remove_deletion_protection_finalizer(&self, env_id: &str) -> anyhow::Result<()> {
+        self.remove_deletion_protection_finalizer_named(&claim_name(env_id))
+            .await
+    }
+
+    /// Deletes a specific named claim; NotFound is success.
+    pub async fn delete_sandbox_claim_named(&self, name: &str) -> anyhow::Result<()> {
+        match self.claims.delete(name, &DeleteParams::default()).await {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
             Err(e) => Err(anyhow::anyhow!("delete SandboxClaim {name}: {e}")),
         }
+    }
+
+    /// Deletes the claim; NotFound is success, like the Go delete paths.
+    pub async fn delete_sandbox_claim(&self, env_id: &str) -> anyhow::Result<()> {
+        self.delete_sandbox_claim_named(&claim_name(env_id)).await
     }
 
     fn sandboxes(&self) -> Api<DynamicObject> {
@@ -3172,6 +3253,38 @@ impl SandboxClient {
         Ok(())
     }
 
+    /// Read the workspace Pod IP bound to one exact `SandboxClaim` name,
+    /// avoiding dual-claim ambiguity during staged checkpoint restores (#6819).
+    pub async fn get_pod_ip_named(&self, claim_name: &str) -> anyhow::Result<String> {
+        let claim = self
+            .get_sandbox_claim_named(claim_name)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("get pod IP: SandboxClaim {claim_name} not found"))?;
+        let sandbox_name = claim_bound_sandbox_name(&claim)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("get pod IP: SandboxClaim {claim_name} is not bound"))?;
+        let sandbox = self
+            .sandboxes()
+            .get(&sandbox_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get pod IP: get Sandbox {sandbox_name}: {e}"))?;
+        let pod_name = sandbox_pod_name(&sandbox, &sandbox_name).to_owned();
+        let pod = self
+            .pods()
+            .get(&pod_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get pod {pod_name}: {e}"))?;
+        let ip = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.pod_ip.clone())
+            .unwrap_or_default();
+        if ip.is_empty() {
+            anyhow::bail!("pod {pod_name} has no IP assigned");
+        }
+        Ok(ip)
+    }
+
     /// Mirrors `GetPodIP`.
     #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env_id))]
     pub async fn get_pod_ip(&self, env_id: &str) -> anyhow::Result<String> {
@@ -3348,18 +3461,34 @@ impl SandboxClient {
         // A pool-born Sandbox (Program #2238 C3) is named for its pool and
         // carries no environment label. When the backend never recorded its
         // Pod, find it through the Claim before the Claim is deleted.
-        let claimed_sandbox = self
-            .get_sandbox_claim(env_id)
-            .await?
-            .and_then(|claim| claim_bound_sandbox_name(&claim).map(str::to_owned));
+        let mut claim_names = BTreeSet::from([claim_name(env_id)]);
+        let mut claimed_sandboxes = BTreeSet::new();
+        for claim in self.list_environment_sandbox_claims(env_id).await? {
+            if let Some(name) = claim.metadata.name.as_deref() {
+                claim_names.insert(name.to_owned());
+            }
+            if let Some(sb) = claim_bound_sandbox_name(&claim) {
+                claimed_sandboxes.insert(sb.to_owned());
+            }
+        }
+        if claimed_sandboxes.is_empty()
+            && let Some(claim) = self.get_sandbox_claim(env_id).await?
+            && let Some(sb) = claim_bound_sandbox_name(&claim)
+        {
+            claimed_sandboxes.insert(sb.to_owned());
+        }
+        let claimed_sandbox = claimed_sandboxes.iter().next().cloned();
         let known_sandbox_name = if known_sandbox_name.trim().is_empty() {
             claimed_sandbox.as_deref().unwrap_or_default()
         } else {
             known_sandbox_name
         };
         self.delete_access_stack(env_id).await?;
-        self.remove_deletion_protection_finalizer(env_id).await?;
-        self.delete_sandbox_claim(env_id).await?;
+        for name in &claim_names {
+            self.remove_deletion_protection_finalizer_named(name)
+                .await?;
+            self.delete_sandbox_claim_named(name).await?;
+        }
 
         let selector = format!("{LABEL_ENV_ID}={env_id}");
         let mut sandboxes = self
@@ -3387,7 +3516,8 @@ impl SandboxClient {
             .into_iter()
             .filter_map(|sandbox| sandbox.metadata.name)
             .collect();
-        sandbox_names.insert(claim_name(env_id));
+        sandbox_names.extend(claim_names.iter().cloned());
+        sandbox_names.extend(claimed_sandboxes.iter().cloned());
         if !known_sandbox_name.trim().is_empty() {
             sandbox_names.insert(known_sandbox_name.to_string());
         }
@@ -3512,12 +3642,22 @@ impl SandboxClient {
         recorded_pvc_uid: Option<&str>,
     ) -> anyhow::Result<EnvironmentResidue> {
         let mut resources = Vec::new();
-        if self.get_sandbox_claim(env_id).await?.is_some() {
-            resources.push(format!("SandboxClaim/{}", claim_name(env_id)));
+        let mut claim_names = BTreeSet::new();
+        for claim in self.list_environment_sandbox_claims(env_id).await? {
+            if let Some(name) = claim.metadata.name {
+                claim_names.insert(name);
+            }
+        }
+        if claim_names.is_empty() && self.get_sandbox_claim(env_id).await?.is_some() {
+            claim_names.insert(claim_name(env_id));
+        }
+        for name in &claim_names {
+            resources.push(format!("SandboxClaim/{name}"));
         }
 
         let selector = format!("{LABEL_ENV_ID}={env_id}");
         let mut sandbox_names = BTreeSet::from([claim_name(env_id)]);
+        sandbox_names.extend(claim_names);
         for sandbox in self
             .sandboxes()
             .list(&ListParams::default().labels(&selector))
@@ -3823,19 +3963,142 @@ impl SandboxClient {
         }
     }
 
+    /// Delete ONLY one specific incarnation (`claim_name` + its Sandbox CR +
+    /// its Pod + its PVC) and wait until they are gone, without touching any
+    /// sibling incarnation of the same environment (used for staged in-place
+    /// checkpoint restore commit and rollback, #6819).
+    pub async fn delete_incarnation_resources(
+        &self,
+        claim_name: &str,
+        known_sandbox_name: &str,
+        recorded_pvc_name: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let mut sandbox_names = BTreeSet::new();
+        let mut pvc_names = BTreeSet::new();
+        if !claim_name.trim().is_empty()
+            && !crate::sandbox::direct_pool::is_direct_claim_name(claim_name)
+        {
+            if let Ok(claim) = self.claims.get(claim_name).await
+                && let Some(bound_sb) = claim_bound_sandbox_name(&claim)
+            {
+                sandbox_names.insert(bound_sb.to_owned());
+            }
+            sandbox_names.insert(claim_name.to_owned());
+            self.remove_deletion_protection_finalizer_named(claim_name)
+                .await?;
+            self.delete_sandbox_claim_named(claim_name).await?;
+        }
+        if !known_sandbox_name.trim().is_empty() {
+            sandbox_names.insert(known_sandbox_name.to_owned());
+        }
+        if let Some(pvc) = recorded_pvc_name.filter(|p| !p.trim().is_empty()) {
+            pvc_names.insert(pvc.to_owned());
+        }
+        for name in &sandbox_names {
+            if let Ok(Some(pod)) = self.pods().get_opt(name).await
+                && let Some(pvc) = workspace_pvc_claim_name(&pod)
+            {
+                pvc_names.insert(pvc);
+            }
+            if !crate::sandbox::direct_pool::is_direct_claim_name(claim_name) {
+                delete_dynamic(&self.sandboxes(), name).await?;
+            }
+            match self.pods().delete(name, &DeleteParams::default()).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(error)) if error.code == 404 => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!("delete incarnation Pod {name}: {error}"));
+                }
+            }
+        }
+        for pvc in &pvc_names {
+            match self
+                .persistent_volume_claims()
+                .delete(pvc, &DeleteParams::default())
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(error)) if error.code == 404 => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!("delete incarnation PVC {pvc}: {error}"));
+                }
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let mut remaining = Vec::new();
+            if !claim_name.trim().is_empty()
+                && !crate::sandbox::direct_pool::is_direct_claim_name(claim_name)
+                && self.claims.get_opt(claim_name).await?.is_some()
+            {
+                remaining.push(format!("SandboxClaim/{claim_name}"));
+            }
+            for name in &sandbox_names {
+                if self.pods().get_opt(name).await?.is_some() {
+                    remaining.push(format!("Pod/{name}"));
+                }
+            }
+            for pvc in &pvc_names {
+                if self
+                    .persistent_volume_claims()
+                    .get_opt(pvc)
+                    .await?
+                    .is_some()
+                {
+                    remaining.push(format!("PVC/{pvc}"));
+                }
+            }
+            if remaining.is_empty() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() + Duration::from_millis(250) >= deadline {
+                anyhow::bail!(
+                    "timeout waiting for incarnation {claim_name} resources to be deleted: {}",
+                    remaining.join(", ")
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Wait for a specific named `SandboxClaim` (`sandbox-<env_id>-r<gen>`) to
+    /// report Ready (#6819).
+    pub async fn wait_for_ready_named(
+        &self,
+        env_id: &str,
+        claim_name: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        tokio::select! {
+            result = self.wait_for_ready_with_fallback_named(claim_name, timeout, CLAIM_READY_FALLBACK_POLL) => result,
+            refusal = Box::pin(self.refused_for_no_capacity(env_id)) => Err(refusal.into()),
+            failure = Box::pin(self.refused_for_start_failure(env_id)) => Err(failure.into()),
+        }
+    }
+
     async fn wait_for_ready_with_fallback(
         &self,
         env_id: &str,
         timeout: Duration,
         fallback_poll: Duration,
     ) -> anyhow::Result<()> {
-        let name = claim_name(env_id);
+        self.wait_for_ready_with_fallback_named(&claim_name(env_id), timeout, fallback_poll)
+            .await
+    }
+
+    async fn wait_for_ready_with_fallback_named(
+        &self,
+        name: &str,
+        timeout: Duration,
+        fallback_poll: Duration,
+    ) -> anyhow::Result<()> {
         let started = tokio::time::Instant::now();
         let deadline = started + timeout;
         loop {
             let claim = self
                 .claims
-                .get(&name)
+                .get(name)
                 .await
                 .map_err(|e| anyhow::anyhow!("get SandboxClaim {name}: {e}"))?;
             if let (true, _) = claim_ready_status(&claim) {
@@ -3845,7 +4108,7 @@ impl SandboxClient {
             if remaining.is_zero() {
                 anyhow::bail!("timeout waiting for SandboxClaim {name} to become Ready");
             }
-            wait_for_object_change(&self.claims, &name, &claim, fallback_poll.min(remaining)).await;
+            wait_for_object_change(&self.claims, name, &claim, fallback_poll.min(remaining)).await;
         }
     }
 

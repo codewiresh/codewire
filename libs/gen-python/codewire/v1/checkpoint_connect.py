@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .checkpoint_pb2 import CreateCheckpointRequest, CreateCheckpointResponse, DeleteCheckpointRequest, DeleteCheckpointResponse, GetCheckpointRequest, GetCheckpointResponse, ListCheckpointsRequest, ListCheckpointsResponse
+from .checkpoint_pb2 import CreateCheckpointRequest, CreateCheckpointResponse, DeleteCheckpointRequest, DeleteCheckpointResponse, GetCheckpointRequest, GetCheckpointResponse, GetCheckpointRestoreOperationRequest, GetCheckpointRestoreOperationResponse, ListCheckpointsRequest, ListCheckpointsResponse, RestoreCheckpointRequest, RestoreCheckpointResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -42,6 +42,12 @@ class CheckpointService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def get_checkpoint(self, request: GetCheckpointRequest, ctx: RequestContext[GetCheckpointRequest, GetCheckpointResponse]) -> GetCheckpointResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def restore_checkpoint(self, request: RestoreCheckpointRequest, ctx: RequestContext[RestoreCheckpointRequest, RestoreCheckpointResponse]) -> RestoreCheckpointResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def get_checkpoint_restore_operation(self, request: GetCheckpointRestoreOperationRequest, ctx: RequestContext[GetCheckpointRestoreOperationRequest, GetCheckpointRestoreOperationResponse]) -> GetCheckpointRestoreOperationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def delete_checkpoint(self, request: DeleteCheckpointRequest, ctx: RequestContext[DeleteCheckpointRequest, DeleteCheckpointResponse]) -> DeleteCheckpointResponse:
@@ -90,6 +96,26 @@ class CheckpointServiceASGIApplication(ConnectASGIApplication[CheckpointService]
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=svc.get_checkpoint,
+                ),
+                "/codewire.v1.CheckpointService/RestoreCheckpoint": Endpoint.unary(
+                    method=MethodInfo(
+                        name="RestoreCheckpoint",
+                        service_name="codewire.v1.CheckpointService",
+                        input=RestoreCheckpointRequest,
+                        output=RestoreCheckpointResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.restore_checkpoint,
+                ),
+                "/codewire.v1.CheckpointService/GetCheckpointRestoreOperation": Endpoint.unary(
+                    method=MethodInfo(
+                        name="GetCheckpointRestoreOperation",
+                        service_name="codewire.v1.CheckpointService",
+                        input=GetCheckpointRestoreOperationRequest,
+                        output=GetCheckpointRestoreOperationResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.get_checkpoint_restore_operation,
                 ),
                 "/codewire.v1.CheckpointService/DeleteCheckpoint": Endpoint.unary(
                     method=MethodInfo(
@@ -203,6 +229,48 @@ class CheckpointServiceClient(ConnectClient):
             use_get=use_get,
         )
 
+    async def restore_checkpoint(
+        self,
+        request: RestoreCheckpointRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RestoreCheckpointResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RestoreCheckpoint",
+                service_name="codewire.v1.CheckpointService",
+                input=RestoreCheckpointRequest,
+                output=RestoreCheckpointResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
+    async def get_checkpoint_restore_operation(
+        self,
+        request: GetCheckpointRestoreOperationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetCheckpointRestoreOperationResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetCheckpointRestoreOperation",
+                service_name="codewire.v1.CheckpointService",
+                input=GetCheckpointRestoreOperationRequest,
+                output=GetCheckpointRestoreOperationResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
     async def delete_checkpoint(
         self,
         request: DeleteCheckpointRequest,
@@ -231,6 +299,12 @@ class CheckpointServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def get_checkpoint(self, request: GetCheckpointRequest, ctx: RequestContext[GetCheckpointRequest, GetCheckpointResponse]) -> GetCheckpointResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def restore_checkpoint(self, request: RestoreCheckpointRequest, ctx: RequestContext[RestoreCheckpointRequest, RestoreCheckpointResponse]) -> RestoreCheckpointResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def get_checkpoint_restore_operation(self, request: GetCheckpointRestoreOperationRequest, ctx: RequestContext[GetCheckpointRestoreOperationRequest, GetCheckpointRestoreOperationResponse]) -> GetCheckpointRestoreOperationResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def delete_checkpoint(self, request: DeleteCheckpointRequest, ctx: RequestContext[DeleteCheckpointRequest, DeleteCheckpointResponse]) -> DeleteCheckpointResponse:
@@ -277,6 +351,26 @@ class CheckpointServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
                     ),
                     function=service.get_checkpoint,
+                ),
+                "/codewire.v1.CheckpointService/RestoreCheckpoint": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="RestoreCheckpoint",
+                        service_name="codewire.v1.CheckpointService",
+                        input=RestoreCheckpointRequest,
+                        output=RestoreCheckpointResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.restore_checkpoint,
+                ),
+                "/codewire.v1.CheckpointService/GetCheckpointRestoreOperation": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="GetCheckpointRestoreOperation",
+                        service_name="codewire.v1.CheckpointService",
+                        input=GetCheckpointRestoreOperationRequest,
+                        output=GetCheckpointRestoreOperationResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.get_checkpoint_restore_operation,
                 ),
                 "/codewire.v1.CheckpointService/DeleteCheckpoint": EndpointSync.unary(
                     method=MethodInfo(
@@ -381,6 +475,46 @@ class CheckpointServiceClientSync(ConnectClientSync):
                 service_name="codewire.v1.CheckpointService",
                 input=GetCheckpointRequest,
                 output=GetCheckpointResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def restore_checkpoint(
+        self,
+        request: RestoreCheckpointRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> RestoreCheckpointResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="RestoreCheckpoint",
+                service_name="codewire.v1.CheckpointService",
+                input=RestoreCheckpointRequest,
+                output=RestoreCheckpointResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def get_checkpoint_restore_operation(
+        self,
+        request: GetCheckpointRestoreOperationRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> GetCheckpointRestoreOperationResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="GetCheckpointRestoreOperation",
+                service_name="codewire.v1.CheckpointService",
+                input=GetCheckpointRestoreOperationRequest,
+                output=GetCheckpointRestoreOperationResponse,
                 idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
             ),
             headers=headers,

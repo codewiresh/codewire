@@ -889,19 +889,46 @@ impl SandboxClient {
         let claim_obj = match claim_res {
             Ok(obj) => obj,
             Err(kube::Error::Api(e)) if e.code == 404 => {
-                let check_direct = crate::sandbox::direct_pool::direct_warm_pool_enabled()
-                    || hint.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX);
-                if check_direct
-                    && let Some(direct_probe) = self
-                        .probe_direct_warm_pod(env_id, hinted_pod.take())
-                        .await?
-                {
-                    return Ok(direct_probe);
+                if let Some(restored_claim) = super::pick_preferred_sandbox_claim(
+                    self.list_environment_sandbox_claims(env_id).await?,
+                ) {
+                    restored_claim
+                } else {
+                    let check_direct = crate::sandbox::direct_pool::direct_warm_pool_enabled()
+                        || hint.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX);
+                    if check_direct
+                        && let Some(direct_probe) = self
+                            .probe_direct_warm_pod(env_id, hinted_pod.take())
+                            .await?
+                    {
+                        return Ok(direct_probe);
+                    }
+                    return Ok(ProbeResult::default());
                 }
-                return Ok(ProbeResult::default());
             }
             Err(e) => return Err(anyhow::anyhow!("probe get claim status: {e}")),
         };
+        self.probe_claim_object(claim_obj, hint, hinted_sb, hinted_pod)
+            .await
+    }
+
+    /// Probe one exact `SandboxClaim` by name (e.g. a staged restore claim
+    /// `sandbox-<env_id>-r<gen>`), never falling back to `sandbox-<env_id>`.
+    pub async fn probe_named_sandbox_claim(&self, claim_name: &str) -> anyhow::Result<ProbeResult> {
+        let Some(claim_obj) = self.get_sandbox_claim_named(claim_name).await? else {
+            return Ok(ProbeResult::default());
+        };
+        self.probe_claim_object(claim_obj, claim_name, None, None)
+            .await
+    }
+
+    async fn probe_claim_object(
+        &self,
+        claim_obj: DynamicObject,
+        hint: &str,
+        hinted_sb: Option<DynamicObject>,
+        mut hinted_pod: Option<Pod>,
+    ) -> anyhow::Result<ProbeResult> {
         let (ready, reason) = claim_ready_status(&claim_obj);
         let mut result = ProbeResult {
             claim_exists: true,
@@ -1076,6 +1103,30 @@ impl SandboxClient {
         let Some(claim) = self.get_sandbox_claim(environment_id).await? else {
             return Ok(());
         };
+        self.set_vm_restore_generation_for_claim(&claim, generation)
+            .await
+    }
+
+    /// Sets or clears `CODEWIRE_VM_RESTORE_GENERATION` on the `Sandbox` bound
+    /// to one exact `SandboxClaim` name (avoiding dual-claim ambiguity during
+    /// staged checkpoint restores, #6819).
+    pub async fn set_vm_restore_generation_named(
+        &self,
+        claim_name: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let Some(claim) = self.get_sandbox_claim_named(claim_name).await? else {
+            return Ok(());
+        };
+        self.set_vm_restore_generation_for_claim(&claim, generation)
+            .await
+    }
+
+    async fn set_vm_restore_generation_for_claim(
+        &self,
+        claim: &DynamicObject,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
         let Some(name) = claim
             .data
             .pointer("/status/sandbox/name")

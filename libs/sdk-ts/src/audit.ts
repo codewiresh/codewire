@@ -105,7 +105,7 @@ export interface AuditSize {
 }
 
 export interface AuditLifecycle {
-  /** "created", "started", "stopped", "restarted", "resized", "snapshot_taken", "checkpoint_taken" or "deleted". */
+  /** "created", "started", "stopped", "restarted", "resized", "snapshot_taken", "checkpoint_taken", "restored" or "deleted". */
   action: string;
   /** Why the platform did it, such as "idle"; "" when a person did. */
   reason: string;
@@ -118,6 +118,7 @@ export interface AuditLifecycle {
   /** Stopped for being idle: the idle timeout the Sandbox had then; 0 when not known. */
   idle_stop_seconds: number;
   checkpoint: string;
+  restored_live?: boolean;
 }
 
 export interface AuditPolicyChange {
@@ -273,6 +274,7 @@ export function fromAuditEvent(event: ProtoAuditEvent): AuditEvent {
         snapshot: value.snapshot,
         idle_stop_seconds: value.idleStopSeconds,
         checkpoint: value.checkpoint,
+        ...(value.restoredLive !== undefined ? { restored_live: value.restoredLive } : {}),
       };
       break;
     }
@@ -372,7 +374,7 @@ export function assertAuditConverterCoverage(): void {
   assertDescriptorCoverage("access", AuditAccessSchema.fields, ["surface", "client_ip"]);
   assertDescriptorCoverage("size", AuditSizeSchema.fields, ["vcpu", "memory_mib"]);
   assertDescriptorCoverage("lifecycle", AuditLifecycleSchema.fields, [
-    "action", "reason", "preset", "from_snapshot", "from", "to", "snapshot", "idle_stop_seconds", "checkpoint",
+    "action", "reason", "preset", "from_snapshot", "from", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live",
   ]);
   assertDescriptorCoverage("policy change", AuditPolicyChangeSchema.fields, [
     "action", "from", "to", "policy", "from_revision", "to_revision", "added", "removed", "revision", "failure_code",

@@ -1459,4 +1459,330 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_checkpoint_restore_admission_enforces_confirmation_compatibility_and_fencing() {
+        use crate::api::checkpoints::{
+            admit_checkpoint_restore, creators_restore_operation, insert_checkpoint,
+        };
+        use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+        use crate::sandbox::template::StandardRuntime;
+        use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
+
+        let database_url =
+            std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let (creator, other, org) = seed(&pool).await;
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let env_id = format!("env-restore-{suffix}");
+        let digest_a = format!("sha256:{}", "a".repeat(64));
+        let digest_b = format!("sha256:{}", "b".repeat(64));
+        let ws_img = format!("registry.example/ws@sha256:{}", "1".repeat(64));
+        let disk_img = format!("registry.example/disk@sha256:{}", "2".repeat(64));
+        let root_hash = "c".repeat(64);
+        let salt = "d".repeat(32);
+        let std_rt_a = StandardRuntime::from_config(
+            &format!("registry.example/pod-runtime@{digest_a}"),
+            &[WorkspaceDiskConfig {
+                workspace_image: ws_img.clone(),
+                disk_image: disk_img.clone(),
+                verity_root_hash: root_hash.clone(),
+                verity_salt: salt.clone(),
+            }],
+        )
+        .unwrap();
+        let std_rt_b = StandardRuntime::from_config(
+            &format!("registry.example/pod-runtime@{digest_b}"),
+            &[WorkspaceDiskConfig {
+                workspace_image: ws_img.clone(),
+                disk_image: disk_img,
+                verity_root_hash: root_hash.clone(),
+                verity_salt: salt.clone(),
+            }],
+        )
+        .unwrap();
+        let project_spec = serde_json::json!({
+            "schema_version": 1,
+            "working_directory": "/workspace",
+            "image": ws_img,
+        });
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, slug, project_spec)
+             VALUES ($1, $2, 'Restore test', $1, $3::jsonb)",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&project_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO environments
+               (id, org_id, created_by, type, preset_id, project_spec,
+                state, desired_state, isolation_tier, runtime_profile,
+                cpu_millicores, memory_mb, disk_gb, environment_operation_generation)
+             VALUES ($1, $2, $3, 'sandbox', $1, $4::jsonb,
+                     'running', 'started', 'standard', 'standard',
+                     2000, 4096, 20, 3)",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&creator)
+        .bind(&project_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let old_pvc_uid = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend
+               (environment_id, namespace, sandbox_claim_name, sandbox_claim_uid,
+                pod_name, workspace_pvc_name, workspace_pvc_uid, setup_complete)
+             VALUES ($1, 'sandboxes', $2, 'claim-uid-old', $2, 'pvc-old', $3, true)",
+        )
+        .bind(&env_id)
+        .bind(format!("sandbox-{env_id}"))
+        .bind(&old_pvc_uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ckpt = insert_checkpoint(
+            &pool,
+            CreditEnforcement::Off,
+            &creator,
+            &org,
+            &env_id,
+            "before-migration",
+        )
+        .await
+        .unwrap();
+        let meta = LiveCheckpointMetadata {
+            restore_generation: 5,
+            vmm_sha256: "e".repeat(64),
+            runtime_image_digest: digest_a,
+            image_disk_id: root_hash,
+            build_id: salt,
+            config_sha256: "f".repeat(64),
+            state_sha256: "9".repeat(64),
+            memory_bytes: 2_147_483_648,
+            vcpu_count: 2,
+            memory_mib: 4096,
+            disk_gib: 20,
+            at_unix_ms: 1_764_249_000_000,
+            ca_cert_sha256: None,
+        }
+        .to_metadata_json();
+        sqlx::query(
+            "UPDATE environment_checkpoints
+                SET state = 'ready', live_checkpoint_record = $2
+              WHERE id = $1",
+        )
+        .bind(&ckpt.id)
+        .bind(&meta)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 1. Confirmation required.
+        assert!(is_code(
+            admit_checkpoint_restore(
+                &pool,
+                CreditEnforcement::Off,
+                Some(&std_rt_a),
+                &creator,
+                &org,
+                &env_id,
+                &ckpt.id,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            "confirmation_required"
+        ));
+
+        // 2. Runtime digest mismatch refuses BEFORE stopping/mutating the Sandbox.
+        assert!(is_code(
+            admit_checkpoint_restore(
+                &pool,
+                CreditEnforcement::Off,
+                Some(&std_rt_b),
+                &creator,
+                &org,
+                &env_id,
+                &ckpt.id,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            "checkpoint_not_live_restorable"
+        ));
+        let state_after_refusal: String =
+            sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+                .bind(&env_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(state_after_refusal, "running");
+
+        // 2b. Deleting Sandbox and active fork capture are both refused before state mutation.
+        sqlx::query("UPDATE environments SET deletion_requested_at = now() WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(is_code(
+            admit_checkpoint_restore(
+                &pool,
+                CreditEnforcement::Off,
+                Some(&std_rt_a),
+                &creator,
+                &org,
+                &env_id,
+                &ckpt.id,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            "invalid_state"
+        ));
+        sqlx::query("UPDATE environments SET deletion_requested_at = NULL WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let fork_cap_id = format!("forkcap-{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(
+            "INSERT INTO environment_fork_captures
+               (id, org_id, source_environment_id, created_by, state)
+             VALUES ($1, $2, $3, $4, 'capturing')",
+        )
+        .bind(&fork_cap_id)
+        .bind(&org)
+        .bind(&env_id)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(is_code(
+            admit_checkpoint_restore(
+                &pool,
+                CreditEnforcement::Off,
+                Some(&std_rt_a),
+                &creator,
+                &org,
+                &env_id,
+                &ckpt.id,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            "checkpoint_in_progress"
+        ));
+        sqlx::query("DELETE FROM environment_fork_captures WHERE id = $1")
+            .bind(&fork_cap_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 3. Matching runtime admits restore, snapshots previous_backend, bumps
+        //    operation_generation 3 -> 4, and sets state = 'restoring'.
+        let op = admit_checkpoint_restore(
+            &pool,
+            CreditEnforcement::Off,
+            Some(&std_rt_a),
+            &creator,
+            &org,
+            &env_id,
+            &ckpt.id,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(op.state, "pending");
+        assert_eq!(op.previous_state, "running");
+        let (env_state, op_gen): (String, i64) = sqlx::query_as(
+            "SELECT state, environment_operation_generation FROM environments WHERE id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((env_state.as_str(), op_gen), ("restoring", 4));
+
+        // Creator-scoped restore operation read.
+        assert_eq!(
+            creators_restore_operation(&pool, &creator, &org, &env_id, &op.id)
+                .await
+                .unwrap()
+                .id,
+            op.id
+        );
+        assert!(is_code(
+            creators_restore_operation(&pool, &other, &org, &env_id, &op.id)
+                .await
+                .unwrap_err(),
+            "restore_operation_not_found"
+        ));
+
+        // 4. Concurrent restore while already restoring is refused.
+        assert!(is_code(
+            admit_checkpoint_restore(
+                &pool,
+                CreditEnforcement::Off,
+                Some(&std_rt_a),
+                &creator,
+                &org,
+                &env_id,
+                &ckpt.id,
+                true,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            "invalid_state"
+        ));
+
+        // Clean up in FK order.
+        sqlx::query("DELETE FROM environment_checkpoints WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sandbox_environment_backend WHERE environment_id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environment_presets WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![creator, other])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

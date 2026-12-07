@@ -168,6 +168,7 @@ fn final_workflow_activates_heartbeat_and_cancellation_completion() {
     );
     assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 3);
     assert!(known_environment_action("resize"));
+    assert!(known_environment_action("restore"));
     assert!(known_environment_action("restart_sources"));
     assert!(known_environment_action("retry_setup"));
 }

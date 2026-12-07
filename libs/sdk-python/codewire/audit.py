@@ -85,6 +85,7 @@ AuditLifecycle = TypedDict("AuditLifecycle", {
     "snapshot": str,
     "idle_stop_seconds": int,
     "checkpoint": str,
+    "restored_live": bool | None,
 })
 
 
@@ -227,6 +228,7 @@ def _lifecycle(value: pb.AuditLifecycle) -> AuditLifecycle:
         "snapshot": value.snapshot,
         "idle_stop_seconds": value.idle_stop_seconds,
         "checkpoint": value.checkpoint,
+        "restored_live": value.restored_live if value.HasField("restored_live") else None,
     }
 
 

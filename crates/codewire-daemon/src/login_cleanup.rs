@@ -120,17 +120,17 @@ pub(crate) fn clear_unkept_logins(
 #[cfg(target_os = "linux")]
 const LOGIN_ENVIRONMENT_FILE: &str = "login-environment";
 
-/// Clear both agents' Codewire logins when this home last belonged to another
-/// environment, before any writer starts, as a local guest does. A disk made
-/// from a snapshot had its logins cleared at capture; this covers any disk that
-/// arrives another way, and a writer that hasn't delivered yet. An unreadable
-/// record is treated as another environment's. A failure is logged and never
-/// stops the daemon; the record is written only once both logins are cleared.
+/// Clear Codewire's placeholder logins and write `~/.codewire/login-environment`.
+/// When `always_clear` is true (used after every VM restore, including in-place
+/// checkpoint restore where `environment_id` stays the same, #6819), Codewire's
+/// placeholder logins are always cleared so slots removed from the Sandbox's
+/// profile since the checkpoint never linger; user-owned logins are untouched.
 #[cfg(target_os = "linux")]
-pub(crate) fn clear_logins_on_environment_change(
+fn clear_logins_with_record(
     home: &std::path::Path,
     environment_id: &str,
     owner: Option<crate::private_files::FileOwner>,
+    always_clear: bool,
     clear: impl FnOnce() -> io::Result<()>,
 ) {
     use crate::private_files::{Entry, PrivateDirectory};
@@ -153,7 +153,8 @@ pub(crate) fn clear_logins_on_environment_change(
     let recorded = directory
         .as_ref()
         .and_then(|directory| directory.read(LOGIN_ENVIRONMENT_FILE, 128).ok());
-    if let Some(Entry::Owned(entry)) = &recorded
+    if !always_clear
+        && let Some(Entry::Owned(entry)) = &recorded
         && entry.contents.as_slice() == environment_id.as_bytes()
     {
         return;
@@ -173,6 +174,22 @@ pub(crate) fn clear_logins_on_environment_change(
         let _ = directory.unlink(&temporary);
         tracing::warn!(error_kind = ?error.kind(), "the home's login record could not be written");
     }
+}
+
+/// Clear both agents' Codewire logins when this home last belonged to another
+/// environment, before any writer starts, as a local guest does. A disk made
+/// from a snapshot had its logins cleared at capture; this covers any disk that
+/// arrives another way, and a writer that hasn't delivered yet. An unreadable
+/// record is treated as another environment's. A failure is logged and never
+/// stops the daemon; the record is written only once both logins are cleared.
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_logins_on_environment_change(
+    home: &std::path::Path,
+    environment_id: &str,
+    owner: Option<crate::private_files::FileOwner>,
+    clear: impl FnOnce() -> io::Result<()>,
+) {
+    clear_logins_with_record(home, environment_id, owner, false, clear);
 }
 
 /// What a hosted daemon runs once bound (or after a snapshot-fork re-bind),
@@ -201,6 +218,29 @@ pub fn clear_logins_for_bound_environment_roots(
         home_root,
         &environment_id.hyphenated().to_string(),
         None,
+        || clear_logins(&codex, &claude).and(clear_antigravity_login(&antigravity)),
+    );
+}
+
+/// Clear Codewire-owned placeholder logins on every VM restore (hibernate,
+/// snapshot fork, or in-place checkpoint restore) even when `environment_id`
+/// did not change (#6819), so credential slots removed from the Sandbox's
+/// profile since capture never retain stale placeholders; `credential_relay`
+/// re-delivers current slots after re-bind. User-owned logins are untouched.
+#[cfg(target_os = "linux")]
+pub fn reconcile_logins_after_restore_roots(
+    home_root: &std::path::Path,
+    workspace_root: &std::path::Path,
+    environment_id: uuid::Uuid,
+) {
+    let codex = CodexHome::default();
+    let claude = ClaudeHome::new(home_root, workspace_root);
+    let antigravity = AntigravityHome::new(home_root);
+    clear_logins_with_record(
+        home_root,
+        &environment_id.hyphenated().to_string(),
+        None,
+        true,
         || clear_logins(&codex, &claude).and(clear_antigravity_login(&antigravity)),
     );
 }
@@ -272,5 +312,24 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, home.path().join(".codewire")).unwrap();
         assert!(cleared(home.path(), THIS, Ok(())));
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restore_reconciliation_clears_even_when_environment_id_is_unchanged() {
+        let home = tempfile::tempdir().unwrap();
+        // Record THIS environment once.
+        assert!(cleared(home.path(), THIS, Ok(())));
+        // Ordinary boot on the same environment skips clearing.
+        assert!(!cleared(home.path(), THIS, Ok(())));
+        // In-place checkpoint restore on the SAME environment still clears stale placeholders.
+        let called = Cell::new(false);
+        clear_logins_with_record(home.path(), THIS, None, true, || {
+            called.set(true);
+            Ok(())
+        });
+        assert!(
+            called.get(),
+            "restore must always reconcile placeholder logins"
+        );
     }
 }

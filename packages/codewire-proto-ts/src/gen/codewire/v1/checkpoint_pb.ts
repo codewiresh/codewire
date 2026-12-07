@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/checkpoint.proto.
  */
 export const file_codewire_v1_checkpoint: GenFile = /*@__PURE__*/
-  fileDesc("Chxjb2Rld2lyZS92MS9jaGVja3BvaW50LnByb3RvEgtjb2Rld2lyZS52MSLtAgoKQ2hlY2twb2ludBIKCgJpZBgBIAEoCRIOCgZvcmdfaWQYAiABKAkSFgoOZW52aXJvbm1lbnRfaWQYAyABKAkSDAoEbmFtZRgEIAEoCRIrCgVzdGF0ZRgFIAEoDjIcLmNvZGV3aXJlLnYxLkNoZWNrcG9pbnRTdGF0ZRIZCgxmYWlsdXJlX2NvZGUYBiABKAlIAIgBARIXCgpzaXplX2J5dGVzGAcgASgDSAGIAQESPAoPbGl2ZV9jaGVja3BvaW50GAggASgLMiMuY29kZXdpcmUudjEuU25hcHNob3RMaXZlQ2hlY2twb2ludBIuCgpjcmVhdGVkX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgp1cGRhdGVkX2F0GAogASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIPCg1fZmFpbHVyZV9jb2RlQg0KC19zaXplX2J5dGVzIk8KF0NyZWF0ZUNoZWNrcG9pbnRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRuYW1lGAMgASgJIkcKGENyZWF0ZUNoZWNrcG9pbnRSZXNwb25zZRIrCgpjaGVja3BvaW50GAEgASgLMhcuY29kZXdpcmUudjEuQ2hlY2twb2ludCJAChZMaXN0Q2hlY2twb2ludHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSJHChdMaXN0Q2hlY2twb2ludHNSZXNwb25zZRIsCgtjaGVja3BvaW50cxgBIAMoCzIXLmNvZGV3aXJlLnYxLkNoZWNrcG9pbnQiVQoUR2V0Q2hlY2twb2ludFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhUKDWNoZWNrcG9pbnRfaWQYAyABKAkiRAoVR2V0Q2hlY2twb2ludFJlc3BvbnNlEisKCmNoZWNrcG9pbnQYASABKAsyFy5jb2Rld2lyZS52MS5DaGVja3BvaW50IlgKF0RlbGV0ZUNoZWNrcG9pbnRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIVCg1jaGVja3BvaW50X2lkGAMgASgJIkcKGERlbGV0ZUNoZWNrcG9pbnRSZXNwb25zZRIrCgpjaGVja3BvaW50GAEgASgLMhcuY29kZXdpcmUudjEuQ2hlY2twb2ludCqrAQoPQ2hlY2twb2ludFN0YXRlEiAKHENIRUNLUE9JTlRfU1RBVEVfVU5TUEVDSUZJRUQQABIeChpDSEVDS1BPSU5UX1NUQVRFX0NBUFRVUklORxABEhoKFkNIRUNLUE9JTlRfU1RBVEVfUkVBRFkQAhIbChdDSEVDS1BPSU5UX1NUQVRFX0ZBSUxFRBADEh0KGUNIRUNLUE9JTlRfU1RBVEVfREVMRVRJTkcQBDKVAwoRQ2hlY2twb2ludFNlcnZpY2USXwoQQ3JlYXRlQ2hlY2twb2ludBIkLmNvZGV3aXJlLnYxLkNyZWF0ZUNoZWNrcG9pbnRSZXF1ZXN0GiUuY29kZXdpcmUudjEuQ3JlYXRlQ2hlY2twb2ludFJlc3BvbnNlEmEKD0xpc3RDaGVja3BvaW50cxIjLmNvZGV3aXJlLnYxLkxpc3RDaGVja3BvaW50c1JlcXVlc3QaJC5jb2Rld2lyZS52MS5MaXN0Q2hlY2twb2ludHNSZXNwb25zZSIDkAIBElsKDUdldENoZWNrcG9pbnQSIS5jb2Rld2lyZS52MS5HZXRDaGVja3BvaW50UmVxdWVzdBoiLmNvZGV3aXJlLnYxLkdldENoZWNrcG9pbnRSZXNwb25zZSIDkAIBEl8KEERlbGV0ZUNoZWNrcG9pbnQSJC5jb2Rld2lyZS52MS5EZWxldGVDaGVja3BvaW50UmVxdWVzdBolLmNvZGV3aXJlLnYxLkRlbGV0ZUNoZWNrcG9pbnRSZXNwb25zZUKyAQoPY29tLmNvZGV3aXJlLnYxQg9DaGVja3BvaW50UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_codewire_v1_snapshot, file_google_protobuf_timestamp]);
+  fileDesc("Chxjb2Rld2lyZS92MS9jaGVja3BvaW50LnByb3RvEgtjb2Rld2lyZS52MSLtAgoKQ2hlY2twb2ludBIKCgJpZBgBIAEoCRIOCgZvcmdfaWQYAiABKAkSFgoOZW52aXJvbm1lbnRfaWQYAyABKAkSDAoEbmFtZRgEIAEoCRIrCgVzdGF0ZRgFIAEoDjIcLmNvZGV3aXJlLnYxLkNoZWNrcG9pbnRTdGF0ZRIZCgxmYWlsdXJlX2NvZGUYBiABKAlIAIgBARIXCgpzaXplX2J5dGVzGAcgASgDSAGIAQESPAoPbGl2ZV9jaGVja3BvaW50GAggASgLMiMuY29kZXdpcmUudjEuU25hcHNob3RMaXZlQ2hlY2twb2ludBIuCgpjcmVhdGVkX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIuCgp1cGRhdGVkX2F0GAogASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIPCg1fZmFpbHVyZV9jb2RlQg0KC19zaXplX2J5dGVzIk8KF0NyZWF0ZUNoZWNrcG9pbnRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIMCgRuYW1lGAMgASgJIkcKGENyZWF0ZUNoZWNrcG9pbnRSZXNwb25zZRIrCgpjaGVja3BvaW50GAEgASgLMhcuY29kZXdpcmUudjEuQ2hlY2twb2ludCJAChZMaXN0Q2hlY2twb2ludHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCSJHChdMaXN0Q2hlY2twb2ludHNSZXNwb25zZRIsCgtjaGVja3BvaW50cxgBIAMoCzIXLmNvZGV3aXJlLnYxLkNoZWNrcG9pbnQiVQoUR2V0Q2hlY2twb2ludFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhUKDWNoZWNrcG9pbnRfaWQYAyABKAkiRAoVR2V0Q2hlY2twb2ludFJlc3BvbnNlEisKCmNoZWNrcG9pbnQYASABKAsyFy5jb2Rld2lyZS52MS5DaGVja3BvaW50IlgKF0RlbGV0ZUNoZWNrcG9pbnRSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRIWCg5lbnZpcm9ubWVudF9pZBgCIAEoCRIVCg1jaGVja3BvaW50X2lkGAMgASgJIkcKGERlbGV0ZUNoZWNrcG9pbnRSZXNwb25zZRIrCgpjaGVja3BvaW50GAEgASgLMhcuY29kZXdpcmUudjEuQ2hlY2twb2ludCKYBAoaQ2hlY2twb2ludFJlc3RvcmVPcGVyYXRpb24SCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEhYKDmVudmlyb25tZW50X2lkGAMgASgJEhUKDWNoZWNrcG9pbnRfaWQYBCABKAkSMgoFc3RhdGUYBSABKA4yIy5jb2Rld2lyZS52MS5DaGVja3BvaW50UmVzdG9yZVN0YXRlEhYKDnByZXZpb3VzX3N0YXRlGAYgASgJEhsKE2FsbG93X2NvbGRfZmFsbGJhY2sYByABKAgSGgoNcmVzdG9yZWRfbGl2ZRgIIAEoCEgAiAEBEhwKD2ZhbGxiYWNrX3JlYXNvbhgJIAEoCUgBiAEBEhcKCmVycm9yX2NvZGUYCiABKAlIAogBARIaCg1lcnJvcl9tZXNzYWdlGAsgASgJSAOIAQESLgoKY3JlYXRlZF9hdBgMIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASLgoKdXBkYXRlZF9hdBgNIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASMAoMY29tcGxldGVkX2F0GA4gASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcEIQCg5fcmVzdG9yZWRfbGl2ZUISChBfZmFsbGJhY2tfcmVhc29uQg0KC19lcnJvcl9jb2RlQhAKDl9lcnJvcl9tZXNzYWdlIpUBChhSZXN0b3JlQ2hlY2twb2ludFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhUKDWNoZWNrcG9pbnRfaWQYAyABKAkSHQoVY29uZmlybV9kaXNjYXJkX3N0YXRlGAQgASgIEhsKE2FsbG93X2NvbGRfZmFsbGJhY2sYBSABKAgiVwoZUmVzdG9yZUNoZWNrcG9pbnRSZXNwb25zZRI6CglvcGVyYXRpb24YASABKAsyJy5jb2Rld2lyZS52MS5DaGVja3BvaW50UmVzdG9yZU9wZXJhdGlvbiJkCiRHZXRDaGVja3BvaW50UmVzdG9yZU9wZXJhdGlvblJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEhQKDG9wZXJhdGlvbl9pZBgDIAEoCSJjCiVHZXRDaGVja3BvaW50UmVzdG9yZU9wZXJhdGlvblJlc3BvbnNlEjoKCW9wZXJhdGlvbhgBIAEoCzInLmNvZGV3aXJlLnYxLkNoZWNrcG9pbnRSZXN0b3JlT3BlcmF0aW9uKqsBCg9DaGVja3BvaW50U3RhdGUSIAocQ0hFQ0tQT0lOVF9TVEFURV9VTlNQRUNJRklFRBAAEh4KGkNIRUNLUE9JTlRfU1RBVEVfQ0FQVFVSSU5HEAESGgoWQ0hFQ0tQT0lOVF9TVEFURV9SRUFEWRACEhsKF0NIRUNLUE9JTlRfU1RBVEVfRkFJTEVEEAMSHQoZQ0hFQ0tQT0lOVF9TVEFURV9ERUxFVElORxAEKqoCChZDaGVja3BvaW50UmVzdG9yZVN0YXRlEigKJENIRUNLUE9JTlRfUkVTVE9SRV9TVEFURV9VTlNQRUNJRklFRBAAEiQKIENIRUNLUE9JTlRfUkVTVE9SRV9TVEFURV9QRU5ESU5HEAESJQohQ0hFQ0tQT0lOVF9SRVNUT1JFX1NUQVRFX1NUT1BQSU5HEAISJAogQ0hFQ0tQT0lOVF9SRVNUT1JFX1NUQVRFX1NUQUdJTkcQAxImCiJDSEVDS1BPSU5UX1JFU1RPUkVfU1RBVEVfUkVTVE9SSU5HEAQSJgoiQ0hFQ0tQT0lOVF9SRVNUT1JFX1NUQVRFX1NVQ0NFRURFRBAFEiMKH0NIRUNLUE9JTlRfUkVTVE9SRV9TVEFURV9GQUlMRUQQBjKHBQoRQ2hlY2twb2ludFNlcnZpY2USXwoQQ3JlYXRlQ2hlY2twb2ludBIkLmNvZGV3aXJlLnYxLkNyZWF0ZUNoZWNrcG9pbnRSZXF1ZXN0GiUuY29kZXdpcmUudjEuQ3JlYXRlQ2hlY2twb2ludFJlc3BvbnNlEmEKD0xpc3RDaGVja3BvaW50cxIjLmNvZGV3aXJlLnYxLkxpc3RDaGVja3BvaW50c1JlcXVlc3QaJC5jb2Rld2lyZS52MS5MaXN0Q2hlY2twb2ludHNSZXNwb25zZSIDkAIBElsKDUdldENoZWNrcG9pbnQSIS5jb2Rld2lyZS52MS5HZXRDaGVja3BvaW50UmVxdWVzdBoiLmNvZGV3aXJlLnYxLkdldENoZWNrcG9pbnRSZXNwb25zZSIDkAIBEmIKEVJlc3RvcmVDaGVja3BvaW50EiUuY29kZXdpcmUudjEuUmVzdG9yZUNoZWNrcG9pbnRSZXF1ZXN0GiYuY29kZXdpcmUudjEuUmVzdG9yZUNoZWNrcG9pbnRSZXNwb25zZRKLAQodR2V0Q2hlY2twb2ludFJlc3RvcmVPcGVyYXRpb24SMS5jb2Rld2lyZS52MS5HZXRDaGVja3BvaW50UmVzdG9yZU9wZXJhdGlvblJlcXVlc3QaMi5jb2Rld2lyZS52MS5HZXRDaGVja3BvaW50UmVzdG9yZU9wZXJhdGlvblJlc3BvbnNlIgOQAgESXwoQRGVsZXRlQ2hlY2twb2ludBIkLmNvZGV3aXJlLnYxLkRlbGV0ZUNoZWNrcG9pbnRSZXF1ZXN0GiUuY29kZXdpcmUudjEuRGVsZXRlQ2hlY2twb2ludFJlc3BvbnNlQrIBCg9jb20uY29kZXdpcmUudjFCD0NoZWNrcG9pbnRQcm90b1ABWkFnaXRodWIuY29tL2NvZGV3aXJlc2gvY29kZXdpcmUvbGlicy9nZW4tZ28vY29kZXdpcmUvdjE7Y29kZXdpcmV2MaICA0NYWKoCC0NvZGV3aXJlLlYxygILQ29kZXdpcmVcVjHiAhdDb2Rld2lyZVxWMVxHUEJNZXRhZGF0YeoCDENvZGV3aXJlOjpWMWIGcHJvdG8z", [file_codewire_v1_snapshot, file_google_protobuf_timestamp]);
 
 /**
  * Checkpoint is one named VM save point belonging to a single Sandbox.
@@ -258,6 +258,200 @@ export const DeleteCheckpointResponseSchema: GenMessage<DeleteCheckpointResponse
   messageDesc(file_codewire_v1_checkpoint, 8);
 
 /**
+ * CheckpointRestoreOperation tracks one durable in-place restore of a Sandbox.
+ *
+ * @generated from message codewire.v1.CheckpointRestoreOperation
+ */
+export type CheckpointRestoreOperation = Message<"codewire.v1.CheckpointRestoreOperation"> & {
+  /**
+   * @generated from field: string id = 1;
+   */
+  id: string;
+
+  /**
+   * @generated from field: string org_id = 2;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 3;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string checkpoint_id = 4;
+   */
+  checkpointId: string;
+
+  /**
+   * @generated from field: codewire.v1.CheckpointRestoreState state = 5;
+   */
+  state: CheckpointRestoreState;
+
+  /**
+   * Prior lifecycle state ("running" or "stopped") before restore began.
+   *
+   * @generated from field: string previous_state = 6;
+   */
+  previousState: string;
+
+  /**
+   * @generated from field: bool allow_cold_fallback = 7;
+   */
+  allowColdFallback: boolean;
+
+  /**
+   * Set once the restored VM outcome is observed (true = live memory restore,
+   * false = clean cold boot from the checkpoint disk).
+   *
+   * @generated from field: optional bool restored_live = 8;
+   */
+  restoredLive?: boolean | undefined;
+
+  /**
+   * @generated from field: optional string fallback_reason = 9;
+   */
+  fallbackReason?: string | undefined;
+
+  /**
+   * @generated from field: optional string error_code = 10;
+   */
+  errorCode?: string | undefined;
+
+  /**
+   * @generated from field: optional string error_message = 11;
+   */
+  errorMessage?: string | undefined;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp created_at = 12;
+   */
+  createdAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp updated_at = 13;
+   */
+  updatedAt?: Timestamp | undefined;
+
+  /**
+   * @generated from field: google.protobuf.Timestamp completed_at = 14;
+   */
+  completedAt?: Timestamp | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.CheckpointRestoreOperation.
+ * Use `create(CheckpointRestoreOperationSchema)` to create a new message.
+ */
+export const CheckpointRestoreOperationSchema: GenMessage<CheckpointRestoreOperation> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_checkpoint, 9);
+
+/**
+ * @generated from message codewire.v1.RestoreCheckpointRequest
+ */
+export type RestoreCheckpointRequest = Message<"codewire.v1.RestoreCheckpointRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string checkpoint_id = 3;
+   */
+  checkpointId: string;
+
+  /**
+   * Must be true to confirm discarding the Sandbox's current memory and disk
+   * state since the checkpoint.
+   *
+   * @generated from field: bool confirm_discard_state = 4;
+   */
+  confirmDiscardState: boolean;
+
+  /**
+   * When false (default), refuses before stopping the Sandbox if live memory
+   * restore is unavailable (for example after a runtime upgrade or shape
+   * change). When true, restores the checkpoint's disk via clean cold boot.
+   *
+   * @generated from field: bool allow_cold_fallback = 5;
+   */
+  allowColdFallback: boolean;
+};
+
+/**
+ * Describes the message codewire.v1.RestoreCheckpointRequest.
+ * Use `create(RestoreCheckpointRequestSchema)` to create a new message.
+ */
+export const RestoreCheckpointRequestSchema: GenMessage<RestoreCheckpointRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_checkpoint, 10);
+
+/**
+ * @generated from message codewire.v1.RestoreCheckpointResponse
+ */
+export type RestoreCheckpointResponse = Message<"codewire.v1.RestoreCheckpointResponse"> & {
+  /**
+   * @generated from field: codewire.v1.CheckpointRestoreOperation operation = 1;
+   */
+  operation?: CheckpointRestoreOperation | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.RestoreCheckpointResponse.
+ * Use `create(RestoreCheckpointResponseSchema)` to create a new message.
+ */
+export const RestoreCheckpointResponseSchema: GenMessage<RestoreCheckpointResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_checkpoint, 11);
+
+/**
+ * @generated from message codewire.v1.GetCheckpointRestoreOperationRequest
+ */
+export type GetCheckpointRestoreOperationRequest = Message<"codewire.v1.GetCheckpointRestoreOperationRequest"> & {
+  /**
+   * @generated from field: string org_id = 1;
+   */
+  orgId: string;
+
+  /**
+   * @generated from field: string environment_id = 2;
+   */
+  environmentId: string;
+
+  /**
+   * @generated from field: string operation_id = 3;
+   */
+  operationId: string;
+};
+
+/**
+ * Describes the message codewire.v1.GetCheckpointRestoreOperationRequest.
+ * Use `create(GetCheckpointRestoreOperationRequestSchema)` to create a new message.
+ */
+export const GetCheckpointRestoreOperationRequestSchema: GenMessage<GetCheckpointRestoreOperationRequest> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_checkpoint, 12);
+
+/**
+ * @generated from message codewire.v1.GetCheckpointRestoreOperationResponse
+ */
+export type GetCheckpointRestoreOperationResponse = Message<"codewire.v1.GetCheckpointRestoreOperationResponse"> & {
+  /**
+   * @generated from field: codewire.v1.CheckpointRestoreOperation operation = 1;
+   */
+  operation?: CheckpointRestoreOperation | undefined;
+};
+
+/**
+ * Describes the message codewire.v1.GetCheckpointRestoreOperationResponse.
+ * Use `create(GetCheckpointRestoreOperationResponseSchema)` to create a new message.
+ */
+export const GetCheckpointRestoreOperationResponseSchema: GenMessage<GetCheckpointRestoreOperationResponse> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_checkpoint, 13);
+
+/**
  * CheckpointState is where one checkpoint's capture or deletion stands.
  *
  * @generated from enum codewire.v1.CheckpointState
@@ -298,6 +492,54 @@ export const CheckpointStateSchema: GenEnum<CheckpointState> = /*@__PURE__*/
   enumDesc(file_codewire_v1_checkpoint, 0);
 
 /**
+ * CheckpointRestoreState is where one in-place checkpoint restore stands.
+ *
+ * @generated from enum codewire.v1.CheckpointRestoreState
+ */
+export enum CheckpointRestoreState {
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_PENDING = 1;
+   */
+  PENDING = 1,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_STOPPING = 2;
+   */
+  STOPPING = 2,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_STAGING = 3;
+   */
+  STAGING = 3,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_RESTORING = 4;
+   */
+  RESTORING = 4,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_SUCCEEDED = 5;
+   */
+  SUCCEEDED = 5,
+
+  /**
+   * @generated from enum value: CHECKPOINT_RESTORE_STATE_FAILED = 6;
+   */
+  FAILED = 6,
+}
+
+/**
+ * Describes the enum codewire.v1.CheckpointRestoreState.
+ */
+export const CheckpointRestoreStateSchema: GenEnum<CheckpointRestoreState> = /*@__PURE__*/
+  enumDesc(file_codewire_v1_checkpoint, 1);
+
+/**
  * CheckpointService manages named per-Sandbox VM checkpoints (#6819): a live
  * save point (memory + disk) attached to one running or suspended `standard`
  * Sandbox for in-place undo. Checkpoints never leave their Sandbox and are
@@ -329,6 +571,26 @@ export const CheckpointService: GenService<{
     methodKind: "unary";
     input: typeof GetCheckpointRequestSchema;
     output: typeof GetCheckpointResponseSchema;
+  },
+  /**
+   * Rewind the checkpoint's Sandbox in place to this checkpoint's captured
+   * state, swapping into a staged incarnation so the prior disk stays intact
+   * until the restored Sandbox proves healthy.
+   *
+   * @generated from rpc codewire.v1.CheckpointService.RestoreCheckpoint
+   */
+  restoreCheckpoint: {
+    methodKind: "unary";
+    input: typeof RestoreCheckpointRequestSchema;
+    output: typeof RestoreCheckpointResponseSchema;
+  },
+  /**
+   * @generated from rpc codewire.v1.CheckpointService.GetCheckpointRestoreOperation
+   */
+  getCheckpointRestoreOperation: {
+    methodKind: "unary";
+    input: typeof GetCheckpointRestoreOperationRequestSchema;
+    output: typeof GetCheckpointRestoreOperationResponseSchema;
   },
   /**
    * @generated from rpc codewire.v1.CheckpointService.DeleteCheckpoint

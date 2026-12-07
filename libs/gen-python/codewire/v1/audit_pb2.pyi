@@ -226,7 +226,7 @@ class AuditSize(_message.Message):
     def __init__(self, vcpu: _Optional[int] = ..., memory_mib: _Optional[int] = ...) -> None: ...
 
 class AuditLifecycle(_message.Message):
-    __slots__ = ("action", "reason", "preset", "from_snapshot", "to", "snapshot", "idle_stop_seconds", "checkpoint")
+    __slots__ = ("action", "reason", "preset", "from_snapshot", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live")
     class Action(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = ()
         ACTION_UNSPECIFIED: _ClassVar[AuditLifecycle.Action]
@@ -238,6 +238,7 @@ class AuditLifecycle(_message.Message):
         ACTION_SNAPSHOT_TAKEN: _ClassVar[AuditLifecycle.Action]
         ACTION_DELETED: _ClassVar[AuditLifecycle.Action]
         ACTION_CHECKPOINT_TAKEN: _ClassVar[AuditLifecycle.Action]
+        ACTION_RESTORED: _ClassVar[AuditLifecycle.Action]
     ACTION_UNSPECIFIED: AuditLifecycle.Action
     ACTION_CREATED: AuditLifecycle.Action
     ACTION_STARTED: AuditLifecycle.Action
@@ -247,6 +248,7 @@ class AuditLifecycle(_message.Message):
     ACTION_SNAPSHOT_TAKEN: AuditLifecycle.Action
     ACTION_DELETED: AuditLifecycle.Action
     ACTION_CHECKPOINT_TAKEN: AuditLifecycle.Action
+    ACTION_RESTORED: AuditLifecycle.Action
     ACTION_FIELD_NUMBER: _ClassVar[int]
     REASON_FIELD_NUMBER: _ClassVar[int]
     PRESET_FIELD_NUMBER: _ClassVar[int]
@@ -256,6 +258,7 @@ class AuditLifecycle(_message.Message):
     SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     IDLE_STOP_SECONDS_FIELD_NUMBER: _ClassVar[int]
     CHECKPOINT_FIELD_NUMBER: _ClassVar[int]
+    RESTORED_LIVE_FIELD_NUMBER: _ClassVar[int]
     action: AuditLifecycle.Action
     reason: AuditPlatformReason
     preset: str
@@ -264,7 +267,8 @@ class AuditLifecycle(_message.Message):
     snapshot: str
     idle_stop_seconds: int
     checkpoint: str
-    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., **kwargs) -> None: ...
+    restored_live: bool
+    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., restored_live: _Optional[bool] = ..., **kwargs) -> None: ...
 
 class AuditPolicyChange(_message.Message):
     __slots__ = ("action", "to", "policy", "from_revision", "to_revision", "added", "removed", "revision", "failure_code")

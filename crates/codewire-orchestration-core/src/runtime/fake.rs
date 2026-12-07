@@ -101,8 +101,23 @@ pub struct FakeRuntimeDriver {
     pub runtime_log: Mutex<Option<Result<Vec<u8>, String>>>,
     /// Recorded `set_vm_restore_generation(environment_id, generation)` calls.
     pub vm_restore_generation_calls: Mutex<Vec<(String, Option<u64>)>>,
+    /// Recorded `set_claim_vm_restore_generation(claim_name, generation)` calls.
+    pub claim_vm_restore_generation_calls: Mutex<Vec<(String, Option<u64>)>>,
+    /// Recorded `probe_claim(claim_name)` calls.
+    pub probe_claim_calls: Mutex<Vec<String>>,
+    /// Recorded `claim_member_address(claim_name)` calls.
+    pub claim_member_address_calls: Mutex<Vec<String>>,
     /// When true, `snapshot_volume` returns `SnapshotCreateOutcome::AlreadyExists`.
     pub raw_snapshot_already_exists: Mutex<bool>,
+    /// Recorded `delete_incarnation(claim_name, known_member, recorded_pvc_name)` calls.
+    pub incarnation_deletes: Mutex<Vec<String>>,
+    /// Scripted `wait_claim_ready` outcome (None = `Ok(())` when scripted via `restore_ok`, else error).
+    pub wait_claim_ready_error: Mutex<Option<String>>,
+    /// Scripted `claim` / `scale_down` / `scale_up` / `wait_claim_ready` call log for restore tests.
+    pub restore_calls: Mutex<Vec<String>>,
+    /// When true, `prepare_cold_claim`, `claim`, `scale_down`, `wait_scaled_down`, `scale_up`,
+    /// `wait_claim_ready`, `delete_access`, `member_address`, and `probe_known` succeed with synthetic values.
+    pub restore_scripted: Mutex<bool>,
 }
 
 #[async_trait]
@@ -185,11 +200,23 @@ impl RuntimeClaims for FakeRuntimeDriver {
     async fn prepare_cold_claim(
         &self,
         placement: &Placement,
-        _intent: &RenderingIntent,
-        _claim: &ClaimOpts,
+        intent: &RenderingIntent,
+        claim: &ClaimOpts,
         _authorized: Option<&[u8; 32]>,
     ) -> anyhow::Result<()> {
         self.placements.lock().unwrap().push(placement.clone());
+        if *self.restore_scripted.lock().unwrap() {
+            let name = claim
+                .claim_name_override
+                .as_deref()
+                .unwrap_or(&claim.template_ref);
+            self.restore_calls.lock().unwrap().push(format!(
+                "prepare_cold_claim {name} snap={:?} kind={:?} gen={:?}",
+                intent.identity.source_snapshot_id,
+                intent.identity.source_capture_kind,
+                intent.identity.vm_restore_generation
+            ));
+        }
         Ok(())
     }
 
@@ -200,13 +227,23 @@ impl RuntimeClaims for FakeRuntimeDriver {
         _pick: &Pick,
     ) -> anyhow::Result<ClaimRef> {
         self.placements.lock().unwrap().push(placement.clone());
+        let name = claim
+            .claim_name_override
+            .clone()
+            .unwrap_or_else(|| format!("claim-{}", claim.environment_id));
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("claim {name}"));
+        }
         Ok(ClaimRef {
             placement: placement.clone(),
             environment_id: claim.environment_id.clone(),
             organization_id: claim.org_id.clone(),
             operation_generation: claim.operation_generation,
-            name: format!("claim-{}", claim.environment_id),
-            uid: format!("claim-uid-{}", claim.environment_id),
+            name: name.clone(),
+            uid: format!("claim-uid-{name}"),
         })
     }
 
@@ -446,6 +483,19 @@ impl RuntimeObservations for FakeRuntimeDriver {
         Ok(())
     }
 
+    async fn set_claim_vm_restore_generation(
+        &self,
+        _placement: &Placement,
+        claim_name: &str,
+        generation: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.claim_vm_restore_generation_calls
+            .lock()
+            .unwrap()
+            .push((claim_name.to_owned(), generation));
+        Ok(())
+    }
+
     async fn delete_refused_member(
         &self,
         _placement: &Placement,
@@ -487,6 +537,31 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
         Ok(self.probe.clone())
     }
 
+    async fn probe_claim(
+        &self,
+        placement: &Placement,
+        _environment_id: &str,
+        claim_name: &str,
+    ) -> anyhow::Result<RuntimeProbe> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.probe_claim_calls
+            .lock()
+            .unwrap()
+            .push(claim_name.to_owned());
+        if *self.restore_scripted.lock().unwrap() {
+            return Ok(RuntimeProbe {
+                claim_exists: true,
+                claim_ready: true,
+                pod_exists: true,
+                pod_name: claim_name.to_owned(),
+                pod_ip: "10.0.0.42".to_owned(),
+                workspace_pvc_name: format!("pvc-{claim_name}"),
+                ..self.probe.clone()
+            });
+        }
+        Ok(self.probe.clone())
+    }
+
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>> {
         self.placements.lock().unwrap().push(placement.clone());
         if let Some(error) = self.members_error.lock().unwrap().clone() {
@@ -511,30 +586,61 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
         }
     }
 
-    async fn scale_down(&self, _claim: &ClaimRef) -> anyhow::Result<()> {
+    async fn scale_down(&self, claim: &ClaimRef) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("scale_down {}", claim.name));
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 
     async fn wait_scaled_down(
         &self,
-        _claim: &ClaimRef,
-        _known_member: &str,
+        claim: &ClaimRef,
+        known_member: &str,
         _previous: &[Incarnation],
         _timeout: Duration,
     ) -> anyhow::Result<ScaledDownRuntime> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("wait_scaled_down {}", claim.name));
+            return Ok(ScaledDownRuntime::synthetic(
+                known_member,
+                &format!("sb-uid-{}", claim.name),
+            ));
+        }
         anyhow::bail!("not scripted")
     }
 
-    async fn reconcile_identity(&self, _claim: &ClaimRef) -> anyhow::Result<()> {
+    async fn reconcile_identity(&self, claim: &ClaimRef) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("reconcile_identity {}", claim.name));
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 
     async fn scale_up(
         &self,
-        _claim: &ClaimRef,
+        claim: &ClaimRef,
         _suspended: &ScaledDownRuntime,
         _support_image: &str,
     ) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("scale_up {}", claim.name));
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 
@@ -544,7 +650,47 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
         _environment_id: &str,
         _timeout: Duration,
     ) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
+    }
+
+    async fn wait_claim_ready(
+        &self,
+        _placement: &Placement,
+        _environment_id: &str,
+        claim_name: &str,
+        _timeout: Duration,
+    ) -> anyhow::Result<()> {
+        self.restore_calls
+            .lock()
+            .unwrap()
+            .push(format!("wait_claim_ready {claim_name}"));
+        if let Some(error) = self.wait_claim_ready_error.lock().unwrap().clone() {
+            anyhow::bail!("{error}");
+        }
+        if *self.restore_scripted.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn delete_incarnation(
+        &self,
+        _placement: &Placement,
+        claim_name: &str,
+        known_member: &str,
+        recorded_pvc_name: Option<&str>,
+        _timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let entry = format!(
+            "delete_incarnation {claim_name} {known_member} {}",
+            recorded_pvc_name.unwrap_or("-")
+        );
+        self.incarnation_deletes.lock().unwrap().push(entry.clone());
+        self.restore_calls.lock().unwrap().push(entry);
+        Ok(())
     }
 
     async fn placement_exists(&self, _placement: &Placement) -> anyhow::Result<bool> {
@@ -594,9 +740,16 @@ impl RuntimeLifecycle for FakeRuntimeDriver {
     async fn scale_up_current(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
         _support_image: &str,
     ) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("scale_up_current {environment_id}"));
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 
@@ -967,6 +1120,24 @@ impl RuntimeAccess for FakeRuntimeDriver {
         _placement: &Placement,
         _environment_id: &str,
     ) -> anyhow::Result<String> {
+        if *self.restore_scripted.lock().unwrap() {
+            return Ok("10.0.0.42".to_owned());
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn claim_member_address(
+        &self,
+        _placement: &Placement,
+        claim_name: &str,
+    ) -> anyhow::Result<String> {
+        self.claim_member_address_calls
+            .lock()
+            .unwrap()
+            .push(claim_name.to_owned());
+        if *self.restore_scripted.lock().unwrap() {
+            return Ok("10.0.0.42".to_owned());
+        }
         anyhow::bail!("not scripted")
     }
 
@@ -1055,8 +1226,15 @@ impl RuntimeAccess for FakeRuntimeDriver {
     async fn delete_access(
         &self,
         _placement: &Placement,
-        _environment_id: &str,
+        environment_id: &str,
     ) -> anyhow::Result<()> {
+        if *self.restore_scripted.lock().unwrap() {
+            self.restore_calls
+                .lock()
+                .unwrap()
+                .push(format!("delete_access {environment_id}"));
+            return Ok(());
+        }
         anyhow::bail!("not scripted")
     }
 

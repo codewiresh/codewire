@@ -42,6 +42,29 @@ pub const FAILURE_NOT_CHECKPOINTABLE: &str = "environment_not_checkpointable";
 /// checkpoint record; Checkpoints fail closed rather than degrading to disk-only.
 pub const FAILURE_LIVE_CHECKPOINT_UNAVAILABLE: &str = "live_checkpoint_unavailable";
 
+/// Read the lowercase hex SHA-256 of the source Pod's active interception CA
+/// public certificate (`platform_interception_cas.certificate_der`, never the
+/// private key) so in-place checkpoint restore can hand off a still-live
+/// matching CA via #7009 without ever storing CA keys in checkpoints.
+async fn active_interception_ca_cert_sha256(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    environment_id: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT encode(sha256(c.certificate_der), 'hex')
+           FROM platform_interception_cas c
+           JOIN sandbox_environment_backend b
+             ON b.environment_id = c.environment_id
+            AND b.pod_uid = c.pod_uid
+          WHERE c.environment_id = $1
+            AND c.hibernated_at IS NULL
+            AND b.bound_at IS NOT NULL",
+    )
+    .bind(environment_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
 async fn lock_capturing(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     checkpoint_id: &str,
@@ -178,6 +201,7 @@ async fn capture_raw_locked(
     if !source_live_interception(&mut tx, environment_id).await? {
         return Ok(Some(FAILURE_NOT_CHECKPOINTABLE.to_owned()));
     }
+    let ca_cert_sha256 = active_interception_ca_cert_sha256(&mut tx, environment_id).await?;
     let backend = load_backend_row(pool, environment_id).await?;
     let source = runtime
         .volume(opts.placement, &workspace_pvc_anchor(&backend))
@@ -216,6 +240,7 @@ async fn capture_raw_locked(
         let memory_mib = u32::try_from(row.memory_mb).ok()?;
         let disk_gib = u32::try_from(row.disk_gb).ok()?;
         LiveCheckpointMetadata::from_captured(record, vcpu_count, memory_mib, disk_gib)
+            .map(|meta| meta.with_ca_cert_sha256(ca_cert_sha256))
     }) else {
         // Checkpoints fail closed: never degrade silently to a disk-only copy.
         return Ok(Some(FAILURE_LIVE_CHECKPOINT_UNAVAILABLE.to_owned()));

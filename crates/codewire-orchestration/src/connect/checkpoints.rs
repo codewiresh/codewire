@@ -6,18 +6,21 @@ use buffa_types::Timestamp;
 use chrono::{DateTime, Utc};
 use codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata;
 use codewire_proto::codewire::v1::{
-    Checkpoint, CheckpointService, CheckpointState, CreateCheckpointRequest,
-    CreateCheckpointResponse, DeleteCheckpointRequest, DeleteCheckpointResponse,
-    GetCheckpointRequest, GetCheckpointResponse, ListCheckpointsRequest, ListCheckpointsResponse,
-    SnapshotLiveCheckpoint,
+    Checkpoint, CheckpointRestoreOperation, CheckpointRestoreState, CheckpointService,
+    CheckpointState, CreateCheckpointRequest, CreateCheckpointResponse, DeleteCheckpointRequest,
+    DeleteCheckpointResponse, GetCheckpointRequest, GetCheckpointResponse,
+    GetCheckpointRestoreOperationRequest, GetCheckpointRestoreOperationResponse,
+    ListCheckpointsRequest, ListCheckpointsResponse, RestoreCheckpointRequest,
+    RestoreCheckpointResponse, SnapshotLiveCheckpoint,
 };
 use codewire_server_core::connect::{auth_context, auth_user, rpc_app_error};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult};
 
 use crate::api::ApiState;
 use crate::api::checkpoints::{
-    CheckpointRow, create_checkpoint_core, delete_checkpoint_core, get_checkpoint_core,
-    list_checkpoints_core,
+    CheckpointRestoreOperationRow, CheckpointRow, create_checkpoint_core, delete_checkpoint_core,
+    get_checkpoint_core, get_checkpoint_restore_operation_core, list_checkpoints_core,
+    restore_checkpoint_core,
 };
 
 pub fn router(state: ApiState) -> connectrpc::Router {
@@ -102,6 +105,52 @@ impl CheckpointService for CheckpointConnectService {
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(GetCheckpointResponse {
             checkpoint: Some(self.proto_checkpoint(row)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn restore_checkpoint(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, RestoreCheckpointRequest>,
+    ) -> ServiceResult<RestoreCheckpointResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let op = restore_checkpoint_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.checkpoint_id,
+            request.confirm_discard_state,
+            request.allow_cold_fallback,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(RestoreCheckpointResponse {
+            operation: Some(proto_restore_operation(op)).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn get_checkpoint_restore_operation(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetCheckpointRestoreOperationRequest>,
+    ) -> ServiceResult<GetCheckpointRestoreOperationResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.view();
+        let op = get_checkpoint_restore_operation_core(
+            &self.state,
+            &user,
+            request.org_id,
+            request.environment_id,
+            request.operation_id,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(GetCheckpointRestoreOperationResponse {
+            operation: Some(proto_restore_operation(op)).into(),
             ..Default::default()
         })
     }
@@ -194,6 +243,38 @@ fn proto_checkpoint(row: CheckpointRow, current_runtime_digest: Option<&str>) ->
     }
 }
 
+fn proto_restore_state(state: &str) -> CheckpointRestoreState {
+    match state {
+        "pending" => CheckpointRestoreState::Pending,
+        "stopping" => CheckpointRestoreState::Stopping,
+        "staging" => CheckpointRestoreState::Staging,
+        "restoring" => CheckpointRestoreState::Restoring,
+        "succeeded" => CheckpointRestoreState::Succeeded,
+        "failed" => CheckpointRestoreState::Failed,
+        _ => CheckpointRestoreState::Unspecified,
+    }
+}
+
+fn proto_restore_operation(row: CheckpointRestoreOperationRow) -> CheckpointRestoreOperation {
+    CheckpointRestoreOperation {
+        id: row.id,
+        org_id: row.org_id,
+        environment_id: row.environment_id,
+        checkpoint_id: row.checkpoint_id,
+        state: proto_restore_state(&row.state).into(),
+        previous_state: row.previous_state,
+        allow_cold_fallback: row.allow_cold_fallback,
+        restored_live: row.restored_live,
+        fallback_reason: row.fallback_reason,
+        error_code: row.error_code,
+        error_message: row.error_message,
+        created_at: Some(proto_timestamp(row.created_at)).into(),
+        updated_at: Some(proto_timestamp(row.updated_at)).into(),
+        completed_at: row.completed_at.map(proto_timestamp).into(),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +353,29 @@ mod tests {
             ckpt.live_restore_unavailable_reason,
             "standard_runtime_unavailable"
         );
+    }
+
+    #[test]
+    fn proto_restore_operation_maps_states_and_optional_outcomes() {
+        let now = Utc::now();
+        let op = proto_restore_operation(CheckpointRestoreOperationRow {
+            id: "op-1".to_owned(),
+            org_id: "org-1".to_owned(),
+            environment_id: "env-1".to_owned(),
+            checkpoint_id: "ckpt-1".to_owned(),
+            state: "succeeded".to_owned(),
+            previous_state: "running".to_owned(),
+            allow_cold_fallback: false,
+            restored_live: Some(true),
+            fallback_reason: None,
+            error_code: None,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+            completed_at: Some(now),
+        });
+        assert_eq!(op.state, CheckpointRestoreState::Succeeded);
+        assert_eq!(op.restored_live, Some(true));
+        assert!(op.completed_at.as_option().is_some());
     }
 }

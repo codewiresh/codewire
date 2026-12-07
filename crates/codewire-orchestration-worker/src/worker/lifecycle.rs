@@ -42,7 +42,7 @@ use crate::runtime::{
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::start_metrics::{self, StartPath, StartProfile, StartStage};
 
-const DELETED_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const DELETED_TIMEOUT: Duration = Duration::from_secs(120);
 const POD_IP_POLL_TIMEOUT: Duration = Duration::from_secs(300); // start: 5-minute pod IP poll
 const RUNNING_RUNTIME_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const RUNNING_RUNTIME_RECOVERY_POLL: Duration = Duration::from_millis(500);

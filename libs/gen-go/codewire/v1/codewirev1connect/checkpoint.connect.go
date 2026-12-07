@@ -42,6 +42,12 @@ const (
 	// CheckpointServiceGetCheckpointProcedure is the fully-qualified name of the CheckpointService's
 	// GetCheckpoint RPC.
 	CheckpointServiceGetCheckpointProcedure = "/codewire.v1.CheckpointService/GetCheckpoint"
+	// CheckpointServiceRestoreCheckpointProcedure is the fully-qualified name of the
+	// CheckpointService's RestoreCheckpoint RPC.
+	CheckpointServiceRestoreCheckpointProcedure = "/codewire.v1.CheckpointService/RestoreCheckpoint"
+	// CheckpointServiceGetCheckpointRestoreOperationProcedure is the fully-qualified name of the
+	// CheckpointService's GetCheckpointRestoreOperation RPC.
+	CheckpointServiceGetCheckpointRestoreOperationProcedure = "/codewire.v1.CheckpointService/GetCheckpointRestoreOperation"
 	// CheckpointServiceDeleteCheckpointProcedure is the fully-qualified name of the CheckpointService's
 	// DeleteCheckpoint RPC.
 	CheckpointServiceDeleteCheckpointProcedure = "/codewire.v1.CheckpointService/DeleteCheckpoint"
@@ -52,6 +58,11 @@ type CheckpointServiceClient interface {
 	CreateCheckpoint(context.Context, *connect.Request[v1.CreateCheckpointRequest]) (*connect.Response[v1.CreateCheckpointResponse], error)
 	ListCheckpoints(context.Context, *connect.Request[v1.ListCheckpointsRequest]) (*connect.Response[v1.ListCheckpointsResponse], error)
 	GetCheckpoint(context.Context, *connect.Request[v1.GetCheckpointRequest]) (*connect.Response[v1.GetCheckpointResponse], error)
+	// Rewind the checkpoint's Sandbox in place to this checkpoint's captured
+	// state, swapping into a staged incarnation so the prior disk stays intact
+	// until the restored Sandbox proves healthy.
+	RestoreCheckpoint(context.Context, *connect.Request[v1.RestoreCheckpointRequest]) (*connect.Response[v1.RestoreCheckpointResponse], error)
+	GetCheckpointRestoreOperation(context.Context, *connect.Request[v1.GetCheckpointRestoreOperationRequest]) (*connect.Response[v1.GetCheckpointRestoreOperationResponse], error)
 	DeleteCheckpoint(context.Context, *connect.Request[v1.DeleteCheckpointRequest]) (*connect.Response[v1.DeleteCheckpointResponse], error)
 }
 
@@ -86,6 +97,19 @@ func NewCheckpointServiceClient(httpClient connect.HTTPClient, baseURL string, o
 			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 			connect.WithClientOptions(opts...),
 		),
+		restoreCheckpoint: connect.NewClient[v1.RestoreCheckpointRequest, v1.RestoreCheckpointResponse](
+			httpClient,
+			baseURL+CheckpointServiceRestoreCheckpointProcedure,
+			connect.WithSchema(checkpointServiceMethods.ByName("RestoreCheckpoint")),
+			connect.WithClientOptions(opts...),
+		),
+		getCheckpointRestoreOperation: connect.NewClient[v1.GetCheckpointRestoreOperationRequest, v1.GetCheckpointRestoreOperationResponse](
+			httpClient,
+			baseURL+CheckpointServiceGetCheckpointRestoreOperationProcedure,
+			connect.WithSchema(checkpointServiceMethods.ByName("GetCheckpointRestoreOperation")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 		deleteCheckpoint: connect.NewClient[v1.DeleteCheckpointRequest, v1.DeleteCheckpointResponse](
 			httpClient,
 			baseURL+CheckpointServiceDeleteCheckpointProcedure,
@@ -97,10 +121,12 @@ func NewCheckpointServiceClient(httpClient connect.HTTPClient, baseURL string, o
 
 // checkpointServiceClient implements CheckpointServiceClient.
 type checkpointServiceClient struct {
-	createCheckpoint *connect.Client[v1.CreateCheckpointRequest, v1.CreateCheckpointResponse]
-	listCheckpoints  *connect.Client[v1.ListCheckpointsRequest, v1.ListCheckpointsResponse]
-	getCheckpoint    *connect.Client[v1.GetCheckpointRequest, v1.GetCheckpointResponse]
-	deleteCheckpoint *connect.Client[v1.DeleteCheckpointRequest, v1.DeleteCheckpointResponse]
+	createCheckpoint              *connect.Client[v1.CreateCheckpointRequest, v1.CreateCheckpointResponse]
+	listCheckpoints               *connect.Client[v1.ListCheckpointsRequest, v1.ListCheckpointsResponse]
+	getCheckpoint                 *connect.Client[v1.GetCheckpointRequest, v1.GetCheckpointResponse]
+	restoreCheckpoint             *connect.Client[v1.RestoreCheckpointRequest, v1.RestoreCheckpointResponse]
+	getCheckpointRestoreOperation *connect.Client[v1.GetCheckpointRestoreOperationRequest, v1.GetCheckpointRestoreOperationResponse]
+	deleteCheckpoint              *connect.Client[v1.DeleteCheckpointRequest, v1.DeleteCheckpointResponse]
 }
 
 // CreateCheckpoint calls codewire.v1.CheckpointService.CreateCheckpoint.
@@ -118,6 +144,16 @@ func (c *checkpointServiceClient) GetCheckpoint(ctx context.Context, req *connec
 	return c.getCheckpoint.CallUnary(ctx, req)
 }
 
+// RestoreCheckpoint calls codewire.v1.CheckpointService.RestoreCheckpoint.
+func (c *checkpointServiceClient) RestoreCheckpoint(ctx context.Context, req *connect.Request[v1.RestoreCheckpointRequest]) (*connect.Response[v1.RestoreCheckpointResponse], error) {
+	return c.restoreCheckpoint.CallUnary(ctx, req)
+}
+
+// GetCheckpointRestoreOperation calls codewire.v1.CheckpointService.GetCheckpointRestoreOperation.
+func (c *checkpointServiceClient) GetCheckpointRestoreOperation(ctx context.Context, req *connect.Request[v1.GetCheckpointRestoreOperationRequest]) (*connect.Response[v1.GetCheckpointRestoreOperationResponse], error) {
+	return c.getCheckpointRestoreOperation.CallUnary(ctx, req)
+}
+
 // DeleteCheckpoint calls codewire.v1.CheckpointService.DeleteCheckpoint.
 func (c *checkpointServiceClient) DeleteCheckpoint(ctx context.Context, req *connect.Request[v1.DeleteCheckpointRequest]) (*connect.Response[v1.DeleteCheckpointResponse], error) {
 	return c.deleteCheckpoint.CallUnary(ctx, req)
@@ -128,6 +164,11 @@ type CheckpointServiceHandler interface {
 	CreateCheckpoint(context.Context, *connect.Request[v1.CreateCheckpointRequest]) (*connect.Response[v1.CreateCheckpointResponse], error)
 	ListCheckpoints(context.Context, *connect.Request[v1.ListCheckpointsRequest]) (*connect.Response[v1.ListCheckpointsResponse], error)
 	GetCheckpoint(context.Context, *connect.Request[v1.GetCheckpointRequest]) (*connect.Response[v1.GetCheckpointResponse], error)
+	// Rewind the checkpoint's Sandbox in place to this checkpoint's captured
+	// state, swapping into a staged incarnation so the prior disk stays intact
+	// until the restored Sandbox proves healthy.
+	RestoreCheckpoint(context.Context, *connect.Request[v1.RestoreCheckpointRequest]) (*connect.Response[v1.RestoreCheckpointResponse], error)
+	GetCheckpointRestoreOperation(context.Context, *connect.Request[v1.GetCheckpointRestoreOperationRequest]) (*connect.Response[v1.GetCheckpointRestoreOperationResponse], error)
 	DeleteCheckpoint(context.Context, *connect.Request[v1.DeleteCheckpointRequest]) (*connect.Response[v1.DeleteCheckpointResponse], error)
 }
 
@@ -158,6 +199,19 @@ func NewCheckpointServiceHandler(svc CheckpointServiceHandler, opts ...connect.H
 		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
 		connect.WithHandlerOptions(opts...),
 	)
+	checkpointServiceRestoreCheckpointHandler := connect.NewUnaryHandler(
+		CheckpointServiceRestoreCheckpointProcedure,
+		svc.RestoreCheckpoint,
+		connect.WithSchema(checkpointServiceMethods.ByName("RestoreCheckpoint")),
+		connect.WithHandlerOptions(opts...),
+	)
+	checkpointServiceGetCheckpointRestoreOperationHandler := connect.NewUnaryHandler(
+		CheckpointServiceGetCheckpointRestoreOperationProcedure,
+		svc.GetCheckpointRestoreOperation,
+		connect.WithSchema(checkpointServiceMethods.ByName("GetCheckpointRestoreOperation")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	checkpointServiceDeleteCheckpointHandler := connect.NewUnaryHandler(
 		CheckpointServiceDeleteCheckpointProcedure,
 		svc.DeleteCheckpoint,
@@ -172,6 +226,10 @@ func NewCheckpointServiceHandler(svc CheckpointServiceHandler, opts ...connect.H
 			checkpointServiceListCheckpointsHandler.ServeHTTP(w, r)
 		case CheckpointServiceGetCheckpointProcedure:
 			checkpointServiceGetCheckpointHandler.ServeHTTP(w, r)
+		case CheckpointServiceRestoreCheckpointProcedure:
+			checkpointServiceRestoreCheckpointHandler.ServeHTTP(w, r)
+		case CheckpointServiceGetCheckpointRestoreOperationProcedure:
+			checkpointServiceGetCheckpointRestoreOperationHandler.ServeHTTP(w, r)
 		case CheckpointServiceDeleteCheckpointProcedure:
 			checkpointServiceDeleteCheckpointHandler.ServeHTTP(w, r)
 		default:
@@ -193,6 +251,14 @@ func (UnimplementedCheckpointServiceHandler) ListCheckpoints(context.Context, *c
 
 func (UnimplementedCheckpointServiceHandler) GetCheckpoint(context.Context, *connect.Request[v1.GetCheckpointRequest]) (*connect.Response[v1.GetCheckpointResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CheckpointService.GetCheckpoint is not implemented"))
+}
+
+func (UnimplementedCheckpointServiceHandler) RestoreCheckpoint(context.Context, *connect.Request[v1.RestoreCheckpointRequest]) (*connect.Response[v1.RestoreCheckpointResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CheckpointService.RestoreCheckpoint is not implemented"))
+}
+
+func (UnimplementedCheckpointServiceHandler) GetCheckpointRestoreOperation(context.Context, *connect.Request[v1.GetCheckpointRestoreOperationRequest]) (*connect.Response[v1.GetCheckpointRestoreOperationResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.CheckpointService.GetCheckpointRestoreOperation is not implemented"))
 }
 
 func (UnimplementedCheckpointServiceHandler) DeleteCheckpoint(context.Context, *connect.Request[v1.DeleteCheckpointRequest]) (*connect.Response[v1.DeleteCheckpointResponse], error) {
