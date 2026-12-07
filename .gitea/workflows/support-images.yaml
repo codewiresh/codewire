@@ -376,6 +376,59 @@ jobs:
             "${{ steps.workspace.outputs.candidate_ref }}" \
             "$CODEWIRE_SOURCE_SHA"
 
+  sign-support-images:
+    # zizmor: ignore[excessive-permissions] This exact protected job receives only the scoped support-signer identity for the published pair.
+    # Dedicated signing job for the published support pair (#5425, Option B).
+    # Signing uses its own OpenBao Transit key (openbao://codewire-support) and
+    # Forgejo OIDC role (codewire-source-support-signer) so build and publish
+    # jobs hold no signing capability and the runtime key's holders never widen.
+    # Harbor signing is required; GHCR mirror signing is best effort and never
+    # gates Harbor delivery.
+    name: Sign the published support pair
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    enable-openid-connect: true
+    timeout-minutes: 20
+    needs: [support-selection, publish-support-images]
+    if: ${{ needs.publish-support-images.outputs.base_harbor_ref != '' && needs.publish-support-images.outputs.workspace_harbor_ref != '' }}
+    outputs:
+      harbor_signed: ${{ steps.harbor.outcome == 'success' }}
+      ghcr_signed: ${{ steps.ghcr.outcome == 'success' }}
+    env:
+      OPENBAO_ROLE: codewire-source-support-signer
+      OPENBAO_AUDIENCE: openbao-codewire-source-support-signer
+      CODEWIRE_SOURCE_SHA: ${{ needs.support-selection.outputs.source_sha }}
+    steps:
+      - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Sign the exact support pair in Harbor
+        id: harbor
+        env:
+          BASE_HARBOR_REF: ${{ needs.publish-support-images.outputs.base_harbor_ref }}
+          WORKSPACE_HARBOR_REF: ${{ needs.publish-support-images.outputs.workspace_harbor_ref }}
+        run: |
+          scripts/ci/images/sign-support-image-set.sh \
+            "$BASE_HARBOR_REF" \
+            "$WORKSPACE_HARBOR_REF" \
+            "$CODEWIRE_SOURCE_SHA" \
+            scripts/ci/trust/codewire-support-signing.pub
+
+      # Harbor serves every consumer; signing the public GHCR copy never gates it.
+      - name: Sign the support pair in the GHCR mirror without gating delivery
+        id: ghcr
+        if: ${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}
+        continue-on-error: true
+        env:
+          BASE_HARBOR_REF: ${{ needs.publish-support-images.outputs.base_harbor_ref }}
+          WORKSPACE_HARBOR_REF: ${{ needs.publish-support-images.outputs.workspace_harbor_ref }}
+        run: |
+          scripts/ci/images/sign-support-image-set.sh --ghcr-mirror \
+            "$BASE_HARBOR_REF" \
+            "$WORKSPACE_HARBOR_REF" \
+            "$CODEWIRE_SOURCE_SHA" \
+            scripts/ci/trust/codewire-support-signing.pub
+
   publish-confidential-probe:
     # zizmor: ignore[excessive-permissions] This independent protected job receives the same scoped publisher identity only for the probe.
     name: Build and publish exact confidential probe
@@ -524,11 +577,13 @@ jobs:
     name: Propose the published workspace image pin
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
-    needs: [support-selection, publish-support-images]
+    needs: [support-selection, publish-support-images, sign-support-images]
     # An earlier commit's pair is never proposed as the pin, and only main's
     # push run may read the bot token, so a dispatch's pair, even one for
-    # main's head, is proposed by the next push run instead (#4386).
-    if: ${{ github.event_name == 'push' && needs.publish-support-images.outputs.workspace_mirrored == 'true' && needs.support-selection.outputs.source_sha == github.sha }}
+    # main's head, is proposed by the next push run instead (#4386). The
+    # workspace image must be both mirrored and signed on GHCR before the
+    # proposer verifies its signature anonymously and opens a pin PR (#5425).
+    if: ${{ github.event_name == 'push' && needs.publish-support-images.outputs.workspace_mirrored == 'true' && needs.sign-support-images.outputs.ghcr_signed == 'true' && needs.support-selection.outputs.source_sha == github.sha }}
     steps:
       - uses: noel/actions-checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

@@ -16,6 +16,7 @@ readonly ROOT
 readonly BRANCH='automation/workspace-image-pin'
 readonly PIN='crates/codewire-workspace-image/src/pin.rs'
 readonly TOOL="$ROOT/scripts/ci/images/workspace-image-pin.py"
+readonly PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-support-signing.pub"
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
 readonly BOT_NAME='Codewire'
 readonly BOT_EMAIL='hello@codewire.sh'
@@ -55,16 +56,19 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$ROOT"
-# Git reads the credential from its environment configuration, never argv.
-export GIT_CONFIG_COUNT=1
-export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
-GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
-export GIT_CONFIG_VALUE_0
+# Git reads the credential from its environment configuration, never argv,
+# and only the forge calls get it: Skopeo, the pin tool and the signature
+# verifier run without it.
+git_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$token" | base64 -w0)"
+forge_git() {
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+    GIT_CONFIG_VALUE_0="$git_header" git "$@"
+}
 printf 'header = "Authorization: token %s"\nsilent\nshow-error\nfail\n' "$token" >"$work/api.curl"
 token=''
 api="${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}"
 
-git fetch -q origin main
+forge_git fetch -q origin main
 main_sha="$(git rev-parse --verify origin/main)"
 pin() { python3 "$TOOL" "$@"; }
 
@@ -100,6 +104,19 @@ platforms="$(pin index-platforms <"$index")" || die 'the published image is not 
 [[ "$platforms" == 'linux/amd64,linux/arm64' ]] ||
   die "the published image serves ${platforms:-no image platform}, not linux/amd64 and linux/arm64"
 
+# Propose only a digest carrying a valid main-CI-verified support signature
+# under the dedicated support signing key for this exact source commit on main
+# (#5425). Verification reads the public GHCR mirror anonymously via
+# verify-support-image-signatures.sh without registry credentials.
+pin verify-signature \
+  --commit "$main_sha" \
+  --digest "$digest" \
+  --public-key "$PUBLIC_KEY" \
+  --public \
+  --expected-source-sha "$GITHUB_SHA" \
+  --match-inputs-of "$main_sha" >/dev/null ||
+  die "ghcr.io/codewiresh/workspace@${digest} has no valid main-CI-verified support signature for ${GITHUB_SHA}"
+
 # An open proposal that already pins an image of this definition stays as it
 # is, so its CI runs to the end. Replacing it would cancel that run for an
 # image that differs only in the cw it carries, which is refreshed through its
@@ -111,7 +128,7 @@ proposal_open=false
 if jq -e --arg branch "$BRANCH" 'any(.[]; .head.ref == $branch)' "$work/open.json" >/dev/null; then
   proposal_open=true
 fi
-if [[ "$proposal_open" == true ]] && git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
+if [[ "$proposal_open" == true ]] && forge_git fetch -q origin "refs/heads/${BRANCH}" 2>/dev/null &&
     [[ "$(pin show --commit FETCH_HEAD inputs-sha256)" == "$(pin inputs-sha256 --commit "$GITHUB_SHA")" ]]; then
   echo 'workspace image pin: the open proposal already pins an image of this definition; its CI runs on'
   exit 0
@@ -127,7 +144,7 @@ GIT_AUTHOR_NAME="$BOT_NAME" GIT_AUTHOR_EMAIL="$BOT_EMAIL" \
   git -c commit.gpgsign=false commit -q \
   -m "chore(workspace): pin the workspace image published from ${GITHUB_SHA:0:12}" \
   -m "support-images.yaml published ${digest} from ${GITHUB_SHA}."
-git push -q --force origin "HEAD:refs/heads/${BRANCH}"
+forge_git push -q --force origin "HEAD:refs/heads/${BRANCH}"
 
 if [[ "$proposal_open" == true ]]; then
   echo "workspace image pin: updated the open proposal on ${BRANCH} to ${digest}"

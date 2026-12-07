@@ -125,7 +125,8 @@ grep -qF 'scripts/ci/images/build-push-image.sh workspace .support-source/images
   "$WORKFLOW" || fail 'workspace is not built by the canonical Gitea helper'
 grep -qF 'scripts/ci/images/build-push-image.sh confidential-probe images/confidential-probe/Dockerfile images/confidential-probe' \
   "$WORKFLOW" || fail 'confidential probe is not built by the canonical Gitea helper'
-publish_job="$(sed -n '/^  publish-support-images:/,/^  publish-confidential-probe:/p' "$WORKFLOW")"
+publish_job="$(sed -n '/^  publish-support-images:/,/^  sign-support-images:/p' "$WORKFLOW")"
+sign_job="$(sed -n '/^  sign-support-images:/,/^  publish-confidential-probe:/p' "$WORKFLOW")"
 probe_job="$(sed -n '/^  publish-confidential-probe:/,/^  scan-support-images:/p' "$WORKFLOW")"
 scan_job="$(sed -n '/^  scan-support-images:/,/^  propose-workspace-image-pin:/p' "$WORKFLOW")"
 pin_job="$(sed -n '/^  propose-workspace-image-pin:/,/^  # The cw-egress pin/p' "$WORKFLOW")"
@@ -589,16 +590,98 @@ grep -Fq "workspace_mirrored: \${{ steps.mirror.outcome == 'success' }}" <<<"$pu
   fail 'support publisher does not expose the public mirror outcome'
 grep -Fq '        id: mirror' <<<"$publish_job" || fail 'the GHCR mirror step has no outcome id'
 
+# Support images are signed in a dedicated job with the separate Option B
+# support signing key and OIDC role (#5425). Publishers never sign; Harbor
+# signing is required and GHCR mirror signing is best effort.
+readonly SUPPORT_PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-support-signing.pub"
+readonly RUNTIME_PUBLIC_KEY="$ROOT/scripts/ci/trust/codewire-runtime-signing.pub"
+[[ -f "$SUPPORT_PUBLIC_KEY" && ! -L "$SUPPORT_PUBLIC_KEY" ]] ||
+  fail 'committed support signing public key is missing or a symbolic link'
+openssl pkey -pubin -in "$SUPPORT_PUBLIC_KEY" -noout >/dev/null 2>&1 ||
+  fail 'committed support signing public key is not a valid public key'
+! cmp -s "$SUPPORT_PUBLIC_KEY" "$RUNTIME_PUBLIC_KEY" ||
+  fail 'support signing public key must remain distinct from runtime signing public key'
+if grep -Eq 'sign-support-image-set|codewire-support-signing|codewire-source-support-signer' <<<"$publish_job"; then
+  fail 'publish-support-images holds or invokes support signing capabilities'
+fi
+
+# sign_job_violation JOB prints the first broken support-signing rule, if any.
+# shellcheck disable=SC2016
+sign_job_violation() {
+  local job="$1" harbor_step ghcr_step
+  [[ -n "$job" ]] || { echo 'dedicated sign-support-images job is missing'; return; }
+  grep -Fqx '    enable-openid-connect: true' <<<"$job" ||
+    { echo 'sign-support-images does not request OIDC'; return; }
+  grep -Fqx '    needs: [support-selection, publish-support-images]' <<<"$job" ||
+    { echo 'sign-support-images does not wait on selection and publication'; return; }
+  grep -Fqx "    if: \${{ needs.publish-support-images.outputs.base_harbor_ref != '' && needs.publish-support-images.outputs.workspace_harbor_ref != '' }}" <<<"$job" ||
+    { echo 'sign-support-images can run without published Harbor refs'; return; }
+  grep -Fqx "      harbor_signed: \${{ steps.harbor.outcome == 'success' }}" <<<"$job" &&
+    grep -Fqx "      ghcr_signed: \${{ steps.ghcr.outcome == 'success' }}" <<<"$job" ||
+    { echo 'sign-support-images does not expose harbor_signed and ghcr_signed outcomes'; return; }
+  grep -Fqx '      OPENBAO_ROLE: codewire-source-support-signer' <<<"$job" &&
+    grep -Fqx '      OPENBAO_AUDIENCE: openbao-codewire-source-support-signer' <<<"$job" ||
+    { echo 'sign-support-images does not declare the dedicated Option B support-signer role and audience'; return; }
+  grep -Fqx '      CODEWIRE_SOURCE_SHA: ${{ needs.support-selection.outputs.source_sha }}' <<<"$job" ||
+    { echo 'sign-support-images does not sign the selected source commit'; return; }
+  grep -Fq '          persist-credentials: false' <<<"$job" ||
+    { echo 'sign-support-images checkout keeps the job token'; return; }
+  if grep -Eq 'codewire-runtime|codewire-source-dev-publisher|codewire-source-support-publisher|secrets\.|github\.token' <<<"$job"; then
+    echo 'sign-support-images references runtime signing, publisher role, job token, or Actions secrets'
+    return
+  fi
+  harbor_step="$(awk '/^      - name: / { capture = ($0 ~ /Sign the exact support pair in Harbor/) } capture' <<<"$job")"
+  ghcr_step="$(awk '/^      - name: / { capture = ($0 ~ /GHCR mirror/) } capture' <<<"$job")"
+  grep -Fq 'scripts/ci/images/sign-support-image-set.sh \' <<<"$harbor_step" &&
+    grep -Fq 'scripts/ci/trust/codewire-support-signing.pub' <<<"$harbor_step" ||
+    { echo 'sign-support-images Harbor step does not run sign-support-image-set.sh with the support public key'; return; }
+  if grep -Fq 'continue-on-error' <<<"$harbor_step" || grep -Fq -- '--ghcr-mirror' <<<"$harbor_step"; then
+    echo 'sign-support-images Harbor step continues on error or targets GHCR'
+    return
+  fi
+  grep -Fq 'scripts/ci/images/sign-support-image-set.sh --ghcr-mirror \' <<<"$ghcr_step" &&
+    grep -Fq 'scripts/ci/trust/codewire-support-signing.pub' <<<"$ghcr_step" ||
+    { echo 'sign-support-images GHCR step does not sign the GHCR mirror with the support public key'; return; }
+  grep -Fqx "        if: \${{ needs.publish-support-images.outputs.workspace_mirrored == 'true' }}" <<<"$ghcr_step" ||
+    { echo 'sign-support-images GHCR step runs even when the mirror failed'; return; }
+  grep -Fqx '        continue-on-error: true' <<<"$ghcr_step" ||
+    { echo 'sign-support-images GHCR step can gate Harbor delivery'; return; }
+}
+violation="$(sign_job_violation "$sign_job")"
+[[ -z "$violation" ]] || fail "$violation"
+
+# shellcheck disable=SC2016
+sign_mutations=(
+  'uses runtime key::s|codewire-support-signing\.pub|codewire-runtime-signing.pub|'
+  'uses dev publisher role::s|codewire-source-support-signer|codewire-source-dev-publisher|'
+  'uses support publisher role::s|codewire-source-support-signer|codewire-source-support-publisher|'
+  'harbor continues on error::/        id: harbor/a\        continue-on-error: true'
+  'ghcr gates delivery::/        continue-on-error: true/d'
+  'ghcr without mirror check::/workspace_mirrored == .true./d'
+  'keeps checkout credentials::/persist-credentials: false/d'
+  'drops published ref guard::/base_harbor_ref !=/d'
+)
+for mutation in "${sign_mutations[@]}"; do
+  label="${mutation%%::*}"
+  mutated="$(sed -e "${mutation#*::}" <<<"$sign_job")"
+  [[ "$mutated" != "$sign_job" ]] || fail "sign job mutation did not apply: $label"
+  [[ -n "$(sign_job_violation "$mutated")" ]] || fail "sign job mutation was accepted: $label"
+done
+
 # pin_job_violation JOB prints the first broken pin-proposal rule, if any.
 # shellcheck disable=SC2016
 pin_job_violation() {
   local job="$1"
   [[ -n "$job" ]] || { echo 'the published workspace image is never proposed as the pin'; return; }
+  grep -Fqx '    needs: [support-selection, publish-support-images, sign-support-images]' <<<"$job" ||
+    { echo 'the pin proposal does not wait for support-image signing'; return; }
   grep -Fq "needs.publish-support-images.outputs.workspace_mirrored == 'true'" <<<"$(grep '^    if: ' <<<"$job")" ||
     { echo 'the pin proposal can name an image the public mirror lacks'; return; }
+  grep -Fq "needs.sign-support-images.outputs.ghcr_signed == 'true'" <<<"$(grep '^    if: ' <<<"$job")" ||
+    { echo 'the pin proposal can name an unsigned public mirror image'; return; }
   grep -Fq "github.event_name == 'push'" <<<"$(grep '^    if: ' <<<"$job")" ||
     { echo 'the pin proposal runs on a dispatch, which may not read the bot token'; return; }
-  grep -Fqx "    if: \${{ github.event_name == 'push' && needs.publish-support-images.outputs.workspace_mirrored == 'true' && needs.support-selection.outputs.source_sha == github.sha }}" <<<"$job" ||
+  grep -Fqx "    if: \${{ github.event_name == 'push' && needs.publish-support-images.outputs.workspace_mirrored == 'true' && needs.sign-support-images.outputs.ghcr_signed == 'true' && needs.support-selection.outputs.source_sha == github.sha }}" <<<"$job" ||
     { echo 'the pin proposal can name an earlier commit'"'"'s workspace'; return; }
   grep -Fq '          persist-credentials: false' <<<"$job" ||
     { echo 'the pin checkout keeps the job token, which git would send beside the bot token'; return; }
@@ -636,6 +719,8 @@ pin_mutations=(
   'a second document::/fetch-openbao-workspace-pin-bot-token.sh/a\          scripts/ci/setup/fetch-openbao-harbor-credentials.sh "$bot_work/harbor"'
   'token outlives the step::/trap /d'
   'no mirror gate::/workspace_mirrored == .true./d'
+  'no sign dependency::s|, sign-support-images||'
+  'no ghcr signed gate::s| \&\& needs.sign-support-images.outputs.ghcr_signed == .true.||'
   'earlier commit pinned::s/ \&\& needs.support-selection.outputs.source_sha == github.sha//'
   'a dispatch proposes::s/github.event_name == .push. \&\& //'
 )

@@ -33,10 +33,21 @@ git init -q --bare -b main "$origin"
 git -C "$repo" config user.name fixture
 git -C "$repo" config user.email fixture@example.invalid
 git -C "$repo" config commit.gpgsign false
-mkdir -p "$repo/scripts/ci/images" "$repo/images/workspace" "$repo/images/base" \
+mkdir -p "$repo/scripts/ci/images" "$repo/scripts/ci/trust" "$repo/images/workspace" "$repo/images/base" \
   "$repo/crates/codewire-workspace-image/src"
 install -m 755 "$ROOT/scripts/ci/images/workspace-image-pin.py" "$repo/scripts/ci/images/"
 install -m 755 "$ROOT/scripts/ci/images/propose-workspace-image-pin.sh" "$repo/scripts/ci/images/"
+install -m 644 "$ROOT/scripts/ci/trust/codewire-support-signing.pub" "$repo/scripts/ci/trust/"
+cat >"$repo/scripts/ci/images/verify-support-image-signatures.sh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$1" == --workspace && $# -eq 3 ]] || exit 64
+[[ -z "${GIT_CONFIG_VALUE_0:-}" ]] || { echo 'the verifier inherited the bot header' >&2; exit 97; }
+printf '%s %s\n' "$2" "$3" >>"${FAKE_VERIFY_CALLS:?}"
+[[ -n "${FAKE_SIGNED_SOURCES:-}" ]] || { echo 'no valid support signature' >&2; exit 1; }
+printf '%s\n' $FAKE_SIGNED_SOURCES
+MOCK
+chmod 755 "$repo/scripts/ci/images/verify-support-image-signatures.sh"
 printf 'base\n' >"$repo/images/base/apt"
 write_definition() {
   : >"$repo/images/workspace/Dockerfile"
@@ -117,6 +128,7 @@ readonly NEW
 cat >"$work/bin/skopeo-runner" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+[[ -z "${GIT_CONFIG_VALUE_0:-}" ]] || { echo 'skopeo inherited the bot header' >&2; exit 97; }
 printf '%q ' "$@" >>"${FAKE_SKOPEO_CALLS:?}"
 printf '\n' >>"$FAKE_SKOPEO_CALLS"
 [[ "$1 $2 $3" == 'inspect --raw --no-creds' ]] || exit 92
@@ -134,6 +146,8 @@ propose() {
       GITHUB_SHA="$published" \
       GITHUB_REPOSITORY=codewire/codewire GITHUB_SERVER_URL=https://forgejo.invalid \
       RUNNER_TEMP="$work" FAKE_CURL_CALLS="$work/curl-calls" FAKE_SKOPEO_CALLS="$work/skopeo-calls" \
+      FAKE_VERIFY_CALLS="$work/verify-calls" \
+      FAKE_SIGNED_SOURCES="$published" \
       SKOPEO_RUNNER="$work/bin/skopeo-runner" \
       FAKE_INDEX="$TWO_PLATFORMS" \
       FAKE_CREATED_BODY="$work/created-body.json" "$@" \
@@ -143,6 +157,7 @@ propose() {
 
 # The published image is proposed on the automation branch, changing only the pin.
 : >"$work/curl-calls"
+: >"$work/verify-calls"
 propose "registry.example.invalid/codewire/workspace@$NEW" >"$work/propose.out" 2>&1 ||
   fail "proposal failed: $(cat "$work/propose.out")"
 grep -Fq 'opened proposal #7' "$work/propose.out" || fail 'the proposal was not opened'
@@ -157,6 +172,8 @@ grep -Fq 'pub const PLATFORMS: &[&str] = &["linux/amd64", "linux/arm64"];' <<<"$
   fail 'the proposal does not record both published platforms'
 grep -Fq "inspect --raw --no-creds docker://ghcr.io/codewiresh/workspace@$NEW" "$work/skopeo-calls" ||
   fail 'the proposal did not read the published index anonymously from the public mirror'
+grep -Fqx "ghcr.io/codewiresh/workspace@$NEW $repo/scripts/ci/trust/codewire-support-signing.pub" "$work/verify-calls" ||
+  fail "the proposal did not verify the public mirror support signature: $(cat "$work/verify-calls")"
 jq -e '.head == "automation/workspace-image-pin" and .base == "main"' "$work/created-body.json" >/dev/null ||
   fail 'the pull request does not target main from the automation branch'
 jq -e '(.body | contains("workspace-pin bot opened this pull request")) and
@@ -193,7 +210,7 @@ write_definition 2.1.0
 git -C "$repo" commit -qam 'change the definition while the proposal is open'
 git -C "$repo" push -q origin main
 newer="$(git -C "$repo" rev-parse HEAD)"
-propose "registry.example.invalid/codewire/workspace@$NEW" GITHUB_SHA="$newer" FAKE_OPEN_PULLS="$OPEN" \
+propose "registry.example.invalid/codewire/workspace@$NEW" GITHUB_SHA="$newer" FAKE_SIGNED_SOURCES="$newer" FAKE_OPEN_PULLS="$OPEN" \
   >"$work/update.out" 2>&1 || fail "update failed: $(cat "$work/update.out")"
 grep -Fq "updated the open proposal" "$work/update.out" || fail "the open proposal was not updated: $(cat "$work/update.out")"
 grep -Fq "pub const SOURCE_SHA: &str = \"$newer\";" \
@@ -292,6 +309,35 @@ for case in amd64-only plain-manifest unexpected-platform wrong-bytes; do
   [[ "$(wc -l <"$work/curl-calls")" -eq "$calls_before" ]] || fail "$case reached the API"
   [[ "$(git -C "$origin" rev-parse automation/workspace-image-pin)" == "$before" ]] ||
     fail "$case pushed the automation branch"
+  pass
+done
+
+# An unsigned image, or one signed for a foreign, side-branch, or wrong commit,
+# is refused before anything is pushed or opened (#5425).
+TWO_PLATFORMS_SIG="$(index_with "$(platform_entry a linux amd64)" "$(platform_entry d linux arm64)" "$attestation")"
+NEW_SIG="$(digest_of "$TWO_PLATFORMS_SIG")"
+before="$(git -C "$origin" rev-parse automation/workspace-image-pin)"
+current="$(git -C "$origin" rev-parse main)"
+git -C "$repo" switch -q -c side-only "$current"
+printf 'side-only\n' >"$repo/side-only.txt"
+git -C "$repo" add side-only.txt
+git -C "$repo" commit -qm 'side-only commit'
+side_only="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" switch -q main
+foreign="$(printf '7%.0s' {1..40})"
+for sig_case in "unsigned::" "foreign::$foreign" "side-branch::$side_only" "wrong-source::$old_source"; do
+  label="${sig_case%%::*}"
+  sources="${sig_case#*::}"
+  calls_before="$(wc -l <"$work/curl-calls")"
+  if propose "registry.example.invalid/codewire/workspace@$NEW_SIG" FAKE_INDEX="$TWO_PLATFORMS_SIG" \
+      GITHUB_SHA="$current" FAKE_SIGNED_SOURCES="$sources" >"$work/sig-$label.out" 2>&1; then
+    fail "an image with invalid support signature ($label) was proposed"
+  fi
+  grep -Fq 'no valid main-CI-verified support signature' "$work/sig-$label.out" ||
+    fail "the $label signature refusal does not say why: $(cat "$work/sig-$label.out")"
+  [[ "$(wc -l <"$work/curl-calls")" -eq "$calls_before" ]] || fail "$label reached the API"
+  [[ "$(git -C "$origin" rev-parse automation/workspace-image-pin)" == "$before" ]] ||
+    fail "$label pushed the automation branch"
   pass
 done
 
