@@ -46,8 +46,8 @@ observed**.
 | `cred-codex-sign-in` | not yet observed | not yet observed | not yet observed |
 | `cred-openai-key` | not yet observed | not yet observed | not yet observed |
 | `cred-anthropic-key` | not yet observed | not yet observed | not yet observed |
-| `cred-gemini-key` | not yet observed | not yet observed | not yet observed |
-| `cred-antigravity-sign-in` | not yet observed | not yet observed | partly observed on Dev, 2026-11-29, Dev source `04e7529b3c` (#6555): real `agy -p` turn (`WALKOK`, exit 0), local `www.googleapis.com/oauth2/v2/userinfo` broker response (`200`), `0600` placeholder-only `antigravity-oauth-token`, `scan-token-shapes.py` clean (`placeholder cwp1 1`, exit 0), `daily-cloudcode-pa.googleapis.com` boundary refusals (`403` on `GET /v1internal:loadCodeAssist` and on `POST` without placeholder), and `cw credentials --cloud rotate` refusal all observed; two Dev bugs found (`cw credentials --cloud --profile ... set antigravity` refused in `credential_input.rs` until patched locally; `oauth2.googleapis.com` omitted from intercepted leaf SANs so managed refresh failed TLS); browser sign-in/revoke/delete, `locked` policy, and dashboard steps not yet observed |
+| `cred-gemini-key` | partly observed, 2026-11-26, main `82978587f9` (#6555): synthetic `AIzaSy…` canary via stdin, `list` (text + JSON), `--profile` bind, Cloud Hypervisor VM boot with 48-byte `cwp1_` `GEMINI_API_KEY` and `GOOGLE_API_KEY` unset, front-door `x-goog-api-key` swap reaching Google (`400 API_KEY_INVALID`, 0 canary bytes), all 5 broker refusals (raw/percent-encoded `?key=`, disallowed `Authorization`, header+query `credential_conflict`, cross-provider `api.openai.com`), `--policy locked` isolation, `scan-token-shapes.py` clean (`placeholder cwp1 1`), and rotate/delete lifecycle; real Gemini API key turn not yet observed | not yet observed | partly observed on Dev, 2026-11-26 (`78401cfc72`, `codewire/deploy` `7c92e1ca`, `promote-dev` #82343) and 2026-12-07 (`7a8a7e1d55`, `codewire/deploy` `c6c29a55`, #6555): synthetic `AIzaSy…` CLI lifecycle, Hosted Sandbox `GEMINI_API_KEY` `cwp1_` projection (`GOOGLE_API_KEY` unset), live front-door `x-goog-api-key` swap (`400 API_KEY_INVALID`, 0 canary bytes), all 6 broker refusals (`selected_credential_only`, raw/percent-encoded `?key=`, disallowed `Authorization`, `credential_conflict`, cross-provider unswapped), `scan-token-shapes.py` clean (`placeholder cwp1 1`), and headless Chromium (`156.0.8078.79`, `1440×900`) dashboard walk (`#icon-gemini` in chooser and saved row, **Add Gemini API key**, **Create profile** / **Edit profile** **Gemini** selector, **Rotate API key**, **Revoke**, one-step **Delete** detaching bound profile, 0 console/page/5xx errors); real Gemini API key turn not yet observed |
+| `cred-antigravity-sign-in` | partly observed, 2026-11-26, main `82978587f9` (#6555): `cw credentials --local connect antigravity` Google OAuth URL (`accounts.google.com/o/oauth2/auth`, 6 scopes, PKCE S256, `antigravity.google/oauth-callback`) and EOF cancel with nothing saved, `antigravity-oauth-token` absent when unbound, and all Antigravity hosts denied under `--policy locked`; interactive browser sign-in, real `agy -p` turn, and delete revocation not yet observed | not yet observed | partly observed on Dev, 2026-11-29 (`04e7529b3c`, `codewire/deploy` `8ab966b4`), 2026-12-05 (`064e1acb9d`, #6791), and 2026-12-07 (`7a8a7e1d55`, `codewire/deploy` `c6c29a55`, #6555): real `agy -p` turn (`WALKOK`, exit 0), local `www.googleapis.com/oauth2/v2/userinfo` broker response (`200`), `0600` placeholder-only `antigravity-oauth-token`, `scan-token-shapes.py` clean (`placeholder cwp1 1`, exit 0), `daily-cloudcode-pa.googleapis.com` `403` refusals, `rotate` refusal, follow-up `cw credentials --cloud --profile … set antigravity` slot acceptance passing on `064e1acb9d` (with `RouteHost::AntigravityOAuth` live on Dev), and headless Chromium (`156.0.8078.79`, `1440×900`) dashboard walk (`#icon-antigravity`, two-step **Connect Antigravity** dialog rendering Google OAuth S256 link + 6 scopes + `code` input, **Create profile** / **Edit profile** **Antigravity** selector, 0 console/page/5xx errors); owner-side `POST oauth2.googleapis.com/token` managed refresh probe, interactive browser sign-in/delete revocation, and `locked` policy not yet observed |
 | `cred-claude-setup-token` | not yet observed | not yet observed | not yet observed |
 | `cred-claude-sign-in` | observed, #4798 at f5657302c, 2026-11-15 (steps 1–4; the plan and `/usage`, step 5, not yet observed) | observed, cw v0.4.24 on macOS 27.2.1, 2026-11-19 (every step: the login file holds only a placeholder, `claude -p` answers, `/status` names the plan and `/usage` shows its weekly usage; #3999 comment 117487) | link screen and paste prompt observed, v0.4.18, 2026-11-14; a completed sign-in not yet observed; dashboard sign-in not yet observed |
 | `cred-ssh-key` | not yet observed | not yet observed | not yet observed |
@@ -1940,9 +1940,9 @@ credentials are its creator's own computer's.
 
 ## 19. `cred-gemini-key`: add a Gemini API key
 
-Proposed, not yet shipped (#6555). Written first. The rules are in
+Shipped (#6555: #6557, #6566, #6665). The rules are in
 [`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
-"Gemini API key (`gemini`, PR 1)".
+"Gemini API key (`gemini`)".
 
 - **Entry points:** `cw credentials --local|--cloud add gemini --name NAME`,
   `cw credentials --local|--cloud connect gemini --name NAME`, the guided
@@ -2004,13 +2004,67 @@ Proposed, not yet shipped (#6555). Written first. The rules are in
     key** with the Gemini mark, opens its add dialog, stores the key, displays
     the saved row with the Gemini mark, and offers a **Gemini** selector in the
     Create profile and Edit profile dialogs.
-- **Observed:** not yet observed.
+- **Observed:** partly observed across Linux local VM and Dev (#6555):
+  - **Linux local VM** (2026-11-26, main `82978587f9`, Cloud Hypervisor VM,
+    isolated via `local-smoke-isolation.sh`):
+    - `cw credentials --local add gemini` (synthetic `AIzaSy…` canary via
+      stdin), `list` (text + JSON: `provider=google`,
+      `authentication_kind=api_key`, `status=active`), `--profile` `set gemini`,
+      and `cw create --local --profile local:…` succeeded.
+    - Inside guest VM: `GEMINI_API_KEY` held a 48-byte `cwp1_` placeholder,
+      `GOOGLE_API_KEY` was unset, and `curl
+      https://generativelanguage.googleapis.com/v1beta/models -H
+      "x-goog-api-key: $GEMINI_API_KEY"` swapped through the front door and
+      returned Google's `400 API_KEY_INVALID` (0 canary bytes leaked).
+    - All five broker refusals verified: raw `?key=$GEMINI_API_KEY` (`403
+      denied`), percent-encoded `?key=cwp1%5F…` (`403 denied`), disallowed
+      `Authorization: Bearer $GEMINI_API_KEY` (`403 denied`), header + query
+      conflict (`400 credential_conflict`), and cross-provider
+      `api.openai.com` (`403 denied`).
+    - Under `--policy locked`, `generativelanguage.googleapis.com` stayed
+      reachable (`400 API_KEY_INVALID`) while `example.com` and Antigravity
+      hosts were denied; `scan-token-shapes.py` exited 0 (`placeholder cwp1 1`,
+      0 real shapes); `rotate`, bound-delete refusal, `unset`, and `delete --yes`
+      (printing `https://aistudio.google.com/apikey`) all succeeded.
+  - **Hosted Sandbox (Dev) CLI & proxy** (2026-11-26, Dev source `78401cfc72`,
+    `codewire/deploy` `7c92e1ca`, `promote-dev` #82343, via
+    `with-dev-personal-walk.sh`):
+    - `cw credentials --cloud` `add gemini`, `list`, `--profile … set gemini`,
+      `rotate`, and teardown (`delete` printing
+      `https://aistudio.google.com/apikey`) succeeded.
+    - Inside a scratch Hosted Sandbox (`--no-network --profile …`):
+      `CA_CERTS=1`, `GEMINI_API_KEY` was a 48-byte `cwp1_` placeholder,
+      `GOOGLE_API_KEY` was unset, and `x-goog-api-key: $GEMINI_API_KEY` reached
+      Google (`400 INVALID_ARGUMENT` / `API_KEY_INVALID`, 0 canary bytes).
+    - Boundary checks passed: no-placeholder (`403 selected_credential_only`),
+      raw and percent-encoded `?key=` (`403 denied`), disallowed `Authorization`
+      (`403 denied`), header + query conflict (`400 credential_conflict`),
+      cross-provider `api.openai.com` (unswapped `401`, 0 real-key leak), and
+      `scan-token-shapes.py` clean (`placeholder cwp1 1`, 0 real shapes).
+  - **Dev Dashboard UI** (2026-12-07, Dev source `7a8a7e1d55`, `codewire/deploy`
+    `c6c29a55`, headless Chromium `156.0.8078.79` at `1440×900` via
+    `with-dev-personal-walk.sh --browser-sessions 1`, `cw 0.1.0`):
+    - **Add credential** chooser rendered `#icon-github`, `#icon-antigravity`,
+      `#icon-codex`, `#icon-claude`, `#icon-openai`, and `#icon-gemini`;
+      **Add Gemini key** opened **Add Gemini API key** (`provider=google`),
+      stored a synthetic `AIzaSy…` canary, and displayed the saved row with
+      `#icon-gemini` and `Gemini API key` (0 canary bytes leaked).
+    - **Create profile** and **Edit profile** dialogs showed both **Gemini** and
+      **Antigravity** selectors and bound the synthetic key into a scratch
+      profile.
+    - Row `•••` menu walked **Rotate API key**, **Revoke** (row transitioned to
+      `Revoked`), and one-step **Delete** (confirmation dialog named the bound
+      scratch profile, detached it, and removed the row) with 0 console, page,
+      or 5xx errors and clean scratch teardown.
+  - **Not yet observed:** real Gemini API key model turn (`agy --settings
+    '{"modelProvider":"gemini"}' -p "hi"` / `gemini`) on Linux local VM and Dev,
+    and Mac local VM walk.
 
 ## 20. `cred-antigravity-sign-in`: connect Antigravity by signing in
 
-Proposed, not yet shipped (#6555). Written first. The rules are in
+Shipped (#6555: #6557, #6576, #6580, #6665, #6728, #6791). The rules are in
 [`docs/dev/SECRETS-AND-CREDENTIALS.md`](../dev/SECRETS-AND-CREDENTIALS.md),
-"Antigravity sign-in (`antigravity`, PR 2)".
+"Antigravity sign-in (`antigravity`)".
 
 - **Entry points:** `cw credentials --local|--cloud connect antigravity --name
   NAME`, `add antigravity --name NAME`, the guided "Which credential?" picker,
@@ -2128,9 +2182,40 @@ Proposed, not yet shipped (#6555). Written first. The rules are in
       `crates/codewire-credential-broker/src/network.rs` omitted
       `RouteHost::AntigravityOAuth`, leaving `oauth2.googleapis.com` out of the
       signed interception leaf SANs.
-  - **Not yet observed:** Linux local VM, Mac local VM, CLI browser sign-in /
-    reconnect / revoke / delete, `locked` egress policy, non-intercepted
-    placement, and dashboard UI surfaces.
+  - **Linux local VM pre-browser & isolation** (2026-11-26, main `82978587f9`,
+    Cloud Hypervisor VM):
+    - `cw credentials --local connect antigravity --name …` printed the Google
+      OAuth authorize URL (`https://accounts.google.com/o/oauth2/auth` with 6
+      scopes, PKCE S256, and `redirect_uri=https://antigravity.google/oauth-callback`)
+      and exited non-zero on EOF with nothing saved.
+    - `~/.gemini/antigravity-cli/antigravity-oauth-token` was absent when
+      unbound, and all Antigravity hosts were denied under `--policy locked`.
+  - **Follow-up Dev verification after #6791** (2026-12-05, Dev source
+    `064e1acb9d`, built `cw` at `7160711274`, `personal-walk`):
+    - `cw credentials --cloud --profile … set antigravity …` passed slot
+      acceptance (resolving bug 1 above: reached Dev for nonexistent names and
+      returned the expected auth-kind mismatch error against a synthetic Gemini
+      API key, cleaned up by exact name).
+    - Confirmed `RouteHost::AntigravityOAuth` (`oauth2.googleapis.com`) is live
+      in Dev's deployed `codewire-credential-broker` (resolving bug 2 in code;
+      covered by unit tests, awaiting owner Google OAuth probe).
+  - **Dev Dashboard UI** (2026-12-07, Dev source `7a8a7e1d55`, `codewire/deploy`
+    `c6c29a55`, headless Chromium `156.0.8078.79` at `1440×900` via
+    `with-dev-personal-walk.sh --browser-sessions 1`, `cw 0.1.0`):
+    - **Add credential** chooser rendered `#icon-antigravity` alongside real
+      brand marks for GitHub, Codex, Claude, OpenAI, and Gemini.
+    - **Connect Antigravity** two-step dialog accepted a scratch name on Step 1
+      and rendered Step 2 with Google's OAuth authorize link
+      (`accounts.google.com/o/oauth2/auth`, `redirect_uri=https://antigravity.google/oauth-callback`,
+      PKCE `S256`, 6 scopes including `cloud-platform`) and the `code` paste
+      input; cancelled cleanly with nothing created.
+    - **Create profile** and **Edit profile** dialogs rendered the **Antigravity**
+      selector with 0 console, page, or 5xx errors.
+  - **Not yet observed:** owner-side `POST https://oauth2.googleapis.com/token`
+    managed refresh probe inside a Dev Sandbox with a connected Antigravity
+    sign-in, interactive Google OAuth browser sign-in / reconnect / delete
+    revocation confirmation, `locked` egress policy on Dev, real `agy -p` turn on
+    Linux local VM, and Mac local VM walk.
 
 ## 21. `cred-first-run`: first run, empty lists and signed-out choices
 

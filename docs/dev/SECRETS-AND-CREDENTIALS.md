@@ -1156,15 +1156,15 @@ retirement direction above (#6280) and closing the loopback egress-policy bypass
     `gemini-cli` use `GEMINI_API_KEY`.
 - **Guest TLS trust:** `NODE_EXTRA_CA_CERTS` (already set whenever a boot has
   an egress CA) covers Node clients (`@google/gemini-cli`, `@google/genai`).
-  PR 1 extends both `publish_ca_directory` (`egress-ca.d/<hash>.0`) and
+  Both `publish_ca_directory` (`egress-ca.d/<hash>.0`) and
   `with_trust_environment` in
   `crates/codewire-vmm-guest-probe/src/guest/egress_trust.rs` (locally) and
-  `name_hosted_egress_ca` in `crates/codewire-daemon/src/env.rs` (hosted) so
-  `SSL_CERT_DIR` (`/etc/ssl/certs:/run/codewire-host/egress-ca.d` locally;
-  `/etc/ssl/certs:/codewire/run/egress-trust/ca.d` hosted) is published and set
-  whenever interception is active and `github`, `gemini`, or `antigravity` is
-  bound, covering `agy` (Go `crypto/x509`) and OpenSSL-backed clients without
-  replacing the image's system trust store.
+  `name_hosted_egress_ca` in `crates/codewire-daemon/src/env.rs` (hosted)
+  publish and set `SSL_CERT_DIR` (`/etc/ssl/certs:/run/codewire-host/egress-ca.d`
+  locally; `/etc/ssl/certs:/codewire/run/egress-trust/ca.d` hosted) whenever
+  interception is active and `github`, `gemini`, or `antigravity` is bound,
+  covering `agy` (Go `crypto/x509`) and OpenSSL-backed clients without replacing
+  the image's system trust store.
 - **Egress policy and shape scan:** Governed by the environment's egress policy
   like every other provider (`open` and `web` allow TCP 443; `locked` denies
   `generativelanguage.googleapis.com:443` unless explicitly allowed by rule).
@@ -1267,7 +1267,8 @@ injecting the real `cloud-platform` token onto `www.googleapis.com`.
       in another credential header is refused (`400`). Applies the same raw +
       percent-decoded `cwp1_` query-parameter fail-closed refusal (`400`,
       before any lease or untouched-forward check) and `access_token` / `key`
-      decoded query-parameter `credential_conflict` (`400`) rule as PR 1.
+      decoded query-parameter `credential_conflict` (`400`) rule as Gemini API
+      keys.
     - **Untouched-forward rule:** A request carrying no `cwp1_` placeholder is
       refused (`403 selected_credential_only`) in a hosted Sandbox, and locally
       is forwarded untouched only when the network policy allows the host on
@@ -1347,10 +1348,11 @@ injecting the real `cloud-platform` token onto `www.googleapis.com`.
     implementation (#6580). String obfuscation or splitting to evade scanners is
     forbidden.
   - **GitHub mirror push protection:** GitHub Secret Scanning Push Protection
-    on the public mirror (`codewiresh/codewire`) ignores `.gitleaks.toml` and
-    will reject a `GOCSPX-...` literal in `scripts/ci/release/mirror-github.sh`
-    until the owner clears the one-time push-protection bypass on GitHub for
-    that public installed-app client constant.
+    on the public mirror (`codewiresh/codewire`) ignores `.gitleaks.toml`. The
+    initial mirror push (`mirror-github.yaml` run 81435, `82978587f9`) succeeded
+    without a push-protection block; if GitHub flags that public Desktop OAuth
+    client constant in the future, clear it via the one-time push-protection
+    bypass for a public installed-app identifier.
 
 ### Dashboard GitHub connection and repositories
 

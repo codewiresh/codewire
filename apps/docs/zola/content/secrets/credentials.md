@@ -1,7 +1,7 @@
 ---
 title: Credentials
 description: Connect Codex, Claude, OpenAI, Anthropic, GitHub, and SSH keys outside your VM, then bundle them into a profile.
-updated: 2026-12-06
+updated: 2026-12-07
 weight: 1
 aliases: ["/guides/credentials"]
 ---
@@ -71,7 +71,7 @@ cw credentials --cloud delete NAME                # revokes first if active
 ```
 
 {% details(title="Revocation behavior and local Secret Service notes") %}
-- **Revoking:** for Codex sign-ins and GitHub App connections, Codewire also asks OpenAI/GitHub to revoke the token (remove the GitHub App authorization in GitHub settings to sever it completely). For API keys, also revoke them in your provider's console.
+- **Revoking:** for Codex sign-ins, Antigravity sign-ins, and GitHub App connections, Codewire also asks OpenAI, Google, or GitHub to revoke the token (remove the GitHub App authorization in GitHub settings, or Codewire's access in Google Account permissions, to sever it completely). For API keys, also revoke them in your provider's console.
 - **On this computer (`--local`):** requires an unlocked Secret Service on Linux (GNOME Keyring / KWallet) or Keychain on macOS.
 - **Your own keys inside a local VM:** requests without Codewire's placeholder bypass the broker and follow the VM's [egress policy](@/secrets/egress.md).
 {% end %}
