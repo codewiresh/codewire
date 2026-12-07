@@ -73,7 +73,7 @@ macro_rules! live_binding_sql {
             "AND w.released_at IS NULL AND w.credential_scope = 'pod' ",
             "AND b.namespace = w.namespace AND b.bound_at IS NOT NULL) ",
             "AND ", $env_row, ".type = 'sandbox' ",
-            "AND ", $env_row, ".state IN ('pending', 'creating', 'starting', 'running', 'resizing') ",
+            "AND ", $env_row, ".state IN ('pending', 'creating', 'starting', 'running', 'resizing', 'restoring') ",
             "AND (", $env_row, ".desired_state = 'started' OR (", $env_row, ".state = 'resizing' AND ", $env_row, ".desired_state = 'resized')) ",
             "AND ", $env_row, ".deletion_requested_at IS NULL"
         )

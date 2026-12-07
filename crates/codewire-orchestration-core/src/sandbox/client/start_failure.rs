@@ -114,10 +114,17 @@ impl SandboxClient {
         &self,
         env_id: &str,
     ) -> ContainerStartFailed {
-        let name = claim_name(env_id);
+        self.refused_for_start_failure_named(&claim_name(env_id))
+            .await
+    }
+
+    pub(in crate::sandbox) async fn refused_for_start_failure_named(
+        &self,
+        name: &str,
+    ) -> ContainerStartFailed {
         let mut failing_since: Option<(StartFailureKind, tokio::time::Instant)> = None;
         loop {
-            let pod = self.claim_workspace_pod(&name).await;
+            let pod = self.claim_workspace_pod(name).await;
             match pod.as_ref().and_then(container_start_failure) {
                 Some((kind, failure)) => {
                     let since = match failing_since {
@@ -142,10 +149,14 @@ impl SandboxClient {
     /// (#3635, #6994). An unreadable Pod, or a switch between refusal kinds,
     /// breaks the run, so only an unbroken refusal counts.
     pub(in crate::sandbox) async fn refused_for_no_capacity(&self, env_id: &str) -> NoCapacity {
-        let name = claim_name(env_id);
+        self.refused_for_no_capacity_named(&claim_name(env_id))
+            .await
+    }
+
+    pub(in crate::sandbox) async fn refused_for_no_capacity_named(&self, name: &str) -> NoCapacity {
         let mut refused_since: Option<(SchedulingRefusalKind, tokio::time::Instant)> = None;
         loop {
-            let pod = self.claim_workspace_pod(&name).await;
+            let pod = self.claim_workspace_pod(name).await;
             match pod.as_ref().and_then(capacity_refusal) {
                 Some((kind, message)) => {
                     let since = match refused_since {

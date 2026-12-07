@@ -1574,6 +1574,20 @@ pub async fn handle_environment_reconcile(
             .await?;
             Ok(ReconcileOutcome::Continue)
         }
+        Action::Restore => {
+            let final_attempt = activity_ctx.info().attempt >= 3;
+            await_reconcile_or_cancel(
+                &activity_ctx,
+                Box::pin(super::restore::run_environment_restore(
+                    ctx,
+                    env_id,
+                    authority,
+                    final_attempt,
+                )),
+            )
+            .await?;
+            Ok(ReconcileOutcome::Continue)
+        }
         Action::Destroy => {
             await_reconcile_or_cancel(
                 &activity_ctx,

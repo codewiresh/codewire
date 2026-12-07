@@ -71,6 +71,7 @@ pub use template_config::{
     load_environment_template_config_for_runtime, normalize_image_ref, sanitize_image_name,
 };
 mod warm_bridge;
+pub(super) use warm_bridge::ensure_access_objects_for_intent;
 mod warm_finish;
 
 #[cfg(test)]

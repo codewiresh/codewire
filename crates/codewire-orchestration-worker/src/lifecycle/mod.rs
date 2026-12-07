@@ -30,6 +30,8 @@ pub enum Action {
     /// Resume an active resize operation, for example one whose worker
     /// stopped during its final attempt.
     Resize,
+    /// Resume an active in-place checkpoint restore operation.
+    Restore,
     Destroy,
     Unhandled,
 }
@@ -772,6 +774,7 @@ impl<S: LifecycleStore> Service<S> {
             ("stopped", "stopping") => Ok(Action::Stop),
             ("started", "stopping") => Ok(Action::RestartSources),
             ("resized", "resizing") => Ok(Action::Resize),
+            ("started", "restoring") => Ok(Action::Restore),
             ("destroyed", _) => Ok(Action::Destroy),
             _ => Ok(Action::Unhandled),
         }
@@ -1704,6 +1707,11 @@ mod tests {
         assert_eq!(
             svc.reconcile(&snap("resizing", "resized")).await.unwrap(),
             Action::Resize
+        );
+        // An interrupted checkpoint restore resumes its own operation.
+        assert_eq!(
+            svc.reconcile(&snap("restoring", "started")).await.unwrap(),
+            Action::Restore
         );
     }
 

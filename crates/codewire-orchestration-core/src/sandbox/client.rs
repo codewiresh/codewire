@@ -190,6 +190,20 @@ fn parse_restore_claim_generation(name: &str) -> Option<u64> {
     suffix.parse::<u64>().ok()
 }
 
+/// Whether `name` is either the canonical `SandboxClaim` name for `env_id`
+/// (`sandbox-<env_id>`) or a canonical staged restore incarnation claim name
+/// (`sandbox-<env_id>-r<gen>` with `gen > 0`, #6819).
+fn is_environment_claim_name(name: &str, env_id: &str) -> bool {
+    if name == claim_name(env_id) {
+        return true;
+    }
+    parse_restore_claim_generation(name)
+        .and_then(|generation| i64::try_from(generation).ok())
+        .is_some_and(|generation| {
+            generation > 0 && name == super::restore_claim_name(env_id, generation)
+        })
+}
+
 /// Deterministically choose the newest claim when multiple claims carry the
 /// same `codewire.sh/environment-id` label (e.g. during a staged restore swap
 /// or after repeated restores `-r2` -> `-r10`, #6819).
@@ -1370,7 +1384,7 @@ fn require_runtime_claim(
             && !opts.org_id.is_empty()
             && opts.operation_generation > 0
             && !uid.is_empty()
-            && name == claim_name(&opts.environment_id),
+            && is_environment_claim_name(name, &opts.environment_id),
         "runtime identity authority is incomplete"
     );
     anyhow::ensure!(
@@ -4066,14 +4080,14 @@ impl SandboxClient {
     /// report Ready (#6819).
     pub async fn wait_for_ready_named(
         &self,
-        env_id: &str,
+        _env_id: &str,
         claim_name: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
         tokio::select! {
             result = self.wait_for_ready_with_fallback_named(claim_name, timeout, CLAIM_READY_FALLBACK_POLL) => result,
-            refusal = Box::pin(self.refused_for_no_capacity(env_id)) => Err(refusal.into()),
-            failure = Box::pin(self.refused_for_start_failure(env_id)) => Err(failure.into()),
+            refusal = Box::pin(self.refused_for_no_capacity_named(claim_name)) => Err(refusal.into()),
+            failure = Box::pin(self.refused_for_start_failure_named(claim_name)) => Err(failure.into()),
         }
     }
 

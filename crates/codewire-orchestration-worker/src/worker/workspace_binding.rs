@@ -626,10 +626,17 @@ async fn first_pvc(ctx: &WorkerContext, environment_id: &str) -> anyhow::Result<
 /// Lifecycle states a binding may be recorded and served in: create
 /// (including a retried create, which resumes in `pending` without passing
 /// through `creating` again), start, a running environment's replaced Pod,
-/// and a resize that replaces the Pod (`resizing`). The listener lookup and
-/// the gateway credential RPC use the same set.
-pub(crate) const BINDABLE_STATES: [&str; 5] =
-    ["pending", "creating", "starting", "running", "resizing"];
+/// a resize that replaces the Pod (`resizing`), and an in-place checkpoint
+/// restore that stages a replacement Pod (`restoring`). The listener lookup
+/// and the gateway credential RPC use the same set.
+pub(crate) const BINDABLE_STATES: [&str; 6] = [
+    "pending",
+    "creating",
+    "starting",
+    "running",
+    "resizing",
+    "restoring",
+];
 
 /// Why an enforced binding attempt did not record. Every reason is a closed,
 /// value-blind category: no Kubernetes status, identifier or token text.

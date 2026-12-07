@@ -655,7 +655,7 @@ impl EnvironmentActivities {
         );
         async move {
             let attempt = ctx.info().attempt;
-            let Some(authority) = self.required_authority(&ctx, &cmd, "restored").await? else {
+            let Some(authority) = self.required_authority(&ctx, &cmd, "started").await? else {
                 return Ok(());
             };
             if host::ran(

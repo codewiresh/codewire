@@ -435,6 +435,17 @@ async fn stage_and_wait_restored_claim(
 
     let ready_timeout = ready_timeout_for_environment(sandbox_cfg, env);
     if let Some(ctx) = cluster_ctx {
+        // Recreate access objects (including `cw-udp-<env>`) after
+        // `stop_previous_pod_only` removed them, before `wait_with_early_bind`
+        // can wake `BindWorkspace` (#6925).
+        super::create::ensure_access_objects_for_intent(
+            runtime,
+            placement,
+            &intent,
+            authority,
+            RESTORE_MUTATION_STATES,
+        )
+        .await?;
         wait_with_early_bind(
             ctx,
             env,

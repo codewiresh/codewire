@@ -823,6 +823,7 @@ pub(crate) async fn admit_checkpoint_restore(
         "UPDATE environments
             SET state = 'restoring',
                 desired_state = 'started',
+                state_changed_at = NOW(),
                 environment_operation_generation = $2
           WHERE id = $1",
     )

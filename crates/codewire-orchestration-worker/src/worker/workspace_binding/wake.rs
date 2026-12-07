@@ -34,6 +34,7 @@ enum RetryWakeState {
     Creating,
     Starting,
     Resizing,
+    Restoring,
 }
 
 impl RetryWakeState {
@@ -43,6 +44,7 @@ impl RetryWakeState {
             "creating" => Some(Self::Creating),
             "starting" => Some(Self::Starting),
             "resizing" => Some(Self::Resizing),
+            "restoring" => Some(Self::Restoring),
             _ => None,
         }
     }
@@ -278,7 +280,14 @@ mod tests {
     fn unchanged_binding_wakes_only_on_create_start_and_resize_states_for_standard() {
         let expected = Some(SocketAddr::from((Ipv4Addr::new(10, 244, 0, 15), 7777)));
         // Freshly recorded bindings always wake for a standard Pod.
-        for state in ["pending", "creating", "starting", "resizing", "running"] {
+        for state in [
+            "pending",
+            "creating",
+            "starting",
+            "resizing",
+            "restoring",
+            "running",
+        ] {
             assert_eq!(
                 claim_wake_target_for_bind(
                     WriteOutcome::Recorded,
@@ -300,6 +309,7 @@ mod tests {
             ("creating", &["pending", "creating", "starting"][..]),
             ("starting", &["starting"][..]),
             ("resizing", &["resizing"][..]),
+            ("restoring", &["restoring"][..]),
         ] {
             assert_eq!(
                 claim_wake_target_for_bind(

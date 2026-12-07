@@ -127,7 +127,7 @@ pub(super) async fn bridge_warm_member_with_intent(
 /// LoadBalancer Service, NetworkPolicy) without waiting for daemon SSH
 /// readiness, so `BindWorkspace` always observes `cw-udp-<env>` before any
 /// early or post-ready bind commits (#6836, #6925).
-pub(super) async fn ensure_access_objects_for_intent(
+pub(in crate::worker) async fn ensure_access_objects_for_intent(
     runtime: &dyn RuntimeDriver,
     placement: &Placement,
     intent: &RenderingIntent,

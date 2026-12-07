@@ -217,6 +217,30 @@ fn claim_identity_rejects_wrong_owner_uid_scope_deletion_and_future_generation()
 }
 
 #[test]
+fn runtime_claim_accepts_staged_restore_claim_and_refuses_foreign_or_invalid_names() {
+    let staged_name = crate::sandbox::restore_claim_name("env-test", 7);
+    let mut staged = claim(7);
+    staged["metadata"]["name"] = json!(staged_name);
+    let staged_obj: DynamicObject = serde_json::from_value(staged).unwrap();
+    require_runtime_claim(&staged_obj, NS, &opts(), &staged_name, CLAIM_UID).unwrap();
+
+    for invalid_name in [
+        format!("{CLAIM}-r0"),
+        format!("{CLAIM}-rabc"),
+        format!("{CLAIM}-extra"),
+        crate::sandbox::restore_claim_name("other-env", 7),
+    ] {
+        let mut obj = claim(7);
+        obj["metadata"]["name"] = json!(invalid_name);
+        let obj: DynamicObject = serde_json::from_value(obj).unwrap();
+        assert!(
+            require_runtime_claim(&obj, NS, &opts(), &invalid_name, CLAIM_UID).is_err(),
+            "claim name {invalid_name} should be refused"
+        );
+    }
+}
+
+#[test]
 fn propagation_requires_all_labels_and_current_sandbox_readiness_not_claim_generation() {
     let evaluate = |claim: Value, sandbox: Value, pod: Value| {
         runtime_identity_converged(
