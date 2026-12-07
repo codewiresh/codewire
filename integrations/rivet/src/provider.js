@@ -11,10 +11,83 @@ const textDecoder = new TextDecoder("utf-8", { fatal: false });
 const PROVIDER_LABEL_KEY = "rivet.provider";
 const PROVIDER_LABEL_VALUE = "codewire";
 const ACTIVE_SESSION_STATES = new Set(["starting", "running"]);
+const TERMINAL_GONE_STATES = new Set(["destroying", "destroyed", "deleting", "deleted", "terminated"]);
+const DEFAULT_STATE_WAIT_TIMEOUT_MS = 300_000;
+const STATE_POLL_INTERVAL_MS = 250;
 
 function isNotFoundError(err) {
   if (!err || typeof err !== "object") return false;
   return err.status === 404 || err.name === "NotFoundError" || err.reason === "FILE_NOT_FOUND";
+}
+
+function isDestroyingError(err) {
+  if (!err || typeof err !== "object" || err.status !== 409) return false;
+  const text = `${err.detail ?? ""} ${err.message ?? ""}`;
+  return /destruct|delet/i.test(text);
+}
+
+function isGoneState(state) {
+  return typeof state === "string" && TERMINAL_GONE_STATES.has(state.toLowerCase());
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isStopping(sandbox) {
+  return (
+    sandbox.state === "stopping" ||
+    (sandbox.state === "running" && sandbox.environment?.desired_state === "stopped")
+  );
+}
+
+async function ensureSandboxRunning(sandbox, waitTimeoutMs) {
+  const timeoutMs = waitTimeoutMs ?? DEFAULT_STATE_WAIT_TIMEOUT_MS;
+  const waitOpts = waitTimeoutMs !== undefined ? { timeout: waitTimeoutMs } : undefined;
+  const deadline = Date.now() + timeoutMs;
+
+  if (isStopping(sandbox) && typeof sandbox.refresh === "function") {
+    while (isStopping(sandbox)) {
+      if (Date.now() >= deadline) {
+        const timeoutErr = new Error(
+          `Sandbox ${sandbox.id} did not finish stopping within ${timeoutMs}ms`,
+        );
+        timeoutErr.name = "TimeoutError";
+        throw timeoutErr;
+      }
+      await sandbox.refresh();
+      if (isStopping(sandbox)) {
+        await sleep(Math.min(STATE_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
+      }
+    }
+  }
+
+  if (sandbox.state === "suspended") {
+    if (typeof sandbox.environment?.resume === "function") {
+      await sandbox.environment.resume();
+    } else {
+      await sandbox.start();
+    }
+    if (typeof sandbox.waitReady === "function") {
+      await sandbox.waitReady(waitOpts);
+    }
+    return;
+  }
+
+  if (sandbox.state === "stopped") {
+    await sandbox.start();
+    if (typeof sandbox.waitReady === "function") {
+      await sandbox.waitReady(waitOpts);
+    }
+    return;
+  }
+
+  if (
+    (sandbox.state === "creating" || sandbox.state === "starting") &&
+    typeof sandbox.waitReady === "function"
+  ) {
+    await sandbox.waitReady(waitOpts);
+  }
 }
 
 function isTimeoutError(err) {
@@ -432,16 +505,7 @@ export class CodewireRivetSandboxProvider {
   }
 
   async _ensureServerOnSandbox(sandbox) {
-    if (sandbox.state === "stopped") {
-      await sandbox.start();
-      if (typeof sandbox.waitReady === "function") {
-        const waitOpts =
-          this._config.waitTimeout !== undefined
-            ? { timeout: this._config.waitTimeout }
-            : undefined;
-        await sandbox.waitReady(waitOpts);
-      }
-    }
+    await ensureSandboxRunning(sandbox, this._config.waitTimeout);
 
     const sessions =
       typeof sandbox.commands?.list === "function" ? await sandbox.commands.list() : [];
@@ -559,17 +623,23 @@ export class CodewireRivetSandboxProvider {
       throw err;
     }
 
+    if (isGoneState(sandbox.state)) {
+      closeSandboxHandle(sandbox);
+      return undefined;
+    }
+
     try {
       const portOpts = this._config.portAccess ? { access: this._config.portAccess } : undefined;
       const url = await sandbox.ports.url(this._config.agentPort, portOpts);
       return new CodewireRivetSandbox(sandbox, url, this);
     } catch (err) {
       closeSandboxHandle(sandbox);
+      if (isNotFoundError(err) || isDestroyingError(err)) return undefined;
       throw err;
     }
   }
 
-  /** Delete `sandboxId` idempotently (ignores 404). */
+  /** Delete `sandboxId` idempotently (ignores 404 and already-destroying states). */
   async destroy(sandboxId) {
     const sid = validateSandboxId(sandboxId);
     const SandboxClass = await loadCodewireSandboxClass(this._config.sandboxClass);
@@ -581,10 +651,11 @@ export class CodewireRivetSandboxProvider {
       throw err;
     }
     try {
+      if (isGoneState(sandbox.state)) return;
       try {
         await sandbox.delete();
       } catch (err) {
-        if (!isNotFoundError(err)) throw err;
+        if (!isNotFoundError(err) && !isDestroyingError(err)) throw err;
       }
     } finally {
       closeSandboxHandle(sandbox);

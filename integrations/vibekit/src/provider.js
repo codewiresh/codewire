@@ -12,10 +12,18 @@ const textDecoder = new TextDecoder("utf-8", { fatal: false });
 
 const PROVIDER_LABEL_KEY = "vibekit.provider";
 const PROVIDER_LABEL_VALUE = "codewire";
+const DEFAULT_STATE_WAIT_TIMEOUT_MS = 300_000;
+const STATE_POLL_INTERVAL_MS = 250;
 
 function isNotFoundError(err) {
   if (!err || typeof err !== "object") return false;
   return err.status === 404 || err.name === "NotFoundError" || err.reason === "FILE_NOT_FOUND";
+}
+
+function isDestroyingError(err) {
+  if (!err || typeof err !== "object" || err.status !== 409) return false;
+  const text = `${err.detail ?? ""} ${err.message ?? ""}`;
+  return /destruct|delet/i.test(text);
 }
 
 function isTimeoutError(err) {
@@ -26,6 +34,68 @@ function isTimeoutError(err) {
 function isPermissionError(err) {
   if (!err || typeof err !== "object") return false;
   return err.status === 403 || err.name === "PermissionDeniedError";
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isStopping(sandbox) {
+  return (
+    sandbox.state === "stopping" ||
+    (sandbox.state === "running" && sandbox.environment?.desired_state === "stopped")
+  );
+}
+
+async function waitUntilStopped(sandbox, waitTimeoutMs) {
+  const timeoutMs = waitTimeoutMs ?? DEFAULT_STATE_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  if (typeof sandbox.refresh !== "function") return;
+  while (isStopping(sandbox)) {
+    if (Date.now() >= deadline) {
+      const timeoutErr = new Error(
+        `Sandbox ${sandbox.id} did not finish stopping within ${timeoutMs}ms`,
+      );
+      timeoutErr.name = "TimeoutError";
+      throw timeoutErr;
+    }
+    await sandbox.refresh();
+    if (isStopping(sandbox)) {
+      await sleep(Math.min(STATE_POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
+    }
+  }
+}
+
+async function ensureSandboxRunning(sandbox, waitTimeoutMs) {
+  const waitOpts = waitTimeoutMs !== undefined ? { timeout: waitTimeoutMs } : undefined;
+  await waitUntilStopped(sandbox, waitTimeoutMs);
+
+  if (sandbox.state === "suspended") {
+    if (typeof sandbox.environment?.resume === "function") {
+      await sandbox.environment.resume();
+    } else {
+      await sandbox.start();
+    }
+    if (typeof sandbox.waitReady === "function") {
+      await sandbox.waitReady(waitOpts);
+    }
+    return;
+  }
+
+  if (sandbox.state === "stopped") {
+    await sandbox.start();
+    if (typeof sandbox.waitReady === "function") {
+      await sandbox.waitReady(waitOpts);
+    }
+    return;
+  }
+
+  if (
+    (sandbox.state === "creating" || sandbox.state === "starting") &&
+    typeof sandbox.waitReady === "function"
+  ) {
+    await sandbox.waitReady(waitOpts);
+  }
 }
 
 function closeSandboxHandle(sandbox) {
@@ -148,6 +218,7 @@ export class CodewireSandboxInstance {
     this._maxFileBytes = options.maxFileBytes;
     this._portAccess = options.portAccess;
     this._restrictToWorkingDirectory = options.restrictToWorkingDirectory;
+    this._waitTimeout = options.waitTimeout;
     this._backgroundHandles = new Set();
     this._killed = false;
 
@@ -327,6 +398,10 @@ export class CodewireSandboxInstance {
   async pause() {
     if (this._killed) return;
     await this._sandbox.stop();
+    if (typeof this._sandbox.refresh === "function" && this._sandbox.state !== "stopped") {
+      await this._sandbox.refresh();
+      await waitUntilStopped(this._sandbox, this._waitTimeout);
+    }
   }
 
   /** Capture a Codewire hosted disk snapshot of this sandbox. */
@@ -351,7 +426,7 @@ export class CodewireSandboxInstance {
       try {
         await this._sandbox.delete();
       } catch (err) {
-        if (!isNotFoundError(err)) throw err;
+        if (!isNotFoundError(err) && !isDestroyingError(err)) throw err;
       }
     } finally {
       closeSandboxHandle(this._sandbox);
@@ -522,6 +597,7 @@ export class CodewireSandboxProvider {
       maxFileBytes: this._config.maxFileBytes,
       portAccess: this._config.portAccess,
       restrictToWorkingDirectory: this._config.restrictToWorkingDirectory,
+      waitTimeout: this._config.waitTimeout,
     });
   }
 
@@ -533,16 +609,7 @@ export class CodewireSandboxProvider {
     const SandboxClass = await loadCodewireSandboxClass(this._config.sandboxClass);
     const sandbox = await SandboxClass.get(sandboxId.trim(), this._clientOptions());
     try {
-      if (sandbox.state === "stopped") {
-        await sandbox.start();
-        if (typeof sandbox.waitReady === "function") {
-          const waitOpts =
-            this._config.waitTimeout !== undefined
-              ? { timeout: this._config.waitTimeout }
-              : undefined;
-          await sandbox.waitReady(waitOpts);
-        }
-      }
+      await ensureSandboxRunning(sandbox, this._config.waitTimeout);
     } catch (err) {
       closeSandboxHandle(sandbox);
       throw err;
@@ -554,6 +621,7 @@ export class CodewireSandboxProvider {
       maxFileBytes: this._config.maxFileBytes,
       portAccess: this._config.portAccess,
       restrictToWorkingDirectory: this._config.restrictToWorkingDirectory,
+      waitTimeout: this._config.waitTimeout,
     });
   }
 }

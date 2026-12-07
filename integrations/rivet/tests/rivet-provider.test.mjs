@@ -60,6 +60,17 @@ class FakeSandbox {
     this.closeCount = 0;
     this.startedCount = 0;
     this.waitReadyCount = 0;
+    this.refreshCount = 0;
+    this.resumedCount = 0;
+    this._refreshStates = [];
+    this._nextDeleteError = null;
+    this._nextPortUrlError = null;
+    this.environment = {
+      resume: async () => {
+        this.resumedCount += 1;
+        this.state = "running";
+      },
+    };
     this.sessions = [];
     this.snapshots = [];
     this._files = new Map();
@@ -140,6 +151,11 @@ class FakeSandbox {
 
     this.ports = {
       url: async (port) => {
+        if (this._nextPortUrlError) {
+          const err = this._nextPortUrlError;
+          this._nextPortUrlError = null;
+          throw err;
+        }
         if (faults.failPortUrl) throw faults.failPortUrl;
         return `https://${port}-${this.id}.preview.codewire.sh`;
       },
@@ -153,9 +169,23 @@ class FakeSandbox {
 
   async waitReady() {
     this.waitReadyCount += 1;
+    this.state = "running";
+  }
+
+  async refresh() {
+    this.refreshCount += 1;
+    if (this._refreshStates.length > 0) {
+      this.state = this._refreshStates.shift();
+    }
+    return this;
   }
 
   async delete() {
+    if (this._nextDeleteError) {
+      const err = this._nextDeleteError;
+      this._nextDeleteError = null;
+      throw err;
+    }
     if (this.deleted) {
       throw new FakeError(`already deleted: ${this.id}`, 404, "NOT_FOUND");
     }
@@ -352,6 +382,47 @@ describe("CodewireRivetSandboxProvider", () => {
 
     await handle.destroy();
     assert.equal(fake.deleted, true);
+  });
+
+  it("returns undefined from connect() while destroying, handles stopping in ensureServer(), and ignores 409 on destroy()", async () => {
+    const provider = codewire({
+      preset: "default",
+      waitForHealth: false,
+      waitTimeout: 5000,
+      sandboxClass: FakeSandbox,
+    });
+
+    const sandboxId = await provider.create();
+    const fake = FakeSandbox.registry.get(sandboxId);
+
+    // Async stop: sandbox still reports running with desired_state=stopped, then stopping -> stopped.
+    fake.state = "running";
+    fake.environment.desired_state = "stopped";
+    fake._refreshStates = ["stopping", "stopped"];
+    fake.sessions[0].state = "exited";
+    await provider.ensureServer(sandboxId);
+    assert.equal(fake.refreshCount, 2);
+    assert.equal(fake.startedCount, 1);
+    assert.equal(fake.waitReadyCount, 1);
+    assert.equal(fake.sessions.length, 2);
+    fake.environment.desired_state = "running";
+
+    // Destroying state causes connect() to close handle and return undefined.
+    const closesBefore = fake.closeCount;
+    fake.state = "destroying";
+    assert.equal(await provider.connect({ actorId: "actor-1" }, sandboxId), undefined);
+    assert.equal(fake.closeCount, closesBefore + 1);
+
+    // Race where sandbox enters destroying between get() and ports.url() -> 409 returns undefined.
+    fake.state = "running";
+    fake._nextPortUrlError = new FakeError("environment destruction is in progress", 409, "");
+    assert.equal(await provider.connect({ actorId: "actor-1" }, sandboxId), undefined);
+    assert.equal(fake.closeCount, closesBefore + 2);
+
+    // Concurrent destroy() getting 409 destruction-in-progress is idempotent.
+    fake._nextDeleteError = new FakeError("environment destruction is in progress", 409, "");
+    await provider.destroy(sandboxId);
+    assert.equal(fake.closeCount, closesBefore + 3);
   });
 
   it("emits Sandbox.create option keys accepted by @codewire/sdk", async () => {

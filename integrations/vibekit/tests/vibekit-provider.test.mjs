@@ -57,6 +57,16 @@ class FakeSandbox {
     this.startedCount = 0;
     this.stoppedCount = 0;
     this.waitReadyCount = 0;
+    this.refreshCount = 0;
+    this.resumedCount = 0;
+    this._refreshStates = [];
+    this._nextDeleteError = null;
+    this.environment = {
+      resume: async () => {
+        this.resumedCount += 1;
+        this.state = "running";
+      },
+    };
     this.snapshots = [];
     this._files = new Map();
     this._dirs = new Set(["/", "/workspace"]);
@@ -148,6 +158,15 @@ class FakeSandbox {
 
   async waitReady() {
     this.waitReadyCount += 1;
+    this.state = "running";
+  }
+
+  async refresh() {
+    this.refreshCount += 1;
+    if (this._refreshStates.length > 0) {
+      this.state = this._refreshStates.shift();
+    }
+    return this;
   }
 
   async stop() {
@@ -156,6 +175,11 @@ class FakeSandbox {
   }
 
   async delete() {
+    if (this._nextDeleteError) {
+      const err = this._nextDeleteError;
+      this._nextDeleteError = null;
+      throw err;
+    }
     if (this.deleted) {
       throw new FakeError(`already deleted: ${this.id}`, 404, "NOT_FOUND");
     }
@@ -342,6 +366,44 @@ describe("CodewireSandboxProvider (VibeKit)", () => {
     await assert.rejects(() => instance.writeFile("subdir", "x"), /Cannot overwrite directory/);
 
     await instance.kill();
+  });
+
+  it("handles stopping, suspended, and starting transitions on resume() and 409 on kill()", async () => {
+    const provider = createCodewireProvider({
+      preset: "default",
+      waitTimeout: 5000,
+      sandboxClass: FakeSandbox,
+    });
+    const instance = await provider.create();
+    const fake = FakeSandbox.registry.get(instance.sandboxId);
+
+    // Async stop: sandbox still reports running with desired_state=stopped, then stopping -> stopped.
+    fake.state = "running";
+    fake.environment.desired_state = "stopped";
+    fake._refreshStates = ["stopping", "stopped"];
+    await provider.resume(instance.sandboxId);
+    assert.equal(fake.refreshCount, 2);
+    assert.equal(fake.startedCount, 1);
+    assert.equal(fake.waitReadyCount, 1);
+    assert.equal(fake.state, "running");
+    fake.environment.desired_state = "running";
+
+    // Suspended sandbox resumes via environment.resume() and waits for readiness.
+    fake.state = "suspended";
+    await provider.resume(instance.sandboxId);
+    assert.equal(fake.resumedCount, 1);
+    assert.equal(fake.waitReadyCount, 2);
+
+    // Starting sandbox waits for readiness without issuing a duplicate start().
+    fake.state = "starting";
+    await provider.resume(instance.sandboxId);
+    assert.equal(fake.startedCount, 1);
+    assert.equal(fake.waitReadyCount, 3);
+
+    // Destruction already in progress (409) is treated as idempotent cleanup.
+    fake._nextDeleteError = new FakeError("environment destruction is in progress", 409, "");
+    await instance.kill();
+    assert.equal(fake.closed, true);
   });
 
   it("emits Sandbox.create option keys accepted by @codewire/sdk", async () => {
