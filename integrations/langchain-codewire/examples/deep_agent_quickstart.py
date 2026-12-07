@@ -21,7 +21,7 @@ from langchain_codewire import CodewireSandbox
 
 def main() -> None:
     model = os.environ.get("DEEPAGENTS_MODEL", "anthropic:claude-sonnet-4-5")
-    image = os.environ.get("CODEWIRE_SANDBOX_IMAGE", "workspace")
+    image = os.environ.get("CODEWIRE_SANDBOX_IMAGE", "python:3.12-slim")
     network_policy = os.environ.get("CODEWIRE_NETWORK_POLICY")
 
     with CodewireSandbox.create(

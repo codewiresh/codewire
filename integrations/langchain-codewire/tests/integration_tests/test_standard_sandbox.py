@@ -281,9 +281,14 @@ class TestCodewireSandboxConformance(_DeepAgentsBaseSandboxCompat):
 class TestCodewireSandboxLive(_DeepAgentsBaseSandboxCompat):
     """Run Deep Agents' standard ``SandboxIntegrationTests`` against live ``codewire.sh``."""
 
+    @property
+    def sandbox_root_dir(self) -> str:
+        # Codewire FileService confines file RPCs to /workspace; upstream defaults to /tmp.
+        return os.environ.get("CODEWIRE_SANDBOX_TEST_ROOT", "/workspace/test_sandbox_ops")
+
     @pytest.fixture(scope="class")
     def sandbox(self) -> Iterator[SandboxBackendProtocol]:
-        image = os.environ.get("CODEWIRE_SANDBOX_IMAGE", "workspace")
+        image = os.environ.get("CODEWIRE_SANDBOX_IMAGE", "python:3.12-slim")
         backend = CodewireSandbox.create(
             image=image,
             labels={"suite": "langchain-codewire-conformance"},
