@@ -7,14 +7,20 @@ WRAPPER="$ROOT/scripts/runtime/prod/with-prod-smoke-auth.sh"
 mkdir -p "$ROOT/.tmp"
 TEST_TMP="$(mktemp -d "$ROOT/.tmp/codewire-prod-smoke-auth-tests.XXXXXX")"
 chmod 0700 "$TEST_TMP"
+if [[ "$(uname -s)" == Linux ]]; then
+  TEST_RT="$(mktemp -d /dev/shm/codewire-prod-smoke-auth-rt.XXXXXX)"
+else
+  TEST_RT="$(mktemp -d "$TEST_TMP/rt.XXXXXX")"
+fi
+chmod 0700 "$TEST_RT"
 
 readonly API_KEY="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly EMAIL="prod-smoke-sensitive@example.test"
 readonly STALE_API_KEY="cw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-readonly BAO_TOKEN_FIXTURE="synthetic-bao-token-4060"
+readonly BAO_TOKEN_FIXTURE="synthetic-operator-token-3099-0123456789"
 readonly STALE_EMAIL="stale-smoke-sensitive@example.test"
 
-cleanup() { rm -rf -- "$TEST_TMP"; }
+cleanup() { rm -rf -- "$TEST_TMP" "${TEST_RT:-}"; }
 trap cleanup EXIT
 
 fail() { printf 'with-prod-smoke-auth tests: %s\n' "$*" >&2; exit 1; }
@@ -37,7 +43,7 @@ make_fake_tools() {
 set -euo pipefail
 [[ "$*" == 'kv get -format=json apps/codewire/prod/ci-smoke' ]] || exit 90
 [[ "${BAO_ADDR:-}" == 'https://openbao.example.invalid' ]] || exit 91
-[[ "${BAO_TOKEN:-}" == 'synthetic-bao-token-4060' ]] || exit 93
+[[ "${BAO_TOKEN:-}" == 'synthetic-operator-token-3099-0123456789' ]] || exit 93
 [[ "$HOME" == */bao-home && -d "$HOME" ]] || exit 94
 [[ "$(stat -Lc '%a' /proc/$$/fd/1)" == '600' ]] || exit 92
 printf 'read\n' >>"$MOCK_STATE/events"
@@ -53,36 +59,7 @@ case "$MOCK_MODE" in
 esac
 FAKE_BAO
   chmod 0755 "$bin/bao"
-  cat >"$bin/../access" <<'FAKE_ACCESS'
-#!/usr/bin/env bash
-set -euo pipefail
-[[ "$*" == 'bao human' ]] || exit 95
-if [[ "$MOCK_MODE" == access_closed ]]; then
-  printf 'access: login-required: run scripts/access login (or login --device-code)\n' >&2
-  exit 1
-fi
-printf 'token\n' >>"$MOCK_STATE/tokens"
-printf '%s' 'synthetic-bao-token-4060' >&3
-FAKE_ACCESS
-  chmod 0755 "$bin/../access"
-  cat >"$bin/curl" <<'FAKE_CURL'
-#!/usr/bin/env bash
-set -euo pipefail
-header='' url=''
-while [[ "$#" -gt 0 ]]; do
-  case "$1" in
-    --header) header="${2#@}"; shift ;;
-    --url) url="$2"; shift ;;
-  esac
-  shift
-done
-[[ "$url" == 'https://openbao.example.invalid/v1/auth/token/revoke-self' ]] || exit 96
-[[ "$(<"$header")" == 'X-Vault-Token: synthetic-bao-token-4060' ]] || exit 97
-printf 'revoke\n' >>"$MOCK_STATE/revokes"
-if [[ "$MOCK_MODE" == revoke_refused ]]; then printf '403'; else printf '204'; fi
-FAKE_CURL
-  chmod 0755 "$bin/curl"
-  for name in bash chmod cmp dirname find grep id jq mkdir mktemp rmdir rm sed shred stat timeout wc; do
+  for name in bash cat chmod cmp dirname find grep id jq mkdir mktemp rmdir rm shred stat uname wc; do
     ln -s "$(command -v "$name")" "$bin/$name"
   done
 }
@@ -122,23 +99,41 @@ CHILD
 
 run_case() {
   local mode="$1" expected="$2" expected_error="${3:-}" reads="${4:-1}"
-  local dir="$TEST_TMP/$mode" rc
+  local dir="$TEST_TMP/$mode" rt="$TEST_RT/$mode" rc
   local -a command=(-- "$TEST_TMP/$mode/child")
   [[ "$mode" != no_command ]] || command=(--)
-  mkdir -p "$dir/bin" "$dir/state" "$dir/tmp"
-  chmod 0700 "$dir/state" "$dir/tmp"
+  [[ "$mode" != non_tmpfs_runtime ]] || rt="$dir/disk-runtime"
+  mkdir -p "$dir/bin" "$dir/state" "$dir/tmp" "$rt/openbao-operator"
+  chmod 0700 "$dir/state" "$dir/tmp" "$rt" "$rt/openbao-operator"
   : >"$dir/state/events"
-  : >"$dir/state/tokens"
-  : >"$dir/state/revokes"
-  local access="$dir/access" infra=''
   make_fake_tools "$dir/bin"
-  # Without CODEWIRE_ACCESS_CLIENT: none at all, one on PATH, or one under
-  # CODEWIRE_INFRA_DIR; an explicit relative path is refused, not skipped.
+  local session="$rt/openbao-operator/session"
+  printf '%s\n' "$BAO_TOKEN_FIXTURE" >"$session"
+  chmod 0600 "$session"
+  local -a extra_env=()
   case "$mode" in
-    no_client) access='' ;;
-    via_path) access=''; cp "$dir/access" "$dir/bin/access" ;;
-    via_infra_dir) access='' infra="$dir/infra"; mkdir -p "$infra/scripts"; cp "$dir/access" "$infra/scripts/access" ;;
-    relative_client) access='access' ;;
+    no_newline) printf '%s' "$BAO_TOKEN_FIXTURE" >"$session"; chmod 0600 "$session" ;;
+    setgid_dir) chmod 2700 "$rt/openbao-operator" ;;
+    ambient_bao_token) extra_env=(BAO_TOKEN='stale-owner-token') ;;
+    ambient_vault_token) extra_env=(VAULT_TOKEN='stale-vault-token') ;;
+    bao_namespace) extra_env=(BAO_NAMESPACE='other') ;;
+    bao_skip_verify) extra_env=(BAO_SKIP_VERIFY='true') ;;
+    vault_addr) extra_env=(VAULT_ADDR='https://evil.example') ;;
+    wrong_bao_addr) extra_env=(BAO_ADDR='https://evil.example') ;;
+    ssl_cert_file) extra_env=(SSL_CERT_FILE="$dir/ca.pem") ;;
+    ssl_cert_dir) extra_env=(SSL_CERT_DIR="$dir") ;;
+    curl_ca_bundle) extra_env=(CURL_CA_BUNDLE="$dir/ca.pem") ;;
+    https_proxy) extra_env=(HTTPS_PROXY='http://127.0.0.1:8888') ;;
+    http_proxy) extra_env=(http_proxy='http://127.0.0.1:8888') ;;
+    no_session) rm -f "$session" ;;
+    bad_file_mode) chmod 0640 "$session" ;;
+    bad_dir_mode) chmod 0750 "$rt/openbao-operator" ;;
+    symlink_session)
+      printf '%s\n' "$BAO_TOKEN_FIXTURE" >"$rt/other"
+      chmod 0600 "$rt/other"
+      ln -sf "$rt/other" "$session" ;;
+    malformed_short) printf 'too-short\n' >"$session"; chmod 0600 "$session" ;;
+    malformed_multiline) printf '%s\n%s\n' "$BAO_TOKEN_FIXTURE" "$BAO_TOKEN_FIXTURE" >"$session"; chmod 0600 "$session" ;;
   esac
   make_child "$dir/child"
   # The caller is signed in: a saved cw login the child must never read.
@@ -146,9 +141,12 @@ run_case() {
   printf 'api_key = "cw_owner"\n' >"$dir/caller-cw/config.toml"
 
   set +e
-  PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" TMPDIR="$dir/tmp" \
-    BAO_ADDR='https://openbao.example.invalid' BAO_TOKEN='stale-owner-token' \
-    CODEWIRE_ACCESS_CLIENT="$access" CODEWIRE_INFRA_DIR="$infra" \
+  env -u BAO_TOKEN -u VAULT_TOKEN -u BAO_NAMESPACE -u BAO_SKIP_VERIFY -u VAULT_ADDR \
+    -u SSL_CERT_FILE -u SSL_CERT_DIR -u CURL_CA_BUNDLE \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" TMPDIR="$dir/tmp" \
+    XDG_RUNTIME_DIR="$rt" \
+    BAO_ADDR='https://openbao.example.invalid' \
     CODEWIRE_PROD_SMOKE_API_KEY="$STALE_API_KEY" \
     EXPECTED_CODEWIRE_PROD_SMOKE_USER_EMAIL="$STALE_EMAIL" \
     CODEWIRE_DEV_SMOKE_API_KEY="$STALE_API_KEY" \
@@ -159,20 +157,21 @@ run_case() {
     CODEWIRE_ORG=owner-org CW_HOST_DATA_DIR="$dir/caller-host" CW_LOCAL_MESH_STATE_DIR="$dir/caller-mesh" \
     CW_MESH_DATA_DIR="$dir/caller-mesh" CODEWIRE_DAEMON_AUTH_TOKEN=caller-daemon \
     CODEWIRE_MESH_AUTH_TOKEN=caller-mesh CODEWIRE_LOCAL_CREDENTIAL_KEYCHAIN="$dir/caller.keychain" \
+    "${extra_env[@]}" \
     "$WRAPPER" "${command[@]}" >"$dir/out" 2>"$dir/err"
   rc=$?
   set -e
 
   if [[ "$expected" == success ]]; then
-    [[ "$rc" == 0 && -f "$dir/state/child" ]] || fail "$mode unexpectedly failed"
+    [[ "$rc" == 0 && -f "$dir/state/child" ]] || { cat "$dir/err" >&2; fail "$mode unexpectedly failed"; }
     grep -Fx 'child-safe' "$dir/out" >/dev/null || fail "$mode did not run child"
+    # The shared operator session file is never removed or revoked by the wrapper.
+    [[ -f "$session" ]] || fail "$mode removed the operator session file"
   else
     [[ "$rc" != 0 && ! -e "$dir/state/child" ]] || fail "$mode unexpectedly succeeded"
-    grep -F "$expected_error" "$dir/err" >/dev/null || fail "$mode emitted wrong failure class"
+    grep -F "$expected_error" "$dir/err" >/dev/null || { cat "$dir/err" >&2; fail "$mode emitted wrong failure class"; }
   fi
   [[ "$(wc -l <"$dir/state/events")" == "$reads" ]] || fail "$mode made an unexpected read count"
-  [[ "$(wc -l <"$dir/state/revokes")" == "$(wc -l <"$dir/state/tokens")" ]] ||
-    fail "$mode left an issued OpenBao token unrevoked"
   find "$dir/tmp" -mindepth 1 -print -quit | grep -q . && fail "$mode left private files"
   assert_redacted "$dir/out"
   assert_redacted "$dir/err"
@@ -185,15 +184,34 @@ if grep -Eqi 'secret-tool|platform_project|codewire/dev/' "$WRAPPER"; then
 fi
 
 run_case success success
+run_case no_newline success
+run_case setgid_dir success
 run_case no_command failure 'a command is required; Production smoke has no default' 0
-run_case no_client failure 'set CODEWIRE_ACCESS_CLIENT' 0
-run_case relative_client failure 'is not the absolute path of an executable access client' 0
-run_case via_path success
-run_case via_infra_dir success
-run_case access_closed failure 'the access client session is closed' 0
-run_case revoke_refused failure 'was not confirmed revoked'
+run_case ambient_bao_token failure 'ambient BAO_TOKEN or VAULT_TOKEN is refused' 0
+run_case ambient_vault_token failure 'ambient BAO_TOKEN or VAULT_TOKEN is refused' 0
+run_case bao_namespace failure 'authority override forbidden' 0
+run_case bao_skip_verify failure 'authority override forbidden' 0
+run_case vault_addr failure 'authority override forbidden' 0
+run_case wrong_bao_addr failure 'BAO_ADDR must be the canonical OpenBao Tailnet endpoint' 0
+run_case ssl_cert_file failure 'trust override forbidden' 0
+run_case ssl_cert_dir failure 'trust override forbidden' 0
+run_case curl_ca_bundle failure 'trust override forbidden' 0
+run_case https_proxy failure 'proxy override forbidden' 0
+run_case http_proxy failure 'proxy override forbidden' 0
+if [[ "$(uname -s)" == Linux ]]; then
+  tmp_fs="$(stat -f -c '%T' "$TEST_TMP" 2>/dev/null || true)"
+  if [[ "$tmp_fs" != tmpfs && "$tmp_fs" != ramfs ]]; then
+    run_case non_tmpfs_runtime failure 'XDG_RUNTIME_DIR must reside on tmpfs or ramfs' 0
+  fi
+fi
+run_case no_session failure 'scripts/secrets/openbao-human-login --operator' 0
+run_case bad_file_mode failure 'scripts/secrets/openbao-human-login --operator' 0
+run_case bad_dir_mode failure 'scripts/secrets/openbao-human-login --operator' 0
+run_case symlink_session failure 'scripts/secrets/openbao-human-login --operator' 0
+run_case malformed_short failure 'operator session file is malformed' 0
+run_case malformed_multiline failure 'operator session file is malformed' 0
 run_case read_failure failure 'failed to fetch the canonical Prod smoke document'
-run_case permission failure 'the access client token lacks the exact Prod smoke path'
+run_case permission failure 'scripts/secrets/openbao-human-login --operator'
 run_case absent failure 'the Prod smoke identity is not provisioned yet'
 run_case wrong_shape failure 'unexpected shape'
 run_case extra_field failure 'unexpected shape'

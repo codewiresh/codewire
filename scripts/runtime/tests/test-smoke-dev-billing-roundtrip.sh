@@ -188,7 +188,7 @@ FAKE_BAO
   cat >"$bin/../access" <<'FAKE_ACCESS'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == 'bao human' ]] || exit 97
+[[ "$*" == 'bao codewire-dev-test-identities-reader' ]] || exit 97
 printf 'bao-token\n' >>"$MOCK_STATE/events"
 printf '%s' 'synthetic-bao-token-billing-5688' >&3
 FAKE_ACCESS

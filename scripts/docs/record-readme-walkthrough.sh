@@ -133,6 +133,9 @@ cleanup() {
     cw_as --local rm hello --yes >/dev/null 2>&1 || true
     stop_local_processes
   fi
+  if [[ -n "$WORK" && -d "$WORK/bao" ]] && declare -F openbao_access_cleanup >/dev/null 2>&1; then
+    openbao_access_cleanup "$WORK/bao" "$OPENBAO_ADDR" 2>/dev/null || true
+  fi
   if [[ -n "$WORK" && -d "$WORK" ]]; then
     # Every file but the local VM's state, which holds no sign-in and is large.
     find "$WORK" -path "$WORK/local-state" -prune -o -type f -exec shred -u {} + 2>/dev/null || true
@@ -180,7 +183,7 @@ sign_in() {
   # shellcheck source=scripts/runtime/dev/openbao-access-token.sh
   source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
   openbao_access_admit || die 'the workstation access client is not available'
-  openbao_access_acquire "$WORK/bao" || die 'no OpenBao token from the access client'
+  openbao_access_acquire "$WORK/bao" codewire-dev-test-identities-reader || die 'no OpenBao token from the access client'
   openbao_access_kv_get "$WORK/bao" "$OPENBAO_ADDR" "$IDENTITY_PATH" "$WORK/identity.json" "$WORK/bao.err" ||
     die "cannot read $IDENTITY_PATH"
   openbao_access_revoke "$WORK/bao" "$OPENBAO_ADDR" || die 'the OpenBao token was not confirmed revoked'

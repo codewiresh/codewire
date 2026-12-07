@@ -3,8 +3,10 @@
 # organization and one API key, published to canonical OpenBao. The Production
 # counterpart of scripts/runtime/dev/provision-dev-smoke-user.sh. Run only
 # through Infra's scoped kube-access wrapper for the Production cluster (it
-# exports INFRA_KUBE_ENVIRONMENT=production) and a current
-# human OpenBao OIDC session, with the owner's approval for this credential.
+# exports INFRA_KUBE_ENVIRONMENT=production), with a current human-operator
+# OpenBao session for KV reads (scripts/secrets/openbao-human-login --operator)
+# and the everyday human OpenBao OIDC session for CAS writes, with the owner's
+# approval for this credential.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -57,7 +59,9 @@ Options:
 Safety:
   - creating this credential needs the owner's explicit approval
   - run through Infra scripts/kube-access for the Production cluster (human mode, exec)
-  - establish the normal OpenBao human OIDC session before invoking it
+  - establish the human-operator OpenBao session for KV reads
+    (scripts/secrets/openbao-human-login --operator in infra) and the normal
+    OpenBao human OIDC session for CAS writes before invoking it
   - never run with shell tracing or pipe output through tee
   - a failed publication or probe keeps the previously active key usable
 USAGE
@@ -118,7 +122,7 @@ case "$-" in *x*) die 'shell tracing is enabled; rerun without set -x' ;; esac
   die 'smoke organization slug has an invalid shape'
 [[ "$SMOKE_KEY_NAME" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] ||
   die 'smoke key name has an invalid shape'
-for command in awk bao find jq kubectl mktemp rg rm rmdir sha256sum stat; do
+for command in awk bao cat cmp dirname find grep id jq kubectl mktemp rg rm rmdir sha256sum stat uname wc; do
   require_cmd "$command"
 done
 [[ -x "$CW_BIN" ]] || die "Codewire CLI is unavailable: $CW_BIN"
@@ -130,6 +134,9 @@ done
   die "scoped kube-access does not target $KUBE_CONTEXT"
 [[ "${BAO_ADDR:-$OPENBAO_ADDR}" == "$OPENBAO_ADDR" ]] ||
   die 'BAO_ADDR must be the canonical OpenBao Tailnet endpoint'
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+openbao_operator_admit "$OPENBAO_ADDR" || die 'no valid human-operator session; run scripts/secrets/openbao-human-login --operator'
 export BAO_ADDR="$OPENBAO_ADDR"
 
 umask 077
@@ -140,8 +147,8 @@ CANDIDATE_PAYLOAD="$TMPDIR_SMOKE/candidate-openbao.json"
 OLD_DOCUMENT="$TMPDIR_SMOKE/old-openbao.json"
 OLD_PAYLOAD="$TMPDIR_SMOKE/old-openbao-payload.json"
 CURRENT_DOCUMENT="$TMPDIR_SMOKE/current-openbao.json"
-BAO_STDOUT="$TMPDIR_SMOKE/bao.stdout"
-BAO_STDERR="$TMPDIR_SMOKE/bao.stderr"
+OPENBAO_STDOUT="$TMPDIR_SMOKE/bao.stdout"
+OPENBAO_STDERR="$TMPDIR_SMOKE/bao.stderr"
 PROBE_CONFIG="$TMPDIR_SMOKE/cw-config"
 PROBE_STDOUT="$TMPDIR_SMOKE/probe.json"
 PROBE_STDERR="$TMPDIR_SMOKE/probe.stderr"
@@ -149,7 +156,7 @@ DB_RESULT="$TMPDIR_SMOKE/db-result"
 PODS_JSON="$TMPDIR_SMOKE/pods.json"
 mkdir -m 0700 "$PROBE_CONFIG"
 for file in "$KEY_FILE" "$CANDIDATE_PAYLOAD" "$OLD_DOCUMENT" "$OLD_PAYLOAD" \
-  "$CURRENT_DOCUMENT" "$BAO_STDOUT" "$BAO_STDERR" "$PROBE_STDOUT" \
+  "$CURRENT_DOCUMENT" "$OPENBAO_STDOUT" "$OPENBAO_STDERR" "$PROBE_STDOUT" \
   "$PROBE_STDERR" "$DB_RESULT" "$PODS_JSON"; do
   : >"$file"
   chmod 0600 "$file"
@@ -186,12 +193,12 @@ validate_document() {
 read_openbao_document() {
   local output="$1"
   DOCUMENT_STATE=""
-  : >"$BAO_STDERR"
-  if ! bao kv get -format=json "$OPENBAO_PATH" >"$output" 2>"$BAO_STDERR"; then
-    if rg -qi 'permission denied|status code: 403|code 403' "$BAO_STDERR"; then
-      die 'OpenBao OIDC session is stale or lacks the exact Prod smoke path'
+  : >"$OPENBAO_STDERR"
+  if ! openbao_operator_kv_get "$TMPDIR_SMOKE" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$output" "$OPENBAO_STDERR"; then
+    if rg -qi 'permission denied|status code: 403|code 403' "$OPENBAO_STDERR"; then
+      die 'the operator session is expired or lacks the exact Prod smoke path; run scripts/secrets/openbao-human-login --operator'
     fi
-    if rg -qi 'no value found' "$BAO_STDERR"; then
+    if rg -qi 'no value found' "$OPENBAO_STDERR"; then
       DOCUMENT_STATE=absent
       return 0
     fi
@@ -236,7 +243,7 @@ restore_old_document() {
   if [[ "$OLD_VERSION" == 0 ]]; then
     # A first run had no document, so remove the candidate and its metadata
     # entirely; a soft delete would leave a version that blocks check-and-set 0.
-    bao kv metadata delete "$OPENBAO_PATH" >"$BAO_STDOUT" 2>"$BAO_STDERR" ||
+    bao kv metadata delete "$OPENBAO_PATH" >"$OPENBAO_STDOUT" 2>"$OPENBAO_STDERR" ||
       die 'unable to withdraw the first canonical document; candidate remains active'
     read_openbao_document "$CURRENT_DOCUMENT"
     [[ "$DOCUMENT_STATE" == absent ]] ||
@@ -244,7 +251,7 @@ restore_old_document() {
     return 0
   fi
   bao kv put -cas="$current_version" "$OPENBAO_PATH" "@$OLD_PAYLOAD" \
-    >"$BAO_STDOUT" 2>"$BAO_STDERR" ||
+    >"$OPENBAO_STDOUT" 2>"$OPENBAO_STDERR" ||
     die 'unable to restore the prior canonical document; candidate remains active'
   read_openbao_document "$CURRENT_DOCUMENT"
   if [[ "$DOCUMENT_STATE" != present ]] ||
@@ -335,7 +342,7 @@ jq -n --rawfile apiKey "$KEY_FILE" --arg userEmail "$SMOKE_EMAIL" '
 
 log 'check-and-set publishing the candidate to canonical OpenBao'
 if ! bao kv put -cas="$OLD_VERSION" "$OPENBAO_PATH" "@$CANDIDATE_PAYLOAD" \
-  >"$BAO_STDOUT" 2>"$BAO_STDERR"; then
+  >"$OPENBAO_STDOUT" 2>"$OPENBAO_STDERR"; then
   rollback_candidate
   die 'canonical OpenBao CAS publication failed; candidate database key was disabled'
 fi

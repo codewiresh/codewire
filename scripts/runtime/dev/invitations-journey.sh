@@ -37,6 +37,9 @@ USAGE
 
 cleanup() {
   [[ -z "$LOGIN_PID" ]] || kill "$LOGIN_PID" 2>/dev/null || true
+  if [[ -n "$WORK" && -d "$WORK/bao" ]] && declare -F openbao_access_cleanup >/dev/null 2>&1; then
+    openbao_access_cleanup "$WORK/bao" "$OPENBAO_ADDR" 2>/dev/null || true
+  fi
   if [[ -n "$WORK" && -d "$WORK" ]]; then
     find "$WORK" -type f -exec shred -u -- {} + 2>/dev/null || true
     rm -rf -- "$WORK"
@@ -73,7 +76,7 @@ chmod 0700 "$WORK/bin/xdg-open"
 source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
 openbao_access_admit || die 'the workstation access client is not available'
 mkdir -m 0700 "$WORK/bao"
-openbao_access_acquire "$WORK/bao" || die 'no OpenBao token from the access client'
+openbao_access_acquire "$WORK/bao" codewire-dev-test-identities-reader || die 'no OpenBao token from the access client'
 openbao_access_kv_get "$WORK/bao" "$OPENBAO_ADDR" "$INVITEE_PATH" "$WORK/invitee.json" "$WORK/bao.err" ||
   die "cannot read $INVITEE_PATH; run provision-dev-invitee-user.sh first"
 openbao_access_revoke "$WORK/bao" "$OPENBAO_ADDR" || die 'the OpenBao token was not confirmed revoked'

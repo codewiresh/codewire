@@ -4,11 +4,14 @@
 # (docs/journeys/invitations.md) invites, signs in as and removes. An
 # organization-bound API key cannot list or accept invitations, so the journey
 # needs an account that signs in like a person (orchestrator, 2026-11-13).
-# Run only through Infra's scoped kube-access wrapper and a current human
-# OpenBao OIDC session; no secret value is ever printed.
+# Run only through Infra's scoped kube-access wrapper; reads use the narrow
+# codewire-dev-test-identities-reader workstation role and writes use the
+# everyday human OpenBao OIDC session. No secret value is ever printed.
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
+readonly OPENBAO_READER_ROLE="codewire-dev-test-identities-reader"
 readonly CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-https://codewire-dev.sh}"
 readonly OPENBAO_PATH="apps/codewire/dev/ci-invitee"
 # The mail provider's simulator accepts the invitation email without reaching a
@@ -61,6 +64,9 @@ secure_remove() {
 cleanup() {
   local status=0
   if [[ -n "$TMPDIR_INVITEE" && -d "$TMPDIR_INVITEE" ]]; then
+    if [[ -d "$TMPDIR_INVITEE/bao-read" ]] && declare -F openbao_access_cleanup >/dev/null 2>&1; then
+      openbao_access_cleanup "$TMPDIR_INVITEE/bao-read" "$OPENBAO_ADDR" || status=1
+    fi
     while IFS= read -r -d '' file; do secure_remove "$file" || status=1; done \
       < <(find "$TMPDIR_INVITEE" -type f -print0)
     while IFS= read -r -d '' dir; do rmdir "$dir" 2>/dev/null || status=1; done \
@@ -88,7 +94,7 @@ done
 readonly CREATE_DOCUMENT
 
 case "$-" in *x*) die 'shell tracing is enabled; rerun without set -x' ;; esac
-for command in argon2 awk bao basenc curl find jq kubectl mktemp rg rm rmdir stat; do
+for command in argon2 awk bao basenc cmp curl find grep id jq kubectl mktemp rg rm rmdir sed stat wc; do
   require_cmd "$command"
 done
 [[ -n "${INFRA_KUBECONFIG_DIR:-}" && -n "${KUBECONFIG:-}" ]] ||
@@ -106,9 +112,15 @@ case "$(stat -f -c %T "$XDG_RUNTIME_DIR")" in
   tmpfs|ramfs) ;;
   *) die 'XDG_RUNTIME_DIR is not on tmpfs; the password must never reach a disk' ;;
 esac
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+openbao_access_admit || die 'the workstation access client is not available'
+
 umask 077
 TMPDIR_INVITEE="$(mktemp -d "$XDG_RUNTIME_DIR/codewire-invitee-provision.XXXXXX")"
 chmod 0700 "$TMPDIR_INVITEE"
+BAO_READ_DIR="$TMPDIR_INVITEE/bao-read"
+mkdir -m 0700 "$BAO_READ_DIR"
 PASSWORD_FILE="$TMPDIR_INVITEE/password"
 HASH_FILE="$TMPDIR_INVITEE/hash"
 PAYLOAD="$TMPDIR_INVITEE/payload.json"
@@ -140,12 +152,22 @@ run_psql() {
     -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"
 }
 
+read_openbao_with_reader() {
+  local output="$1" kv_rc=0
+  : >"$BAO_STDERR"
+  openbao_access_acquire "$BAO_READ_DIR" "$OPENBAO_READER_ROLE" ||
+    die 'no OpenBao reader token from the access client'
+  openbao_access_kv_get "$BAO_READ_DIR" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$output" "$BAO_STDERR" || kv_rc=$?
+  openbao_access_revoke "$BAO_READ_DIR" "$OPENBAO_ADDR" ||
+    die 'the OpenBao reader token was not confirmed revoked'
+  return "$kv_rc"
+}
+
 # The document's version for the CAS write: 0 when it does not exist, which
 # only --create-document accepts. Permission denied and every other failure stop
 # the run before anything is written.
 old_version=0
-: >"$BAO_STDERR"
-if bao kv get -format=json "$OPENBAO_PATH" >"$CURRENT_DOCUMENT" 2>"$BAO_STDERR"; then
+if read_openbao_with_reader "$CURRENT_DOCUMENT"; then
   [[ "$CREATE_DOCUMENT" == false ]] ||
     die "OpenBao $OPENBAO_PATH already exists; rerun without --create-document to rotate it"
   jq -e '
@@ -154,7 +176,7 @@ if bao kv get -format=json "$OPENBAO_PATH" >"$CURRENT_DOCUMENT" 2>"$BAO_STDERR";
   ' "$CURRENT_DOCUMENT" >/dev/null || die "OpenBao $OPENBAO_PATH has an unexpected shape"
   old_version="$(jq -r '.data.metadata.version' "$CURRENT_DOCUMENT")"
 elif rg -qi 'permission denied|status code: 403|code 403' "$BAO_STDERR"; then
-  die "OpenBao OIDC session is stale or lacks the exact Dev path $OPENBAO_PATH"
+  die "the access client token lacks the exact Dev path $OPENBAO_PATH"
 elif rg -q '^No value found at ' "$BAO_STDERR"; then
   [[ "$CREATE_DOCUMENT" == true ]] ||
     die "OpenBao $OPENBAO_PATH does not exist; pass --create-document on the first run"
@@ -215,7 +237,7 @@ jq -n --rawfile password "$PASSWORD_FILE" --arg userEmail "$INVITEE_EMAIL" \
 log 'CAS-publishing the password to canonical OpenBao'
 bao kv put -cas="$old_version" "$OPENBAO_PATH" "@$PAYLOAD" >/dev/null 2>"$BAO_STDERR" ||
   die "the OpenBao CAS write failed; the account has a password nobody holds, so rerun to rotate it"
-bao kv get -format=json "$OPENBAO_PATH" >"$CURRENT_DOCUMENT" 2>"$BAO_STDERR" ||
+read_openbao_with_reader "$CURRENT_DOCUMENT" ||
   die 'the OpenBao readback failed; rerun to rotate'
 jq -e --slurpfile payload "$PAYLOAD" '.data.data == $payload[0]' "$CURRENT_DOCUMENT" >/dev/null ||
   die 'the OpenBao readback did not match; a concurrent write won, so rerun to rotate'

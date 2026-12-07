@@ -2354,6 +2354,8 @@ if [ "$event_selected" = false ]; then
         recognized=true
         ;;
       scripts/runtime/dev/provision-dev-smoke-user.sh|\
+      scripts/runtime/dev/provision-dev-billing-rehearsal-password.sh|\
+      scripts/runtime/dev/openbao-access-token.sh|\
       scripts/runtime/dev/provision-dev-invitee-user.sh|\
       scripts/runtime/dev/provision-dev-personal-walk-user.sh|\
       scripts/runtime/dev/with-dev-personal-walk.sh|\
@@ -2362,6 +2364,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/dev/hosted-interception-walk.sh|\
       scripts/runtime/dev/provision-dev-scratch-account.sh|\
       scripts/runtime/dev/invitations-journey.sh|\
+      scripts/docs/record-readme-walkthrough.sh|\
       scripts/runtime/dev/make-dev-acceptance-unlimited.sh|\
       scripts/runtime/dev/grant-dev-walk-org-credit.sh|\
       scripts/runtime/dev/smoke-dev-commodity.sh|\
@@ -2393,6 +2396,7 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/prod/provision-prod-smoke-user.sh|\
       scripts/runtime/prod/with-prod-smoke-auth.sh|\
       scripts/runtime/tests/test-provision-dev-smoke-user.sh|\
+      scripts/runtime/tests/test-provision-dev-billing-rehearsal-password.sh|\
       scripts/runtime/tests/test-provision-dev-invitee-user.sh|\
       scripts/runtime/tests/test-provision-dev-personal-walk-user.sh|\
       scripts/runtime/tests/test-with-dev-personal-walk.sh|\
@@ -2455,6 +2459,9 @@ if [ "$event_selected" = false ]; then
         select_token dev_smoke_script_tests
         case "$path" in
           scripts/runtime/dev/provision-dev-smoke-user.sh|\
+          scripts/runtime/dev/provision-dev-billing-rehearsal-password.sh|\
+          scripts/runtime/dev/openbao-access-token.sh|\
+          scripts/runtime/tests/test-provision-dev-billing-rehearsal-password.sh|\
           scripts/runtime/dev/provision-dev-invitee-user.sh|\
           scripts/runtime/tests/test-provision-dev-invitee-user.sh|\
           scripts/runtime/dev/provision-dev-personal-walk-user.sh|\

@@ -12,6 +12,7 @@ readonly OLD_KEY="cw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 readonly CANDIDATE_KEY="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly CONCURRENT_KEY="cw_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 readonly REHEARSAL_PASSWORD="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE"
+readonly BAO_TOKEN_FIXTURE="synthetic-dev-reader-token-3099"
 readonly EMAIL="codewire-dev-smoke@codewire-dev.sh"
 readonly SMOKE_PATH="apps/codewire/dev/ci-smoke"
 readonly REHEARSAL_PATH="apps/codewire/dev/ci-billing-rehearsal"
@@ -34,7 +35,7 @@ fail() { printf 'dev smoke provisioning tests: %s\n' "$*" >&2; exit 1; }
 assert_redacted() {
   local file="$1" marker
   [[ -f "$file" ]] || return 0
-  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY" "$REHEARSAL_PASSWORD"; do
+  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY" "$REHEARSAL_PASSWORD" "$BAO_TOKEN_FIXTURE"; do
     if grep -F "$marker" "$file" >/dev/null; then
       fail 'secret fixture reached output'
     fi
@@ -89,6 +90,8 @@ set -euo pipefail
 case "$1 $2" in
   'kv get')
     [[ "$3" == '-format=json' && "$4" == "$MOCK_OPENBAO_PATH" ]]
+    [[ "${BAO_TOKEN:-}" == 'synthetic-dev-reader-token-3099' ]] || exit 95
+    [[ "$HOME" == */bao-home && -d "$HOME" ]] || exit 96
     printf 'bao-get\n' >>"$MOCK_STATE/events"
     if [[ "$MOCK_MODE" == read_failure ]]; then
       printf 'connection refused\n' >&2
@@ -118,6 +121,7 @@ case "$1 $2" in
     cat "$MOCK_STATE/openbao.json"
     ;;
   'kv put')
+    [[ -z "${BAO_TOKEN:-}" && "$HOME" != */bao-home ]] || exit 97
     printf 'bao-put\n' >>"$MOCK_STATE/events"
     count=0
     [[ ! -f "$MOCK_STATE/put-count" ]] || count="$(<"$MOCK_STATE/put-count")"
@@ -161,9 +165,35 @@ fi
 jq -cn --arg slug "$MOCK_ORG_SLUG" '[{slug:$slug,role:"owner"}]'
 FAKE_CW
 
-  chmod 0755 "$bin/kubectl" "$bin/bao" "$bin/cw"
-  for name in awk bash cat chmod dirname find grep jq mkdir mktemp mv \
-    rg rmdir rm sed sha256sum shred stat wc; do
+  cat >"$bin/../access" <<'FAKE_ACCESS'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == 'bao codewire-dev-test-identities-reader' ]] || exit 95
+printf 'token\n' >>"$MOCK_STATE/tokens"
+printf '%s' 'synthetic-dev-reader-token-3099' >&3
+FAKE_ACCESS
+  chmod 0755 "$bin/../access"
+
+  cat >"$bin/curl" <<'FAKE_CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+header='' url=''
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --header) header="${2#@}"; shift ;;
+    --url) url="$2"; shift ;;
+  esac
+  shift
+done
+[[ "$url" == 'https://openbao.example.invalid/v1/auth/token/revoke-self' ]] || exit 98
+[[ "$(<"$header")" == 'X-Vault-Token: synthetic-dev-reader-token-3099' ]] || exit 99
+printf 'revoke\n' >>"$MOCK_STATE/revokes"
+if [[ "$MOCK_MODE" == revoke_refused ]]; then printf '403'; else printf '204'; fi
+FAKE_CURL
+
+  chmod 0755 "$bin/kubectl" "$bin/bao" "$bin/cw" "$bin/curl"
+  for name in awk bash cat chmod cmp dirname find grep id jq mkdir mktemp mv \
+    rg rmdir rm sed sha256sum shred stat timeout wc; do
     ln -s "$(command -v "$name")" "$bin/$name"
   done
 }
@@ -179,6 +209,8 @@ prepare_case() {
   : >"$dir/state/psql.sql"
   : >"$dir/state/psql.args"
   : >"$dir/state/primary-lookups"
+  : >"$dir/state/tokens"
+  : >"$dir/state/revokes"
   if [[ "${CASE_DOCUMENT:-present}" == absent ]]; then
     printf '0' >"$dir/state/active-keys"
   else
@@ -214,6 +246,7 @@ invoke_case() {
     MOCK_PRIMARIES="${CASE_PRIMARIES-pod/codewire-db-3}" \
     INFRA_KUBECONFIG_DIR="$dir/state/kube" \
     KUBECONFIG="$dir/state/kube/scoped.yaml" \
+    CODEWIRE_ACCESS_CLIENT="$dir/access" \
     BAO_ADDR='https://openbao.example.invalid' CW_BIN="$dir/bin/cw" \
     "$PROVISIONER" "$@" >"$dir/out" 2>"$dir/err"
   rc=$?
@@ -238,6 +271,8 @@ invoke_case() {
     fail "$name crossed an unexpected transaction boundary"
   }
   find "$dir/tmp" -mindepth 1 -print -quit | grep -q . && fail "$name left private files"
+  [[ "$(wc -l <"$dir/state/revokes")" == "$(wc -l <"$dir/state/tokens")" ]] ||
+    fail "$name left an issued OpenBao reader token unrevoked"
   assert_redacted "$dir/out"
   assert_redacted "$dir/err"
   assert_redacted "$dir/state/events"
@@ -285,7 +320,9 @@ run_case finalize_verify_failure finalize_verify_failure failure \
   'post-commit database verification did not observe the exact one-key/one-owner state'
 run_case read_failure read_failure failure 'bao-get' 'unable to read the canonical Dev document'
 run_case permission permission failure 'bao-get' \
-  "OpenBao OIDC session is stale or lacks the exact Dev path $SMOKE_PATH"
+  "the access client token lacks the exact Dev path $SMOKE_PATH"
+run_case revoke_refused revoke_refused failure 'bao-get' \
+  'the OpenBao reader token was not confirmed revoked'
 run_case malformed malformed failure 'bao-get' 'unexpected shape'
 CASE_DOCUMENT=absent run_case missing_document success failure 'bao-get' \
   "canonical Dev document $SMOKE_PATH does not exist; pass --create-document only for a new identity"

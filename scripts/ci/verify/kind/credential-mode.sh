@@ -13,6 +13,9 @@ KIND_GITHUB_APP_OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.i
 KIND_GITHUB_APP_OPENBAO_PATH="${KIND_GITHUB_APP_OPENBAO_PATH:-apps/codewire/dev/runtime}"
 KIND_REAL_CREDENTIAL_DATABASE_URL="postgres://codewire_credential_broker:kind-credential-broker-synthetic-only@postgres.${NS}.svc.cluster.local:5432/codewire?sslmode=verify-full&sslrootcert=/run/codewire-credential-db-roots/ca.pem"
 
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)}/scripts/runtime/dev/openbao-access-token.sh"
+
 # Only the services-ci target is a non-promotable services image, so that label
 # identifies it. Every image builds the same runtime profile, so the profile
 # label no longer tells it apart; it was checked when the cluster's images were
@@ -33,12 +36,16 @@ require_kind_services_ci_image() {
 load_kind_github_app() {
   local field
   require_tool bao
+  openbao_operator_admit "$KIND_GITHUB_APP_OPENBAO_ADDR" || {
+    echo "::error::OpenBao ${KIND_GITHUB_APP_OPENBAO_PATH} requires a human-operator session; run scripts/secrets/openbao-human-login --operator" >&2
+    return 1
+  }
   BAO_ADDR="$KIND_GITHUB_APP_OPENBAO_ADDR" bao kv metadata get "$KIND_GITHUB_APP_OPENBAO_PATH" >/dev/null 2>&1 || {
     echo "::error::OpenBao ${KIND_GITHUB_APP_OPENBAO_PATH} is not readable; refresh the owner's OpenBao login, then rerun" >&2
     return 1
   }
   openbao_app_field() {
-    BAO_ADDR="$KIND_GITHUB_APP_OPENBAO_ADDR" bao kv get -field="$1" "$KIND_GITHUB_APP_OPENBAO_PATH" | tr -d '\n'
+    openbao_operator_kv_get_field "$KIND_GITHUB_APP_OPENBAO_ADDR" "$KIND_GITHUB_APP_OPENBAO_PATH" "$1" | tr -d '\n'
   }
   log "copying the GitHub App from OpenBao ${KIND_GITHUB_APP_OPENBAO_PATH} (values are never printed)"
   kubectl -n "$NS" create secret generic codewire-github-app-authorization \

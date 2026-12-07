@@ -7,12 +7,15 @@
 # Preserves the identity's existing apiKey in apps/codewire/dev/ci-billing-rehearsal
 # so read-only billing walks through with-dev-smoke-auth.sh keep working.
 #
-# Run only through Infra's scoped kube-access wrapper and a current human
-# OpenBao OIDC session; no secret value is ever printed or put on argv.
+# Run only through Infra's scoped kube-access wrapper; reads use the narrow
+# codewire-dev-test-identities-reader workstation role and writes use the
+# everyday human OpenBao OIDC session. No secret value is ever printed or put on argv.
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly DEV_ORIGIN="https://codewire-dev.sh"
 readonly OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
+readonly OPENBAO_READER_ROLE="codewire-dev-test-identities-reader"
 readonly CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-$DEV_ORIGIN}"
 readonly OPENBAO_PATH="apps/codewire/dev/ci-billing-rehearsal"
 readonly REHEARSAL_EMAIL="codewire-dev-billing-rehearsal@codewire-dev.sh"
@@ -65,6 +68,9 @@ secure_remove() {
 cleanup() {
   local status=0
   if [[ -n "$TMPDIR_WORK" && -d "$TMPDIR_WORK" ]]; then
+    if [[ -d "$TMPDIR_WORK/bao-read" ]] && declare -F openbao_access_cleanup >/dev/null 2>&1; then
+      openbao_access_cleanup "$TMPDIR_WORK/bao-read" "$OPENBAO_ADDR" || status=1
+    fi
     while IFS= read -r -d '' file; do secure_remove "$file" || status=1; done \
       < <(find "$TMPDIR_WORK" -type f -print0)
     while IFS= read -r -d '' dir; do rmdir "$dir" 2>/dev/null || status=1; done \
@@ -91,7 +97,7 @@ done
 case "$-" in *x*) die 'shell tracing is enabled; rerun without set -x' ;; esac
 [[ "$CODEWIRE_SERVER_URL" == "$DEV_ORIGIN" ]] ||
   die "this identity exists only on Dev; refusing server $CODEWIRE_SERVER_URL"
-for command in argon2 awk bao basenc curl find id jq kubectl mktemp rg rm rmdir stat tr wc; do
+for command in argon2 awk bao basenc cmp curl find grep id jq kubectl mktemp rg rm rmdir sed stat tr wc; do
   require_cmd "$command"
 done
 [[ -n "${INFRA_KUBECONFIG_DIR:-}" && -n "${KUBECONFIG:-}" ]] ||
@@ -110,10 +116,16 @@ case "$(stat -f -c %T "$XDG_RUNTIME_DIR")" in
   *) die 'XDG_RUNTIME_DIR is not on tmpfs; the password must never reach a disk' ;;
 esac
 
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+openbao_access_admit || die 'the workstation access client is not available'
+
 ulimit -c 0 || die 'cannot disable core dumps'
 umask 077
 TMPDIR_WORK="$(mktemp -d "$XDG_RUNTIME_DIR/codewire-billing-password-provision.XXXXXX")"
 chmod 0700 "$TMPDIR_WORK"
+BAO_READ_DIR="$TMPDIR_WORK/bao-read"
+mkdir -m 0700 "$BAO_READ_DIR"
 PASSWORD_FILE="$TMPDIR_WORK/password"
 HASH_FILE="$TMPDIR_WORK/hash"
 PAYLOAD="$TMPDIR_WORK/payload.json"
@@ -161,11 +173,21 @@ sign_out() {
     -X POST "$CODEWIRE_SERVER_URL/api/auth/sign-out"
 }
 
+read_openbao_with_reader() {
+  local output="$1" kv_rc=0
+  : >"$BAO_STDERR"
+  openbao_access_acquire "$BAO_READ_DIR" "$OPENBAO_READER_ROLE" ||
+    die 'no OpenBao reader token from the access client'
+  openbao_access_kv_get "$BAO_READ_DIR" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$output" "$BAO_STDERR" || kv_rc=$?
+  openbao_access_revoke "$BAO_READ_DIR" "$OPENBAO_ADDR" ||
+    die 'the OpenBao reader token was not confirmed revoked'
+  return "$kv_rc"
+}
+
 log "reading existing OpenBao document $OPENBAO_PATH"
-: >"$BAO_STDERR"
-if ! bao kv get -format=json "$OPENBAO_PATH" >"$OLD_DOCUMENT" 2>"$BAO_STDERR"; then
+if ! read_openbao_with_reader "$OLD_DOCUMENT"; then
   if rg -qi 'permission denied|status code: 403|code 403' "$BAO_STDERR"; then
-    die "OpenBao OIDC session is stale or lacks the exact Dev path $OPENBAO_PATH"
+    die "the access client token lacks the exact Dev path $OPENBAO_PATH"
   fi
   die "unable to read OpenBao $OPENBAO_PATH; provision the billing-rehearsal identity first"
 fi
@@ -244,7 +266,7 @@ secure_remove "$OLD_DOCUMENT"
 log "CAS-publishing {apiKey, password, userEmail} to $OPENBAO_PATH"
 bao kv put -cas="$old_version" "$OPENBAO_PATH" "@$PAYLOAD" >/dev/null 2>"$BAO_STDERR" ||
   die 'the OpenBao CAS write failed; rerun to rotate the password'
-bao kv get -format=json "$OPENBAO_PATH" >"$CURRENT_DOCUMENT" 2>"$BAO_STDERR" ||
+read_openbao_with_reader "$CURRENT_DOCUMENT" ||
   die 'the OpenBao readback failed; rerun to rotate'
 jq -e --slurpfile payload "$PAYLOAD" '.data.data == $payload[0]' "$CURRENT_DOCUMENT" >/dev/null ||
   die 'the OpenBao readback did not match; a concurrent write won, so rerun to rotate'

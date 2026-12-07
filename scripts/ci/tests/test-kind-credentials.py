@@ -1970,6 +1970,152 @@ start_kind_credential_fixture
                 if expected:
                     self.assertIn("exact non-promotable services-ci image", result.stderr)
 
+    def test_load_kind_github_app_uses_human_operator_session_and_preserves_metadata_check(self):
+        token = "synthetic-operator-token-3099-0123456789"
+        rt_parent = "/dev/shm" if sys.platform == "linux" and Path("/dev/shm").is_dir() else None
+        with (
+            tempfile.TemporaryDirectory(prefix="kind-github-app-operator-") as scratch,
+            tempfile.TemporaryDirectory(prefix="kind-github-app-rt-", dir=rt_parent) as rt_scratch,
+        ):
+            root = Path(scratch)
+            runtime = Path(rt_scratch)
+            op_dir = runtime / "openbao-operator"
+            op_dir.mkdir(parents=True, mode=0o700)
+            runtime.chmod(0o700)
+            op_dir.chmod(0o700)
+            session = op_dir / "session"
+            session.write_text(token + "\n", encoding="ascii")
+            session.chmod(0o600)
+
+            disk_runtime = root / "disk-runtime"
+            disk_op_dir = disk_runtime / "openbao-operator"
+            disk_op_dir.mkdir(parents=True, mode=0o700)
+            disk_runtime.chmod(0o700)
+            disk_op_dir.chmod(0o700)
+            disk_session = disk_op_dir / "session"
+            disk_session.write_text(token + "\n", encoding="ascii")
+            disk_session.chmod(0o600)
+
+            bao_log = root / "bao.log"
+            secret_dir = root / "secret"
+            secret_dir.mkdir(mode=0o700)
+
+            driver = (
+                'set -euo pipefail\n'
+                'NS=codewire-e2e\n'
+                'log() { :; }\n'
+                'require_tool() { command -v "$1" >/dev/null 2>&1; }\n'
+                'bao() {\n'
+                '  printf "%s\\n" "$*" >>"$FAKE_BAO_LOG"\n'
+                '  case "$1 $2" in\n'
+                '    "kv metadata")\n'
+                '      [[ -z "${BAO_TOKEN:-}" ]] || return 91\n'
+                '      return 0 ;;\n'
+                '    "kv get")\n'
+                '      [[ "${BAO_TOKEN:-}" == "$EXPECTED_TOKEN" ]] || return 92\n'
+                '      [[ "$HOME" == */bao-home && -d "$HOME" ]] || return 93\n'
+                '      if [[ "${FAKE_BAO_MODE:-}" == permission ]]; then\n'
+                '        printf "permission denied (status code: 403)\\n" >&2\n'
+                '        return 2\n'
+                '      fi\n'
+                '      case "$3" in\n'
+                '        -field=GITHUB_APP_CLIENT_ID) printf "Iv1.synthetic" ;;\n'
+                '        -field=GITHUB_APP_CLIENT_SECRET) printf "synthetic-secret" ;;\n'
+                '        -field=GITHUB_APP_SLUG) printf "codewire-synthetic" ;;\n'
+                '        *) return 94 ;;\n'
+                '      esac ;;\n'
+                '    *) return 95 ;;\n'
+                '  esac\n'
+                '}\n'
+                'kubectl() {\n'
+                '  case "$*" in\n'
+                '    *"create secret generic codewire-github-app-authorization"*)\n'
+                '      for arg in "$@"; do\n'
+                '        case "$arg" in\n'
+                '          --from-file=*=*)\n'
+                '            rest="${arg#--from-file=}"\n'
+                '            key="${rest%%=*}"\n'
+                '            path="${rest#*=}"\n'
+                '            cat "$path" >"$SECRET_DIR/$key" ;;\n'
+                '        esac\n'
+                '      done\n'
+                '      printf "kind: Secret\\n" ;;\n'
+                '    *"get secret codewire-github-app-authorization"*)\n'
+                '      for field in client-id client-secret slug; do\n'
+                '        case "$*" in *"data.${field}"*) cat "$SECRET_DIR/$field" 2>/dev/null || true ;; esac\n'
+                '      done ;;\n'
+                '  esac\n'
+                '}\n'
+                'kubectl_apply() { cat >/dev/null; }\n'
+                'source "$1"\n'
+                'load_kind_github_app\n'
+            )
+
+            def run_load(extra_env=None):
+                bao_log.write_text("", encoding="ascii")
+                for existing in secret_dir.iterdir():
+                    existing.unlink()
+                env = {
+                    "PATH": "/usr/bin:/bin",
+                    "ROOT": str(ROOT),
+                    "XDG_RUNTIME_DIR": str(runtime),
+                    "FAKE_BAO_LOG": str(bao_log),
+                    "SECRET_DIR": str(secret_dir),
+                    "EXPECTED_TOKEN": token,
+                }
+                if extra_env:
+                    env.update(extra_env)
+                return subprocess.run(
+                    ["/bin/bash", "-c", driver, "kind-credential-mode",
+                     str(ROOT / "scripts/ci/verify/kind/credential-mode.sh")],
+                    env=env, capture_output=True, text=True, timeout=60,
+                )
+
+            ok = run_load()
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual((secret_dir / "client-id").read_text(), "Iv1.synthetic")
+            self.assertEqual((secret_dir / "client-secret").read_text(), "synthetic-secret")
+            self.assertEqual((secret_dir / "slug").read_text(), "codewire-synthetic")
+            self.assertIn("kv metadata get apps/codewire/dev/runtime", bao_log.read_text())
+            self.assertNotIn(token, ok.stdout + ok.stderr)
+
+            for label, extra, expected_err in (
+                ("ambient_bao", {"BAO_TOKEN": "ambient-refused"}, "ambient BAO_TOKEN or VAULT_TOKEN is refused"),
+                ("ambient_vault", {"VAULT_TOKEN": "ambient-refused"}, "ambient BAO_TOKEN or VAULT_TOKEN is refused"),
+                ("wrong_bao_addr", {"BAO_ADDR": "https://evil.example"}, "authority override forbidden"),
+                ("bao_namespace", {"BAO_NAMESPACE": "other"}, "authority override forbidden"),
+                ("vault_addr", {"VAULT_ADDR": "https://evil.example"}, "authority override forbidden"),
+                ("ssl_cert_file", {"SSL_CERT_FILE": str(root / "ca.pem")}, "trust override forbidden"),
+                ("https_proxy", {"HTTPS_PROXY": "http://127.0.0.1:8888"}, "proxy override forbidden"),
+                ("missing_session", {"XDG_RUNTIME_DIR": str(root / "missing")}, "scripts/secrets/openbao-human-login --operator"),
+                ("permission_403", {"FAKE_BAO_MODE": "permission"}, "scripts/secrets/openbao-human-login --operator"),
+            ):
+                with self.subTest(label=label):
+                    res = run_load(extra)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(expected_err, res.stderr)
+                    self.assertNotIn(token, res.stdout + res.stderr)
+                    if label != "permission_403":
+                        self.assertEqual(bao_log.read_text(), "")
+
+            if sys.platform == "linux":
+                disk_fs = subprocess.run(
+                    ["stat", "-f", "-c", "%T", str(disk_runtime)],
+                    capture_output=True, text=True, check=False,
+                ).stdout.strip()
+                if disk_fs not in ("tmpfs", "ramfs"):
+                    with self.subTest(label="non_tmpfs_runtime"):
+                        res = run_load({"XDG_RUNTIME_DIR": str(disk_runtime)})
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn("XDG_RUNTIME_DIR must reside on tmpfs or ramfs", res.stderr)
+                        self.assertEqual(bao_log.read_text(), "")
+
+            session.chmod(0o644)
+            bad_mode = run_load()
+            self.assertNotEqual(bad_mode.returncode, 0)
+            self.assertIn("scripts/secrets/openbao-human-login --operator", bad_mode.stderr)
+            self.assertEqual(bao_log.read_text(), "")
+
     def test_saved_synthetic_login_requires_membership_and_selects_org(self):
         for orgs, expected in (([], 1), ([{"id": "foreign"}], 1),
                                ([{"id": "org_contract_1", "role": "owner"}], 1),

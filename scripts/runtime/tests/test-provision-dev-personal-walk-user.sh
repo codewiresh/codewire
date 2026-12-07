@@ -10,6 +10,7 @@ chmod 0700 "$TEST_TMP"
 
 readonly EMAIL="success+codewire-dev-personal-walk@simulator.amazonses.com"
 readonly OLD_PASSWORD="old-synthetic-personal-walk-password-0000000"
+readonly BAO_TOKEN_FIXTURE="synthetic-dev-reader-token-3099"
 readonly ACCESS_HASH="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 # shellcheck disable=SC2016 # A literal PHC string, not an expansion.
 readonly HASH='$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g'
@@ -85,6 +86,8 @@ set -euo pipefail
 printf '%s\n' "$*" >>"$MOCK_STATE/argv"
 case "$1 $2" in
   'kv get')
+    [[ "${BAO_TOKEN:-}" == 'synthetic-dev-reader-token-3099' ]] || exit 94
+    [[ "$HOME" == */bao-home && -d "$HOME" ]] || exit 95
     printf 'bao-get\n' >>"$MOCK_STATE/events"
     if [[ -f "$MOCK_STATE/published.json" ]]; then
       jq -n --slurpfile data "$MOCK_STATE/published.json" '{data: {metadata: {version: 4}, data: $data[0]}}'
@@ -102,6 +105,7 @@ case "$1 $2" in
       *) printf 'No value found at %s\n' "$4" >&2; exit 2 ;;
     esac ;;
   'kv put')
+    [[ -z "${BAO_TOKEN:-}" && "$HOME" != */bao-home ]] || exit 96
     printf 'bao-put %s\n' "$3" >>"$MOCK_STATE/events"
     [[ "$MOCK_MODE" != cas_failure ]] || exit 2
     cp "${5#@}" "$MOCK_STATE/published.json" ;;
@@ -109,20 +113,37 @@ case "$1 $2" in
 esac
 FAKE
 
+  cat >"$bin/../access" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == 'bao codewire-dev-test-identities-reader' ]] || exit 95
+printf 'token\n' >>"$MOCK_STATE/tokens"
+printf '%s' 'synthetic-dev-reader-token-3099' >&3
+FAKE
+  chmod 0755 "$bin/../access"
+
   cat >"$bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$MOCK_STATE/argv"
-url="${*: -1}" jar="" body="" origin=""
+url="" jar="" body="" origin="" header_file=""
 while (($# > 0)); do
   case "$1" in
+    --url) url="$2"; shift 2 ;;
+    --header) header_file="${2#@}"; shift 2 ;;
     -c) jar="$2"; shift 2 ;;
     --data) body="$2"; shift 2 ;;
     -H) [[ "$2" != Origin:* ]] || origin="${2#Origin: }"; shift 2 ;;
-    *) shift ;;
+    -o|--output|-w|--write-out|-b|-X|--request|--max-time|--connect-timeout|--retry|--max-redirs|--proto|--noproxy) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
 case "$url" in
+  https://openbao.example.invalid/v1/auth/token/revoke-self)
+    [[ "$(<"$header_file")" == 'X-Vault-Token: synthetic-dev-reader-token-3099' ]] || exit 97
+    printf 'revoke\n' >>"$MOCK_STATE/revokes"
+    if [[ "$MOCK_MODE" == revoke_refused ]]; then printf '403'; else printf '204'; fi ;;
   */api/auth/sign-in)
     if jq -e --arg old "$OLD_PASSWORD" '.password == $old' "${body#@}" >/dev/null; then
       printf 'curl sign-in-old\n' >>"$MOCK_STATE/events"
@@ -170,6 +191,8 @@ run_case() {
   [[ -n "${CASE_RUNTIME:-}" ]] || mkdir -m 0700 "$runtime"
   : >"$CASE/state/events"
   : >"$CASE/state/argv"
+  : >"$CASE/state/tokens"
+  : >"$CASE/state/revokes"
   make_fake_tools "$CASE/bin"
   local status=0
   local -a server=()
@@ -177,6 +200,7 @@ run_case() {
   env -i PATH="$CASE/bin:$PATH" HOME="$CASE" TMPDIR="$CASE/tmp" XDG_RUNTIME_DIR="$runtime" \
     MOCK_STATE="$CASE/state" \
     MOCK_MODE="$mode" INFRA_KUBECONFIG_DIR="${KUBE_DIR-$CASE/kube}" KUBECONFIG="$CASE/kube/scoped.yaml" \
+    CODEWIRE_ACCESS_CLIENT="$CASE/access" \
     EMAIL="$EMAIL" OLD_PASSWORD="$OLD_PASSWORD" ACCESS_HASH="$ACCESS_HASH" "${server[@]}" \
     bash "$PROVISIONER" "$@" >"$CASE/out" 2>&1 || status=$?
   if [[ "$expect" == pass ]]; then
@@ -193,6 +217,9 @@ run_case() {
     ! grep -qF -- "$password" "$CASE/state/psql.sql" 2>/dev/null || fail "$name: a password reached the database"
     ! grep -qF -- "$password" "$CASE/state/psql.args" 2>/dev/null || fail "$name: a password reached kubectl's argv"
   done
+  ! grep -qF -- "$BAO_TOKEN_FIXTURE" "$CASE/out" || fail "$name: the OpenBao reader token reached output"
+  [[ "$(wc -l <"$CASE/state/revokes")" == "$(wc -l <"$CASE/state/tokens")" ]] ||
+    fail "$name: an OpenBao reader token was left unrevoked"
   [[ -z "$(find "$CASE/tmp" -mindepth 1 -print -quit)" ]] || fail "$name: wrote to the disk TMPDIR"
   [[ -z "$(find "$runtime" -mindepth 1 -print -quit)" ]] || fail "$name: left temporary files"
 }
@@ -345,7 +372,7 @@ expect_output 'does not exist; pass --create-document'
 
 run_case permission permission fail
 expect_events 'bao-get'
-expect_output 'OIDC session is stale'
+expect_output 'the access client token lacks the exact Dev path'
 
 run_case malformed malformed fail
 expect_events 'bao-get'

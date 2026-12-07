@@ -8,11 +8,15 @@ case "$-" in
     ;;
 esac
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly kube_context="${KUBE_CONTEXT:-kind-codewire}"
 readonly kube_namespace="${KUBE_NAMESPACE:-default}"
 readonly secret_name="codewire-local-anthropic"
 readonly openbao_addr="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 readonly openbao_path="apps/codewire/dev/runtime"
+
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
 
 declare -a openbao_env_unsets=()
 for name in "${!BAO_@}"; do
@@ -36,8 +40,7 @@ credential_env() {
 
   command -v bao >/dev/null 2>&1 || return 1
   [[ "${BAO_ADDR:-$openbao_addr}" == "$openbao_addr" ]] || return 1
-  BAO_ADDR="$openbao_addr" bao kv get \
-    -field=ANTHROPIC_API_KEY "$openbao_path" 2>/dev/null |
+  openbao_operator_kv_get_field "$openbao_addr" "$openbao_path" ANTHROPIC_API_KEY |
     {
       local value
       IFS= read -r value
@@ -47,14 +50,27 @@ credential_env() {
     }
 }
 
-if ! credential_env |
-  kubectl_without_openbao --context "$kube_context" --namespace "$kube_namespace" \
-    create secret generic "$secret_name" \
-    --from-env-file=/dev/stdin \
-    --dry-run=client \
-    -o json |
-  kubectl_without_openbao --context "$kube_context" --namespace "$kube_namespace" \
-    apply -f - >/dev/null; then
+sync_from_stdin() {
+  local line
+  IFS= read -r line || return 1
+  [[ "$line" == ANTHROPIC_API_KEY=?* ]] || return 1
+  printf '%s\n' "$line" |
+    kubectl_without_openbao --context "$kube_context" --namespace "$kube_namespace" \
+      create secret generic "$secret_name" \
+      --from-env-file=/dev/stdin \
+      --dry-run=client \
+      -o json |
+    kubectl_without_openbao --context "$kube_context" --namespace "$kube_namespace" \
+      apply -f - >/dev/null
+}
+
+if [[ -z "${ANTHROPIC_API_KEY:-}" && ( -n "${BAO_TOKEN:-}" || -n "${VAULT_TOKEN:-}" ) ]]; then
+  printf '%s\n' \
+    '[local-secrets] ERROR: ambient BAO_TOKEN or VAULT_TOKEN is refused; unset it and use scripts/secrets/openbao-human-login --operator' >&2
+  exit 1
+fi
+
+if ! credential_env | sync_from_stdin; then
   printf '%s\n' \
     '[local-secrets] ANTHROPIC_API_KEY is unavailable; existing local credential state was left unchanged.' >&2
   exit 0

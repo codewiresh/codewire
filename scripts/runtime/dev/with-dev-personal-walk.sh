@@ -387,7 +387,7 @@ if [[ "$DOCUMENT_STDIN" == true ]]; then
   head -c 4096 >"$DOCUMENT"
 else
   # The document, read once; the token is revoked before anything else runs.
-  openbao_access_acquire "$PRIVATE/bao" || die 'no OpenBao token from the access client'
+  openbao_access_acquire "$PRIVATE/bao" codewire-dev-test-identities-reader || die 'no OpenBao token from the access client'
   if ! openbao_access_kv_get "$PRIVATE/bao" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$DOCUMENT" \
       "$PRIVATE/bao.err"; then
     if grep -Eqi 'permission denied|status code: 403|code 403' "$PRIVATE/bao.err"; then

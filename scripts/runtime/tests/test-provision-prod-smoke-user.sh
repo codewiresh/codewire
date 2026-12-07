@@ -7,13 +7,20 @@ PROVISIONER="$ROOT/scripts/runtime/prod/provision-prod-smoke-user.sh"
 mkdir -p "$ROOT/.tmp"
 TEST_TMP="$(mktemp -d "$ROOT/.tmp/codewire-prod-smoke-provision-tests.XXXXXX")"
 chmod 0700 "$TEST_TMP"
+if [[ "$(uname -s)" == Linux ]]; then
+  TEST_RT="$(mktemp -d /dev/shm/codewire-prod-smoke-provision-rt.XXXXXX)"
+else
+  TEST_RT="$(mktemp -d "$TEST_TMP/rt.XXXXXX")"
+fi
+chmod 0700 "$TEST_RT"
 
 readonly OLD_KEY="cw_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 readonly CANDIDATE_KEY="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 readonly CONCURRENT_KEY="cw_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+readonly OPERATOR_TOKEN_FIXTURE="synthetic-operator-token-3099-0123456789"
 readonly EMAIL="codewire-prod-smoke@codewire.sh"
 
-cleanup() { rm -rf -- "$TEST_TMP"; }
+cleanup() { rm -rf -- "$TEST_TMP" "${TEST_RT:-}"; }
 trap cleanup EXIT
 fail() { printf 'prod smoke provisioning tests: %s\n' "$*" >&2; exit 1; }
 # kube-access names the environment of the cluster it rendered credentials
@@ -23,7 +30,7 @@ unset INFRA_KUBE_ENVIRONMENT
 assert_redacted() {
   local file="$1" marker
   [[ -f "$file" ]] || return 0
-  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY"; do
+  for marker in "$OLD_KEY" "$CANDIDATE_KEY" "$CONCURRENT_KEY" "$OPERATOR_TOKEN_FIXTURE"; do
     if grep -F "$marker" "$file" >/dev/null; then
       fail 'API-key fixture reached output'
     fi
@@ -90,6 +97,8 @@ set -euo pipefail
 case "$1 $2" in
   'kv get')
     [[ "$3" == '-format=json' && "$4" == 'apps/codewire/prod/ci-smoke' ]]
+    [[ "${BAO_TOKEN:-}" == 'synthetic-operator-token-3099-0123456789' ]] || exit 97
+    [[ "$HOME" == */bao-home && -d "$HOME" ]] || exit 98
     printf 'bao-get\n' >>"$MOCK_STATE/events"
     if [[ "$MOCK_MODE" == read_failure ]]; then
       printf 'connection refused\n' >&2
@@ -119,6 +128,7 @@ case "$1 $2" in
     cat "$MOCK_STATE/openbao.json"
     ;;
   'kv put')
+    [[ -z "${BAO_TOKEN:-}" && "$HOME" != */bao-home ]] || exit 99
     printf 'bao-put\n' >>"$MOCK_STATE/events"
     count=0
     [[ ! -f "$MOCK_STATE/put-count" ]] || count="$(<"$MOCK_STATE/put-count")"
@@ -142,6 +152,7 @@ case "$1 $2" in
     printf 'written\n'
     ;;
   'kv metadata')
+    [[ -z "${BAO_TOKEN:-}" && "$HOME" != */bao-home ]] || exit 99
     [[ "$3" == delete && "$4" == 'apps/codewire/prod/ci-smoke' ]]
     printf 'bao-delete\n' >>"$MOCK_STATE/events"
     rm -f "$MOCK_STATE/openbao.json"
@@ -165,18 +176,30 @@ printf '%s\n' '[{"slug":"codewire-prod-smoke","role":"owner"}]'
 FAKE_CW
 
   chmod 0755 "$bin/kubectl" "$bin/bao" "$bin/cw"
-  for name in awk bash cat chmod dirname find grep jq mkdir mktemp mv \
-    rg rmdir rm sed sha256sum shred stat; do
+  for name in awk bash cat chmod cmp dirname find grep id jq mkdir mktemp mv \
+    rg rmdir rm sed sha256sum shred stat uname wc; do
     ln -s "$(command -v "$name")" "$bin/$name"
   done
 }
 
 run_case() {
   local mode="$1" expected="$2" expected_events="$3" expected_error="${4:-}"
-  local dir="$TEST_TMP/$mode" rc confirm=example-prod
+  local dir="$TEST_TMP/$mode" rt="$TEST_RT/$mode" rc confirm=example-prod
   [[ "$mode" != unconfirmed ]] || confirm=example-dev
-  mkdir -p "$dir/bin" "$dir/state/kube" "$dir/tmp"
-  chmod 0700 "$dir/state" "$dir/state/kube" "$dir/tmp"
+  mkdir -p "$dir/bin" "$dir/state/kube" "$dir/tmp" "$rt/openbao-operator"
+  chmod 0700 "$dir/state" "$dir/state/kube" "$dir/tmp" "$rt" "$rt/openbao-operator"
+  local session="$rt/openbao-operator/session"
+  printf '%s\n' "$OPERATOR_TOKEN_FIXTURE" >"$session"
+  chmod 0600 "$session"
+  local -a extra_env=()
+  case "$mode" in
+    no_operator_session) rm -f "$session" ;;
+    ambient_bao_token) extra_env=(BAO_TOKEN='stale-owner-token') ;;
+    ambient_vault_token) extra_env=(VAULT_TOKEN='stale-vault-token') ;;
+    bao_namespace) extra_env=(BAO_NAMESPACE='other') ;;
+    ssl_cert_file) extra_env=(SSL_CERT_FILE="$dir/ca.pem") ;;
+    https_proxy) extra_env=(HTTPS_PROXY='http://127.0.0.1:8888') ;;
+  esac
   : >"$dir/state/kube/scoped.yaml"
   : >"$dir/state/events"
   : >"$dir/state/psql.sql"
@@ -193,11 +216,16 @@ run_case() {
   make_fake_tools "$dir/bin"
 
   set +e
-  PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" TMPDIR="$dir/tmp" \
+  env -u BAO_TOKEN -u VAULT_TOKEN -u BAO_NAMESPACE -u VAULT_ADDR \
+    -u SSL_CERT_FILE -u SSL_CERT_DIR -u CURL_CA_BUNDLE \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" TMPDIR="$dir/tmp" \
+    XDG_RUNTIME_DIR="$rt" \
     INFRA_KUBECONFIG_DIR="$dir/state/kube" \
     KUBECONFIG="$dir/state/kube/scoped.yaml" \
     KUBE_CONTEXT=example-prod INFRA_KUBE_ENVIRONMENT=production INFRA_TRANSIENT_KUBE_AUTH=1 \
     BAO_ADDR='https://openbao.example.invalid' CW_BIN="$dir/bin/cw" \
+    "${extra_env[@]}" \
     "$PROVISIONER" --confirm-production "$confirm" >"$dir/out" 2>"$dir/err"
   rc=$?
   set -e
@@ -253,7 +281,13 @@ run_case finalize_verify_failure failure \
   "$pre"$'\ndb-stage\nbao-put\nbao-get\nprobe\nbao-get\ndb-finalize\ndb-verify' \
   'post-commit database verification did not observe the exact one-key/one-owner state'
 run_case read_failure failure $'primary-lookup\nbao-get' 'unable to read the canonical Prod smoke document'
-run_case permission failure $'primary-lookup\nbao-get' 'OpenBao OIDC session is stale or lacks the exact Prod smoke path'
+run_case permission failure $'primary-lookup\nbao-get' 'scripts/secrets/openbao-human-login --operator'
+run_case no_operator_session failure '' 'scripts/secrets/openbao-human-login --operator'
+run_case ambient_bao_token failure '' 'ambient BAO_TOKEN or VAULT_TOKEN is refused'
+run_case ambient_vault_token failure '' 'ambient BAO_TOKEN or VAULT_TOKEN is refused'
+run_case bao_namespace failure '' 'authority override forbidden'
+run_case ssl_cert_file failure '' 'trust override forbidden'
+run_case https_proxy failure '' 'proxy override forbidden'
 run_case malformed failure $'primary-lookup\nbao-get' 'unexpected shape'
 
 jq -e --arg key "$OLD_KEY" '.data.data.apiKey == $key' \

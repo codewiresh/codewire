@@ -2,13 +2,15 @@
 # Rotate the Dev commodity-smoke identity without ever creating a zero-key or
 # secret-store/database split. With --rate-card regular, --openbao-path and
 # --create-document it provisions the synthetic billing-rehearsal identity the
-# same way (#3381; orchestrator, 2026-11-11). Run only through Infra's scoped
-# kube-access wrapper and a current human OpenBao OIDC session.
+# same way (#3381; orchestrator, 2026-11-11). Reads use the narrow
+# codewire-dev-test-identities-reader workstation role; writes run under the
+# everyday human OpenBao OIDC session through Infra's scoped kube-access wrapper.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 readonly OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
+readonly OPENBAO_READER_ROLE="codewire-dev-test-identities-reader"
 readonly CODEWIRE_SERVER_URL="https://codewire-dev.sh"
 # Identities this script must never confuse: the smoke identity is the only
 # unlimited one, the billing-rehearsal identity is always on the regular rate
@@ -93,7 +95,8 @@ Options:
 
 Safety:
   - run through Infra scripts/kube-access --mode agent for the Dev cluster
-  - establish the normal OpenBao human OIDC session before invoking it
+  - have the workstation access client ready for Dev reader reads and establish
+    the normal OpenBao human OIDC session for CAS writes before invoking it
   - never run with shell tracing or pipe output through tee
   - a failed publication or probe keeps the previously active key usable
   - the billing-rehearsal identity is synthetic and Dev-only. It must never be
@@ -120,6 +123,9 @@ secure_remove() {
 cleanup() {
   local status=0
   if [[ -n "$TMPDIR_SMOKE" && -d "$TMPDIR_SMOKE" ]]; then
+    if [[ -d "$TMPDIR_SMOKE/bao-read" ]] && declare -F openbao_access_cleanup >/dev/null 2>&1; then
+      openbao_access_cleanup "$TMPDIR_SMOKE/bao-read" "$OPENBAO_ADDR" || status=1
+    fi
     while IFS= read -r -d '' file; do secure_remove "$file" || status=1; done \
       < <(find "$TMPDIR_SMOKE" -type f -print0)
     while IFS= read -r -d '' dir; do rmdir "$dir" 2>/dev/null || status=1; done \
@@ -196,7 +202,7 @@ else
     "$SMOKE_ORG_SLUG" != "$REHEARSAL_ORG_SLUG" ]] ||
     die 'the billing-rehearsal identity is never unlimited; use --rate-card regular'
 fi
-for command in awk bao find jq kubectl mktemp rg rm rmdir sha256sum stat wc; do
+for command in awk bao cmp find grep id jq kubectl mktemp rg rm rmdir sed sha256sum stat wc; do
   require_cmd "$command"
 done
 [[ -x "$CW_BIN" ]] || die "Codewire CLI is unavailable: $CW_BIN"
@@ -206,6 +212,9 @@ done
   die 'KUBECONFIG is outside the scoped Infra kube-access directory'
 [[ "${BAO_ADDR:-$OPENBAO_ADDR}" == "$OPENBAO_ADDR" ]] ||
   die 'BAO_ADDR must be the canonical OpenBao Tailnet endpoint'
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+openbao_access_admit || die 'the workstation access client is not available'
 export BAO_ADDR="$OPENBAO_ADDR"
 
 umask 077
@@ -219,10 +228,11 @@ CURRENT_DOCUMENT="$TMPDIR_SMOKE/current-openbao.json"
 BAO_STDOUT="$TMPDIR_SMOKE/bao.stdout"
 BAO_STDERR="$TMPDIR_SMOKE/bao.stderr"
 PROBE_CONFIG="$TMPDIR_SMOKE/cw-config"
+BAO_READ_DIR="$TMPDIR_SMOKE/bao-read"
 PROBE_STDOUT="$TMPDIR_SMOKE/probe.json"
 PROBE_STDERR="$TMPDIR_SMOKE/probe.stderr"
 DB_RESULT="$TMPDIR_SMOKE/db-result"
-mkdir -m 0700 "$PROBE_CONFIG"
+mkdir -m 0700 "$PROBE_CONFIG" "$BAO_READ_DIR"
 for file in "$KEY_FILE" "$CANDIDATE_PAYLOAD" "$OLD_DOCUMENT" "$OLD_PAYLOAD" \
   "$CURRENT_DOCUMENT" "$BAO_STDOUT" "$BAO_STDERR" "$PROBE_STDOUT" \
   "$PROBE_STDERR" "$DB_RESULT"; do
@@ -253,11 +263,16 @@ run_psql() {
 # holds no value at the path, which only --create-document accepts; permission
 # denied and every other failure stop the run.
 fetch_openbao_document() {
-  local output="$1"
+  local output="$1" kv_rc=0
   : >"$BAO_STDERR"
-  if ! bao kv get -format=json "$OPENBAO_PATH" >"$output" 2>"$BAO_STDERR"; then
+  openbao_access_acquire "$BAO_READ_DIR" "$OPENBAO_READER_ROLE" ||
+    die 'no OpenBao reader token from the access client'
+  openbao_access_kv_get "$BAO_READ_DIR" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$output" "$BAO_STDERR" || kv_rc=$?
+  openbao_access_revoke "$BAO_READ_DIR" "$OPENBAO_ADDR" ||
+    die 'the OpenBao reader token was not confirmed revoked'
+  if [[ "$kv_rc" != 0 ]]; then
     if rg -qi 'permission denied|status code: 403|code 403' "$BAO_STDERR"; then
-      die "OpenBao OIDC session is stale or lacks the exact Dev path $OPENBAO_PATH"
+      die "the access client token lacks the exact Dev path $OPENBAO_PATH"
     fi
     if rg -q '^No value found at ' "$BAO_STDERR"; then
       return 3

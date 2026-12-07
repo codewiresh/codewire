@@ -79,10 +79,14 @@ fi
 
 command -v bao >/dev/null 2>&1 || die "bao is required"
 [[ "${BAO_ADDR:-$openbao_addr}" == "$openbao_addr" ]] || die "BAO_ADDR must be $openbao_addr"
+# shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+openbao_operator_admit "$openbao_addr" ||
+  die "OpenBao operator session required; run scripts/secrets/openbao-human-login --operator; nothing was written"
 
 # One field per read; each must be one test-mode line, or nothing is written.
 field() {
-  BAO_ADDR="$openbao_addr" bao kv get "-field=$1" "$openbao_path" 2>/dev/null
+  openbao_operator_kv_get_field "$openbao_addr" "$openbao_path" "$1"
 }
 keys_env() {
   local secret publishable
@@ -99,7 +103,7 @@ keys="$(keys_env)" || status=$?
 case "$status" in
   0) ;;
   2) die "Dev's Stripe keys are not both test-mode keys; nothing was written" ;;
-  *) die "Dev's Stripe keys could not be read from OpenBao; nothing was written" ;;
+  *) die "Dev's Stripe keys could not be read from OpenBao; run scripts/secrets/openbao-human-login --operator; nothing was written" ;;
 esac
 set +e
 printf '%s\n' "$keys" |

@@ -6,19 +6,34 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SCRIPT="$ROOT/scripts/dev/kind/kind-stripe-test-keys.sh"
 mkdir -p "$ROOT/.tmp"
 work="$(mktemp -d "$ROOT/.tmp/codewire-kind-stripe-test-keys.XXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
-mkdir -p "$work/bin"
+if [[ "$(uname -s)" == Linux ]]; then
+  runtime_dir="$(mktemp -d /dev/shm/codewire-kind-stripe-rt.XXXXXX)"
+else
+  runtime_dir="$work/runtime"
+fi
+trap 'rm -rf -- "$work" "${runtime_dir:-}"' EXIT
+mkdir -p "$work/bin" "$runtime_dir/openbao-operator"
+chmod 0700 "$runtime_dir" "$runtime_dir/openbao-operator"
 
 # Synthetic values, built in pieces so no key-shaped literal sits here.
 readonly test_secret="sk_""test_SYNTHETICKINDSECRET0123456789"
 readonly test_publishable="pk_""test_SYNTHETICKINDPUBLISHABLE01234"
 readonly live_secret="sk_""live_SYNTHETICKINDSECRET0123456789"
+readonly operator_token="synthetic-operator-token-3099-0123456789"
+printf '%s\n' "$operator_token" >"$runtime_dir/openbao-operator/session"
+chmod 0600 "$runtime_dir/openbao-operator/session"
 
 cat >"$work/bin/bao" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 [[ "${BAO_ADDR:-}" == 'https://openbao.example.invalid' ]]
-printf '%s\n' "$*" >>"$BAO_LOG"
+[[ "${BAO_TOKEN:-}" == 'synthetic-operator-token-3099-0123456789' ]]
+[[ "$HOME" == */bao-home && -d "$HOME" ]]
+printf '%s\n' "$*" >>"$FAKE_BAO_LOG"
+if [[ "${MOCK_BAO_MODE:-}" == permission ]]; then
+  printf 'permission denied (status code: 403)\n' >&2
+  exit 2
+fi
 case "$*" in
   'kv get -field=STRIPE_SECRET_KEY apps/codewire/dev/runtime') printf '%s' "$FAKE_SECRET" ;;
   'kv get -field=STRIPE_PUBLISHABLE_KEY apps/codewire/dev/runtime') printf '%s' "$FAKE_PUBLISHABLE" ;;
@@ -48,14 +63,18 @@ chmod +x "$work/bin/bao" "$work/bin/kubectl"
 
 run() {
   : >"$work/kubectl.log"; : >"$work/bao.log"
-  env -u ANTHROPIC_API_KEY PATH="$work/bin:$PATH" \
-    BAO_ADDR='https://openbao.example.invalid' BAO_TOKEN='must-not-reach-kubectl' \
-    BAO_LOG="$work/bao.log" KUBECTL_LOG="$work/kubectl.log" "$@" \
+  env -u ANTHROPIC_API_KEY -u BAO_TOKEN -u VAULT_TOKEN -u BAO_NAMESPACE -u VAULT_ADDR \
+    -u SSL_CERT_FILE -u SSL_CERT_DIR -u CURL_CA_BUNDLE \
+    -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    PATH="$work/bin:$PATH" \
+    XDG_RUNTIME_DIR="$runtime_dir" \
+    BAO_ADDR='https://openbao.example.invalid' \
+    FAKE_BAO_LOG="$work/bao.log" KUBECTL_LOG="$work/kubectl.log" "$@" \
     >"$work/stdout" 2>"$work/stderr" </dev/null
 }
 no_value() {
-  if grep -rF -e SYNTHETICKIND "$work/stdout" "$work/stderr" "$work/kubectl.log"; then
-    printf 'a key value reached observable output\n' >&2; exit 1
+  if grep -rF -e SYNTHETICKIND -e "$operator_token" "$work/stdout" "$work/stderr" "$work/kubectl.log"; then
+    printf 'a key or token value reached observable output\n' >&2; exit 1
   fi
 }
 
@@ -111,11 +130,34 @@ fi
 grep -Fq "nothing was written" "$work/stderr"
 
 # remove: the entries and the Secret go, and billing rolls back to the dummy.
-run "$SCRIPT" remove
+# Also verifies inherited BAO_TOKEN never reaches kubectl.
+run env BAO_TOKEN='must-not-reach-kubectl' "$SCRIPT" remove
 [[ "$(cat "$work/kubectl.log")" == *'set env deployment/codewire-billing STRIPE_SECRET_KEY- STRIPE_PUBLISHABLE_KEY- CODEWIRE_STRIPE_REQUIRE_TEST_KEY-'* ]]
 grep -Fq 'delete secret codewire-kind-stripe --ignore-not-found' "$work/kubectl.log"
 grep -Fq 'rollout status deployment/codewire-billing' "$work/kubectl.log"
 [[ ! -s "$work/bao.log" ]] || { printf 'remove read OpenBao\n' >&2; exit 1; }
+
+# apply refuses ambient BAO_TOKEN / VAULT_TOKEN, missing operator session, and 403.
+for var in BAO_TOKEN VAULT_TOKEN; do
+  if run env "$var=ambient-refused-token" FAKE_SECRET="$test_secret" FAKE_PUBLISHABLE="$test_publishable" "$SCRIPT" apply; then
+    printf 'apply accepted ambient %s\n' "$var" >&2; exit 1
+  fi
+  grep -Fq 'scripts/secrets/openbao-human-login --operator' "$work/stderr"
+  [[ ! -s "$work/bao.log" ]] || { printf 'apply called bao with ambient %s\n' "$var" >&2; exit 1; }
+done
+if run env XDG_RUNTIME_DIR="$work/nonexistent" FAKE_SECRET="$test_secret" FAKE_PUBLISHABLE="$test_publishable" "$SCRIPT" apply; then
+  printf 'apply succeeded without operator session\n' >&2; exit 1
+fi
+grep -Fq 'scripts/secrets/openbao-human-login --operator' "$work/stderr"
+[[ ! -s "$work/bao.log" ]] || { printf 'apply called bao without operator session\n' >&2; exit 1; }
+if run env MOCK_BAO_MODE=permission FAKE_SECRET="$test_secret" FAKE_PUBLISHABLE="$test_publishable" "$SCRIPT" apply; then
+  printf 'apply succeeded after 403\n' >&2; exit 1
+fi
+grep -Fq 'scripts/secrets/openbao-human-login --operator' "$work/stderr"
+if grep -Fq 'apply --server-side' "$work/kubectl.log"; then
+  printf 'apply wrote secret after 403\n' >&2; exit 1
+fi
+no_value
 
 # The Makefile's exported KUBE_CONTEXT doesn't move it off the retained
 # cluster; KIND_CLUSTER_NAME does, and every loopback form is accepted.

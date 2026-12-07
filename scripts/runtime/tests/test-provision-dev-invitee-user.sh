@@ -9,6 +9,7 @@ TEST_TMP="$(mktemp -d "$ROOT/.tmp/codewire-dev-invitee-provision-tests.XXXXXX")"
 chmod 0700 "$TEST_TMP"
 
 readonly EMAIL="success+codewire-dev-invitee@simulator.amazonses.com"
+readonly BAO_TOKEN_FIXTURE="synthetic-dev-reader-token-3099"
 # shellcheck disable=SC2016 # A literal PHC string, not an expansion.
 readonly HASH='$argon2id$v=19$m=65536,t=3,p=2$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g'
 
@@ -47,6 +48,8 @@ set -euo pipefail
 [[ "$BAO_ADDR" == https://openbao.example.invalid ]] || exit 92
 case "$1 $2" in
   'kv get')
+    [[ "${BAO_TOKEN:-}" == 'synthetic-dev-reader-token-3099' ]] || exit 94
+    [[ "$HOME" == */bao-home && -d "$HOME" ]] || exit 95
     printf 'bao-get\n' >>"$MOCK_STATE/events"
     if [[ -f "$MOCK_STATE/published.json" ]]; then
       jq -n --slurpfile data "$MOCK_STATE/published.json" '{data: {metadata: {version: 4}, data: $data[0]}}'
@@ -60,6 +63,7 @@ case "$1 $2" in
       *) printf 'No value found at %s\n' "$4" >&2; exit 2 ;;
     esac ;;
   'kv put')
+    [[ -z "${BAO_TOKEN:-}" && "$HOME" != */bao-home ]] || exit 96
     printf 'bao-put %s\n' "$3" >>"$MOCK_STATE/events"
     [[ "$MOCK_MODE" != cas_failure ]] || exit 2
     cp "${5#@}" "$MOCK_STATE/published.json" ;;
@@ -67,13 +71,36 @@ case "$1 $2" in
 esac
 FAKE
 
+  cat >"$bin/../access" <<'FAKE'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "$*" == 'bao codewire-dev-test-identities-reader' ]] || exit 95
+printf 'token\n' >>"$MOCK_STATE/tokens"
+printf '%s' 'synthetic-dev-reader-token-3099' >&3
+FAKE
+  chmod 0755 "$bin/../access"
+
   cat >"$bin/curl" <<'FAKE'
 #!/usr/bin/env bash
 set -euo pipefail
-url="${*: -1}" jar="" body=""
+url="" jar="" body="" header_file=""
 while (($# > 0)); do
-  case "$1" in -c) jar="$2"; shift 2 ;; --data) body="$2"; shift 2 ;; *) shift ;; esac
+  case "$1" in
+    --url) url="$2"; shift 2 ;;
+    --header) header_file="${2#@}"; shift 2 ;;
+    -c) jar="$2"; shift 2 ;;
+    --data) body="$2"; shift 2 ;;
+    -o|--output|-w|--write-out|-b|-H|-X|--request|--max-time|--connect-timeout|--retry|--max-redirs|--proto|--noproxy) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
 done
+if [[ "$url" == 'https://openbao.example.invalid/v1/auth/token/revoke-self' ]]; then
+  [[ "$(<"$header_file")" == 'X-Vault-Token: synthetic-dev-reader-token-3099' ]] || exit 97
+  printf 'revoke\n' >>"$MOCK_STATE/revokes"
+  printf '204'
+  exit 0
+fi
 printf 'curl %s\n' "${url##*/api/auth/}" >>"$MOCK_STATE/events"
 case "$url" in
   */api/auth/sign-in)
@@ -107,10 +134,13 @@ run_case() {
   local runtime="${CASE_RUNTIME:-$SHM_TMP/$name}"
   [[ -n "${CASE_RUNTIME:-}" ]] || mkdir -m 0700 "$runtime"
   : >"$CASE/state/events"
+  : >"$CASE/state/tokens"
+  : >"$CASE/state/revokes"
   make_fake_tools "$CASE/bin"
   local status=0
   env -i PATH="$CASE/bin:$PATH" HOME="$CASE" TMPDIR="$CASE/tmp" XDG_RUNTIME_DIR="$runtime" MOCK_STATE="$CASE/state" \
     MOCK_MODE="$mode" INFRA_KUBECONFIG_DIR="${KUBE_DIR-$CASE/kube}" KUBECONFIG="$CASE/kube/scoped.yaml" \
+    CODEWIRE_ACCESS_CLIENT="$CASE/access" \
     bash "$PROVISIONER" "$@" >"$CASE/out" 2>&1 || status=$?
   if [[ "$expect" == pass ]]; then
     [[ "$status" == 0 ]] || { cat "$CASE/out" >&2; fail "$name: expected success, exit $status"; }
@@ -123,6 +153,9 @@ run_case() {
     ! grep -qF -- "$password" "$CASE/out" || fail "$name: the password reached output"
     ! grep -qF -- "$password" "$CASE/state/psql.sql" 2>/dev/null || fail "$name: the password reached the database"
   fi
+  ! grep -qF -- "$BAO_TOKEN_FIXTURE" "$CASE/out" || fail "$name: the OpenBao reader token reached output"
+  [[ "$(wc -l <"$CASE/state/revokes")" == "$(wc -l <"$CASE/state/tokens")" ]] ||
+    fail "$name: an OpenBao reader token was left unrevoked"
   [[ -z "$(find "$CASE/tmp" -mindepth 1 -print -quit)" ]] || fail "$name: wrote to the disk TMPDIR"
   [[ -z "$(find "$runtime" -mindepth 1 -print -quit)" ]] || fail "$name: left temporary files"
 }
@@ -163,7 +196,7 @@ expect_output 'does not exist; pass --create-document'
 
 run_case permission permission fail
 expect_events 'bao-get'
-expect_output 'OIDC session is stale'
+expect_output 'the access client token lacks the exact Dev path'
 
 run_case malformed malformed fail
 expect_events 'bao-get'

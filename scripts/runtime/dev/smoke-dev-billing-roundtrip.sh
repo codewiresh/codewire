@@ -182,7 +182,7 @@ chmod 0600 "$DOCUMENT" "$COOKIE_JAR"
 if [[ "$DOCUMENT_STDIN" == true ]]; then
   head -c 4096 >"$DOCUMENT"
 else
-  openbao_access_acquire "$WORK/bao" || die 'no OpenBao token from the access client'
+  openbao_access_acquire "$WORK/bao" codewire-dev-test-identities-reader || die 'no OpenBao token from the access client'
   if ! openbao_access_kv_get "$WORK/bao" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$DOCUMENT" \
       "$WORK/bao.err"; then
     if grep -Eqi 'permission denied|status code: 403|code 403' "$WORK/bao.err"; then

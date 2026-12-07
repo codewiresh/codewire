@@ -111,7 +111,7 @@ for file in "$DOCUMENT" "$ERROR_FILE" "$API_KEY_FILE" "$EMAIL_FILE"; do
   chmod 0600 "$file"
 done
 
-openbao_access_acquire "$AUTH_TMPDIR" || die 'no OpenBao token from the access client'
+openbao_access_acquire "$AUTH_TMPDIR" codewire-dev-test-identities-reader || die 'no OpenBao token from the access client'
 if ! openbao_access_kv_get "$AUTH_TMPDIR" "$OPENBAO_ADDR" "$OPENBAO_PATH" "$DOCUMENT" "$ERROR_FILE"; then
   if grep -Eqi 'permission denied|status code: 403|code 403' "$ERROR_FILE"; then
     die "the access client token lacks the exact Dev path $OPENBAO_PATH"

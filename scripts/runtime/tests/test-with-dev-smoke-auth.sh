@@ -57,7 +57,7 @@ FAKE_BAO
   cat >"$bin/../access" <<'FAKE_ACCESS'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$*" == 'bao human' ]] || exit 95
+[[ "$*" == 'bao codewire-dev-test-identities-reader' ]] || exit 95
 if [[ "$MOCK_MODE" == access_closed ]]; then
   printf 'access: login-required: run scripts/access login (or login --device-code)\n' >&2
   exit 1
@@ -212,5 +212,20 @@ run_case wrong_shape failure 'unexpected shape'
 run_case extra_field failure 'unexpected shape'
 run_case invalid_key failure 'unexpected shape'
 run_case invalid_email failure 'unexpected shape'
+
+# openbao_access_acquire must refuse the broad `human` role or an empty role.
+for bad_role in '' 'human' '../human' 'Bad_Role'; do
+  mkdir -m 0700 "$TEST_TMP/bad-role-${bad_role//[^a-zA-Z0-9]/x}"
+  if (
+    # shellcheck source=scripts/runtime/dev/openbao-access-token.sh
+    source "$ROOT/scripts/runtime/dev/openbao-access-token.sh"
+    CODEWIRE_ACCESS_CLIENT=/bin/false
+    openbao_access_acquire "$TEST_TMP/bad-role-${bad_role//[^a-zA-Z0-9]/x}" "$bad_role"
+  ) 2>"$TEST_TMP/bad-role.err"; then
+    fail "openbao_access_acquire accepted disallowed role: '$bad_role'"
+  fi
+  grep -Fq 'a narrow workstation OpenBao role is required' "$TEST_TMP/bad-role.err" ||
+    fail "openbao_access_acquire emitted wrong error for '$bad_role'"
+done
 
 printf 'with-dev-smoke-auth OpenBao tests: OK\n'
