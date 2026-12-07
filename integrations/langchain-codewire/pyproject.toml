@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langchain-codewire"
+version = "0.1.0"
+description = "Codewire sandbox backend integration for LangChain Deep Agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<4.0"
+dependencies = [
+    "codewire>=0.1.0",
+    "deepagents>=0.7.0,<0.8.0",
+]
+keywords = [
+    "codewire",
+    "deepagents",
+    "langchain",
+    "langgraph",
+    "sandbox",
+]
+classifiers = [
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+test = [
+    "langchain-tests>=1.2.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.urls]
+Homepage = "https://codewire.sh"
+Documentation = "https://codewire.sh/docs"
+Repository = "https://github.com/codewiresh/codewire"
+
+[tool.hatch.build.targets.wheel]
+packages = ["langchain_codewire"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "langchain_codewire",
+    "examples",
+    "tests",
+    "LICENSE",
+    "pyproject.toml",
+    "README.md",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

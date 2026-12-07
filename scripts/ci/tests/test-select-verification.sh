@@ -740,15 +740,17 @@ unmapped_workflow="$(env -u GITHUB_OUTPUT -u GITHUB_EVENT_PATH \
   KIND_E2E_OPT_IN=false "$SELECTOR" "$TMP/unmapped-workflow.paths" 2>/dev/null)"
 assert_contract_field unmapped_workflow "$unmapped_workflow" classification unclassified
 assert_contract_field unmapped_workflow "$unmapped_workflow" required_local_mode full
-# Integration plugins (Orca, herdr, Harbor, Inspect AI) select only Policy,
-# whose CI-script tests run their stub/mocked tests; they never select every
-# family.
+# Integration plugins (Orca, herdr, Harbor, Inspect AI, langchain-codewire)
+# select only Policy, whose CI-script tests run their stub/mocked tests; they
+# never select every family.
 run_paths_case integration_plugins pull_request refs/pull/4207/head false \
   'policy' \
   integrations/orca/src/common.sh integrations/orca/recipes/local.json \
   integrations/herdr/bin/codewire.sh integrations/herdr/herdr-plugin.toml \
   integrations/harbor/codewire_harbor/environment.py \
-  integrations/inspect/inspect_codewire/sandbox.py
+  integrations/inspect/inspect_codewire/sandbox.py \
+  integrations/langchain-codewire/langchain_codewire/sandbox.py \
+  integrations/langchain-codewire/pyproject.toml
 run_paths_case integration_plugins_test pull_request refs/pull/4207/head false \
   'policy security security_js' \
   scripts/ci/tests/test-integration-plugins.sh

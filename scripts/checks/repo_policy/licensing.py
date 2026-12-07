@@ -227,6 +227,10 @@ def check_license_map(_args: argparse.Namespace) -> int:
             "MIT",
             ["LICENSE", "LICENSE-APACHE"],
         ),
+        "integrations/langchain-codewire/pyproject.toml": (
+            "MIT",
+            ["LICENSE"],
+        ),
     }
     actual_pyprojects = {
         rel for rel in git_source_files() if rel.endswith("pyproject.toml")
