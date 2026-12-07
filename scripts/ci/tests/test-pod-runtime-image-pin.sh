@@ -35,8 +35,18 @@ printf 'synthetic public key\n' >"$repo/scripts/ci/trust/codewire-runtime-signin
 cat >"$repo/scripts/ci/images/verify-runtime-image-signatures.sh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
+os_scan=0
+if [[ "${1:-}" == --require-os-scan ]]; then
+  os_scan=1
+  shift
+fi
 [[ "$1" == --pod-runtime && $# -eq 3 ]] || exit 64
-printf '%s\n' "$2" >>"${FAKE_VERIFY_CALLS:?}"
+if [[ "$os_scan" -eq 1 ]]; then
+  printf 'os-scan:%s\n' "$2" >>"${FAKE_VERIFY_CALLS:?}"
+  [[ "${FAKE_OS_SCAN_PASS:-1}" == 1 ]] || { echo 'missing dev.codewire.os-scan=pass' >&2; exit 1; }
+else
+  printf '%s\n' "$2" >>"${FAKE_VERIFY_CALLS:?}"
+fi
 [[ -n "${FAKE_SIGNED_SOURCES:-}" ]] || { echo 'no valid signature' >&2; exit 1; }
 printf 'not a commit\n'
 printf '%s\n' $FAKE_SIGNED_SOURCES
@@ -92,6 +102,13 @@ verify --commit "$pinned" --digest "$DIGEST" >"$work/pass.out" 2>"$work/pass.err
 grep -Fq "signed by main CI from $unpinned" "$work/pass.out" || fail 'the accepted source is not named'
 [[ "$(cat "$FAKE_VERIFY_CALLS")" == "registry.example.invalid/codewire/pod-runtime@$DIGEST" ]] ||
   fail "the verifier did not check exactly the delivered image: $(cat "$FAKE_VERIFY_CALLS")"
+
+verify --commit "$pinned" --digest "$DIGEST" --require-os-scan >"$work/pass-os.out" 2>"$work/pass-os.err" ||
+  fail "the --require-os-scan check was refused: $(cat "$work/pass-os.err")"
+[[ "$(cat "$FAKE_VERIFY_CALLS")" == "os-scan:registry.example.invalid/codewire/pod-runtime@$DIGEST" ]] ||
+  fail "the verifier did not receive --require-os-scan: $(cat "$FAKE_VERIFY_CALLS")"
+FAKE_OS_SCAN_PASS=0 refuse missing-os-scan 'missing dev.codewire.os-scan=pass' \
+  --commit "$pinned" --digest "$DIGEST" --require-os-scan
 
 refuse other-digest "but $pinned pins $DIGEST" --commit "$pinned" --digest "$OTHER_DIGEST"
 refuse no-pin 'pins no pod-runtime image' --commit "$unpinned" --digest "$DIGEST"

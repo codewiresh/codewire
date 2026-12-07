@@ -124,7 +124,7 @@ def contains(sha: str, source: str) -> bool:
     return run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", source, sha], 120).returncode == 0
 
 
-def verify(sha: str, digest: str, registry: str) -> str:
+def verify(sha: str, digest: str, registry: str, *, require_os_scan: bool = False) -> str:
     """The trusted pin check for a delivery of `sha`'s tree; the signed source it accepted."""
     sha = commit(sha)
     if not DIGEST.fullmatch(digest):
@@ -137,7 +137,11 @@ def verify(sha: str, digest: str, registry: str) -> str:
     if pin != digest:
         raise PinError(f"{digest} is delivered, but {sha} pins {pin}")
     reference = f"{registry}/codewire/egress@{digest}"
-    completed = run([str(VERIFIER), "--egress", reference, str(PUBLIC_KEY)], 600)
+    verifier_cmd = [str(VERIFIER)]
+    if require_os_scan:
+        verifier_cmd.append("--require-os-scan")
+    verifier_cmd.extend(["--egress", reference, str(PUBLIC_KEY)])
+    completed = run(verifier_cmd, 600)
     if completed.returncode != 0:
         raise PinError(f"{reference} is missing or has no valid main-CI-verified signature: "
                        f"{completed.stderr.strip()[-400:]}")
@@ -204,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     verifying = commands.add_parser("verify")
     verifying.add_argument("--commit", required=True)
     verifying.add_argument("--digest", required=True)
+    verifying.add_argument("--require-os-scan", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "fingerprint":
@@ -214,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             render(args.digest)
         elif args.command == "verify":
             registry = os.environ.get("CODEWIRE_IMAGE_REGISTRY", "")
-            source = verify(args.commit, args.digest, registry)
+            source = verify(args.commit, args.digest, registry, require_os_scan=args.require_os_scan)
             same_front_door(args.commit, source)
             print(f"egress image pin: {args.digest} is the pin at {args.commit}, signed by main CI from {source}, "
                   "with the same front-door hosts")

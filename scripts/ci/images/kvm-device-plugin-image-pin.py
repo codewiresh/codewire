@@ -110,7 +110,7 @@ def fingerprint(sha: str) -> str:
     return value
 
 
-def verify(sha: str, digest: str, registry: str) -> str:
+def verify(sha: str, digest: str, registry: str, *, require_os_scan: bool = False) -> str:
     """The trusted pin check for a delivery of `sha`'s tree; the signed source it accepted."""
     sha = egress.commit(sha)
     if not egress.DIGEST.fullmatch(digest):
@@ -123,7 +123,11 @@ def verify(sha: str, digest: str, registry: str) -> str:
     if pin != digest:
         raise PinError(f"{digest} is delivered, but {sha} pins {pin}")
     reference = f"{registry}/codewire/kvm-device-plugin@{digest}"
-    completed = egress.run([str(egress.VERIFIER), "--kvm-device-plugin", reference, str(egress.PUBLIC_KEY)], 600)
+    verifier_cmd = [str(egress.VERIFIER)]
+    if require_os_scan:
+        verifier_cmd.append("--require-os-scan")
+    verifier_cmd.extend(["--kvm-device-plugin", reference, str(egress.PUBLIC_KEY)])
+    completed = egress.run(verifier_cmd, 600)
     if completed.returncode != 0:
         raise PinError(f"{reference} is missing or has no valid main-CI-verified signature: "
                        f"{completed.stderr.strip()[-400:]}")
@@ -170,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     verifying = commands.add_parser("verify")
     verifying.add_argument("--commit", required=True)
     verifying.add_argument("--digest", required=True)
+    verifying.add_argument("--require-os-scan", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "fingerprint":
@@ -180,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             render(args.digest)
         elif args.command == "verify":
             registry = os.environ.get("CODEWIRE_IMAGE_REGISTRY", "")
-            source = verify(args.commit, args.digest, registry)
+            source = verify(args.commit, args.digest, registry, require_os_scan=args.require_os_scan)
             print(f"device plugin image pin: {args.digest} is the pin at {args.commit}, signed by main CI from {source}")
         else:
             check()

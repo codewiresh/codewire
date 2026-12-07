@@ -358,4 +358,77 @@ FAKE_BAD_SBOM=1 refuse bad-sbom 'SBOM is invalid' \
 FAKE_DROP_SIGNATURE=1 refuse post-sign-verify-fail 'Support signing failed for' \
   run_signer "$base_ref" "$ws_ref" "$source_sha" "$public_key"
 
+# 5. --os-scan-pass attaches dev.codewire.os-scan=pass from a verified pass receipt
+#    (accepting a receipt scanned from either Harbor or its exact-digest GHCR mirror).
+: >"$signature_state"
+: >"$signature_annotations"
+: >"$cosign_log"
+readonly os_scan_scanner='47a53e3035dbbd040f3249bd2ac858617a7c8fd7'
+readonly os_scan_db_built='2026-12-06T06:00:00Z'
+readonly os_scan_now='2026-12-06T12:00:00Z'
+
+cat >"$work/ws-pass-ghcr.json" <<JSON
+{
+  "schema_version": 1,
+  "status": "pass",
+  "family": "workspace",
+  "image": "ghcr.io/codewiresh/workspace@${ws_digest}",
+  "scanner_revision": "${os_scan_scanner}",
+  "db_built": "${os_scan_db_built}"
+}
+JSON
+
+IMAGE_SCAN_NOW="$os_scan_now" run_signer --os-scan-pass workspace "$ws_ref" \
+  "$work/ws-pass-ghcr.json" "$source_sha" "$public_key" \
+  >"$work/os-scan-harbor.out" 2>"$work/os-scan-harbor.err" ||
+  fail "Harbor --os-scan-pass failed: $(cat "$work/os-scan-harbor.err")"
+grep -Fq "Support OS-package scan pass signature accepted: family=workspace ref=$ws_ref" "$work/os-scan-harbor.out" ||
+  fail "missing Harbor OS-scan pass line: $(cat "$work/os-scan-harbor.out")"
+grep -Fxq "$ws_ref dev.codewire.os-scan=pass" "$signature_annotations" || fail 'missing os-scan=pass annotation'
+grep -Fxq "$ws_ref dev.codewire.os-scan-scanner=${os_scan_scanner}" "$signature_annotations" || fail 'missing scanner annotation'
+grep -Fxq "$ws_ref dev.codewire.os-scan-db-built=${os_scan_db_built}" "$signature_annotations" || fail 'missing db-built annotation'
+! grep -Fq 'codewire-runtime' "$cosign_log" || fail 'support os-scan signer touched runtime key'
+
+# Idempotent --os-scan-pass skips signing.
+: >"$cosign_log"
+IMAGE_SCAN_NOW="$os_scan_now" run_signer --os-scan-pass workspace "$ws_ref" \
+  "$work/ws-pass-ghcr.json" "$source_sha" "$public_key" \
+  >"$work/os-scan-idem.out" 2>"$work/os-scan-idem.err" ||
+  fail "idempotent --os-scan-pass failed: $(cat "$work/os-scan-idem.err")"
+grep -Fq 'Support OS-package scan pass signature already accepted: family=workspace' "$work/os-scan-idem.out" ||
+  fail "idempotent --os-scan-pass did not skip: $(cat "$work/os-scan-idem.out")"
+! grep -Fq 'sign ' "$cosign_log" || fail "idempotent --os-scan-pass invoked cosign sign: $(cat "$cosign_log")"
+
+# --os-scan-pass --ghcr-mirror signs the GHCR mirror digest.
+: >"$cosign_log"
+IMAGE_SCAN_NOW="$os_scan_now" run_signer --os-scan-pass --ghcr-mirror workspace "$ws_ref" \
+  "$work/ws-pass-ghcr.json" "$source_sha" "$public_key" \
+  >"$work/os-scan-ghcr.out" 2>"$work/os-scan-ghcr.err" ||
+  fail "GHCR --os-scan-pass failed: $(cat "$work/os-scan-ghcr.err")"
+grep -Fxq "ghcr.io/codewiresh/workspace@${ws_digest} dev.codewire.os-scan=pass" "$signature_annotations" ||
+  fail 'missing GHCR os-scan=pass annotation'
+
+# Negative --os-scan-pass cases fail closed.
+IMAGE_SCAN_NOW="$os_scan_now" refuse os-scan-bad-family 'Unsupported OS-package scan family' \
+  run_signer --os-scan-pass dashboard \
+  "registry.example.invalid/codewire/dashboard@${ws_digest}" "$work/ws-pass-ghcr.json" "$source_sha" "$public_key"
+
+cat >"$work/ws-pass-wrong-digest.json" <<JSON
+{
+  "schema_version": 1,
+  "status": "pass",
+  "family": "workspace",
+  "image": "ghcr.io/codewiresh/workspace@${base_digest}",
+  "scanner_revision": "${os_scan_scanner}",
+  "db_built": "${os_scan_db_built}"
+}
+JSON
+IMAGE_SCAN_NOW="$os_scan_now" refuse os-scan-wrong-digest 'pass receipt image does not match' \
+  run_signer --os-scan-pass workspace "$ws_ref" \
+  "$work/ws-pass-wrong-digest.json" "$source_sha" "$public_key"
+
+IMAGE_SCAN_NOW='2026-12-20T12:00:00Z' refuse os-scan-stale-db 'pass receipt failed verification' \
+  run_signer --os-scan-pass workspace "$ws_ref" \
+  "$work/ws-pass-ghcr.json" "$source_sha" "$public_key"
+
 printf '[test-sign-support-image-set] Support image signing contract passed\n'

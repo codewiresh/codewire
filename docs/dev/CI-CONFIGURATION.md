@@ -8,6 +8,26 @@ tree changes.
 What a deployment itself configures, such as the registries its runtime
 images come from, is in the [configuration reference](../CONFIGURATION.md).
 
+## Supply-chain and published image scanning
+
+Codewire runs two complementary supply-chain gates:
+
+- **Source and dependency approval (`.gitea/workflows/source-approval.yml`):**
+  Runs on `pull_request_target` and `main`/`mq/**` pushes from the protected
+  base using the sealed `supplychain` scanner over candidate data only (source
+  dependencies, workflow hardening, private-content mirror checks, and
+  `.supplychain/source-policy.json`). Required for merge.
+- **Published container OS-package vulnerability scanning (`#5402`):** Runs off
+  the PR and `main` CI paths, by exact pushed digest, across all 11 published
+  OS-package image families (`deploy-dev.yaml`, `support-images.yaml`), with
+  reviewed expiring exceptions in `.supplychain/image-vulnerability-exceptions.json`
+  and `dev.codewire.os-scan=pass` Cosign attestations enforced on promotion via
+  `CODEWIRE_REQUIRE_OS_SCAN`. See
+  [`IMAGE-VULNERABILITY-SCANNING.md`](IMAGE-VULNERABILITY-SCANNING.md) for the
+  complete specification (scope, excluded `FROM scratch` and CLI binary release
+  artifacts, scanner/DB freshness bounds, attestation format, and cross-repo
+  daily rescan and runner-image scanning).
+
 ## GitHub-only OpenSSF publication and code scanning
 
 `.github/workflows/scorecard.yml` runs the official OpenSSF Scorecard action on

@@ -5,26 +5,54 @@
 # (codewire-source-support-signer). The default mode signs the Harbor
 # references; --ghcr-mirror signs the public GHCR mirror copies, which never
 # gate delivery.
+# --os-scan-pass signs one published support image digest (base, workspace, or
+# confidential-probe) that passed the OS-package vulnerability scan (#5402)
+# with dev.codewire.os-scan=pass, the pinned sealed scanner revision, and the
+# Grype database build timestamp from its verified pass receipt JSON.
 set -euo pipefail
 
 sign_target=delivery
+os_scan_mode=false
+os_scan_family=''
+os_scan_ref=''
+os_scan_receipt=''
+if [[ "${1:-}" == --os-scan-pass ]]; then
+  os_scan_mode=true
+  shift
+fi
 if [[ "${1:-}" == --ghcr-mirror ]]; then
   sign_target=ghcr-mirror
   shift
 fi
-if [[ $# -ne 4 ]]; then
-  echo 'Usage: sign-support-image-set.sh [--ghcr-mirror] BASE_HARBOR_REF WORKSPACE_HARBOR_REF SOURCE_SHA PUBLIC_KEY' >&2
-  exit 2
+if [[ "$os_scan_mode" == true ]]; then
+  if [[ $# -ne 5 ]]; then
+    echo 'Usage: sign-support-image-set.sh --os-scan-pass [--ghcr-mirror] FAMILY HARBOR_REF PASS_RECEIPT SOURCE_SHA PUBLIC_KEY' >&2
+    exit 2
+  fi
+  os_scan_family="$1"
+  os_scan_ref="$2"
+  os_scan_receipt="$3"
+  BASE_HARBOR_REF=''
+  WORKSPACE_HARBOR_REF=''
+  SOURCE_SHA="$4"
+  PUBLIC_KEY_INPUT="$5"
+else
+  if [[ $# -ne 4 ]]; then
+    echo 'Usage: sign-support-image-set.sh [--ghcr-mirror] BASE_HARBOR_REF WORKSPACE_HARBOR_REF SOURCE_SHA PUBLIC_KEY' >&2
+    echo '       sign-support-image-set.sh --os-scan-pass [--ghcr-mirror] FAMILY HARBOR_REF PASS_RECEIPT SOURCE_SHA PUBLIC_KEY' >&2
+    exit 2
+  fi
+  BASE_HARBOR_REF="$1"
+  WORKSPACE_HARBOR_REF="$2"
+  SOURCE_SHA="$3"
+  PUBLIC_KEY_INPUT="$4"
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
 # shellcheck source=scripts/ci/images/pipeline-identity.sh
 source "$ROOT/scripts/ci/images/pipeline-identity.sh"
-readonly BASE_HARBOR_REF="$1"
-readonly WORKSPACE_HARBOR_REF="$2"
-readonly SOURCE_SHA="$3"
-readonly PUBLIC_KEY_INPUT="$4"
+readonly BASE_HARBOR_REF WORKSPACE_HARBOR_REF SOURCE_SHA PUBLIC_KEY_INPUT
 readonly OPENBAO_ADDR="$PIPELINE_OPENBAO_ADDR"
 readonly OPENBAO_ROLE='codewire-source-support-signer'
 readonly OPENBAO_AUDIENCE='openbao-codewire-source-support-signer'
@@ -36,6 +64,7 @@ readonly PROVENANCE_BUILDER_ID="$PIPELINE_BUILDER_ID"
 readonly COSIGN_IMAGE="$HARBOR_HOST/oci-approved/sigstore/cosign/cosign@sha256:6ca1127dc1e9ff19f3f2bfa214936813a86fbbf52919652eda49d393c888ad3c"
 readonly SIGNING_CONFIG_SOURCE="$ROOT/scripts/ci/images/cosign-private-signing-config.json"
 readonly EXPECTED_PLATFORMS='["linux/amd64","linux/arm64"]'
+readonly EXPECTED_OS_SCAN_SUPPLYCHAIN='47a53e3035dbbd040f3249bd2ac858617a7c8fd7'
 readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
 
 : "${GITHUB_REF:?GITHUB_REF is required}"
@@ -50,15 +79,28 @@ readonly -a CURL_BOUNDS=(--connect-timeout 10 --max-time 30)
   echo 'Support signing requires an exact Git object ID' >&2
   exit 1
 }
-[[ "$BASE_HARBOR_REF" =~ ^"$HARBOR_HOST"/codewire/base@sha256:[0-9a-f]{64}$ ]] || {
-  echo 'The base image to sign must be a codewire/base digest reference in Harbor' >&2
-  exit 1
-}
-[[ "$WORKSPACE_HARBOR_REF" =~ ^"$HARBOR_HOST"/codewire/workspace@sha256:[0-9a-f]{64}$ ]] || {
-  echo 'The workspace image to sign must be a codewire/workspace digest reference in Harbor' >&2
-  exit 1
-}
-for input in "$PUBLIC_KEY_INPUT" "$SIGNING_CONFIG_SOURCE"; do
+signing_inputs=("$PUBLIC_KEY_INPUT" "$SIGNING_CONFIG_SOURCE")
+if [[ "$os_scan_mode" == true ]]; then
+  [[ "$os_scan_family" =~ ^(base|workspace|confidential-probe)$ ]] || {
+    echo "Unsupported OS-package scan family for support signing: $os_scan_family" >&2
+    exit 1
+  }
+  [[ "$os_scan_ref" =~ ^"$HARBOR_HOST"/codewire/"$os_scan_family"@sha256:[0-9a-f]{64}$ ]] || {
+    echo "The $os_scan_family image to attest must be a codewire/$os_scan_family digest reference in Harbor" >&2
+    exit 1
+  }
+  signing_inputs+=("$os_scan_receipt")
+else
+  [[ "$BASE_HARBOR_REF" =~ ^"$HARBOR_HOST"/codewire/base@sha256:[0-9a-f]{64}$ ]] || {
+    echo 'The base image to sign must be a codewire/base digest reference in Harbor' >&2
+    exit 1
+  }
+  [[ "$WORKSPACE_HARBOR_REF" =~ ^"$HARBOR_HOST"/codewire/workspace@sha256:[0-9a-f]{64}$ ]] || {
+    echo 'The workspace image to sign must be a codewire/workspace digest reference in Harbor' >&2
+    exit 1
+  }
+fi
+for input in "${signing_inputs[@]}"; do
   [[ -f "$input" && -r "$input" && ! -L "$input" ]] || {
     echo "Support signing input is missing, unreadable, or a symbolic link: $input" >&2
     exit 1
@@ -100,6 +142,41 @@ jq -e '
   echo 'Private Cosign signing configuration is invalid' >&2
   exit 1
 }
+
+os_scan_scanner_rev=''
+os_scan_db_built=''
+if [[ "$os_scan_mode" == true ]]; then
+  receipt_copy="$work/os-scan-pass.json"
+  install -m 0400 "$os_scan_receipt" "$receipt_copy"
+  os_scan_digest="${os_scan_ref##*@}"
+  ghcr_equivalent="$GHCR_HOST/codewiresh/${os_scan_family}@${os_scan_digest}"
+  # Support images may be scanned by exact digest from Harbor or from the
+  # public GHCR mirror (#5402); accept only those two exact digest references.
+  receipt_image="$(jq -er '.image | strings' "$receipt_copy" 2>/dev/null || true)"
+  if [[ "$receipt_image" != "$os_scan_ref" && "$receipt_image" != "$ghcr_equivalent" ]]; then
+    echo "OS-package scan pass receipt image does not match $os_scan_ref or $ghcr_equivalent" >&2
+    exit 1
+  fi
+  now_args=()
+  if [[ -n "${IMAGE_SCAN_NOW:-}" ]]; then
+    now_args=(--now "$IMAGE_SCAN_NOW")
+  fi
+  receipt_meta="$(python3 -I -B "$ROOT/scripts/ci/images/image-os-scan-policy.py" verify-pass-receipt \
+    --family "$os_scan_family" \
+    --image "$receipt_image" \
+    --scanner-rev "$EXPECTED_OS_SCAN_SUPPLYCHAIN" \
+    --receipt "$receipt_copy" \
+    "${now_args[@]}")" || {
+    echo "OS-package scan pass receipt failed verification for $os_scan_family ($os_scan_ref)" >&2
+    exit 1
+  }
+  os_scan_scanner_rev="$(sed -nE 's/^scanner_revision=([0-9a-f]{40})$/\1/p' <<<"$receipt_meta")"
+  os_scan_db_built="$(sed -nE 's/^db_built=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)$/\1/p' <<<"$receipt_meta")"
+  [[ "$os_scan_scanner_rev" == "$EXPECTED_OS_SCAN_SUPPLYCHAIN" && -n "$os_scan_db_built" ]] || {
+    echo "OS-package scan pass receipt metadata is incomplete for $os_scan_family" >&2
+    exit 1
+  }
+fi
 
 refresh_openbao_token() {
   {
@@ -284,6 +361,56 @@ sign_family() {
   verify_native_attestations "$family" "$reference"
   sign_reference "$family" "$reference"
 }
+
+verify_os_scan_signature() {
+  local family="$1" reference="$2" scanner_rev="$3" db_built="$4"
+  run_cosign false verify \
+    --key "$public_key" \
+    --insecure-ignore-tlog \
+    --new-bundle-format=true \
+    --annotations "dev.codewire.image-family=$family" \
+    --annotations "dev.codewire.source-sha=$SOURCE_SHA" \
+    --annotations "dev.codewire.os-scan=pass" \
+    --annotations "dev.codewire.os-scan-scanner=$scanner_rev" \
+    --annotations "dev.codewire.os-scan-db-built=$db_built" \
+    "$reference"
+}
+
+sign_os_scan_pass() {
+  local family="$1" harbor_ref="$2" scanner_rev="$3" db_built="$4" digest reference
+  token_dir="$work/sign-os-scan-$family"
+  mkdir -m 0700 "$token_dir"
+  digest="${harbor_ref##*@}"
+  if [[ "$sign_target" == delivery ]]; then
+    reference="$harbor_ref"
+  else
+    reference="$GHCR_HOST/codewiresh/${family}@${digest}"
+  fi
+  if verify_os_scan_signature "$family" "$reference" "$scanner_rev" "$db_built" >/dev/null 2>&1; then
+    printf 'Support OS-package scan pass signature already accepted: family=%s ref=%s db_built=%s\n' \
+      "$family" "$reference" "$db_built"
+    return
+  fi
+  refresh_openbao_token
+  run_cosign true sign --yes \
+    --key "$OPENBAO_KEY" \
+    --signing-config "$signing_config" \
+    --new-bundle-format=true \
+    --annotations "dev.codewire.image-family=$family" \
+    --annotations "dev.codewire.source-sha=$SOURCE_SHA" \
+    --annotations "dev.codewire.os-scan=pass" \
+    --annotations "dev.codewire.os-scan-scanner=$scanner_rev" \
+    --annotations "dev.codewire.os-scan-db-built=$db_built" \
+    "$reference" >/dev/null
+  verify_os_scan_signature "$family" "$reference" "$scanner_rev" "$db_built" >/dev/null
+  printf 'Support OS-package scan pass signature accepted: family=%s ref=%s scanner=%s db_built=%s\n' \
+    "$family" "$reference" "$scanner_rev" "$db_built"
+}
+
+if [[ "$os_scan_mode" == true ]]; then
+  sign_os_scan_pass "$os_scan_family" "$os_scan_ref" "$os_scan_scanner_rev" "$os_scan_db_built"
+  exit 0
+fi
 
 families=(base workspace)
 refs=("$BASE_HARBOR_REF" "$WORKSPACE_HARBOR_REF")
