@@ -10,13 +10,13 @@ and names in it are the ones that section proposes. The format is in
 
 ## Where it stands
 
-Updated 2026-12-06. `sdk-config`, `user-token`, `user-token-bind`, and `cli-env` observed on Dev (with the remaining gaps noted in the table); Production not yet observed.
+Updated 2026-12-07. `sdk-config` and `cli-env` observed on Dev; `user-token` and `user-token-bind` observed on Dev except the remaining real-account/destructive legs noted in the table; Production not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `sdk-config` | partly observed 2026-12-06 (`224d1a029f`, `#5687`): Python and TypeScript SDKs (`CODEWIRE_JWT_TOKEN` + `CODEWIRE_ORGANIZATION_ID` / `CODEWIRE_ORG_ID`, neither-set & missing-org refusals, `.env` + `.env.local` precedence, ignored `CODEWIRE_API_URL` warning in `.env`); code-arg override and Go/Rust `sdk-config` refusal matrix not yet observed | not yet observed |
+| `sdk-config` | observed 2026-12-07 (`94aa53e8b8`, `#5687`) across Python (`0.1.0`), TypeScript (`0.1.1`), Go (`codewire.sh/sdk-go`), and Rust (`0.1.0`) SDKs (full precedence, code-arg override, `.env`/`.env.local`, warning, redaction, and pre-request refusal matrices) | not yet observed |
 | `user-token` | observed 2026-11-26 (#5688), except a password reset and an account disable | not yet observed |
-| `user-token-bind` | partly observed 2026-11-26 through `cw` (#5688) and 2026-12-06 through Python, TypeScript, Go, and Rust SDKs on `224d1a029f` (`#5687`, `#5109`); Codex/Claude sign-in direct-delivery comparison and refusal legs not yet observed | not yet observed |
+| `user-token-bind` | partly observed 2026-11-26 through `cw` (#5688), 2026-12-06 (`224d1a029f`), and 2026-12-07 (`94aa53e8b8`, `#5687`, `#5109`) across Python, TypeScript, Go, and Rust SDKs (one-call profile bind, placeholders + front-door interception, and all refusal legs); real Active Claude/Codex OAuth sign-in placeholder-login comparison (direct delivery of real tokens retired in `#4002`; requires real provider accounts forbidden on the synthetic Dev walk account) not yet observed | not yet observed |
 | `cli-env` | observed 2026-12-06 (`224d1a029f`, `#5687`) | not yet observed |
 
 ## Before the walk
@@ -63,18 +63,49 @@ Updated 2026-12-06. `sdk-config`, `user-token`, `user-token-bind`, and `cli-env`
 - **Proof:** the identity the server records for each call (the key's id,
   or the person and the token's parent sign-in), and the server each call
   went to. Each refusal comes before any request.
-- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f`
-  (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from
-  `224d1a029f`, `#5687`) via `scripts/runtime/dev/with-dev-personal-walk.sh`:
-  using a short-lived user token minted with `cw auth token --expires 1`, both
-  Python (`libs/sdk-python`) and TypeScript (`libs/sdk-ts`) clients listed
-  environments with `CODEWIRE_JWT_TOKEN` + `CODEWIRE_ORGANIZATION_ID` and with
-  the `CODEWIRE_ORG_ID` alias, refused before any request when neither key nor
-  token was set (naming both variables) or when the org ID was missing (naming
-  `CODEWIRE_ORGANIZATION_ID`), applied `.env.local` over `.env`, and ignored
-  `CODEWIRE_API_URL` in `.env` with an explicit warning. Code-argument override
-  precedence and Go/Rust `sdk-config` refusal matrices, and Production, are not
-  yet observed.
+- **Observed:** observed on Dev, 2026-12-07, Dev source `94aa53e8b8`
+  (`codewire/deploy` `3d8c3ad398`, `promote-dev` `100908`, built `cw 0.1.0`
+  from `94aa53e8b8`; Python SDK `0.1.0`, TypeScript SDK `0.1.1`, Go SDK
+  `codewire.sh/sdk-go` from `94aa53e8b8`, Rust SDK `codewire 0.1.0`, `#5687`;
+  extending the 2026-12-06 `224d1a029f` Python/TS walk) via
+  `scripts/runtime/dev/with-dev-personal-walk.sh` (short-lived user token from
+  `cw auth token --expires 1`) and `scripts/runtime/dev/with-dev-smoke-auth.sh`
+  (standing Dev smoke API key):
+  - **All four SDKs (Python, TypeScript, Go, Rust):**
+    - `CODEWIRE_API_KEY` only: listed Dev environments and proved API-key
+      identity (`AccessProfiles.List` refused with `403
+      API_KEY_PERMISSION_DENIED`);
+    - `CODEWIRE_JWT_TOKEN` + `CODEWIRE_ORGANIZATION_ID` and the
+      `CODEWIRE_ORG_ID` alias: listed Dev environments and personal access
+      profiles as the signed-in user;
+    - key + token in the same source (both environment and code): API key won
+      (valid key + bogus token succeeded; bogus key + valid token failed
+      `401`/`Unauthenticated`);
+    - code-arg overrides: user token passed in code beat `CODEWIRE_API_KEY` in
+      the environment (acting as the user and emitting one warning naming
+      `CODEWIRE_API_KEY` and `the environment`, never the value); user token in
+      code without an org fell back to `CODEWIRE_ORGANIZATION_ID` in the
+      environment with one warning naming the variable and source; `api_url` in
+      code beat an unreachable `CODEWIRE_API_URL=http://127.0.0.1:1` in the
+      environment;
+    - pre-request refusals against a local probe server (`probe_hits=0`):
+      neither key nor token refused naming `CODEWIRE_API_KEY` and
+      `CODEWIRE_JWT_TOKEN` (Go `ErrNoCredentials`, Rust `Unauthenticated`,
+      Python `ValueError`, TS `Error`); user token with no org refused naming
+      `CODEWIRE_ORGANIZATION_ID` (Go `ErrUserTokenWithoutOrganization`, Rust
+      `InvalidArgument`, Python `ValueError`, TS `Error`);
+    - bearer redaction verified (no API key or user token value appeared in
+      client `repr`/`Debug`, printed structs, warnings, or errors).
+  - **Python and TypeScript `.env` / `.env.local` matrix:** API key only in
+    `.env` succeeded with zero warnings; `.env.local` beat `.env` (warning on
+    ignored `CODEWIRE_API_KEY` in `.env`); process environment beat
+    `.env.local` (warning on ignored `CODEWIRE_API_KEY` in `.env.local`);
+    code token beat `CODEWIRE_API_KEY` in `.env` (warning naming `.env`);
+    `CODEWIRE_ORGANIZATION_ID` in the environment overrode a bogus org in
+    `.env` alongside `.env`'s user token with zero warnings; code token with no
+    org fell back to `CODEWIRE_ORGANIZATION_ID` in `.env` with one warning;
+    `CODEWIRE_API_URL` in `.env` was ignored with one warning (`UserWarning` /
+    `CODEWIRE_SETTINGS`). Production not yet observed.
 
 ## `user-token`: getting a user token, and what ends it
 
@@ -120,17 +151,47 @@ Updated 2026-12-06. `sdk-config`, `user-token`, `user-token-bind`, and `cli-env`
 - **Proof:** `cw ls` shows the environment with the profile and its
   revision. Inside it, the provider variables hold `cwp1_` placeholders and
   the made-up key appears nowhere. A refused create leaves no environment.
-- **Observed:** partly observed on Dev, 2026-12-06, Dev source `224d1a029f`
-  (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from
-  `224d1a029f`, `#5687`, `#5109`):
+- **Observed:** partly observed on Dev, 2026-12-06 (`224d1a029f`,
+  `codewire/deploy` `acfb4936`, `promote-dev` `99548`) and 2026-12-07
+  (`94aa53e8b8`, `codewire/deploy` `3d8c3ad398`, `promote-dev` `100908`, built
+  `cw 0.1.0` from `94aa53e8b8`; Python `0.1.0`, TypeScript `0.1.1`, Go
+  `codewire.sh/sdk-go`, Rust `codewire 0.1.0`, `#5687`, `#5109`):
   - **All four SDKs with `CODEWIRE_JWT_TOKEN` + `CODEWIRE_PROFILE` (`#5687`):**
     via `scripts/runtime/dev/with-dev-personal-walk.sh` with a synthetic
     Anthropic API key bound to a personal profile, `libs/sdk-examples/run-agent`
-    in Python, TypeScript, Go, and Rust each created a Dev Sandbox with
-    `CODEWIRE_JWT_TOKEN` + `CODEWIRE_ORGANIZATION_ID` + `CODEWIRE_PROFILE`,
-    observed `ANTHROPIC_AUTH_TOKEN` carrying a `sk-ant-oat01-cwp1_` placeholder
-    that swapped cleanly at the front door (`HTTP 401`, `Codewire-Refusal:
-    none`), completed the project test fix, and deleted the Sandbox cleanly.
+    in Python, TypeScript, Go, and Rust each created a Dev Sandbox on
+    `224d1a029f` with `CODEWIRE_JWT_TOKEN` + `CODEWIRE_ORGANIZATION_ID` +
+    `CODEWIRE_PROFILE`, observed `ANTHROPIC_AUTH_TOKEN` carrying a
+    `sk-ant-oat01-cwp1_` placeholder that swapped cleanly at the front door
+    (`HTTP 401`, `Codewire-Refusal: none`), completed the project test fix, and
+    deleted the Sandbox cleanly. Re-verified on `94aa53e8b8` via Rust
+    `create_environment_with_profile`: `cw --cloud ls` and `cw info` showed the
+    Sandbox (`0b3aa3f8-d099-4f22-a4b0-1336cf673b29`) bound to `platform:id:<id>`
+    and its revision; inside the Sandbox, `ANTHROPIC_AUTH_TOKEN` carried a
+    61-byte `sk-ant-oat01-cwp1_` placeholder, the synthetic raw key was absent
+    from `env`, neither `~/.claude/.credentials.json` nor `~/.codex/auth.json`
+    existed, front-door interception returned `HTTP 401` with
+    `codewire-request-id` and `Codewire-Refusal: none` for the placeholder and
+    `HTTP 403` `Codewire-Refusal: selected_credential_only` for a made-up key,
+    and Sandbox, scratch profile, and synthetic credential were deleted by
+    exact name with `env=0 profile=0 cred=0` verified afterwards.
+  - **Refusal legs across all four SDKs (`94aa53e8b8`, `#5687`):**
+    - missing confirmation (`confirm_personal_credentials` omitted / `false`):
+      refused pre-request in Python, TypeScript, Go, and Rust (`probe_hits=0`,
+      naming `confirm_personal_credentials` / `ConfirmPersonalCredentials`);
+      also verified server-side on live Dev via raw Go `CreateEnvironment` with
+      `ConfirmPersonalCredentials: false` (`400 explicit personal credential
+      confirmation is required`);
+    - personal application secrets confirmed with a user token
+      (`confirm_personal_secrets: true`): refused live on Dev across Python,
+      TypeScript, Go, and Rust (`403` / `PermissionDenied`, reason
+      `USER_TOKEN_NOT_ALLOWED`, detail `a user token can't do this; sign in
+      with cw login or the dashboard`);
+    - API key asked for a profile (standing Dev smoke API key via
+      `scripts/runtime/dev/with-dev-smoke-auth.sh`): refused pre-request in
+      Python, TypeScript, Go, and Rust (`probe_hits=0`, naming
+      `CODEWIRE_JWT_TOKEN` and `cw auth token`).
+    - All refusal legs left zero scratch environments created.
   - **All four SDK e2e suites and examples (`#5109`):** `make
     test-sdk-examples` passed locally; `scripts/runtime/dev/run-sdk-go-e2e.sh`,
     `scripts/runtime/dev/run-sdk-python-e2e.sh`,
@@ -138,10 +199,12 @@ Updated 2026-12-06. `sdk-config`, `user-token`, `user-token-bind`, and `cli-env`
     kill-and-resume), and `scripts/runtime/dev/run-sdk-rust-e2e.sh` all passed
     against Dev (`224d1a029f`), and `https://codewire-dev.sh/docs/reference/sdks/`
     served all four languages.
-  - **Not yet observed:** Codex/Claude sign-in direct-delivery comparison
-    between user-token and `cw login` binds, refusal legs (missing
-    confirmation, personal secrets `user_token_not_allowed`, API key with
-    profile), and Production.
+  - **Not yet observed:** comparison of placeholder login delivery for an Active
+    Claude or Codex OAuth sign-in between a user-token bind and a `cw login`
+    bind (direct delivery of real tokens was retired in `#4002`, and testing
+    placeholder login delivery for Active OAuth sign-ins requires real provider
+    accounts, which are forbidden on the synthetic Dev personal-walk account),
+    and Production.
 
 ## `cli-env`: `cw` with a key in the environment
 
