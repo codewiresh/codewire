@@ -29,7 +29,10 @@ cat >"$work/bin/supplychain" <<'STUB'
 # Like the job image's selector: the default unless EXPECTED_SUPPLYCHAIN names a revision.
 if [[ "$1" == version ]]; then echo "supplychain ${STUB_VERSION:-${EXPECTED_SUPPLYCHAIN:-ee0abebcd79661e59b02a22688d929dffa4b9506}}"; exit 0; fi
 printf '%s\n' "$*" >"$STUB_CALL"
-env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=)' | sort >"$STUB_ENV"
+env | grep -E '^(GRYPE_|EXPECTED_SUPPLYCHAIN=|TMPDIR=)' | sort >"$STUB_ENV"
+if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" ]]; then
+  printf 'simulated stereoscope layer unpack\n' >"$TMPDIR/stereoscope-layer.tar"
+fi
 if [[ -n "${STUB_SBOM_SOURCE:-}" ]]; then
   sbom=""
   for ((i = 1; i <= $#; i++)); do
@@ -74,6 +77,9 @@ done
   exit 17
 }
 [[ -z "${GRYPE_INJECTED_OVERRIDE:-}" ]] || { echo "caller GRYPE_* env leaked" >&2; exit 16; }
+if [[ -n "${STUB_GRYPE_ENV:-}" ]]; then
+  env | grep -E '^(TMPDIR=|GRYPE_DB_CACHE_DIR=)' | sort >"$STUB_GRYPE_ENV"
+fi
 
 suppressed=false
 if [[ -n "$vex" ]]; then
@@ -198,8 +204,10 @@ pinned="$(sed -nE 's/^readonly EXPECTED_SUPPLYCHAIN=([0-9a-f]{40})$/\1/p' "$SCAN
 digest="registry.example.com/codewire/dashboard@sha256:$(printf '%064d' 1)"
 egress_digest="registry.example.com/codewire/egress@sha256:$(printf '%064d' 2)"
 
+mkdir -p "$work/workspace"
 scan() {
-  PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" STUB_CALL="$work/call" STUB_ENV="$work/env" \
+  PATH="$work/bin:$PATH" RUNNER_TEMP="$work/temp" GITHUB_WORKSPACE="$work/workspace" \
+    TMPDIR="/tmp" STUB_CALL="$work/call" STUB_ENV="$work/env" STUB_GRYPE_ENV="$work/grype-env" \
     IMAGE_SCAN_NOW="${IMAGE_SCAN_NOW:-2026-12-06T15:00:00Z}" \
     env ${version:+STUB_VERSION="$version"} "$SCAN" "$@"
 }
@@ -232,6 +240,17 @@ STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 scan dashboard "$di
 grep -qx 'GRYPE_DB_REQUIRE_UPDATE_CHECK=true' "$work/env" && grep -qx 'GRYPE_DB_AUTO_UPDATE=true' "$work/env" &&
   grep -qx 'GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h' "$work/env" || fail "the database freshness checks are not set"
 grep -qx "EXPECTED_SUPPLYCHAIN=$pinned" "$work/env" || fail "the scanner does not run the pinned sealed version"
+supplychain_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/env")"
+grype_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/grype-env")"
+grype_db_dir="$(sed -nE 's/^GRYPE_DB_CACHE_DIR=(.+)$/\1/p' "$work/grype-env")"
+[[ "$supplychain_tmpdir" == "$work/workspace/.tmp/os-scan-work-dashboard."*"/tmp" ]] ||
+  fail "supplychain/syft TMPDIR did not use workspace disk scratch: $supplychain_tmpdir"
+[[ "$grype_tmpdir" == "$supplychain_tmpdir" ]] ||
+  fail "grype TMPDIR differed from supplychain TMPDIR: $grype_tmpdir vs $supplychain_tmpdir"
+[[ "$grype_db_dir" == "$work/workspace/.tmp/os-scan-grype-db" ]] ||
+  fail "GRYPE_DB_CACHE_DIR did not use workspace disk scratch: $grype_db_dir"
+[[ ! -e "$supplychain_tmpdir" && ! -e "$(dirname "$supplychain_tmpdir")" ]] ||
+  fail "per-scan scratch directory was not cleaned up on exit: $supplychain_tmpdir"
 python3 - "$work/temp/os-scan-dashboard-pass.json" "$digest" "$pinned" <<'PY' || fail "pass receipt mismatch"
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -254,6 +273,22 @@ fi
   fail "pass receipt was written or left behind after missing-SBOM failure"
 
 if STUB_EXIT=1 scan dashboard "$digest" >/dev/null 2>&1; then fail "a failing scan passed"; fi
+failed_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/env")"
+[[ "$failed_tmpdir" == "$work/workspace/.tmp/os-scan-work-dashboard."*"/tmp" && ! -e "$(dirname "$failed_tmpdir")" ]] ||
+  fail "per-scan scratch directory leaked after a failing scan: $failed_tmpdir"
+rm -f "$work/call"
+mkdir -p "$work/real-scratch"
+ln -s "$work/real-scratch" "$work/symlink-scratch"
+if IMAGE_SCAN_TMPDIR="$work/symlink-scratch" scan dashboard "$digest" >/dev/null 2>&1; then
+  fail "a symlinked IMAGE_SCAN_TMPDIR was accepted"
+fi
+[[ ! -e "$work/call" ]] || fail "a symlinked IMAGE_SCAN_TMPDIR still ran the scanner"
+STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 \
+  IMAGE_SCAN_TMPDIR="$work/real-scratch" scan dashboard "$digest" >/dev/null ||
+  fail "explicit IMAGE_SCAN_TMPDIR failed"
+override_tmpdir="$(sed -nE 's/^TMPDIR=(.+)$/\1/p' "$work/env")"
+[[ "$override_tmpdir" == "$work/real-scratch/os-scan-work-dashboard."*"/tmp" && ! -e "$(dirname "$override_tmpdir")" ]] ||
+  fail "IMAGE_SCAN_TMPDIR override was not respected or cleaned up: $override_tmpdir"
 rm -f "$work/call"
 for reference in registry.example.com/codewire/dashboard:latest "registry.example.com/codewire/dashboard@sha256:abc" \
     "https://registry.example.com/codewire/dashboard@sha256:$(printf '%064d' 1)"; do
@@ -363,7 +398,7 @@ cp "$work/bin/syft" "\$1/syft"
 cp "$work/bin/grype" "\$1/grype"
 INST
 chmod +x "$work/stub-installer.sh"
-PATH="$work/bin-no-tools:/usr/bin:/bin" RUNNER_TEMP="$work/temp" \
+PATH="$work/bin-no-tools:/usr/bin:/bin" RUNNER_TEMP="$work/temp" GITHUB_WORKSPACE="$work/workspace" \
   STUB_CALL="$work/call" STUB_ENV="$work/env" \
   STUB_SBOM_SOURCE="$work/sample.spdx.json" STUB_HAS_FIXABLE=0 \
   IMAGE_SCAN_NOW=2026-12-06T15:00:00Z \

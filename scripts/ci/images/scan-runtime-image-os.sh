@@ -69,8 +69,24 @@ fi
 command -v syft >/dev/null 2>&1 || fail "syft is not available on PATH"
 command -v grype >/dev/null 2>&1 || fail "grype is not available on PATH"
 
-work="$(mktemp -d "$runner_temp/os-scan-work-$name.XXXXXX")"
+# syft/stereoscope unpacks full multi-GB OCI layers (such as the workspace
+# image) under TMPDIR, and Grype expands its vulnerability database during
+# updates; both overflow a small tmpfs /tmp or RUNNER_TEMP (#5402). Keep
+# per-scan scanner scratch (cleaned up on EXIT) and the job-scoped Grype DB
+# cache on the runner's disk-backed workspace (.tmp), while keeping outputs
+# uploaded or consumed by later steps in RUNNER_TEMP.
+scratch_root="${IMAGE_SCAN_TMPDIR:-${GITHUB_WORKSPACE:-$ROOT}/.tmp}"
+[[ ! -L "$scratch_root" ]] ||
+  fail "the image scan scratch root must not be a symbolic link: $scratch_root"
+mkdir -p "$scratch_root"
+[[ -d "$scratch_root" && ! -L "$scratch_root" ]] ||
+  fail "the image scan scratch root is not a regular directory: $scratch_root"
+
+work="$(mktemp -d "$scratch_root/os-scan-work-$name.XXXXXX")"
+scan_tmpdir="$work/tmp"
+mkdir -m 0700 "$scan_tmpdir"
 trap 'rm -rf -- "$work"' EXIT
+export TMPDIR="$scan_tmpdir"
 printf 'ignore: []\n' >"$work/grype.yaml"
 
 export GRYPE_DB_REQUIRE_UPDATE_CHECK=true GRYPE_DB_AUTO_UPDATE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h
@@ -111,13 +127,14 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
 
   # Strip any caller-provided GRYPE_* variables so only this script's isolated
   # empty config and database freshness rules apply. Keep a job-scoped Grype DB
-  # cache under RUNNER_TEMP because supplychain does not populate ~/.cache/grype.
+  # cache under scratch_root (disk-backed workspace .tmp) because supplychain
+  # does not populate ~/.cache/grype and /tmp / RUNNER_TEMP may be a small tmpfs.
   unset_grype=()
   while IFS='=' read -r env_key _; do
     [[ "$env_key" == GRYPE_* ]] && unset_grype+=(-u "$env_key")
   done < <(env)
 
-  grype_db_cache="$runner_temp/os-scan-grype-db"
+  grype_db_cache="$scratch_root/os-scan-grype-db"
   mkdir -p "$grype_db_cache"
 
   # Collect the complete findings breakdown (OS fixable High/Critical, excepted,
