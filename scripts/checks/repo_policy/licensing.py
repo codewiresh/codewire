@@ -230,6 +230,10 @@ def check_license_map(_args: argparse.Namespace) -> int:
             "MIT",
             ["LICENSE"],
         ),
+        "integrations/openhands/pyproject.toml": (
+            "MIT",
+            ["LICENSE"],
+        ),
         "libs/sdk-python/pyproject.toml": (
             "MIT",
             ["LICENSE", "LICENSE-APACHE"],

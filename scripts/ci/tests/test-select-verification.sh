@@ -741,8 +741,8 @@ unmapped_workflow="$(env -u GITHUB_OUTPUT -u GITHUB_EVENT_PATH \
 assert_contract_field unmapped_workflow "$unmapped_workflow" classification unclassified
 assert_contract_field unmapped_workflow "$unmapped_workflow" required_local_mode full
 # Integration plugins (Orca, herdr, Harbor, Inspect AI, langchain-codewire,
-# Cased, VibeKit, Rivet) select only Policy, whose CI-script tests run their
-# stub/mocked tests; they never select every family.
+# Cased, VibeKit, Rivet, OpenHands) select only Policy, whose CI-script tests
+# run their stub/mocked tests; they never select every family.
 run_paths_case integration_plugins pull_request refs/pull/4207/head false \
   'policy' \
   integrations/orca/src/common.sh integrations/orca/recipes/local.json \
@@ -753,7 +753,8 @@ run_paths_case integration_plugins pull_request refs/pull/4207/head false \
   integrations/langchain-codewire/pyproject.toml \
   integrations/cased/codewire_cased/provider.py \
   integrations/vibekit/src/provider.js integrations/vibekit/package.json \
-  integrations/rivet/src/provider.js integrations/rivet/package.json
+  integrations/rivet/src/provider.js integrations/rivet/package.json \
+  integrations/openhands/codewire_openhands/runtime.py
 run_paths_case integration_plugins_test pull_request refs/pull/4207/head false \
   'policy security security_js' \
   scripts/ci/tests/test-integration-plugins.sh

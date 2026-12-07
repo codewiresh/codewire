@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codewire-openhands"
+version = "0.1.0"
+description = "Codewire remote sandbox runtime backend for OpenHands"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "codewire>=0.1.0",
+]
+keywords = ["codewire", "openhands", "sandbox", "runtime", "agents", "microvm"]
+
+[project.entry-points."openhands.runtimes"]
+codewire = "codewire_openhands:CodewireRuntime"
+
+[project.optional-dependencies]
+openhands = ["openhands-ai>=0.30.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://codewire.sh"
+Documentation = "https://codewire.sh/docs"
+Repository = "https://github.com/codewiresh/codewire"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codewire_openhands"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "codewire_openhands",
+    "LICENSE",
+    "pyproject.toml",
+    "README.md",
+]
