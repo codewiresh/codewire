@@ -11,24 +11,27 @@ completion"). The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-06. All six journeys are wired and observed on Linux against
-isolated scratch Linux local VMs and live Dev (`0b06869b4d`, deploy
-`b70785d844`, which carries #7179), covering both API-key auth and a real saved
-OAuth sign-in (`with-dev-personal-walk.sh`), interactive `zsh 5.9.2` and `bash
-5.3.20` PTY keypresses, `CW_COMPLETE=fish|zsh|bash`, the 0600 names-only cache
-and `cw logout` removal, and live Dev install/CLI reference docs. Remaining
-narrow gaps: non-empty cloud presets, mesh networks/nodes, and a two-org user
-on Dev; interactive `fish` PTY keypresses (engine and `--install` verified);
-and macOS `zsh`.
+Updated 2026-12-07. All six journeys are wired and observed on Linux against
+isolated scratch Linux local VMs (`cw 0.1.0` from `7d265ac37f`) and live Dev
+(`45570bd9b5`, `codewire/deploy` `4ff74860`), covering both API-key auth and a
+real saved OAuth sign-in (`with-dev-personal-walk.sh`), non-empty credentials,
+profiles, policies, presets, mesh networks and nodes, snapshots and checkpoints,
+running and stopped local VMs and cloud Sandboxes, cache population/fresh/stale/
+past-stale expiry, live expired-OAuth no-refresh, `cw logout` removal,
+interactive `zsh 5.9.2`, `bash 5.3.20` and `fish 4.0.2` PTY `<TAB>` keypresses,
+`cw completion --install`/`cw doctor`, and live Dev install/CLI reference docs.
+Remaining narrow gaps: a two-org user on Dev, a live session with an empty name
+offering its short ID (unit tested in `completion/sessions/tests.rs`), and macOS
+`zsh`.
 
 | ID | Local | Dev | Production |
 | --- | --- | --- | --- |
-| `complete-environments` | local + cloud names together, placement narrowing, prefix match, signed-out and set equality observed 2026-12-06 in interactive `zsh 5.9.2` & `bash 5.3.20` PTYs and `CW_COMPLETE=fish\|zsh\|bash` on Linux local VMs; macOS `zsh` and interactive `fish` keypresses not yet observed | live cloud + local names together, API-key and saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`: cold 195 ms -> cached 39 ms, interactive `zsh`/`bash` PTY `<TAB>`) observed 2026-12-06 | not applicable |
-| `complete-sessions` | live running Linux local VM sessions (named + secret-arg redaction) and stopped local VM (empty, remains stopped) observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish`; wedged-socket 400 ms bound and unnamed short-ID formatting covered by tests | live running Dev cloud sandbox sessions (named + secret-arg redaction) observed 2026-12-06 under both API-key and saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`: 242–319 ms across all 5 commands + interactive `zsh` PTY); stopped cloud sandbox and unnamed short-ID live session not yet observed | not applicable |
-| `complete-account-names` | built-in policies, live custom local policy (`create --policy`, `policy allow`), signed-out empty states and interactive `zsh`/`bash` PTY `<TAB>` observed 2026-12-06 on built `cw` | saved OAuth sign-in (`0b06869b4d`, deploy `b70785d844`) observed 2026-12-06 with live cloud credentials (bare + `PROVIDER/NAME` disambiguation), live cloud profiles (`zsh`/`bash` PTY `<TAB>`), custom cloud policy (smoke org), org slug and `ORG_ID`; non-empty cloud presets, mesh networks/nodes and a two-org account not yet observed | not applicable |
-| `complete-snapshots` | live local disk snapshot and Linux local VM checkpoint observed 2026-12-06 in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish` (19–143 ms) | live non-empty Dev cloud disk snapshot observed 2026-12-06 under both API-key (123–143 ms) and saved OAuth sign-in (`0b06869b4d`, 147 ms) | not applicable |
-| `complete-bounds` | server bounds observed 2026-11-20, 2026-11-21 and 2026-12-06 (built `cw` + `completion_names` integration test); wedged local socket bound covered by unit test | API-key no-cache and saved OAuth (`0b06869b4d`, deploy `b70785d844`) 0700/0600 names-only cache (zero tokens/secrets/UUIDs), warm cache hits (25–39 ms), server/org isolation and `cw logout` removal observed 2026-12-06; live expired-token no-refresh covered by unit tests | not applicable |
-| `complete-install` | fresh install, `cw doctor` (`missing`, `ok` with names, stale version, static script, shadowed system static `_cw`), version headers and install/reference docs observed 2026-12-06 across `zsh`, `bash` and `fish` | live Dev docs (`/docs/install/` and `/docs/reference/cli/cw/`, `0b06869b4d`, deploy `b70785d844`) verified serving all completed name families 2026-12-06 | not applicable |
+| `complete-environments` | local + cloud names together, placement narrowing, prefix match, signed-out and set equality observed 2026-12-06 and 2026-12-07 (`7d265ac37f`) in interactive `zsh 5.9.2` & `bash 5.3.20` PTYs and `CW_COMPLETE=fish\|zsh\|bash` on Linux local VMs; macOS `zsh` not yet observed | live cloud + local names together, API-key and saved OAuth sign-in (`45570bd9b5`, deploy `4ff74860`: cold 182.8 ms -> cached 18.4 ms, interactive `zsh`/`bash` PTY `<TAB>`) observed 2026-12-06 and 2026-12-07 | not applicable |
+| `complete-sessions` | live running Linux local VM sessions (named + secret-arg redaction + default-named, 41.8–50.3 ms across all 5 commands) and stopped local VM (30.8 ms, empty, remains stopped) observed 2026-12-06 and 2026-12-07 (`7d265ac37f`) in interactive `zsh 5.9.2` & `bash 5.3.20` PTYs and `CW_COMPLETE=fish`; wedged-socket 400 ms bound and empty-name short-ID formatting covered by tests | live running Dev cloud Sandbox sessions (named + secret-arg redaction + default-named, 248.1–337.7 ms across all 5 commands + interactive `zsh` PTY) and stopped Dev cloud Sandbox (254.4 ms, empty, remains stopped) observed 2026-12-06 and 2026-12-07 under saved OAuth sign-in (`45570bd9b5`, deploy `4ff74860`); empty-name short-ID live session not yet observed (unit tested) | not applicable |
+| `complete-account-names` | built-in policies, live custom local policy (`create --policy`, `policy allow`), local credentials (bare + `PROVIDER/NAME`), local profile, signed-out empty states and interactive `zsh 5.9.2`, `bash 5.3.20` & `fish 4.0.2` PTY `<TAB>` observed 2026-12-06 and 2026-12-07 (`7d265ac37f`) on built `cw` | observed 2026-12-06 and 2026-12-07 (`45570bd9b5`, deploy `4ff74860`): saved OAuth sign-in with live cloud credentials (bare + `PROVIDER/NAME`), live cloud profiles, live Mesh network (`207.6 ms` cold / `19.0 ms` warm, `zsh` PTY `<TAB>`) and live Mesh node (`207.7 ms`), org slug and `ORG_ID`; plus smoke org owner/admin with live non-empty cloud preset (`create --preset` 162.7 ms, `preset info` 179.5 ms) and custom cloud policy (`create --policy` 200.6 ms, stored-only `policy allow` 164.6 ms); two-org account not yet observed | not applicable |
+| `complete-snapshots` | live local disk snapshot and Linux local VM checkpoint observed 2026-12-06 and 2026-12-07 (`7d265ac37f`) in interactive `zsh 5.9.2` PTY and `CW_COMPLETE=fish` (18.3–19.0 ms) | live non-empty Dev cloud disk snapshot observed 2026-12-06 and 2026-12-07 under both API-key and saved OAuth sign-in (`45570bd9b5`, deploy `4ff74860`: `153.9 ms` cold / `18.6 ms` warm, interactive `bash 5.3.20` PTY `<TAB>`) | not applicable |
+| `complete-bounds` | server bounds observed 2026-11-20, 2026-11-21 and 2026-12-06 (built `cw` + `completion_names` integration test); wedged local socket bound covered by unit test | observed 2026-12-06 and 2026-12-07 (`45570bd9b5`, deploy `4ff74860`): API-key no-cache; saved OAuth `0700`/`0600` names-only cache (all 8 list families, zero tokens/secrets/UUIDs), fresh warm hits (17.8–19.0 ms), online stale refresh (`at_unix` updated in 175.8 ms), offline stale hit within 1 h (20.4 ms, 0 B stderr), offline past-stale >1 h expiry (19.0 ms, empty, 0 B stderr), live expired OAuth token no-refresh (18.1 ms, `credentials.json` unchanged, 0 loopback requests), server/org isolation (0 leaked), and `cw logout` cache deletion (`18.1 ms`, empty, 0 B stderr) | not applicable |
+| `complete-install` | fresh install, `cw doctor` (`missing`, `ok` with names, stale version `0.0.1`, static script, shadowed system static `_cw`), version headers, interactive `zsh 5.9.2`, `bash 5.3.20` & `fish 4.0.2` PTY `<TAB>`, and install/reference docs observed 2026-12-06 and 2026-12-07 (`7d265ac37f`) | live Dev docs (`/docs/install/` and `/docs/reference/cli/cw/`, `45570bd9b5`, deploy `4ff74860`) verified serving all completed name families 2026-12-06 and 2026-12-07 | not applicable |
 
 Production is not walked: completion reads only the signed-in user's own
 names, and a walk on Dev proves the same code. Record it on Production when a
@@ -200,6 +203,19 @@ or hash is ever read for completion, let alone offered.
     (242 ms), `msg` (272 ms), `logs --in` (255 ms), `steer` (267 ms) and
     `interrupt` (319 ms), 0 B stderr; interactive `zsh 5.9.2` PTY `<TAB>`
     listed both sessions on `cw logs --in <ENV> --session <TAB>`.
+  - 2026-12-07, `cw 0.1.0` built from `origin/main` (`7d265ac37f`) against
+    isolated Linux local VMs (`w5108-loc-live` running, `w5108-loc-stop`
+    stopped) and live Dev (`45570bd9b5`, deploy `4ff74860`) via saved OAuth
+    sign-in (`with-dev-personal-walk.sh`, scratch Sandbox `w5108-122719-sb`,
+    cleaned up by exact ID afterwards): on both the running local VM
+    (41.8–50.3 ms) and running cloud Sandbox (248.1–337.7 ms), `attach`, `msg`,
+    `logs --in`, `steer` and `interrupt` offered all three live sessions
+    (named worker, secret-arg-redacted session with zero canary leakage, and
+    default-named `sh`) with `program · state · relative-time` descriptions and
+    0 B stderr, and interactive `zsh 5.9.2` and `bash 5.3.20` PTY `<TAB>`
+    completed live sessions. Both the stopped local VM (30.8 ms) and the
+    stopped cloud Sandbox (254.4 ms) returned empty with 0 B stderr and
+    remained `stopped`.
 
 ## `complete-account-names`: credentials, profiles, policies, networks, presets, organizations
 
@@ -257,6 +273,37 @@ or hash is ever read for completion, let alone offered.
     cloud profile and org slug in `zsh 5.9.2`, and cloud profile and org slug
     in `bash 5.3.20`. Still not observed: non-empty cloud presets, mesh
     networks/nodes, or a two-organization account on Dev.
+  - 2026-12-07, `cw 0.1.0` built from `origin/main` (`7d265ac37f`) against live
+    Dev (`45570bd9b5`, deploy `4ff74860`), closing the non-empty Mesh network,
+    Mesh node, preset, custom policy and interactive `fish` PTY gaps (all
+    scratch resources deleted by exact ID/name afterwards with 0 leftovers):
+    - Saved OAuth sign-in (`with-dev-personal-walk.sh`, member role; Dev
+      enforces owner/admin for org policy and preset creation): created scratch
+      Mesh network `w5108-122719-net` and attached scratch Sandbox
+      `w5108-122719-sb` alongside synthetic bare + shared credentials, scratch
+      profile `w5108-122719-prof` and cloud snapshot `w5108-122719-snap`.
+      `create --network ''` offered `w5108-122719-net` (`207.6 ms` cold,
+      `19.0 ms` warm, interactive `zsh 5.9.2` PTY `<TAB>` verified); live
+      `network revoke --network w5108-122719-net ''` offered the attached node
+      `w5108-122719-sb` (`207.7 ms`, 0 B stderr); `credentials get ''` offered
+      bare and `anthropic/` + `openai/` disambiguated names (`121.4 ms` cold,
+      `18.4 ms` warm); `create --profile ''` (`122.2 ms` cold, `17.8 ms` warm)
+      and `create --snapshot ''` (`18.6 ms` warm) completed in interactive
+      `zsh 5.9.2` and `bash 5.3.20` PTYs.
+    - Smoke org owner/admin (`with-dev-smoke-auth.sh`): created scratch cloud
+      preset `w5108smk-122454-preset` and custom cloud policy
+      `w5108smk-122454-pol`. `create --preset ''` (162.7 ms) and `preset info ''`
+      (179.5 ms) offered `w5108smk-122454-preset`; `--cloud create --policy ''`
+      (200.6 ms) offered built-ins plus `w5108smk-122454-pol`, and `--cloud
+      policy allow ''` (164.6 ms) offered stored-only `w5108smk-122454-pol`
+      with 0 B stderr.
+    - Interactive `fish 4.0.2` PTY `<TAB>` (in a disposable `debian:trixie-slim`
+      container mounting the built `cw 0.1.0` read-only with `cw completion
+      --install` and isolated local `file` store): completed custom policy
+      (`fish-walk-pol`), profile (`fish-prof`), disambiguated credential
+      (`anthropic/fish-shared`) and built-in policy (`locked`) on real PTY
+      `<TAB>` keypresses, with `cw doctor` reporting `ok`.
+    - Still not observed: a two-organization account on Dev.
 
 ## `complete-snapshots`: `cw create --snapshot <TAB>`
 
@@ -347,6 +394,20 @@ or hash is ever read for completion, let alone offered.
     `names-v1.json` and subsequent `create --profile ''` returned empty in
     22 ms with 0 B stderr. Live expired-token no-refresh remains unit-tested in
     `completion/cloud/tests.rs`.
+  - 2026-12-07, `cw 0.1.0` built from `origin/main` (`7d265ac37f`) against live
+    Dev (`45570bd9b5`, deploy `4ff74860`) via saved OAuth sign-in
+    (`with-dev-personal-walk.sh`): verified cache population (`0700` dir, `0600`
+    `names-v1.json`, all 8 list families, zero tokens/secrets/UUIDs), fresh warm
+    hits (`17.8–19.0 ms`), online stale refresh (backdating `at_unix` by 120 s
+    refreshed from Dev in `175.8 ms` and advanced `at_unix`), offline stale hit
+    within the 1 h stale limit against closed loopback `http://127.0.0.1:1`
+    (`20.4 ms`, served `w5108-122719-sb`, 0 B stderr), offline past-stale expiry
+    (>1 h, `19.0 ms`, offered nothing, 0 B stderr), live expired OAuth token
+    (`expires_at_unix` backdated in a scratch config copy pointing to a
+    recording loopback server: `18.1 ms`, 0 B stderr, `credentials.json`
+    byte-for-byte unchanged, 0 requests to the server), server/org isolation
+    (`18.7 ms` / `91.6 ms`, 0 leaked), and `cw logout` removing `names-v1.json`
+    (`18.1 ms`, empty, 0 B stderr, `cli_sign_in_ended=true`).
 
 ## `complete-install`: install, doctor and upgrade
 
@@ -386,3 +447,10 @@ or hash is ever read for completion, let alone offered.
     `https://codewire-dev.sh/docs/reference/cli/cw/` (`#cw-completion`) render
     all completed name families, names-only/bounded rules and `cw doctor`
     guidance.
+  - 2026-12-07, `cw 0.1.0` built from `origin/main` (`7d265ac37f`) and live Dev
+    (`45570bd9b5`, deploy `4ff74860`): re-verified `cw completion --install`
+    and `cw doctor --output json` (`warn` before install / shadowed static
+    system `_cw`, `ok` after install with exact version headers, `warn` on
+    stale `0.0.1`, `warn` on static script) across `zsh`, `bash` and `fish`,
+    plus live Dev `/docs/install/#shell-completion` and
+    `/docs/reference/cli/cw/#cw-completion` serving every completed name family.

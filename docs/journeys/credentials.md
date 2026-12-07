@@ -9,7 +9,7 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-06. Every step not listed as observed is **not yet
+Updated 2026-12-07. Every step not listed as observed is **not yet
 observed**.
 
 - **Dashboard Settings → Credentials layout (#6350):** observed on Dev,
@@ -43,7 +43,7 @@ observed**.
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
 | `cred-creator-departed` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from `224d1a029f`, `#6406`): both `cw org member rm` (56 s) and `cw org leave` (57 s) legs transitioned an open owner exec loop from `HTTP 401` (`Codewire-Refusal: none`) to `HTTP 403` `Codewire-Refusal: credential_owner_departed` while the owner session stayed open, and a fresh `cw exec` refused launch projection (`environment launch denied or expired`); account-disable (`credential_owner_disabled`), Claude sign-in `~/.claude/.credentials.json` clearance, re-invite/re-enable next-epoch recovery, and user-session owner restart of a stopped Sandbox not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
-| `cred-file-store` | partly observed, #5552 on main 22bcc705e, 2026-11-20, main 8880d56e7, 2026-11-21, and main `224d1a029f`, 2026-12-06 (#5255): a local VM from a `file` root is served a lease on both routes; a new `file` root keeps its key in `protected-v1` alone (0700 dir, 0600 entry), `cw credentials --local list` prints the file-store line on stderr and `"protected_store": "file"` in JSON, `cw doctor` reports `local credential store ok accepts a test write (file, not encrypted by cw)`, and a `0644` `config.toml` is refused with `chmod 600` remediation; a root with nothing set uses Secret Service and says so first; an existing Secret Service root created by released `v0.4.26` stays on Secret Service after updating to `8880d56e7`; the 0644 material-entry refusal through a VM's lease and a due refresh not yet observed | the macOS file store; not part of this check | local stores only |
+| `cred-file-store` | observed, #5552 on main 22bcc705e (2026-11-20), main 8880d56e7 (2026-11-21), main `224d1a029f` (2026-12-06), and main `7d265ac37f` (2026-12-07, #5255): a local VM from a `file` root is served a lease; a new `file` root keeps its key in `protected-v1` alone (0700 dir, 0600 entry), `cw credentials --local list` prints the file-store line on stderr and `"protected_store": "file"` in JSON, `cw doctor` reports `local credential store ok accepts a test write (file, not encrypted by cw)`, and a `0644` `config.toml` is refused with `chmod 600` remediation; a root with nothing set uses Secret Service and says so first; an existing Secret Service root created by released `v0.4.26` stays on Secret Service after updating to `8880d56e7`; on `7d265ac37f` in isolated `file` roots with `DBUS_SESSION_BUS_ADDRESS` unset, `chmod 0644` on the material entry is refused at the VM's lease (`HTTP/2 503`, `codewire-refusal: credential_unavailable`) without repairing mode `0644` while `list` still reads metadata, and a due synthetic Codex sign-in refreshes in-VM (`HTTP/2 200`, `material_generation` 1→2, `material-v2` mode `0600`, 0 journal rows, no broker exit) | the macOS file store; not part of this check | local stores only |
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
 | `cred-wording` | observed, 2026-12-06 (#4938, #7156 at `074f2d6141`): local CLI walk on a built `cw` in an isolated `file` store (`--help` and subcommands, first-run empty state, signed-out `--cloud list`, empty stdin, `--expires-at` bad and valid `YYYY-MM-DD`, duplicate name, wrong kind for a profile slot, not-found credential and profile, piped unconfirmed `delete`, `delete --yes`, and interactive PTY prompt cancel `x Cancelled; nothing was changed.`) with `credential-words` green across 54 CLI, dashboard and fixture files and zero exceptions | not yet observed | observed on Dev, 2026-12-06, Dev source `3d628e0000` (`codewire/deploy` `55e8aa74`, `promote-dev` #98100, including #7156 `074f2d6141` and #7177 `df51677c39`) via `with-dev-personal-walk.sh --browser-sessions 1`: `--cloud` CLI wording walk (baseline `list`/`profiles`, empty stdin refusal, bad and valid `--expires-at 2027-11-15`, duplicate name, wrong kind for a profile slot, not-found credential/profile, piped unconfirmed `delete`, and `delete --yes` cleanup) and live `/settings/credentials/` browser walk (page/section copy, `Git commit identity` note, canary row `Expires Nov 15, 2027` and menu `Rename, Rotate API key, Revoke`, Revoke and Add OpenAI key dialogs including `placeholder="Up to 256 characters"`, profile menu `Rename, Edit credentials, Delete`, Create profile name help, zero console/page errors, and in-memory `credential-words` scan over live SSR HTML: 168 shown texts, 0 failures) |
 | `cred-pickers` | partly observed, main at 569a5c7a53, 2026-11-25 (#6286) and released `cw v0.4.59` (`551ffbdcce`), 2026-12-06 (#5446, #6286, #6929, #7052) in an isolated `file` store: unified 9-row `Which credential?` picker (`--local connect`, `connect --local`, `--local add`), 7-row `set` picker, Esc cancel, explicit `connect claude` screen, SSH import and paste; a completed sign-in through the picker not yet observed | not yet observed | partly observed on Dev, 2026-11-25 (#6286) and 2026-12-06 on released `cw v0.4.59` (`551ffbdcce`) against Dev source `eb8ae62169` (`codewire/deploy` `3a8f9c12`, `promote-dev` #98131) via `with-dev-personal-walk.sh` (account with two saved credentials): identical 9-row `Which credential?` picker (`connect --cloud`, `--cloud connect`, `--cloud add`), identical 7-row `set` picker, Esc cancel with saved credentials, and explicit `connect claude` screen; a completed sign-in through the picker not yet observed |
@@ -1155,8 +1155,44 @@ The spec is
   - `cw secrets --local --user set` in an isolated `file` root wrote and listed
     the synthetic secret cleanly without touching D-Bus.
 
-  Not yet observed: a `chmod 0644` entry's refusal (it needs a VM's lease to
-  read the material), and a due sign-in's refresh in a VM from a `file` root.
+  On 2026-12-07, on Linux x86_64 (KVM) with `cw` built from `origin/main`
+  `7d265ac37f` (and the matching `seed=14;cw_catalog=1;net=2` guest initramfs)
+  in fresh isolated `file` roots (`local_credential_store = "file"`, `0600`
+  `config.toml`, `DBUS_SESSION_BUS_ADDRESS` unset):
+  - **`chmod 0644` material-entry refusal through a local VM lease:** with
+    `parity-file-key` (`65fd76b3-c90e-43ec-9156-a94898a56316`) stored at
+    `protected-v1/local+credentials+65fd76b3-c90e-43ec-9156-a94898a56316+material-v1`
+    (mode `0600` inside `0700` `protected-v1`) and local VM `walk-5255-0644`
+    running with `--profile local:parity-file`, a baseline request carrying the
+    projected `$ANTHROPIC_AUTH_TOKEN` placeholder reached Anthropic with the
+    synthetic key swapped in (`HTTP/2 401`, `"invalid x-api-key"`,
+    `codewire-request-id: 5fc0750c-37c1-45a2-98d3-6ebb92393b0a`). After
+    `chmod 0644` on that entry, `cw credentials --local list --output json`
+    still succeeded (`status=active`, `store=file`, metadata only), while the
+    next VM request through the lease was refused by the broker with
+    `HTTP/2 503`, `codewire-refusal: credential_unavailable`,
+    `codewire-request-id: 3f266449-9502-4011-85e6-edad19d5f31d`, body
+    `Codewire: the Anthropic credential can't be used right now; try again.`,
+    and `stat` confirmed the entry mode remained `0644` (refused, not
+    repaired).
+  - **Due sign-in refresh in a local VM from a `file` root (#5539):** with
+    `cw-local-credential-broker-smoke` built from `7d265ac37f`
+    (`--features local-broker-synthetic-smoke`), enrolled synthetic Codex
+    sign-in `parity-file-codex-2` (`06969e1c-2343-4af6-8c5f-28ace100bd76`,
+    initial lifetime 301 s) at `material_generation = 1` (`material-v1`, mode
+    `0600`). After waiting 3 s into the 5-minute refresh margin and booting
+    local VM `walk-5255-refresh` with `--profile local:parity-refresh-2`, a
+    guest `POST https://chatgpt.com/backend-api/codex/responses` carrying the
+    48-character `cwp1_` placeholder from `$CODEX_HOME/auth.json` succeeded
+    with `HTTP/2 200` (`codewire-request-id: 55334140-2eaf-4cb6-bfba-f40fccebf254`,
+    `CWCODEX149 broker [REDACTED]`, `x-request-id: [REDACTED]`). On the host
+    afterwards, `credentials.db` recorded `material_generation = 2` and
+    `protected_entry_id = local/credentials/06969e1c-2343-4af6-8c5f-28ace100bd76/material-v2`,
+    `protected-v1` held `material-v2` at mode `0600` (with `material-v1`
+    removed), `protected_entry_journal` and `workload_secret_journal` had `0`
+    rows left, and `logs/brokers.log` recorded `broker_spawned` and
+    `broker_ready` (`elapsed_ms=136`) with no broker ending. Both scratch VMs,
+    processes and roots were removed afterwards.
 
 ## 14. `cred-same-name`: one name for a credential of each provider
 
