@@ -289,6 +289,16 @@ impl CloudHypervisorConfig {
         self
     }
 
+    /// Whether guest RAM is backed by a `MAP_SHARED` anonymous `memfd`
+    /// (`--memory ...,shared=on`). Direct virtio-fs shares require shared
+    /// memory; hosted `standard` VMs also enable it so Cloud Hypervisor v54.0
+    /// writes and restores `vm.snapshot` `memory-ranges` sparsely via
+    /// `SEEK_DATA`/`SEEK_HOLE` rather than densely dumping untouched RAM
+    /// (#7264).
+    pub fn uses_shared_memory(&self) -> bool {
+        !self.virtiofs.is_empty() || self.hosted_egress.is_some()
+    }
+
     pub fn with_hosted_workspace_init(
         mut self,
         hosted_workspace_init: Option<HostedWorkspaceInit>,
@@ -387,10 +397,10 @@ impl CloudHypervisorConfig {
             format!(
                 "size={}M,shared={},mergeable=off",
                 self.memory_mib,
-                if self.virtiofs.is_empty() {
-                    "off"
-                } else {
+                if self.uses_shared_memory() {
                     "on"
+                } else {
+                    "off"
                 }
             ),
         );
@@ -1132,6 +1142,41 @@ mod tests {
             aliased.validate(),
             Err(CloudHypervisorConfigError::AliasedSocketPaths)
         ));
+    }
+
+    #[test]
+    fn hosted_standard_vm_enables_shared_memory_for_sparse_snapshots_without_balloon() {
+        let local = config();
+        assert!(!local.uses_shared_memory());
+        let local_args = local
+            .command()
+            .unwrap()
+            .arguments()
+            .iter()
+            .map(|argument| argument.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            local_args
+                .iter()
+                .any(|arg| arg == "size=512M,shared=off,mergeable=off")
+        );
+
+        for mode in [HostedEgressMode::Broker, HostedEgressMode::GuestCarried] {
+            let mut hosted = config().with_hosted_egress(Some(mode));
+            hosted.memory_mib = 8_192;
+            assert!(hosted.uses_shared_memory());
+            let command = hosted.command().unwrap();
+            command.validate_allowlist().unwrap();
+            let args = command
+                .arguments()
+                .iter()
+                .map(|argument| argument.to_str().unwrap())
+                .collect::<Vec<_>>();
+            assert!(args.contains(&"size=8192M,shared=on,mergeable=off"));
+            assert!(!args.contains(&"--balloon"));
+            assert!(!args.contains(&"--memory-zone"));
+            assert!(!args.contains(&"--fs"));
+        }
     }
 
     #[test]

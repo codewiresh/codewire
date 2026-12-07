@@ -288,3 +288,103 @@ fn captured_record_line_carries_host_marker_and_digests() {
     assert_eq!(parsed["state_sha256"], record.state_sha256);
     assert_eq!(parsed["memory_bytes"], record.memory_bytes);
 }
+
+#[test]
+fn admit_snapshot_restore_accepts_sparse_memory_ranges_matching_logical_length() {
+    use std::os::unix::fs::FileExt as _;
+
+    const LOGICAL_BYTES: u64 = 64 * 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let vmm_sha = "c".repeat(64);
+
+    let checkpoints = vm_checkpoints_dir(&engine);
+    fs::create_dir_all(&checkpoints).unwrap();
+    fs::set_permissions(&checkpoints, fs::Permissions::from_mode(0o700)).unwrap();
+    let snap = checkpoints.join(CHECKPOINT_SNAPSHOT);
+    fs::create_dir_all(&snap).unwrap();
+    fs::set_permissions(&snap, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let config = b"{\"cpus\":2,\"memory\":{\"shared\":true}}";
+    let state = b"{\"vcpus\":2}";
+    fs::write(snap.join("config.json"), config).unwrap();
+    fs::write(snap.join("state.json"), state).unwrap();
+    let mem_path = snap.join("memory-ranges");
+    let mem_file = fs::File::create(&mem_path).unwrap();
+    mem_file.set_len(LOGICAL_BYTES).unwrap();
+    mem_file.write_all_at(&[0x5a_u8; 4096], 4096).unwrap();
+    mem_file.sync_all().unwrap();
+    drop(mem_file);
+    for name in CHECKPOINT_VMM_FILES {
+        fs::set_permissions(snap.join(name), fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let sparse_meta = fs::metadata(&mem_path).unwrap();
+    assert_eq!(sparse_meta.len(), LOGICAL_BYTES);
+    assert!(
+        sparse_meta.blocks().saturating_mul(512) < LOGICAL_BYTES,
+        "expected sparse allocation below logical length"
+    );
+
+    let PodImageSource::ImageDisk {
+        image_disk_id,
+        build_id,
+    } = &settings.image_source
+    else {
+        unreachable!();
+    };
+    let restore = RestoreBoot {
+        checkpoint_id: uuid::Uuid::new_v4(),
+        source_environment_id: super::super::POD_VM_ID,
+        config_sha256: format!("{:x}", Sha256::digest(config)),
+        state_sha256: format!("{:x}", Sha256::digest(state)),
+        memory_bytes: LOGICAL_BYTES,
+        setup_disk_bytes: None,
+        vmm_sha256: vmm_sha.clone(),
+        source_generation: 3,
+        skill_snapshot_sha256: None,
+        environment_projection_sha256: None,
+        managed_credential_clients: Default::default(),
+        docker: false,
+        cw_runtime_catalog_generation: None,
+        daemon_vsock_port: 7777,
+        intercept: false,
+        image_disk: Some(CheckpointImageDisk {
+            image_disk_id: image_disk_id.clone(),
+            build_id: build_id.clone(),
+        }),
+        bound_secrets: Default::default(),
+        state_identity: None,
+    };
+    let record = hibernate::build_record(
+        &settings,
+        image_disk_id,
+        build_id,
+        3,
+        vmm_sha.clone(),
+        DIGEST_A.to_owned(),
+        restore,
+    );
+    write_snapshot_record(&engine, &record).unwrap();
+
+    let (kind, admitted) = admit_pending_restore(
+        &engine,
+        &settings,
+        RestoreAdmission {
+            image_disk_id,
+            build_id,
+            root_generation: "root-gen",
+            expected_generation: 3,
+            current_vmm_sha256: &vmm_sha,
+        },
+    )
+    .unwrap();
+    assert_eq!(kind, RestoreKind::Snapshot);
+    assert_eq!(admitted.memory_bytes, LOGICAL_BYTES);
+    let staged = fs::metadata(checkpoints.join(CHECKPOINT_IN).join("memory-ranges")).unwrap();
+    assert_eq!(staged.len(), LOGICAL_BYTES);
+    assert!(staged.blocks().saturating_mul(512) < LOGICAL_BYTES);
+}

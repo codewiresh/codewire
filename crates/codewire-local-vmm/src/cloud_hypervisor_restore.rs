@@ -4,12 +4,12 @@
 //! A VM checkpoint's `config.json` is written by the VMM, which runs the
 //! guest, so it is input, never trusted. Before a restore the runner admits
 //! it against exactly what [`crate::cloud_hypervisor::CloudHypervisorConfig`]
-//! produces for a local VM: the Codewire disks by id with their read-only
-//! flags, one hybrid vsock device, no network, filesystem or passthrough
-//! device, private memory without hugepages or zones, a discarded serial
-//! console, Landlock with exactly one rule. It then rewrites every host path
-//! to the restoring VM's own, and refuses the result if any absolute path in
-//! it is not one of those.
+//! produces for a local or hosted VM: the Codewire disks by id with their
+//! read-only flags, one hybrid vsock device, no network, filesystem or
+//! passthrough device, private or expected shared anonymous memory without
+//! hugepages or zones, a discarded serial console, Landlock with exactly one
+//! rule. It then rewrites every host path to the restoring VM's own, and
+//! refuses the result if any absolute path in it is not one of those.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -106,6 +106,12 @@ impl RestoreDisk {
 pub(crate) struct RestoreTarget {
     pub(crate) vcpus: u8,
     pub(crate) memory_mib: u32,
+    /// Whether this restoring VM backs guest RAM with a `MAP_SHARED` anonymous
+    /// `memfd` (`true` for VMs with virtio-fs direct shares or hosted
+    /// `standard` VMs using sparse `vm.snapshot` capture, #7264). Without
+    /// virtio-fs, `true` admits both `memory.shared: true` and legacy
+    /// `memory.shared: false` checkpoints for upgrade compatibility.
+    pub(crate) shared_memory: bool,
     pub(crate) vsock_cid: u32,
     /// Every disk the captured VM had, and where the restoring VM's is.
     pub(crate) disks: BTreeMap<&'static str, (RestoreDisk, PathBuf)>,
@@ -156,14 +162,24 @@ pub(crate) fn admit_and_rewrite(
             Some(_) => return refuse("it has a device the local VM never has"),
         }
     }
-    // Memory: no hugepages or zones, exactly the recorded size; shared
-    // exactly when direct shares need it, as the local VM command makes it.
+    // Memory: no KSM (`mergeable`), hugepages, or zones, and exact recorded
+    // size. `shared` admission:
+    // - direct virtio-fs shares always require `shared: true`;
+    // - local private VMs (`!target.shared_memory`) require `shared: false`;
+    // - hosted `standard` VMs (`target.shared_memory`, no virtio-fs) admit both
+    //   `shared: true` (sparse memfd) and legacy `shared: false` checkpoints.
     let memory = root
         .get("memory")
         .and_then(Value::as_object)
         .ok_or(RestoreConfigError::Refused("no memory"))?;
+    let shared_admitted = match (target.virtiofs.is_empty(), target.shared_memory) {
+        (false, _) => memory.get("shared").and_then(Value::as_bool) == Some(true),
+        (true, false) => memory.get("shared").and_then(Value::as_bool) == Some(false),
+        (true, true) => memory.get("shared").and_then(Value::as_bool).is_some(),
+    };
     if memory.get("size").and_then(Value::as_u64) != Some(u64::from(target.memory_mib) * MIB)
-        || memory.get("shared").and_then(Value::as_bool) != Some(!target.virtiofs.is_empty())
+        || !shared_admitted
+        || memory.get("mergeable").and_then(Value::as_bool) != Some(false)
         || memory.get("hugepages").and_then(Value::as_bool) != Some(false)
         || !matches!(memory.get("zones"), None | Some(Value::Null))
     {
@@ -371,6 +387,7 @@ mod tests {
         RestoreTarget {
             vcpus: 2,
             memory_mib: 512,
+            shared_memory: false,
             vsock_cid: 9,
             disks: BTreeMap::new(),
             vsock_socket: "/sock/new/vsock/vsock.sock".into(),
@@ -485,6 +502,13 @@ mod tests {
             Box::new(|config| config["net"] = serde_json::json!([{"tap": "tap0"}])),
             Box::new(|config| config["fs"] = serde_json::json!([{"tag": "x"}])),
             Box::new(|config| config["memory"]["shared"] = true.into()),
+            Box::new(|config| config["memory"]["mergeable"] = true.into()),
+            Box::new(|config| {
+                config["memory"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("mergeable");
+            }),
             Box::new(|config| config["memory"]["hugepages"] = true.into()),
             Box::new(|config| config["memory"]["size"] = (1024 * MIB).into()),
             Box::new(|config| config["memory"]["zones"] = serde_json::json!([])),
@@ -545,6 +569,67 @@ mod tests {
         tagged["fs"][0]["tag"] = "other".into();
         assert!(admit_and_rewrite(&serde_json::to_vec(&tagged).unwrap(), &target).is_err());
         assert!(admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &target).is_err());
+    }
+
+    #[test]
+    fn hosted_shared_memory_target_admits_shared_and_legacy_private_but_refuses_ksm() {
+        let mut hosted_target = target();
+        hosted_target.shared_memory = true;
+        let mut shared_config = captured();
+        shared_config["memory"]["shared"] = true.into();
+
+        // Case 1: hosted standard target admits sparse memfd (`shared: true`).
+        let admitted_shared: Value = serde_json::from_slice(
+            &admit_and_rewrite(&serde_json::to_vec(&shared_config).unwrap(), &hosted_target)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admitted_shared["memory"]["shared"], true);
+        assert_eq!(admitted_shared["memory"]["mergeable"], false);
+        assert_eq!(
+            admitted_shared["disks"][0]["path"],
+            "/state/vms/new/disks/state.raw"
+        );
+
+        // Case 2: hosted standard target remains backward compatible with
+        // legacy pre-#7264 checkpoints (`shared: false`).
+        let admitted_legacy: Value = serde_json::from_slice(
+            &admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &hosted_target).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(admitted_legacy["memory"]["shared"], false);
+        assert_eq!(admitted_legacy["memory"]["mergeable"], false);
+
+        // Missing/non-boolean `shared` or KSM (`mergeable: true`) are refused.
+        let mut null_shared = shared_config.clone();
+        null_shared["memory"]["shared"] = Value::Null;
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&null_shared).unwrap(), &hosted_target).is_err()
+        );
+        let mut ksm_config = shared_config.clone();
+        ksm_config["memory"]["mergeable"] = true.into();
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&ksm_config).unwrap(), &hosted_target).is_err()
+        );
+
+        // Case 3: private local target still refuses `shared: true`, and a
+        // virtio-fs target still requires `shared: true` even when
+        // `shared_memory` is set.
+        assert!(admit(&shared_config).is_err());
+        let mut virtiofs_target = hosted_target.clone();
+        virtiofs_target.virtiofs = vec![("cw-direct-00".to_owned(), "/sock/new/fs/00.sock".into())];
+        let mut virtiofs_private = captured();
+        virtiofs_private["fs"] = serde_json::json!([{
+            "tag": "cw-direct-00", "socket": "/sock/old/fs/00.sock",
+            "num_queues": 1, "queue_size": 1024, "id": "cw-fs-00", "pci_segment": 0
+        }]);
+        assert!(
+            admit_and_rewrite(
+                &serde_json::to_vec(&virtiofs_private).unwrap(),
+                &virtiofs_target
+            )
+            .is_err()
+        );
     }
 
     #[test]

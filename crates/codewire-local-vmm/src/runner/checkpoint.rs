@@ -826,6 +826,7 @@ impl CloudHypervisorRunner {
         let mut target = RestoreTarget {
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,
+            shared_memory: config.uses_shared_memory(),
             vsock_cid: config.vsock_cid,
             disks: Default::default(),
             vsock_socket: config.vsock_socket.clone(),

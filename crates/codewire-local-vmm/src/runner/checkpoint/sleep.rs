@@ -256,6 +256,22 @@ mod tests {
         std::fs::create_dir(&incomplete).unwrap();
         std::fs::write(incomplete.join("config.json"), b"{}").unwrap();
         assert!(seal_vmm_files(&incomplete, 512).is_err());
+
+        // Sparse memory-ranges seals read-only while keeping logical size and sparseness.
+        let sparse_vmm = dir.path().join("sparse-vmm");
+        std::fs::create_dir(&sparse_vmm).unwrap();
+        std::fs::write(sparse_vmm.join("config.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(sparse_vmm.join("state.json"), b"{\"state\":1}").unwrap();
+        let logical_bytes: u64 = 64 * 1024 * 1024;
+        let mem = std::fs::File::create(sparse_vmm.join("memory-ranges")).unwrap();
+        mem.set_len(logical_bytes).unwrap();
+        mem.write_all_at(&[0x5a_u8; 4096], 4096).unwrap();
+        drop(mem);
+        let sealed = seal_vmm_files(&sparse_vmm, 64).unwrap();
+        assert_eq!(sealed, logical_bytes);
+        let meta = std::fs::metadata(sparse_vmm.join("memory-ranges")).unwrap();
+        assert_eq!(meta.len(), logical_bytes);
+        assert!(std::os::unix::fs::MetadataExt::blocks(&meta).saturating_mul(512) < logical_bytes);
     }
 
     #[test]

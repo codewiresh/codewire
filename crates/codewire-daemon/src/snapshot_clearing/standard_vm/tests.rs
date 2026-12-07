@@ -394,3 +394,63 @@ async fn live_checkpoint_verification_rejects_extra_files_and_symlinks() {
         Err(BlockClearingError::Undecided(_))
     ));
 }
+
+#[tokio::test]
+async fn live_checkpoint_verification_accepts_sparse_memory_ranges_and_rejects_truncated() {
+    use std::os::unix::fs::FileExt as _;
+
+    const LOGICAL_BYTES: u64 = 64 * 1024 * 1024;
+    let scratch = tempfile::tempdir().unwrap();
+    let pvc = scratch.path().join("pvc");
+    fs::create_dir(&pvc).unwrap();
+    let disk = make_standard_pvc_with_state_disk(&pvc);
+    let disk_before_sha = format!("{:x}", Sha256::digest(fs::read(&disk).unwrap()));
+
+    let ckpt_snap =
+        pvc.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/checkpoints/snapshot");
+    fs::create_dir_all(&ckpt_snap).unwrap();
+    let config = b"{\"cpus\":2,\"memory\":{\"shared\":true}}";
+    let state = b"{\"vcpus\":2}";
+    fs::write(ckpt_snap.join("config.json"), config).unwrap();
+    fs::write(ckpt_snap.join("state.json"), state).unwrap();
+    let mem_path = ckpt_snap.join("memory-ranges");
+    let mem_file = File::create(&mem_path).unwrap();
+    mem_file.set_len(LOGICAL_BYTES).unwrap();
+    mem_file.write_all_at(&[0x5a_u8; 4096], 4096).unwrap();
+    mem_file.sync_all().unwrap();
+    drop(mem_file);
+
+    let rec_dir = pvc.join("runtime/snapshot-checkpoint");
+    fs::create_dir_all(&rec_dir).unwrap();
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "restore_generation": 4,
+        "config_sha256": format!("{:x}", Sha256::digest(config)),
+        "state_sha256": format!("{:x}", Sha256::digest(state)),
+        "memory_bytes": LOGICAL_BYTES,
+    });
+    fs::write(
+        rec_dir.join("record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::write(rec_dir.join("generation"), b"4\n").unwrap();
+
+    verify_live_checkpoint_standard_vm_volume(&pvc)
+        .await
+        .expect("sparse memory-ranges matching logical length must pass verification");
+    let meta = fs::metadata(&mem_path).unwrap();
+    assert_eq!(meta.len(), LOGICAL_BYTES);
+    assert!(meta.blocks().saturating_mul(512) < LOGICAL_BYTES);
+    let disk_after_sha = format!("{:x}", Sha256::digest(fs::read(&disk).unwrap()));
+    assert_eq!(disk_before_sha, disk_after_sha);
+
+    // Truncating the sparse memory-ranges file fails closed.
+    let truncated = fs::OpenOptions::new().write(true).open(&mem_path).unwrap();
+    truncated.set_len(LOGICAL_BYTES - 4096).unwrap();
+    drop(truncated);
+    assert!(matches!(
+        verify_live_checkpoint_standard_vm_volume(&pvc).await,
+        Err(BlockClearingError::Undecided(_))
+    ));
+}

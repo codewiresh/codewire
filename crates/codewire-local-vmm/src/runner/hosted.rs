@@ -2,9 +2,9 @@
 //! `codewire_vmm_guest_probe::hosted_control`. The boot's daemon token keys
 //! it and never leaves this process.
 
-use std::time::Duration;
-
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use codewire_vmm_guest_probe::hosted_control::{
     HOSTED_CONTROL_VSOCK_PORT, HOSTED_HELLO_LEN, HOSTED_REPLY_LEN, HostedControlError,
@@ -141,11 +141,14 @@ impl SuspendControl {
         let out = checkpoints.create_dir(Path::new(&out_name), 0o700)?;
         let vmm = PrivateRoot::open(&out)?.create_dir(Path::new("vmm"), 0o700)?;
         let timeout = super::checkpoint::snapshot_timeout(self.request.memory_mib);
+        let snapshot_started = Instant::now();
         if let Err(error) = self.api.snapshot(&vmm, timeout).await {
             // Best effort cleanup; the VM stays paused for disk-only capture.
             let _ = remove_checkpoint_tree(&checkpoints, &out_name);
             return Err(error.into());
         }
+        let snapshot_ms = snapshot_started.elapsed().as_millis();
+        let seal_started = Instant::now();
         let memory_bytes = match super::checkpoint::seal_vmm_files(&vmm, self.request.memory_mib) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -154,6 +157,13 @@ impl SuspendControl {
                 return Err(error);
             }
         };
+        let seal_ms = seal_started.elapsed().as_millis();
+        let allocated_bytes = std::fs::metadata(vmm.join("memory-ranges"))
+            .map(|meta| meta.blocks().saturating_mul(512))
+            .unwrap_or(memory_bytes);
+        eprintln!(
+            "standard runtime: captured vm.snapshot in {snapshot_ms} ms (seal {seal_ms} ms, logical {memory_bytes} bytes, allocated {allocated_bytes} bytes)"
+        );
         if let Err(error) = PrivateRoot::open(&out).and_then(|out_root| {
             out_root.move_private_directory_to(
                 Path::new("vmm"),
