@@ -238,3 +238,193 @@ async fn db_batched_per_user_rate_limit_enforces_exact_boundary_under_concurrent
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_tier_defaults_respect_override_and_setting_precedence() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        sqlx::query("INSERT INTO users (id, email) VALUES ('tiered', 'tiered@example.test')")
+            .execute(&db.pool)
+            .await?;
+        let mut conn = db.pool.acquire().await?;
+
+        // Defaults without settings or overrides: Free=10/60, Paid=120/1000.
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE,
+                Some("tiered"),
+                rate_limit::DefaultTier::Free,
+            )
+            .await?
+                == 10
+        );
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE,
+                Some("tiered"),
+                rate_limit::DefaultTier::Paid,
+            )
+            .await?
+                == 120
+        );
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE_HOURLY,
+                Some("tiered"),
+                rate_limit::DefaultTier::Free,
+            )
+            .await?
+                == 60
+        );
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE_HOURLY,
+                Some("tiered"),
+                rate_limit::DefaultTier::Paid,
+            )
+            .await?
+                == 1_000
+        );
+
+        // Global rate_limit_settings overrides both Free and Paid defaults.
+        sqlx::query(
+            "INSERT INTO rate_limit_settings (name, max_requests, updated_by) \
+             VALUES ('sandbox_create', 45, 'admin')",
+        )
+        .execute(&db.pool)
+        .await?;
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE,
+                Some("tiered"),
+                rate_limit::DefaultTier::Free,
+            )
+            .await?
+                == 45
+        );
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE,
+                Some("tiered"),
+                rate_limit::DefaultTier::Paid,
+            )
+            .await?
+                == 45
+        );
+
+        // Per-user rate_limit_overrides wins over both settings and tier defaults.
+        sqlx::query(
+            "INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by) \
+             VALUES ('tiered', 'sandbox_create', 3, 'admin')",
+        )
+        .execute(&db.pool)
+        .await?;
+        anyhow::ensure!(
+            rate_limit::max_in_force_for_tier(
+                &mut conn,
+                &rate_limit::SANDBOX_CREATE,
+                Some("tiered"),
+                rate_limit::DefaultTier::Paid,
+            )
+            .await?
+                == 3
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Under a 100-way concurrent burst on `DefaultTier::Paid`, coalescing admits
+/// all 100 requests with unique counts 1..=100; under a mixed concurrent burst
+/// for the same user, each waiter evaluates against its own tier default.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_batched_paid_tier_burst_100_and_mixed_tier_coalescing() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        let limit = rate_limit::SANDBOX_CREATE;
+
+        // 1. Paid tier Burst-100 without any rate_limit_overrides row.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(100));
+        let mut tasks = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let pool = db.pool.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                rate_limit::take_for_user_batched_for_tier(
+                    &pool,
+                    &limit,
+                    "paid-burst-user",
+                    rate_limit::DefaultTier::Paid,
+                )
+                .await
+            }));
+        }
+        let mut counts = Vec::with_capacity(100);
+        for task in tasks {
+            let decision = task.await??;
+            anyhow::ensure!(
+                decision.allowed && decision.max == 120,
+                "expected paid burst request to be allowed at max 120, got {decision:?}"
+            );
+            counts.push(decision.count);
+        }
+        counts.sort_unstable();
+        anyhow::ensure!(counts == (1..=100).collect::<Vec<i32>>());
+
+        // 2. Mixed Free + Paid concurrent callers for the same user.
+        let mixed_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(30));
+        let mut mixed_tasks = Vec::with_capacity(30);
+        for index in 0..30 {
+            let pool = db.pool.clone();
+            let barrier = std::sync::Arc::clone(&mixed_barrier);
+            let tier = if index % 2 == 0 {
+                rate_limit::DefaultTier::Free
+            } else {
+                rate_limit::DefaultTier::Paid
+            };
+            mixed_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let decision = rate_limit::take_for_user_batched_for_tier(
+                    &pool,
+                    &limit,
+                    "mixed-tier-user",
+                    tier,
+                )
+                .await?;
+                anyhow::Ok((tier, decision))
+            }));
+        }
+        let mut mixed_counts = Vec::with_capacity(30);
+        for task in mixed_tasks {
+            let (tier, decision) = task.await??;
+            let expected_max = match tier {
+                rate_limit::DefaultTier::Free => 10,
+                rate_limit::DefaultTier::Paid => 120,
+            };
+            anyhow::ensure!(
+                decision.max == expected_max,
+                "tier {tier:?} got wrong max: {decision:?}"
+            );
+            anyhow::ensure!(
+                decision.allowed == (decision.count <= expected_max),
+                "tier {tier:?} decision mismatch: {decision:?}"
+            );
+            mixed_counts.push(decision.count);
+        }
+        mixed_counts.sort_unstable();
+        anyhow::ensure!(mixed_counts == (1..=30).collect::<Vec<i32>>());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

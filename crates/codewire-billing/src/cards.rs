@@ -184,12 +184,14 @@ pub async fn list_cards(
     }
     let publishable_key = state.stripe.publishable_key().map(str::to_owned);
     let Some(customer_id) = customer_id(state, org_id).await? else {
+        sync_org_has_payment_method_best_effort(&state.pool, org_id, false).await;
         return Ok(CardList {
             publishable_key,
             ..CardList::default()
         });
     };
     let (cards, default_id) = state.stripe.list_cards(&customer_id).await?;
+    sync_org_has_payment_method_best_effort(&state.pool, org_id, !cards.is_empty()).await;
     Ok(CardList {
         cards,
         default_id,
@@ -374,6 +376,7 @@ pub async fn finish_card_setup(
             .map_err(OrganizationBillingMutationError::ambiguous)
     })
     .await?;
+    set_org_has_payment_method(&state.pool, org_id, true).await?;
     let credit = match choices.credit_cents {
         Some(amount_cents) => Some(NewCardCredit {
             amount_cents,
@@ -530,7 +533,9 @@ pub async fn set_default_card(
 ) -> AppResult<()> {
     require_billing_admin(state, user, org_id).await?;
     let customer_id = owned_card(state, org_id, payment_method_id).await?.0;
-    make_default(state, org_id, &customer_id, payment_method_id).await
+    make_default(state, org_id, &customer_id, payment_method_id).await?;
+    set_org_has_payment_method(&state.pool, org_id, true).await?;
+    Ok(())
 }
 
 /// Removes one of the organization's cards. A removed default is replaced by
@@ -557,6 +562,18 @@ pub async fn remove_card(
     {
         make_default(state, org_id, &customer_id, &next.id).await?;
     }
+    let has_remaining = match state.stripe.list_cards(&customer_id).await {
+        Ok((remaining_cards, _)) => !remaining_cards.is_empty(),
+        Err(error) => {
+            tracing::warn!(
+                organization_id = org_id,
+                ?error,
+                "card removed, but failed to re-list remaining cards; falling back to pre-remove list"
+            );
+            list.cards.iter().any(|card| card.id != payment_method_id)
+        }
+    };
+    set_org_has_payment_method(&state.pool, org_id, has_remaining).await?;
     Ok(())
 }
 
@@ -612,6 +629,42 @@ where
     match expandable {
         stripe_types::Expandable::Id(id) => id.to_string(),
         stripe_types::Expandable::Object(object) => object.id().to_string(),
+    }
+}
+
+/// Updates the cached `organizations.has_payment_method` flag (#7338) so
+/// orchestration can classify create rate-limit tiers without calling Stripe.
+pub(crate) async fn set_org_has_payment_method(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    has_payment_method: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"UPDATE organizations
+              SET has_payment_method = $2, updated_at = NOW()
+            WHERE id = $1 AND has_payment_method IS DISTINCT FROM $2"#,
+    )
+    .bind(org_id)
+    .bind(has_payment_method)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Best-effort cache sync for read and webhook reconciliation paths where a
+/// transient database error must not fail an otherwise completed Stripe read.
+pub(crate) async fn sync_org_has_payment_method_best_effort(
+    pool: &sqlx::PgPool,
+    org_id: &str,
+    has_payment_method: bool,
+) {
+    if let Err(error) = set_org_has_payment_method(pool, org_id, has_payment_method).await {
+        tracing::warn!(
+            organization_id = org_id,
+            has_payment_method,
+            %error,
+            "failed to sync cached organizations.has_payment_method"
+        );
     }
 }
 

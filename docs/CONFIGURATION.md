@@ -425,6 +425,49 @@ ON CONFLICT (name) DO UPDATE
 
 Deleting the row returns the default.
 
+### Sandbox creation limits
+
+Orchestration bounds cloud Sandbox creation per user with two fixed-window
+counters (`sandbox_create` per minute and `sandbox_create_hourly` per hour)
+backed by PostgreSQL (#3297, #7338). The default cap depends on the target
+organization's billing state stored in PostgreSQL (zero Stripe API calls on
+the create path):
+
+- **Free / no-card organizations** (no saved payment card, no active paid plan,
+  and not billing-exempt): **10 creates/minute** and **60 creates/hour**.
+- **Paid, card-on-file, or billing-exempt organizations** — organizations with
+  a saved payment card (`organizations.has_payment_method = true`), an active
+  paid plan (`payg`, `pro`, or `max` in status `active`, `trialing`, or
+  `past_due`), `billing_exempt = true`, or `rate_card = 'unlimited'`:
+  **120 creates/minute** and **1,000 creates/hour**.
+
+`codewire-billing` keeps `organizations.has_payment_method` synced with Stripe
+whenever a card setup finishes, a card is removed, saved cards are listed, or
+payment methods are reconciled from Stripe. If the tier lookup or counter read
+fails, orchestration fails closed with `503 rate_limit_unavailable`.
+
+Effective cap precedence (highest wins):
+
+1. Per-user `rate_limit_overrides` row for `(user_id, name)` — can raise a
+   specific user above the tier default or throttle an individual user below it.
+2. Global `rate_limit_settings` row for `name`.
+3. Paid / card-on-file / billing-exempt tier default (120/min, 1,000/hr) when
+   the target organization qualifies.
+4. Free default (10/min, 60/hr).
+
+To set a per-user override in SQL:
+
+```sql
+INSERT INTO rate_limit_overrides (user_id, name, max_requests, updated_by)
+VALUES ('<user-id>', 'sandbox_create', 250, 'operator')
+ON CONFLICT (user_id, name) DO UPDATE
+   SET max_requests = EXCLUDED.max_requests, updated_by = EXCLUDED.updated_by,
+       updated_at = now();
+```
+
+Deleting the row returns the user to the global setting or organization tier
+default.
+
 ## Workspace storage
 
 | Variable | Required | Meaning | Example |

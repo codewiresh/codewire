@@ -50,6 +50,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-allowance-draw` | not yet observed (#6659) | not yet observed |
 | `billing-plan-switch-and-cancel` | not yet observed (#6659) | not yet observed |
 | `billing-plan-quotas` | not yet observed (#6659) | not yet observed |
+| `billing-create-rate-limits` | not yet observed (#7338) | not yet observed |
 
 ## Before the walk
 
@@ -647,4 +648,37 @@ Issue: #6659.
 - **Gotchas:** existing running Sandboxes or members above a lower plan's cap
   after a downgrade are never forcibly deleted; only new creates/starts and
   invitations are gated.
+- **Observed:** not yet observed.
+
+## 17. `billing-create-rate-limits`: paid and card-on-file sandbox creation rate limits
+
+Issue: #7338. The configuration and precedence rules are in
+[`docs/CONFIGURATION.md`](../CONFIGURATION.md#sandbox-creation-limits).
+
+- **Entry points:** `cw create --cloud`, `POST /organizations/{org_id}/environments`,
+  and `CreateEnvironment` on the Connect API.
+- **States to exercise:**
+  - free organization with no saved card, no active paid plan, and no billing
+    exemption: stays capped at 10 sandbox creates a minute (`sandbox_create`)
+    and 60 an hour (`sandbox_create_hourly`);
+  - organization with a saved card on file (`organizations.has_payment_method = true`),
+    an active paid plan (`payg`, `pro`, or `max`), `billing_exempt = true`, or
+    the `unlimited` rate card: defaults automatically to 120 creates a minute
+    and 1,000 an hour, admitting a 100-way concurrent burst without manual
+    `rate_limit_overrides` SQL;
+  - removing the last saved card from an organization with no active paid plan:
+    refreshes `organizations.has_payment_method = false` so subsequent creates
+    return to the 10/min and 60/hr defaults;
+  - per-user `rate_limit_overrides` and global `rate_limit_settings` rows:
+    per-user overrides take highest precedence (both raising above 120/min and
+    throttling a paid user below 10/min), followed by global
+    `rate_limit_settings`, followed by the organization's tier default.
+- **Driving it:** on Dev, issue more than 10 sandbox creates in a minute against
+  a free/no-card organization (expecting 429 `rate_limited` after 10), then run
+  a burst above 10 (up to 100 concurrent creates) against a paid/card-on-file
+  organization without any `rate_limit_overrides` row.
+- **Proof:** the free organization refuses the 11th create with "at most 10
+  sandbox creates a minute"; the paid/card-on-file organization admits up to
+  120/min and 1,000/hr with zero Stripe API calls on the create path, and an
+  explicit `rate_limit_overrides` row still overrides the effective cap.
 - **Observed:** not yet observed.

@@ -174,27 +174,31 @@ impl StripeHandle {
         if !self.is_configured() {
             return Ok(None);
         }
-        let Some(customer_id) = Self::org_customer_id(pool, org_id).await? else {
-            return Ok(None);
-        };
-        match self
-            .try_customer_invoice_default(&customer_id, expand)
-            .await?
-        {
-            CustomerDefaultLookup::MissingCustomer => Ok(None),
-            CustomerDefaultLookup::Found(resolved) => Ok(Some(resolved)),
-            CustomerDefaultLookup::Unset => {
-                if let Some(sub_id) = Self::org_active_subscription_id(pool, org_id).await?
-                    && let Some(resolved) = self
-                        .try_subscription_default_payment_method(&customer_id, &sub_id, expand)
-                        .await?
-                {
-                    return Ok(Some(resolved));
+        let resolved = match Self::org_customer_id(pool, org_id).await? {
+            None => None,
+            Some(customer_id) => match self
+                .try_customer_invoice_default(&customer_id, expand)
+                .await?
+            {
+                CustomerDefaultLookup::MissingCustomer => None,
+                CustomerDefaultLookup::Found(resolved) => Some(resolved),
+                CustomerDefaultLookup::Unset => {
+                    if let Some(sub_id) = Self::org_active_subscription_id(pool, org_id).await?
+                        && let Some(resolved) = self
+                            .try_subscription_default_payment_method(&customer_id, &sub_id, expand)
+                            .await?
+                    {
+                        Some(resolved)
+                    } else {
+                        self.try_attached_card_payment_method(&customer_id, expand)
+                            .await?
+                    }
                 }
-                self.try_attached_card_payment_method(&customer_id, expand)
-                    .await
-            }
-        }
+            },
+        };
+        crate::cards::sync_org_has_payment_method_best_effort(pool, org_id, resolved.is_some())
+            .await;
+        Ok(resolved)
     }
 
     /// The organization's Stripe customer ID, if it has one.

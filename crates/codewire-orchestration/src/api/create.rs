@@ -19,16 +19,17 @@ use sqlx::{PgPool, Row};
 use super::ApiState;
 use super::environments::{
     ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, OrgQuota, admission_quota, coded,
-    require_org_member, scan_environment, take_user_rate_limit, trigger_environment,
+    require_org_member, scan_environment, trigger_environment,
 };
 use crate::confidential_storage::require_confidential_access;
 use crate::egress::confidential_hold;
 use crate::repository_mount::validate_repository_mounts;
 use crate::runtime::Isolation;
 use crate::worker::create::SandboxWorkerCfg;
-use codewire_server_core::rate_limit;
 
 mod environment_name;
+mod rate_limits;
+pub(crate) use rate_limits::take_create_limits;
 
 /// Confidential volumes keep their own, smaller limit: the guest-encrypted
 /// raw-block profile is sized at create and never expands (#3554 leaves it
@@ -1397,18 +1398,6 @@ fn require_network_policies(
     }
 }
 
-/// Counts one Sandbox create against both of its limits (#3297): ten a
-/// minute and sixty an hour per user, at the counts in force.
-pub(crate) async fn take_create_limits(pool: &PgPool, user_id: &str) -> AppResult<()> {
-    for limit in [
-        &rate_limit::SANDBOX_CREATE,
-        &rate_limit::SANDBOX_CREATE_HOURLY,
-    ] {
-        take_user_rate_limit(pool, limit, user_id, "sandbox creates").await?;
-    }
-    Ok(())
-}
-
 /// The create API's span: the environment id is recorded once the row exists.
 #[tracing::instrument(
     level = "debug",
@@ -1482,7 +1471,7 @@ pub(crate) async fn create_environment_core(
         }
     };
 
-    take_create_limits(pool, &user.user_id).await?;
+    take_create_limits(pool, &user.user_id, org_id).await?;
 
     ensure_current_platform_runtime_support(&body)?;
     validate_environment_repository_mounts(&body.project_spec.repositories)?;

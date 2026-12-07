@@ -304,10 +304,14 @@ async fn handle_checkout_completed(
                 })
                 .await
                 {
-                    Ok(()) => tracing::info!(
-                        customer_id,
-                        "billing: payment method added via setup checkout"
-                    ),
+                    Ok(()) => {
+                        crate::cards::sync_org_has_payment_method_best_effort(pool, &org_id, true)
+                            .await;
+                        tracing::info!(
+                            customer_id,
+                            "billing: payment method added via setup checkout"
+                        );
+                    }
                     Err(e) => {
                         tracing::error!(error = ?e, "billing: failed to set default payment method from setup")
                     }
@@ -621,7 +625,7 @@ async fn handle_credit_checkout(
             "default-payment-method",
             &[org_id, &customer_id, &payment_method_id],
         );
-        if let Err(error) = run_organization_billing_mutation(pool, org_id, async {
+        match run_organization_billing_mutation(pool, org_id, async {
             state
                 .stripe
                 .set_default_payment_method(&customer_id, &payment_method_id, &idempotency_key)
@@ -630,11 +634,16 @@ async fn handle_credit_checkout(
         })
         .await
         {
-            tracing::error!(
-                ?error,
-                org_id,
-                "billing: failed to save the credit checkout card"
-            );
+            Ok(()) => {
+                crate::cards::sync_org_has_payment_method_best_effort(pool, org_id, true).await;
+            }
+            Err(error) => {
+                tracing::error!(
+                    ?error,
+                    org_id,
+                    "billing: failed to save the credit checkout card"
+                );
+            }
         }
     }
     settle_after_new_card(state, org_id).await

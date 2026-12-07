@@ -427,7 +427,11 @@ pub(crate) async fn promote_subscription_default_payment_method(
             .customer_invoice_default_payment_method(customer_id)
             .await
         {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => {
+                crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true)
+                    .await;
+                return;
+            }
             Ok(None) => {}
             Err(_) => {
                 tracing::warn!(
@@ -453,12 +457,15 @@ pub(crate) async fn promote_subscription_default_payment_method(
     })
     .await
     {
-        Ok(()) => tracing::info!(
-            org_id,
-            customer_id,
-            subscription_id = %sub.id,
-            "billing: set customer default payment method from plan subscription"
-        ),
+        Ok(()) => {
+            crate::cards::sync_org_has_payment_method_best_effort(&state.pool, org_id, true).await;
+            tracing::info!(
+                org_id,
+                customer_id,
+                subscription_id = %sub.id,
+                "billing: set customer default payment method from plan subscription"
+            );
+        }
         Err(error) => tracing::error!(
             ?error,
             org_id,

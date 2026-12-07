@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::oneshot;
 
-use super::{Decision, Limit, counted};
+use super::{Decision, DefaultTier, Limit, counted};
 
 /// Upper bound on a single coalesced SQL increment so `i32` conversion never
 /// overflows and one huge burst cannot starve fairness indefinitely.
@@ -33,9 +33,16 @@ struct BatchKey {
 
 type WaiterTx = oneshot::Sender<Result<Decision, String>>;
 
+struct Waiter {
+    tx: WaiterTx,
+    /// Fallback code default for this caller's tier when neither
+    /// `rate_limit_overrides` nor `rate_limit_settings` specifies a count.
+    default_max: i32,
+}
+
 struct KeyQueue {
     in_flight: bool,
-    pending: Vec<WaiterTx>,
+    pending: Vec<Waiter>,
 }
 
 type BatcherMap = Mutex<HashMap<BatchKey, Arc<Mutex<KeyQueue>>>>;
@@ -53,12 +60,15 @@ fn pool_identity(pool: &PgPool) -> usize {
 struct BatchConsumeRow {
     count: i32,
     last_request: i64,
-    max_requests: i32,
+    /// Configured `rate_limit_overrides` or `rate_limit_settings` count, or
+    /// `None` when each caller's tier code default applies.
+    configured_max: Option<i32>,
     now_ms: i64,
 }
 
-/// Atomically resolves `max_in_force`, reads `clock_timestamp()`, and increments
-/// `rate_limit.count` by `delta` (`>= 1`) in one Postgres round trip.
+/// Atomically resolves any configured override/setting, reads
+/// `clock_timestamp()`, and increments `rate_limit.count` by `delta` (`>= 1`)
+/// in one Postgres round trip.
 async fn consume_n_for_user(
     connection: &mut PgConnection,
     limit: &Limit,
@@ -74,32 +84,30 @@ async fn consume_n_for_user(
                           (SELECT max_requests FROM rate_limit_overrides
                             WHERE user_id = $2 AND name = $3),
                           (SELECT max_requests FROM rate_limit_settings
-                            WHERE name = $3),
-                          $4
-                      ) AS max_requests,
+                            WHERE name = $3)
+                      ) AS configured_max,
                       (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000))::bigint AS now_ms
            ),
            upserted AS (
                INSERT INTO rate_limit (id, key, count, last_request)
-               SELECT $1, $5, $6, params.now_ms
+               SELECT $1, $4, $5, params.now_ms
                  FROM params
                ON CONFLICT (key) DO UPDATE SET
-                   count = CASE WHEN rate_limit.last_request < (SELECT now_ms - $7 FROM params)
-                                THEN $6
-                                ELSE rate_limit.count + $6 END,
-                   last_request = CASE WHEN rate_limit.last_request < (SELECT now_ms - $7 FROM params)
+                   count = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
+                                THEN $5
+                                ELSE rate_limit.count + $5 END,
+                   last_request = CASE WHEN rate_limit.last_request < (SELECT now_ms - $6 FROM params)
                                        THEN (SELECT now_ms FROM params)
                                        ELSE rate_limit.last_request END
                RETURNING count, last_request
            )
-           SELECT upserted.count, upserted.last_request, params.max_requests, params.now_ms
+           SELECT upserted.count, upserted.last_request, params.configured_max, params.now_ms
              FROM upserted
              CROSS JOIN params"#,
     )
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(override_user)
     .bind(limit.name)
-    .bind(limit.default_max)
     .bind(&key)
     .bind(delta)
     .bind(window_ms)
@@ -108,29 +116,37 @@ async fn consume_n_for_user(
     Ok((row, window_ms))
 }
 
-fn decision_from_row(row: &BatchConsumeRow, window_ms: i64, count: i32) -> Decision {
+fn decision_from_row(
+    row: &BatchConsumeRow,
+    window_ms: i64,
+    count: i32,
+    default_max: i32,
+) -> Decision {
+    let max = row.configured_max.unwrap_or(default_max);
     let now = DateTime::<Utc>::from_timestamp_millis(row.now_ms).unwrap_or_else(Utc::now);
     let resets_at =
         DateTime::<Utc>::from_timestamp_millis(row.last_request.saturating_add(window_ms))
             .unwrap_or(now);
     Decision {
-        allowed: count <= row.max_requests,
+        allowed: count <= max,
         count,
-        max: row.max_requests,
+        max,
         resets_at,
     }
 }
 
 /// Counts one request by `user_id` against `limit` in a single database round
-/// trip on `connection`.
+/// trip on `connection`, falling back to `default_max` when no override or
+/// global setting is configured.
 pub(super) async fn take_one_for_user(
     connection: &mut PgConnection,
     limit: &Limit,
     user_id: &str,
+    default_max: i32,
 ) -> Result<Decision, sqlx::Error> {
     let result = consume_n_for_user(connection, limit, user_id, 1)
         .await
-        .map(|(row, window_ms)| decision_from_row(&row, window_ms, row.count));
+        .map(|(row, window_ms)| decision_from_row(&row, window_ms, row.count, default_max));
     counted(limit, result)
 }
 
@@ -158,7 +174,7 @@ impl Drop for LeaderGuard {
         }
         let has_waiters = {
             let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.pending.retain(|tx| !tx.is_closed());
+            guard.pending.retain(|waiter| !waiter.tx.is_closed());
             if guard.pending.is_empty() {
                 guard.in_flight = false;
                 false
@@ -202,9 +218,9 @@ fn remove_if_idle(key: &BatchKey, queue: &Arc<Mutex<KeyQueue>>) {
     }
 }
 
-fn take_next_batch(key: &BatchKey, queue: &Arc<Mutex<KeyQueue>>) -> Option<Vec<WaiterTx>> {
+fn take_next_batch(key: &BatchKey, queue: &Arc<Mutex<KeyQueue>>) -> Option<Vec<Waiter>> {
     let mut guard = queue.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.pending.retain(|tx| !tx.is_closed());
+    guard.pending.retain(|waiter| !waiter.tx.is_closed());
     if guard.pending.is_empty() {
         guard.in_flight = false;
         drop(guard);
@@ -215,16 +231,11 @@ fn take_next_batch(key: &BatchKey, queue: &Arc<Mutex<KeyQueue>>) -> Option<Vec<W
     Some(guard.pending.drain(..take).collect())
 }
 
-async fn execute_follower_batch(
-    pool: &PgPool,
-    limit: &Limit,
-    user_id: &str,
-    waiters: Vec<WaiterTx>,
-) {
+async fn execute_follower_batch(pool: &PgPool, limit: &Limit, user_id: &str, waiters: Vec<Waiter>) {
     let Ok(delta) = i32::try_from(waiters.len()) else {
-        for tx in waiters {
+        for waiter in waiters {
             // Receiver may have been dropped on client disconnect.
-            let _ = tx.send(Err("rate limit batch overflow".to_owned()));
+            let _ = waiter.tx.send(Err("rate limit batch overflow".to_owned()));
         }
         return;
     };
@@ -237,19 +248,19 @@ async fn execute_follower_batch(
     match result {
         Ok((row, window_ms)) => {
             let start_count = row.count.saturating_sub(delta.saturating_sub(1));
-            for (index, tx) in waiters.into_iter().enumerate() {
+            for (index, waiter) in waiters.into_iter().enumerate() {
                 let offset = i32::try_from(index).unwrap_or(i32::MAX);
                 let my_count = start_count.saturating_add(offset);
-                let decision = decision_from_row(&row, window_ms, my_count);
+                let decision = decision_from_row(&row, window_ms, my_count, waiter.default_max);
                 // Receiver may have been dropped on client disconnect.
-                let _ = tx.send(Ok(decision));
+                let _ = waiter.tx.send(Ok(decision));
             }
         }
         Err(error) => {
             let message = error.to_string();
-            for tx in waiters {
+            for waiter in waiters {
                 // Receiver may have been dropped on client disconnect.
-                let _ = tx.send(Err(message.clone()));
+                let _ = waiter.tx.send(Err(message.clone()));
             }
         }
     }
@@ -274,14 +285,30 @@ async fn drain_pending_batches(
     guard.disarm();
 }
 
-/// Counts one request by `user_id` against `limit`, coalescing concurrent
-/// in-process bursts for the same `(pool, limit, user_id)` into a single atomic
-/// Postgres increment without adding delay to uncontended requests.
+/// Counts one request by `user_id` against `limit` at [`DefaultTier::Free`],
+/// coalescing concurrent in-process bursts for the same
+/// `(pool, limit, user_id)` into a single atomic Postgres increment without
+/// adding delay to uncontended requests.
 pub async fn take_for_user_batched(
     pool: &PgPool,
     limit: &Limit,
     user_id: &str,
 ) -> Result<Decision, sqlx::Error> {
+    take_for_user_batched_for_tier(pool, limit, user_id, DefaultTier::Free).await
+}
+
+/// Counts one request by `user_id` against `limit`, using `tier` to choose the
+/// fallback code default when neither `rate_limit_overrides` nor
+/// `rate_limit_settings` specifies a count (#7338). Concurrent in-process
+/// bursts for the same `(pool, limit, user_id)` coalesce into a single atomic
+/// Postgres increment while evaluating each waiter against its own tier default.
+pub async fn take_for_user_batched_for_tier(
+    pool: &PgPool,
+    limit: &Limit,
+    user_id: &str,
+    tier: DefaultTier,
+) -> Result<Decision, sqlx::Error> {
+    let default_max = limit.default_max_for_tier(tier);
     let key = BatchKey {
         pool_id: pool_identity(pool),
         limit_name: limit.name,
@@ -300,7 +327,7 @@ pub async fn take_for_user_batched(
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
             if q.in_flight {
                 let (tx, rx) = oneshot::channel();
-                q.pending.push(tx);
+                q.pending.push(Waiter { tx, default_max });
                 Some(rx)
             } else {
                 q.in_flight = true;
@@ -330,7 +357,7 @@ pub async fn take_for_user_batched(
     };
 
     let leader_result = match pool.acquire().await {
-        Ok(mut conn) => take_one_for_user(&mut conn, limit, user_id).await,
+        Ok(mut conn) => take_one_for_user(&mut conn, limit, user_id, default_max).await,
         Err(error) => counted(limit, Err(error)),
     };
 
@@ -388,5 +415,58 @@ mod tests {
                 "closed pool must fail closed for every caller in the batch"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn batched_paid_tier_rate_limit_fails_closed_on_closed_pool() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/unused")
+            .unwrap();
+        pool.close().await;
+        let limit = super::super::SANDBOX_CREATE;
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                take_for_user_batched_for_tier(
+                    &pool,
+                    &limit,
+                    "closed-pool-paid-user",
+                    DefaultTier::Paid,
+                )
+                .await
+            }));
+        }
+        for task in tasks {
+            assert!(
+                task.await.unwrap().is_err(),
+                "closed pool must fail closed for paid tier callers too"
+            );
+        }
+    }
+
+    #[test]
+    fn decision_from_row_honors_configured_max_over_tier_default() {
+        let row_unconfigured = BatchConsumeRow {
+            count: 50,
+            last_request: 1_793_712_000_000,
+            configured_max: None,
+            now_ms: 1_793_712_005_000,
+        };
+        let free = decision_from_row(&row_unconfigured, 60_000, 50, 10);
+        assert!(!free.allowed && free.max == 10);
+        let paid = decision_from_row(&row_unconfigured, 60_000, 50, 120);
+        assert!(paid.allowed && paid.max == 120);
+
+        // An explicit per-user override or global setting overrides the paid default.
+        let row_throttled = BatchConsumeRow {
+            configured_max: Some(5),
+            ..row_unconfigured
+        };
+        let throttled = decision_from_row(&row_throttled, 60_000, 6, 120);
+        assert!(!throttled.allowed && throttled.max == 5);
     }
 }

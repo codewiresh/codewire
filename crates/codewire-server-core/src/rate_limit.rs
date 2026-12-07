@@ -13,7 +13,20 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 
 mod batch;
-pub use batch::take_for_user_batched;
+pub use batch::{take_for_user_batched, take_for_user_batched_for_tier};
+
+/// Organization billing tier that selects a tier-aware limit's fallback code
+/// default when neither `rate_limit_overrides` nor `rate_limit_settings`
+/// applies (#7338).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultTier {
+    /// Free organization with no saved payment method, no active paid plan,
+    /// and no billing exemption.
+    Free,
+    /// Organization with a saved payment card, an active paid plan
+    /// (`payg`, `pro`, `max`), or billing exemption.
+    Paid,
+}
 
 /// A named limit: at most `default_max` requests per `window_secs`, counted
 /// under keys `<key_prefix>:<subject>`.
@@ -26,6 +39,10 @@ pub struct Limit {
     pub key_prefix: &'static str,
     pub window_secs: i64,
     pub default_max: i32,
+    /// Higher fallback default for [`DefaultTier::Paid`] organizations when no
+    /// per-user override or global setting is configured (#7338). `None` keeps
+    /// `default_max` for every tier.
+    pub paid_default_max: Option<i32>,
     /// Counted per user, so a per-user override applies.
     pub per_user: bool,
 }
@@ -35,25 +52,37 @@ impl Limit {
     pub fn key(&self, subject: &str) -> String {
         format!("{}:{subject}", self.key_prefix)
     }
+
+    /// The code default for `tier` when neither `rate_limit_overrides` nor
+    /// `rate_limit_settings` specifies a count.
+    pub const fn default_max_for_tier(&self, tier: DefaultTier) -> i32 {
+        match (tier, self.paid_default_max) {
+            (DefaultTier::Paid, Some(paid_max)) => paid_max,
+            _ => self.default_max,
+        }
+    }
 }
 
-/// Sandbox creates per user, as before named limits.
+/// Sandbox creates per user: 10/min for free/no-card organizations (#3297),
+/// 120/min for paid, card-on-file, or billing-exempt organizations (#7338).
 pub const SANDBOX_CREATE: Limit = Limit {
     name: "sandbox_create",
     key_prefix: "env_create",
     window_secs: 60,
     default_max: 10,
+    paid_default_max: Some(120),
     per_user: true,
 };
 
-/// Sandbox creates per user in an hour (#3297 item 17), beside the
-/// per-minute [`SANDBOX_CREATE`], so a steady stream under ten a minute still
-/// stops at sixty an hour.
+/// Sandbox creates per user in an hour (#3297 item 17, #7338): 60/hr for
+/// free/no-card organizations, 1,000/hr for paid, card-on-file, or
+/// billing-exempt organizations.
 pub const SANDBOX_CREATE_HOURLY: Limit = Limit {
     name: "sandbox_create_hourly",
     key_prefix: "env_create_hourly",
     window_secs: 3_600,
     default_max: 60,
+    paid_default_max: Some(1_000),
     per_user: true,
 };
 
@@ -63,6 +92,7 @@ pub const SANDBOX_START: Limit = Limit {
     key_prefix: "env_start",
     window_secs: 60,
     default_max: 10,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -72,6 +102,7 @@ pub const SNAPSHOT_CREATE: Limit = Limit {
     key_prefix: "snapshot_create",
     window_secs: 60,
     default_max: 10,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -82,6 +113,7 @@ pub const ENVIRONMENT_RESTORE: Limit = Limit {
     key_prefix: "env_restore",
     window_secs: 60,
     default_max: 10,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -93,6 +125,7 @@ pub const ADMIN_ACCOUNT_DELETE: Limit = Limit {
     key_prefix: "admin_account_delete",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -104,6 +137,7 @@ pub const ADMIN_ORGANIZATION_DELETE: Limit = Limit {
     key_prefix: "admin_organization_delete",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -115,6 +149,7 @@ pub const USER_TOKEN_ISSUE: Limit = Limit {
     key_prefix: "user_token_issue",
     window_secs: 3_600,
     default_max: 30,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -126,6 +161,7 @@ pub const CARD_SETUP_ORGANIZATION: Limit = Limit {
     key_prefix: "card_setup_org",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -137,6 +173,7 @@ pub const CARD_SETUP_USER: Limit = Limit {
     key_prefix: "card_setup_user",
     window_secs: 86_400,
     default_max: 20,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -153,6 +190,7 @@ pub const CARD_SETUP_ADDRESS: Limit = Limit {
     key_prefix: "card_setup_address",
     window_secs: 3_600,
     default_max: 60,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -163,6 +201,7 @@ pub const SIGNUP: Limit = Limit {
     key_prefix: "signup",
     window_secs: 3_600,
     default_max: 100,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -177,6 +216,7 @@ pub const SIGNUP_ADDRESS: Limit = Limit {
     key_prefix: "signup_address",
     window_secs: 3_600,
     default_max: 30,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -188,6 +228,7 @@ pub const ORG_CREATE: Limit = Limit {
     key_prefix: "org_create",
     window_secs: 86_400,
     default_max: 5,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -200,6 +241,7 @@ pub const MAIL_PASSWORD_RESET: Limit = Limit {
     key_prefix: "mail_password_reset",
     window_secs: 3_600,
     default_max: 3,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -211,6 +253,7 @@ pub const MAIL_VERIFICATION: Limit = Limit {
     key_prefix: "mail_verification",
     window_secs: 3_600,
     default_max: 3,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -222,6 +265,7 @@ pub const INVITATION_LOOKUP: Limit = Limit {
     key_prefix: "invitation_lookup",
     window_secs: 60,
     default_max: 30,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -233,6 +277,7 @@ pub const OPERATOR_NOTICE: Limit = Limit {
     key_prefix: "operator_notice",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -244,6 +289,7 @@ pub const OPERATOR_FEEDBACK_NOTICE: Limit = Limit {
     key_prefix: "operator_feedback_notice",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -254,6 +300,7 @@ pub const OPERATOR_PURCHASE_NOTICE: Limit = Limit {
     key_prefix: "operator_purchase_notice",
     window_secs: 3_600,
     default_max: 10,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -266,6 +313,7 @@ pub const API_KEY_REFUSED_AUDIT: Limit = Limit {
     key_prefix: "api_key_refused",
     window_secs: 60,
     default_max: 1,
+    paid_default_max: None,
     per_user: false,
 };
 
@@ -279,6 +327,7 @@ pub const AUDIT_GROUPED_READ: Limit = Limit {
     key_prefix: "audit_grouped_read",
     window_secs: 60,
     default_max: 30,
+    paid_default_max: None,
     per_user: true,
 };
 
@@ -383,11 +432,23 @@ pub async fn consume(
 }
 
 /// The count in force for `limit`: `user_id`'s override where the limit is
-/// counted per user, else the admin's global count, else the code default.
+/// counted per user, else the admin's global count, else the free default.
 pub async fn max_in_force(
     connection: &mut PgConnection,
     limit: &Limit,
     user_id: Option<&str>,
+) -> Result<i32, sqlx::Error> {
+    max_in_force_for_tier(connection, limit, user_id, DefaultTier::Free).await
+}
+
+/// The count in force for `limit` and `tier`: `user_id`'s override where the
+/// limit is counted per user, else the admin's global count, else the tier's
+/// code default ([`Limit::default_max_for_tier`]).
+pub async fn max_in_force_for_tier(
+    connection: &mut PgConnection,
+    limit: &Limit,
+    user_id: Option<&str>,
+    tier: DefaultTier,
 ) -> Result<i32, sqlx::Error> {
     let user_id = user_id.filter(|_| limit.per_user);
     let set: Option<i32> = sqlx::query_scalar(
@@ -400,18 +461,30 @@ pub async fn max_in_force(
     .bind(limit.name)
     .fetch_one(connection)
     .await?;
-    Ok(set.unwrap_or(limit.default_max))
+    Ok(set.unwrap_or_else(|| limit.default_max_for_tier(tier)))
 }
 
 /// Counts one request by `user_id` against a per-user `limit`, at the count
-/// in force for them. The time is the database's, so replicas whose clocks
+/// in force for them (using the free code default when no override or global
+/// setting applies). The time is the database's, so replicas whose clocks
 /// differ agree on where a window starts and ends.
 pub async fn take_for_user(
     connection: &mut PgConnection,
     limit: &Limit,
     user_id: &str,
 ) -> Result<Decision, sqlx::Error> {
-    batch::take_one_for_user(connection, limit, user_id).await
+    take_for_user_with_tier(connection, limit, user_id, DefaultTier::Free).await
+}
+
+/// Counts one request by `user_id` against a per-user `limit` using `tier`
+/// when neither a per-user override nor a global setting is configured.
+pub async fn take_for_user_with_tier(
+    connection: &mut PgConnection,
+    limit: &Limit,
+    user_id: &str,
+    tier: DefaultTier,
+) -> Result<Decision, sqlx::Error> {
+    batch::take_one_for_user(connection, limit, user_id, limit.default_max_for_tier(tier)).await
 }
 
 /// Counts one request against a limit with no per-user count, such as the
@@ -508,6 +581,7 @@ mod tests {
             key_prefix: "test_counted",
             window_secs: 60,
             default_max: 1,
+            paid_default_max: None,
             per_user: false,
         };
         let refusals = || {
@@ -618,5 +692,23 @@ mod tests {
         // At or past the reset a client still waits a second, never zero.
         assert_eq!(decision.retry_after_secs(at("2026-11-13T15:00:00Z")), 1);
         assert_eq!(decision.retry_after_secs(at("2026-11-13T15:10:00Z")), 1);
+    }
+
+    #[test]
+    fn default_max_for_tier_raises_only_sandbox_create_limits_for_paid_orgs() {
+        assert_eq!(SANDBOX_CREATE.default_max_for_tier(DefaultTier::Free), 10);
+        assert_eq!(SANDBOX_CREATE.default_max_for_tier(DefaultTier::Paid), 120);
+        assert_eq!(
+            SANDBOX_CREATE_HOURLY.default_max_for_tier(DefaultTier::Free),
+            60
+        );
+        assert_eq!(
+            SANDBOX_CREATE_HOURLY.default_max_for_tier(DefaultTier::Paid),
+            1_000
+        );
+        // Non-tiered limits keep their free default across all tiers.
+        assert_eq!(SANDBOX_START.default_max_for_tier(DefaultTier::Paid), 10);
+        assert_eq!(SNAPSHOT_CREATE.default_max_for_tier(DefaultTier::Paid), 10);
+        assert_eq!(ORG_CREATE.default_max_for_tier(DefaultTier::Paid), 5);
     }
 }

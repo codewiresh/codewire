@@ -1430,3 +1430,89 @@ async fn db_card_setup_with_unactivated_user_or_pending_plan_does_not_charge() {
     assert!(harness.fake.lock().unwrap().charged.is_empty());
     assert_eq!(purchases(&pool, org).await, 0);
 }
+
+async fn cached_has_payment_method(pool: &PgPool, org_id: &str) -> bool {
+    sqlx::query_scalar("SELECT has_payment_method FROM organizations WHERE id = $1")
+        .bind(org_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn db_card_setup_removal_and_list_sync_cached_has_payment_method() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let owner = seed(&pool, "owner").await;
+    let harness = Harness::new(pool.clone(), &owner).await;
+    let (state, user, org) = (&harness.state, owner.user(), owner.organization_id.as_str());
+
+    // Start with zero cards in Stripe and false in Postgres.
+    {
+        let mut fake = harness.fake.lock().unwrap();
+        fake.cards.clear();
+        fake.default = None;
+    }
+    assert!(!cached_has_payment_method(&pool, org).await);
+
+    // Unconfirmed SetupIntent fails and leaves has_payment_method = false.
+    let intent = begun(
+        &begin_card_setup(state, &user, org, CARD_ONLY, ADDRESS)
+            .await
+            .unwrap(),
+    );
+    harness.fake.lock().unwrap().setup_status = "requires_action";
+    assert!(finish_card_setup(state, &user, org, &intent).await.is_err());
+    assert!(!cached_has_payment_method(&pool, org).await);
+
+    // Succeeded finish_card_setup flips has_payment_method = true.
+    harness.fake.lock().unwrap().setup_status = "succeeded";
+    finish_card_setup(state, &user, org, &intent).await.unwrap();
+    assert!(cached_has_payment_method(&pool, org).await);
+
+    // Removing one card while another remains keeps has_payment_method = true.
+    harness
+        .fake
+        .lock()
+        .unwrap()
+        .cards
+        .push(("pm_second".into(), "9999".into()));
+    remove_card(state, &user, org, "pm_new").await.unwrap();
+    assert!(cached_has_payment_method(&pool, org).await);
+
+    // Removing the last card refreshes has_payment_method = false.
+    remove_card(state, &user, org, "pm_second").await.unwrap();
+    assert!(!cached_has_payment_method(&pool, org).await);
+
+    // list_cards reconciles cached state against Stripe in both directions.
+    harness
+        .fake
+        .lock()
+        .unwrap()
+        .cards
+        .push(("pm_synced".into(), "4242".into()));
+    list_cards(state, &user, org).await.unwrap();
+    assert!(cached_has_payment_method(&pool, org).await);
+
+    harness.fake.lock().unwrap().cards.clear();
+    list_cards(state, &user, org).await.unwrap();
+    assert!(!cached_has_payment_method(&pool, org).await);
+
+    // org_has_payment_method also reconciles cached state against Stripe.
+    {
+        let mut fake = harness.fake.lock().unwrap();
+        fake.cards.push(("pm_reconciled".into(), "1234".into()));
+        fake.default = Some("pm_reconciled".into());
+    }
+    assert!(state.stripe.org_has_payment_method(&pool, org).await);
+    assert!(cached_has_payment_method(&pool, org).await);
+
+    {
+        let mut fake = harness.fake.lock().unwrap();
+        fake.cards.clear();
+        fake.default = None;
+    }
+    assert!(!state.stripe.org_has_payment_method(&pool, org).await);
+    assert!(!cached_has_payment_method(&pool, org).await);
+}

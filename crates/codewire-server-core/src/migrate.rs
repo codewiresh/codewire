@@ -110,6 +110,7 @@ mod tests {
     mod organization_confidential_environments;
     mod organization_dedicated_cpu;
     mod organization_gvisor_environments;
+    mod organization_has_payment_method;
     mod organization_systemd_environments;
     mod owner_sources;
     mod placeholder_keys;
@@ -149,9 +150,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0102.
+    // (which equals the 41-migration history it replaced), 0002 to 0103.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "3b86cd1b4d85c4b5e9b3922c7b98ee58904a57d816541e82b877bc95d8c3b7af";
+        "060f0416978c1ba6a76f8f0fc23ce436dd5f58dc223589ce1c6cee75283cd79f";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -377,6 +378,8 @@ mod tests {
     const APPLIED_CHECKPOINT_RESTORE_INTERCEPTION_CA_CHECKSUM: &str = "aeb1cc69b7cd0459d31e8e995d0d8c15618f7c609eba8b8f335017f1ab77d6e58c5b697e891c561c4480d6b3c0a0d1a8";
     // SHA-384 of 0102_fix_sendblue_lock_owner_org_id.sql (#6875).
     const APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM: &str = "2416ed0050fe8a8d436adebd7537f94cbe775e54668d3135d05587a2d373e5b60dda0c8ce8cabb2836de0b30a4ecf3a3";
+    // SHA-384 of 0103_organization_has_payment_method.sql (#7338).
+    const APPLIED_ORGANIZATION_HAS_PAYMENT_METHOD_CHECKSUM: &str = "909762760f3fa560139223b1da0b96d1d761917c7be8a6a90f31f9c23ad786a19dd1acc5b0cf64dfb303441c8718ddf9";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1562,6 +1565,7 @@ mod tests {
             (100, APPLIED_SENDBLUE_PHONE_PAIRING_CHECKSUM),
             (101, APPLIED_CHECKPOINT_RESTORE_INTERCEPTION_CA_CHECKSUM),
             (102, APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM),
+            (103, APPLIED_ORGANIZATION_HAS_PAYMENT_METHOD_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1702,8 +1706,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 102
-                    && first.iter().map(|migration| migration.0).eq(1..=102)
+                first.len() == 103
+                    && first.iter().map(|migration| migration.0).eq(1..=103)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

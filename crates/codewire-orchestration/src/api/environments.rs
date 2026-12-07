@@ -1028,7 +1028,19 @@ pub(crate) async fn take_user_rate_limit(
     user_id: &str,
     what: &str,
 ) -> AppResult<()> {
-    let decision = rate_limit::take_for_user_batched(pool, limit, user_id)
+    take_user_rate_limit_for_tier(pool, limit, user_id, rate_limit::DefaultTier::Free, what).await
+}
+
+/// As [`take_user_rate_limit`], selecting the fallback default cap from `tier`
+/// when neither a per-user override nor a global admin setting applies (#7338).
+pub(crate) async fn take_user_rate_limit_for_tier(
+    pool: &PgPool,
+    limit: &rate_limit::Limit,
+    user_id: &str,
+    tier: rate_limit::DefaultTier,
+    what: &str,
+) -> AppResult<()> {
+    let decision = rate_limit::take_for_user_batched_for_tier(pool, limit, user_id, tier)
         .await
         .map_err(|error| {
             tracing::error!(%error, limit = limit.name, "rate limit unavailable");
