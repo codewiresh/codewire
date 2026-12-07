@@ -577,7 +577,7 @@ def member_broker_shape_violations(template: str, member: str) -> list[str]:
 # the resolver, the privilege rule and the TUN init's and its volume's presence;
 # and, since it runs no daemon, from the run directory's volume and mount rules.
 SNAPSHOT_CLEARING = (
-    "- expression: request.name.matches('^cw-snap-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$') && "
+    "- expression: request.name.matches('^cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$') && "
     "has(object.metadata.labels) && 'codewire.sh/type' in object.metadata.labels && "
     "object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' && "
     "has(object.spec.podTemplate.metadata) && has(object.spec.podTemplate.metadata.labels) && "
@@ -2442,9 +2442,11 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             ("the resolver reading the switch alone", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,
                                                              "!variables.hostedEgress || variables.clearing || has(variables.pod.dnsPolicy)",
                                                              "!variables.switchOn || variables.clearing || has(variables.pod.dnsPolicy)")),
-            # codewire#4000: the clearing exception stays exactly the rendered clearing template.
-            ("any cw-snap- template as clearing", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,
-                                                         "-clear$') &&", "-clear') &&")),
+            # codewire#4000, #6819: the clearing exception stays exactly the rendered clearing template.
+            ("any cw-(snap|ckpt|fork)- template as clearing", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,
+                                                                     "-clear$') &&", "-clear') &&")),
+            ("unapproved clearing prefix", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,
+                                                  "(snap|ckpt|fork)", "(snap|ckpt|fork|other)")),
             ("a clearing template with egress", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,
                                                        "size(object.spec.networkPolicy.egress) == 0", "true")),
             ("a clearing template with the egress label", edited("ValidatingAdmissionPolicy", WARM_POOL_TEMPLATE_POLICY,

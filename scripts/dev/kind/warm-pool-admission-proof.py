@@ -1041,6 +1041,10 @@ def clearing_cases() -> list[tuple[str, dict | None, str, dict, str | None]]:
         {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}]}
     return [
         ("on, clearing: Filesystem", ON, "create", filesystem, None),
+        ("on, clearing: Checkpoint Filesystem", ON, "create",
+         mutate(filesystem, lambda t: t["metadata"].__setitem__("name", f"cw-ckpt-{SNAPSHOT_ID}-clear")), None),
+        ("on, clearing: Fork Filesystem", ON, "create",
+         mutate(filesystem, lambda t: t["metadata"].__setitem__("name", f"cw-fork-{SNAPSHOT_ID}-clear")), None),
         ("on, clearing: Block", ON, "create", block, None),
         # The run directory alone keeps it a clearing template.
         ("on, clearing: Filesystem, with a run directory", ON, "create", near(filesystem), None),
@@ -1054,6 +1058,8 @@ def clearing_cases() -> list[tuple[str, dict | None, str, dict, str | None]]:
             "metadata"]["labels"].__setitem__("codewire.sh/type", "workspace")), GATE),
         ("on, clearing: another name", ON, "create",
          near(filesystem, lambda t: t["metadata"].__setitem__("name", "cw-snap-x-clear")), GATE),
+        ("on, clearing: unapproved prefix", ON, "create",
+         near(filesystem, lambda t: t["metadata"].__setitem__("name", f"cw-other-{SNAPSHOT_ID}-clear")), GATE),
         ("on, clearing: with the egress label", ON, "create", near(filesystem, lambda t: t["spec"]["podTemplate"][
             "metadata"]["labels"].__setitem__("codewire.sh/egress", "broker")), ADDRESSES),
         ("off, clearing: Filesystem", OFF, "create", filesystem, None),

@@ -423,12 +423,12 @@ spec:
     # never a workspace, so with hosted egress on it is excepted from the
     # broker arm's shape (the label, the workspace addresses, the resolver,
     # the workspace user and the TUN init and its volume being present), and
-    # only when all of this holds: its exact name, cw-snap-<snapshot UUID>-clear;
+    # only when all of this holds: its exact name, cw-(snap|ckpt|fork)-<UUID>-clear;
     # the snapshot-clearing type on the template and its Pod; no egress label
     # and no hosted-egress-tun; and exactly no ingress and no egress.
     - name: clearing
       expression: >-
-        request.name.matches('^cw-snap-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$') &&
+        request.name.matches('^cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$') &&
         has(object.metadata.labels) && 'codewire.sh/type' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' &&
         has(object.spec.podTemplate.metadata) && has(object.spec.podTemplate.metadata.labels) &&
