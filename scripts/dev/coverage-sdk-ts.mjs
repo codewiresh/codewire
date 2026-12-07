@@ -136,10 +136,20 @@ async function compileWithSourceMaps(workDir) {
   const paths = {};
   const exportsMap = {};
   for (const [key, target] of Object.entries(protoPackage.exports)) {
+    let sourceTarget;
+    if (typeof target === "string") {
+      sourceTarget = target;
+    } else if (target && typeof target === "object" && typeof target.import?.default === "string") {
+      const match = /^\.\/dist\/esm\/([A-Za-z0-9_/*.-]+)\.js$/.exec(target.import.default);
+      if (!match) throw new Error(`Unsupported @codewire/proto-ts export target for ${key}`);
+      sourceTarget = `./src/${match[1]}.ts`;
+    } else {
+      throw new Error(`Unsupported @codewire/proto-ts export entry for ${key}`);
+    }
     paths[key === "." ? "@codewire/proto-ts" : "@codewire/proto-ts/" + key.slice(2)] = [
-      path.resolve(PROTO_DIR, target),
+      path.resolve(PROTO_DIR, sourceTarget),
     ];
-    exportsMap[key] = target.slice(0, -3) + ".js";
+    exportsMap[key] = sourceTarget.slice(0, -3) + ".js";
   }
 
   const sourceRoot = REPO_ROOT;

@@ -1,18 +1,72 @@
 {
   "name": "@codewire/proto-ts",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "private": true,
   "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
   "description": "TypeScript schemas for client-facing codewire contracts and vendored google.rpc error details, generated locally with protoc-gen-es",
+  "files": [
+    "dist",
+    "LICENSE",
+    "LICENSE-APACHE"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./gen/codewire/v1/*": "./src/gen/codewire/v1/*.ts",
-    "./gen/codewire/console/v1/*": "./src/gen/codewire/console/v1/*.ts",
-    "./gen/codewire/admin/v1/*": "./src/gen/codewire/admin/v1/*.ts",
-    "./gen/google/rpc/*": "./src/gen/google/rpc/*.ts"
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./gen/codewire/v1/*": {
+      "import": {
+        "types": "./dist/esm/gen/codewire/v1/*.d.ts",
+        "default": "./dist/esm/gen/codewire/v1/*.js"
+      },
+      "require": {
+        "types": "./dist/cjs/gen/codewire/v1/*.d.ts",
+        "default": "./dist/cjs/gen/codewire/v1/*.js"
+      }
+    },
+    "./gen/codewire/console/v1/*": {
+      "import": {
+        "types": "./dist/esm/gen/codewire/console/v1/*.d.ts",
+        "default": "./dist/esm/gen/codewire/console/v1/*.js"
+      },
+      "require": {
+        "types": "./dist/cjs/gen/codewire/console/v1/*.d.ts",
+        "default": "./dist/cjs/gen/codewire/console/v1/*.js"
+      }
+    },
+    "./gen/codewire/admin/v1/*": {
+      "import": {
+        "types": "./dist/esm/gen/codewire/admin/v1/*.d.ts",
+        "default": "./dist/esm/gen/codewire/admin/v1/*.js"
+      },
+      "require": {
+        "types": "./dist/cjs/gen/codewire/admin/v1/*.d.ts",
+        "default": "./dist/cjs/gen/codewire/admin/v1/*.js"
+      }
+    },
+    "./gen/google/rpc/*": {
+      "import": {
+        "types": "./dist/esm/gen/google/rpc/*.d.ts",
+        "default": "./dist/esm/gen/google/rpc/*.js"
+      },
+      "require": {
+        "types": "./dist/cjs/gen/google/rpc/*.d.ts",
+        "default": "./dist/cjs/gen/google/rpc/*.js"
+      }
+    }
   },
   "scripts": {
+    "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

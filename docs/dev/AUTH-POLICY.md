@@ -1109,9 +1109,11 @@ empty value counts as unset.
 - **The credential comes as a unit** from the highest source that sets a
   key or a user token; within that source, the key wins. A key or token in
   a lower source is ignored and reported once, by its variable and its
-  source, never its value: as a Node process warning (code
-  `CODEWIRE_SETTINGS`), a Python `UserWarning`, or in Go one line through
-  the standard `log` package, which writes to stderr by default. So a
+  source, never its value — unless the lower source carries the exact same
+  credential kind and value as the chosen source (for example,
+  `new Codewire({ apiKey: process.env.CODEWIRE_API_KEY })`): as a Node process
+  warning (code `CODEWIRE_SETTINGS`), a Python `UserWarning`, or in Go one line
+  through the standard `log` package, which writes to stderr by default. So a
   `CODEWIRE_API_KEY` in a cloned repository's `.env` can't replace a token
   the program passed in code and act in an organization someone else
   controls.

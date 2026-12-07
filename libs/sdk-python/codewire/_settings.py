@@ -48,10 +48,12 @@ def resolve_settings(
 
     The credential comes as a unit from the highest source that sets a key or
     a token: code, the environment, then ``.env.local`` and ``.env`` in
-    ``cwd``. A key or token in a lower source is ignored and reported. The
-    organization comes from the highest source at or above the credential's
-    that sets one; failing that, from the highest source below it, which is
-    reported. The server comes from code or the environment, never a file.
+    ``cwd``. A key or token in a lower source is ignored and reported unless
+    it carries the exact same credential kind and value as the chosen source.
+    The organization comes from the highest source at or above the
+    credential's that sets one; failing that, from the highest source below
+    it, which is reported. The server comes from code or the environment,
+    never a file.
 
     Raises ``ValueError`` before any request when there is no credential, or
     a user token has no organization. Messages never contain a key or token.
@@ -96,9 +98,11 @@ def resolve_settings(
             "or pass api_key or jwt_token to Codewire()"
         )
     credential = ordered[chosen]
+    chosen_variable = API_KEY if credential.api_key else JWT_TOKEN
+    chosen_value = credential.api_key or credential.jwt_token
     for lower in ordered[chosen + 1:]:
         for variable, value in ((API_KEY, lower.api_key), (JWT_TOKEN, lower.jwt_token)):
-            if value:
+            if value and not (variable == chosen_variable and value == chosen_value):
                 found.append(
                     f"ignored {variable} in {lower.name}: the credential "
                     f"comes from {credential.name}"

@@ -1,7 +1,7 @@
 ---
 title: SDKs
 description: Install the Go, Python, TypeScript, and Rust SDKs, configure API keys or user tokens, attach personal profiles, and run tested examples.
-updated: 2026-12-06
+updated: 2026-12-07
 weight: 11
 ---
 
@@ -91,7 +91,9 @@ Each setting is resolved in this order, highest first:
 - **Credential unit precedence:** the key or user token comes as a unit from
   the highest source that sets either; within that source, an API key wins over
   a user token. A key or token in a lower source is ignored and reported once
-  by variable name, never by value.
+  by variable name, never by value — unless the lower source carries the exact
+  same credential kind and value as the chosen source (for example,
+  `new Codewire({ apiKey: process.env.CODEWIRE_API_KEY })`).
 - **Organization precedence:** the organization comes from the highest source
   at or above the credential's source. Only when none of those sets one does it
   fall back to a lower source, reported once by variable name.
@@ -155,15 +157,14 @@ with Codewire() as client:
 ```ts
 import { Codewire } from "@codewire/sdk";
 
+// client.sandboxes (camelCase) is the primary API; client.environments (snake_case)
+// remains available as the low-level / legacy compatibility surface.
 const codewire = new Codewire();
-const env = await codewire.environments.create({
-  project_spec: {
-    schema_version: 1,
-    image: "workspace",
-    working_directory: "/workspace",
-  },
+const sandbox = await codewire.sandboxes.create({
+  image: "workspace",
+  workingDirectory: "/workspace",
   profile: "work",
-  confirm_personal_credentials: true,
+  confirmPersonalCredentials: true,
 });
 ```
 

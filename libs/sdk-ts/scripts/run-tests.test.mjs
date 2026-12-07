@@ -29,7 +29,14 @@ async function sourceFixture(root, { failure, typeError = false } = {}) {
     include: ["src"],
   }));
   await fs.writeFile(path.join(protoDir, "package.json"), JSON.stringify({
-    name: "@codewire/proto-ts", type: "module", exports: { ".": "./src/index.ts" },
+    name: "@codewire/proto-ts",
+    type: "module",
+    exports: {
+      ".": {
+        import: { types: "./dist/esm/index.d.ts", default: "./dist/esm/index.js" },
+        require: { types: "./dist/cjs/index.d.ts", default: "./dist/cjs/index.js" },
+      },
+    },
   }));
   await fs.writeFile(path.join(protoDir, "src", "index.ts"), 'export { value } from "./value";\n');
   await fs.writeFile(path.join(protoDir, "src", "value.ts"), "export const value = 7;\n");
@@ -76,6 +83,23 @@ test("compiler emits both real source trees and the private generated package vi
       path.join(workDir, "emitted", "packages", "codewire-proto-ts", "package.json"), "utf8"));
     assert.deepEqual(packageView.exports, { ".": "./src/index.js" });
     await assert.rejects(fs.stat(fixture.marker), { code: "ENOENT" });
+  });
+});
+
+test("mismatched dual export paths in generated package are refused", async () => {
+  await temporary(async (root) => {
+    const fixture = await sourceFixture(root);
+    await fs.writeFile(path.join(fixture.protoDir, "package.json"), JSON.stringify({
+      name: "@codewire/proto-ts",
+      type: "module",
+      exports: {
+        ".": {
+          import: { types: "./dist/esm/index.d.ts", default: "./dist/esm/index.js" },
+          require: { types: "./dist/cjs/other.d.ts", default: "./dist/cjs/other.js" },
+        },
+      },
+    }));
+    await assert.rejects(compileFixture(root, fixture), /export path refused/);
   });
 });
 

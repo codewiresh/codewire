@@ -44,7 +44,8 @@ export interface Settings {
  * Resolves the settings. The credential comes as a unit from the highest
  * source that sets a key or a token (code, the process environment, then
  * `.env.local` and `.env` in `sources.cwd`); a key or token in a lower source
- * is ignored and reported. The organization comes from the highest source
+ * is ignored and reported unless it carries the exact same credential kind and
+ * value as the chosen source. The organization comes from the highest source
  * at or above the credential's that sets one; failing that, from the highest
  * source below it, which is reported. The server comes from
  * code or the environment, never a file. Throws before any request when
@@ -91,9 +92,11 @@ export function resolveSettings(options: SettingsOptions, sources: SettingsSourc
     );
   }
   const credential = ordered[chosen];
+  const chosenVariable = credential.apiKey ? API_KEY : JWT_TOKEN;
+  const chosenValue = credential.apiKey ?? credential.jwtToken!;
   for (const lower of ordered.slice(chosen + 1)) {
     for (const [variable, value] of [[API_KEY, lower.apiKey], [JWT_TOKEN, lower.jwtToken]] as const) {
-      if (value) {
+      if (value && !(variable === chosenVariable && value === chosenValue)) {
         warnings.push(
           `ignored ${variable} in ${lower.name}: the credential comes from ${credential.name}`,
         );

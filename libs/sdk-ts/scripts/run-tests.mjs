@@ -154,6 +154,34 @@ function diagnosticText(diagnostics) {
   return formatted.slice(0, 16_384);
 }
 
+function resolveProtoSourceTarget(key, target) {
+  requireCondition(key === "." || /^\.\/[A-Za-z0-9_/-]+\*?$/.test(key),
+    "Generated package export path refused");
+  let rel;
+  if (typeof target === "string") {
+    const match = /^\.\/src\/([A-Za-z0-9_/*.-]+)\.ts$/.exec(target);
+    requireCondition(match !== null, "Generated package export path refused");
+    rel = match[1];
+  } else {
+    requireCondition(target && typeof target === "object" && !Array.isArray(target) &&
+      target.import && typeof target.import === "object" &&
+      target.require && typeof target.require === "object",
+    "Generated package export path refused");
+    const esmMatch = /^\.\/dist\/esm\/([A-Za-z0-9_/*.-]+)\.js$/.exec(target.import.default ?? "");
+    requireCondition(esmMatch !== null &&
+      target.import.types === `./dist/esm/${esmMatch[1]}.d.ts` &&
+      target.require.default === `./dist/cjs/${esmMatch[1]}.js` &&
+      target.require.types === `./dist/cjs/${esmMatch[1]}.d.ts`,
+    "Generated package export path refused");
+    rel = esmMatch[1];
+  }
+  const sourceTarget = `./src/${rel}.ts`;
+  requireCondition(!sourceTarget.split("/").includes("..") &&
+    (key.match(/\*/g) ?? []).length === (sourceTarget.match(/\*/g) ?? []).length,
+  "Generated package export path refused");
+  return sourceTarget;
+}
+
 export async function compileTests({ sdkDir, protoDir, workDir, signal }) {
   checkAbort(signal);
   const sdkSource = path.join(sdkDir, "src");
@@ -177,14 +205,10 @@ export async function compileTests({ sdkDir, protoDir, workDir, signal }) {
   const paths = {};
   const exports = {};
   for (const [key, target] of Object.entries(protoPackage.exports)) {
-    requireCondition((key === "." || /^\.\/[A-Za-z0-9_/-]+\*?$/.test(key)) &&
-      typeof target === "string" && /^\.\/src\/[A-Za-z0-9_/*.-]+\.ts$/.test(target) &&
-      !target.split("/").includes("..") &&
-      (key.match(/\*/g) ?? []).length === (target.match(/\*/g) ?? []).length,
-    "Generated package export path refused");
+    const sourceTarget = resolveProtoSourceTarget(key, target);
     paths[key === "." ? "@codewire/proto-ts" : "@codewire/proto-ts/" + key.slice(2)] =
-      [path.resolve(protoDir, target)];
-    exports[key] = target.slice(0, -3) + ".js";
+      [path.resolve(protoDir, sourceTarget)];
+    exports[key] = sourceTarget.slice(0, -3) + ".js";
   }
   const sourceRoot = commonDirectory(sdkDir, protoDir);
   const emitted = path.join(workDir, "emitted");

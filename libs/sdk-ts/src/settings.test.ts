@@ -166,6 +166,42 @@ export async function runSettingsTests(): Promise<void> {
     assert.equal(tokenInCode.apiUrl, "https://environment.example.test");
     assert.deepEqual(tokenInCode.warnings, ["ignored CODEWIRE_API_KEY in the environment: the credential comes from code"]);
 
+    const identicalKey = resolve({ CODEWIRE_API_KEY: KEY }, {}, { apiKey: KEY });
+    assert.equal(identicalKey.bearer, KEY);
+    assert.equal(identicalKey.credential, "api key");
+    assert.deepEqual(identicalKey.warnings, [], "passing the same apiKey as CODEWIRE_API_KEY emits no warning");
+
+    const differingKey = resolve({ CODEWIRE_API_KEY: "cw_from_environment" }, {}, { apiKey: "cw_from_code" });
+    assert.equal(differingKey.bearer, "cw_from_code");
+    assert.deepEqual(
+      differingKey.warnings,
+      ["ignored CODEWIRE_API_KEY in the environment: the credential comes from code"],
+      "passing a different apiKey than CODEWIRE_API_KEY still warns",
+    );
+
+    const identicalEnvAndDotenv = resolve({ CODEWIRE_API_KEY: KEY }, { ".env": `CODEWIRE_API_KEY=${KEY}\n` });
+    assert.equal(identicalEnvAndDotenv.bearer, KEY);
+    assert.deepEqual(identicalEnvAndDotenv.warnings, [], "identical key in env and .env emits no warning");
+
+    const identicalToken = resolve(
+      { CODEWIRE_JWT_TOKEN: TOKEN, CODEWIRE_ORGANIZATION_ID: "org-code" },
+      {},
+      { jwtToken: TOKEN, organizationId: "org-code" },
+    );
+    assert.equal(identicalToken.bearer, TOKEN);
+    assert.deepEqual(identicalToken.warnings, [], "passing the same jwtToken as CODEWIRE_JWT_TOKEN emits no warning");
+
+    const sameValueDifferentKind = resolve(
+      { CODEWIRE_API_KEY: TOKEN },
+      {},
+      { jwtToken: TOKEN, organizationId: "org-code" },
+    );
+    assert.deepEqual(
+      sameValueDifferentKind.warnings,
+      ["ignored CODEWIRE_API_KEY in the environment: the credential comes from code"],
+      "a lower credential of a different kind still warns even if the raw string matches",
+    );
+
     const tokenInEnvironment = resolve({ CODEWIRE_JWT_TOKEN: TOKEN, CODEWIRE_ORG_ID: "org-environment" }, {
       ".env": `CODEWIRE_API_KEY=${KEY}\n`,
     });

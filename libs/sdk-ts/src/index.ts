@@ -14,8 +14,10 @@ import { reportOnce, resolveSettings } from "./settings.js";
 import type { ClientOptions } from "./types.js";
 
 export class Codewire {
-  readonly environments: Environments;
+  /** Primary ergonomic camelCase Sandbox API (`create`, `get`, `list`, streaming commands, files, ports, terminal, snapshots). */
   readonly sandboxes: Sandboxes;
+  /** Low-level / legacy snake_case environment API kept for backwards compatibility and advanced environment controls. */
+  readonly environments: Environments;
   readonly presets: Presets;
   readonly apiKeys: APIKeys;
   readonly secrets: Secrets;

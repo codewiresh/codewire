@@ -357,12 +357,25 @@ MESH_ORG_SCOPED_REQUESTS = {
     "SetMeshKeyValueRequest",
     "DeleteMeshKeyValueRequest",
 }
+def _proto_ts_dual_export(rel: str) -> dict[str, dict[str, str]]:
+    return {
+        "import": {
+            "types": f"./dist/esm/{rel}.d.ts",
+            "default": f"./dist/esm/{rel}.js",
+        },
+        "require": {
+            "types": f"./dist/cjs/{rel}.d.ts",
+            "default": f"./dist/cjs/{rel}.js",
+        },
+    }
+
+
 PROTO_TS_EXPORTS = {
-    ".": "./src/index.ts",
-    "./gen/codewire/v1/*": "./src/gen/codewire/v1/*.ts",
-    "./gen/codewire/console/v1/*": "./src/gen/codewire/console/v1/*.ts",
-    "./gen/codewire/admin/v1/*": "./src/gen/codewire/admin/v1/*.ts",
-    "./gen/google/rpc/*": "./src/gen/google/rpc/*.ts",
+    ".": _proto_ts_dual_export("index"),
+    "./gen/codewire/v1/*": _proto_ts_dual_export("gen/codewire/v1/*"),
+    "./gen/codewire/console/v1/*": _proto_ts_dual_export("gen/codewire/console/v1/*"),
+    "./gen/codewire/admin/v1/*": _proto_ts_dual_export("gen/codewire/admin/v1/*"),
+    "./gen/google/rpc/*": _proto_ts_dual_export("gen/google/rpc/*"),
 }
 MESH_EXPECTED_CONNECT_METHODS = {
     "MESH_NETWORK_SERVICE_SERVICE_NAME": {

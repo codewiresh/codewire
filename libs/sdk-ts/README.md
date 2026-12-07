@@ -1,16 +1,74 @@
 # @codewire/sdk
 
-The TypeScript SDK for [Codewire](https://codewire.sh): create cloud environments for agents and their humans, run commands in them, move files, and manage presets, secrets, credentials and API keys.
+The TypeScript SDK for [Codewire](https://codewire.sh): create cloud sandboxes for agents and developers, run streaming and background commands, read and write files, expose ports, capture snapshots, and manage presets, secrets, credentials, and API keys.
 
 ```sh
 npm install @codewire/sdk
 ```
 
+Ships compiled dual ESM and CommonJS exports (`import` and `require`) with TypeScript declarations for Node.js 22+ and `tsx`.
+
+## Quickstart (`client.sandboxes`)
+
+`client.sandboxes` (camelCase) is the primary ergonomic API for creating and operating cloud sandboxes. You can also use the static `Sandbox.create` / `Sandbox.get` / `Sandbox.list` helpers directly.
+
 ```ts
 import { Codewire } from "@codewire/sdk";
 
-// Reads its settings from the environment or a .env file when they are not passed.
-const codewire = new Codewire();
+// Reads settings from CODEWIRE_API_KEY (or CODEWIRE_JWT_TOKEN + CODEWIRE_ORGANIZATION_ID),
+// .env.local, or .env when options are not passed.
+const client = new Codewire();
+
+const sandbox = await client.sandboxes.create({
+  image: "python:3.12-slim",
+  resources: { cpu: 2, memoryMb: 2048 },
+});
+
+try {
+  // Run commands with live stdout/stderr streaming
+  const result = await sandbox.commands.run("python3 --version", {
+    onStdout: (chunk) => process.stdout.write(chunk),
+  });
+  console.log("exit:", result.exitCode);
+
+  // Run a durable background command and control it via CommandHandle
+  const bg = await sandbox.commands.run("python3 -m http.server 8000", {
+    background: true,
+  });
+  const url = await sandbox.ports.url(8000);
+  console.log("preview:", url);
+  await bg.kill();
+
+  // Read, write, stat, and batch-write files
+  await sandbox.files.writeMany([
+    { path: "/workspace/hello.txt", data: "hello from Codewire\n" },
+  ]);
+  if (await sandbox.files.exists("/workspace/hello.txt")) {
+    const info = await sandbox.files.stat("/workspace/hello.txt");
+    const content = await sandbox.files.read("/workspace/hello.txt");
+    console.log(info.size, content);
+  }
+
+  // Stop/start lifecycle and hosted disk snapshots
+  const snap = await sandbox.snapshot("checkpoint-1");
+  console.log("snapshot:", snap.id);
+} finally {
+  await sandbox.delete();
+  client.close();
+}
+```
+
+## Personal profiles
+
+With a user token in `CODEWIRE_JWT_TOKEN`, pass `profile` and `confirmPersonalCredentials: true` to attach a personal credential profile in one call. The SDK resolves the profile's current revision and pins it automatically; credentials stay behind the proxy as placeholders only. API keys and unconfirmed calls are refused before any request.
+
+```ts
+const sandbox = await client.sandboxes.create({
+  image: "workspace",
+  workingDirectory: "/workspace",
+  profile: "work",
+  confirmPersonalCredentials: true,
+});
 ```
 
 ## Settings
@@ -24,27 +82,15 @@ Each setting comes from the client's options, then the process environment, then
 | `organizationId` | `CODEWIRE_ORGANIZATION_ID`, or `CODEWIRE_ORG_ID` | none |
 | `apiUrl` | `CODEWIRE_API_URL`, or `CODEWIRE_SERVER_URL` | `https://codewire.sh` |
 
-- Sign in with an API key, or with a user token (`export CODEWIRE_JWT_TOKEN=$(cw auth token --expires 30)`) and an organization. The key or token comes as a unit from the highest source that sets either, and the key wins within it; one in a lower source is ignored, with a warning that names the variable, never its value. So a key in a cloned repository's `.env` can't replace the token your code passes.
+- Sign in with an API key, or with a user token (`export CODEWIRE_JWT_TOKEN=$(cw auth token --expires 30)`) and an organization. The key or token comes as a unit from the highest source that sets either, and the key wins within it. A key or token in a lower source is ignored with a `CODEWIRE_SETTINGS` warning (naming the variable, never its value) when it differs from the chosen credential; passing the same value already set in the environment (for example `new Codewire({ apiKey: process.env.CODEWIRE_API_KEY })`) emits no warning.
 - The organization comes from the highest source that sets one, among the key or token's own source and those above it. So one passed in code always wins, and the environment beats `.env`. Only when none of those sets one is it taken from a lower source, with a warning that names the variable, never its value.
 - With neither, or with a user token and no organization, `new Codewire()` throws before any request and names the variable to set.
 - The server is never read from a `.env` file, so a file in a checkout can't send your key elsewhere. One found there is ignored, with a warning.
 - `orgId` and `baseUrl` still work as older names of `organizationId` and `apiUrl`.
 
-## Personal profiles
+## Low-level / legacy API (`client.environments`)
 
-With a user token in `CODEWIRE_JWT_TOKEN`, pass `profile` and `confirm_personal_credentials: true` to attach a personal profile in one call. The SDK resolves the profile's current revision and pins it automatically; credentials stay behind the proxy as placeholders only. API keys and unconfirmed calls are refused before any request.
-
-```ts
-const env = await codewire.environments.create({
-  project_spec: {
-    schema_version: 1,
-    image: "workspace",
-    working_directory: "/workspace",
-  },
-  profile: "work",
-  confirm_personal_credentials: true,
-});
-```
+`client.environments` (snake_case request/response fields) remains available as the low-level compatibility surface for direct control-plane operations (such as resizing, startup scripts, source updates, desktop, and runtime management) and for existing callers. New application code should prefer `client.sandboxes`.
 
 It needs Node.js 22 or later. The [documentation](https://codewire.sh/docs) covers creating an API key, issuing user tokens, and every client.
 

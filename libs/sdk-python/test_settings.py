@@ -205,6 +205,38 @@ class SettingsTestCase(unittest.TestCase):
             ("ignored CODEWIRE_API_KEY in the environment: the credential comes from code",),
         )
 
+    def test_identical_credential_values_emit_no_warning(self):
+        same_key = self.resolve({"CODEWIRE_API_KEY": KEY}, api_key=KEY)
+        self.assertEqual((same_key.bearer, same_key.warnings), (KEY, ()))
+
+        different_key = self.resolve({"CODEWIRE_API_KEY": "cw_from_environment"}, api_key="cw_from_code")
+        self.assertEqual(different_key.bearer, "cw_from_code")
+        self.assertEqual(
+            different_key.warnings,
+            ("ignored CODEWIRE_API_KEY in the environment: the credential comes from code",),
+        )
+
+        same_token = self.resolve(
+            {"CODEWIRE_JWT_TOKEN": TOKEN, "CODEWIRE_ORGANIZATION_ID": "org-code"},
+            jwt_token=TOKEN,
+            organization_id="org-code",
+        )
+        self.assertEqual((same_token.bearer, same_token.warnings), (TOKEN, ()))
+
+        different_kind = self.resolve(
+            {"CODEWIRE_API_KEY": TOKEN},
+            jwt_token=TOKEN,
+            organization_id="org-code",
+        )
+        self.assertEqual(
+            different_kind.warnings,
+            ("ignored CODEWIRE_API_KEY in the environment: the credential comes from code",),
+        )
+
+        self.files(**{".env": f"CODEWIRE_API_KEY={KEY}\n"})
+        same_env_and_dotenv = self.resolve({"CODEWIRE_API_KEY": KEY})
+        self.assertEqual((same_env_and_dotenv.bearer, same_env_and_dotenv.warnings), (KEY, ()))
+
     def test_a_token_in_the_environment_beats_a_key_in_dotenv(self):
         self.files(**{".env": f"CODEWIRE_API_KEY={KEY}\n"})
         settings = self.resolve({"CODEWIRE_JWT_TOKEN": TOKEN, "CODEWIRE_ORG_ID": "org-environment"})
