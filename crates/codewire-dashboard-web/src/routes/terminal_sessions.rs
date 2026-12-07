@@ -465,6 +465,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn inventory_serializes_optional_name_and_program_status_closed_and_bounded() {
+        let mut named = session();
+        named.name = "  osc7501-walk\u{001b}\n  ".into();
+        named.program_status = Some(EnvironmentSessionProgramStatus {
+            state: EnvironmentSessionProgramStatusState::Blocked.into(),
+            app: "Claude".into(),
+            kind: "Permission".into(),
+            title: "Approval needed".into(),
+            message: "Allow bash?\u{0007}".into(),
+            ..Default::default()
+        })
+        .into();
+        let value =
+            serde_json::to_value(inventory("account-id".into(), vec![named]).unwrap()).unwrap();
+        assert_eq!(
+            value["sessions"][0],
+            serde_json::json!({
+                "sessionId": "session-5d1db799-4300-4ab3-b957-efb980760542",
+                "state": "running",
+                "name": "osc7501-walk",
+                "programStatus": {
+                    "state": "blocked",
+                    "app": "claude",
+                    "kind": "permission",
+                    "title": "Approval needed",
+                    "message": "Allow bash?"
+                }
+            })
+        );
+    }
+
     #[tokio::test]
     async fn a_launch_refused_at_the_session_limit_is_named_but_reads_stay_unavailable() {
         let body = |response: Response| async move {

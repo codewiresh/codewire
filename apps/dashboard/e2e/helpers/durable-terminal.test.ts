@@ -66,11 +66,42 @@ test("server frames reject noncanonical base64, cursor mismatches and inconsiste
 test("session inventory is closed, bounded, and has unique canonical references", () => {
   const session = { sessionId: "session-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", state: "running" };
   assert.doesNotThrow(() => protocol.inventory({ accountId: "account-a", sessions: [session] }));
+  assert.doesNotThrow(() => protocol.inventory({
+    accountId: "account-a",
+    sessions: [
+      { ...session, name: "claude-work" },
+      {
+        sessionId: "session-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        state: "running",
+        name: "review-pr",
+        programStatus: {
+          state: "blocked",
+          app: "claude",
+          kind: "permission",
+          title: "Review migration PR",
+          message: "Allow bash?",
+        },
+      },
+      {
+        sessionId: "session-cccccccc-cccc-cccc-cccc-cccccccccccc",
+        state: "running",
+        programStatus: { state: "idle" },
+      },
+    ],
+  }));
   for (const value of [
     { accountId: "account-a", sessions: [session, session] },
     { accountId: "account-a", sessions: Array(257).fill(session) },
     { accountId: "account-a", sessions: [{ ...session, command: "not-allowed" }] },
     { accountId: "account-a", sessions: [{ ...session, sessionId: session.sessionId.toUpperCase() }] },
+    { accountId: "account-a", sessions: [{ ...session, name: "" }] },
+    { accountId: "account-a", sessions: [{ ...session, name: "x".repeat(65) }] },
+    { accountId: "account-a", sessions: [{ ...session, name: "bad\nname" }] },
+    { accountId: "account-a", sessions: [{ ...session, programStatus: { state: "unknown" } }] },
+    { accountId: "account-a", sessions: [{ ...session, programStatus: { state: "working", extra: "nope" } }] },
+    { accountId: "account-a", sessions: [{ ...session, programStatus: { state: "working", app: "a".repeat(33) } }] },
+    { accountId: "account-a", sessions: [{ ...session, programStatus: { state: "working", message: "m".repeat(181) } }] },
+    { accountId: "account-a", sessions: [{ ...session, programStatus: { state: "working", title: "bad\u001btitle" } }] },
     { accountId: "", sessions: [] }, { accountId: "account-a", sessions: [], csrf: "not-allowed" },
   ]) assert.throws(() => protocol.inventory(value));
 });

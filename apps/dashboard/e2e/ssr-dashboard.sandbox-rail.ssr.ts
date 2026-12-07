@@ -1019,3 +1019,59 @@ test("sidebar Sandbox and session labels keep descenders unclipped with identica
   expect(polish.themeValue).toBe("System");
   expect(polish.hasSeparator).toBe(true);
 });
+
+test("mobile menu toggle surfaces live unread badge before opening the drawer (#7039)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const envId = "00000000-0000-0000-0000-000000000001";
+  let fetchCount = 0;
+
+  await page.route("**/reference/fixtures/sidebar-sessions.html", async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text())
+      .replaceAll(' data-rail-static-sessions="true"', "")
+      .replaceAll(/ data-rail-sessions-seed='[^']*'/g, "");
+    await route.fulfill({ response, body: html });
+  });
+
+  await page.route(`**/personal/${envId}/_fragments/sidebar-sessions`, async (route) => {
+    fetchCount += 1;
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        environmentId: envId,
+        active: true,
+        sessions: [
+          {
+            id: "session-00000000-0000-0000-0000-000000000902",
+            kind: "terminal",
+            app: "claude",
+            title: "Approval needed",
+            state: "blocked",
+          },
+        ],
+      },
+    });
+  });
+
+  await page.route("**/personal/00000000-0000-0000-0000-000000000002/_fragments/sidebar-sessions", async (route) => {
+    await route.fulfill({
+      json: {
+        accountId: "account-a",
+        environmentId: "00000000-0000-0000-0000-000000000002",
+        active: true,
+        sessions: [],
+      },
+    });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  // With the mobile drawer closed, both expanded rails have zero layout rects,
+  // yet live sidebar-sessions must still sync once per running Sandbox so the
+  // mobile toggle's unread dot lights up before the drawer opens.
+  await expect(page.locator("[data-sidebar-toggle]")).toHaveAttribute("data-has-unread", "true");
+  expect(fetchCount).toBe(1);
+});

@@ -2696,9 +2696,15 @@ if (app) {
 
   const syncVisibleRails = (targetEnvId = null) => {
     const seen = new Set();
-    for (const rail of document.querySelectorAll("[data-sandbox-rail]")) {
-      if (rail.dataset.railLoading === "true" || rail.dataset.railStaticSessions === "true") continue;
-      if (rail.getClientRects().length === 0) continue;
+    const rails = Array.from(document.querySelectorAll("[data-sandbox-rail]")).filter(
+      (rail) => rail.dataset.railLoading !== "true" && rail.dataset.railStaticSessions !== "true",
+    );
+    const visibleRails = rails.filter((rail) => rail.getClientRects().length > 0);
+    // When the desktop sidebar is collapsed to the icon rail or the mobile
+    // drawer is closed, no expanded rail has layout rects yet, but collapsed
+    // badges and the mobile menu trigger still need live unread state.
+    const activeRails = visibleRails.length > 0 ? visibleRails : rails;
+    for (const rail of activeRails) {
       const slug = rail.closest("[data-rail-slug]")?.dataset.railSlug || "";
       if (!slug) continue;
       for (const item of rail.querySelectorAll(".cw-rail-item[data-rail-sandbox-id]")) {

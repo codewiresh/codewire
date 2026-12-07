@@ -5,12 +5,16 @@
   const limits = Object.freeze({ frameBytes: 65536, inputBytes: 16384, outputChunkBytes: 32768,
     unacknowledgedOutputBytes: 262144, unacknowledgedOutputFrames: 64, pendingInputFrames: 64, pendingInputBytes: 262144 });
   const states = Object.freeze(["starting", "running", "stopping", "stopped", "exited", "failed", "interrupted"]);
+  const programStates = Object.freeze(["idle", "working", "blocked", "done", "error"]);
   const encoder = new TextEncoder();
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const sessionId = (value) => typeof value === "string" && value.startsWith("session-") && uuid.test(value.slice(8));
   // Account and organization IDs are opaque (currently 32 hex bytes), not UUIDs.
   const accountId = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
   const organizationId = accountId;
+  const displayText = (value, max) => typeof value === "string" && value.length > 0
+    && value.isWellFormed() && Array.from(value).length <= max
+    && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
   const bytes = (value) => encoder.encode(value).length;
   const closed = (value, required, optional = []) => value !== null && typeof value === "object"
     && !Array.isArray(value) && required.every((key) => Object.hasOwn(value, key))
@@ -64,8 +68,21 @@
     return { type: "output", offset: start, nextOffset: next, data: Uint8Array.from(decoded, (char) => char.charCodeAt(0)) };
   }
 
+  function programStatus(value) {
+    if (!closed(value, ["state"], ["app", "kind", "title", "message"])
+      || !programStates.includes(value.state)) return reject();
+    if (Object.hasOwn(value, "app") && !displayText(value.app, 32)) return reject();
+    if (Object.hasOwn(value, "kind") && !displayText(value.kind, 32)) return reject();
+    if (Object.hasOwn(value, "title") && !displayText(value.title, 180)) return reject();
+    if (Object.hasOwn(value, "message") && !displayText(value.message, 180)) return reject();
+    return value;
+  }
+
   function session(value) {
-    if (!closed(value, ["sessionId", "state"]) || !sessionId(value.sessionId) || !states.includes(value.state)) return reject();
+    if (!closed(value, ["sessionId", "state"], ["name", "programStatus"])
+      || !sessionId(value.sessionId) || !states.includes(value.state)) return reject();
+    if (Object.hasOwn(value, "name") && !displayText(value.name, 64)) return reject();
+    if (Object.hasOwn(value, "programStatus")) programStatus(value.programStatus);
     return value;
   }
 
