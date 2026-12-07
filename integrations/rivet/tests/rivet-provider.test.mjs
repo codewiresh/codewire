@@ -178,13 +178,13 @@ describe("resolveRivetConfig", () => {
     const cfg = resolveRivetConfig(
       {},
       {
-        CODEWIRE_RIVET_IMAGE: "ghcr.io/codewiresh/workspace:latest",
+        CODEWIRE_RIVET_IMAGE: "registry.example.com/team/workspace:1.0",
         CODEWIRE_RIVET_AGENT_PORT: "3100",
         CODEWIRE_RIVET_WORKDIR: "/srv/app/",
         CODEWIRE_RIVET_HEALTH_PATH: "/healthz",
       },
     );
-    assert.equal(cfg.image, "ghcr.io/codewiresh/workspace:latest");
+    assert.equal(cfg.image, "registry.example.com/team/workspace:1.0");
     assert.equal(cfg.agentPort, 3100);
     assert.equal(cfg.workingDirectory, "/srv/app");
     assert.equal(cfg.healthPath, "/healthz");
@@ -377,7 +377,7 @@ describe("CodewireRivetSandboxProvider", () => {
     ]);
 
     const provider = codewire({
-      image: "ghcr.io/codewiresh/workspace:latest",
+      image: "registry.example.com/team/workspace:1.0",
       snapshot: "snap_1",
       workingDirectory: "/workspace",
       timeout: 600,

@@ -13,7 +13,7 @@ Set your Codewire API key:
 ```bash
 export CODEWIRE_API_KEY="cw_..."
 # Optional defaults:
-export CODEWIRE_VIBEKIT_IMAGE="ghcr.io/codewiresh/workspace:latest"
+export CODEWIRE_VIBEKIT_IMAGE="registry.example.com/team/workspace:1.0"
 # or: export CODEWIRE_VIBEKIT_PRESET="default"
 ```
 

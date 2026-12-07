@@ -178,14 +178,14 @@ describe("resolveVibeKitConfig", () => {
     const cfg = resolveVibeKitConfig(
       {},
       {
-        CODEWIRE_VIBEKIT_IMAGE: "ghcr.io/codewiresh/workspace:latest",
+        CODEWIRE_VIBEKIT_IMAGE: "registry.example.com/team/workspace:1.0",
         CODEWIRE_VIBEKIT_WORKDIR: "/repo/",
         CODEWIRE_VIBEKIT_TIMEOUT: "1200",
         CODEWIRE_VIBEKIT_MAX_OUTPUT_BYTES: "4096",
         CODEWIRE_VIBEKIT_MAX_FILE_BYTES: "8192",
       },
     );
-    assert.equal(cfg.image, "ghcr.io/codewiresh/workspace:latest");
+    assert.equal(cfg.image, "registry.example.com/team/workspace:1.0");
     assert.equal(cfg.workingDirectory, "/repo");
     assert.equal(cfg.timeout, 1200);
     assert.equal(cfg.maxOutputBytes, 4096);
@@ -367,7 +367,7 @@ describe("CodewireSandboxProvider (VibeKit)", () => {
     ]);
 
     const provider = createCodewireProvider({
-      image: "ghcr.io/codewiresh/workspace:latest",
+      image: "registry.example.com/team/workspace:1.0",
       snapshot: "snap_1",
       workingDirectory: "/workspace",
       timeout: 600,

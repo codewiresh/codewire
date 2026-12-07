@@ -1,7 +1,7 @@
 import type { SandboxClientLike, SandboxResources } from "@codewire/sdk";
 
 export interface CodewireRivetProviderOptions {
-  /** Container image reference (e.g. `"ghcr.io/codewiresh/workspace:latest"`). */
+  /** Container image reference (e.g. `"registry.example.com/team/workspace:1.0"`). */
   image?: string;
   /** Codewire preset slug (mutually exclusive with `presetId`). */
   preset?: string;
