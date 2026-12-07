@@ -403,18 +403,25 @@ nix_tree "$ws/candidate"
 ln -sf /bin/true "$ws/.source-approval-base/scripts/ci/release/nix_release_pin.py"
 [[ "$(nix_proof "$ws")" == 65 ]] || fail 'a base tool that is not a regular file was run'
 
-# Workspace and egress image pin proofs (#6990): protected base verifies both
-# pins offline as data without running candidate scripts or calling external registries
-# (untrusted-light has no ghcr.io egress or Harbor pull credentials).
+# Workspace and egress image pin proofs (#6990, #5425 Slice 3 Option 1):
+# protected base verifies both pins offline as data without running candidate
+# scripts or calling external registries (untrusted-light has no ghcr.io egress,
+# Docker socket, or cosign binary). Every workspace pin change must also carry a
+# valid offline Cosign Sigstore v0.3 bundle signed by protected base's support
+# signing key.
 ws_pin_step="$FIXTURE/ws-pin-step.sh"
 awk '/^      - name: Prove the workspace image pin from protected base$/ { found = 1; next }
      found && /^        run: \|$/ { capture = 1; next }
      capture && /^      - name:/ { exit }
      capture { sub(/^          /, ""); print }' "$WORKFLOW" >"$ws_pin_step"
 [[ -s "$ws_pin_step" ]] || fail 'missing workspace image pin proof step in source-approval.yml'
-if grep -Eq 'urllib|ghcr\.io|WORKSPACE_PIN_REGISTRY' "$ws_pin_step"; then
-  fail 'workspace image pin proof step in source-approval.yml must stay offline (untrusted-light has no ghcr.io egress)'
+if grep -Eq 'urllib|ghcr\.io|WORKSPACE_PIN_REGISTRY|curl|cosign' "$ws_pin_step"; then
+  fail 'workspace image pin proof step in source-approval.yml must stay offline (untrusted-light has no ghcr.io egress or cosign binary)'
 fi
+grep -Fq 'codewire-support-signing.pub' "$ws_pin_step" ||
+  fail 'workspace image pin proof step does not load protected-base codewire-support-signing.pub'
+grep -Fq 'verify-offline' "$ws_pin_step" ||
+  fail 'workspace image pin proof step does not invoke workspace-image-pin.py verify-offline'
 
 egress_pin_step="$FIXTURE/egress-pin-step.sh"
 awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ { found = 1; next }
@@ -426,16 +433,22 @@ awk '/^      - name: Prove the cw-egress image pin layout from protected base$/ 
 ws_same="$FIXTURE/ws-pin-same"
 mkdir -p "$ws_same/.source-approval-base/crates/codewire-workspace-image/src" \
          "$ws_same/.source-approval-base/scripts/ci/images" \
-         "$ws_same/candidate/crates/codewire-workspace-image/src"
+         "$ws_same/.source-approval-base/scripts/ci/trust" \
+         "$ws_same/candidate/crates/codewire-workspace-image/src" \
+         "$ws_same/candidate/scripts/ci/trust"
 cp "$ROOT/crates/codewire-workspace-image/src/pin.rs" "$ws_same/.source-approval-base/crates/codewire-workspace-image/src/pin.rs"
 cp "$ROOT/crates/codewire-workspace-image/src/pin.rs" "$ws_same/candidate/crates/codewire-workspace-image/src/pin.rs"
 cp "$ROOT/scripts/ci/images/workspace-image-pin.py" "$ws_same/.source-approval-base/scripts/ci/images/workspace-image-pin.py"
+cp "$ROOT/scripts/ci/trust/codewire-support-signing.pub" "$ws_same/.source-approval-base/scripts/ci/trust/codewire-support-signing.pub"
+cp "$ROOT/scripts/ci/trust/codewire-support-signing.pub" "$ws_same/candidate/scripts/ci/trust/codewire-support-signing.pub"
 (cd "$ws_same" && GITHUB_WORKSPACE="$ws_same" bash -euo pipefail "$ws_pin_step") >"$ws_same.out" 2>&1 ||
   fail "unchanged workspace pin was not skipped: $(cat "$ws_same.out")"
 grep -Fq 'unchanged from base' "$ws_same.out" || fail "unexpected unchanged workspace pin output: $(cat "$ws_same.out")"
 
 python3 -I - "$ws_pin_step" "$ROOT/scripts/ci/images/workspace-image-pin.py" "$FIXTURE/ws-pin-offline" <<'PY' ||
+import base64
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -464,6 +477,71 @@ def commit_all(repo: Path, message: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
+def make_ec_keypair(key_dir: Path, name: str) -> tuple[Path, Path]:
+    key_dir.mkdir(parents=True, exist_ok=True)
+    priv = key_dir / f"{name}.key"
+    pub = key_dir / f"{name}.pub"
+    subprocess.run(
+        ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+        check=True, capture_output=True,
+    )
+    subprocess.run(
+        ["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+        check=True, capture_output=True,
+    )
+    return priv, pub
+
+
+def sign_sigstore_bundle(
+    priv: Path,
+    pub: Path,
+    digest: str,
+    source_sha: str,
+    *,
+    family: str = "workspace",
+    verified: str = "main-ci",
+    hint_pub: Path | None = None,
+    tamper_sig: bool = False,
+) -> bytes:
+    statement = {
+        "_type": mod.INTOTO_STATEMENT_TYPE,
+        "subject": [{
+            "digest": {"sha256": digest.removeprefix("sha256:")},
+            "annotations": {
+                "dev.codewire.image-family": family,
+                "dev.codewire.source-sha": source_sha,
+                "dev.codewire.verified": verified,
+            },
+        }],
+        "predicateType": mod.COSIGN_SIGN_PREDICATE_TYPE,
+        "predicate": {},
+    }
+    payload_bytes = json.dumps(statement, separators=(",", ":")).encode("utf-8")
+    pae = mod.dsse_pae(mod.DSSE_PAYLOAD_TYPE, payload_bytes)
+    pae_file = priv.parent / "pae.tmp"
+    sig_file = priv.parent / "sig.tmp"
+    pae_file.write_bytes(pae)
+    subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_file), str(pae_file)],
+        check=True, capture_output=True,
+    )
+    sig_bytes = bytearray(sig_file.read_bytes())
+    if tamper_sig:
+        sig_bytes[-1] ^= 0x01
+    bundle = {
+        "mediaType": mod.SIGSTORE_BUNDLE_MEDIA_TYPE,
+        "verificationMaterial": {
+            "publicKey": {"hint": mod.public_key_hint(hint_pub or pub)},
+        },
+        "dsseEnvelope": {
+            "payload": base64.b64encode(payload_bytes).decode("ascii"),
+            "payloadType": mod.DSSE_PAYLOAD_TYPE,
+            "signatures": [{"sig": base64.b64encode(bytes(sig_bytes)).decode("ascii")}],
+        },
+    }
+    return (json.dumps(bundle, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
 def render_pin(repo: Path, digest: str, source_sha: str, previous: list[str],
                *, platforms=None, inputs_override=None, agents_override=None) -> str:
     pin = mod.validate({
@@ -477,7 +555,10 @@ def render_pin(repo: Path, digest: str, source_sha: str, previous: list[str],
     return mod.render(pin)
 
 
-# Build a local git history with base_sha (containing source_sha) and an unrelated side_sha.
+keys_dir = root / "keys"
+base_priv, base_pub = make_ec_keypair(keys_dir, "support-base")
+other_priv, other_pub = make_ec_keypair(keys_dir, "attacker")
+
 history = root / "history"
 history.mkdir(parents=True, exist_ok=True)
 git(history, "init", "-q", "-b", "main")
@@ -505,35 +586,64 @@ side_sha = commit_all(history, "unrelated branch workspace change")
 git(history, "checkout", "-q", "main")
 
 base_pin_text = render_pin(history, OLD_DIGEST, c1, [])
+base_bundle_bytes = sign_sigstore_bundle(base_priv, base_pub, OLD_DIGEST, c1)
 valid_cand_text = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST])
+valid_cand_bundle = sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, base_sha)
 
 
-def run_step(name: str, cand_text: str | None, *, symlink_cand: bool = False,
-             symlink_tool: bool = False) -> subprocess.CompletedProcess[str]:
+def run_step(
+    name: str,
+    cand_text: str | None,
+    cand_bundle: bytes | None,
+    *,
+    base_bundle: bytes | None = None,
+    cand_pub: Path | None = None,
+    symlink_cand_pin: bool = False,
+    symlink_cand_bundle: bool = False,
+    symlink_tool: bool = False,
+    symlink_pub: bool = False,
+) -> subprocess.CompletedProcess[str]:
     ws = root / name
     if ws.exists():
         shutil.rmtree(ws)
     (ws / ".source-approval-base/crates/codewire-workspace-image/src").mkdir(parents=True)
     (ws / ".source-approval-base/scripts/ci/images").mkdir(parents=True)
+    (ws / ".source-approval-base/scripts/ci/trust").mkdir(parents=True)
     (ws / "candidate/crates/codewire-workspace-image/src").mkdir(parents=True)
     (ws / "candidate/scripts/ci/images").mkdir(parents=True)
+    (ws / "candidate/scripts/ci/trust").mkdir(parents=True)
     shutil.copytree(history, ws / ".content-scan")
 
     (ws / ".source-approval-base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
+    if base_bundle is not None:
+        (ws / ".source-approval-base" / mod.PIN_BUNDLE).write_bytes(base_bundle)
     tool_dst = ws / ".source-approval-base/scripts/ci/images/workspace-image-pin.py"
     if symlink_tool:
         tool_dst.symlink_to("/bin/true")
     else:
         shutil.copy2(tool_src, tool_dst)
+    pub_dst = ws / ".source-approval-base" / mod.SUPPORT_PUBLIC_KEY
+    if symlink_pub:
+        pub_dst.symlink_to(base_pub)
+    else:
+        shutil.copy2(base_pub, pub_dst)
+    shutil.copy2(cand_pub or base_pub, ws / "candidate" / mod.SUPPORT_PUBLIC_KEY)
     # Candidate's own script must never execute.
     (ws / "candidate/scripts/ci/images/workspace-image-pin.py").write_text(
         "raise SystemExit('candidate script ran')\n", encoding="utf-8",
     )
     cand_pin_dst = ws / "candidate" / mod.PIN
-    if symlink_cand:
-        cand_pin_dst.symlink_to(ws / ".source-approval-base" / mod.PIN)
+    if symlink_cand_pin:
+        (ws / "alt-pin.rs").write_text(cand_text or valid_cand_text, encoding="utf-8")
+        cand_pin_dst.symlink_to(ws / "alt-pin.rs")
     elif cand_text is not None:
         cand_pin_dst.write_text(cand_text, encoding="utf-8")
+    cand_bundle_dst = ws / "candidate" / mod.PIN_BUNDLE
+    if symlink_cand_bundle:
+        (ws / "alt-bundle.json").write_bytes(cand_bundle or valid_cand_bundle)
+        cand_bundle_dst.symlink_to(ws / "alt-bundle.json")
+    elif cand_bundle is not None:
+        cand_bundle_dst.write_bytes(cand_bundle)
 
     env = dict(os.environ)
     env["GITHUB_WORKSPACE"] = str(ws)
@@ -544,72 +654,64 @@ def run_step(name: str, cand_text: str | None, *, symlink_cand: bool = False,
     )
 
 
-res = run_step("valid-rotation", valid_cand_text)
+res = run_step("valid-rotation", valid_cand_text, valid_cand_bundle)
 assert res.returncode == 0, f"valid changed pin failed ({res.returncode}): {res.stdout}{res.stderr}"
-assert f"workspace image pin: proved {NEW_DIGEST} from {base_sha[:12]}" in res.stdout, (
+assert f"workspace image pin: proved {NEW_DIGEST} from {base_sha[:12]} (offline Cosign bundle verified)" in res.stdout, (
     f"unexpected output: {res.stdout!r}"
 )
 
-# Single-platform pin is refused.
-single_plat = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], platforms=["linux/amd64"])
-res = run_step("single-platform", single_plat)
-assert res.returncode != 0 and "does not serve linux/arm64" in res.stderr, (
-    f"single-platform pin was not refused: rc={res.returncode} out={res.stdout} err={res.stderr}"
-)
+# Unsigned pin (missing pin.sigstore.json) is refused.
+res = run_step("unsigned-missing-bundle", valid_cand_text, None)
+assert res.returncode != 0 and "pin.sigstore.json is missing" in res.stderr, res.stderr
 
-# Missing PREVIOUS_DIGESTS rotation is refused.
-bad_rot = render_pin(history, NEW_DIGEST, base_sha, [OTHER_DIGEST])
-res = run_step("bad-rotation", bad_rot)
-assert res.returncode != 0 and "previous digest did not rotate cleanly from base" in res.stderr, (
-    f"broken previous-digest rotation was not refused: rc={res.returncode} err={res.stderr}"
-)
+# Wrong key (both own hint and spoofed base hint) and tampered signature are refused.
+wrong_key_bundle = sign_sigstore_bundle(other_priv, other_pub, NEW_DIGEST, base_sha)
+res = run_step("wrong-key-hint", valid_cand_text, wrong_key_bundle)
+assert res.returncode != 0 and "hint does not match" in res.stderr, res.stderr
+spoofed_hint_bundle = sign_sigstore_bundle(other_priv, other_pub, NEW_DIGEST, base_sha, hint_pub=base_pub)
+res = run_step("wrong-key-sig", valid_cand_text, spoofed_hint_bundle)
+assert res.returncode != 0 and "cryptographic signature failed" in res.stderr, res.stderr
+tampered_sig_bundle = sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, base_sha, tamper_sig=True)
+res = run_step("tampered-sig", valid_cand_text, tampered_sig_bundle)
+assert res.returncode != 0 and "cryptographic signature failed" in res.stderr, res.stderr
 
-# SOURCE_SHA outside protected base ancestry is refused.
-bad_anc = render_pin(history, NEW_DIGEST, side_sha, [OLD_DIGEST])
-res = run_step("non-ancestor-source", bad_anc)
-assert res.returncode != 0 and "not an ancestor of protected base" in res.stderr, (
-    f"non-ancestor SOURCE_SHA was not refused: rc={res.returncode} err={res.stderr}"
-)
+# Replayed digest, wrong family, non-main-ci, wrong source, key swap, deleted bundle are refused.
+res = run_step("wrong-digest-bundle", valid_cand_text, base_bundle_bytes)
+assert res.returncode != 0 and "subject digest does not match" in res.stderr, res.stderr
+res = run_step("wrong-family-bundle", valid_cand_text, sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, base_sha, family="base"))
+assert res.returncode != 0 and "image-family" in res.stderr, res.stderr
+res = run_step("wrong-verified-bundle", valid_cand_text, sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, base_sha, verified="local-dev"))
+assert res.returncode != 0 and "not main-CI verified" in res.stderr, res.stderr
+res = run_step("wrong-source-bundle", valid_cand_text, sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, c1))
+assert res.returncode != 0 and "source-sha" in res.stderr, res.stderr
+res = run_step("swapped-pubkey", valid_cand_text, wrong_key_bundle, cand_pub=other_pub)
+assert res.returncode != 0 and "may not also change scripts/ci/trust/codewire-support-signing.pub" in res.stderr, res.stderr
+res = run_step("deleted-bundle", base_pin_text, None, base_bundle=base_bundle_bytes)
+assert res.returncode != 0 and "pin.sigstore.json is missing" in res.stderr, res.stderr
 
-# INPUTS_SHA256 mismatch is refused.
-bad_inputs = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], inputs_override="0" * 64)
-res = run_step("inputs-mismatch", bad_inputs)
-assert res.returncode != 0 and "INPUTS_SHA256 mismatch" in res.stderr, (
-    f"mismatched INPUTS_SHA256 was not refused: rc={res.returncode} err={res.stderr}"
-)
-
-# AGENT_VERSIONS mismatch is refused.
+# Structural and git-history checks still fail closed even with a valid signature.
+res = run_step("single-platform", render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], platforms=["linux/amd64"]), valid_cand_bundle)
+assert res.returncode != 0 and "does not serve linux/arm64" in res.stderr, res.stderr
+res = run_step("bad-rotation", render_pin(history, NEW_DIGEST, base_sha, [OTHER_DIGEST]), valid_cand_bundle)
+assert res.returncode != 0 and "previous digest did not rotate cleanly from base" in res.stderr, res.stderr
+res = run_step("non-ancestor-source", render_pin(history, NEW_DIGEST, side_sha, [OLD_DIGEST]), sign_sigstore_bundle(base_priv, base_pub, NEW_DIGEST, side_sha))
+assert res.returncode != 0 and "not an ancestor of protected base" in res.stderr, res.stderr
+res = run_step("inputs-mismatch", render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], inputs_override="0" * 64), valid_cand_bundle)
+assert res.returncode != 0 and "INPUTS_SHA256 mismatch" in res.stderr, res.stderr
 bad_agents = dict(mod.agent_versions(history, base_sha))
 bad_agents["codex"] = "9.9.9"
-bad_agents_pin = render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], agents_override=bad_agents)
-res = run_step("agents-mismatch", bad_agents_pin)
-assert res.returncode != 0 and "AGENT_VERSIONS mismatch" in res.stderr, (
-    f"mismatched AGENT_VERSIONS was not refused: rc={res.returncode} err={res.stderr}"
-)
+res = run_step("agents-mismatch", render_pin(history, NEW_DIGEST, base_sha, [OLD_DIGEST], agents_override=bad_agents), valid_cand_bundle)
+assert res.returncode != 0 and "AGENT_VERSIONS mismatch" in res.stderr, res.stderr
 
-# Symlinked candidate pin.rs is refused (make base different so cmp does not skip).
-ws_sym = root / "symlink-cand"
-if ws_sym.exists():
-    shutil.rmtree(ws_sym)
-(ws_sym / ".source-approval-base/crates/codewire-workspace-image/src").mkdir(parents=True)
-(ws_sym / ".source-approval-base/scripts/ci/images").mkdir(parents=True)
-(ws_sym / "candidate/crates/codewire-workspace-image/src").mkdir(parents=True)
-(ws_sym / ".source-approval-base" / mod.PIN).write_text(base_pin_text, encoding="utf-8")
-(ws_sym / "alt-pin.rs").write_text(valid_cand_text, encoding="utf-8")
-(ws_sym / "candidate" / mod.PIN).symlink_to(ws_sym / "alt-pin.rs")
-shutil.copy2(tool_src, ws_sym / ".source-approval-base/scripts/ci/images/workspace-image-pin.py")
-env = dict(os.environ)
-env["GITHUB_WORKSPACE"] = str(ws_sym)
-env["BASE_SHA"] = base_sha
-res = subprocess.run(["bash", "-euo", "pipefail", str(step_path)], cwd=ws_sym, env=env,
-                     capture_output=True, text=True)
-assert res.returncode != 0 and "missing or a symlink" in res.stderr, (
-    f"symlinked candidate pin was not refused: rc={res.returncode} err={res.stderr}"
-)
-
-# Symlinked base tool is refused with exit 65.
-res = run_step("symlink-tool", valid_cand_text, symlink_tool=True)
+# Symlinked candidate files and base inputs are refused.
+res = run_step("symlink-cand-pin", valid_cand_text, valid_cand_bundle, symlink_cand_pin=True)
+assert res.returncode != 0 and "missing or a symlink" in res.stderr, res.stderr
+res = run_step("symlink-cand-bundle", valid_cand_text, valid_cand_bundle, symlink_cand_bundle=True)
+assert res.returncode != 0 and "missing or a symlink" in res.stderr, res.stderr
+res = run_step("symlink-tool", valid_cand_text, valid_cand_bundle, symlink_tool=True)
 assert res.returncode == 65, f"symlinked base tool exited {res.returncode}, expected 65"
+res = run_step("symlink-pub", valid_cand_text, valid_cand_bundle, symlink_pub=True)
+assert res.returncode == 65, f"symlinked base pubkey exited {res.returncode}, expected 65"
 PY
   fail 'workspace image pin offline proof cases failed'
 

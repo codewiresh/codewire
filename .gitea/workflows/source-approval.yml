@@ -185,14 +185,13 @@ jobs:
           }
           python3 -I -B "$tool" verify --base "$base" --candidate "$GITHUB_WORKSPACE/candidate"
 
-      # The workspace image pin (#6990): a change to crates/codewire-workspace-image/src/pin.rs
-      # is proved offline from protected base against git history (canonical layout,
-      # linux/amd64 + linux/arm64 platforms, rotated PREVIOUS_DIGESTS, SOURCE_SHA on
-      # base, matching INPUTS_SHA256 & AGENT_VERSIONS). Online GHCR index digest
-      # verification runs on egress-allowed trusted runners (support-images.yaml's
-      # propose-workspace-image-pin.sh and release verify-release-support-pair.sh);
-      # untrusted-light has no ghcr.io egress or Harbor pull credentials.
-      # Candidate code never runs.
+      # The workspace image pin (#6990, #5425 Slice 3 Option 1): a change to
+      # crates/codewire-workspace-image/src/pin.rs or its signed Cosign bundle
+      # crates/codewire-workspace-image/pin.sigstore.json is proved completely
+      # offline from protected base against git history and the protected base's
+      # support signing public key (scripts/ci/trust/codewire-support-signing.pub),
+      # with zero egress widening and no Docker socket or Cosign binary required.
+      # Candidate code never runs and the PR may not change the support public key.
       - name: Prove the workspace image pin from protected base
         shell: bash
         env:
@@ -201,61 +200,23 @@ jobs:
           set -euo pipefail
           base="$GITHUB_WORKSPACE/.source-approval-base"
           cand="$GITHUB_WORKSPACE/candidate"
-          pin_rel="crates/codewire-workspace-image/src/pin.rs"
           tool="$base/scripts/ci/images/workspace-image-pin.py"
-          if [[ -f "$base/$pin_rel" && -f "$cand/$pin_rel" ]] && cmp -s "$base/$pin_rel" "$cand/$pin_rel"; then
-            echo "workspace image pin: unchanged from base; nothing to prove"
-            exit 0
+          pub="$base/scripts/ci/trust/codewire-support-signing.pub"
+          for input in "$tool" "$pub"; do
+            [[ -f "$input" && ! -L "$input" ]] || {
+              echo "protected-base workspace pin input is not a regular file: $input" >&2
+              exit 65
+            }
+          done
+          history_args=()
+          if [[ -d "$GITHUB_WORKSPACE/.content-scan" && -n "${BASE_SHA:-}" ]]; then
+            history_args=(--history "$GITHUB_WORKSPACE/.content-scan" --base-sha "$BASE_SHA")
           fi
-          [[ -f "$tool" && ! -L "$tool" ]] || {
-            echo "protected-base workspace pin tool is not a regular file: $tool" >&2
-            exit 65
-          }
-          python3 -I -B - "$base" "$cand" "$GITHUB_WORKSPACE/.content-scan" "${BASE_SHA:-}" "$tool" <<'PY'
-          import importlib.util
-          from pathlib import Path
-          import subprocess
-          import sys
-
-          base, cand, history, base_sha, tool_path = (
-              Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
-          )
-          spec = importlib.util.spec_from_file_location("ws_pin_base", tool_path)
-          mod = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(mod)
-
-          cand_pin_path = cand / mod.PIN
-          if not cand_pin_path.is_file() or cand_pin_path.is_symlink():
-              sys.exit("workspace image pin: candidate pin.rs is missing or a symlink")
-          cand_pin = mod.parse(cand_pin_path.read_text(encoding="utf-8"))
-          missing_plat = [p for p in mod.RELEASE_PLATFORMS if p not in cand_pin["platforms"]]
-          if missing_plat:
-              sys.exit(f"workspace image pin: candidate pin does not serve {', '.join(missing_plat)}")
-
-          base_pin_path = base / mod.PIN
-          if base_pin_path.is_file() and not base_pin_path.is_symlink():
-              base_pin = mod.parse(base_pin_path.read_text(encoding="utf-8"))
-              if cand_pin["digest"] != base_pin["digest"]:
-                  if not cand_pin["previous_digests"] or cand_pin["previous_digests"][0] != base_pin["digest"]:
-                      sys.exit("workspace image pin: previous digest did not rotate cleanly from base")
-
-          if history.is_dir() and base_sha:
-              src = cand_pin["source_sha"]
-              anc = subprocess.run(
-                  ["git", "-C", str(history), "merge-base", "--is-ancestor", src, base_sha],
-                  capture_output=True, text=True,
-              )
-              if anc.returncode != 0:
-                  sys.exit(f"workspace image pin: SOURCE_SHA {src} is not an ancestor of protected base {base_sha}")
-              expected_inputs = mod.inputs_sha256(history, src)
-              if cand_pin["inputs_sha256"] != expected_inputs:
-                  sys.exit(f"workspace image pin: INPUTS_SHA256 mismatch for {src}")
-              expected_agents = dict(sorted(mod.agent_versions(history, src).items()))
-              if cand_pin["agents"] != expected_agents:
-                  sys.exit(f"workspace image pin: AGENT_VERSIONS mismatch for {src}")
-
-          print(f"workspace image pin: proved {cand_pin['digest']} from {cand_pin['source_sha'][:12]}")
-          PY
+          python3 -I -B "$tool" verify-offline \
+            --base "$base" \
+            --candidate "$cand" \
+            --public-key "$pub" \
+            "${history_args[@]}"
 
       # The cw-egress image pin (#6990): a change to deployments/k8s/egress/kustomization.yaml
       # is verified from protected base as pure data for canonical digest-only pin syntax.
