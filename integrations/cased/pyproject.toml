@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codewire-cased"
+version = "0.1.0"
+description = "Codewire cloud sandbox provider adapter for Cased sandboxes"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "codewire>=0.1.0",
+]
+keywords = ["codewire", "cased", "sandboxes", "sandbox", "agents", "provider"]
+
+[project.optional-dependencies]
+cased = ["cased-sandboxes>=0.1.0"]
+dev = ["pytest>=8.0.0"]
+
+[project.entry-points."sandboxes.providers"]
+codewire = "codewire_cased:CodewireProvider"
+
+[project.urls]
+Homepage = "https://codewire.sh"
+Documentation = "https://codewire.sh/docs"
+Repository = "https://github.com/codewiresh/codewire"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codewire_cased"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "codewire_cased",
+    "LICENSE",
+    "pyproject.toml",
+    "README.md",
+]

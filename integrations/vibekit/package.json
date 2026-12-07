@@ -1,0 +1,44 @@
+{
+  "name": "@codewire/vibekit",
+  "version": "0.1.0",
+  "description": "Codewire cloud sandbox provider adapter for VibeKit (.withSandbox())",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    }
+  },
+  "files": [
+    "src",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "keywords": [
+    "codewire",
+    "vibekit",
+    "sandbox",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "agents"
+  ],
+  "peerDependencies": {
+    "@codewire/sdk": ">=0.2.0"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codewiresh/codewire.git",
+    "directory": "integrations/vibekit"
+  },
+  "homepage": "https://codewire.sh/docs"
+}

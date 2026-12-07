@@ -188,6 +188,8 @@ def check_license_map(_args: argparse.Namespace) -> int:
         "package.json": "AGPL-3.0-only",
         "apps/dashboard/package.json": "AGPL-3.0-only",
         "images/workspace/agents/package.json": "AGPL-3.0-only",
+        "integrations/rivet/package.json": "MIT",
+        "integrations/vibekit/package.json": "MIT",
         "libs/sdk-examples/pi-durable/typescript/package.json": "MIT",
         "libs/sdk-examples/quickstart/typescript/package.json": "MIT",
         "libs/sdk-examples/run-agent/typescript/package.json": "MIT",
@@ -215,6 +217,10 @@ def check_license_map(_args: argparse.Namespace) -> int:
             check_copy((Path(rel).parent / "LICENSE").as_posix(), expected)
 
     python_licenses = {
+        "integrations/cased/pyproject.toml": (
+            "MIT",
+            ["LICENSE"],
+        ),
         "integrations/harbor/pyproject.toml": (
             "MIT",
             ["LICENSE"],

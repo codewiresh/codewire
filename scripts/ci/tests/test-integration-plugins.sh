@@ -12,3 +12,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/integrations/harbor" \
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/integrations/inspect" \
   python3 -B -m unittest discover -s "$ROOT/integrations/inspect/tests" -v
 python3 -I -B "$ROOT/integrations/langchain-codewire/tests/test_offline_ci.py" -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/integrations/cased" \
+  python3 -B -m unittest discover -s "$ROOT/integrations/cased/tests" -v
+node --test "$ROOT/integrations/vibekit/tests/"*.test.mjs
+node --test "$ROOT/integrations/rivet/tests/"*.test.mjs
