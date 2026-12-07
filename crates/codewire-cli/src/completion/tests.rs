@@ -367,8 +367,11 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["snapshot", "rm"], "snapshot"),
         (&["create"], "checkpoint"),
         (&["checkpoint", "inspect"], "checkpoint"),
+        (&["checkpoint", "inspect"], "env"),
         (&["checkpoint", "restore"], "checkpoint"),
+        (&["checkpoint", "restore"], "env"),
         (&["checkpoint", "rm"], "checkpoint"),
+        (&["checkpoint", "rm"], "env"),
         // Organizations
         (&["login"], "org"),
         (&["setup"], "org"),

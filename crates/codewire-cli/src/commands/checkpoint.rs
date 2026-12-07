@@ -1,7 +1,6 @@
-//! `cw checkpoint`: VM checkpoints of running local VMs (#3046 R4). A VM
-//! checkpoint saves a running VM's memory, device state and disks at one
-//! instant, on this host; it is never exported. Hidden until restore and
-//! forks land.
+//! `cw checkpoint`: VM checkpoints of running local VMs (#3046 R4) and
+//! hosted `standard` cloud Sandboxes (#6819). A VM checkpoint saves a running
+//! VM's memory, device state and disks at one instant for in-place restore.
 
 // VM checkpoints run on Linux and macOS, so most of this module is unused on
 // other targets.
@@ -16,6 +15,7 @@ use super::*;
 mod filevault;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::commands) mod interception;
+mod platform;
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckpointArgs {
@@ -26,20 +26,25 @@ pub(crate) struct CheckpointArgs {
 #[derive(Debug, Subcommand)]
 pub(crate) enum CheckpointCommand {
     #[command(
-        about = "Save a running local VM's memory, device state and disks",
-        after_help = "Examples:\n  cw checkpoint create app --name before-refactor\n  cw checkpoint ls\n\nThe VM keeps running; it stands still for the moment its memory is written. A VM checkpoint holds everything its memory held, delivered sign-ins included, until they expire; it stays on this host."
+        visible_alias = "save",
+        about = "Save a running VM's memory, device state and disks",
+        after_help = "Examples:\n  cw --cloud checkpoint save app --name before-refactor\n  cw checkpoint create app --name before-refactor\n  cw checkpoint ls\n\nWith --cloud, captures a live memory + disk checkpoint of a running or suspended standard Sandbox (up to 10 per Sandbox; deleted automatically when the Sandbox is destroyed).\n\nLocally, the VM keeps running; it stands still for the moment its memory is written. A local VM checkpoint holds everything its memory held, delivered sign-ins included, until they expire; it stays on this host."
     )]
     Create(CheckpointCreateArgs),
-    #[command(visible_alias = "list", about = "List this host's VM checkpoints")]
+    #[command(visible_alias = "list", about = "List VM checkpoints")]
     Ls(CheckpointListArgs),
-    #[command(about = "Show one VM checkpoint: its memory, disks, timings and VMM")]
+    #[command(about = "Show one VM checkpoint: its state, memory, disks and restore eligibility")]
     Inspect(CheckpointTargetArgs),
     #[command(
-        about = "Put a local VM back at a VM checkpoint's instant",
-        after_help = "Examples:\n  cw checkpoint restore before-refactor\n  cw checkpoint restore before-refactor --yes\n\nThe VM checkpoint's own environment goes back: its running processes and every disk change since the checkpoint are discarded. To keep it and run the checkpoint beside it, fork it with `cw create --local --checkpoint NAME`."
+        about = "Put an environment back at a VM checkpoint's instant",
+        after_help = "Examples:\n  cw --cloud checkpoint restore before-refactor --env app --yes\n  cw --cloud checkpoint restore before-refactor --env app --allow-cold-fallback --yes\n  cw checkpoint restore before-refactor\n  cw checkpoint restore before-refactor --yes\n\nThe VM checkpoint's own environment goes back: its running processes and every disk change since the checkpoint are discarded. On a cloud Sandbox, pass --allow-cold-fallback to restore the checkpoint's disk via a clean cold boot if live memory restore is unavailable. Locally, to keep the source and run the checkpoint beside it, fork it with `cw create --local --checkpoint NAME`."
     )]
     Restore(CheckpointRestoreArgs),
-    #[command(about = "Remove a VM checkpoint")]
+    #[command(
+        visible_alias = "remove",
+        alias = "delete",
+        about = "Remove a VM checkpoint"
+    )]
     Rm(CheckpointTargetArgs),
 }
 
@@ -59,25 +64,37 @@ impl CheckpointCommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckpointRestoreArgs {
-    #[arg(help = "The VM checkpoint, by name or ID")]
+    #[arg(value_name = "CHECKPOINT", help = "The VM checkpoint, by name or ID")]
     pub(crate) checkpoint: String,
     #[arg(
         long,
-        help = "Stop the running environment without asking; its running state and disk changes since the checkpoint are discarded"
+        value_name = "ENV",
+        help = "The environment this checkpoint belongs to (scopes cloud checkpoints by Sandbox)"
+    )]
+    pub(crate) env: Option<String>,
+    #[arg(
+        short = 'y',
+        long,
+        help = "Confirm discarding the environment's current state and disk changes without asking; needed without a terminal or with --output json"
     )]
     pub(crate) yes: bool,
+    #[arg(
+        long,
+        help = "With --cloud, restore the checkpoint's disk via a clean cold boot if live memory restore is unavailable"
+    )]
+    pub(crate) allow_cold_fallback: bool,
     #[arg(
         long,
         help = "Restore it once although its disk may hold a sign-in from before the VM's disk was cleared (sign the provider out first); not for a VM on a platform profile"
     )]
     pub(crate) start_with_uncleared_disk: bool,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckpointCreateArgs {
-    #[arg(help = "The running local environment to checkpoint")]
+    #[arg(value_name = "ENV", help = "The running environment to checkpoint")]
     pub(crate) environment: String,
     #[arg(
         long,
@@ -85,7 +102,7 @@ pub(crate) struct CheckpointCreateArgs {
         help = "The VM checkpoint's name (default ENV-YYYYMMDDTHHMMSSZ)"
     )]
     pub(crate) name: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -97,15 +114,21 @@ pub(crate) struct CheckpointListArgs {
         help = "Only this environment's VM checkpoints"
     )]
     pub(crate) env: Option<String>,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct CheckpointTargetArgs {
-    #[arg(help = "The VM checkpoint, by name or ID")]
+    #[arg(value_name = "CHECKPOINT", help = "The VM checkpoint, by name or ID")]
     pub(crate) checkpoint: String,
-    #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    #[arg(
+        long,
+        value_name = "ENV",
+        help = "The environment this checkpoint belongs to (scopes cloud checkpoints by Sandbox)"
+    )]
+    pub(crate) env: Option<String>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     pub(crate) output: OutputFormat,
 }
 
@@ -113,10 +136,9 @@ pub(crate) async fn handle_checkpoint_command(
     globals: &Globals,
     args: CheckpointArgs,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        globals.placement != Some(EnvironmentPlacement::Platform),
-        "VM checkpoints are local only for now; cloud environments cannot be checkpointed yet"
-    );
+    if globals.placement == Some(EnvironmentPlacement::Platform) {
+        return platform::handle_platform_checkpoint_command(globals, args.command).await;
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         handle_local_checkpoint_command(globals, args.command).await
@@ -124,7 +146,9 @@ pub(crate) async fn handle_checkpoint_command(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = args;
-        anyhow::bail!("VM checkpoints need a Linux or macOS host")
+        anyhow::bail!(
+            "local VM checkpoints need a Linux or macOS host; pass --cloud for hosted cloud checkpoints"
+        )
     }
 }
 
@@ -216,6 +240,7 @@ async fn handle_local_checkpoint_command(
                 .get_checkpoint(&args.checkpoint)
                 .await
                 .map_err(status("read the VM checkpoint"))?;
+            verify_local_checkpoint_env(&checkpoint, args.env.as_deref())?;
             match args.output {
                 OutputFormat::Json => print_json(&CheckpointView::from(&checkpoint)),
                 OutputFormat::Text => {
@@ -227,6 +252,13 @@ async fn handle_local_checkpoint_command(
         }
         CheckpointCommand::Restore(args) => restore(&mut client, globals, args).await,
         CheckpointCommand::Rm(args) => {
+            if let Some(env_filter) = args.env.as_deref() {
+                let current = client
+                    .get_checkpoint(&args.checkpoint)
+                    .await
+                    .map_err(status("remove the VM checkpoint"))?;
+                verify_local_checkpoint_env(&current, Some(env_filter))?;
+            }
             let checkpoint = client
                 .delete_checkpoint(&args.checkpoint)
                 .await
@@ -252,6 +284,25 @@ fn refused(action: &'static str) -> impl Fn(tonic::Status) -> anyhow::Error {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_local_checkpoint_env(
+    checkpoint: &v1::Checkpoint,
+    env_filter: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(expected) = env_filter.and_then(trimmed_str) else {
+        return Ok(());
+    };
+    if checkpoint.source_name == expected || checkpoint.source_environment_id == expected {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "VM checkpoint {} belongs to {}, not {}",
+        terminal_text(&checkpoint.name),
+        terminal_text(&checkpoint.source_name),
+        terminal_text(expected)
+    )
+}
+
 /// `cw checkpoint restore`: refused before the source is stopped when the
 /// checkpoint can't be restored here, or may intercept through a supervisor
 /// too old to clear the VM's disk first (#6277).
@@ -261,11 +312,16 @@ async fn restore(
     globals: &Globals,
     args: CheckpointRestoreArgs,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.allow_cold_fallback,
+        "the --allow-cold-fallback flag applies only to cloud VM checkpoints (`cw --cloud checkpoint restore`)"
+    );
     let status = refused;
     let checkpoint = client
         .get_checkpoint(&args.checkpoint)
         .await
         .map_err(status("restore the VM checkpoint"))?;
+    verify_local_checkpoint_env(&checkpoint, args.env.as_deref())?;
     // Refused before the source is stopped.
     refuse_unrestorable(&checkpoint, "restored")?;
     admit_checkpoint_boot(
@@ -841,48 +897,44 @@ mod tests {
         command: CheckpointCommand,
     }
 
-    /// A cloud Sandbox has no VM checkpoint, so its memory, and the identity
-    /// token files in it, never reach one (#4664): every subcommand, as
-    /// clap defines them, is refused for a cloud environment before anything
-    /// is reached.
-    #[tokio::test]
-    async fn every_checkpoint_command_is_refused_for_a_cloud_environment() {
-        use clap::{CommandFactory as _, Parser as _};
-        let cloud = crate::Globals {
-            server: None,
-            member: None,
-            placement: Some(EnvironmentPlacement::Platform),
-            org: None,
-        };
-        let definition = Probe::command();
-        let subcommands: Vec<_> = definition.get_subcommands().collect();
-        assert!(subcommands.len() >= 5, "{}", subcommands.len());
-        for subcommand in subcommands {
-            let mut argv = vec!["probe".to_owned(), subcommand.get_name().to_owned()];
-            for arg in subcommand
-                .get_arguments()
-                .filter(|arg| arg.is_required_set())
-            {
-                if let Some(long) = arg.get_long() {
-                    argv.push(format!("--{long}"));
-                }
-                argv.push("synthetic".into());
-            }
-            let command = Probe::try_parse_from(&argv)
-                .unwrap_or_else(|error| panic!("{argv:?}: {error}"))
-                .command;
-            let refused = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                handle_checkpoint_command(&cloud, CheckpointArgs { command }),
-            )
-            .await
-            .expect("the refusal answers at once")
-            .unwrap_err();
-            assert!(
-                refused
-                    .to_string()
-                    .contains("cloud environments cannot be checkpointed"),
-                "{argv:?}: {refused}"
+    #[test]
+    fn cloud_flag_selects_platform_for_every_checkpoint_subcommand() {
+        use clap::Parser as _;
+        for argv in [
+            &["cw", "--cloud", "checkpoint", "create", "app"][..],
+            &["cw", "--cloud", "checkpoint", "save", "app", "--name", "c1"],
+            &["cw", "--cloud", "checkpoint", "ls", "--env", "app"],
+            &["cw", "--cloud", "checkpoint", "list", "-o", "json"],
+            &[
+                "cw",
+                "--cloud",
+                "checkpoint",
+                "inspect",
+                "c1",
+                "--env",
+                "app",
+            ],
+            &[
+                "cw",
+                "--cloud",
+                "checkpoint",
+                "restore",
+                "c1",
+                "--env",
+                "app",
+                "--yes",
+                "--allow-cold-fallback",
+            ],
+            &["cw", "--cloud", "checkpoint", "rm", "c1", "--env", "app"],
+            &["cw", "--cloud", "checkpoint", "remove", "c1"],
+            &["cw", "--cloud", "checkpoint", "delete", "c1"],
+        ] {
+            let cli = crate::Cli::try_parse_from(argv)
+                .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+            assert_eq!(
+                cli.placement().unwrap(),
+                Some(EnvironmentPlacement::Platform),
+                "{argv:?}"
             );
         }
     }
@@ -912,6 +964,16 @@ mod tests {
         assert_eq!(create.environment, "app");
         assert_eq!(create.name.as_deref(), Some("c1"));
         assert!(matches!(
+            Probe::try_parse_from(["checkpoint", "save", "app", "-o", "json"])
+                .unwrap()
+                .command,
+            CheckpointCommand::Create(CheckpointCreateArgs {
+                environment,
+                output: OutputFormat::Json,
+                ..
+            }) if environment == "app"
+        ));
+        assert!(matches!(
             Probe::try_parse_from(["checkpoint", "ls", "--env", "app"])
                 .unwrap()
                 .command,
@@ -924,8 +986,14 @@ mod tests {
             CheckpointCommand::Ls(_)
         ));
         assert!(matches!(
-            Probe::try_parse_from(["checkpoint", "inspect", "c1"]).unwrap().command,
-            CheckpointCommand::Inspect(CheckpointTargetArgs { checkpoint, .. }) if checkpoint == "c1"
+            Probe::try_parse_from(["checkpoint", "inspect", "c1", "--env", "app"])
+                .unwrap()
+                .command,
+            CheckpointCommand::Inspect(CheckpointTargetArgs {
+                checkpoint,
+                env: Some(env),
+                ..
+            }) if checkpoint == "c1" && env == "app"
         ));
         assert!(matches!(
             Probe::try_parse_from(["checkpoint", "rm", "c1"])
@@ -934,8 +1002,43 @@ mod tests {
             CheckpointCommand::Rm(_)
         ));
         assert!(matches!(
-            Probe::try_parse_from(["checkpoint", "restore", "c1", "--yes"]).unwrap().command,
-            CheckpointCommand::Restore(CheckpointRestoreArgs { checkpoint, yes: true, .. }) if checkpoint == "c1"
+            Probe::try_parse_from(["checkpoint", "remove", "c1"])
+                .unwrap()
+                .command,
+            CheckpointCommand::Rm(_)
+        ));
+        assert!(matches!(
+            Probe::try_parse_from(["checkpoint", "delete", "c1", "--env", "app"])
+                .unwrap()
+                .command,
+            CheckpointCommand::Rm(CheckpointTargetArgs {
+                checkpoint,
+                env: Some(env),
+                ..
+            }) if checkpoint == "c1" && env == "app"
+        ));
+        assert!(matches!(
+            Probe::try_parse_from([
+                "checkpoint",
+                "restore",
+                "c1",
+                "--env",
+                "app",
+                "-y",
+                "--allow-cold-fallback",
+                "-o",
+                "json",
+            ])
+            .unwrap()
+            .command,
+            CheckpointCommand::Restore(CheckpointRestoreArgs {
+                checkpoint,
+                env: Some(env),
+                yes: true,
+                allow_cold_fallback: true,
+                output: OutputFormat::Json,
+                ..
+            }) if checkpoint == "c1" && env == "app"
         ));
         assert!(Probe::try_parse_from(["checkpoint", "restore"]).is_err());
         assert!(Probe::try_parse_from(["checkpoint", "create"]).is_err());

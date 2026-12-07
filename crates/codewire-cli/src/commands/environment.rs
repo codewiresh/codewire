@@ -1268,7 +1268,12 @@ async fn handle_unified_environment_create(
     if args.snapshot.is_some() || args.checkpoint.is_some() {
         // A local disk snapshot lives on this host, so its environments do too.
         if placement == Some(EnvironmentPlacement::Platform) {
-            anyhow::bail!("a cloud environment cannot start from a VM checkpoint yet");
+            return Err(crate::error_report::with_next_step(
+                anyhow::anyhow!(
+                    "cloud VM checkpoints are in-place save points and cannot create a new Sandbox; use `cw --cloud fork ENV` to clone a running Sandbox or `cw --cloud create --snapshot NAME` to launch from a snapshot"
+                ),
+                "cw --cloud fork ENV",
+            ));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return Box::pin(create_native_environments_from_snapshot(globals, *args)).await;

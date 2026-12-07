@@ -1,7 +1,7 @@
 ---
 title: Environments
 description: CLI reference for create, ls, info, report, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
-updated: 2026-12-05
+updated: 2026-12-07
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -143,16 +143,24 @@ cw cp my-app:/workspace/remote ./local
 
 Streams files in or out (local VMs restrict guest paths to `/workspace`; cloud uploads > 64 MiB resume automatically). See [SSH, VS Code & files](@/access/ssh-and-vscode.md).
 
-## cw checkpoint (local)
+## cw checkpoint (cloud & local)
 
 ```sh
+# Hosted standard cloud Sandboxes (up to 10 per Sandbox; in-place restore only)
+cw --cloud checkpoint save ENV [--name NAME]                 # alias: create
+cw --cloud checkpoint ls [--env ENV]                         # alias: list
+cw --cloud checkpoint inspect NAME [--env ENV]
+cw --cloud checkpoint restore NAME [--env ENV] [--yes] [--allow-cold-fallback]
+cw --cloud checkpoint rm NAME [--env ENV]                    # aliases: remove, delete
+
+# Local VMs (Linux or macOS)
 cw checkpoint create ENV --name NAME
 cw checkpoint ls | inspect NAME | rm NAME
 cw checkpoint restore NAME [--yes] [--start-with-uncleared-disk]
 cw create --local --checkpoint NAME [--name NEW] [--start-with-uncleared-disk]
 ```
 
-Captures a running local VM's memory, device state, and disks on Linux or macOS (`restore` reverts in place; `create --checkpoint` forks a copy). Checkpoints are never exported, excluded from Time Machine, and on macOS require the same macOS build and an unlocked Mac.
+Captures a running VM's memory, device state, and disks (`restore` reverts in place). Cloud checkpoints attach to one running or suspended `standard` Sandbox (deleted automatically when the Sandbox is destroyed) and pass `--allow-cold-fallback` to restore the checkpoint's disk via a clean cold boot if live memory restore is unavailable. Local checkpoints run on Linux or macOS (`create --checkpoint` forks a copy), are never exported, are excluded from Time Machine, and on macOS require the same macOS build and an unlocked Mac.
 
 ## cw use, cw current, cw init
 

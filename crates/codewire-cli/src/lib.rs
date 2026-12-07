@@ -661,8 +661,8 @@ enum Command {
     )]
     Snapshot(SnapshotArgs),
     #[command(
-        about = "Save, restore and fork VM checkpoints of running local VMs",
-        long_about = "Save, restore and remove VM checkpoints.\n\nA VM checkpoint saves a running local VM's memory, device state and disks at one instant, on this host. It holds everything the VM's memory held, delivered sign-ins included, and is never exported.\n\n  cw checkpoint create app --name before-refactor\n  cw checkpoint ls\n  cw checkpoint inspect before-refactor\n  cw checkpoint restore before-refactor     (puts app back at that instant)\n  cw create --local --checkpoint before-refactor --name app-2\n                                            (runs it beside app instead)\n  cw checkpoint rm before-refactor"
+        about = "Save, restore and remove VM checkpoints of running VMs",
+        long_about = "Save, restore and remove VM checkpoints.\n\nWith --cloud, a VM checkpoint is a per-Sandbox live save point (memory and disk) on a running or suspended standard cloud Sandbox, for in-place restore. Checkpoints stay with their Sandbox (up to 10 per Sandbox) and are deleted automatically when it is destroyed.\n\nLocally, a VM checkpoint saves a running local VM's memory, device state and disks at one instant, on this host. It holds everything the VM's memory held, delivered sign-ins included, and is never exported.\n\n  cw --cloud checkpoint save app --name before-refactor\n  cw --cloud checkpoint ls --env app\n  cw --cloud checkpoint restore before-refactor --env app --yes\n  cw checkpoint create app --name before-refactor\n  cw checkpoint ls\n  cw checkpoint inspect before-refactor\n  cw checkpoint restore before-refactor     (puts app back at that instant)\n  cw create --local --checkpoint before-refactor --name app-2\n                                            (runs it beside app instead)\n  cw checkpoint rm before-refactor"
     )]
     Checkpoint(CheckpointArgs),
     #[command(

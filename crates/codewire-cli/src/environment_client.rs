@@ -12,6 +12,7 @@ use crate::credit_refusal::{self, CreditExhausted, RefusedOrganization};
 use crate::organization_client::preset_from_proto;
 use crate::presentation::*;
 
+mod checkpoints;
 mod create_request;
 mod environment_wire;
 mod idle;
