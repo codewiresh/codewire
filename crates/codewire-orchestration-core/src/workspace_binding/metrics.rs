@@ -12,7 +12,7 @@ static UNSERVED: OnceLock<IntCounter> = OnceLock::new();
 static BOUND_SECRETS_REFUSED: OnceLock<IntCounterVec> = OnceLock::new();
 
 /// The closed set of `WorkspaceBindingService` methods.
-pub(super) const METHODS: [&str; 8] = [
+pub(super) const METHODS: [&str; 9] = [
     "bind_workspace",
     "refresh_access",
     "record_host_key",
@@ -21,6 +21,7 @@ pub(super) const METHODS: [&str; 8] = [
     "report_mesh_attachment",
     "report_wake",
     "issue_identity_token",
+    "report_tailscale_status",
 ];
 
 /// The closed set of outcomes.

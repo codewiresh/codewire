@@ -96,7 +96,7 @@ pub const LISTENER_LIMITS: BoundedHttp1Limits = BoundedHttp1Limits {
     max_headers: 16,
     // hyper accepts a head below twice its read buffer.
     max_header_bytes: 16 * 1024,
-    max_body_bytes: ISSUE_IDENTITY_TOKEN_BODY_BYTES,
+    max_body_bytes: REPORT_TAILSCALE_STATUS_BODY_BYTES,
     request_read_timeout: Duration::from_secs(5),
     connection_deadline: Duration::from_secs(35),
 };
@@ -133,6 +133,11 @@ pub const ALLOCATE_PEER_RELAY_BODY_BYTES: usize = 256;
 /// either encoding.
 pub const ISSUE_IDENTITY_TOKEN_BODY_BYTES: usize =
     codewire_daemon_proto::IDENTITY_RESOURCE_MAX_BYTES + 64;
+/// Largest valid `ReportTailscaleStatus` request in either encoding: bounded
+/// metadata (`tailnet_name` 128, `tailscale_ip` 64, `magic_dns` 255,
+/// `transport` 64) plus either an interactive `auth_url` (1024) or `error_code`
+/// (64) and `error_message` (512), with field framing.
+pub const REPORT_TAILSCALE_STATUS_BODY_BYTES: usize = 2048;
 
 const BIND_WORKSPACE_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/BindWorkspace";
 const RECORD_HOST_KEY_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/RecordHostKey";
@@ -140,6 +145,8 @@ const ALLOCATE_PEER_RELAY_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/AllocatePeerRelay";
 const ISSUE_IDENTITY_TOKEN_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/IssueIdentityToken";
+const REPORT_TAILSCALE_STATUS_PATH: &str =
+    "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus";
 
 /// The request body limit of the method at `path` (daemon-hosted access
 /// N5): the smallest that fits its largest valid request.
@@ -148,6 +155,7 @@ pub fn max_body_bytes(path: &str) -> usize {
         BIND_WORKSPACE_PATH | RECORD_HOST_KEY_PATH => RECORD_HOST_KEY_BODY_BYTES,
         ALLOCATE_PEER_RELAY_PATH => ALLOCATE_PEER_RELAY_BODY_BYTES,
         ISSUE_IDENTITY_TOKEN_PATH => ISSUE_IDENTITY_TOKEN_BODY_BYTES,
+        REPORT_TAILSCALE_STATUS_PATH => REPORT_TAILSCALE_STATUS_BODY_BYTES,
         _ => DEFAULT_BODY_BYTES,
     }
 }

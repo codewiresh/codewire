@@ -2659,12 +2659,51 @@ async fn each_method_has_the_smallest_body_limit_that_fits_it() {
         call("AllocatePeerRelay", relay).await.unwrap().status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    // A connected Tailscale status report carrying tailnet metadata passes the
+    // per-method body limit rather than falling through to DEFAULT_BODY_BYTES.
+    let ts_connected = serde_json::to_string(&json!({
+        "generation": 1,
+        "status": "connected",
+        "tailnetName": "headscale.example.com",
+        "tailscaleIp": "100.64.0.3",
+        "magicDns": "headscale-wif-walk.tail.example.com",
+        "transport": "DERP (hs)",
+    }))
+    .unwrap();
+    assert!(ts_connected.len() > super::DEFAULT_BODY_BYTES);
+    assert!(ts_connected.len() <= super::REPORT_TAILSCALE_STATUS_BODY_BYTES);
+    assert_ne!(
+        call("ReportTailscaleStatus", ts_connected)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let ts_login = serde_json::to_string(&json!({
+        "generation": 2,
+        "status": "needs_login",
+        "tailnetName": "headscale.example.com",
+        "authUrl": format!("https://login.tailscale.com/a/{}", "x".repeat(994)),
+    }))
+    .unwrap();
+    assert!(ts_login.len() <= super::REPORT_TAILSCALE_STATUS_BODY_BYTES);
+    assert_ne!(
+        call("ReportTailscaleStatus", ts_login)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
     for (method, limit) in [
         ("BindWorkspace", super::RECORD_HOST_KEY_BODY_BYTES),
         ("RefreshAccess", super::DEFAULT_BODY_BYTES),
         ("RecordHostKey", super::RECORD_HOST_KEY_BODY_BYTES),
         ("AllocatePeerRelay", super::ALLOCATE_PEER_RELAY_BODY_BYTES),
         ("IssueIdentityToken", super::ISSUE_IDENTITY_TOKEN_BODY_BYTES),
+        (
+            "ReportTailscaleStatus",
+            super::REPORT_TAILSCALE_STATUS_BODY_BYTES,
+        ),
     ] {
         let oversized = format!(r#"{{"x":"{}"}}"#, "a".repeat(limit));
         assert_eq!(
