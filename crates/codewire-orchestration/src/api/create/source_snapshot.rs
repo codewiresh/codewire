@@ -161,6 +161,55 @@ fn effective_snapshot_disk_gib(
     recorded_gib
 }
 
+/// When creating from a ready snapshot carrying a verified
+/// [`codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata`],
+/// inherit any unspecified CPU, memory, or disk resources from the checkpoint
+/// so forks automatically match the exact VM shape required for Cloud
+/// Hypervisor `--restore` (#6819). Explicit request or preset resources are
+/// never overwritten.
+pub(super) async fn apply_source_snapshot_live_shape(
+    pool: &PgPool,
+    org_id: &str,
+    user_id: &str,
+    body: &mut CreateEnvironmentBody,
+) -> AppResult<()> {
+    let Some(snapshot_id) = body.source_snapshot_id.as_deref() else {
+        return Ok(());
+    };
+    let resources = &mut body.project_spec.resources;
+    if resources.cpu_millicores.is_some()
+        && resources.memory_mib.is_some()
+        && resources.disk_gib.is_some()
+    {
+        return Ok(());
+    }
+    let record: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT live_checkpoint_record FROM hosted_snapshots
+          WHERE id = $1 AND org_id = $2 AND created_by = $3 AND state = 'ready'",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(meta) = record.as_ref().and_then(
+        codewire_orchestration_core::snapshot_records::LiveCheckpointMetadata::from_metadata_json,
+    ) else {
+        return Ok(());
+    };
+    if resources.cpu_millicores.is_none() {
+        resources.cpu_millicores = Some(u32::from(meta.vcpu_count) * 1000);
+    }
+    if resources.memory_mib.is_none() {
+        resources.memory_mib = Some(u64::from(meta.memory_mib));
+    }
+    if resources.disk_gib.is_none() {
+        resources.disk_gib = Some(u64::from(meta.disk_gib));
+    }
+    Ok(())
+}
+
 /// A create from a snapshot whose request names no disk gets at least the
 /// snapshot's size, so a plain restore of a disk larger than the default works
 /// (#6276). A snapshot it can't read is left to the admission to refuse.

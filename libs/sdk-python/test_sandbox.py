@@ -180,6 +180,15 @@ class _SandboxServiceHarness:
                 source_environment_id=request.environment_id,
                 state=snap_pb.SNAPSHOT_STATE_CAPTURING,
                 created_at=_ts(),
+                has_live_checkpoint=True,
+                live_checkpoint=snap_pb.SnapshotLiveCheckpoint(
+                    memory_bytes=512 * 1024 * 1024,
+                    vcpu_count=2,
+                    memory_mib=4096,
+                    disk_gib=60,
+                    restorable_live=True,
+                    live_restore_unavailable_reason="",
+                ),
             )
         )
 
@@ -501,6 +510,14 @@ class SandboxTestCase(unittest.TestCase):
         self.assertEqual(snap.id, "snap_1")
         self.assertEqual(snap.name, "checkpoint-1")
         self.assertEqual(snap.state, "capturing")
+        self.assertTrue(snap.has_live_checkpoint)
+        assert snap.live_checkpoint is not None
+        self.assertEqual(snap.live_checkpoint.memory_bytes, 512 * 1024 * 1024)
+        self.assertEqual(snap.live_checkpoint.vcpu_count, 2)
+        self.assertEqual(snap.live_checkpoint.memory_mib, 4096)
+        self.assertEqual(snap.live_checkpoint.disk_gib, 60)
+        self.assertTrue(snap.live_checkpoint.restorable_live)
+        self.assertEqual(snap.live_checkpoint.live_restore_unavailable_reason, "")
 
         labels = sb.update_labels(set={"team": "platform"}, replace=True)
         self.assertEqual(labels, {"team": "platform"})

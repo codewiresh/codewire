@@ -100,17 +100,30 @@ const (
 	SandboxSnapshotStateDeleting    SandboxSnapshotState = "deleting"
 )
 
-// SandboxSnapshot is the hosted disk snapshot returned by [Sandbox.Snapshot].
+// SandboxSnapshotLiveCheckpoint describes a verified Cloud Hypervisor live VM
+// checkpoint attached to a hosted standard Sandbox snapshot.
+type SandboxSnapshotLiveCheckpoint struct {
+	MemoryBytes                  uint64 `json:"memory_bytes"`
+	VcpuCount                    uint32 `json:"vcpu_count"`
+	MemoryMiB                    uint32 `json:"memory_mib"`
+	DiskGiB                      uint32 `json:"disk_gib"`
+	RestorableLive               bool   `json:"restorable_live"`
+	LiveRestoreUnavailableReason string `json:"live_restore_unavailable_reason,omitempty"`
+}
+
+// SandboxSnapshot is the hosted snapshot returned by [Sandbox.Snapshot].
 type SandboxSnapshot struct {
-	ID                  string               `json:"id"`
-	OrgID               string               `json:"org_id"`
-	Name                string               `json:"name"`
-	SourceEnvironmentID string               `json:"source_environment_id"`
-	State               SandboxSnapshotState `json:"state"`
-	FailureCode         *string              `json:"failure_code,omitempty"`
-	SizeBytes           *int64               `json:"size_bytes,omitempty"`
-	CreatedAt           *string              `json:"created_at,omitempty"`
-	LastUsedAt          *string              `json:"last_used_at,omitempty"`
+	ID                  string                           `json:"id"`
+	OrgID               string                           `json:"org_id"`
+	Name                string                           `json:"name"`
+	SourceEnvironmentID string                           `json:"source_environment_id"`
+	State               SandboxSnapshotState             `json:"state"`
+	FailureCode         *string                          `json:"failure_code,omitempty"`
+	SizeBytes           *int64                           `json:"size_bytes,omitempty"`
+	CreatedAt           *string                          `json:"created_at,omitempty"`
+	LastUsedAt          *string                          `json:"last_used_at,omitempty"`
+	HasLiveCheckpoint   bool                             `json:"has_live_checkpoint"`
+	LiveCheckpoint      *SandboxSnapshotLiveCheckpoint   `json:"live_checkpoint,omitempty"`
 }
 
 // PortURLOptions configures [SandboxPorts.URL] and [SandboxPorts.Expose].
@@ -581,6 +594,7 @@ func fromProtoSnapshot(snapshot *codewirev1.Snapshot) SandboxSnapshot {
 		State:               fromProtoSnapshotState(snapshot.GetState()),
 		CreatedAt:           formatProtoTimestamp(snapshot.GetCreatedAt()),
 		LastUsedAt:          formatProtoTimestamp(snapshot.GetLastUsedAt()),
+		HasLiveCheckpoint:   snapshot.GetHasLiveCheckpoint(),
 	}
 	if snapshot.FailureCode != nil {
 		fc := snapshot.GetFailureCode()
@@ -589,6 +603,16 @@ func fromProtoSnapshot(snapshot *codewirev1.Snapshot) SandboxSnapshot {
 	if snapshot.SizeBytes != nil {
 		sz := snapshot.GetSizeBytes()
 		out.SizeBytes = &sz
+	}
+	if lc := snapshot.GetLiveCheckpoint(); lc != nil {
+		out.LiveCheckpoint = &SandboxSnapshotLiveCheckpoint{
+			MemoryBytes:                  lc.GetMemoryBytes(),
+			VcpuCount:                    lc.GetVcpuCount(),
+			MemoryMiB:                    lc.GetMemoryMib(),
+			DiskGiB:                      lc.GetDiskGib(),
+			RestorableLive:               lc.GetRestorableLive(),
+			LiveRestoreUnavailableReason: lc.GetLiveRestoreUnavailableReason(),
+		}
 	}
 	return out
 }

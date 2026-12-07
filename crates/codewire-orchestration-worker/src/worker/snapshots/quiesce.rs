@@ -524,16 +524,76 @@ pub(super) async fn resume_with_retries(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to wake quiesced VM")))
 }
 
-/// Guarantees that an active VM paused for raw capture is resumed on normal
-/// completion, error, timeout, or even activity cancellation/drop.
+/// Re-parks an already-suspended VM woken for live checkpoint capture using a
+/// plain `Suspend(capture_memory = false)` with bounded per-attempt timeouts
+/// and retries so a transient dial error, capture timeout, or cancellation
+/// never leaves a suspended Sandbox stranded awake.
+pub(super) async fn repark_with_retries(
+    quiescer: &dyn LiveQuiescer,
+    namespace: &str,
+    environment_id: &str,
+    cfg: QuiesceConfig,
+) -> anyhow::Result<()> {
+    let attempts = cfg.wake_max_attempts.max(1);
+    let mut last_error = None;
+    for attempt in 1..=attempts {
+        match tokio::time::timeout(
+            cfg.wake_attempt_timeout,
+            ask_suspend_with_retry(quiescer, namespace, environment_id, false, cfg),
+        )
+        .await
+        {
+            Ok(Ok(DaemonSuspend::Accepted)) => return Ok(()),
+            Ok(Ok(DaemonSuspend::CantSuspend)) => {
+                return Err(anyhow::anyhow!(
+                    "sandbox daemon refused plain re-suspend after suspended live snapshot"
+                ));
+            }
+            Ok(Ok(DaemonSuspend::NotAccepted)) => {
+                last_error = Some(anyhow::anyhow!(
+                    "sandbox daemon was busy during plain re-suspend after suspended live snapshot"
+                ));
+            }
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => {
+                last_error = Some(anyhow::anyhow!(
+                    "timed out re-parking suspended VM after live snapshot"
+                ));
+            }
+        }
+        if attempt < attempts {
+            tokio::time::sleep(cfg.wake_retry_backoff).await;
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to re-park suspended VM")))
+}
+
+/// Recovery action armed on [`ResumeGuard`].
+enum GuardAction {
+    Disarmed,
+    /// Active VM paused by this capture: wake it after raw capture completes
+    /// (or on error, timeout, or cancellation).
+    Resume(String),
+    /// Previously suspended (`suspended_at IS NOT NULL`) VM woken for live
+    /// checkpoint capture: re-park it with plain `Suspend(capture_memory=false)`
+    /// unless disarmed once `wait_for_fresh_pause` confirms the fresh pause.
+    Repark(String),
+}
+
+/// Guarantees that a VM whose pause state was changed by raw capture returns to
+/// its prior state on normal completion, error, timeout, or activity
+/// cancellation/drop:
+/// - Active running VMs (`GuardAction::Resume`) are resumed after capture.
+/// - Already-suspended VMs woken for live `vm.snapshot` (`GuardAction::Repark`)
+///   are re-parked with plain `Suspend(capture_memory=false)` if fresh pause
+///   was not confirmed before unwinding or cancellation.
 ///
-/// Never armed for stopped sources or sources that were already VM-paused
-/// (`suspended_at IS NOT NULL`).
+/// Never armed for stopped sources or disk-only suspended captures.
 pub(super) struct ResumeGuard {
     quiescer: Arc<dyn LiveQuiescer>,
     snapshot_id: String,
     environment_id: String,
-    armed_namespace: Option<String>,
+    action: GuardAction,
     cfg: QuiesceConfig,
 }
 
@@ -548,52 +608,95 @@ impl ResumeGuard {
             quiescer,
             snapshot_id,
             environment_id,
-            armed_namespace: None,
+            action: GuardAction::Disarmed,
             cfg,
         }
     }
 
     pub(super) fn arm(&mut self, namespace: String) {
-        self.armed_namespace = Some(namespace);
+        self.action = GuardAction::Resume(namespace);
     }
 
-    /// Disarms the drop fallback and resumes the VM inline when armed.
+    pub(super) fn arm_repark(&mut self, namespace: String) {
+        self.action = GuardAction::Repark(namespace);
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.action = GuardAction::Disarmed;
+    }
+
+    /// Disarms the drop fallback and runs the armed recovery action inline
+    /// (waking an active VM or re-parking a woken suspended VM).
     pub(super) async fn resume_now(&mut self) -> anyhow::Result<()> {
-        let Some(namespace) = self.armed_namespace.take() else {
-            return Ok(());
-        };
-        resume_with_retries(&*self.quiescer, &namespace, &self.environment_id, self.cfg).await
+        match std::mem::replace(&mut self.action, GuardAction::Disarmed) {
+            GuardAction::Disarmed => Ok(()),
+            GuardAction::Resume(namespace) => {
+                resume_with_retries(&*self.quiescer, &namespace, &self.environment_id, self.cfg)
+                    .await
+            }
+            GuardAction::Repark(namespace) => {
+                repark_with_retries(&*self.quiescer, &namespace, &self.environment_id, self.cfg)
+                    .await
+            }
+        }
     }
 }
 
 impl Drop for ResumeGuard {
     fn drop(&mut self) {
-        let Some(namespace) = self.armed_namespace.take() else {
+        let action = std::mem::replace(&mut self.action, GuardAction::Disarmed);
+        if matches!(action, GuardAction::Disarmed) {
             return;
-        };
+        }
         let quiescer = Arc::clone(&self.quiescer);
         let snapshot_id = self.snapshot_id.clone();
         let environment_id = self.environment_id.clone();
         let cfg = self.cfg;
-        tracing::warn!(
-            snapshot_id,
-            environment_id,
-            "hosted snapshot: capture cancelled while VM was quiesced; spawning fallback resume"
-        );
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(error) =
-                    resume_with_retries(&*quiescer, &namespace, &environment_id, cfg).await
-                {
-                    tracing::error!(
-                        snapshot_id,
-                        environment_id,
-                        error = %error,
-                        "hosted snapshot: fallback resume after cancellation failed"
-                    );
-                }
-                quiescer.notify_credential_relay(&environment_id).await;
-            });
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        match action {
+            GuardAction::Disarmed => {}
+            GuardAction::Resume(namespace) => {
+                tracing::warn!(
+                    snapshot_id,
+                    environment_id,
+                    "hosted snapshot: capture cancelled while VM was quiesced; spawning fallback resume"
+                );
+                handle.spawn(async move {
+                    if let Err(error) =
+                        resume_with_retries(&*quiescer, &namespace, &environment_id, cfg).await
+                    {
+                        tracing::error!(
+                            snapshot_id,
+                            environment_id,
+                            error = %error,
+                            "hosted snapshot: fallback resume after cancellation failed"
+                        );
+                    }
+                    quiescer.notify_credential_relay(&environment_id).await;
+                });
+            }
+            GuardAction::Repark(namespace) => {
+                tracing::warn!(
+                    snapshot_id,
+                    environment_id,
+                    "hosted snapshot: suspended live capture cancelled after wake; spawning fallback re-park"
+                );
+                handle.spawn(async move {
+                    if let Err(error) =
+                        repark_with_retries(&*quiescer, &namespace, &environment_id, cfg).await
+                    {
+                        tracing::error!(
+                            snapshot_id,
+                            environment_id,
+                            error = %error,
+                            "hosted snapshot: fallback re-park after cancellation failed"
+                        );
+                    }
+                    quiescer.notify_credential_relay(&environment_id).await;
+                });
+            }
         }
     }
 }

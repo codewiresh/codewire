@@ -72,20 +72,28 @@ snapshot.
 
 ## Snapshot
 
-Saved state that Codewire can reuse or restore. Always qualify what was saved:
-a skill snapshot, disk snapshot, workspace snapshot, or environment snapshot.
-Skill snapshots and disk snapshots are implemented today: `cw snapshot` saves a
-stopped environment's disks, locally on Linux or a Mac, or in the cloud. A
-snapshot holds no memory; that is a VM checkpoint.
+A durable, named starting point that outlives its source environment and can
+create new environments (`cw create --snapshot`). Always qualify what was saved:
+a skill snapshot, disk snapshot, or live snapshot. `cw snapshot create` saves a
+stopped environment's disks locally on Linux or a Mac, or in the cloud; on a
+running or suspended intercepted `standard` cloud Sandbox it also captures a
+verified Cloud Hypervisor live memory checkpoint so forks restore running
+processes when compatible (#7242).
 
 ## VM checkpoint
 
 Saved running-VM execution state, including memory and device state, together
 with the VM's disks. A checkpoint is backend-specific and is not an environment
-projection. `cw checkpoint` creates, lists, inspects, restores and removes VM
-checkpoints of local VMs on Linux or a Mac, and `cw create --local --checkpoint` forks
-one into new environments with fresh identity. A VM checkpoint stays on the
-host that made it. Cloud environments do not have VM checkpoints yet.
+projection.
+- Locally on Linux or a Mac, `cw checkpoint` creates, lists, inspects, restores
+  and removes VM checkpoints, and `cw create --local --checkpoint` forks one
+  into new environments with fresh identity; local checkpoints stay on the host
+  that made them.
+- In Hosted Cloud on `standard` (target, #6819), a VM checkpoint is a
+  per-Sandbox save point (up to 10 per Sandbox, deleted when its Sandbox is
+  destroyed) for in-place rollback (`cw --cloud checkpoint save|list|restore|rm`)
+  and never creates a new Sandbox; direct live branching without saving a named
+  snapshot uses **Fork** (`cw --cloud fork`).
 
 ## Suspended
 

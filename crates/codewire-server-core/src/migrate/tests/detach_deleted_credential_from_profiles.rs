@@ -347,7 +347,7 @@ async fn detach_deleted_credential_from_profiles_upgrade_enforces_and_rolls_back
         through(98).run(&pool).await?;
         anyhow::ensure!(trigger_exists(&pool).await?);
         anyhow::ensure!(
-            fingerprint(&pool).await? == ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT,
+            fingerprint(&pool).await? == previous,
             "0098 keeps table/constraint fingerprint intact"
         );
         assert_private_secdef(&pool, "codewire_detach_deleted_credential_from_profiles").await?;

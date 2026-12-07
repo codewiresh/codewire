@@ -197,7 +197,17 @@ export type SandboxSnapshotState =
   | "failed"
   | "deleting";
 
-/** Hosted disk snapshot returned by `sandbox.snapshot()`. */
+/** Verified Cloud Hypervisor live VM checkpoint metadata on a Snapshot. */
+export interface SandboxSnapshotLiveCheckpoint {
+  readonly memoryBytes: bigint;
+  readonly vcpuCount: number;
+  readonly memoryMib: number;
+  readonly diskGib: number;
+  readonly restorableLive: boolean;
+  readonly liveRestoreUnavailableReason: string;
+}
+
+/** Hosted snapshot returned by `sandbox.snapshot()`. */
 export interface SandboxSnapshot {
   readonly id: string;
   readonly orgId: string;
@@ -208,6 +218,8 @@ export interface SandboxSnapshot {
   readonly sizeBytes?: bigint;
   readonly createdAt?: string;
   readonly lastUsedAt?: string;
+  readonly hasLiveCheckpoint: boolean;
+  readonly liveCheckpoint?: SandboxSnapshotLiveCheckpoint;
 }
 
 /** Options for `sandbox.terminal.open`. */
@@ -410,6 +422,18 @@ function fromProtoSnapshot(snapshot: Snapshot): SandboxSnapshot {
     sizeBytes: snapshot.sizeBytes,
     createdAt: formatTimestamp(snapshot.createdAt),
     lastUsedAt: formatTimestamp(snapshot.lastUsedAt),
+    hasLiveCheckpoint: snapshot.hasLiveCheckpoint,
+    liveCheckpoint: snapshot.liveCheckpoint
+      ? {
+          memoryBytes: snapshot.liveCheckpoint.memoryBytes,
+          vcpuCount: snapshot.liveCheckpoint.vcpuCount,
+          memoryMib: snapshot.liveCheckpoint.memoryMib,
+          diskGib: snapshot.liveCheckpoint.diskGib,
+          restorableLive: snapshot.liveCheckpoint.restorableLive,
+          liveRestoreUnavailableReason:
+            snapshot.liveCheckpoint.liveRestoreUnavailableReason,
+        }
+      : undefined,
   };
 }
 

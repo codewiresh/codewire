@@ -1637,8 +1637,8 @@ pub(crate) use source_snapshot::{
     SnapshotTimeouts, admit_source_snapshot, touch_source_snapshot_last_used,
 };
 use source_snapshot::{
-    fit_disk_to_source_snapshot, source_snapshot_image, source_snapshot_is_systemd,
-    validate_source_snapshot_request,
+    apply_source_snapshot_live_shape, fit_disk_to_source_snapshot, source_snapshot_image,
+    source_snapshot_is_systemd, validate_source_snapshot_request,
 };
 
 #[cfg(test)]

@@ -97,6 +97,7 @@ export type {
   SessionOutputChunk,
   SessionOutputPage,
   SandboxSnapshotState,
+  SandboxSnapshotLiveCheckpoint,
   SandboxSnapshot,
   TerminalOpenOptions,
   FileReadOptions,

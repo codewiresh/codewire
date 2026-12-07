@@ -164,6 +164,7 @@ struct TestQuiescer {
     wake_failures_left: AtomicUsize,
     wake_calls: AtomicUsize,
     relay_notifies: AtomicUsize,
+    suspend_calls: Mutex<Vec<bool>>,
     suspend_responses: Mutex<std::collections::VecDeque<DaemonSuspend>>,
 }
 
@@ -190,8 +191,9 @@ impl LiveQuiescer for TestQuiescer {
         &self,
         _namespace: &str,
         _environment_id: &str,
-        _capture_memory: bool,
+        capture_memory: bool,
     ) -> anyhow::Result<DaemonSuspend> {
+        self.suspend_calls.lock().unwrap().push(capture_memory);
         Ok(self
             .suspend_responses
             .lock()
@@ -225,6 +227,7 @@ async fn ask_suspend_retries_busy_and_resume_retries_transient_wake_errors() {
         wake_failures_left: AtomicUsize::new(2),
         wake_calls: AtomicUsize::new(0),
         relay_notifies: AtomicUsize::new(0),
+        suspend_calls: Mutex::new(Vec::new()),
         suspend_responses: Mutex::new([DaemonSuspend::NotAccepted, DaemonSuspend::Accepted].into()),
     });
     let cfg = QuiesceConfig {
@@ -255,6 +258,7 @@ async fn armed_resume_guard_spawns_fallback_wake_when_dropped_without_resume() {
         wake_failures_left: AtomicUsize::new(0),
         wake_calls: AtomicUsize::new(0),
         relay_notifies: AtomicUsize::new(0),
+        suspend_calls: Mutex::new(Vec::new()),
         suspend_responses: Mutex::new(Default::default()),
     });
     let cfg = QuiesceConfig {
@@ -276,4 +280,36 @@ async fn armed_resume_guard_spawns_fallback_wake_when_dropped_without_resume() {
     })
     .await
     .expect("dropped armed ResumeGuard must spawn fallback wake");
+}
+
+#[tokio::test]
+async fn armed_repark_guard_spawns_fallback_plain_suspend_when_dropped_without_disarm() {
+    let quiescer = Arc::new(TestQuiescer {
+        wake_failures_left: AtomicUsize::new(0),
+        wake_calls: AtomicUsize::new(0),
+        relay_notifies: AtomicUsize::new(0),
+        suspend_calls: Mutex::new(Vec::new()),
+        suspend_responses: Mutex::new(Default::default()),
+    });
+    let cfg = QuiesceConfig {
+        wake_retry_backoff: Duration::from_millis(5),
+        ..QuiesceConfig::default()
+    };
+    {
+        let mut guard =
+            ResumeGuard::disarmed(quiescer.clone(), "snap-2".into(), "env-2".into(), cfg);
+        guard.arm_repark("ns".into());
+        // Dropped without disarming (simulating activity cancellation after wake_vm).
+    }
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while quiescer.suspend_calls.lock().unwrap().is_empty()
+            || quiescer.relay_notifies.load(Ordering::SeqCst) == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dropped armed Repark guard must spawn fallback plain suspend");
+    assert_eq!(*quiescer.suspend_calls.lock().unwrap(), vec![false]);
+    assert_eq!(quiescer.wake_calls.load(Ordering::SeqCst), 0);
 }

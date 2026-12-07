@@ -12,11 +12,65 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file codewire/v1/snapshot.proto.
  */
 export const file_codewire_v1_snapshot: GenFile = /*@__PURE__*/
-  fileDesc("Chpjb2Rld2lyZS92MS9zbmFwc2hvdC5wcm90bxILY29kZXdpcmUudjEitAIKCFNuYXBzaG90EgoKAmlkGAEgASgJEg4KBm9yZ19pZBgCIAEoCRIMCgRuYW1lGAMgASgJEh0KFXNvdXJjZV9lbnZpcm9ubWVudF9pZBgEIAEoCRIpCgVzdGF0ZRgFIAEoDjIaLmNvZGV3aXJlLnYxLlNuYXBzaG90U3RhdGUSGQoMZmFpbHVyZV9jb2RlGAYgASgJSACIAQESFwoKc2l6ZV9ieXRlcxgHIAEoA0gBiAEBEi4KCmNyZWF0ZWRfYXQYCCABKAsyGi5nb29nbGUucHJvdG9idWYuVGltZXN0YW1wEjAKDGxhc3RfdXNlZF9hdBgJIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXBCDwoNX2ZhaWx1cmVfY29kZUINCgtfc2l6ZV9ieXRlcyJNChVDcmVhdGVTbmFwc2hvdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBG5hbWUYAyABKAkiQQoWQ3JlYXRlU25hcHNob3RSZXNwb25zZRInCghzbmFwc2hvdBgBIAEoCzIVLmNvZGV3aXJlLnYxLlNuYXBzaG90IiYKFExpc3RTbmFwc2hvdHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJBChVMaXN0U25hcHNob3RzUmVzcG9uc2USKAoJc25hcHNob3RzGAEgAygLMhUuY29kZXdpcmUudjEuU25hcHNob3QiOQoSR2V0U25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSI+ChNHZXRTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QiPAoVRGVsZXRlU25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSJBChZEZWxldGVTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QqnwEKDVNuYXBzaG90U3RhdGUSHgoaU05BUFNIT1RfU1RBVEVfVU5TUEVDSUZJRUQQABIcChhTTkFQU0hPVF9TVEFURV9DQVBUVVJJTkcQARIYChRTTkFQU0hPVF9TVEFURV9SRUFEWRACEhkKFVNOQVBTSE9UX1NUQVRFX0ZBSUxFRBADEhsKF1NOQVBTSE9UX1NUQVRFX0RFTEVUSU5HEAQy+wIKD1NuYXBzaG90U2VydmljZRJZCg5DcmVhdGVTbmFwc2hvdBIiLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVxdWVzdBojLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVzcG9uc2USWwoNTGlzdFNuYXBzaG90cxIhLmNvZGV3aXJlLnYxLkxpc3RTbmFwc2hvdHNSZXF1ZXN0GiIuY29kZXdpcmUudjEuTGlzdFNuYXBzaG90c1Jlc3BvbnNlIgOQAgESVQoLR2V0U25hcHNob3QSHy5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlcXVlc3QaIC5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlc3BvbnNlIgOQAgESWQoORGVsZXRlU25hcHNob3QSIi5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlcXVlc3QaIy5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlc3BvbnNlQrABCg9jb20uY29kZXdpcmUudjFCDVNuYXBzaG90UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
+  fileDesc("Chpjb2Rld2lyZS92MS9zbmFwc2hvdC5wcm90bxILY29kZXdpcmUudjEiqgEKFlNuYXBzaG90TGl2ZUNoZWNrcG9pbnQSFAoMbWVtb3J5X2J5dGVzGAEgASgEEhIKCnZjcHVfY291bnQYAiABKA0SEgoKbWVtb3J5X21pYhgDIAEoDRIQCghkaXNrX2dpYhgEIAEoDRIXCg9yZXN0b3JhYmxlX2xpdmUYBSABKAgSJwofbGl2ZV9yZXN0b3JlX3VuYXZhaWxhYmxlX3JlYXNvbhgGIAEoCSKPAwoIU25hcHNob3QSCgoCaWQYASABKAkSDgoGb3JnX2lkGAIgASgJEgwKBG5hbWUYAyABKAkSHQoVc291cmNlX2Vudmlyb25tZW50X2lkGAQgASgJEikKBXN0YXRlGAUgASgOMhouY29kZXdpcmUudjEuU25hcHNob3RTdGF0ZRIZCgxmYWlsdXJlX2NvZGUYBiABKAlIAIgBARIXCgpzaXplX2J5dGVzGAcgASgDSAGIAQESLgoKY3JlYXRlZF9hdBgIIAEoCzIaLmdvb2dsZS5wcm90b2J1Zi5UaW1lc3RhbXASMAoMbGFzdF91c2VkX2F0GAkgASgLMhouZ29vZ2xlLnByb3RvYnVmLlRpbWVzdGFtcBIbChNoYXNfbGl2ZV9jaGVja3BvaW50GAogASgIEjwKD2xpdmVfY2hlY2twb2ludBgLIAEoCzIjLmNvZGV3aXJlLnYxLlNuYXBzaG90TGl2ZUNoZWNrcG9pbnRCDwoNX2ZhaWx1cmVfY29kZUINCgtfc2l6ZV9ieXRlcyJNChVDcmVhdGVTbmFwc2hvdFJlcXVlc3QSDgoGb3JnX2lkGAEgASgJEhYKDmVudmlyb25tZW50X2lkGAIgASgJEgwKBG5hbWUYAyABKAkiQQoWQ3JlYXRlU25hcHNob3RSZXNwb25zZRInCghzbmFwc2hvdBgBIAEoCzIVLmNvZGV3aXJlLnYxLlNuYXBzaG90IiYKFExpc3RTbmFwc2hvdHNSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCSJBChVMaXN0U25hcHNob3RzUmVzcG9uc2USKAoJc25hcHNob3RzGAEgAygLMhUuY29kZXdpcmUudjEuU25hcHNob3QiOQoSR2V0U25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSI+ChNHZXRTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QiPAoVRGVsZXRlU25hcHNob3RSZXF1ZXN0Eg4KBm9yZ19pZBgBIAEoCRITCgtzbmFwc2hvdF9pZBgCIAEoCSJBChZEZWxldGVTbmFwc2hvdFJlc3BvbnNlEicKCHNuYXBzaG90GAEgASgLMhUuY29kZXdpcmUudjEuU25hcHNob3QqnwEKDVNuYXBzaG90U3RhdGUSHgoaU05BUFNIT1RfU1RBVEVfVU5TUEVDSUZJRUQQABIcChhTTkFQU0hPVF9TVEFURV9DQVBUVVJJTkcQARIYChRTTkFQU0hPVF9TVEFURV9SRUFEWRACEhkKFVNOQVBTSE9UX1NUQVRFX0ZBSUxFRBADEhsKF1NOQVBTSE9UX1NUQVRFX0RFTEVUSU5HEAQy+wIKD1NuYXBzaG90U2VydmljZRJZCg5DcmVhdGVTbmFwc2hvdBIiLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVxdWVzdBojLmNvZGV3aXJlLnYxLkNyZWF0ZVNuYXBzaG90UmVzcG9uc2USWwoNTGlzdFNuYXBzaG90cxIhLmNvZGV3aXJlLnYxLkxpc3RTbmFwc2hvdHNSZXF1ZXN0GiIuY29kZXdpcmUudjEuTGlzdFNuYXBzaG90c1Jlc3BvbnNlIgOQAgESVQoLR2V0U25hcHNob3QSHy5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlcXVlc3QaIC5jb2Rld2lyZS52MS5HZXRTbmFwc2hvdFJlc3BvbnNlIgOQAgESWQoORGVsZXRlU25hcHNob3QSIi5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlcXVlc3QaIy5jb2Rld2lyZS52MS5EZWxldGVTbmFwc2hvdFJlc3BvbnNlQrABCg9jb20uY29kZXdpcmUudjFCDVNuYXBzaG90UHJvdG9QAVpBZ2l0aHViLmNvbS9jb2Rld2lyZXNoL2NvZGV3aXJlL2xpYnMvZ2VuLWdvL2NvZGV3aXJlL3YxO2NvZGV3aXJldjGiAgNDWFiqAgtDb2Rld2lyZS5WMcoCC0NvZGV3aXJlXFYx4gIXQ29kZXdpcmVcVjFcR1BCTWV0YWRhdGHqAgxDb2Rld2lyZTo6VjFiBnByb3RvMw", [file_google_protobuf_timestamp]);
 
 /**
- * Snapshot is one saved disk. size_bytes is the disk's capacity, set once the
- * snapshot is READY.
+ * SnapshotLiveCheckpoint describes the verified Cloud Hypervisor memory and
+ * device-state checkpoint carried by a live `standard` snapshot (#7242, #6819).
+ *
+ * @generated from message codewire.v1.SnapshotLiveCheckpoint
+ */
+export type SnapshotLiveCheckpoint = Message<"codewire.v1.SnapshotLiveCheckpoint"> & {
+  /**
+   * @generated from field: uint64 memory_bytes = 1;
+   */
+  memoryBytes: bigint;
+
+  /**
+   * @generated from field: uint32 vcpu_count = 2;
+   */
+  vcpuCount: number;
+
+  /**
+   * @generated from field: uint32 memory_mib = 3;
+   */
+  memoryMib: number;
+
+  /**
+   * @generated from field: uint32 disk_gib = 4;
+   */
+  diskGib: number;
+
+  /**
+   * Whether this cluster's current `standard` runtime can live-restore this
+   * checkpoint with Cloud Hypervisor `--restore`. False means forks fall back
+   * cleanly to a cold disk boot.
+   *
+   * @generated from field: bool restorable_live = 5;
+   */
+  restorableLive: boolean;
+
+  /**
+   * Stable machine reason when restorable_live is false (for example
+   * `runtime_image_digest_mismatch` or `standard_runtime_unavailable`); empty
+   * when restorable_live is true.
+   *
+   * @generated from field: string live_restore_unavailable_reason = 6;
+   */
+  liveRestoreUnavailableReason: string;
+};
+
+/**
+ * Describes the message codewire.v1.SnapshotLiveCheckpoint.
+ * Use `create(SnapshotLiveCheckpointSchema)` to create a new message.
+ */
+export const SnapshotLiveCheckpointSchema: GenMessage<SnapshotLiveCheckpoint> = /*@__PURE__*/
+  messageDesc(file_codewire_v1_snapshot, 0);
+
+/**
+ * Snapshot is one saved disk (and, for live `standard` captures, an attached
+ * Cloud Hypervisor VM checkpoint). size_bytes is the disk's capacity, set once
+ * the snapshot is READY.
  *
  * @generated from message codewire.v1.Snapshot
  */
@@ -68,6 +122,21 @@ export type Snapshot = Message<"codewire.v1.Snapshot"> & {
    * @generated from field: google.protobuf.Timestamp last_used_at = 9;
    */
   lastUsedAt?: Timestamp | undefined;
+
+  /**
+   * True when this snapshot carries a verified Cloud Hypervisor live VM
+   * checkpoint (memory + disk) captured from an intercepted `standard` Sandbox.
+   *
+   * @generated from field: bool has_live_checkpoint = 10;
+   */
+  hasLiveCheckpoint: boolean;
+
+  /**
+   * Present when has_live_checkpoint is true.
+   *
+   * @generated from field: codewire.v1.SnapshotLiveCheckpoint live_checkpoint = 11;
+   */
+  liveCheckpoint?: SnapshotLiveCheckpoint | undefined;
 };
 
 /**
@@ -75,7 +144,7 @@ export type Snapshot = Message<"codewire.v1.Snapshot"> & {
  * Use `create(SnapshotSchema)` to create a new message.
  */
 export const SnapshotSchema: GenMessage<Snapshot> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 0);
+  messageDesc(file_codewire_v1_snapshot, 1);
 
 /**
  * @generated from message codewire.v1.CreateSnapshotRequest
@@ -102,7 +171,7 @@ export type CreateSnapshotRequest = Message<"codewire.v1.CreateSnapshotRequest">
  * Use `create(CreateSnapshotRequestSchema)` to create a new message.
  */
 export const CreateSnapshotRequestSchema: GenMessage<CreateSnapshotRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 1);
+  messageDesc(file_codewire_v1_snapshot, 2);
 
 /**
  * @generated from message codewire.v1.CreateSnapshotResponse
@@ -119,7 +188,7 @@ export type CreateSnapshotResponse = Message<"codewire.v1.CreateSnapshotResponse
  * Use `create(CreateSnapshotResponseSchema)` to create a new message.
  */
 export const CreateSnapshotResponseSchema: GenMessage<CreateSnapshotResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 2);
+  messageDesc(file_codewire_v1_snapshot, 3);
 
 /**
  * @generated from message codewire.v1.ListSnapshotsRequest
@@ -136,7 +205,7 @@ export type ListSnapshotsRequest = Message<"codewire.v1.ListSnapshotsRequest"> &
  * Use `create(ListSnapshotsRequestSchema)` to create a new message.
  */
 export const ListSnapshotsRequestSchema: GenMessage<ListSnapshotsRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 3);
+  messageDesc(file_codewire_v1_snapshot, 4);
 
 /**
  * @generated from message codewire.v1.ListSnapshotsResponse
@@ -153,7 +222,7 @@ export type ListSnapshotsResponse = Message<"codewire.v1.ListSnapshotsResponse">
  * Use `create(ListSnapshotsResponseSchema)` to create a new message.
  */
 export const ListSnapshotsResponseSchema: GenMessage<ListSnapshotsResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 4);
+  messageDesc(file_codewire_v1_snapshot, 5);
 
 /**
  * @generated from message codewire.v1.GetSnapshotRequest
@@ -175,7 +244,7 @@ export type GetSnapshotRequest = Message<"codewire.v1.GetSnapshotRequest"> & {
  * Use `create(GetSnapshotRequestSchema)` to create a new message.
  */
 export const GetSnapshotRequestSchema: GenMessage<GetSnapshotRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 5);
+  messageDesc(file_codewire_v1_snapshot, 6);
 
 /**
  * @generated from message codewire.v1.GetSnapshotResponse
@@ -192,7 +261,7 @@ export type GetSnapshotResponse = Message<"codewire.v1.GetSnapshotResponse"> & {
  * Use `create(GetSnapshotResponseSchema)` to create a new message.
  */
 export const GetSnapshotResponseSchema: GenMessage<GetSnapshotResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 6);
+  messageDesc(file_codewire_v1_snapshot, 7);
 
 /**
  * @generated from message codewire.v1.DeleteSnapshotRequest
@@ -214,7 +283,7 @@ export type DeleteSnapshotRequest = Message<"codewire.v1.DeleteSnapshotRequest">
  * Use `create(DeleteSnapshotRequestSchema)` to create a new message.
  */
 export const DeleteSnapshotRequestSchema: GenMessage<DeleteSnapshotRequest> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 7);
+  messageDesc(file_codewire_v1_snapshot, 8);
 
 /**
  * @generated from message codewire.v1.DeleteSnapshotResponse
@@ -231,7 +300,7 @@ export type DeleteSnapshotResponse = Message<"codewire.v1.DeleteSnapshotResponse
  * Use `create(DeleteSnapshotResponseSchema)` to create a new message.
  */
 export const DeleteSnapshotResponseSchema: GenMessage<DeleteSnapshotResponse> = /*@__PURE__*/
-  messageDesc(file_codewire_v1_snapshot, 8);
+  messageDesc(file_codewire_v1_snapshot, 9);
 
 /**
  * SnapshotState is where one snapshot's capture or deletion stands.

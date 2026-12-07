@@ -23,7 +23,12 @@ import {
 import { ExecResponseSchema, ExecService } from "@codewire/proto-ts/gen/codewire/v1/exec_pb";
 import { FileEntrySchema, FileService } from "@codewire/proto-ts/gen/codewire/v1/file_pb";
 import { PortAccess, PortSchema, PortService } from "@codewire/proto-ts/gen/codewire/v1/port_pb";
-import { SnapshotSchema, SnapshotService, SnapshotState } from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
+import {
+  SnapshotLiveCheckpointSchema,
+  SnapshotSchema,
+  SnapshotService,
+  SnapshotState,
+} from "@codewire/proto-ts/gen/codewire/v1/snapshot_pb";
 import {
   Codewire,
   CodewireError,
@@ -189,6 +194,15 @@ export async function runSandboxTests(): Promise<void> {
             sourceEnvironmentId: req.environmentId,
             state: SnapshotState.CAPTURING,
             createdAt: nowTs(),
+            hasLiveCheckpoint: true,
+            liveCheckpoint: create(SnapshotLiveCheckpointSchema, {
+              memoryBytes: 512n * 1024n * 1024n,
+              vcpuCount: 2,
+              memoryMib: 4096,
+              diskGib: 60,
+              restorableLive: true,
+              liveRestoreUnavailableReason: "",
+            }),
           }),
         };
       },
@@ -555,6 +569,15 @@ export async function runSandboxTests(): Promise<void> {
     assert.equal(snap.id, "snap_1");
     assert.equal(snap.name, "checkpoint-1");
     assert.equal(snap.state, "capturing");
+    assert.equal(snap.hasLiveCheckpoint, true);
+    assert.deepEqual(snap.liveCheckpoint, {
+      memoryBytes: 512n * 1024n * 1024n,
+      vcpuCount: 2,
+      memoryMib: 4096,
+      diskGib: 60,
+      restorableLive: true,
+      liveRestoreUnavailableReason: "",
+    });
     assert.equal(snapshotNameSeen, "checkpoint-1");
 
     const updatedLabels = await sb.updateLabels({ set: { team: "platform" }, replace: true });

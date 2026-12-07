@@ -312,14 +312,18 @@ only.
 - An **environment projection** is the set of child-visible values assembled
   for one process launch from the selected sources. It is ephemeral and
   restores nothing.
-- A **snapshot** is saved state that can be reused or restored, always
-  qualified ([GLOSSARY.md](docs/GLOSSARY.md#snapshot)). Two kinds ship:
+- A **snapshot** is a durable, named starting point that outlives its source
+  environment and can launch new environments ([GLOSSARY.md](docs/GLOSSARY.md#snapshot)).
+  Two kinds ship:
   - a **skill snapshot**: immutable reusable skill content, seeded into a
     local VM's root disk by `crates/codewire-local-vmm`;
-  - a **disk snapshot**: a stopped environment's disks, saved by `cw snapshot
-    create` and forked into new environments by `cw create --snapshot`. It
-    holds no memory. Hosted sandboxes have them (`--cloud`), and so do local
-    VMs on Linux and on a Mac (#4654).
+  - a **hosted or local snapshot**: saved by `cw snapshot create` and launched
+    into new environments by `cw create --snapshot` (including `--count N`
+    fan-out). Stopped environments and local VMs save disks only; running or
+    suspended intercepted `standard` cloud Sandboxes also save a verified Cloud
+    Hypervisor live memory checkpoint so forks restore live processes and disks
+    when the runtime and shape match (#7242), falling back to a clean cold disk
+    boot otherwise.
 
   Workspace and environment snapshots are reserved names and not implemented,
   and the `pulling_snapshot` state is defined in the contract but never
@@ -328,16 +332,22 @@ only.
   [docs/journeys/snapshots-and-forks.md](docs/journeys/snapshots-and-forks.md).
 - A **VM checkpoint** is saved running-VM execution state: memory and device
   state, with the VM's disks ([GLOSSARY.md](docs/GLOSSARY.md#vm-checkpoint)).
-  Local VMs on Linux and on a Mac have them: `cw checkpoint` creates, lists,
-  inspects, restores and removes them, and `cw create --local --checkpoint`
-  forks one into new environments with fresh identity. A checkpoint stays on
-  the host that made it, and a Mac restores it only on the macOS build it was
-  taken on (#4654). A Mac restores or forks one only while it is unlocked,
-  because macOS protects the saved state with a key it releases only then; on
-  a locked Mac both are refused before the source stops or a fork is made
-  (#5976). With a release build of `cw`, at 2 vCPU and 4 GiB, a whole
-  restore, the source's stop included, and a fork each finish in under
-  10 seconds, on Linux and on a Mac (#6124). Hosted sandboxes have none.
+  - **Local VMs** on Linux and on a Mac have them: `cw checkpoint` creates,
+    lists, inspects, restores and removes them, and `cw create --local
+    --checkpoint` forks one into new environments with fresh identity. A local
+    checkpoint stays on the host that made it, and a Mac restores it only on
+    the macOS build it was taken on (#4654) and only while unlocked (#5976).
+    With a release build of `cw`, at 2 vCPU and 4 GiB, a whole restore, the
+    source's stop included, and a fork each finish in under 10 seconds, on
+    Linux and on a Mac (#6124).
+  - **Hosted `standard` Sandboxes** (target, #6819): per-Sandbox save points
+    (up to 10 per Sandbox, unique name per Sandbox, deleted automatically when
+    their Sandbox is destroyed) managed with `cw --cloud checkpoint
+    save|list|inspect|restore|rm`. A hosted checkpoint stays with its Sandbox
+    for in-place rollback (`restore`) and never creates a new Sandbox; to
+    branch a live Sandbox directly without saving a named snapshot, use
+    `cw --cloud fork` (ephemeral live clone), or save a reusable snapshot with
+    `cw --cloud snapshot create`.
 
 ## 3. Components
 

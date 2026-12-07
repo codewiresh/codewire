@@ -232,6 +232,7 @@ mod tests {
             memory_mib: 4096,
             disk_gib: 20,
             at_unix_ms: 1_764_249_000_000,
+            ca_cert_sha256: None,
         }
         .to_metadata_json()
     }
@@ -412,6 +413,7 @@ mod tests {
             memory_mib: 4096,
             disk_gib: 20,
             at_unix_ms: 1_764_249_000_000,
+            ca_cert_sha256: None,
         }
         .to_metadata_json();
         assert_eq!(
@@ -438,6 +440,7 @@ mod tests {
             memory_mib: 4096,
             disk_gib: 20,
             at_unix_ms: 1_764_249_000_000,
+            ca_cert_sha256: None,
         }
         .to_metadata_json();
         assert_eq!(

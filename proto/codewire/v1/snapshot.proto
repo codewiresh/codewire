@@ -31,8 +31,26 @@ enum SnapshotState {
   SNAPSHOT_STATE_DELETING = 4;
 }
 
-// Snapshot is one saved disk. size_bytes is the disk's capacity, set once the
-// snapshot is READY.
+// SnapshotLiveCheckpoint describes the verified Cloud Hypervisor memory and
+// device-state checkpoint carried by a live `standard` snapshot (#7242, #6819).
+message SnapshotLiveCheckpoint {
+  uint64 memory_bytes = 1;
+  uint32 vcpu_count = 2;
+  uint32 memory_mib = 3;
+  uint32 disk_gib = 4;
+  // Whether this cluster's current `standard` runtime can live-restore this
+  // checkpoint with Cloud Hypervisor `--restore`. False means forks fall back
+  // cleanly to a cold disk boot.
+  bool restorable_live = 5;
+  // Stable machine reason when restorable_live is false (for example
+  // `runtime_image_digest_mismatch` or `standard_runtime_unavailable`); empty
+  // when restorable_live is true.
+  string live_restore_unavailable_reason = 6;
+}
+
+// Snapshot is one saved disk (and, for live `standard` captures, an attached
+// Cloud Hypervisor VM checkpoint). size_bytes is the disk's capacity, set once
+// the snapshot is READY.
 message Snapshot {
   string id = 1;
   string org_id = 2;
@@ -45,6 +63,11 @@ message Snapshot {
   optional int64 size_bytes = 7;
   google.protobuf.Timestamp created_at = 8;
   google.protobuf.Timestamp last_used_at = 9;
+  // True when this snapshot carries a verified Cloud Hypervisor live VM
+  // checkpoint (memory + disk) captured from an intercepted `standard` Sandbox.
+  bool has_live_checkpoint = 10;
+  // Present when has_live_checkpoint is true.
+  SnapshotLiveCheckpoint live_checkpoint = 11;
 }
 
 message CreateSnapshotRequest {

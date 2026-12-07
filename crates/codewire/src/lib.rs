@@ -227,7 +227,7 @@ pub use codewire_proto::codewire::v1::{
 pub use codewire_proto::codewire::v1::{
     CreateSnapshotRequest, CreateSnapshotResponse, DeleteSnapshotRequest, DeleteSnapshotResponse,
     GetSnapshotRequest, GetSnapshotResponse, ListSnapshotsRequest, ListSnapshotsResponse, Snapshot,
-    SnapshotState, WriteFile, WriteFilesRequest, WriteFilesResponse,
+    SnapshotLiveCheckpoint, SnapshotState, WriteFile, WriteFilesRequest, WriteFilesResponse,
 };
 pub use codewire_proto::codewire::v1::{
     CredentialDelegationKeepalive, CredentialDelegationOpen, CredentialDelegationProfile,
@@ -248,9 +248,10 @@ pub use sandbox::{
     CommandExitError, CommandHandle, CommandInput, CommandResult, CommandRunOptions,
     CommandWaitOptions, FileRemoveOptions, PortUrlOptions, Sandbox, SandboxCommands,
     SandboxCreateOptions, SandboxError, SandboxFiles, SandboxListOptions, SandboxPorts,
-    SandboxResources, SandboxSession, SandboxSessionState, SandboxSnapshot, SandboxSnapshotState,
-    SandboxTerminal, Sandboxes, SessionOutputChunk, SessionOutputOptions, SessionOutputPage,
-    SessionOutputStream, TerminalOpenOptions, TerminalSession,
+    SandboxResources, SandboxSession, SandboxSessionState, SandboxSnapshot,
+    SandboxSnapshotLiveCheckpoint, SandboxSnapshotState, SandboxTerminal, Sandboxes,
+    SessionOutputChunk, SessionOutputOptions, SessionOutputPage, SessionOutputStream,
+    TerminalOpenOptions, TerminalSession,
 };
 pub use sdk::{
     CODEWIRE_API_KEY_ENV, CODEWIRE_JWT_TOKEN_ENV, CODEWIRE_ORG_ID_ENV,

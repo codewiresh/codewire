@@ -84,6 +84,7 @@ pub(super) async fn resolve_create_defaults(
         ensure_no_preset_secret_delivery(preset)?;
         merge_environment_defaults(body, &preset.project_spec)?;
     }
+    apply_source_snapshot_live_shape(pool, org_id, &user.user_id, body).await?;
     apply_environment_resource_defaults(&mut body.project_spec, isolation_tier);
     if !disk_named {
         fit_disk_to_source_snapshot(pool, org_id, &user.user_id, body, standard_runtime).await?;

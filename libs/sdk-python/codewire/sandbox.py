@@ -235,8 +235,20 @@ class SessionOutputPage:
 
 
 @dataclass(frozen=True)
+class SandboxSnapshotLiveCheckpoint:
+    """Verified Cloud Hypervisor live VM checkpoint metadata on a snapshot."""
+
+    memory_bytes: int
+    vcpu_count: int
+    memory_mib: int
+    disk_gib: int
+    restorable_live: bool
+    live_restore_unavailable_reason: str = ""
+
+
+@dataclass(frozen=True)
 class SandboxSnapshot:
-    """Hosted disk snapshot returned by ``sandbox.snapshot()``."""
+    """Hosted snapshot returned by ``sandbox.snapshot()``."""
 
     id: str
     org_id: str
@@ -247,6 +259,8 @@ class SandboxSnapshot:
     size_bytes: int | None = None
     created_at: str | None = None
     last_used_at: str | None = None
+    has_live_checkpoint: bool = False
+    live_checkpoint: SandboxSnapshotLiveCheckpoint | None = None
 
 
 def _session_from_proto(session: EnvironmentSession) -> SandboxSession:
@@ -268,6 +282,18 @@ def _session_from_proto(session: EnvironmentSession) -> SandboxSession:
 
 
 def _snapshot_from_proto(snapshot: Snapshot) -> SandboxSnapshot:
+    live_checkpoint = (
+        SandboxSnapshotLiveCheckpoint(
+            memory_bytes=snapshot.live_checkpoint.memory_bytes,
+            vcpu_count=snapshot.live_checkpoint.vcpu_count,
+            memory_mib=snapshot.live_checkpoint.memory_mib,
+            disk_gib=snapshot.live_checkpoint.disk_gib,
+            restorable_live=snapshot.live_checkpoint.restorable_live,
+            live_restore_unavailable_reason=snapshot.live_checkpoint.live_restore_unavailable_reason,
+        )
+        if snapshot.HasField("live_checkpoint")
+        else None
+    )
     return SandboxSnapshot(
         id=snapshot.id,
         org_id=snapshot.org_id,
@@ -278,6 +304,8 @@ def _snapshot_from_proto(snapshot: Snapshot) -> SandboxSnapshot:
         size_bytes=snapshot.size_bytes if snapshot.HasField("size_bytes") else None,
         created_at=_format_timestamp(snapshot.created_at) if snapshot.HasField("created_at") else None,
         last_used_at=_format_timestamp(snapshot.last_used_at) if snapshot.HasField("last_used_at") else None,
+        has_live_checkpoint=snapshot.has_live_checkpoint,
+        live_checkpoint=live_checkpoint,
     )
 
 

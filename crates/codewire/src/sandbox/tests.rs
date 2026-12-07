@@ -17,10 +17,11 @@ use crate::{
     GetSessionResponse, LaunchSessionRequest, LaunchSessionResponse, ListEnvironmentsResponse,
     ListFilesResponse, ListPortsResponse, ListSessionsResponse, Port, PortAccess, ProtoDuration,
     ReadSessionOutputRequest, ReadSessionOutputResponse, SendSessionInputRequest,
-    SendSessionInputResponse, Snapshot, SnapshotState, StartEnvironmentResponse, StatFileRequest,
-    StatFileResponse, StaticTokenProvider, StopEnvironmentResponse, StopSessionResponse,
-    StreamExecRequest, StreamExecResponse, UpdateEnvironmentLabelsResponse, UploadFileResponse,
-    WriteFilesRequest, WriteFilesResponse, download_file_response, stream_exec_response,
+    SendSessionInputResponse, Snapshot, SnapshotLiveCheckpoint, SnapshotState,
+    StartEnvironmentResponse, StatFileRequest, StatFileResponse, StaticTokenProvider,
+    StopEnvironmentResponse, StopSessionResponse, StreamExecRequest, StreamExecResponse,
+    UpdateEnvironmentLabelsResponse, UploadFileResponse, WriteFilesRequest, WriteFilesResponse,
+    download_file_response, stream_exec_response,
 };
 
 const CREATE_ENV_PATH: &str = "/codewire.v1.EnvironmentService/CreateEnvironment";
@@ -246,6 +247,17 @@ async fn create_lifecycle_snapshot_and_validation() {
                     source_environment_id: decoded.environment_id,
                     state: SnapshotState::Ready.into(),
                     size_bytes: Some(2048),
+                    has_live_checkpoint: true,
+                    live_checkpoint: SnapshotLiveCheckpoint {
+                        memory_bytes: 512 * 1024 * 1024,
+                        vcpu_count: 2,
+                        memory_mib: 4096,
+                        disk_gib: 60,
+                        restorable_live: true,
+                        live_restore_unavailable_reason: String::new(),
+                        ..Default::default()
+                    }
+                    .into(),
                     ..Default::default()
                 }
                 .into(),
@@ -357,6 +369,18 @@ async fn create_lifecycle_snapshot_and_validation() {
     let snap = sb.snapshot(None).await.expect("snapshot");
     assert_eq!(snap.id, "snap_1");
     assert_eq!(snap.state, SandboxSnapshotState::Ready);
+    assert!(snap.has_live_checkpoint);
+    assert_eq!(
+        snap.live_checkpoint,
+        Some(SandboxSnapshotLiveCheckpoint {
+            memory_bytes: 512 * 1024 * 1024,
+            vcpu_count: 2,
+            memory_mib: 4096,
+            disk_gib: 60,
+            restorable_live: true,
+            live_restore_unavailable_reason: String::new(),
+        })
+    );
 
     let updated = sb
         .update_labels(

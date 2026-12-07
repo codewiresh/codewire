@@ -257,3 +257,129 @@ async fn db_standard_snapshot_restores_at_billed_disk_without_pvc_inflation() ->
     .await;
     db.finish(result).await
 }
+
+/// #6819: a fork of a `ready` snapshot carrying a verified
+/// `live_checkpoint_record` inherits exact `vcpu_count`, `memory_mib`, and
+/// `disk_gib` when unspecified (so Cloud Hypervisor `--restore` shape matching
+/// succeeds by default), while explicit request overrides take precedence.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_live_checkpoint_snapshot_fork_inherits_shape_unless_overridden() -> anyhow::Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.organization("disk-org").await?;
+        db.user("disk-alice").await?;
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) \
+             VALUES ($1, 'disk-org', 'disk-alice', 'member')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_presets (id, org_id, name, build_status, project_spec) VALUES \
+             ('live-default', 'disk-org', 'LiveDefault', 'ready', \
+              '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb)",
+        )
+        .execute(&db.pool)
+        .await?;
+
+        let live_meta = serde_json::json!({
+            "restore_generation": 2,
+            "vmm_sha256": "a".repeat(64),
+            "runtime_image_digest": format!("sha256:{}", "b".repeat(64)),
+            "image_disk_id": "c".repeat(64),
+            "build_id": "d".repeat(32),
+            "config_sha256": "e".repeat(64),
+            "state_sha256": "f".repeat(64),
+            "memory_bytes": 8_589_934_592_u64,
+            "vcpu_count": 4,
+            "memory_mib": 8192,
+            "disk_gib": 60,
+            "at_unix_ms": 1_764_249_000_000_u64,
+        });
+        sqlx::query(
+            "INSERT INTO hosted_snapshots (id, org_id, created_by, source_environment_id, \
+             name, state, size_bytes, live_checkpoint_record) \
+             VALUES ('snap-live-4x8', 'disk-org', 'disk-alice', 'src-4x8', 'snap-live-4x8', \
+                     'ready', $1, $2)",
+        )
+        .bind(60 * GIB)
+        .bind(&live_meta)
+        .execute(&db.pool)
+        .await?;
+
+        let mut state = crate::api::test_state::offline(db.pool.clone()).await;
+        state.sandbox_cfg.volume_snapshot_class = "snapshots".to_owned();
+        let user = session("disk-alice");
+
+        // 1. Omitted CPU/memory/disk inherits 4 vCPU, 8192 MiB, 60 GiB from live checkpoint.
+        let body_inherit = CreateEnvironmentBody {
+            name: Some("live-inherit".to_owned()),
+            preset_id: Some("live-default".to_owned()),
+            source_snapshot_id: Some("snap-live-4x8".to_owned()),
+            ..Default::default()
+        };
+        let created = Box::pin(create_environment_core(
+            &state,
+            &user,
+            "disk-org",
+            body_inherit,
+        ))
+        .await;
+        if let Err(error) = created
+            && !error
+                .to_string()
+                .contains("failed to start environment lifecycle")
+        {
+            return Err(error.into());
+        }
+        let (cpu, mem, disk): (i32, i32, i32) = sqlx::query_as(
+            "SELECT cpu_millicores, memory_mb, disk_gb FROM environments WHERE name = 'live-inherit'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        anyhow::ensure!(
+            (cpu, mem, disk) == (4000, 8192, 60),
+            "expected inherited live shape (4000, 8192, 60), got ({cpu}, {mem}, {disk})"
+        );
+
+        // 2. Explicit CPU/memory/disk overrides take precedence over live_checkpoint_record.
+        let mut body_override = CreateEnvironmentBody {
+            name: Some("live-override".to_owned()),
+            preset_id: Some("live-default".to_owned()),
+            source_snapshot_id: Some("snap-live-4x8".to_owned()),
+            ..Default::default()
+        };
+        body_override.project_spec.resources.cpu_millicores = Some(2000);
+        body_override.project_spec.resources.memory_mib = Some(4096);
+        body_override.project_spec.resources.disk_gib = Some(100);
+        let created_override = Box::pin(create_environment_core(
+            &state,
+            &user,
+            "disk-org",
+            body_override,
+        ))
+        .await;
+        if let Err(error) = created_override
+            && !error
+                .to_string()
+                .contains("failed to start environment lifecycle")
+        {
+            return Err(error.into());
+        }
+        let (cpu, mem, disk): (i32, i32, i32) = sqlx::query_as(
+            "SELECT cpu_millicores, memory_mb, disk_gb FROM environments WHERE name = 'live-override'",
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        anyhow::ensure!(
+            (cpu, mem, disk) == (2000, 4096, 100),
+            "expected overridden shape (2000, 4096, 100), got ({cpu}, {mem}, {disk})"
+        );
+
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

@@ -17,6 +17,33 @@ pub const LABEL_SNAPSHOT_ID: &str = "codewire.sh/snapshot-id";
 /// release before this label took no other.
 pub const LABEL_SOURCE_VOLUME_MODE: &str = "codewire.sh/source-volume-mode";
 const NAME_PREFIX: &str = "cw-snap-";
+const CHECKPOINT_NAME_PREFIX: &str = "cw-ckpt-";
+const FORK_NAME_PREFIX: &str = "cw-fork-";
+
+/// Which hosted capture surface owns a set of CSI VolumeSnapshot and clearing
+/// Sandbox objects (#6819). Every kind reuses the same capture/verification
+/// pipeline while keeping Kubernetes object names strictly disjoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// Durable, reusable hosted Snapshot (`hosted_snapshots`, `cw-snap-<id>`).
+    Snapshot,
+    /// Per-Sandbox in-place VM Checkpoint (`environment_checkpoints`, `cw-ckpt-<id>`).
+    Checkpoint,
+    /// Ephemeral internal live-fork capture (`environment_fork_captures`, `cw-fork-<id>`).
+    EphemeralFork,
+}
+
+impl CaptureKind {
+    pub const ALL: [Self; 3] = [Self::Snapshot, Self::Checkpoint, Self::EphemeralFork];
+
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Snapshot => NAME_PREFIX,
+            Self::Checkpoint => CHECKPOINT_NAME_PREFIX,
+            Self::EphemeralFork => FORK_NAME_PREFIX,
+        }
+    }
+}
 /// The role a clearing object carries in `codewire.sh/type`.
 const CLEARING_TYPE: &str = "snapshot-clearing";
 /// Where the clearing container mounts the volume.
@@ -39,32 +66,54 @@ pub enum SnapshotCreateOutcome {
     AlreadyExists,
 }
 
+/// The kept `VolumeSnapshot` for `kind` + `capture_id`.
+pub fn kept_capture_name(kind: CaptureKind, capture_id: &str) -> String {
+    format!("{}{capture_id}", kind.prefix())
+}
+
+/// The uncleared raw `VolumeSnapshot` for `kind` + `capture_id`.
+pub fn raw_capture_name(kind: CaptureKind, capture_id: &str) -> String {
+    format!("{}{capture_id}-raw", kind.prefix())
+}
+
+/// The clearing template and claim (and thus Sandbox/Pod) for `kind` + `capture_id`.
+pub fn clearing_capture_name(kind: CaptureKind, capture_id: &str) -> String {
+    format!("{}{capture_id}-clear", kind.prefix())
+}
+
+/// The clearing PVC created from the clearing template for `kind` + `capture_id`.
+pub fn clearing_capture_volume_name(kind: CaptureKind, capture_id: &str) -> String {
+    format!("workspace-{}", clearing_capture_name(kind, capture_id))
+}
+
 /// The kept snapshot.
 pub fn kept_snapshot_name(snapshot_id: &str) -> String {
-    format!("{NAME_PREFIX}{snapshot_id}")
+    kept_capture_name(CaptureKind::Snapshot, snapshot_id)
 }
 
 /// The uncleared copy of the source's disk. It holds delivered sign-ins whole
 /// and never outlives its capture.
 pub fn raw_snapshot_name(snapshot_id: &str) -> String {
-    format!("{NAME_PREFIX}{snapshot_id}-raw")
+    raw_capture_name(CaptureKind::Snapshot, snapshot_id)
 }
 
 /// The clearing template and claim, and so its Sandbox and Pod.
 pub fn clearing_name(snapshot_id: &str) -> String {
-    format!("{NAME_PREFIX}{snapshot_id}-clear")
+    clearing_capture_name(CaptureKind::Snapshot, snapshot_id)
 }
 
 /// The volume the controller creates from the clearing template.
 pub fn clearing_volume_name(snapshot_id: &str) -> String {
-    format!("workspace-{}", clearing_name(snapshot_id))
+    clearing_capture_volume_name(CaptureKind::Snapshot, snapshot_id)
 }
 
-/// Whether a Sandbox is a clearing Sandbox, which no environment owns and no
-/// bill covers. An environment's Sandbox is named `sandbox-<id>`, a pool
-/// member's `cw-pool-*`.
+/// Whether a Sandbox is a clearing Sandbox (for any [`CaptureKind`]), which no
+/// environment owns and no bill covers. An environment's Sandbox is named
+/// `sandbox-<id>`, a pool member's `cw-pool-*`.
 pub fn is_clearing_sandbox(name: &str) -> bool {
-    name.starts_with(NAME_PREFIX)
+    CaptureKind::ALL
+        .iter()
+        .any(|kind| name.starts_with(kind.prefix()))
 }
 
 /// A source volume's clearing layout, recorded on its raw snapshot so
@@ -651,5 +700,56 @@ mod tests {
         assert_eq!(quantity_bytes("512Mi"), Some(536_870_912));
         assert_eq!(quantity_bytes("1G"), None);
         assert_eq!(quantity_bytes(""), None);
+    }
+
+    #[test]
+    fn capture_kinds_produce_disjoint_names_and_clearing_recognition() {
+        assert_eq!(
+            kept_capture_name(CaptureKind::Snapshot, ID),
+            format!("cw-snap-{ID}")
+        );
+        assert_eq!(
+            raw_capture_name(CaptureKind::Snapshot, ID),
+            format!("cw-snap-{ID}-raw")
+        );
+        assert_eq!(
+            kept_capture_name(CaptureKind::Checkpoint, ID),
+            format!("cw-ckpt-{ID}")
+        );
+        assert_eq!(
+            raw_capture_name(CaptureKind::Checkpoint, ID),
+            format!("cw-ckpt-{ID}-raw")
+        );
+        assert_eq!(
+            clearing_capture_name(CaptureKind::Checkpoint, ID),
+            format!("cw-ckpt-{ID}-clear")
+        );
+        assert_eq!(
+            clearing_capture_volume_name(CaptureKind::Checkpoint, ID),
+            format!("workspace-cw-ckpt-{ID}-clear")
+        );
+        assert_eq!(
+            kept_capture_name(CaptureKind::EphemeralFork, ID),
+            format!("cw-fork-{ID}")
+        );
+        assert_eq!(
+            clearing_capture_name(CaptureKind::EphemeralFork, ID),
+            format!("cw-fork-{ID}-clear")
+        );
+
+        assert!(is_clearing_sandbox(&clearing_capture_name(
+            CaptureKind::Snapshot,
+            ID
+        )));
+        assert!(is_clearing_sandbox(&clearing_capture_name(
+            CaptureKind::Checkpoint,
+            ID
+        )));
+        assert!(is_clearing_sandbox(&clearing_capture_name(
+            CaptureKind::EphemeralFork,
+            ID
+        )));
+        assert!(!is_clearing_sandbox("sandbox-env-1"));
+        assert!(!is_clearing_sandbox("cw-pool-2000m-4096mi-120gi-abcd1234"));
     }
 }

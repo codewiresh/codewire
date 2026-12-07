@@ -79,6 +79,12 @@ pub struct LiveCheckpointMetadata {
     pub memory_mib: u32,
     pub disk_gib: u32,
     pub at_unix_ms: u64,
+    /// Public SHA-256 hex digest of the source Sandbox's active interception
+    /// CA certificate (`platform_interception_cas.certificate_der`, never
+    /// private key material) at capture time, used by same-Sandbox Checkpoint
+    /// in-place restore to decide whether the live CA still matches (#6819).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_sha256: Option<String>,
 }
 
 impl LiveCheckpointMetadata {
@@ -104,8 +110,33 @@ impl LiveCheckpointMetadata {
             memory_mib,
             disk_gib,
             at_unix_ms: record.at_unix_ms,
+            ca_cert_sha256: None,
         };
         meta.is_valid().then_some(meta)
+    }
+
+    /// Attaches the public SHA-256 hex digest of the source Sandbox's active
+    /// interception CA certificate if valid, returning `self` unchanged when
+    /// invalid or absent.
+    pub fn with_ca_cert_sha256(mut self, ca_cert_sha256: Option<String>) -> Self {
+        self.ca_cert_sha256 = ca_cert_sha256.filter(|hex| is_lowercase_hex(hex, 64));
+        self
+    }
+
+    /// Checks whether this deployment's current `standard` `pod-runtime` digest
+    /// can live-restore this checkpoint (`Ok(())`) or returns a stable machine
+    /// reason when forks must fall back to a cold disk boot.
+    pub fn runtime_live_restore_status(
+        &self,
+        current_runtime_digest: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let Some(current) = current_runtime_digest else {
+            return Err("standard_runtime_unavailable");
+        };
+        if self.runtime_image_digest != current {
+            return Err("runtime_image_digest_mismatch");
+        }
+        Ok(())
     }
 
     pub fn is_valid(&self) -> bool {
@@ -120,11 +151,15 @@ impl LiveCheckpointMetadata {
             && is_lowercase_hex(&self.build_id, 32)
             && is_lowercase_hex(&self.config_sha256, 64)
             && is_lowercase_hex(&self.state_sha256, 64)
+            && self
+                .ca_cert_sha256
+                .as_deref()
+                .is_none_or(|hex| is_lowercase_hex(hex, 64))
     }
 
     /// Serializes for `hosted_snapshots.live_checkpoint_record`.
     pub fn to_metadata_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut object = serde_json::json!({
             "restore_generation": self.restore_generation,
             "vmm_sha256": self.vmm_sha256,
             "runtime_image_digest": self.runtime_image_digest,
@@ -137,7 +172,16 @@ impl LiveCheckpointMetadata {
             "memory_mib": self.memory_mib,
             "disk_gib": self.disk_gib,
             "at_unix_ms": self.at_unix_ms,
-        })
+        });
+        if let Some(ca_cert_sha256) = &self.ca_cert_sha256
+            && let Some(map) = object.as_object_mut()
+        {
+            map.insert(
+                "ca_cert_sha256".to_owned(),
+                serde_json::Value::String(ca_cert_sha256.clone()),
+            );
+        }
+        object
     }
 
     /// Parses a stored `hosted_snapshots.live_checkpoint_record` JSONB payload
@@ -445,7 +489,7 @@ mod tests {
         let json = meta.to_metadata_json();
         assert_eq!(
             LiveCheckpointMetadata::from_metadata_json(&json),
-            Some(meta)
+            Some(meta.clone())
         );
         assert!(LiveCheckpointMetadata::from_captured(&captured, 0, 4096, 120).is_none());
         assert!(LiveCheckpointMetadata::from_captured(&captured, 33, 4096, 120).is_none());
@@ -454,5 +498,32 @@ mod tests {
         assert!(LiveCheckpointMetadata::from_captured(&captured, 2, 4096, 0).is_none());
         assert!(LiveCheckpointMetadata::from_captured(&captured, 2, 4096, 16_385).is_none());
         assert!(LiveCheckpointMetadata::from_metadata_json(&serde_json::json!({})).is_none());
+
+        // Optional `ca_cert_sha256` round-trips when valid and rejects malformed values.
+        let ca_hex = "9".repeat(64);
+        let with_ca = meta.clone().with_ca_cert_sha256(Some(ca_hex.clone()));
+        assert_eq!(with_ca.ca_cert_sha256.as_deref(), Some(ca_hex.as_str()));
+        let with_ca_json = with_ca.to_metadata_json();
+        assert_eq!(
+            LiveCheckpointMetadata::from_metadata_json(&with_ca_json),
+            Some(with_ca.clone())
+        );
+        let mut bad_ca_json = with_ca_json;
+        bad_ca_json["ca_cert_sha256"] = serde_json::json!("not-hex");
+        assert!(LiveCheckpointMetadata::from_metadata_json(&bad_ca_json).is_none());
+
+        // Runtime digest compatibility status.
+        assert_eq!(
+            with_ca.runtime_live_restore_status(Some(&with_ca.runtime_image_digest)),
+            Ok(())
+        );
+        assert_eq!(
+            with_ca.runtime_live_restore_status(None),
+            Err("standard_runtime_unavailable")
+        );
+        assert_eq!(
+            with_ca.runtime_live_restore_status(Some(&format!("sha256:{}", "0".repeat(64)))),
+            Err("runtime_image_digest_mismatch")
+        );
     }
 }

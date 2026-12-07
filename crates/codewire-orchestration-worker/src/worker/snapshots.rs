@@ -281,6 +281,103 @@ enum QuiesceOutcome {
     TerminalFailure(String),
 }
 
+/// Captures a live Cloud Hypervisor `vm.snapshot` checkpoint from an already
+/// VM-paused (`suspended_at IS NOT NULL`) intercepted `standard` Sandbox
+/// (#6819): briefly wakes the VM, re-suspends with `capture_memory = true`,
+/// waits for the host-observed `vm-snapshot-record {"event":"captured"}` +
+/// fresh pause, and leaves the VM paused so `suspended_at` stays intact.
+///
+/// Arms `resume_guard` with `Repark` immediately before `wake_vm` and disarms
+/// it only after `wait_for_fresh_pause` confirms the fresh pause, so any error,
+/// `capture_timeout` expiry, or activity cancellation runs plain
+/// `Suspend(capture_memory = false)` outside `capture_timeout` (or on `Drop`).
+async fn quiesce_suspended_for_live_checkpoint(
+    quiescer: &dyn LiveQuiescer,
+    target: QuiesceTarget<'_>,
+    pod_name: &str,
+    quiesce_cfg: QuiesceConfig,
+    resume_guard: &mut ResumeGuard,
+    relay_notified: &mut bool,
+) -> anyhow::Result<QuiesceOutcome> {
+    let (baseline, snapshot_baseline) = match quiescer
+        .read_runtime_log_records(target.namespace, pod_name)
+        .await
+    {
+        Ok(logs) => (
+            latest_pause_state(&logs.pause),
+            SnapshotLogBaseline::from_entries(&logs.snapshot),
+        ),
+        Err(error) => {
+            tracing::warn!(
+                environment_id = target.environment_id,
+                pod_name,
+                error = %error,
+                "hosted snapshot: baseline runtime log read failed on suspended source; keeping disk-only capture"
+            );
+            return Ok(QuiesceOutcome::Proceed { captured: None });
+        }
+    };
+    let Some(baseline) = baseline else {
+        tracing::warn!(
+            environment_id = target.environment_id,
+            pod_name,
+            "hosted snapshot: pause baseline missing after existing-pause check on suspended source; keeping disk-only capture"
+        );
+        return Ok(QuiesceOutcome::Proceed { captured: None });
+    };
+    quiescer
+        .notify_credential_relay(target.environment_id)
+        .await;
+    *relay_notified = true;
+    // Arm repark before `wake_vm` so a wake timeout, suspend failure,
+    // `capture_timeout` expiry, or activity drop re-parks the suspended VM
+    // outside `capture_timeout`.
+    resume_guard.arm_repark(target.namespace.to_owned());
+    quiescer
+        .wake_vm(target.namespace, target.environment_id)
+        .await?;
+    match ask_suspend_with_retry(
+        quiescer,
+        target.namespace,
+        target.environment_id,
+        true,
+        quiesce_cfg,
+    )
+    .await?
+    {
+        DaemonSuspend::Accepted => {
+            let captured = wait_for_fresh_pause(
+                quiescer,
+                target.namespace,
+                pod_name,
+                Some(baseline),
+                Some(&snapshot_baseline),
+                true,
+                quiesce_cfg,
+            )
+            .await?;
+            // Fresh pause is confirmed; the VM is parked again with
+            // `suspended_at` intact.
+            resume_guard.disarm();
+            if captured.is_none() {
+                tracing::info!(
+                    environment_id = target.environment_id,
+                    "hosted snapshot: suspended standard VM re-paused without host-verified vm-snapshot-record captured; falling back to offline --standard-vm clearing"
+                );
+            }
+            Ok(QuiesceOutcome::Proceed { captured })
+        }
+        DaemonSuspend::CantSuspend => Ok(QuiesceOutcome::TerminalFailure(
+            FAILURE_NOT_STOPPED.to_owned(),
+        )),
+        DaemonSuspend::NotAccepted => {
+            anyhow::bail!(
+                "sandbox daemon could not re-suspend for live snapshot; try again shortly"
+            );
+        }
+    }
+}
+
 /// Quiesces a running `standard` source according to `mode`. Returns
 /// [`QuiesceOutcome::TerminalFailure`] with `FAILURE_NOT_STOPPED` when an older
 /// running Pod cannot suspend.
@@ -310,7 +407,18 @@ async fn quiesce_source(
                 quiesce_cfg,
             )
             .await?;
-            Ok(QuiesceOutcome::Proceed { captured: None })
+            if !target.source_interception {
+                return Ok(QuiesceOutcome::Proceed { captured: None });
+            }
+            quiesce_suspended_for_live_checkpoint(
+                quiescer,
+                target,
+                &pod_name,
+                quiesce_cfg,
+                resume_guard,
+                relay_notified,
+            )
+            .await
         }
         CaptureMode::RunningActive => {
             // Notify credential_relay immediately so it observes the held
@@ -440,7 +548,10 @@ async fn capture_raw_locked(
     }) else {
         return Ok(Some(FAILURE_NOT_STOPPED.to_owned()));
     };
-    let source_interception = if matches!(mode, CaptureMode::RunningActive) {
+    let source_interception = if matches!(
+        mode,
+        CaptureMode::RunningActive | CaptureMode::RunningAlreadyPaused { .. }
+    ) {
         source_live_interception(&mut tx, environment_id).await?
     } else {
         false
@@ -583,9 +694,10 @@ async fn capture_raw_with(
     )
     .await;
 
-    // Guaranteed resume/thaw runs outside `capture_timeout` and after `tx` has
-    // rolled back (or dropped), so the source Sandbox is never left stuck
-    // paused on error or timeout.
+    // Guaranteed VM state recovery (resume active VM or re-park woken suspended
+    // VM) runs outside `capture_timeout` and after `tx` has rolled back (or
+    // dropped), so the source Sandbox is never left stuck paused or stranded
+    // awake on error or timeout.
     let resume_result = resume_guard.resume_now().await;
     sleep_lock.release().await;
     if relay_notified {
@@ -593,9 +705,21 @@ async fn capture_raw_with(
     }
 
     match capture_result {
-        Ok(Ok(failure_code)) => {
+        Ok(Ok(None)) => {
             resume_result?;
-            Ok(failure_code)
+            Ok(None)
+        }
+        Ok(Ok(Some(failure_code))) => {
+            if let Err(guard_error) = resume_result {
+                tracing::error!(
+                    snapshot_id,
+                    environment_id,
+                    failure_code,
+                    error = %guard_error,
+                    "hosted snapshot: failed to restore VM pause state after terminal capture refusal"
+                );
+            }
+            Ok(Some(failure_code))
         }
         Ok(Err(error)) => {
             if let Err(wake_error) = resume_result {
@@ -603,7 +727,7 @@ async fn capture_raw_with(
                     snapshot_id,
                     environment_id,
                     error = %wake_error,
-                    "hosted snapshot: failed to resume quiesced VM after capture error"
+                    "hosted snapshot: failed to restore VM pause state after capture error"
                 );
             }
             Err(error)
@@ -614,7 +738,7 @@ async fn capture_raw_with(
                     snapshot_id,
                     environment_id,
                     error = %wake_error,
-                    "hosted snapshot: failed to resume quiesced VM after capture timeout"
+                    "hosted snapshot: failed to restore VM pause state after capture timeout"
                 );
             }
             Err(anyhow::anyhow!("the raw snapshot was not taken in time"))

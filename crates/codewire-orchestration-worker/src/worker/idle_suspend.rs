@@ -254,74 +254,111 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
 }
 
 async fn check_marked(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, marked: Vec<Marked>) {
-    let svc = Service::<PgLifecycleStore>::for_pool(ctx.pool.clone());
+    check_marked_with(&ctx.pool, runtime, marked).await;
+}
+
+#[cfg(test)]
+pub(super) async fn check_marked_with_for_test(
+    pool: &PgPool,
+    runtime: &dyn RuntimeDriver,
+    marked: Vec<Marked>,
+) {
+    check_marked_with(pool, runtime, marked).await;
+}
+
+async fn check_marked_with(pool: &PgPool, runtime: &dyn RuntimeDriver, marked: Vec<Marked>) {
+    let svc = Service::<PgLifecycleStore>::for_pool(pool.clone());
     for sandbox in marked {
-        let Ok(pod) = pod_name(
-            runtime,
-            &sandbox.namespace,
-            &sandbox.id,
-            sandbox.pod_name.as_deref(),
+        // Hold the per-Sandbox sleep lock across the log read and mark check
+        // so the reconciler never races an in-flight suspend/resume transition
+        // or a suspended live snapshot capture that briefly wakes the VM.
+        let sleep_lock =
+            match crate::sleep_lock::try_lock_environment_sleep(pool, &sandbox.id).await {
+                Ok(Some(guard)) => guard,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        environment_id = sandbox.id,
+                        error = %error,
+                        "reconciler: acquire sleep lock for suspended sandbox check"
+                    );
+                    continue;
+                }
+            };
+        check_one_marked(pool, &svc, runtime, &sandbox).await;
+        sleep_lock.release().await;
+    }
+}
+
+async fn check_one_marked(
+    pool: &PgPool,
+    svc: &Service<PgLifecycleStore>,
+    runtime: &dyn RuntimeDriver,
+    sandbox: &Marked,
+) {
+    let Ok(pod) = pod_name(
+        runtime,
+        &sandbox.namespace,
+        &sandbox.id,
+        sandbox.pod_name.as_deref(),
+    )
+    .await
+    else {
+        return;
+    };
+    let log = match runtime
+        .runtime_log_since(
+            &Placement::new(&sandbox.namespace),
+            &pod,
+            pause_records::READ_WINDOW,
+            pause_records::READ_LIMIT_BYTES,
         )
         .await
-        else {
-            continue;
-        };
-        let log = match runtime
-            .runtime_log_since(
-                &Placement::new(&sandbox.namespace),
-                &pod,
-                pause_records::READ_WINDOW,
-                pause_records::READ_LIMIT_BYTES,
-            )
-            .await
-        {
-            Ok(log) => log,
-            Err(_) => {
-                // The error may quote what was read; only that it failed is kept.
-                tracing::warn!(
-                    environment_id = sandbox.id,
-                    "reconciler: read a suspended sandbox's pause records"
-                );
-                continue;
-            }
-        };
-        let read = pause_records::read(&log);
-        if read.refused > 0 {
+    {
+        Ok(log) => log,
+        Err(_) => {
+            // The error may quote what was read; only that it failed is kept.
             tracing::warn!(
                 environment_id = sandbox.id,
-                refused = read.refused,
-                "reconciler: refused malformed pause records"
+                "reconciler: read a suspended sandbox's pause records"
             );
+            return;
         }
-        match check(
-            &read.records(),
-            sandbox.suspended_at.timestamp_millis(),
-            chrono::Utc::now().timestamp_millis(),
-        ) {
-            MarkCheck::Paused | MarkCheck::Waiting => {}
-            MarkCheck::PauseFailed => {
-                match clear_mark(&ctx.pool, &sandbox.id, sandbox.suspended_at).await {
-                    Ok(()) => tracing::info!(
-                        environment_id = sandbox.id,
-                        "reconciler: no pause followed a suspend; the sandbox runs"
-                    ),
-                    Err(error) => {
-                        tracing::error!(environment_id = sandbox.id, error = %error, "reconciler: clear a failed suspend")
-                    }
-                }
+    };
+    let read = pause_records::read(&log);
+    if read.refused > 0 {
+        tracing::warn!(
+            environment_id = sandbox.id,
+            refused = read.refused,
+            "reconciler: refused malformed pause records"
+        );
+    }
+    match check(
+        &read.records(),
+        sandbox.suspended_at.timestamp_millis(),
+        chrono::Utc::now().timestamp_millis(),
+    ) {
+        MarkCheck::Paused | MarkCheck::Waiting => {}
+        MarkCheck::PauseFailed => match clear_mark(pool, &sandbox.id, sandbox.suspended_at).await {
+            Ok(()) => tracing::info!(
+                environment_id = sandbox.id,
+                "reconciler: no pause followed a suspend; the sandbox runs"
+            ),
+            Err(error) => {
+                tracing::error!(environment_id = sandbox.id, error = %error, "reconciler: clear a failed suspend")
             }
-            MarkCheck::WakeNotReported => {
-                match svc
-                    .mark_error_for_states(&sandbox.id, WAKE_NOT_REPORTED, &["running"])
-                    .await
-                {
-                    Ok(_) => tracing::warn!(
-                        environment_id = sandbox.id,
-                        "reconciler: {WAKE_NOT_REPORTED}"
-                    ),
-                    Err(error) => {
-                        tracing::error!(environment_id = sandbox.id, error = %error, "reconciler: mark a sandbox whose wake was not reported")
-                    }
+        },
+        MarkCheck::WakeNotReported => {
+            match svc
+                .mark_error_for_states(&sandbox.id, WAKE_NOT_REPORTED, &["running"])
+                .await
+            {
+                Ok(_) => tracing::warn!(
+                    environment_id = sandbox.id,
+                    "reconciler: {WAKE_NOT_REPORTED}"
+                ),
+                Err(error) => {
+                    tracing::error!(environment_id = sandbox.id, error = %error, "reconciler: mark a sandbox whose wake was not reported")
                 }
             }
         }

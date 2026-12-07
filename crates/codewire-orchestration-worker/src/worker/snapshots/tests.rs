@@ -1608,3 +1608,455 @@ fn raw_snapshot_wait_uses_remaining_capture_timeout_beyond_external_mutation_tim
     );
     assert!(quiesce_defaults.wake_attempt_timeout >= Duration::from_secs(15));
 }
+
+/// Already VM-paused (`suspended_at IS NOT NULL`) intercepted `standard` Sandbox
+/// (#6819): briefly wakes to capture a verified live Cloud Hypervisor
+/// `vm.snapshot` checkpoint, persists `live_checkpoint_record`, and stays
+/// VM-paused with `suspended_at` preserved intact.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_live_snapshot_suspended_intercepted_standard_captures_live_checkpoint_and_stays_paused()
+{
+    use crate::pause_records::{PauseEvent, PauseRecord, StateRecord};
+    use crate::snapshot_records::{Logged as SnapshotLogged, SnapshotRecord};
+
+    let pool = connect_test_db().await;
+    let placement = Placement::new("sandboxes");
+    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let seeded = seed_source(
+        &pool,
+        "running",
+        "started",
+        "standard",
+        "standard",
+        Some(paused_at),
+    )
+    .await;
+    attach_live_binding(&pool, &seeded.env_id, Some(true)).await;
+
+    let prior_paused = Record::State(StateRecord {
+        generation: 1,
+        sequence: 3,
+        state: VmState::Paused,
+        since_unix_ms: 1_764_500_000_000,
+    });
+    let fresh_paused = Record::Pause(PauseRecord {
+        event: PauseEvent::Paused,
+        generation: 1,
+        sequence: 5,
+        at_unix_ms: 1_764_500_005_000,
+    });
+    let captured_entry = SnapshotLogged {
+        at_unix_ms: 1_764_500_004_900,
+        record: SnapshotRecord::Captured(CapturedRecord {
+            restore_generation: 1,
+            vmm_sha256: "a".repeat(64),
+            runtime_image_digest: format!("sha256:{}", "b".repeat(64)),
+            image_disk_id: "c".repeat(64),
+            build_id: "d".repeat(32),
+            config_sha256: "e".repeat(64),
+            state_sha256: "f".repeat(64),
+            memory_bytes: 4_294_967_296,
+            at_unix_ms: 1_764_500_004_900,
+        }),
+    };
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            // 1. wait_for_existing_pause
+            RuntimeLogRecords {
+                pause: vec![prior_paused],
+                snapshot: vec![],
+            },
+            // 2. baseline read inside quiesce_suspended_for_live_checkpoint
+            RuntimeLogRecords {
+                pause: vec![prior_paused],
+                snapshot: vec![],
+            },
+            // 3. wait_for_fresh_pause after wake + suspend(capture_memory=true)
+            RuntimeLogRecords {
+                pause: vec![prior_paused, fresh_paused],
+                snapshot: vec![captured_entry],
+            },
+        ],
+    );
+    let outcome = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, None);
+    assert_eq!(
+        quiescer.calls(),
+        vec![
+            format!("notify-relay {}", seeded.env_id),
+            format!("wake sandboxes {}", seeded.env_id),
+            format!(
+                "suspend sandboxes {} capture_memory=true Accepted",
+                seeded.env_id
+            ),
+            format!("notify-relay {}", seeded.env_id),
+        ],
+        "suspended intercepted capture must wake once, re-suspend with capture_memory=true, and stay paused"
+    );
+    assert_eq!(
+        *runtime.snapshot_calls.lock().unwrap(),
+        vec![
+            format!(
+                "raw {} StandardVmLiveCheckpoint linstor-snap",
+                seeded.snapshot_id
+            ),
+            format!("wait {} Raw", seeded.snapshot_id),
+        ]
+    );
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT live_checkpoint_record FROM hosted_snapshots WHERE id = $1")
+            .bind(&seeded.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let parsed = LiveCheckpointMetadata::from_metadata_json(
+        stored
+            .as_ref()
+            .expect("suspended intercepted live snapshot must persist live_checkpoint_record"),
+    )
+    .expect("stored live_checkpoint_record must be valid");
+    assert_eq!(parsed.restore_generation, 1);
+    assert_eq!(parsed.memory_bytes, 4_294_967_296);
+
+    let kept_suspended_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
+            .bind(&seeded.env_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept_suspended_at, Some(paused_at));
+    cleanup_source(&pool, &seeded).await;
+}
+
+/// If a suspended intercepted source fails to re-suspend after waking for live
+/// capture, `ResumeGuard` stays armed for `Repark` and executes plain
+/// `Suspend(capture_memory=false)` outside `capture_timeout` so the Sandbox is
+/// never stranded awake (#6819).
+#[tokio::test]
+async fn quiesce_source_reparks_suspended_source_when_live_capture_suspend_fails() {
+    use crate::pause_records::StateRecord;
+
+    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let prior_paused = Record::State(StateRecord {
+        generation: 1,
+        sequence: 3,
+        state: VmState::Paused,
+        since_unix_ms: 1_764_500_000_000,
+    });
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::NotAccepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![prior_paused],
+                snapshot: vec![],
+            },
+            RuntimeLogRecords {
+                pause: vec![prior_paused],
+                snapshot: vec![],
+            },
+        ],
+    );
+    let mut resume_guard = ResumeGuard::disarmed(
+        quiescer.clone(),
+        "snap-suspended-repark".to_owned(),
+        "env-suspended-repark".to_owned(),
+        fast_quiesce_cfg(),
+    );
+    let mut relay_notified = false;
+    let err = quiesce_source(
+        &*quiescer,
+        CaptureMode::RunningAlreadyPaused {
+            suspended_at: paused_at,
+        },
+        QuiesceTarget {
+            namespace: "sandboxes",
+            environment_id: "env-suspended-repark",
+            known_pod_name: "pod-1",
+            source_interception: true,
+        },
+        fast_quiesce_cfg(),
+        &mut resume_guard,
+        &mut relay_notified,
+    )
+    .await
+    .err()
+    .expect("NotAccepted re-suspend must return an error");
+    assert!(err.to_string().contains("re-suspend"), "{err}");
+    // Repark runs through the guard outside `capture_timeout`.
+    *quiescer.suspend_answer.lock().unwrap() = DaemonSuspend::Accepted;
+    resume_guard
+        .resume_now()
+        .await
+        .expect("repark guard must succeed with plain suspend");
+    assert!(
+        quiescer.calls().iter().any(|call| {
+            call == "suspend sandboxes env-suspended-repark capture_memory=false Accepted"
+        }),
+        "must attempt plain re-suspend via ResumeGuard after waking: {:?}",
+        quiescer.calls()
+    );
+}
+
+/// If the runtime log window rotates between `wait_for_existing_pause` and the
+/// baseline read so `latest_pause_state` is `None`, suspended capture falls
+/// back to disk-only without waking the VM or arming repark (#6819).
+#[tokio::test]
+async fn quiesce_suspended_falls_back_to_disk_only_when_pause_baseline_is_missing() {
+    use crate::pause_records::StateRecord;
+
+    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let prior_paused = Record::State(StateRecord {
+        generation: 1,
+        sequence: 3,
+        state: VmState::Paused,
+        since_unix_ms: 1_764_500_000_000,
+    });
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords {
+                pause: vec![prior_paused],
+                snapshot: vec![],
+            },
+            // Log rotated before baseline read.
+            RuntimeLogRecords {
+                pause: vec![],
+                snapshot: vec![],
+            },
+        ],
+    );
+    let mut resume_guard = ResumeGuard::disarmed(
+        quiescer.clone(),
+        "snap-suspended-missing-baseline".to_owned(),
+        "env-suspended-missing-baseline".to_owned(),
+        fast_quiesce_cfg(),
+    );
+    let mut relay_notified = false;
+    let outcome = quiesce_source(
+        &*quiescer,
+        CaptureMode::RunningAlreadyPaused {
+            suspended_at: paused_at,
+        },
+        QuiesceTarget {
+            namespace: "sandboxes",
+            environment_id: "env-suspended-missing-baseline",
+            known_pod_name: "pod-1",
+            source_interception: true,
+        },
+        fast_quiesce_cfg(),
+        &mut resume_guard,
+        &mut relay_notified,
+    )
+    .await
+    .expect("missing baseline should fall back to disk-only");
+    assert!(matches!(
+        outcome,
+        QuiesceOutcome::Proceed { captured: None }
+    ));
+    assert!(!relay_notified);
+    resume_guard.resume_now().await.unwrap();
+    assert!(
+        quiescer.calls().is_empty(),
+        "must not wake or re-suspend when falling back to disk-only: {:?}",
+        quiescer.calls()
+    );
+}
+
+/// If `capture_timeout` expires after `wake_vm` during a suspended live
+/// snapshot capture (e.g. while waiting for `vm.snapshot` + fresh pause),
+/// `ResumeGuard` still executes plain `Suspend(capture_memory=false)` outside
+/// `capture_timeout` so the previously suspended VM is not stranded awake
+/// under `suspended_at IS NOT NULL` (#6819).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_live_snapshot_suspended_reparks_vm_outside_capture_timeout_on_timeout_after_wake() {
+    use crate::pause_records::StateRecord;
+
+    let pool = connect_test_db().await;
+    let paused_at = DateTime::from_timestamp_millis(1_764_500_000_000).unwrap();
+    let seeded = seed_source(
+        &pool,
+        "running",
+        "started",
+        "standard",
+        "standard",
+        Some(paused_at),
+    )
+    .await;
+    attach_live_binding(&pool, &seeded.env_id, Some(true)).await;
+
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let prior_paused = Record::State(StateRecord {
+        generation: 1,
+        sequence: 3,
+        state: VmState::Paused,
+        since_unix_ms: 1_764_500_000_000,
+    });
+    // Never emits a fresh pause record (> sequence 3), so `wait_for_fresh_pause`
+    // stalls until `capture_timeout` (2 s — generous headroom for Postgres setup
+    // under CI load) fires after `wake_vm` + `ask_suspend(true)`.
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![RuntimeLogRecords {
+            pause: vec![prior_paused],
+            snapshot: vec![],
+        }],
+    );
+    let mut cfg = fast_quiesce_cfg();
+    cfg.snapshot_pause_wait_timeout = Duration::from_secs(10);
+    cfg.pause_poll_interval = Duration::from_millis(50);
+    let placement = Placement::new("sandboxes");
+    let err = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer.clone(),
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded.snapshot_id,
+            capture_timeout: Duration::from_secs(2),
+            quiesce_cfg: cfg,
+        },
+    )
+    .await
+    .expect_err("capture_timeout must abort stalled wait_for_fresh_pause");
+    assert!(err.to_string().contains("not taken in time"), "{err}");
+
+    let calls = quiescer.calls();
+    let wake_idx = calls
+        .iter()
+        .position(|c| c == &format!("wake sandboxes {}", seeded.env_id))
+        .unwrap_or_else(|| panic!("expected wake call: {calls:?}"));
+    let live_suspend_idx = calls
+        .iter()
+        .position(|c| {
+            c == &format!(
+                "suspend sandboxes {} capture_memory=true Accepted",
+                seeded.env_id
+            )
+        })
+        .unwrap_or_else(|| panic!("expected live capture suspend call: {calls:?}"));
+    let repark_idx = calls
+        .iter()
+        .position(|c| {
+            c == &format!(
+                "suspend sandboxes {} capture_memory=false Accepted",
+                seeded.env_id
+            )
+        })
+        .unwrap_or_else(|| panic!("expected plain repark outside capture_timeout: {calls:?}"));
+    assert!(
+        wake_idx < live_suspend_idx && live_suspend_idx < repark_idx,
+        "repark must run after wake and live suspend timeout: {calls:?}"
+    );
+    let kept_suspended_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT suspended_at FROM environments WHERE id = $1")
+            .bind(&seeded.env_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(kept_suspended_at, Some(paused_at));
+    cleanup_source(&pool, &seeded).await;
+}
+
+/// Regression test (#6819): while a suspended `standard` Sandbox holds its
+/// per-Sandbox sleep lock (e.g. during a suspended live snapshot capture that
+/// briefly wakes the VM for `vm.snapshot` longer than `WAKE_DEADLINE`),
+/// `idle_suspend::check_marked` must skip it rather than racing to mark
+/// `WAKE_NOT_REPORTED`.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_check_marked_skips_sandbox_while_sleep_lock_is_held() {
+    use crate::worker::idle_suspend::{
+        Marked, WAKE_NOT_REPORTED, check_marked_with_for_test, marked,
+    };
+
+    let pool = connect_test_db().await;
+    let paused_at = Utc::now() - chrono::Duration::minutes(10);
+    let seeded = seed_source(
+        &pool,
+        "running",
+        "started",
+        "standard",
+        "standard",
+        Some(paused_at),
+    )
+    .await;
+
+    // Emit a resumed record 90 s ago (> WAKE_DEADLINE = 60 s) so an unlocked
+    // check transitions the Sandbox to state = 'error' (WAKE_NOT_REPORTED).
+    let resumed_at = Utc::now() - chrono::Duration::seconds(90);
+    let resumed_at_ms = u64::try_from(resumed_at.timestamp_millis()).expect("positive unix ms");
+    let resumed_at_rfc3339 = resumed_at.to_rfc3339();
+    let runtime = FakeRuntimeDriver::default();
+    *runtime.runtime_log.lock().expect("lock runtime_log") = Some(Ok(format!(
+        "{resumed_at_rfc3339} {}{{\"event\":\"resumed\",\"generation\":1,\"sequence\":2,\"at_unix_ms\":{resumed_at_ms}}}\n",
+        crate::pause_records::RECORD_MARKER
+    )
+    .into_bytes()));
+
+    let rows: Vec<Marked> = marked(&pool)
+        .await
+        .expect("query marked")
+        .into_iter()
+        .filter(|row| row.id == seeded.env_id)
+        .collect();
+    assert_eq!(rows.len(), 1);
+
+    // 1. While sleep_lock is held, check_marked must skip this Sandbox.
+    let sleep_lock = crate::sleep_lock::lock_environment_sleep(&pool, &seeded.env_id)
+        .await
+        .expect("acquire sleep lock");
+    check_marked_with_for_test(&pool, &runtime, rows.clone()).await;
+
+    let (state_locked, error_locked): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error_reason FROM environments WHERE id = $1")
+            .bind(&seeded.env_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query state while locked");
+    assert_eq!(
+        state_locked, "running",
+        "check_marked must skip a Sandbox while its sleep_lock is held"
+    );
+    assert!(error_locked.is_none());
+
+    // 2. Once sleep_lock is released, the same check observes WAKE_NOT_REPORTED.
+    sleep_lock.release().await;
+    check_marked_with_for_test(&pool, &runtime, rows).await;
+
+    let (state_unlocked, error_unlocked): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error_reason FROM environments WHERE id = $1")
+            .bind(&seeded.env_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query state after unlock");
+    assert_eq!(state_unlocked, "error");
+    assert_eq!(error_unlocked.as_deref(), Some(WAKE_NOT_REPORTED));
+
+    cleanup_source(&pool, &seeded).await;
+}

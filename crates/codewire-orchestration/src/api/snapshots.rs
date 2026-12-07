@@ -35,7 +35,7 @@ const MAX_CAPTURING_PER_ORG: i64 = 4;
 /// bound (owner, 2026-11-12, #4370).
 const MAX_SNAPSHOTS_PER_ORG: i64 = 32;
 const COLUMNS: &str = "id, org_id, source_environment_id, name, state, failure_code, size_bytes, \
-                       created_at, last_used_at";
+                       live_checkpoint_record, created_at, last_used_at";
 
 #[derive(Clone, Debug, FromRow)]
 pub struct SnapshotRow {
@@ -46,6 +46,7 @@ pub struct SnapshotRow {
     pub state: String,
     pub failure_code: Option<String>,
     pub size_bytes: Option<i64>,
+    pub live_checkpoint_record: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
 }

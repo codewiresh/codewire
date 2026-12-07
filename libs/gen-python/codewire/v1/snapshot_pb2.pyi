@@ -23,8 +23,24 @@ SNAPSHOT_STATE_READY: SnapshotState
 SNAPSHOT_STATE_FAILED: SnapshotState
 SNAPSHOT_STATE_DELETING: SnapshotState
 
+class SnapshotLiveCheckpoint(_message.Message):
+    __slots__ = ("memory_bytes", "vcpu_count", "memory_mib", "disk_gib", "restorable_live", "live_restore_unavailable_reason")
+    MEMORY_BYTES_FIELD_NUMBER: _ClassVar[int]
+    VCPU_COUNT_FIELD_NUMBER: _ClassVar[int]
+    MEMORY_MIB_FIELD_NUMBER: _ClassVar[int]
+    DISK_GIB_FIELD_NUMBER: _ClassVar[int]
+    RESTORABLE_LIVE_FIELD_NUMBER: _ClassVar[int]
+    LIVE_RESTORE_UNAVAILABLE_REASON_FIELD_NUMBER: _ClassVar[int]
+    memory_bytes: int
+    vcpu_count: int
+    memory_mib: int
+    disk_gib: int
+    restorable_live: bool
+    live_restore_unavailable_reason: str
+    def __init__(self, memory_bytes: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., memory_mib: _Optional[int] = ..., disk_gib: _Optional[int] = ..., restorable_live: _Optional[bool] = ..., live_restore_unavailable_reason: _Optional[str] = ...) -> None: ...
+
 class Snapshot(_message.Message):
-    __slots__ = ("id", "org_id", "name", "source_environment_id", "state", "failure_code", "size_bytes", "created_at", "last_used_at")
+    __slots__ = ("id", "org_id", "name", "source_environment_id", "state", "failure_code", "size_bytes", "created_at", "last_used_at", "has_live_checkpoint", "live_checkpoint")
     ID_FIELD_NUMBER: _ClassVar[int]
     ORG_ID_FIELD_NUMBER: _ClassVar[int]
     NAME_FIELD_NUMBER: _ClassVar[int]
@@ -34,6 +50,8 @@ class Snapshot(_message.Message):
     SIZE_BYTES_FIELD_NUMBER: _ClassVar[int]
     CREATED_AT_FIELD_NUMBER: _ClassVar[int]
     LAST_USED_AT_FIELD_NUMBER: _ClassVar[int]
+    HAS_LIVE_CHECKPOINT_FIELD_NUMBER: _ClassVar[int]
+    LIVE_CHECKPOINT_FIELD_NUMBER: _ClassVar[int]
     id: str
     org_id: str
     name: str
@@ -43,7 +61,9 @@ class Snapshot(_message.Message):
     size_bytes: int
     created_at: _timestamp_pb2.Timestamp
     last_used_at: _timestamp_pb2.Timestamp
-    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., state: _Optional[_Union[SnapshotState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    has_live_checkpoint: bool
+    live_checkpoint: SnapshotLiveCheckpoint
+    def __init__(self, id: _Optional[str] = ..., org_id: _Optional[str] = ..., name: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., state: _Optional[_Union[SnapshotState, str]] = ..., failure_code: _Optional[str] = ..., size_bytes: _Optional[int] = ..., created_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., last_used_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., has_live_checkpoint: _Optional[bool] = ..., live_checkpoint: _Optional[_Union[SnapshotLiveCheckpoint, _Mapping]] = ...) -> None: ...
 
 class CreateSnapshotRequest(_message.Message):
     __slots__ = ("org_id", "environment_id", "name")

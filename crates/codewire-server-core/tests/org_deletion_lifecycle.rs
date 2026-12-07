@@ -1965,11 +1965,20 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Plan cycle allowances go with their organization (0062, #6659).
             "billing_plan_allowances:cascade",
             "billing_top_ups:cascade",
+            // Sandbox checkpoints hold cluster VolumeSnapshot objects and are
+            // deleted during Sandbox and organization teardown (0099, #6819).
+            "environment_checkpoints:no_action",
+            // Ephemeral live-fork captures hold transient VolumeSnapshot objects
+            // and must settle before the organization goes (0099, #6819).
+            "environment_fork_captures:no_action",
             // Inbound channel bindings go with their organization (0089, #6875).
             "environment_inbound_channels:cascade",
             "environment_presets:no_action",
             "environment_quotas:no_action",
             "environment_resize_operations:cascade",
+            // In-place checkpoint restore operation journals go with their
+            // organization (0099, #6819).
+            "environment_restore_operations:cascade",
             "environment_subscriptions:cascade",
             "environment_usage_billing:no_action",
             "environment_usage_billing_tiers:no_action",
@@ -2024,6 +2033,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // Inbound channel thread mappings and config go with their
             // Sandbox (0089, #6875).
             "environment_channel_threads:cascade",
+            // Named checkpoints hold VolumeSnapshot objects and are torn down
+            // before their Sandbox row is removed (0099, #6819).
+            "environment_checkpoints:no_action",
             "environment_egress_records:cascade",
             // A Sandbox's identity groups and its stop go with it (0050,
             // #4663).
@@ -2035,6 +2047,9 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             "environment_operation_generation_claims:cascade",
             "environment_ports:cascade",
             "environment_resize_operations:cascade",
+            // In-place checkpoint restore operation journals go with their
+            // Sandbox (0099, #6819).
+            "environment_restore_operations:cascade",
             "environment_sessions:cascade",
             // A host environment's recorded SSH host key goes with it (0068,
             // #3609).

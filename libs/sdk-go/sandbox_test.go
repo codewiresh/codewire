@@ -428,6 +428,15 @@ func TestSandboxCreateLifecycleAndSnapshot(t *testing.T) {
 						SourceEnvironmentId: req.Msg.GetEnvironmentId(),
 						State:               codewirev1.SnapshotState_SNAPSHOT_STATE_READY,
 						SizeBytes:           &size,
+						HasLiveCheckpoint:   true,
+						LiveCheckpoint: &codewirev1.SnapshotLiveCheckpoint{
+							MemoryBytes:                  512 * 1024 * 1024,
+							VcpuCount:                    2,
+							MemoryMib:                    4096,
+							DiskGib:                      60,
+							RestorableLive:               true,
+							LiveRestoreUnavailableReason: "",
+						},
 					},
 				}), nil
 			},
@@ -492,6 +501,15 @@ func TestSandboxCreateLifecycleAndSnapshot(t *testing.T) {
 	snap, err := sb.Snapshot(ctx, "")
 	if err != nil || snap.ID != "snap_1" || snap.State != codewire.SandboxSnapshotStateReady || !strings.HasPrefix(snap.Name, "snap-") {
 		t.Fatalf("Snapshot: err=%v snap=%+v", err, snap)
+	}
+	if !snap.HasLiveCheckpoint || snap.LiveCheckpoint == nil ||
+		snap.LiveCheckpoint.MemoryBytes != 512*1024*1024 ||
+		snap.LiveCheckpoint.VcpuCount != 2 ||
+		snap.LiveCheckpoint.MemoryMiB != 4096 ||
+		snap.LiveCheckpoint.DiskGiB != 60 ||
+		!snap.LiveCheckpoint.RestorableLive ||
+		snap.LiveCheckpoint.LiveRestoreUnavailableReason != "" {
+		t.Fatalf("Snapshot live checkpoint metadata mismatch: %+v", snap)
 	}
 	if gotName, _ := snapshotName.Load().(string); !strings.HasPrefix(gotName, "snap-") {
 		t.Fatalf("expected generated snap-* name, got %q", gotName)

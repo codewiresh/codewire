@@ -323,7 +323,18 @@ impl SandboxSnapshotState {
     }
 }
 
-/// Hosted disk snapshot returned by [`Sandbox::snapshot`].
+/// Verified Cloud Hypervisor live VM checkpoint metadata on a hosted snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxSnapshotLiveCheckpoint {
+    pub memory_bytes: u64,
+    pub vcpu_count: u32,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub restorable_live: bool,
+    pub live_restore_unavailable_reason: String,
+}
+
+/// Hosted snapshot returned by [`Sandbox::snapshot`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxSnapshot {
     pub id: String,
@@ -335,10 +346,24 @@ pub struct SandboxSnapshot {
     pub size_bytes: Option<i64>,
     pub created_at: Option<Timestamp>,
     pub last_used_at: Option<Timestamp>,
+    pub has_live_checkpoint: bool,
+    pub live_checkpoint: Option<SandboxSnapshotLiveCheckpoint>,
 }
 
 impl SandboxSnapshot {
     fn from_proto(snapshot: Snapshot) -> Self {
+        let live_checkpoint =
+            snapshot
+                .live_checkpoint
+                .into_option()
+                .map(|lc| SandboxSnapshotLiveCheckpoint {
+                    memory_bytes: lc.memory_bytes,
+                    vcpu_count: lc.vcpu_count,
+                    memory_mib: lc.memory_mib,
+                    disk_gib: lc.disk_gib,
+                    restorable_live: lc.restorable_live,
+                    live_restore_unavailable_reason: lc.live_restore_unavailable_reason,
+                });
         Self {
             id: snapshot.id,
             org_id: snapshot.org_id,
@@ -349,6 +374,8 @@ impl SandboxSnapshot {
             size_bytes: snapshot.size_bytes,
             created_at: snapshot.created_at.into_option(),
             last_used_at: snapshot.last_used_at.into_option(),
+            has_live_checkpoint: snapshot.has_live_checkpoint,
+            live_checkpoint,
         }
     }
 }

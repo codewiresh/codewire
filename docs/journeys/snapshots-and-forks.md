@@ -30,7 +30,10 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | ID | What | Dev | Production |
 | --- | --- | --- | --- |
 | `snap-capture` | a snapshot of a stopped cloud sandbox, and its refusals | observed 2026-11-13 with `v0.4.17` (#4370); the zero-credit refusal observed 2026-11-13 (#4379) | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); the refusals not yet observed |
-| `snap-capture-live` | a live disk snapshot (with Cloud Hypervisor memory checkpoint on intercepted active `standard` sandboxes) of a running `standard` cloud sandbox (#7116, #7242) | not yet observed | not yet observed |
+| `snap-capture-live` | a live snapshot (with Cloud Hypervisor memory checkpoint on intercepted running or suspended `standard` sandboxes) of a `standard` cloud sandbox (#7116, #7242, #6819) | not yet observed | not yet observed |
+| `ckpt-cloud-save` | `cw --cloud checkpoint save`, `list`, `inspect` and `rm` of a running or suspended `standard` cloud sandbox, plus automatic cleanup on destroy (#6819) | not yet observed | not yet observed |
+| `ckpt-cloud-restore` | `cw --cloud checkpoint restore`: rewind a `standard` cloud sandbox in place to one of its checkpoints, with zero-data-loss rollback on failure (#6819) | not yet observed | not yet observed |
+| `fork-cloud-live` | `cw --cloud fork`: direct ephemeral live clone of a running or suspended `standard` cloud sandbox without saving a named snapshot (#6819) | not yet observed | not yet observed |
 | `snap-manage` | `cw --cloud snapshot ls`, `inspect` and `rm` | observed 2026-11-13 with `v0.4.17` (#4370); a second `rm` refused (#4717) not yet observed | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
 | `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` (including live Cloud Hypervisor `--restore` and cold-boot fallback on `standard`, #7242) | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked; live CH `--restore` and fallback (#7242) not yet observed | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); live CH `--restore` (#7242) not yet observed |
 | `snap-fork-node-down` | a fork while the snapshot's node is unavailable | not yet observed (#4371) | not yet observed |
@@ -180,8 +183,12 @@ Issues: #7116, #7242.
     delivered-login and environment-tree scrub, free-block hole punch, and
     strips all checkpoint/hibernate directories;
   - an already VM-paused (`suspended_at` set) `standard` sandbox: host-observed
-    pause state is verified, the raw snapshot is captured without waking the
-    VM, and `suspended_at` remains set;
+    pause state is verified; when the live binding has `interception = true`
+    (#4002, #6819), orchestration briefly wakes the VM, pauses it with
+    `capture_memory = true` to seal `vm.snapshot` + `LiveCheckpointMetadata`,
+    takes the raw `VolumeSnapshot`, and leaves the VM paused with
+    `suspended_at` intact (non-intercepted suspended sources stay paused
+    without waking for disk-only capture);
   - a raw capture failure or timeout on an active running `standard` sandbox:
     the VM is always resumed/thawed in the guaranteed cleanup path (cleaning up
     temporary checkpoint files on wake) so the source sandbox is never left
@@ -811,3 +818,69 @@ Issue: #6818 (Slice 1, wired to existing hosted RPCs).
   redirect/fragment updates; forked Sandbox starts on the copied workspace
   disk.
 - **Observed:** not yet observed on Dev or Production.
+
+## `ckpt-cloud-save`: per-Sandbox VM checkpoints of a hosted `standard` Sandbox
+
+Issue: #6819.
+
+- **Entry points:** `cw --cloud checkpoint save ENV [--name NAME]`, `cw --cloud
+  checkpoint list [--env ENV]`, `cw --cloud checkpoint inspect NAME --env ENV`,
+  `cw --cloud checkpoint rm NAME --env ENV`, and the Sandbox `...` menu
+  (**Save checkpoint…**) and Checkpoints panel.
+- **States to exercise:**
+  - running or suspended intercepted `standard` Sandbox: captures a verified
+    Cloud Hypervisor memory + disk checkpoint (`environment_checkpoints`,
+    `cw-ckpt-<id>`) without stopping the Sandbox; does not appear on
+    `/snapshots/` or `cw --cloud snapshot ls`;
+  - stopped Sandbox: refused, pointing to `cw --cloud snapshot create ENV`;
+  - limit of 10 checkpoints per Sandbox: 11th refused with cause and fix;
+  - same checkpoint name on two different Sandboxes: both allowed; duplicate
+    name on the same Sandbox: refused;
+  - `cw --cloud create --checkpoint`: refused (checkpoints are in-place save
+    points only; directs user to `cw --cloud fork ENV` or `cw --cloud create
+    --snapshot NAME`);
+  - Sandbox destroyed (`cw --cloud rm ENV`): all of its checkpoints and their
+    backing `cw-ckpt-*` VolumeSnapshots are removed automatically.
+- **Observed:** not yet observed.
+
+## `ckpt-cloud-restore`: rewind a hosted `standard` Sandbox in place to a checkpoint
+
+Issue: #6819.
+
+- **Entry points:** `cw --cloud checkpoint restore NAME --env ENV [--yes]
+  [--allow-cold-fallback]` and the Sandbox `...` menu (**Restore checkpoint…**).
+- **States to exercise:**
+  - running or stopped `standard` Sandbox with matching shape and runtime
+    digest: confirms discard of current state, enters `restoring`, performs
+    staged `sandbox-<env_id>-r<gen>` incarnation swap, restores Cloud
+    Hypervisor RAM + disk, re-binds with rotated Pod UID / daemon credential /
+    SSH host key / WireGuard keys / placeholder login reconciliation, hands off
+    the Sandbox's live interception CA via `#7009` when its public cert SHA-256
+    still matches (otherwise mints a fresh per-Pod CA), preserves Sandbox name,
+    preview URL, and tailnet IP, deletes old incarnation PVC after commit, and
+    records `AuditLifecycle::ACTION_RESTORED`;
+  - shape or runtime digest mismatch without `--allow-cold-fallback`: refused
+    before stopping the Sandbox; with `--allow-cold-fallback`: restores disk
+    via clean cold boot;
+  - mid-restore failure (missing VolumeSnapshot / scheduling timeout): staged
+    objects are deleted and the untouched original PVC is preserved with zero
+    data loss;
+  - `DeleteCheckpoint` while restore is active: refused until restore settles.
+- **Observed:** not yet observed.
+
+## `fork-cloud-live`: direct ephemeral live fork of a hosted `standard` Sandbox
+
+Issue: #6819.
+
+- **Entry points:** `cw --cloud fork ENV [--name NEW] [--count N]` and the
+  Sandbox `...` menu (**Fork**).
+- **States to exercise:**
+  - running or suspended intercepted `standard` Sandbox: clones RAM, processes,
+    and disk directly into a new Sandbox with its own ID, name, preview URL,
+    SSH host key, tailnet IP, fresh per-Pod interception CA, and its own
+    explicitly selected credentials/secrets — leaving no named snapshot on
+    `/snapshots/` or `cw --cloud snapshot ls` and deleting the internal
+    `cw-fork-*` capture once bound;
+  - cross-user or cross-org fork attempt: refused;
+  - confidential or non-`standard` Sandbox: refused.
+- **Observed:** not yet observed.
