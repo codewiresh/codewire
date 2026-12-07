@@ -366,6 +366,9 @@ async fn run_reconciliation(ctx: &WorkerContext) {
     if let Err(error) = super::checkpoints::reconcile_checkpoints(ctx).await {
         tracing::warn!(error = %error, "reconciler: hosted checkpoint reconcile failed");
     }
+    if let Err(error) = super::forks::reconcile_fork_captures(ctx).await {
+        tracing::warn!(error = %error, "reconciler: hosted fork capture reconcile failed");
+    }
     // Trial expiry checks stay with the Go reconciler until the
     // billing-usage port (billing concern, not orchestration).
 }
@@ -544,7 +547,12 @@ async fn recover_pending_creates(ctx: &WorkerContext) {
              FROM environments
             WHERE state = 'pending'
               AND desired_state = 'started'
-              AND state_changed_at < NOW() - ($1 * INTERVAL '1 second')"#,
+              AND state_changed_at < NOW() - ($1 * INTERVAL '1 second')
+              AND NOT EXISTS (
+                  SELECT 1 FROM environment_fork_captures f
+                   WHERE f.target_environment_id = environments.id
+                     AND f.state = 'capturing'
+              )"#,
     )
     .bind(PENDING_CREATE_RECOVERY_SECS)
     .fetch_all(&ctx.pool)

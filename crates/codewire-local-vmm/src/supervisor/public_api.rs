@@ -1801,6 +1801,14 @@ impl proto::EnvironmentService for SupervisorRpc {
         unsupported()
     }
 
+    async fn fork_environment(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<'_, proto::ForkEnvironmentRequest>,
+    ) -> ServiceResult<proto::ForkEnvironmentResponse> {
+        unsupported()
+    }
+
     async fn set_environment_startup_script(
         &self,
         _ctx: RequestContext,

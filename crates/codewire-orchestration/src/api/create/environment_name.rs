@@ -19,7 +19,7 @@ const GENERATED_NAME_DRAWS: usize = 8;
 /// environment in `org_id` has it, or a free generated `env-XXXX`. Acquires a
 /// transaction-scoped advisory lock on `(org_id, name)` so concurrent creates
 /// in the same organization can race without an exclusive organization lock.
-pub(super) async fn admitted_name(
+pub(crate) async fn admitted_name(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
     requested: Option<&str>,

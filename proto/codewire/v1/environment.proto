@@ -18,6 +18,11 @@ service EnvironmentService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (CreateEnvironmentResponse);
+  // Creates a new running `standard` Sandbox cloned directly from a running or
+  // suspended `standard` Sandbox (live VM memory + processes + disk) without
+  // saving a named Snapshot (#6819). Only the source Sandbox's creator may fork
+  // it; secrets and credential profiles are never silently inherited.
+  rpc ForkEnvironment(ForkEnvironmentRequest) returns (ForkEnvironmentResponse);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
@@ -1080,4 +1085,39 @@ message SetEnvironmentVisibilityRequest {
 
 message SetEnvironmentVisibilityResponse {
   EnvironmentVisibility visibility = 1;
+}
+
+// Clones a running or suspended `standard` Sandbox directly into a new Sandbox
+// (live VM memory + processes + disk) via an ephemeral internal capture that is
+// deleted once the fork starts (#6819). Never silently inherits secrets or
+// credential profiles from the source Sandbox.
+message ForkEnvironmentRequest {
+  string org_id = 1;
+  string source_environment_id = 2;
+  optional string name = 3;
+  optional int32 ttl_seconds = 4;
+  // Optional overrides for secrets, credentials, or application ports. Image,
+  // repositories, compute size, and disk size are inherited from the source so
+  // live VM restore matches the captured shape.
+  ProjectSpec project_spec = 5;
+  optional uint64 expected_profile_revision = 6;
+  bool confirm_personal_credentials = 7;
+  bool confirm_personal_secrets = 8;
+  bool omit_application_previews = 9;
+  string network = 10;
+  string network_policy = 11;
+  // Present, the server resolves the organization: this ID or slug, or when
+  // empty the caller's only one. Sending org_id too is refused.
+  optional string organization = 12;
+  // Client idempotency key (16 to 64 letters, digits, '-' or '_').
+  string request_id = 13;
+  optional int32 idle_stop_seconds = 14;
+  optional int32 idle_suspend_seconds = 15;
+  optional int32 idle_hibernate_seconds = 16;
+  map<string, string> labels = 17;
+  EnvironmentVisibility visibility = 18;
+}
+
+message ForkEnvironmentResponse {
+  Environment environment = 1;
 }

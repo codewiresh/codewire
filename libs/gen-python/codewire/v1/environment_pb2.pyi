@@ -1412,3 +1412,56 @@ class SetEnvironmentVisibilityResponse(_message.Message):
     VISIBILITY_FIELD_NUMBER: _ClassVar[int]
     visibility: EnvironmentVisibility
     def __init__(self, visibility: _Optional[_Union[EnvironmentVisibility, str]] = ...) -> None: ...
+
+class ForkEnvironmentRequest(_message.Message):
+    __slots__ = ("org_id", "source_environment_id", "name", "ttl_seconds", "project_spec", "expected_profile_revision", "confirm_personal_credentials", "confirm_personal_secrets", "omit_application_previews", "network", "network_policy", "organization", "request_id", "idle_stop_seconds", "idle_suspend_seconds", "idle_hibernate_seconds", "labels", "visibility")
+    class LabelsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    TTL_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    PROJECT_SPEC_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_PROFILE_REVISION_FIELD_NUMBER: _ClassVar[int]
+    CONFIRM_PERSONAL_CREDENTIALS_FIELD_NUMBER: _ClassVar[int]
+    CONFIRM_PERSONAL_SECRETS_FIELD_NUMBER: _ClassVar[int]
+    OMIT_APPLICATION_PREVIEWS_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_POLICY_FIELD_NUMBER: _ClassVar[int]
+    ORGANIZATION_FIELD_NUMBER: _ClassVar[int]
+    REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    IDLE_STOP_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    IDLE_SUSPEND_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    IDLE_HIBERNATE_SECONDS_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
+    VISIBILITY_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    source_environment_id: str
+    name: str
+    ttl_seconds: int
+    project_spec: _common_pb2.ProjectSpec
+    expected_profile_revision: int
+    confirm_personal_credentials: bool
+    confirm_personal_secrets: bool
+    omit_application_previews: bool
+    network: str
+    network_policy: str
+    organization: str
+    request_id: str
+    idle_stop_seconds: int
+    idle_suspend_seconds: int
+    idle_hibernate_seconds: int
+    labels: _containers.ScalarMap[str, str]
+    visibility: EnvironmentVisibility
+    def __init__(self, org_id: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., name: _Optional[str] = ..., ttl_seconds: _Optional[int] = ..., project_spec: _Optional[_Union[_common_pb2.ProjectSpec, _Mapping]] = ..., expected_profile_revision: _Optional[int] = ..., confirm_personal_credentials: _Optional[bool] = ..., confirm_personal_secrets: _Optional[bool] = ..., omit_application_previews: _Optional[bool] = ..., network: _Optional[str] = ..., network_policy: _Optional[str] = ..., organization: _Optional[str] = ..., request_id: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., idle_suspend_seconds: _Optional[int] = ..., idle_hibernate_seconds: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., visibility: _Optional[_Union[EnvironmentVisibility, str]] = ...) -> None: ...
+
+class ForkEnvironmentResponse(_message.Message):
+    __slots__ = ("environment",)
+    ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
+    environment: Environment
+    def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ...) -> None: ...

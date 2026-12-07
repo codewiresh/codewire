@@ -45,6 +45,7 @@ mod activity_run;
 mod checkpoint;
 mod commands;
 mod continuation;
+mod fork;
 mod host;
 mod options;
 mod snapshot;
@@ -59,6 +60,10 @@ pub use checkpoint::{
     CheckpointDeleteWorkflow, checkpoint_capture_workflow_id, checkpoint_delete_workflow_id,
 };
 use commands::{ensure_workflow_environment, known_environment_action};
+pub use fork::{
+    ForkAbandonment, ForkActivities, ForkCaptureWorkflow, ForkCommand, ForkDeleteWorkflow,
+    ForkTargetCreate, fork_capture_workflow_id, fork_delete_workflow_id,
+};
 pub use snapshot::{
     SnapshotAbandonment, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotCommand,
     SnapshotDeleteWorkflow, snapshot_capture_workflow_id, snapshot_delete_workflow_id,

@@ -226,7 +226,7 @@ class AuditSize(_message.Message):
     def __init__(self, vcpu: _Optional[int] = ..., memory_mib: _Optional[int] = ...) -> None: ...
 
 class AuditLifecycle(_message.Message):
-    __slots__ = ("action", "reason", "preset", "from_snapshot", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live")
+    __slots__ = ("action", "reason", "preset", "from_snapshot", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live", "forked_from_environment")
     class Action(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = ()
         ACTION_UNSPECIFIED: _ClassVar[AuditLifecycle.Action]
@@ -259,6 +259,7 @@ class AuditLifecycle(_message.Message):
     IDLE_STOP_SECONDS_FIELD_NUMBER: _ClassVar[int]
     CHECKPOINT_FIELD_NUMBER: _ClassVar[int]
     RESTORED_LIVE_FIELD_NUMBER: _ClassVar[int]
+    FORKED_FROM_ENVIRONMENT_FIELD_NUMBER: _ClassVar[int]
     action: AuditLifecycle.Action
     reason: AuditPlatformReason
     preset: str
@@ -268,7 +269,8 @@ class AuditLifecycle(_message.Message):
     idle_stop_seconds: int
     checkpoint: str
     restored_live: bool
-    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., restored_live: _Optional[bool] = ..., **kwargs) -> None: ...
+    forked_from_environment: str
+    def __init__(self, action: _Optional[_Union[AuditLifecycle.Action, str]] = ..., reason: _Optional[_Union[AuditPlatformReason, str]] = ..., preset: _Optional[str] = ..., from_snapshot: _Optional[str] = ..., to: _Optional[_Union[AuditSize, _Mapping]] = ..., snapshot: _Optional[str] = ..., idle_stop_seconds: _Optional[int] = ..., checkpoint: _Optional[str] = ..., restored_live: _Optional[bool] = ..., forked_from_environment: _Optional[str] = ..., **kwargs) -> None: ...
 
 class AuditPolicyChange(_message.Message):
     __slots__ = ("action", "to", "policy", "from_revision", "to_revision", "added", "removed", "revision", "failure_code")

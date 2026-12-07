@@ -11,9 +11,9 @@ use tokio_util::sync::CancellationToken;
 use super::{
     AccountDeletionActivities, AccountDeletionWorkflow, CheckpointActivities,
     CheckpointCaptureWorkflow, CheckpointDeleteWorkflow, EnvironmentActivities,
-    EnvironmentWorkflow, OrganizationDeletionActivities, OrganizationDeletionWorkflow,
-    PortDnsActivities, PortDnsWorkflow, SnapshotActivities, SnapshotCaptureWorkflow,
-    SnapshotDeleteWorkflow,
+    EnvironmentWorkflow, ForkActivities, ForkCaptureWorkflow, ForkDeleteWorkflow,
+    OrganizationDeletionActivities, OrganizationDeletionWorkflow, PortDnsActivities,
+    PortDnsWorkflow, SnapshotActivities, SnapshotCaptureWorkflow, SnapshotDeleteWorkflow,
 };
 use crate::worker::WorkerContext;
 
@@ -118,10 +118,13 @@ pub async fn run_temporal_worker(
         .register_workflow::<SnapshotDeleteWorkflow>()?
         .register_workflow::<CheckpointCaptureWorkflow>()?
         .register_workflow::<CheckpointDeleteWorkflow>()?
+        .register_workflow::<ForkCaptureWorkflow>()?
+        .register_workflow::<ForkDeleteWorkflow>()?
         .register_activities(EnvironmentActivities { wctx: wctx.clone() })
         .register_activities(PortDnsActivities { wctx: wctx.clone() })
         .register_activities(SnapshotActivities { wctx: wctx.clone() })
         .register_activities(CheckpointActivities { wctx: wctx.clone() })
+        .register_activities(ForkActivities { wctx: wctx.clone() })
         .register_activities(OrganizationDeletionActivities { wctx: wctx.clone() })
         .register_activities(AccountDeletionActivities { wctx })
         .build();

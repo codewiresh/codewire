@@ -683,4 +683,22 @@ fn checkpoint_taken_renders_name_or_generic() {
         render(&restored_cold).plain(clock),
         "Restored from checkpoint by ana@example.com · before-refactor · cold boot"
     );
+
+    let forked = event(
+        AuditEventKind::AUDIT_EVENT_KIND_LIFECYCLE,
+        at(0, 10, 19),
+        None,
+        1,
+        ana(),
+        AuditLifecycle {
+            action: audit_lifecycle::Action::ACTION_CREATED.into(),
+            forked_from_environment: "dev-box".to_owned(),
+            ..Default::default()
+        }
+        .into(),
+    );
+    assert_eq!(
+        render(&forked).plain(clock),
+        "Created by ana@example.com · forked from dev-box"
+    );
 }

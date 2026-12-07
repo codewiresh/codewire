@@ -27,7 +27,7 @@ pub(super) fn validate_bounds(body: &CreateEnvironmentBody) -> AppResult<()> {
 /// Refuses a timeout out of range, an idle suspend or hibernate on a Sandbox
 /// whose recorded runtime profile isn't `standard`, or an idle hibernate that
 /// isn't strictly greater than idle suspend when both are set explicitly.
-pub(super) fn validate(body: &CreateEnvironmentBody, runtime_profile: &str) -> AppResult<()> {
+pub(crate) fn validate(body: &CreateEnvironmentBody, runtime_profile: &str) -> AppResult<()> {
     validate_bounds(body)?;
     if let Some(seconds) = body.idle_suspend_seconds {
         super::super::environments::require_standard_for_idle_suspend(runtime_profile, seconds)?;
@@ -42,7 +42,7 @@ pub(super) fn validate(body: &CreateEnvironmentBody, runtime_profile: &str) -> A
 /// on by default"). A snapshot's suspend or hibernate carries only onto a fork
 /// that runs on `standard`, and cross-field ordering (`idle_hibernate >
 /// idle_suspend`) is checked on the resolved pair.
-pub(super) fn resolve(
+pub(crate) fn resolve(
     body: &CreateEnvironmentBody,
     snapshot: SnapshotTimeouts,
     runtime_profile: &str,

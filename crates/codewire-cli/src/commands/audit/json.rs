@@ -124,6 +124,12 @@ fn detail(detail: Option<&Detail>) -> (String, Map<String, Value>) {
                 audit_lifecycle::Action::ACTION_CREATED => {
                     fields.insert("preset".into(), json!(lifecycle.preset));
                     fields.insert("from_snapshot".into(), json!(lifecycle.from_snapshot));
+                    if !lifecycle.forked_from_environment.is_empty() {
+                        fields.insert(
+                            "forked_from_environment".into(),
+                            json!(lifecycle.forked_from_environment),
+                        );
+                    }
                 }
                 audit_lifecycle::Action::ACTION_STOPPED if lifecycle.idle_stop_seconds > 0 => {
                     fields.insert(

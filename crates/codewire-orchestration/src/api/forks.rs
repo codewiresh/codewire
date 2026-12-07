@@ -1,0 +1,689 @@
+//! Direct ephemeral live fork of a hosted `standard` Sandbox (#6819,
+//! `docs/journeys/snapshots-and-forks.md` `fork-cloud-live`).
+//!
+//! Creates a new running `standard` Sandbox cloned directly from a running or
+//! suspended intercepted `standard` Sandbox (live VM memory + processes + disk)
+//! via an ephemeral `environment_fork_captures` capture (`cw-fork-<id>`) that
+//! never appears in `hosted_snapshots` and is deleted immediately once the
+//! forked Sandbox starts.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::http::StatusCode;
+use codewire_project::{PROJECT_SCHEMA_VERSION, ProjectSpec, ResourceSpec, WORKSPACE_ROOT};
+use codewire_server_core::AppResult;
+use codewire_server_core::auth::AuthUser;
+use codewire_server_core::credit_enforcement::CreditEnforcement;
+use codewire_server_core::org_deletion::{
+    OrganizationRuntimeMutationError, run_environment_runtime_mutation,
+};
+use sqlx::{FromRow, PgPool, Row};
+
+use super::ApiState;
+use super::create::{
+    CapacityRequest, CreateEnvironmentBody, created_by_request, environment_name,
+    generate_short_id, insert_refused, invalid_node_name, reserve_capacity_with_org_state,
+    source_snapshot::SnapshotTimeouts, take_create_limits, timeouts, validate_network_request,
+};
+use super::environments::{
+    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, EnvironmentVisibility, admission_quota, coded,
+    coded_owned, require_environment_access, require_org_member, scan_environment,
+};
+use super::snapshots::{MAX_CAPTURING_PER_ORG, count_org_capturing_in};
+use crate::runtime::RuntimeBackend;
+use crate::sandbox::template::RUNTIME_PROFILE_STANDARD;
+
+/// Parsed wire input for `EnvironmentService.ForkEnvironment`.
+#[derive(Debug, Clone, Default)]
+pub struct ForkEnvironmentBody {
+    pub source_environment_id: String,
+    pub name: Option<String>,
+    pub ttl_seconds: Option<i32>,
+    pub project_spec: Option<ProjectSpec>,
+    pub expected_profile_revision: Option<u64>,
+    pub confirm_personal_credentials: bool,
+    pub confirm_personal_secrets: bool,
+    pub confirmed_with: codewire_platform_credentials::ConfirmedWith,
+    pub omit_application_previews: bool,
+    pub network: Option<String>,
+    pub network_policy: Option<String>,
+    pub request_id: Option<String>,
+    pub idle_stop_seconds: Option<i32>,
+    pub idle_suspend_seconds: Option<i32>,
+    pub idle_hibernate_seconds: Option<i32>,
+    pub labels: super::environment_labels::Labels,
+    pub visibility: EnvironmentVisibility,
+}
+
+/// Result of admitting and dispatching a direct ephemeral live fork.
+pub struct ForkEnvironmentOutcome {
+    pub environment: Environment,
+    /// Source Sandbox name (or ID fallback) for `ACTION_CREATED` audit,
+    /// `None` when replaying an idempotent `request_id`.
+    pub source_name: Option<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct ForkSourceRow {
+    id: String,
+    name: String,
+    created_by: Option<String>,
+    state: String,
+    deletion_requested: bool,
+    isolation_tier: String,
+    runtime_profile: String,
+    cpu_millicores: i32,
+    memory_mb: i32,
+    disk_gb: i32,
+    systemd_workspace: bool,
+    idle_stop_seconds: i32,
+    idle_suspend_seconds: i32,
+    idle_hibernate_seconds: i32,
+    image: String,
+    working_directory: String,
+}
+
+/// Validates that optional `project_spec` overrides on `ForkEnvironmentRequest`
+/// touch ONLY `secrets`, `credentials`, and `application_ports` (never image,
+/// repositories, resources, or setup commands, which must match the captured VM).
+pub(crate) fn validate_fork_project_spec(
+    spec: Option<&ProjectSpec>,
+    omit_application_previews: bool,
+) -> AppResult<()> {
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    if !spec.preset.trim().is_empty()
+        || !spec.image.trim().is_empty()
+        || !spec.repositories.is_empty()
+        || !spec.install_command.trim().is_empty()
+        || !spec.startup_script.trim().is_empty()
+        || !spec.environment.is_empty()
+        || !spec.skills.is_empty()
+        || !spec.resources.is_empty()
+        || spec.network.is_some()
+        || (!spec.working_directory.trim().is_empty()
+            && spec.working_directory.trim() != WORKSPACE_ROOT)
+    {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_fork_override",
+            "fork project_spec may only set secrets, credentials, or application_ports",
+        ));
+    }
+    if omit_application_previews && !spec.application_ports.is_empty() {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_project_spec",
+            "omit_application_previews requires application_ports to be empty",
+        ));
+    }
+    Ok(())
+}
+
+fn default_fork_name(source_name: &str) -> String {
+    let suffix = format!("-fork-{}", generate_short_id());
+    let max_prefix = 63_usize.saturating_sub(suffix.len());
+    let prefix: String = source_name
+        .trim()
+        .chars()
+        .take(max_prefix)
+        .collect::<String>()
+        .trim_end_matches(['-', '_', '.'])
+        .to_owned();
+    if prefix.is_empty() {
+        format!("fork-{}", generate_short_id())
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
+fn build_target_project_spec(
+    source: &ForkSourceRow,
+    overrides: Option<&ProjectSpec>,
+    omit_application_previews: bool,
+) -> AppResult<ProjectSpec> {
+    let image = if source.image.trim().is_empty() {
+        crate::sandbox::canonical_workspace_runtime_image().to_owned()
+    } else {
+        source.image.trim().to_owned()
+    };
+    let working_directory = if source.working_directory.trim().is_empty() {
+        WORKSPACE_ROOT.to_owned()
+    } else {
+        source.working_directory.trim().to_owned()
+    };
+    // Security invariant (#6819): NEVER silently inherit `secrets` or
+    // `credentials` from the source Sandbox; take ONLY explicit caller overrides.
+    let (secrets, credentials, application_ports) = match overrides {
+        Some(spec) => (
+            spec.secrets.clone(),
+            spec.credentials.clone(),
+            if omit_application_previews {
+                Vec::new()
+            } else {
+                spec.application_ports.clone()
+            },
+        ),
+        None => (Default::default(), None, Vec::new()),
+    };
+    let target_spec = ProjectSpec {
+        schema_version: PROJECT_SCHEMA_VERSION,
+        preset: String::new(),
+        image,
+        repositories: Vec::new(),
+        working_directory,
+        install_command: String::new(),
+        startup_script: String::new(),
+        environment: Default::default(),
+        skills: Vec::new(),
+        application_ports,
+        resources: ResourceSpec {
+            cpu_millicores: u32::try_from(source.cpu_millicores).ok(),
+            memory_mib: u64::try_from(source.memory_mb).ok(),
+            disk_gib: u64::try_from(source.disk_gb).ok(),
+        },
+        secrets,
+        credentials,
+        network: None,
+    };
+    target_spec.validate().map_err(|error| {
+        coded_owned(
+            StatusCode::BAD_REQUEST,
+            "invalid_project_spec",
+            error.to_string(),
+        )
+    })?;
+    Ok(target_spec)
+}
+
+async fn load_and_check_fork_source_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    org_id: &str,
+    source_environment_id: &str,
+) -> AppResult<ForkSourceRow> {
+    let source: ForkSourceRow = sqlx::query_as(
+        "SELECT e.id,
+                e.name,
+                e.created_by,
+                e.state,
+                e.deletion_requested_at IS NOT NULL AS deletion_requested,
+                e.isolation_tier,
+                e.runtime_profile,
+                e.cpu_millicores,
+                e.memory_mb,
+                e.disk_gb,
+                e.systemd_workspace,
+                e.idle_stop_seconds,
+                e.idle_suspend_seconds,
+                e.idle_hibernate_seconds,
+                COALESCE(
+                    NULLIF(btrim(stc.image_ref), ''),
+                    NULLIF(btrim(e.project_spec->>'image'), ''),
+                    NULLIF(btrim(p.project_spec->>'image'), ''),
+                    ''
+                ) AS image,
+                COALESCE(NULLIF(btrim(e.project_spec->>'working_directory'), ''), '/workspace')
+                    AS working_directory
+           FROM environments e
+           LEFT JOIN sandbox_template_config stc ON stc.preset_id = e.preset_id
+           LEFT JOIN environment_presets p ON p.id = e.preset_id
+          WHERE e.id = $1 AND e.org_id = $2
+          FOR SHARE OF e",
+    )
+    .bind(source_environment_id)
+    .bind(org_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        coded(
+            StatusCode::NOT_FOUND,
+            "environment_not_found",
+            "source environment not found",
+        )
+    })?;
+
+    if source.created_by.as_deref() != Some(user_id) {
+        return Err(coded(
+            StatusCode::FORBIDDEN,
+            "access_denied",
+            "only the environment's creator can fork it",
+        ));
+    }
+    if source.deletion_requested {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "invalid_state",
+            "source environment is being deleted",
+        ));
+    }
+    if source.isolation_tier == "confidential" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "forks_unavailable",
+            "confidential environments do not support live forks",
+        ));
+    }
+    if source.runtime_profile != RUNTIME_PROFILE_STANDARD {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "forks_unavailable",
+            "only standard environments support live forks",
+        ));
+    }
+    if source.state != "running" {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_state",
+            "environment must be running to fork it; use a snapshot for a stopped environment",
+        ));
+    }
+    let interception: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT w.interception
+           FROM sandbox_workspace_bindings w
+           JOIN sandbox_environment_backend b
+             ON b.environment_id = w.environment_id
+            AND b.pod_uid = w.pod_uid
+          WHERE w.environment_id = $1
+            AND w.released_at IS NULL
+            AND b.bound_at IS NOT NULL",
+    )
+    .bind(source_environment_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if !matches!(interception, Some(Some(true))) {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "forks_unavailable",
+            "this sandbox cannot capture a live VM fork",
+        ));
+    }
+    let restoring: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM environment_restore_operations
+              WHERE environment_id = $1
+                AND state IN ('pending', 'stopping', 'staging', 'restoring')
+         )",
+    )
+    .bind(source_environment_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if restoring {
+        return Err(coded(
+            StatusCode::CONFLICT,
+            "restore_in_progress",
+            "a checkpoint restore is already in progress for this environment",
+        ));
+    }
+    let capturing = count_org_capturing_in(tx, org_id).await?;
+    if capturing >= MAX_CAPTURING_PER_ORG {
+        return Err(coded(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_captures",
+            "this organization has too many captures in progress; try again shortly",
+        ));
+    }
+    Ok(source)
+}
+
+struct ForkTargetInsert<'a> {
+    org_id: &'a str,
+    user: &'a AuthUser,
+    source: &'a ForkSourceRow,
+    input: &'a ForkEnvironmentBody,
+    name: &'a str,
+    idle_stop_seconds: i32,
+    idle_suspend_seconds: i32,
+    idle_hibernate_seconds: i32,
+    project_spec_json: &'a serde_json::Value,
+    admitted_body: CreateEnvironmentBody,
+}
+
+async fn insert_fork_target_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profiles: &codewire_platform_credentials::PlatformAccessProfileStore,
+    p: ForkTargetInsert<'_>,
+) -> AppResult<(Environment, String)> {
+    let row = sqlx::query(
+        r#"INSERT INTO environments
+               (org_id, created_by, preset_id, type, name,
+                cpu_millicores, memory_mb, disk_gb, isolation_tier, ttl_seconds,
+                shutdown_at, project_spec, source_snapshot_id,
+                runtime_backend, host_id, create_request_id, idle_stop_seconds,
+                systemd_workspace, runtime_profile, idle_suspend_seconds, idle_hibernate_seconds,
+                labels, visibility)
+            VALUES ($1, $2, NULL, 'sandbox', $3, $4, $5, $6, 'standard', $7,
+                CASE WHEN $8::int IS NOT NULL THEN NOW() + make_interval(secs => $8::int) END,
+                $9, NULL, 'kubernetes', NULL, $10, $11, $12, 'standard', $13, $14, $15, $16)
+            RETURNING id"#,
+    )
+    .bind(p.org_id)
+    .bind(&p.user.user_id)
+    .bind(p.name)
+    .bind(p.source.cpu_millicores)
+    .bind(p.source.memory_mb)
+    .bind(p.source.disk_gb)
+    .bind(p.input.ttl_seconds)
+    .bind(p.input.ttl_seconds)
+    .bind(p.project_spec_json)
+    .bind(p.input.request_id.as_deref())
+    .bind(p.idle_stop_seconds)
+    .bind(p.source.systemd_workspace)
+    .bind(p.idle_suspend_seconds)
+    .bind(p.idle_hibernate_seconds)
+    .bind(sqlx::types::Json(&p.input.labels))
+    .bind(p.input.visibility.as_str())
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(insert_refused)?;
+    let target_env_id: String = row.try_get("id")?;
+
+    // `admit_create_sources_for_new_environment_in` writes the creator's owner
+    // `environment_access` row alongside any explicitly selected secrets/profiles.
+    let mut admitted = p.admitted_body;
+    super::environment_sources::admit_create_sources_for_new_environment_in(
+        tx,
+        profiles,
+        p.user,
+        p.org_id,
+        &target_env_id,
+        &mut admitted,
+    )
+    .await?;
+
+    if let Some(network_id) = p.input.network.as_deref() {
+        if !crate::environment_mesh::valid_node_name(p.name) {
+            return Err(invalid_node_name());
+        }
+        crate::environment_mesh::insert_attachment(
+            tx,
+            &target_env_id,
+            &crate::environment_mesh::Attachment {
+                org_id: p.org_id.to_owned(),
+                network_id: network_id.to_owned(),
+                node_name: p.name.to_owned(),
+            },
+            &p.user.user_id,
+        )
+        .await?;
+    }
+    if let Some(reference) = p.input.network_policy.as_deref() {
+        super::network_policies::select_in(tx, p.org_id, &target_env_id, reference).await?;
+    }
+
+    let fork_capture_id: String = sqlx::query_scalar(
+        "INSERT INTO environment_fork_captures
+            (org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, 'capturing')
+         RETURNING id",
+    )
+    .bind(p.org_id)
+    .bind(&p.source.id)
+    .bind(&target_env_id)
+    .bind(&p.user.user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+
+    let env_sql =
+        format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id = $1");
+    let env_row = sqlx::query(&env_sql)
+        .bind(&target_env_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok((scan_environment(&env_row)?, fork_capture_id))
+}
+
+/// Admits a direct ephemeral live fork in one atomic transaction: locks the
+/// org capture slot, quota state, and source Sandbox, inserts the target
+/// `environments` row (inheriting exact compute/disk/image shape with zero
+/// inherited secrets or credentials), admits any explicitly supplied
+/// secrets/credentials/network/policy, and inserts the `'capturing'`
+/// `environment_fork_captures` row (#6819).
+pub(crate) async fn admit_fork_environment(
+    pool: &PgPool,
+    credit_enforcement: CreditEnforcement,
+    user: &AuthUser,
+    org_id: &str,
+    input: &ForkEnvironmentBody,
+) -> AppResult<(Environment, String, String)> {
+    let quota = admission_quota(pool, org_id).await?;
+    let profiles = codewire_platform_credentials::PlatformAccessProfileStore::new(
+        pool.clone(),
+        codewire_access::builtin_provider_catalog(),
+    );
+    let mut tx = profiles
+        .begin_transaction()
+        .await
+        .map_err(crate::access_profiles::profile_error)?;
+
+    // Share the organization advisory lock with snapshots and checkpoints so
+    // all three respect one combined org capture concurrency budget (4).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('hosted_snapshots:' || $1, 0))")
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await?;
+
+    let org_state = super::environment_sources::lock_create_owners_and_quota_state_in(
+        &mut tx,
+        user,
+        org_id,
+        crate::quota::OrgLockMode::Update,
+    )
+    .await?;
+
+    let source =
+        load_and_check_fork_source_in(&mut tx, &user.user_id, org_id, &input.source_environment_id)
+            .await?;
+
+    reserve_capacity_with_org_state(
+        &mut tx,
+        org_id,
+        Some(&org_state),
+        CapacityRequest {
+            credit_enforcement,
+            quota,
+            env_type: "sandbox",
+            backend: RuntimeBackend::Kubernetes,
+            cpu_millicores: source.cpu_millicores,
+            memory_mb: source.memory_mb,
+            disk_gb: source.disk_gb,
+        },
+    )
+    .await?;
+
+    let target_spec = build_target_project_spec(
+        &source,
+        input.project_spec.as_ref(),
+        input.omit_application_previews,
+    )?;
+    let synthetic_create_body = CreateEnvironmentBody {
+        preset_id: None,
+        name: input.name.clone(),
+        ttl_seconds: input.ttl_seconds,
+        idle_stop_seconds: input.idle_stop_seconds,
+        idle_suspend_seconds: input.idle_suspend_seconds,
+        idle_hibernate_seconds: input.idle_hibernate_seconds,
+        isolation_tier: String::new(),
+        project_spec: target_spec.clone(),
+        expected_profile_revision: input.expected_profile_revision,
+        confirm_personal_credentials: input.confirm_personal_credentials,
+        confirm_personal_secrets: input.confirm_personal_secrets,
+        confirmed_with: input.confirmed_with,
+        omit_application_previews: input.omit_application_previews,
+        network: input.network.clone(),
+        source_snapshot_id: None,
+        placement_host: None,
+        request_id: input.request_id.clone(),
+        network_policy: input.network_policy.clone(),
+        tailscale: None,
+        labels: input.labels.clone(),
+        visibility: input.visibility,
+    };
+    timeouts::validate(&synthetic_create_body, RUNTIME_PROFILE_STANDARD)?;
+    let (idle_stop_seconds, idle_suspend_seconds, idle_hibernate_seconds) = timeouts::resolve(
+        &synthetic_create_body,
+        SnapshotTimeouts {
+            idle_stop_seconds: Some(source.idle_stop_seconds),
+            idle_suspend_seconds: Some(source.idle_suspend_seconds),
+            idle_hibernate_seconds: Some(source.idle_hibernate_seconds),
+        },
+        RUNTIME_PROFILE_STANDARD,
+    )?;
+
+    let requested_name = input
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_fork_name(&source.name));
+    let name = environment_name::admitted_name(&mut tx, org_id, Some(&requested_name)).await?;
+
+    let project_spec_json = serde_json::to_value(&target_spec).map_err(|error| {
+        tracing::error!(%error, "serialize fork target project spec");
+        coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "failed to serialize environment project specification",
+        )
+    })?;
+
+    let (environment, fork_capture_id) = insert_fork_target_in(
+        &mut tx,
+        &profiles,
+        ForkTargetInsert {
+            org_id,
+            user,
+            source: &source,
+            input,
+            name: &name,
+            idle_stop_seconds,
+            idle_suspend_seconds,
+            idle_hibernate_seconds,
+            project_spec_json: &project_spec_json,
+            admitted_body: synthetic_create_body,
+        },
+    )
+    .await?;
+
+    tx.commit().await?;
+    Ok((environment, fork_capture_id, source.name))
+}
+
+#[tracing::instrument(
+    level = "debug",
+    name = "fork_environment",
+    skip_all,
+    fields(
+        source_environment_id = %input.source_environment_id,
+        target_environment_id = tracing::field::Empty,
+        fork_capture_id = tracing::field::Empty,
+    )
+)]
+pub async fn fork_environment_core(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    input: ForkEnvironmentBody,
+) -> AppResult<ForkEnvironmentOutcome> {
+    require_org_member(&state.pool, user, org_id).await?;
+    if let Some(request_id) = input.request_id.as_deref() {
+        if !super::host_placement::valid_request_id(request_id) {
+            return Err(coded(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_id",
+                "request_id must be 16 to 64 letters, digits, '-' or '_'",
+            ));
+        }
+        if let Some(environment) = created_by_request(&state.pool, user, org_id, request_id).await?
+        {
+            return Ok(ForkEnvironmentOutcome {
+                environment,
+                source_name: None,
+            });
+        }
+    }
+    if input.source_environment_id.trim().is_empty() {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "invalid_source_environment",
+            "source_environment_id is required",
+        ));
+    }
+    if state.sandbox_cfg.volume_snapshot_class.is_empty() {
+        return Err(coded(
+            StatusCode::BAD_REQUEST,
+            "forks_unavailable",
+            "this deployment does not offer hosted live forks",
+        ));
+    }
+    if input.network_policy.is_some() {
+        state.network_policy_flags.require()?;
+    }
+    validate_network_request(
+        input.network.as_deref(),
+        input.name.as_deref(),
+        &state.sandbox_cfg,
+    )?;
+    super::environment_labels::validate_labels(&input.labels)
+        .map_err(super::environment_labels::label_refusal)?;
+    validate_fork_project_spec(input.project_spec.as_ref(), input.omit_application_previews)?;
+
+    require_environment_access(
+        &state.pool,
+        user,
+        &input.source_environment_id,
+        org_id,
+        "owner",
+        "only the environment's creator can fork it",
+    )
+    .await?;
+    take_create_limits(&state.pool, &user.user_id, org_id).await?;
+
+    let dispatch_ambiguous = AtomicBool::new(false);
+    let owned_state = state.clone();
+    let owned_user = user.clone();
+    let owned_org_id = org_id.to_owned();
+    let owned_source_id = input.source_environment_id.clone();
+    run_environment_runtime_mutation(&state.pool, org_id, &owned_source_id, async move {
+        let result: AppResult<ForkEnvironmentOutcome> = async {
+            let (environment, fork_capture_id, source_name) = admit_fork_environment(
+                &owned_state.pool,
+                owned_state.credit_enforcement,
+                &owned_user,
+                &owned_org_id,
+                &input,
+            )
+            .await?;
+            tracing::Span::current()
+                .record("target_environment_id", environment.id.as_str())
+                .record("fork_capture_id", fork_capture_id.as_str());
+            if owned_state
+                .temporal_trigger
+                .trigger_fork_capture(&fork_capture_id)
+                .await
+                .is_err()
+            {
+                dispatch_ambiguous.store(true, Ordering::Release);
+                return Err(coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "failed to start the live fork",
+                ));
+            }
+            Ok(ForkEnvironmentOutcome {
+                environment,
+                source_name: Some(source_name),
+            })
+        }
+        .await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) if dispatch_ambiguous.load(Ordering::Acquire) => {
+                Err(OrganizationRuntimeMutationError::ambiguous(error))
+            }
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+}

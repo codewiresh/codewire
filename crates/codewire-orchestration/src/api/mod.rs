@@ -32,6 +32,7 @@ pub mod environment_startup_script;
 pub mod environment_wakes;
 pub mod environments;
 pub mod feedback;
+pub mod forks;
 pub mod host_key;
 pub mod host_operation_signals;
 pub mod host_operations;

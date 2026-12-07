@@ -142,9 +142,10 @@ type AuditLifecycle struct {
 	Snapshot     string     `json:"snapshot"`
 	// IdleStopSeconds is, for an idle stop, the idle timeout the Sandbox had
 	// then; 0 when not known.
-	IdleStopSeconds uint32 `json:"idle_stop_seconds"`
-	Checkpoint      string `json:"checkpoint"`
-	RestoredLive    *bool  `json:"restored_live,omitempty"`
+	IdleStopSeconds       uint32 `json:"idle_stop_seconds"`
+	Checkpoint            string `json:"checkpoint"`
+	RestoredLive          *bool  `json:"restored_live,omitempty"`
+	ForkedFromEnvironment string `json:"forked_from_environment,omitempty"`
 }
 
 // AuditPolicyChange is a network policy change. Action is "selected",
@@ -257,7 +258,7 @@ func ensureAuditConverterCoverage() error {
 			{"AuditSize", map[protoreflect.FieldNumber]protoreflect.Name{1: "vcpu", 2: "memory_mib"}},
 			{"AuditLifecycle", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "action", 2: "reason", 3: "preset", 4: "from_snapshot", 5: "from", 6: "to", 7: "snapshot",
-				8: "idle_stop_seconds", 9: "checkpoint", 10: "restored_live"}},
+				8: "idle_stop_seconds", 9: "checkpoint", 10: "restored_live", 11: "forked_from_environment"}},
 			{"AuditPolicyChange", map[protoreflect.FieldNumber]protoreflect.Name{
 				1: "action", 2: "from", 3: "to", 4: "policy", 5: "from_revision", 6: "to_revision",
 				7: "added", 8: "removed", 9: "revision", 10: "failure_code"}},
@@ -323,7 +324,7 @@ func fromProtoAuditEvent(event *codewirev1.AuditEvent) AuditEvent {
 			FromSnapshot: value.GetFromSnapshot(), From: fromProtoAuditSize(value.GetFrom()),
 			To: fromProtoAuditSize(value.GetTo()), Snapshot: value.GetSnapshot(),
 			IdleStopSeconds: value.GetIdleStopSeconds(), Checkpoint: value.GetCheckpoint(),
-			RestoredLive: value.RestoredLive}
+			RestoredLive: value.RestoredLive, ForkedFromEnvironment: value.GetForkedFromEnvironment()}
 	case *codewirev1.AuditEvent_Policy:
 		value := detail.Policy
 		result.Policy = &AuditPolicyChange{Action: auditEnumName(value.GetAction(), "ACTION_"),

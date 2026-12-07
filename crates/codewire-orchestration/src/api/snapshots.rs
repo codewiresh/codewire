@@ -1898,4 +1898,293 @@ mod tests {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
+    async fn db_fork_environment_admission_enforces_creator_scoping_no_secret_inheritance_and_fencing()
+     {
+        use crate::api::forks::{
+            ForkEnvironmentBody, admit_fork_environment, validate_fork_project_spec,
+        };
+        use codewire_project::{PROJECT_SCHEMA_VERSION, ProjectSpec};
+        use codewire_server_core::auth::AuthUser;
+
+        let Ok(database_url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let org = format!("fork-org-{}", uuid::Uuid::new_v4());
+        let creator = format!("fork-user-a-{}", uuid::Uuid::new_v4());
+        let other = format!("fork-user-b-{}", uuid::Uuid::new_v4());
+        let source_env_id = uuid::Uuid::new_v4().to_string();
+        let ws_img = format!("registry.example/ws@sha256:{}", "5".repeat(64));
+
+        sqlx::query(
+            "INSERT INTO users (id, email, name)
+             VALUES ($1, $2, 'Creator'), ($3, $4, 'Other')",
+        )
+        .bind(&creator)
+        .bind(format!("{creator}@example.test"))
+        .bind(&other)
+        .bind(format!("{other}@example.test"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO organizations (id, name, slug, created_by)
+             VALUES ($1, 'Fork Org', $1, $2)",
+        )
+        .bind(&org)
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role)
+             VALUES ($1, $2, $3, 'owner'), ($4, $2, $5, 'admin')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&org)
+        .bind(&creator)
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&other)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Source Sandbox has secrets + credentials on its project_spec; the
+        // fork MUST NOT silently inherit either.
+        let source_spec = serde_json::json!({
+            "schema_version": 1,
+            "working_directory": "/workspace",
+            "image": ws_img,
+            "secrets": { "project": "prod-secrets", "organization": true, "user": true },
+            "credentials": { "profile": "personal-profile" },
+        });
+        sqlx::query(
+            "INSERT INTO environments
+               (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+                runtime_profile, cpu_millicores, memory_mb, disk_gb, idle_stop_seconds,
+                idle_suspend_seconds, idle_hibernate_seconds, project_spec)
+             VALUES ($1, $2, $3, 'live-source', 'sandbox', 'running', 'started', 'standard',
+                     'standard', 4000, 8192, 40, 3600, 600, 1800, $4)",
+        )
+        .bind(&source_env_id)
+        .bind(&org)
+        .bind(&creator)
+        .bind(&source_spec)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let pod_uid = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sandbox_workspace_bindings
+               (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
+                operation_generation, managed_credential_clients, credential_scope, interception)
+             VALUES ($1, $2, 'sandboxes', $3, $4, $5, 1, '', 'pod', true)",
+        )
+        .bind(&pod_uid)
+        .bind(&source_env_id)
+        .bind(format!("sandbox-{source_env_id}"))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_environment_backend
+               (environment_id, namespace, sandbox_claim_name, sandbox_claim_uid, pod_name,
+                pod_uid, bound_at)
+             VALUES ($1, 'sandboxes', $2, 'claim-uid-1', $2, $3, now())",
+        )
+        .bind(&source_env_id)
+        .bind(format!("sandbox-{source_env_id}"))
+        .bind(&pod_uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let creator_user = AuthUser {
+            user_id: creator.clone(),
+            org_id: Some(org.clone()),
+            is_admin: false,
+            via_api_key: false,
+        };
+        let other_user = AuthUser {
+            user_id: other.clone(),
+            org_id: Some(org.clone()),
+            is_admin: false,
+            via_api_key: false,
+        };
+        let base_req = ForkEnvironmentBody {
+            source_environment_id: source_env_id.clone(),
+            ..Default::default()
+        };
+
+        // 1. ProjectSpec overrides to image/resources are refused.
+        let bad_spec = ProjectSpec {
+            schema_version: PROJECT_SCHEMA_VERSION,
+            image: "ubuntu:latest".into(),
+            working_directory: "/workspace".into(),
+            ..Default::default()
+        };
+        assert!(is_code(
+            validate_fork_project_spec(Some(&bad_spec), false).unwrap_err(),
+            "invalid_fork_override"
+        ));
+
+        // 2. Non-creator org admin is refused (creator-private custody).
+        assert!(is_code(
+            admit_fork_environment(&pool, CreditEnforcement::Off, &other_user, &org, &base_req)
+                .await
+                .unwrap_err(),
+            "access_denied"
+        ));
+
+        // 3. Stopped or deleting source is refused.
+        sqlx::query("UPDATE environments SET state = 'stopped' WHERE id = $1")
+            .bind(&source_env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(is_code(
+            admit_fork_environment(
+                &pool,
+                CreditEnforcement::Off,
+                &creator_user,
+                &org,
+                &base_req
+            )
+            .await
+            .unwrap_err(),
+            "invalid_state"
+        ));
+        sqlx::query(
+            "UPDATE environments SET state = 'running', deletion_requested_at = now() WHERE id = $1",
+        )
+        .bind(&source_env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(is_code(
+            admit_fork_environment(
+                &pool,
+                CreditEnforcement::Off,
+                &creator_user,
+                &org,
+                &base_req
+            )
+            .await
+            .unwrap_err(),
+            "invalid_state"
+        ));
+        sqlx::query("UPDATE environments SET deletion_requested_at = NULL WHERE id = $1")
+            .bind(&source_env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 4. Valid fork admits target Sandbox + capturing environment_fork_captures row,
+        //    inherits exact compute/disk/idle timeouts, strips ALL source secrets/credentials,
+        //    and leaves hosted_snapshots untouched.
+        let (target_env, fork_capture_id, source_name) = admit_fork_environment(
+            &pool,
+            CreditEnforcement::Off,
+            &creator_user,
+            &org,
+            &base_req,
+        )
+        .await
+        .expect("valid fork must admit");
+        assert_eq!(source_name, "live-source");
+        assert_eq!(target_env.state, "pending");
+        assert_eq!(target_env.cpu_millicores, 4000);
+        assert_eq!(target_env.memory_mb, 8192);
+        assert_eq!(target_env.disk_gb, 40);
+        assert_eq!(target_env.idle_stop_seconds, 3600);
+        assert_eq!(target_env.idle_suspend_seconds, 600);
+        assert_eq!(target_env.idle_hibernate_seconds, 1800);
+        assert!(
+            target_env
+                .name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("live-source-fork-"))
+        );
+
+        let (stored_snap_id, stored_spec): (Option<String>, serde_json::Value) = sqlx::query_as(
+            "SELECT source_snapshot_id, project_spec FROM environments WHERE id = $1",
+        )
+        .bind(&target_env.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_snap_id, None,
+            "ephemeral fork must keep source_snapshot_id NULL"
+        );
+        let parsed_spec: ProjectSpec = serde_json::from_value(stored_spec).unwrap();
+        assert!(
+            parsed_spec.secrets.is_empty(),
+            "fork must NEVER inherit source secrets"
+        );
+        assert!(
+            parsed_spec.credentials.is_none(),
+            "fork must NEVER inherit source credentials"
+        );
+        assert_eq!(parsed_spec.image, ws_img);
+
+        let (cap_state, cap_target): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, target_environment_id FROM environment_fork_captures WHERE id = $1",
+        )
+        .bind(&fork_capture_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (cap_state.as_str(), cap_target.as_deref()),
+            ("capturing", Some(target_env.id.as_str()))
+        );
+        let snap_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM hosted_snapshots WHERE org_id = $1")
+                .bind(&org)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(snap_rows, 0);
+
+        // Clean up in FK order (deleting `environments` cascades `sandbox_workspace_bindings`).
+        sqlx::query("DELETE FROM environment_fork_captures WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sandbox_environment_backend WHERE environment_id = $1")
+            .bind(&source_env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM environments WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM org_members WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM organizations WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+            .bind(vec![creator, other])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
 }

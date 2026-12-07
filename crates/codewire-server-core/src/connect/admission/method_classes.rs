@@ -121,6 +121,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
 
     ("/codewire.v1.EnvironmentService/ListEnvironments", EveryKey),
     ("/codewire.v1.EnvironmentService/CreateEnvironment", Needs(P::WriteEnvironments)),
+    ("/codewire.v1.EnvironmentService/ForkEnvironment", Needs(P::WriteEnvironments)),
     ("/codewire.v1.EnvironmentService/GetEnvironment", EveryKey),
     ("/codewire.v1.EnvironmentService/GetEnvironmentProjectSpec", EveryKey),
     ("/codewire.v1.EnvironmentService/PlanEnvironmentResize", EveryKey),

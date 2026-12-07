@@ -119,6 +119,7 @@ export interface AuditLifecycle {
   idle_stop_seconds: number;
   checkpoint: string;
   restored_live?: boolean;
+  forked_from_environment: string;
 }
 
 export interface AuditPolicyChange {
@@ -275,6 +276,7 @@ export function fromAuditEvent(event: ProtoAuditEvent): AuditEvent {
         idle_stop_seconds: value.idleStopSeconds,
         checkpoint: value.checkpoint,
         ...(value.restoredLive !== undefined ? { restored_live: value.restoredLive } : {}),
+        forked_from_environment: value.forkedFromEnvironment,
       };
       break;
     }
@@ -374,7 +376,7 @@ export function assertAuditConverterCoverage(): void {
   assertDescriptorCoverage("access", AuditAccessSchema.fields, ["surface", "client_ip"]);
   assertDescriptorCoverage("size", AuditSizeSchema.fields, ["vcpu", "memory_mib"]);
   assertDescriptorCoverage("lifecycle", AuditLifecycleSchema.fields, [
-    "action", "reason", "preset", "from_snapshot", "from", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live",
+    "action", "reason", "preset", "from_snapshot", "from", "to", "snapshot", "idle_stop_seconds", "checkpoint", "restored_live", "forked_from_environment",
   ]);
   assertDescriptorCoverage("policy change", AuditPolicyChangeSchema.fields, [
     "action", "from", "to", "policy", "from_revision", "to_revision", "added", "removed", "revision", "failure_code",

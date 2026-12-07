@@ -1414,6 +1414,19 @@ pub async fn handle_environment_destroy(
         return Err(anyhow::anyhow!("delete environment checkpoints: {error:#}"));
     }
 
+    if let Err(error) = super::forks::delete_environment_fork_captures(ctx, env_id).await {
+        record_environment_error(
+            &svc,
+            authority,
+            env_id,
+            &format!("fork capture cleanup: {error:#}"),
+        )
+        .await?;
+        return Err(anyhow::anyhow!(
+            "delete environment fork captures: {error:#}"
+        ));
+    }
+
     if let Err(e) = svc
         .complete_external_cleanup(env_id, env.state == "destroyed", absence_proof)
         .await

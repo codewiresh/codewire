@@ -63,7 +63,7 @@ pub(super) use readiness::{
 };
 mod rendering_intent;
 pub use rendering_intent::environment_rendering_intent;
-mod snapshot_restore;
+pub(super) mod snapshot_restore;
 mod start_failure_text;
 mod template_config;
 pub use template_config::{
@@ -1275,11 +1275,20 @@ async fn run_environment_create(
                     };
                 intent.identity.confidential_storage_manifest_uri =
                     confidential_storage_manifest_uri.unwrap_or_default();
-                intent.identity.vm_restore_generation =
-                    snapshot_restore::resolve_snapshot_restore_generation(
-                        &ctx.pool, cfg, &env, &intent,
-                    )
-                    .await;
+                let is_ephemeral_fork = snapshot_restore::apply_fork_capture_to_intent(
+                    &ctx.pool,
+                    cfg,
+                    &env,
+                    &mut intent,
+                )
+                .await?;
+                if !is_ephemeral_fork {
+                    intent.identity.vm_restore_generation =
+                        snapshot_restore::resolve_snapshot_restore_generation(
+                            &ctx.pool, cfg, &env, &intent,
+                        )
+                        .await;
+                }
                 ctx.require_runtime()?.check_rendering(&intent)?;
                 if let Err(e) = ctx.require_runtime()?.check_runtime_profile(&intent) {
                     emit_create_log(
@@ -1828,14 +1837,24 @@ async fn run_environment_create(
                     tracing::warn!(env = env_id, error = %e, "mark started failed");
                 }
                 if entered_running {
-                    snapshot_restore::finalize_snapshot_restore(
+                    if let Some(fork_id) = snapshot_restore::finalize_snapshot_restore(
+                        &ctx.pool,
                         ctx.runtime.as_deref(),
                         authority,
                         backend.as_ref(),
                         &env,
                         &probe.pod_name,
                     )
-                    .await;
+                    .await
+                        && let Err(error) = ctx.temporal_trigger.trigger_fork_delete(&fork_id).await
+                    {
+                        tracing::warn!(
+                            env = env_id,
+                            fork_id,
+                            error = %error,
+                            "ephemeral fork delete dispatch failed; reconciler sweep will retry"
+                        );
+                    }
                     if let Some(reconciled) = reconciled_runtime.as_mut() {
                         reconciled.entered_running();
                     }

@@ -303,6 +303,12 @@ fn lifecycle_line(line: &mut Line, lifecycle: &AuditLifecycle, actor: &str) {
                     lifecycle.from_snapshot
                 ))]);
             }
+            if !lifecycle.forked_from_environment.is_empty() {
+                line.details.push(vec![Piece::text(format!(
+                    "forked from {}",
+                    lifecycle.forked_from_environment
+                ))]);
+            }
             done("Created")
         }
         Action::ACTION_STARTED => done("Started"),

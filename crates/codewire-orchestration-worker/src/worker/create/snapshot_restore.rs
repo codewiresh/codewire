@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use super::super::activity_authority::ActivityAuthority;
 use super::SandboxWorkerCfg;
 use crate::env_data::{BackendRow, EnvironmentRow};
-use crate::runtime::{Placement, RenderingIntent, RuntimeDriver};
+use crate::runtime::{CaptureKind, Placement, RenderingIntent, RuntimeDriver};
 use crate::sandbox::template::{
     RUNTIME_PROFILE_STANDARD, StandardRuntime, standard_vcpus_for_millicores,
 };
@@ -124,24 +124,104 @@ pub(super) async fn resolve_snapshot_restore_generation(
     generation
 }
 
+#[derive(Debug, sqlx::FromRow)]
+struct TargetForkCaptureRow {
+    id: String,
+    state: String,
+    live_checkpoint_record: Option<serde_json::Value>,
+}
+
+/// If `env` is the target of an ephemeral live fork (`environment_fork_captures`),
+/// attaches its `cw-fork-<id>` restore source and `vm_restore_generation` to
+/// `intent`. Fails closed if the fork capture is still capturing, failed, or
+/// deleting so `EnvironmentWorkflow("create")` never creates a blank Sandbox.
+pub(in crate::worker) async fn apply_fork_capture_to_intent(
+    pool: &PgPool,
+    cfg: &SandboxWorkerCfg,
+    env: &EnvironmentRow,
+    intent: &mut RenderingIntent,
+) -> anyhow::Result<bool> {
+    if !env.never_ran || env.source_snapshot_id.is_some() {
+        return Ok(false);
+    }
+    let row: Option<TargetForkCaptureRow> = sqlx::query_as(
+        "SELECT id, state, live_checkpoint_record
+           FROM environment_fork_captures
+          WHERE target_environment_id = $1 AND org_id = $2
+          ORDER BY created_at DESC
+          LIMIT 1",
+    )
+    .bind(&env.id)
+    .bind(&env.org_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        row.state == "ready",
+        "ephemeral fork capture {} for environment {} is {}, not ready",
+        row.id,
+        env.id,
+        row.state
+    );
+    intent.identity.source_snapshot_id = Some(row.id.clone());
+    intent.identity.source_capture_kind = Some(CaptureKind::EphemeralFork);
+    let generation = plan_snapshot_live_restore(
+        &env.runtime_profile,
+        &env.isolation_tier,
+        cfg.standard_runtime.as_ref(),
+        &intent.image,
+        intent.shape,
+        row.live_checkpoint_record.as_ref(),
+    );
+    if let Some(restore_generation) = generation {
+        tracing::info!(
+            environment_id = %env.id,
+            fork_capture_id = %row.id,
+            restore_generation,
+            "environment.create: enabling Cloud Hypervisor --restore for direct ephemeral live fork"
+        );
+    }
+    intent.identity.vm_restore_generation = generation;
+    Ok(true)
+}
+
 /// Clears `CODEWIRE_VM_RESTORE_GENERATION` from a newly started `standard`
-/// snapshot-fork Sandbox under `authority` fencing once `entered_running` is
-/// true so any later Pod restart or stop/start never re-attempts snapshot
-/// restore and a stale create activity can never clobber a newer operation's
-/// restore generation (#7242). Also logs the host-observed `vm-snapshot-record`
-/// restore/fallback outcome when present.
+/// snapshot-fork or ephemeral-live-fork Sandbox under `authority` fencing once
+/// `entered_running` is true so any later Pod restart or stop/start never
+/// re-attempts snapshot restore and a stale create activity can never clobber
+/// a newer operation's restore generation (#7242, #6819). Also logs the
+/// host-observed `vm-snapshot-record` restore/fallback outcome when present
+/// and marks any ephemeral fork capture `'deleting'` so its `cw-fork-<id>`
+/// VolumeSnapshot is deleted immediately.
 pub(super) async fn finalize_snapshot_restore(
+    pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
     authority: &ActivityAuthority,
     backend: Option<&BackendRow>,
     env: &EnvironmentRow,
     pod_name: &str,
-) {
+) -> Option<String> {
+    let ephemeral_fork_id =
+        match crate::worker::forks::mark_target_fork_deleting(pool, &env.id).await {
+            Ok(id) => id,
+            Err(error) => {
+                tracing::warn!(
+                    environment_id = %env.id,
+                    error = %error,
+                    "environment.create: failed to mark ephemeral fork capture for deletion"
+                );
+                None
+            }
+        };
     let (Some(runtime), Some(backend)) = (runtime, backend) else {
-        return;
+        return ephemeral_fork_id;
     };
-    if env.runtime_profile != RUNTIME_PROFILE_STANDARD || env.source_snapshot_id.is_none() {
-        return;
+    if env.runtime_profile != RUNTIME_PROFILE_STANDARD
+        || (env.source_snapshot_id.is_none() && ephemeral_fork_id.is_none())
+    {
+        return ephemeral_fork_id;
     }
     let placement = Placement::new(&backend.namespace);
     if !pod_name.trim().is_empty()
@@ -187,6 +267,7 @@ pub(super) async fn finalize_snapshot_restore(
             "environment.create: failed to clear CODEWIRE_VM_RESTORE_GENERATION after snapshot fork start"
         );
     }
+    ephemeral_fork_id
 }
 
 #[cfg(test)]

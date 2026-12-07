@@ -216,6 +216,8 @@ message AuditLifecycle {
   // (true) or the Sandbox fell back to a clean cold boot from the checkpoint
   // disk (false).
   optional bool restored_live = 10;
+  // Created via direct ephemeral live fork (#6819): source environment name or ID.
+  string forked_from_environment = 11;
 }
 
 message AuditPolicyChange {

@@ -314,9 +314,11 @@ fn proto_lifecycle(lifecycle: Lifecycle) -> AuditLifecycle {
         Lifecycle::Created {
             preset,
             from_snapshot,
+            forked_from_environment,
         } => {
             proto.preset = preset.unwrap_or_default();
             proto.from_snapshot = from_snapshot.unwrap_or_default();
+            proto.forked_from_environment = forked_from_environment.unwrap_or_default();
             Action::ACTION_CREATED
         }
         Lifecycle::Started => Action::ACTION_STARTED,
@@ -497,6 +499,16 @@ pub(crate) async fn created(pool: &PgPool, preset_id: Option<&str>) -> What {
     What::Lifecycle(Lifecycle::Created {
         preset,
         from_snapshot: None,
+        forked_from_environment: None,
+    })
+}
+
+/// Created via direct ephemeral live fork from `source_environment` (#6819).
+pub(crate) fn forked(source_environment: String) -> What {
+    What::Lifecycle(Lifecycle::Created {
+        preset: None,
+        from_snapshot: None,
+        forked_from_environment: Some(source_environment),
     })
 }
 

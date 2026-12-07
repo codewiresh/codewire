@@ -143,6 +143,8 @@ pub enum Lifecycle {
         preset: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         from_snapshot: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forked_from_environment: Option<String>,
     },
     Started,
     Stopped {

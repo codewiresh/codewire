@@ -27,7 +27,7 @@ use crate::repository_mount::validate_repository_mounts;
 use crate::runtime::Isolation;
 use crate::worker::create::SandboxWorkerCfg;
 
-mod environment_name;
+pub(crate) mod environment_name;
 mod rate_limits;
 pub(crate) use rate_limits::take_create_limits;
 
@@ -637,7 +637,7 @@ async fn admit_runtime_create(
 }
 
 /// Mirrors `generateShortID` (2 random bytes, hex).
-fn generate_short_id() -> String {
+pub(crate) fn generate_short_id() -> String {
     let b = uuid::Uuid::new_v4().into_bytes();
     format!("{:02x}{:02x}", b[0], b[1])
 }
@@ -767,7 +767,7 @@ impl InsertEnvironmentParams<'_> {
 
 /// The environment an earlier create with `request_id` made in `org_id`.
 /// Another member's create with the same ID is refused, not returned.
-pub(super) async fn created_by_request(
+pub(crate) async fn created_by_request(
     pool: &PgPool,
     user: &AuthUser,
     org_id: &str,
@@ -831,7 +831,7 @@ async fn placed_host(
 
 /// Why the insert failed. A concurrent retry of this create may have won
 /// it; the next retry returns its environment.
-fn insert_refused(error: sqlx::Error) -> AppError {
+pub(crate) fn insert_refused(error: sqlx::Error) -> AppError {
     match &error {
         sqlx::Error::Database(database)
             if database.constraint() == Some("environments_org_create_request_id_key") =>
@@ -1186,7 +1186,7 @@ pub(crate) async fn finish_inline_create_and_load_api_environment(
 /// A network on create must be a hosted Mesh network name, and this platform
 /// must hand its daemons a hosted Mesh. A chosen environment name must also
 /// be usable as the node's name. Checked before anything is written.
-fn validate_network_request(
+pub(crate) fn validate_network_request(
     network: Option<&str>,
     name: Option<&str>,
     sandbox_cfg: &crate::worker::create::SandboxWorkerCfg,
@@ -1215,7 +1215,7 @@ fn validate_network_request(
     Ok(())
 }
 
-fn invalid_node_name() -> AppError {
+pub(crate) fn invalid_node_name() -> AppError {
     coded(
         StatusCode::BAD_REQUEST,
         "invalid_node_name",
@@ -1224,14 +1224,14 @@ fn invalid_node_name() -> AppError {
 }
 
 /// What one create asks of its organization's capacity.
-struct CapacityRequest<'a> {
-    credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
-    quota: OrgQuota,
-    env_type: &'a str,
-    backend: crate::runtime::RuntimeBackend,
-    cpu_millicores: i32,
-    memory_mb: i32,
-    disk_gb: i32,
+pub(crate) struct CapacityRequest<'a> {
+    pub(crate) credit_enforcement: codewire_server_core::credit_enforcement::CreditEnforcement,
+    pub(crate) quota: OrgQuota,
+    pub(crate) env_type: &'a str,
+    pub(crate) backend: crate::runtime::RuntimeBackend,
+    pub(crate) cpu_millicores: i32,
+    pub(crate) memory_mb: i32,
+    pub(crate) disk_gb: i32,
 }
 
 /// Reserves a create's capacity: the organization's environment quota, for
@@ -1242,7 +1242,7 @@ struct CapacityRequest<'a> {
 /// organization are counted one after another (#3256). A successful check is a
 /// reservation; a refused check, or any later failure before commit, rolls back
 /// and leaves no environment behind.
-async fn reserve_capacity_with_org_state(
+pub(crate) async fn reserve_capacity_with_org_state(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: &str,
     org_state: Option<&crate::quota::OrgQuotaState>,
@@ -1618,8 +1618,8 @@ pub(crate) async fn create_environment_core(
 
 mod create_defaults;
 mod inline_warm;
-mod source_snapshot;
-mod timeouts;
+pub(crate) mod source_snapshot;
+pub(crate) mod timeouts;
 
 use create_defaults::resolve_create_defaults;
 pub(crate) use source_snapshot::{

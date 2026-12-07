@@ -107,7 +107,7 @@ pub fn pool_candidate(
     if !matches!(env.isolation_tier.as_str(), "standard" | "gvisor") {
         return Err(ColdReason::Tier);
     }
-    if env.source_snapshot_id.is_some() {
+    if env.source_snapshot_id.is_some() || intent.identity.source_snapshot_id.is_some() {
         return Err(ColdReason::SourceSnapshot);
     }
     fn effective_profile<'a>(

@@ -3015,3 +3015,521 @@ async fn verify_restore_outcome_fails_closed_on_log_error_missing_record_or_gene
     assert!(!fb.restored_live);
     assert_eq!(fb.fallback_reason, Some("vmm_digest_mismatch"));
 }
+
+/// Direct ephemeral live fork (#6819 Slice 3): captures `cw-fork-<id>` with
+/// `ca_cert_sha256: None` (never handing off source CA), refuses blank-disk
+/// create while still capturing, attaches `CaptureKind::EphemeralFork` +
+/// `vm_restore_generation` once `ready`, leaves `hosted_snapshots` untouched,
+/// deletes immediately after bind/start, transitions `pending` target to
+/// `error` on capture failure, and cleans up via sweeper / destroy / org delete.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_ephemeral_fork_capture_keep_intent_finalize_and_gc() {
+    use crate::runtime::{CaptureKind, Placement};
+    use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+    use crate::sandbox::template::StandardRuntime;
+    use crate::snapshot_records::LiveCheckpointMetadata;
+    use crate::worker::create::snapshot_restore::apply_fork_capture_to_intent;
+    use crate::worker::create::{SandboxWorkerCfg, environment_rendering_intent};
+    use crate::worker::env_data::load_environment;
+    use crate::worker::forks::{
+        FAILURE_LIVE_FORK_UNAVAILABLE, RawForkOpts, abandon_capture_with, capture_raw_with,
+        delete_environment_fork_captures_with, delete_fork_capture_with,
+        delete_organization_fork_captures_with, keep_cleared, mark_target_fork_deleting,
+        unsettled_fork_captures,
+    };
+
+    let pool = connect_test_db().await;
+    let seeded = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded.env_id, Some(true)).await;
+
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let ws_img = format!("registry.example/ws@sha256:{}", "3".repeat(64));
+    let disk_img = format!("registry.example/disk@sha256:{}", "4".repeat(64));
+    let root_hash = "d".repeat(64);
+    let salt = "e".repeat(32);
+    let std_rt = StandardRuntime::from_config(
+        &format!("registry.example/pod-runtime@{digest}"),
+        &[WorkspaceDiskConfig {
+            workspace_image: ws_img.clone(),
+            disk_image: disk_img,
+            verity_root_hash: root_hash.clone(),
+            verity_salt: salt.clone(),
+        }],
+    )
+    .unwrap();
+    let project_spec = serde_json::json!({
+        "schema_version": 1,
+        "working_directory": "/workspace",
+        "image": ws_img,
+    });
+    sqlx::query(
+        "UPDATE environments
+            SET preset_id = NULL, project_spec = $2,
+                cpu_millicores = 2000, memory_mb = 4096, disk_gb = 20
+          WHERE id = $1",
+    )
+    .bind(&seeded.env_id)
+    .bind(&project_spec)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Target Sandbox waiting in `pending` for `cw-fork-<id>`.
+    let target_env_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO environments
+           (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+            runtime_profile, cpu_millicores, memory_mb, disk_gb, project_spec,
+            environment_operation_generation)
+         VALUES ($1, $2, $3, 'fork-target', 'sandbox', 'pending', 'started', 'standard',
+                 'standard', 2000, 4096, 20, $4, 1)",
+    )
+    .bind(&target_env_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.user_id)
+    .bind(&project_spec)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fork_id = format!("fork-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, $5, 'capturing')",
+    )
+    .bind(&fork_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 1. Capture raw live VM checkpoint under CaptureKind::EphemeralFork.
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        raw_size: Some("20Gi".to_owned()).into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let captured = crate::snapshot_records::CapturedRecord {
+        restore_generation: 9,
+        vmm_sha256: "f".repeat(64),
+        runtime_image_digest: digest.clone(),
+        image_disk_id: root_hash.clone(),
+        build_id: salt.clone(),
+        config_sha256: "1".repeat(64),
+        state_sha256: "2".repeat(64),
+        memory_bytes: 2_147_483_648,
+        at_unix_ms: 1_764_249_000_000,
+    };
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![
+            RuntimeLogRecords::default(),
+            RuntimeLogRecords {
+                pause: vec![Record::Pause(PauseRecord {
+                    event: PauseEvent::Paused,
+                    generation: 9,
+                    sequence: 1,
+                    at_unix_ms: 2_000,
+                })],
+                snapshot: vec![SnapshotLogged {
+                    at_unix_ms: 2_000,
+                    record: SnapshotRecord::Captured(captured),
+                }],
+            },
+        ],
+    );
+    let placement = Placement::new("sandboxes");
+    let refusal = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer.clone(),
+        RawForkOpts {
+            placement: &placement,
+            class: "linstor",
+            fork_id: &fork_id,
+            capture_timeout: Duration::from_secs(10),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .expect("capture_raw_with must succeed");
+    assert_eq!(refusal, None);
+
+    let stored_meta: serde_json::Value = sqlx::query_scalar(
+        "SELECT live_checkpoint_record FROM environment_fork_captures WHERE id = $1",
+    )
+    .bind(&fork_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let parsed_meta =
+        LiveCheckpointMetadata::from_metadata_json(&stored_meta).expect("valid live metadata");
+    assert_eq!(parsed_meta.restore_generation, 9);
+    assert_eq!(
+        parsed_meta.ca_cert_sha256, None,
+        "forks must NEVER record ca_cert_sha256 for CA handoff"
+    );
+
+    // 2. While still capturing, apply_fork_capture_to_intent MUST fail closed
+    //    so create never produces a blank Sandbox.
+    let sandbox_cfg = SandboxWorkerCfg {
+        sandbox_namespace: "sandboxes".to_owned(),
+        standard_runtime: Some(std_rt.clone()),
+        ..Default::default()
+    };
+    let target_env = load_environment(&pool, &target_env_id).await.unwrap();
+    let mut intent = environment_rendering_intent(
+        &ws_img,
+        "ws-base",
+        &target_env,
+        target_env.operation_generation,
+    )
+    .unwrap();
+    assert!(
+        apply_fork_capture_to_intent(&pool, &sandbox_cfg, &target_env, &mut intent)
+            .await
+            .is_err(),
+        "capturing fork must block create before cw-fork-<id> is ready"
+    );
+
+    // 3. Keep cleared volume -> marks ready, returns target_env_id, leaves hosted_snapshots empty.
+    let returned_target = keep_cleared(&pool, &runtime, &placement, "linstor", &fork_id)
+        .await
+        .expect("keep_cleared must succeed");
+    assert_eq!(returned_target.as_deref(), Some(target_env_id.as_str()));
+    let snap_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM hosted_snapshots WHERE org_id = $1 AND id <> $2")
+            .bind(&seeded.org_id)
+            .bind(&seeded.snapshot_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        snap_count, 0,
+        "ephemeral fork must never write hosted_snapshots"
+    );
+
+    // 4. Ready fork attaches CaptureKind::EphemeralFork + vm_restore_generation = 9.
+    let attached = apply_fork_capture_to_intent(&pool, &sandbox_cfg, &target_env, &mut intent)
+        .await
+        .expect("ready fork must attach");
+    assert!(attached);
+    assert_eq!(
+        intent.identity.source_snapshot_id.as_deref(),
+        Some(fork_id.as_str())
+    );
+    assert_eq!(
+        intent.identity.source_capture_kind,
+        Some(CaptureKind::EphemeralFork)
+    );
+    assert_eq!(intent.identity.vm_restore_generation, Some(9));
+
+    // 5. Finalize marks deleting and delete_fork_capture_with cleans CSI + DB row.
+    let marked = mark_target_fork_deleting(&pool, &target_env_id)
+        .await
+        .unwrap();
+    assert_eq!(marked.as_deref(), Some(fork_id.as_str()));
+    delete_fork_capture_with(&pool, &runtime, &placement, &fork_id)
+        .await
+        .unwrap();
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM environment_fork_captures WHERE id = $1")
+            .bind(&fork_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+
+    // 6. Abandon on capture failure sets target Sandbox to `error` (never hangs `pending`),
+    //    and sweeper + env/org cleanup delete leftover rows.
+    let fail_fork_id = format!("fork-fail-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, $5, 'capturing')",
+    )
+    .bind(&fail_fork_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    abandon_capture_with(
+        &pool,
+        &runtime,
+        &placement,
+        &fail_fork_id,
+        FAILURE_LIVE_FORK_UNAVAILABLE,
+    )
+    .await
+    .unwrap();
+    let (target_state, target_code): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error_code FROM environments WHERE id = $1")
+            .bind(&target_env_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (target_state.as_str(), target_code.as_deref()),
+        ("error", Some(FAILURE_LIVE_FORK_UNAVAILABLE))
+    );
+    let unsettled = unsettled_fork_captures(&pool).await.unwrap();
+    assert!(
+        unsettled
+            .iter()
+            .any(|(id, state)| id == &fail_fork_id && state == "deleting"),
+        "failed fork capture must transition to deleting on sweep: {unsettled:?}"
+    );
+    let env_deleted = delete_environment_fork_captures_with(
+        &pool,
+        &runtime,
+        &placement,
+        &target_env_id,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env_deleted, 1);
+
+    // Org deletion cleanup removes any remaining org fork captures.
+    let org_fork_id = format!("fork-org-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, NULL, $4, 'ready')",
+    )
+    .bind(&org_fork_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let org_deleted = delete_organization_fork_captures_with(
+        &pool,
+        &runtime,
+        &placement,
+        &seeded.org_id,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org_deleted, 1);
+
+    sqlx::query("DELETE FROM environments WHERE id = $1")
+        .bind(&target_env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    cleanup_source(&pool, &seeded).await;
+}
+
+/// Regression test (#6819): failing a fork capture (`mark_failed`) or sweeping
+/// a failed / >15-minute stranded `ready` capture (`unsettled_fork_captures`)
+/// must atomically mark any still-`pending` target Sandbox `state = 'error',
+/// recoverable = false` BEFORE `cw-fork-<id>` and its DB row can be deleted,
+/// so `recover_pending_creates` can never boot a blank Sandbox.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_ephemeral_fork_abandon_and_stranded_sweep_error_pending_target_before_delete() {
+    use crate::runtime::Placement;
+    use crate::worker::forks::{
+        FAILURE_LIVE_FORK_UNAVAILABLE, delete_fork_capture_with, mark_failed,
+        unsettled_fork_captures,
+    };
+
+    let pool = connect_test_db().await;
+    let seeded = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    let runtime = FakeRuntimeDriver::default();
+    let placement = Placement::new("sandboxes");
+
+    let mut created_targets = Vec::new();
+    let insert_pending_target = |name: &'static str| {
+        let env_id = uuid::Uuid::new_v4().to_string();
+        let org_id = seeded.org_id.clone();
+        let user_id = seeded.user_id.clone();
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO environments
+                   (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+                    runtime_profile, cpu_millicores, memory_mb, disk_gb, project_spec)
+                 VALUES ($1, $2, $3, $4, 'sandbox', 'pending', 'started', 'standard',
+                         'standard', 2000, 4096, 20, '{}'::jsonb)",
+            )
+            .bind(&env_id)
+            .bind(&org_id)
+            .bind(&user_id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            env_id
+        }
+    };
+
+    // 1. `mark_failed` (before `delete_capture_for` runs) atomically moves the
+    //    `pending` target to `error` with `recoverable = false`.
+    let target_mark_failed = insert_pending_target("fork-mark-failed").await;
+    created_targets.push(target_mark_failed.clone());
+    let fork_mark_failed = format!("fork-mf-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, $5, 'capturing')",
+    )
+    .bind(&fork_mark_failed)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_mark_failed)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let marked_target = mark_failed(&pool, &fork_mark_failed, FAILURE_LIVE_FORK_UNAVAILABLE)
+        .await
+        .unwrap();
+    assert_eq!(
+        marked_target.flatten().as_deref(),
+        Some(target_mark_failed.as_str())
+    );
+    let (state, code, recoverable): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT state, error_code, recoverable FROM environments WHERE id = $1")
+            .bind(&target_mark_failed)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (state.as_str(), code.as_deref(), recoverable),
+        ("error", Some(FAILURE_LIVE_FORK_UNAVAILABLE), false),
+        "mark_failed must error pending target atomically before runtime.delete_capture_for"
+    );
+
+    // 2. A `failed` capture whose target is somehow still `pending` is errored
+    //    atomically when `unsettled_fork_captures` transitions it to `deleting`.
+    let target_failed_sweep = insert_pending_target("fork-failed-sweep").await;
+    created_targets.push(target_failed_sweep.clone());
+    let fork_failed_sweep = format!("fork-fs-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state,
+            failure_code)
+         VALUES ($1, $2, $3, $4, $5, 'failed', 'clearing_failed')",
+    )
+    .bind(&fork_failed_sweep)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_failed_sweep)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. A >15-minute stranded `ready` capture with a still-`pending` target
+    //    is errored atomically when `unsettled_fork_captures` transitions it to
+    //    `deleting`, while a fresh `ready` capture (< 15m) stays untouched.
+    let target_stranded_ready = insert_pending_target("fork-stranded-ready").await;
+    created_targets.push(target_stranded_ready.clone());
+    let fork_stranded_ready = format!("fork-sr-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state,
+            updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'ready', now() - interval '30 minutes')",
+    )
+    .bind(&fork_stranded_ready)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_stranded_ready)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let target_fresh_ready = insert_pending_target("fork-fresh-ready").await;
+    created_targets.push(target_fresh_ready.clone());
+    let fork_fresh_ready = format!("fork-fr-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, $5, 'ready')",
+    )
+    .bind(&fork_fresh_ready)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_fresh_ready)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let unsettled = unsettled_fork_captures(&pool).await.unwrap();
+    for expected in [&fork_mark_failed, &fork_failed_sweep, &fork_stranded_ready] {
+        assert!(
+            unsettled
+                .iter()
+                .any(|(id, st)| id == expected && st == "deleting"),
+            "expected {expected} in deleting sweep: {unsettled:?}"
+        );
+    }
+    assert!(
+        !unsettled.iter().any(|(id, _)| id == &fork_fresh_ready),
+        "fresh ready fork must not be swept: {unsettled:?}"
+    );
+
+    // Deleting the swept capture rows leaves both failed/stranded targets in
+    // `error` (`recoverable = false`), never `pending`.
+    for fork_id in [&fork_mark_failed, &fork_failed_sweep, &fork_stranded_ready] {
+        delete_fork_capture_with(&pool, &runtime, &placement, fork_id)
+            .await
+            .unwrap();
+    }
+    let (fs_state, fs_code, fs_rec): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT state, error_code, recoverable FROM environments WHERE id = $1")
+            .bind(&target_failed_sweep)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (fs_state.as_str(), fs_code.as_deref(), fs_rec),
+        ("error", Some("clearing_failed"), false)
+    );
+    let (sr_state, sr_code, sr_rec): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT state, error_code, recoverable FROM environments WHERE id = $1")
+            .bind(&target_stranded_ready)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (sr_state.as_str(), sr_code.as_deref(), sr_rec),
+        ("error", Some(FAILURE_LIVE_FORK_UNAVAILABLE), false)
+    );
+    let fresh_state: String = sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+        .bind(&target_fresh_ready)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(fresh_state, "pending");
+
+    sqlx::query("DELETE FROM environment_fork_captures WHERE org_id = $1")
+        .bind(&seeded.org_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for env_id in created_targets {
+        sqlx::query("DELETE FROM environments WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    cleanup_source(&pool, &seeded).await;
+}

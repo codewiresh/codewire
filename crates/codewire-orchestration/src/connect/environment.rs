@@ -186,6 +186,59 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         })
     }
 
+    async fn fork_environment(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::ForkEnvironmentRequest>,
+    ) -> ServiceResult<proto::ForkEnvironmentResponse> {
+        let user = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let credential = auth_context(&ctx)?;
+        refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
+            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let org_id = resolve_request_organization(
+            &self.state.pool,
+            &user,
+            &request.org_id,
+            request.organization.as_deref(),
+        )
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        let mut body = fork_body(request).map_err(|error| environment_rpc_error(&error, &ctx))?;
+        body.confirmed_with = confirmed_with(credential);
+        let outcome = Box::pin(crate::api::forks::fork_environment_core(
+            &self.state,
+            &user,
+            &org_id,
+            body,
+        ))
+        .await
+        .map_err(|error| environment_rpc_error(&error, &ctx))?;
+        if let Some(source_name) = outcome.source_name {
+            super::audit::record_action(
+                &self.state.pool,
+                auth_context(&ctx).ok(),
+                &user,
+                &org_id,
+                &outcome.environment.id,
+                super::audit::forked(source_name),
+            )
+            .await;
+        }
+        connectrpc::Response::ok(proto::ForkEnvironmentResponse {
+            environment: Some(
+                proto_environment(
+                    outcome.environment,
+                    self.state.network_policy_flags,
+                    self.state.idle_stop,
+                )
+                .map_err(|error| environment_rpc_error(&error, &ctx))?,
+            )
+            .into(),
+            ..Default::default()
+        })
+    }
+
     async fn get_environment(
         &self,
         ctx: RequestContext,
@@ -1107,10 +1160,19 @@ async fn create_organization(
     user: &codewire_server_core::auth::AuthUser,
     request: &proto::CreateEnvironmentRequest,
 ) -> AppResult<String> {
-    let Some(selector) = request.organization.as_deref() else {
-        return Ok(request.org_id.clone());
+    resolve_request_organization(pool, user, &request.org_id, request.organization.as_deref()).await
+}
+
+async fn resolve_request_organization(
+    pool: &sqlx::PgPool,
+    user: &codewire_server_core::auth::AuthUser,
+    org_id: &str,
+    organization: Option<&str>,
+) -> AppResult<String> {
+    let Some(selector) = organization else {
+        return Ok(org_id.to_owned());
     };
-    if !request.org_id.is_empty() {
+    if !org_id.is_empty() {
         return Err(crate::api::environments::coded(
             axum::http::StatusCode::BAD_REQUEST,
             "organization_ambiguous",
@@ -1118,6 +1180,48 @@ async fn create_organization(
         ));
     }
     crate::api::organizations::resolve_create_organization(pool, user, selector).await
+}
+
+fn fork_body(
+    request: proto::ForkEnvironmentRequest,
+) -> AppResult<crate::api::forks::ForkEnvironmentBody> {
+    let project_spec = request
+        .project_spec
+        .into_option()
+        .map(|value| {
+            codewire_project_proto::from_proto(value).map_err(|error| {
+                crate::api::environments::coded_owned(
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "invalid_project_spec",
+                    error.to_string(),
+                )
+            })
+        })
+        .transpose()?;
+    let labels = request.labels.into_iter().collect();
+    crate::api::environment_labels::validate_labels(&labels)
+        .map_err(crate::api::environment_labels::label_refusal)?;
+    Ok(crate::api::forks::ForkEnvironmentBody {
+        source_environment_id: request.source_environment_id,
+        name: request.name,
+        ttl_seconds: request.ttl_seconds,
+        project_spec,
+        expected_profile_revision: request.expected_profile_revision,
+        confirm_personal_credentials: request.confirm_personal_credentials,
+        confirm_personal_secrets: request.confirm_personal_secrets,
+        confirmed_with: Default::default(),
+        omit_application_previews: request.omit_application_previews,
+        network: (!request.network.is_empty()).then_some(request.network),
+        network_policy: (!request.network_policy.is_empty()).then_some(request.network_policy),
+        request_id: (!request.request_id.is_empty()).then_some(request.request_id),
+        idle_stop_seconds: request.idle_stop_seconds,
+        idle_suspend_seconds: request.idle_suspend_seconds,
+        idle_hibernate_seconds: request.idle_hibernate_seconds,
+        labels,
+        visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
+            request.visibility,
+        )?,
+    })
 }
 
 fn source_update_body(
