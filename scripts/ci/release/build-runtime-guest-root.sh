@@ -102,10 +102,64 @@ runc_sha256="$(pin initramfs_inputs "$target" runc sha256)"
 [ "$(sha256sum "$runc" | cut -c1-64)" = "$runc_sha256" ] || die "runc is not the pinned $target build"
 uid="$(id -u)" gid="$(id -g)"
 
+# Seed only compact Cargo cache directories so per-container scratch never
+# duplicates unpacked registry/src or git/checkouts trees (#7308).
+seed_cargo_home_cache() {
+  local src="$1" dst="$2" subdir parent_dir
+  mkdir -p "$dst"
+  for subdir in registry/cache registry/index git/db; do
+    parent_dir="$(dirname "$subdir")"
+    [ ! -L "$src/$parent_dir" ] || continue
+    if [ -d "$src/$subdir" ] && [ ! -L "$src/$subdir" ]; then
+      mkdir -p "$dst/$parent_dir"
+      cp -a "$src/$subdir" "$dst/$subdir"
+    fi
+  done
+}
+
+# Remove orphaned scratch directories left by killed runs, skipping any owned
+# by a still-running process on this host (#7308).
+sweep_orphaned_scratch_dirs() {
+  local dir="$1" host entry owner_host owner_pid swept=0
+  host="$(hostname 2>/dev/null || uname -n)"
+  for entry in "$dir"/.guest-root.* "$dir"/.cw-runtime.*; do
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    if [ -f "$entry/.pid" ] && [ ! -L "$entry/.pid" ]; then
+      IFS=: read -r owner_host owner_pid <"$entry/.pid" || true
+      if [ "$owner_host" = "$host" ] && [[ "$owner_pid" =~ ^[0-9]+$ ]] && kill -0 "$owner_pid" 2>/dev/null; then
+        continue
+      fi
+    fi
+    chmod -R u+w "$entry" 2>/dev/null || true
+    rm -rf "$entry"
+    swept=$((swept + 1))
+  done
+  [ "$swept" -eq 0 ] || echo "build-runtime-guest-root: swept $swept orphaned scratch dir(s) in $dir"
+}
+
+log_disk_usage() {
+  local phase="$1"
+  echo "build-runtime-guest-root ($phase): df -h $parent"
+  df -h "$parent" 2>/dev/null || true
+  echo "build-runtime-guest-root ($phase): df -i $parent"
+  df -i "$parent" 2>/dev/null || true
+}
+
 # The build's scratch (Cargo home, staging) and output share one writable
 # directory beside the output, on the job's workspace in CI.
+sweep_orphaned_scratch_dirs "$parent"
+log_disk_usage start
 scratch="$(mktemp -d "$parent/.guest-root.XXXXXX")"
-trap 'chmod -R u+w "$scratch" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+printf '%s:%s\n' "$(hostname 2>/dev/null || uname -n)" "$$" >"$scratch/.pid"
+cleanup() {
+  log_disk_usage end
+  chmod -R u+w "$scratch" 2>/dev/null || true
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+if [ -n "$cargo_cache" ]; then
+  seed_cargo_home_cache "$cargo_cache" "$scratch/cargo-home"
+fi
 # The x86_64 recipe runs runc to check its version, and the input is mounted
 # read-only: the build gets an executable copy of the same checked bytes.
 install -m 0500 "$runc" "$scratch/runc"
@@ -126,28 +180,17 @@ unzip -q "$PROTOC_ZIP" -d /opt/protoc
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-mkdir "$SCRATCH/cargo-home" "$SCRATCH/home"
+mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home"
 chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home"
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" PATH="/opt/protoc/bin:$sysroot/bin:/usr/bin:/bin" \
-  bash -c "
-set -euo pipefail
-if [ -n \"\${CARGO_CACHE:-}\" ]; then
-  for subdir in registry git; do
-    if [ -d \"\$CARGO_CACHE/\$subdir\" ]; then
-      cp -a \"\$CARGO_CACHE/\$subdir\" \"\$SCRATCH/cargo-home/\$subdir\"
-    fi
-  done
-fi
-exec \"\$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh\" --verify-root --target \"\$TARGET\" \
-  --busybox \"\$BUSYBOX\" --busybox-sha256 \"\$BUSYBOX_SHA256\" \
-  --runc \"\$RUNC\" --runc-sha256 \"\$RUNC_SHA256\" --output \"\$OUTPUT\"
-"
+  "$REPO/scripts/ci/verify/build-local-vmm-initramfs.sh" --verify-root --target "$TARGET" \
+  --busybox "$BUSYBOX" --busybox-sha256 "$BUSYBOX_SHA256" \
+  --runc "$RUNC" --runc-sha256 "$RUNC_SHA256" --output "$OUTPUT"
 '
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
 ro_mounts=("$repo" "$busybox" "${rust_std[@]}" "$protoc_zip")
-[ -z "$cargo_cache" ] || ro_mounts+=("$cargo_cache")
 runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
   die "the build's paths cannot be mounted"
 # shellcheck source=scripts/dev/cpu-slice.sh
@@ -159,11 +202,13 @@ started="$(date +%s)"
 # CARGO_BUILD_JOBS bounds its parallelism.
 docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
   -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$repo" -e SCRATCH="$scratch" -e TARGET="$target" \
-  -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" -e CARGO_CACHE="$cargo_cache" \
+  -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" \
   -e BUSYBOX="$busybox" -e BUSYBOX_SHA256="$busybox_sha256" -e RUNC="$scratch/runc" -e RUNC_SHA256="$runc_sha256" \
   -e OUTPUT="$output" \
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY -e CARGO_BUILD_JOBS \
   "$image" bash -c "$inner" ||
   die "guest root build failed"
+chmod -R u+w "${scratch:?}/cargo-home" "${scratch:?}/home" 2>/dev/null || true
+rm -rf "${scratch:?}/cargo-home" "${scratch:?}/home"
 [ -f "$output" ] || die "the build left no guest root"
 echo "build-runtime-guest-root: built in $(( $(date +%s) - started ))s sha256=$(sha256sum "$output" | cut -c1-64)"

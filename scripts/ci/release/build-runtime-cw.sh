@@ -133,10 +133,64 @@ image="$(pin guest_root_builder image)"
 zigbuild="$(pin cw_runtime_builder cargo_zigbuild)"
 uid="$(id -u)" gid="$(id -g)"
 
+# Seed only compact Cargo cache directories so per-container scratch never
+# duplicates unpacked registry/src or git/checkouts trees (#7308).
+seed_cargo_home_cache() {
+  local src="$1" dst="$2" subdir parent_dir
+  mkdir -p "$dst"
+  for subdir in registry/cache registry/index git/db; do
+    parent_dir="$(dirname "$subdir")"
+    [ ! -L "$src/$parent_dir" ] || continue
+    if [ -d "$src/$subdir" ] && [ ! -L "$src/$subdir" ]; then
+      mkdir -p "$dst/$parent_dir"
+      cp -a "$src/$subdir" "$dst/$subdir"
+    fi
+  done
+}
+
+# Remove orphaned scratch directories left by killed runs, skipping any owned
+# by a still-running process on this host (#7308).
+sweep_orphaned_scratch_dirs() {
+  local dir="$1" host entry owner_host owner_pid swept=0
+  host="$(hostname 2>/dev/null || uname -n)"
+  for entry in "$dir"/.guest-root.* "$dir"/.cw-runtime.*; do
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    if [ -f "$entry/.pid" ] && [ ! -L "$entry/.pid" ]; then
+      IFS=: read -r owner_host owner_pid <"$entry/.pid" || true
+      if [ "$owner_host" = "$host" ] && [[ "$owner_pid" =~ ^[0-9]+$ ]] && kill -0 "$owner_pid" 2>/dev/null; then
+        continue
+      fi
+    fi
+    chmod -R u+w "$entry" 2>/dev/null || true
+    rm -rf "$entry"
+    swept=$((swept + 1))
+  done
+  [ "$swept" -eq 0 ] || echo "build-runtime-cw: swept $swept orphaned scratch dir(s) in $dir"
+}
+
+log_disk_usage() {
+  local phase="$1"
+  echo "build-runtime-cw ($phase): df -h $parent"
+  df -h "$parent" 2>/dev/null || true
+  echo "build-runtime-cw ($phase): df -i $parent"
+  df -i "$parent" 2>/dev/null || true
+}
+
 # The build's scratch (Cargo home, tools, target directory, image) sits beside
 # the output, on the job's workspace in CI.
+sweep_orphaned_scratch_dirs "$parent"
+log_disk_usage start
 scratch="$(mktemp -d "$parent/.cw-runtime.XXXXXX")"
-trap 'chmod -R u+w "$scratch" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+printf '%s:%s\n' "$(hostname 2>/dev/null || uname -n)" "$$" >"$scratch/.pid"
+cleanup() {
+  log_disk_usage end
+  chmod -R u+w "$scratch" 2>/dev/null || true
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
+if [ -n "$cargo_cache" ]; then
+  seed_cargo_home_cache "$cargo_cache" "$scratch/cargo-home"
+fi
 
 # Everything inside runs from this one script; the host passes values only.
 # shellcheck disable=SC2016 # expanded inside the container
@@ -154,7 +208,7 @@ tar -xJf "$ZIG" -C /opt/zig --strip-components=1
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 # A CI job runs as root, which the image already has.
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-mkdir "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
+mkdir -p "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
 chown "$BUILD_UID:$BUILD_GID" "$SCRATCH/cargo-home" "$SCRATCH/home" "$SCRATCH/tools"
 tools_path="$SCRATCH/tools/bin"
 if [ -n "${ZIGBUILD_TOOLS:-}" ]; then
@@ -174,13 +228,7 @@ if [ -n \"\${ZIGBUILD_TOOLS:-}\" ]; then
 else
   cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$SCRATCH/tools\"
 fi
-if [ -n \"\${CARGO_CACHE:-}\" ]; then
-  for subdir in registry git; do
-    if [ -d \"\$CARGO_CACHE/\$subdir\" ]; then
-      cp -a \"\$CARGO_CACHE/\$subdir\" \"\$SCRATCH/cargo-home/\$subdir\"
-    fi
-  done
-else
+if [ -z \"\${CARGO_CACHE_SEEDED:-}\" ]; then
   cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
 fi
 exec python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$TARGET\" --version \"\$VERSION\" \
@@ -191,7 +239,6 @@ exec python3 \"\$REPO/scripts/dev/build-native-managed-agent.py\" --target \"\$T
 # shellcheck source=scripts/ci/release/runtime-container.sh
 . "$repo/scripts/ci/release/runtime-container.sh"
 ro_mounts=("$repo" "$git_common" "${rust_std[@]}" "$protoc_zip" "$zig")
-[ -z "$cargo_cache" ] || ro_mounts+=("$cargo_cache")
 [ -z "$zigbuild_tools" ] || ro_mounts+=("$zigbuild_tools")
 runtime_container_mounts "$job_container" "${ro_mounts[@]}" -- "$parent" ||
   die "the build's paths cannot be mounted"
@@ -204,7 +251,7 @@ started="$(date +%s)"
 docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"} "${RUNTIME_MOUNTS[@]}" \
   -e BUILD_UID="$uid" -e BUILD_GID="$gid" -e REPO="$repo" -e SCRATCH="$scratch" \
   -e MEMBERS="$members" -e PROTOC_ZIP="$protoc_zip" -e ZIG="$zig" -e ZIGBUILD="$zigbuild" \
-  -e CARGO_CACHE="$cargo_cache" -e ZIGBUILD_TOOLS="$zigbuild_tools" \
+  -e CARGO_CACHE_SEEDED="${cargo_cache:+1}" -e ZIGBUILD_TOOLS="$zigbuild_tools" \
   -e TARGET="$target" -e VERSION="$version" -e JOBS="$jobs" \
   -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
   "$image" bash -c "$inner" || {
@@ -212,6 +259,11 @@ docker run --rm --init ${CPU_SLICE_DOCKER_ARGS[@]+"${CPU_SLICE_DOCKER_ARGS[@]}"}
   tail -n 60 "$scratch/build/build.log" >&2 2>/dev/null || true
   die "the $target cw build failed"
 }
+
+# Reclaim this arch's Rust target/ and unpacked Cargo scratch immediately after
+# the admitted cw binary is extracted into $scratch/build (#7308).
+chmod -R u+w "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home" 2>/dev/null || true
+rm -rf "${scratch:?}/target" "${scratch:?}/cargo-home" "${scratch:?}/tools" "${scratch:?}/home"
 
 # The image and its pack, from exactly the admitted bytes; then the release
 # checks of the result.

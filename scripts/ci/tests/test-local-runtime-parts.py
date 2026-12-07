@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -732,6 +733,411 @@ class CwRuntimeBuilderTest(unittest.TestCase):
         self.assertEqual(ignored.returncode, 0)
         workflow = (ROOT / ".gitea/workflows/cw-release-dry-run.yaml").read_text()
         self.assertIn('work="$GITHUB_WORKSPACE/.local-runtime"', workflow)
+
+
+class ScratchDiskBoundTest(unittest.TestCase):
+    """Compact Cargo cache seeding, target/ reclamation, orphan sweep, and disk diagnostics (#7308)."""
+
+    def _populate_cargo_cache(self, cache_dir, *, include_git=True, symlink_index=False):
+        files = {
+            "registry/cache/index.crates.io-abc/serde-1.0.0.crate": b"compact-crate-bytes\n",
+            "registry/index/index.crates.io-abc/.cache/se/rd/serde": b"compact-index-bytes\n",
+            "registry/src/index.crates.io-abc/serde-1.0.0/src/lib.rs": b"unpacked-registry-src\n",
+            "config.toml": b"[net]\noffline = true\n",
+            "credentials.toml": b"[registry]\ntoken = 'never-copy'\n",
+        }
+        if include_git:
+            files["git/db/regorus-1234/HEAD"] = b"ref: refs/heads/main\n"
+            files["git/checkouts/regorus-1234/8986431/Cargo.toml"] = b"unpacked-git-checkout\n"
+        for rel, data in files.items():
+            if symlink_index and rel.startswith("registry/index/"):
+                continue
+            path = cache_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        if symlink_index:
+            outside = cache_dir.parent / "outside-index"
+            outside.mkdir(parents=True, exist_ok=True)
+            (outside / "escape").write_bytes(b"escape\n")
+            (cache_dir / "registry/index").symlink_to(outside, target_is_directory=True)
+
+    def _make_synthetic_repo(self, base):
+        repo = base / "repo"
+        for rel in (
+            "scripts/ci/release/build-runtime-guest-root.sh",
+            "scripts/ci/release/build-runtime-cw.sh",
+            "scripts/ci/release/runtime-container.sh",
+            "scripts/dev/cpu-slice.sh",
+        ):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+
+        inputs = base / "inputs"
+        inputs.mkdir()
+        blobs = {
+            "rust_std_aarch64": b"synthetic-rust-std-aarch64\n",
+            "rust_std_x86_64": b"synthetic-rust-std-x86_64\n",
+            "protoc": b"synthetic-protoc-zip\n",
+            "zig": b"synthetic-zig-tar\n",
+            "busybox": b"synthetic-busybox\n",
+            "runc": b"synthetic-runc\n",
+        }
+        paths = {}
+        digests = {}
+        for name, data in blobs.items():
+            p = inputs / name
+            p.write_bytes(data)
+            paths[name] = p
+            digests[name] = hashlib.sha256(data).hexdigest()
+
+        pins = {
+            "guest_root_builder": {
+                "image": "docker.io/library/rust@sha256:" + "0" * 64,
+                "rust_std": {
+                    "aarch64-unknown-linux-musl": {
+                        "url": "https://example.invalid/rust-std-1.100.0-aarch64-unknown-linux-musl.tar.xz",
+                        "sha256": digests["rust_std_aarch64"],
+                    },
+                    "x86_64-unknown-linux-musl": {
+                        "url": "https://example.invalid/rust-std-1.100.0-x86_64-unknown-linux-musl.tar.xz",
+                        "sha256": digests["rust_std_x86_64"],
+                    },
+                },
+                "protoc": {
+                    "url": "https://example.invalid/protoc.zip",
+                    "sha256": digests["protoc"],
+                },
+            },
+            "cw_runtime_builder": {
+                "zig": {
+                    "version": "0.14.0",
+                    "url": "https://example.invalid/zig.tar.xz",
+                    "sha256": digests["zig"],
+                },
+                "cargo_zigbuild": "0.20.0",
+            },
+            "initramfs_inputs": {
+                "x86_64-unknown-linux-musl": {
+                    "busybox": {"member_sha256": digests["busybox"]},
+                    "runc": {"sha256": digests["runc"]},
+                },
+            },
+        }
+        (repo / "scripts/ci/release/local-runtime-sources.json").write_text(json.dumps(pins))
+        return repo, paths
+
+    def _write_fake_docker(self, bin_dir, report_path, mode):
+        docker = bin_dir / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "env_map = {}\n"
+            "mounts = []\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    if args[i] == '-e' and i + 1 < len(args):\n"
+            "        if '=' in args[i + 1]:\n"
+            "            k, v = args[i + 1].split('=', 1)\n"
+            "            env_map[k] = v\n"
+            "        i += 2\n"
+            "    elif args[i] == '--mount' and i + 1 < len(args):\n"
+            "        mounts.append(args[i + 1])\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        i += 1\n"
+            "scratch = Path(env_map['SCRATCH'])\n"
+            "cargo_home = scratch / 'cargo-home'\n"
+            "seeded = {}\n"
+            "if cargo_home.exists():\n"
+            "    for p in sorted(cargo_home.rglob('*')):\n"
+            "        if p.is_file() or p.is_symlink():\n"
+            "            seeded[p.relative_to(cargo_home).as_posix()] = p.read_text(errors='replace')\n"
+            f"Path({str(report_path)!r}).write_text(json.dumps({{'seeded': seeded, 'mounts': mounts, 'env': env_map}}))\n"
+            f"if {mode!r} == 'guest-root':\n"
+            "    Path(env_map['OUTPUT']).write_bytes(b'synthetic-initramfs\\n')\n"
+            f"elif {mode!r} == 'cw':\n"
+            "    target_bin = scratch / 'target' / env_map['TARGET'] / 'runtime' / 'cw'\n"
+            "    target_bin.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    target_bin.write_bytes(b'synthetic-target-artifact\\n')\n"
+            "    build_dir = scratch / 'build'\n"
+            "    build_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    (build_dir / 'cw').write_bytes(b'admitted-cw\\n')\n"
+            "    (build_dir / 'managed-agent-cw.json').write_text(json.dumps({'path': str(build_dir / 'cw')}))\n"
+        )
+        docker.chmod(0o755)
+
+    def _seed_orphans_and_live(self, out_parent):
+        host = socket.gethostname()
+        orphan_nopid = out_parent / ".guest-root.orphan1"
+        orphan_nopid.mkdir()
+        (orphan_nopid / "stale").write_text("stale\n")
+        orphan_dead = out_parent / ".cw-runtime.orphan2"
+        orphan_dead.mkdir()
+        (orphan_dead / ".pid").write_text(f"{host}:99999999\n")
+        orphan_foreign = out_parent / ".guest-root.foreign"
+        orphan_foreign.mkdir()
+        (orphan_foreign / ".pid").write_text("other-container-host:1\n")
+        live = out_parent / ".guest-root.live"
+        live.mkdir()
+        (live / ".pid").write_text(f"{host}:{os.getpid()}\n")
+        return orphan_nopid, orphan_dead, orphan_foreign, live
+
+    def test_guest_root_seeds_only_compact_cargo_cache_and_bounds_scratch(self):
+        base = fx.scratch("runtime-guest-cache.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, paths = self._make_synthetic_repo(base)
+        cache = base / "cargo-cache"
+        self._populate_cargo_cache(cache)
+        out_parent = base / "out"
+        out_parent.mkdir()
+        orphans_and_live = self._seed_orphans_and_live(out_parent)
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        report = base / "docker-report.json"
+        self._write_fake_docker(bin_dir, report, "guest-root")
+
+        output = out_parent / "initramfs.cpio"
+        result = subprocess.run(
+            [
+                "bash", str(repo / "scripts/ci/release/build-runtime-guest-root.sh"),
+                "--target", "x86_64-unknown-linux-musl",
+                "--busybox", str(paths["busybox"]),
+                "--runc", str(paths["runc"]),
+                "--rust-std", str(paths["rust_std_aarch64"]),
+                "--rust-std", str(paths["rust_std_x86_64"]),
+                "--protoc-zip", str(paths["protoc"]),
+                "--cargo-cache", str(cache),
+                "--output", str(output),
+            ],
+            capture_output=True, text=True, check=False,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CI": "true"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue(output.is_file())
+        data = json.loads(report.read_text())
+        self.assertEqual(
+            data["seeded"],
+            {
+                "registry/cache/index.crates.io-abc/serde-1.0.0.crate": "compact-crate-bytes\n",
+                "registry/index/index.crates.io-abc/.cache/se/rd/serde": "compact-index-bytes\n",
+                "git/db/regorus-1234/HEAD": "ref: refs/heads/main\n",
+            },
+        )
+        self.assertFalse(any(str(cache) in m for m in data["mounts"]), data["mounts"])
+        for orphan in orphans_and_live[:3]:
+            self.assertFalse(orphan.exists(), f"orphan was not swept: {orphan}")
+        self.assertTrue(orphans_and_live[3].exists(), "live sibling scratch dir was swept")
+        self.assertEqual(sorted(p.name for p in out_parent.iterdir()), [".guest-root.live", "initramfs.cpio"])
+        for expected in ("(start): df -h", "(start): df -i", "(end): df -h", "(end): df -i"):
+            self.assertIn(expected, result.stdout)
+
+    def test_cw_runtime_seeds_only_compact_cargo_cache_and_cleans_target_before_packing(self):
+        base = fx.scratch("runtime-cw-cache.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, paths = self._make_synthetic_repo(base)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+        pack_check = base / "pack-check.json"
+        (repo / "scripts/dev/cw-runtime-image.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'build':\n"
+            "    artifact = Path(sys.argv[sys.argv.index('--artifact') + 1])\n"
+            "    out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "    scratch = artifact.parent.parent\n"
+            f"    Path({str(pack_check)!r}).write_text(json.dumps({{\n"
+            "        'target_exists': (scratch / 'target').exists(),\n"
+            "        'cargo_home_exists': (scratch / 'cargo-home').exists(),\n"
+            "        'tools_exists': (scratch / 'tools').exists(),\n"
+            "        'home_exists': (scratch / 'home').exists(),\n"
+            "        'artifact_exists': artifact.is_file(),\n"
+            "    }))\n"
+            "    out.mkdir(parents=True, exist_ok=True)\n"
+            "    (out / 'image.json').write_text(json.dumps({'index_sha256': 'a' * 64}))\n"
+            "    (out / 'cw.oci.tar').write_bytes(b'oci\\n')\n"
+            "elif cmd == 'pack':\n"
+            "    out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
+            "    out.mkdir(parents=True, exist_ok=True)\n"
+            "    (out / 'cw-runtime.lock.json').write_text('{}')\n"
+            "    (out / 'runtime.pack').write_bytes(b'pack\\n')\n"
+        )
+        (repo / "scripts/dev/linux-local-runtime.py").write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+
+        cache = base / "cargo-cache"
+        self._populate_cargo_cache(cache)
+        out_parent = base / "out"
+        out_parent.mkdir()
+        orphans_and_live = self._seed_orphans_and_live(out_parent)
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        report = base / "docker-report.json"
+        self._write_fake_docker(bin_dir, report, "cw")
+
+        output = out_parent / "cw-runtime-x86_64"
+        result = subprocess.run(
+            [
+                "bash", str(repo / "scripts/ci/release/build-runtime-cw.sh"),
+                "--target", "x86_64-unknown-linux-musl",
+                "--version", "v1.2.3",
+                "--rust-std", str(paths["rust_std_aarch64"]),
+                "--rust-std", str(paths["rust_std_x86_64"]),
+                "--protoc-zip", str(paths["protoc"]),
+                "--zig", str(paths["zig"]),
+                "--cargo-cache", str(cache),
+                "--output", str(output),
+            ],
+            capture_output=True, text=True, check=False,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CI": "true"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue((output / "runtime.pack").is_file())
+        data = json.loads(report.read_text())
+        self.assertEqual(data["env"].get("CARGO_CACHE_SEEDED"), "1")
+        self.assertEqual(
+            data["seeded"],
+            {
+                "registry/cache/index.crates.io-abc/serde-1.0.0.crate": "compact-crate-bytes\n",
+                "registry/index/index.crates.io-abc/.cache/se/rd/serde": "compact-index-bytes\n",
+                "git/db/regorus-1234/HEAD": "ref: refs/heads/main\n",
+            },
+        )
+        self.assertFalse(any(str(cache) in m for m in data["mounts"]), data["mounts"])
+        check = json.loads(pack_check.read_text())
+        self.assertEqual(
+            check,
+            {
+                "target_exists": False,
+                "cargo_home_exists": False,
+                "tools_exists": False,
+                "home_exists": False,
+                "artifact_exists": True,
+            },
+        )
+        for orphan in orphans_and_live[:3]:
+            self.assertFalse(orphan.exists(), f"orphan was not swept: {orphan}")
+        self.assertTrue(orphans_and_live[3].exists(), "live sibling scratch dir was swept")
+        self.assertEqual(sorted(p.name for p in out_parent.iterdir()), [".guest-root.live", "cw-runtime-x86_64"])
+        for expected in ("(start): df -h", "(start): df -i", "(end): df -h", "(end): df -i"):
+            self.assertIn(expected, result.stdout)
+
+    def test_compact_cache_seeding_handles_missing_git_and_skips_symlinks(self):
+        base = fx.scratch("runtime-cache-edge.")
+        self.addCleanup(shutil.rmtree, base)
+        repo, paths = self._make_synthetic_repo(base)
+        cache = base / "cargo-cache"
+        self._populate_cargo_cache(cache, include_git=False, symlink_index=True)
+        out_parent = base / "out"
+        out_parent.mkdir()
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        report = base / "docker-report.json"
+        self._write_fake_docker(bin_dir, report, "guest-root")
+
+        output = out_parent / "initramfs.cpio"
+        result = subprocess.run(
+            [
+                "bash", str(repo / "scripts/ci/release/build-runtime-guest-root.sh"),
+                "--target", "x86_64-unknown-linux-musl",
+                "--busybox", str(paths["busybox"]),
+                "--runc", str(paths["runc"]),
+                "--rust-std", str(paths["rust_std_aarch64"]),
+                "--rust-std", str(paths["rust_std_x86_64"]),
+                "--protoc-zip", str(paths["protoc"]),
+                "--cargo-cache", str(cache),
+                "--output", str(output),
+            ],
+            capture_output=True, text=True, check=False,
+            env={"PATH": f"{bin_dir}:/usr/bin:/bin", "CI": "true"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        data = json.loads(report.read_text())
+        self.assertEqual(
+            data["seeded"],
+            {"registry/cache/index.crates.io-abc/serde-1.0.0.crate": "compact-crate-bytes\n"},
+        )
+
+    def test_orchestrator_sweeps_orphans_logs_disk_diagnostics_and_bounds_scratch(self):
+        base = fx.scratch("runtime-orchestrator-scratch.")
+        self.addCleanup(shutil.rmtree, base)
+        repo = base / "repo"
+        for rel in (
+            "scripts/ci/release/build-local-runtime.sh",
+            "scripts/dev/cpu-slice.sh",
+        ):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        # Stub local_runtime_parts.py so the orchestrator stops deterministically
+        # at the first cache lookup with zero network I/O.
+        (repo / "scripts/ci/release/local_runtime_parts.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'recipe':\n"
+            "    print('a' * 64)\n"
+            "    sys.exit(0)\n"
+            "if cmd == 'fetch':\n"
+            "    sys.exit(3)\n"
+            "sys.exit(1)\n"
+        )
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+        out_parent = base / "out-parent"
+        out_parent.mkdir()
+        host = socket.gethostname()
+        orphans = [
+            out_parent / ".codewire-local-runtime.orphan1",
+            out_parent / ".guest-root.orphan2",
+            out_parent / ".cw-runtime.orphan3",
+        ]
+        for orphan in orphans:
+            orphan.mkdir()
+            (orphan / "stale").write_text("stale\n")
+        live = out_parent / ".codewire-local-runtime.live"
+        live.mkdir()
+        (live / ".pid").write_text(f"{host}:{os.getpid()}\n")
+
+        environment = {**os.environ, "CI": "true", "LOCAL_RUNTIME_NO_BUILD": "1"}
+        result = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3", "--output", str(out_parent / "out")],
+            capture_output=True, text=True, check=False, env=environment, timeout=30,
+        )
+        # Stub fetch returns 3 (cache miss); LOCAL_RUNTIME_NO_BUILD=1 exits 4
+        # immediately after sweeping orphans and logging start/end diagnostics.
+        self.assertEqual(result.returncode, 4, result.stderr + result.stdout)
+        for orphan in orphans:
+            self.assertFalse(orphan.exists(), f"orphan was not swept: {orphan}")
+        self.assertTrue(live.exists(), "live orchestrator scratch dir was swept")
+        for expected in (
+            "swept 3 orphaned scratch dir(s)",
+            "disk space (start): df -h",
+            "inodes (start): df -i",
+            "disk space (end): df -h",
+            "inodes (end): df -i",
+        ):
+            self.assertIn(expected, result.stdout)
+        # Own scratch dir is cleaned up on exit; only live sibling and empty output dir remain.
+        self.assertEqual(sorted(p.name for p in out_parent.iterdir()), [".codewire-local-runtime.live", "out"])
+
+        orchestrator = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
+        self.assertIn('rm -rf \\"\\$PREP/cargo-home/registry/src\\" \\"\\$PREP/cargo-home/git/checkouts\\"', orchestrator)
+        self.assertIn('rm -rf "${work:?}/rust-cache"', orchestrator)
 
 
 class SourcesTest(unittest.TestCase):

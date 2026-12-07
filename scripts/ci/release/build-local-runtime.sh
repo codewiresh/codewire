@@ -196,22 +196,64 @@ for name in parts.PARTS[sys.argv[2]]["outputs"]:
     shutil.copy2(f"{sys.argv[3]}/{name}", f"{sys.argv[4]}/{name}")' "$release_dir" "$part" "$from" "$dir"
 }
 
+# Remove orphaned scratch directories left by killed runs, skipping any owned
+# by a still-running process on this host (#7308).
+sweep_orphaned_scratch_dirs() {
+  local dir="$1" host entry owner_host owner_pid swept=0
+  host="$(hostname 2>/dev/null || uname -n)"
+  for entry in "$dir"/.codewire-local-runtime.* "$dir"/.guest-root.* "$dir"/.cw-runtime.*; do
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    if [ -f "$entry/.pid" ] && [ ! -L "$entry/.pid" ]; then
+      IFS=: read -r owner_host owner_pid <"$entry/.pid" || true
+      if [ "$owner_host" = "$host" ] && [[ "$owner_pid" =~ ^[0-9]+$ ]] && kill -0 "$owner_pid" 2>/dev/null; then
+        continue
+      fi
+    fi
+    chmod -R u+w "$entry" 2>/dev/null || true
+    rm -rf "$entry"
+    swept=$((swept + 1))
+  done
+  [ "$swept" -eq 0 ] || log "swept $swept orphaned scratch dir(s) in $dir"
+}
+
+log_disk_usage() {
+  local phase="$1" path="$2"
+  log "disk space ($phase): df -h $path"
+  df -h "$path" 2>/dev/null || true
+  log "inodes ($phase): df -i $path"
+  df -i "$path" 2>/dev/null || true
+}
+
 # The parts' builds install and run tools under the scratch, so it sits beside
 # DIR rather than in TMPDIR, which may be mounted noexec (#4324). --check runs
 # nothing from it.
+output_parent=""
+disk_diag_enabled=0
 if [ -n "$check" ]; then
   work="$(mktemp -d "${TMPDIR:-/tmp}/codewire-local-runtime.XXXXXX")"
 else
-  work="$(mktemp -d "$(dirname "$output")/.codewire-local-runtime.XXXXXX")"
+  output_parent="$(dirname "$output")"
+  sweep_orphaned_scratch_dirs "$output_parent"
+  work="$(mktemp -d "$output_parent/.codewire-local-runtime.XXXXXX")"
+  printf '%s:%s\n' "$(hostname 2>/dev/null || uname -n)" "$$" >"$work/.pid"
 fi
 chmod 0700 "$work"
-trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+cleanup() {
+  if [ "$disk_diag_enabled" -eq 1 ]; then
+    log_disk_usage end "$output_parent"
+  fi
+  chmod -R u+w "$work" 2>/dev/null || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
 if [ -z "$check" ]; then
   printf '#!/bin/sh\nexit 0\n' >"$work/exec-probe"
   chmod 0700 "$work/exec-probe"
   "$work/exec-probe" 2>/dev/null ||
-    die "$(dirname "$output") does not allow executing files (noexec mount); give --output on a filesystem that does"
+    die "$output_parent does not allow executing files (noexec mount); give --output on a filesystem that does"
   rm -f "$work/exec-probe"
+  log_disk_usage start "$output_parent"
+  disk_diag_enabled=1
 fi
 if [ "$mode" = helper ]; then
   mkdir -m 0700 "$output"
@@ -301,6 +343,8 @@ kernel_build() {
   mkdir -m 0700 "$dir"
   outputs "$part" "$work/$part-build/kernel" "$dir"
   record "$part" "$recipe" "$dir" "$records"
+  chmod -R u+w "${work:?}/$part-build" 2>/dev/null || true
+  rm -rf "${work:?}/$part-build"
 }
 kernel-arm64() { kernel_build arm64 "$output/kernel" "$output/built"; }
 kernel-x86_64() { kernel_build x86_64 "$work/kernel-x86_64" "$output/linux-x86_64-built"; }
@@ -343,6 +387,7 @@ exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
 set -euo pipefail
 cargo fetch --locked --manifest-path \"\$REPO/Cargo.toml\"
 cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZIGBUILD\" --root \"\$PREP/tools\"
+rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
 "
 '
   # shellcheck source=scripts/ci/release/runtime-container.sh
@@ -356,6 +401,7 @@ cargo install --locked --quiet --jobs \"\$JOBS\" cargo-zigbuild --version \"\$ZI
     -e ZIGBUILD="$zigbuild" -e JOBS="${LOCAL_RUNTIME_JOBS:-4}" \
     -e CARGO_HTTP_TIMEOUT -e CARGO_NET_RETRY \
     "$image" bash -c "$inner" || die "shared Cargo cache and cargo-zigbuild preparation failed"
+  rm -rf "${prep:?}/home"
   log "prepared shared Cargo cache and cargo-zigbuild in $(( $(date +%s) - started ))s"
 }
 
@@ -373,6 +419,7 @@ guest_root() {
     --runc "$work/runc-$target" "${rust_std[@]}" --protoc-zip "$work/protoc.zip" \
     --cargo-cache "$work/rust-cache/cargo-home" \
     --output "$file" ${job_container_args[@]+"${job_container_args[@]}"}
+  rm -rf "${work:?}/busybox-$target"
 }
 
 # The sealed TARGET cw runtime in DIR, a cw of the release version built from
@@ -434,6 +481,7 @@ linux() {
   if [ "${#kernels_missing[@]}" -gt 0 ]; then
     kernel_source
     side_by_side "${kernels_missing[@]/#/kernel-}"
+    rm -rf "${work:?}/linux" "${work:?}/bc"
   fi
   # Each target's guest root and cw runtime, beside the other target's, or
   # the Linux x86_64 target's alone. Prepare the Cargo cache and cargo-zigbuild
@@ -447,6 +495,8 @@ linux() {
   else
     side_by_side aarch64-parts
   fi
+  chmod -R u+w "${work:?}/rust-cache" 2>/dev/null || true
+  rm -rf "${work:?}/rust-cache"
 
   # The macOS target's Linux side.
   python3 "$release_dir/local_runtime_sources.py" fetch --side linux --kernel "$output/kernel" \
