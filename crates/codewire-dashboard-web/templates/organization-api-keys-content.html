@@ -7,25 +7,28 @@
     <p class="cw-page-description">Codewire API keys for {{ organization.name }}, for the CLI and SDK.</p>
   </header>
 
-  <dialog class="cw-dialog cw-org-dialog" data-dialog id="create-org-api-key" aria-labelledby="create-key-title"{% if page.form.expanded %} data-dialog-auto-open{% endif %}>
+  <dialog class="cw-dialog cw-org-dialog cw-api-key-dialog" data-dialog id="create-org-api-key" aria-labelledby="create-key-title"{% if page.form.expanded %} data-dialog-auto-open{% endif %}>
     <header class="cw-dialog-header">
       <h2 id="create-key-title">Create API key</h2>
       <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
     </header>
-    <form
-      data-dirty-guard
-      method="post"
-      action="/{{ organization.slug }}/api-keys/_actions/create"
-      hx-post="/{{ organization.slug }}/api-keys/_actions/create"
-      hx-target="#organization-content"
-      hx-swap="outerHTML"
-    >
-      <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
-      <div class="cw-dialog-body cw-form">
-        <p>The key belongs to {{ organization.name }} and is shown once after creation.</p>
-        {% if !page.form.form_error.is_empty() %}
-        <p class="cw-alert cw-alert--error" role="alert">{{ page.form.form_error }}</p>
-        {% endif %}
+    <div class="cw-dialog-body">
+      <p>The key belongs to {{ organization.name }} and is shown once after creation.</p>
+      {% if !page.form.form_error.is_empty() %}
+      <p class="cw-alert cw-alert--error" role="alert">{{ page.form.form_error }}</p>
+      {% endif %}
+      <form
+        data-dirty-guard
+        class="cw-form"
+        id="create-org-api-key-form"
+        method="post"
+        action="/{{ organization.slug }}/api-keys/_actions/create"
+        hx-post="/{{ organization.slug }}/api-keys/_actions/create"
+        hx-target="#organization-content"
+        hx-swap="outerHTML"
+      >
+        <input type="hidden" name="_csrf" value="{{ page.csrf_token }}">
+        <input type="hidden" name="permissions_configured" value="1">
         <div class="cw-field">
           <label class="cw-label" for="key-name">Name</label>
           <input class="cw-input" id="key-name" name="name" value="{{ page.form.name }}" autofocus placeholder="e.g. CI/CD Pipeline" maxlength="128" required>
@@ -45,9 +48,25 @@
           <p class="cw-field-error" role="alert">{{ page.form.expiration_error }}</p>
           {% endif %}
         </div>
-      </div>
-      <footer class="cw-dialog-actions"><button class="cw-button" type="submit">Create key</button></footer>
-    </form>
+        <fieldset class="cw-field cw-api-key-permissions" data-api-key-permissions>
+          <legend class="cw-label">Permissions</legend>
+          <p class="cw-field-help">{{ page.every_key_reach }} Permissions control what the key can change.</p>
+          {% if !page.form.permissions_error.is_empty() %}
+          <p class="cw-field-error" role="alert">{{ page.form.permissions_error }}</p>
+          {% endif %}
+          <div class="cw-api-key-permissions-actions">
+            <button class="cw-text-action" type="button" data-api-key-permissions-select-all>Select all</button>
+            <button class="cw-text-action" type="button" data-api-key-permissions-clear-all>Clear all</button>
+          </div>
+          <div class="cw-api-key-permissions-list">
+            {% for option in page.permission_options %}
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="{{ option.field_name }}" value="selected" data-api-key-permission{% if option.admin_only && !organization.can_admin %} disabled{% endif %}{% if page.form.permission_selected(option.permission) %} checked{% endif %}><span><code>{{ option.name }}</code></span><span class="cw-choice-description">{{ option.description }}</span></label>
+            {% endfor %}
+          </div>
+        </fieldset>
+      </form>
+    </div>
+    <footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="create-org-api-key-form">Create key</button></footer>
   </dialog>
 
   {% if !page.message.is_empty() %}
@@ -77,19 +96,33 @@
   <p class="cw-state" role="status">No API keys match these filters.</p>
   {% else %}
   <div class="cw-table-shell cw-table-shell--menus cw-table-shell--plain">
-    <table class="cw-table">
+    <table class="cw-table cw-api-key-table">
       <caption class="cw-sr-only">API keys in {{ organization.name }}</caption>
       <thead>
-        <tr><th scope="col">Name</th><th class="cw-table-secondary" scope="col">Created by</th><th scope="col">Status</th><th class="cw-table-secondary" scope="col">Last used</th><th class="cw-table-secondary" scope="col">Created</th><th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th></tr>
+        <tr><th scope="col">Name</th><th class="cw-table-secondary" scope="col">Created by</th><th class="cw-table-secondary" scope="col">Expires</th><th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th></tr>
       </thead>
       <tbody>
         {% for key in page.keys %}{% if page.filter.matches(key) %}
-        <tr>
-          <th scope="row"><span class="cw-cell-stack"><strong>{{ key.name }}</strong><code class="cw-key">{{ key.prefix }}</code></span></th>
+        <tr class="cw-api-key-row">
+          <th scope="row">
+            <div class="cw-api-key-row-main">
+              <div class="cw-api-key-row-heading">
+                <strong class="cw-api-key-name">{{ key.name }}</strong>
+                <code class="cw-key">{{ key.prefix }}</code>
+                <span class="cw-status cw-status--quiet" data-tone="{{ key.status_tone }}">{{ key.status }}</span>
+              </div>
+              <div class="cw-api-key-row-meta">
+                <button class="cw-link-button cw-api-key-permissions-trigger" type="button" popovertarget="org-api-key-{{ loop.index }}-permissions" popovertargetaction="show" data-field-help-trigger><span{% if key.single_permission() %} class="cw-mono"{% endif %}>{{ key.permissions_summary() }}</span><span class="cw-sr-only">{{ key.permissions_sr_suffix() }} for {{ key.name }}</span></button>
+                <div class="cw-field-help-popover cw-api-key-permissions-popover" id="org-api-key-{{ loop.index }}-permissions" popover="auto" data-field-help-popover><p class="cw-api-key-permissions-title">{{ key.permissions_popover_title() }}</p>{% if !key.permissions.is_empty() %}<ul>{% for permission in key.permissions %}<li><code>{{ permission }}</code></li>{% endfor %}</ul>{% endif %}<p>{{ page.every_key_reach }}</p></div>
+                <span class="cw-api-key-row-sep" aria-hidden="true">·</span>
+                <span>{% if key.last_used == "Never" %}Never used{% else %}Last used {{ key.last_used }}{% endif %}</span>
+                <span class="cw-api-key-row-sep" aria-hidden="true">·</span>
+                <span>Created {{ key.created }}</span>
+              </div>
+            </div>
+          </th>
           <td class="cw-table-secondary">{{ key.created_by }}</td>
-          <td><span class="cw-status cw-status--quiet" data-tone="{{ key.status_tone }}">{{ key.status }}</span></td>
-          <td class="cw-table-secondary">{{ key.last_used }}</td>
-          <td class="cw-table-secondary">{{ key.created }}</td>
+          <td class="cw-table-secondary">{{ key.expires }}</td>
           <td class="cw-table-actions">
             {% if !key.expired || organization.can_admin %}
             <details class="cw-menu">
@@ -141,6 +174,11 @@
         <p class="cw-section-description">Copy your key now. It will not be shown again.</p>
       </div>
       <div class="cw-dialog-body">
+        <dl class="cw-api-key-reveal-details">
+          <div><dt>Permissions</dt><dd>{% if page.one_time_permissions.is_empty() %}None{% else %}<ul class="cw-api-key-permission-list">{% for permission in page.one_time_permissions %}<li><code>{{ permission }}</code></li>{% endfor %}</ul>{% endif %}</dd></div>
+          <div><dt>Expires</dt><dd>{{ page.one_time_expires }}</dd></div>
+        </dl>
+        <p>{{ page.every_key_reach }}</p>
         <p class="cw-secret-warning">Treat this value like a password.</p>
         <code class="cw-key-secret" data-secret-kind="api-key">{{ page.one_time_key }}</code>
       </div>

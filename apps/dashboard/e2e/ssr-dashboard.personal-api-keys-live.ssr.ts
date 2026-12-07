@@ -19,7 +19,7 @@ async function checkReveal(page: Page) {
   const value = page.locator("[data-one-time-api-key]");
   await expect(value).toHaveCount(1);
   expect(await value.evaluate((node) => /^cw_[a-f0-9]{64}$/.test(node.textContent || ""))).toBe(true);
-  await expect(page.locator(".cw-personal-api-key-row")).toHaveCount(0);
+  await expect(page.locator(".cw-api-key-row")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Create key", exact: true })).toHaveCount(0);
   await expect(page.locator("body")).toHaveAttribute("hx-history", "false");
 }
@@ -46,14 +46,18 @@ test.describe.serial("personal Codewire API keys through the managed app", () =>
     await dialog.getByLabel("Organization", { exact: true }).selectOption(organizationId);
     await dialog.getByLabel("Name", { exact: true }).fill(name);
     await dialog.getByLabel("Expiration", { exact: true }).selectOption("30");
+    await dialog.getByRole("button", { name: "Clear all", exact: true }).click();
+    await dialog.locator('input[name="perm_write_environments"]').check();
     const submitted = page.waitForRequest((request) => request.method() === "POST"
       && new URL(request.url()).pathname === "/settings/api-keys/_actions/create");
     await dialog.getByRole("button", { name: "Create key", exact: true }).click();
     expect(await (await submitted).headerValue("origin")).toBe(origin);
     await checkReveal(page);
+    await expect(page.locator("[data-api-key-reveal]")).toContainText("write:environments");
     await page.getByRole("link", { name: "Done", exact: true }).click();
     await expect(page.locator("[data-one-time-api-key]")).toHaveCount(0);
-    const row = page.getByRole("row").filter({ has: page.locator("th strong").getByText(name, { exact: true }) });
+    const row = page.locator(".cw-api-key-row").filter({ has: page.locator(".cw-api-key-name").getByText(name, { exact: true }) });
+    await expect(row).toContainText("write:environments");
     const menu = row.locator("details.cw-menu");
     const act = async (action: string) => {
       await menu.locator(":scope > summary").click();
@@ -96,7 +100,7 @@ test.describe.serial("personal Codewire API keys through the managed app", () =>
       await checkReveal(page);
       await page.getByRole("link", { name: "Done", exact: true }).click();
       await expect(page.locator("[data-one-time-api-key]")).toHaveCount(0);
-      const row = page.getByRole("row").filter({ has: page.locator("th strong").getByText(name, { exact: true }) });
+      const row = page.locator(".cw-api-key-row").filter({ has: page.locator(".cw-api-key-name").getByText(name, { exact: true }) });
       await row.locator("details.cw-menu > summary").click();
       await row.getByRole("button", { name: "Delete permanently", exact: true }).click();
       await expect(row).toHaveCount(0);

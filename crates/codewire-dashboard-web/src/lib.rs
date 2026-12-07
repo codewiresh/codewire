@@ -14,6 +14,7 @@ mod admin_connect;
 mod admin_organization_deletion;
 mod admin_sandbox_counts;
 mod analytics;
+mod api_key_permissions;
 mod assets;
 mod assistant_channels_connect;
 mod audit_connect;

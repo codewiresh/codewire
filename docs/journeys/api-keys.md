@@ -7,9 +7,9 @@ is made, is made only from a sign-in, shows its last use, and is audited
 
 ## Where it stands
 
-Updated 2026-12-06. `cw api-keys`, the enforced permissions (#5958) and the
-API key audit rows are built; the dashboard's permissions form and display are
-not. Every step is not yet observed.
+Updated 2026-12-06. `cw api-keys`, the enforced permissions (#5958), the API
+key audit rows (#7239), and the dashboard's permissions form and display are
+built. Every step is not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -40,8 +40,8 @@ not. Every step is not yet observed.
   - `cw api-keys create` and the dashboard's form say that every key can run
     commands, use files and run agents in the environments A can reach.
 - **Driving it:** `cw api-keys create NAME --expires DAYS|never
-  [--permission NAME]... [--no-permissions]` as A and as M; the dashboard's
-  form once it is built.
+  [--permission NAME]... [--no-permissions]` as A and as M; Settings → API
+  keys in the dashboard.
 - **Proof:** `cw api-keys list --output json` shows each key's permissions,
   expiry and last use as made.
 

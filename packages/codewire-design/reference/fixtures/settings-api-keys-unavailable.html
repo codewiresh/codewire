@@ -1,4 +1,135 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><title>API keys fixture</title><link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css"><link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/settings.css"><script src="../../dashboard.js" defer></script><script src="../../organizations.js" defer></script></head><body class="cw-body" hx-history="false"><div class="cw-app" data-dashboard-app><main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>settings</span><span>/</span><strong>api keys</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-settings-page"><div class="cw-settings-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header><nav class="cw-context-nav-links" aria-label="Settings"><h3 id="settings-personal-title" class="cw-section-label">Personal</h3><ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html" aria-current="page">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul></nav></aside><div class="cw-settings-content cw-personal-api-keys-page">
+<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><title>API keys fixture</title><link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css"><link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/settings.css"><script src="../../dashboard.js" defer></script><script src="../../organizations.js" defer></script></head><body class="cw-body" data-route="dashboard-settings-api-keys" hx-history="false"><div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+<aside class="cw-sidebar-slot">
+  <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+    <header class="cw-console-brand-row">
+      <a class="cw-brand cw-console-brand" href="index.html">
+        <img src="../../assets/console-logo.svg" alt="">
+        <span>codewire</span>
+      </a>
+      <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+      <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+    </header>
+    <div class="cw-console-org-switcher">
+      <details class="cw-menu cw-org-switcher">
+        <summary class="cw-button cw-button--outline cw-button--pill">
+          <span class="cw-org-initial" aria-hidden="true">·</span>
+          <span class="cw-org-switcher-label">Organizations unavailable</span>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+        </summary>
+        <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+          <h2 class="cw-menu-heading">Organizations</h2>
+          <ul>
+            <li><a href="create-organization.html">＋ New Organization</a></li>
+          </ul>
+        </section>
+      </details>
+    </div>
+    <section class="cw-console-empty-org" aria-label="Sandboxes"><h2 class="cw-sr-only">Sandboxes</h2><p>Organization navigation is temporarily unavailable. Personal settings still work.</p></section>
+    <ul class="cw-console-get-started">
+      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+    </ul>
+    <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+      <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+      <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+    </div>
+    <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+    <div class="cw-console-footer">
+      <details class="cw-menu cw-account-menu">
+        <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+        <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+          <p class="cw-user-menu-identity">Codewire Owner</p>
+          <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+          <hr class="cw-menu-separator">
+          <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+        </div>
+      </details>
+    </div>
+    <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+      <form method="dialog" class="cw-command-shell">
+        <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+        <ul class="cw-command-results" data-quick-search-results>
+          <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+          <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+          <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+        </ul>
+        <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+      </form>
+    </dialog>
+  </nav>
+</aside>
+<header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+<button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+<aside class="cw-mobile-drawer">
+  <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+    <header class="cw-console-brand-row">
+      <a class="cw-brand cw-console-brand" href="index.html">
+        <img src="../../assets/console-logo.svg" alt="">
+        <span>codewire</span>
+      </a>
+      <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+      <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+    </header>
+    <div class="cw-console-org-switcher">
+      <details class="cw-menu cw-org-switcher">
+        <summary class="cw-button cw-button--outline cw-button--pill">
+          <span class="cw-org-initial" aria-hidden="true">·</span>
+          <span class="cw-org-switcher-label">Organizations unavailable</span>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+        </summary>
+        <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+          <h2 class="cw-menu-heading">Organizations</h2>
+          <ul>
+            <li><a href="create-organization.html">＋ New Organization</a></li>
+          </ul>
+        </section>
+      </details>
+    </div>
+    <section class="cw-console-empty-org" aria-label="Sandboxes"><h2 class="cw-sr-only">Sandboxes</h2><p>Organization navigation is temporarily unavailable. Personal settings still work.</p></section>
+    <ul class="cw-console-get-started">
+      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+    </ul>
+    <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+      <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+      <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+    </div>
+    <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+    <div class="cw-console-footer">
+      <details class="cw-menu cw-account-menu">
+        <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+        <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+          <p class="cw-user-menu-identity">Codewire Owner</p>
+          <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+          <hr class="cw-menu-separator">
+          <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+        </div>
+      </details>
+    </div>
+    <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+      <form method="dialog" class="cw-command-shell">
+        <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+        <ul class="cw-command-results" data-quick-search-results>
+          <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+          <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+          <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+        </ul>
+        <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+      </form>
+    </dialog>
+  </nav>
+</aside>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>settings</span><span>/</span><strong>api keys</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-settings-page"><div class="cw-settings-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header><nav class="cw-context-nav-links" aria-label="Settings"><h3 id="settings-personal-title" class="cw-section-label">Personal</h3><ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html" aria-current="page">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul></nav></aside><div class="cw-settings-content cw-personal-api-keys-page">
 <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><div class="cw-page-title-row"><h1 class="cw-page-title">API keys</h1></div><button class="cw-button" type="button" data-dialog-open="create-personal-api-key" aria-haspopup="dialog" aria-controls="create-personal-api-key" disabled>Create key</button></div><p class="cw-page-description">Your API keys and user tokens for the CLI and SDK. Each key belongs to one organization.</p></header>
 <p class="cw-alert cw-alert--warning" role="status">Your organizations are temporarily unavailable, so your API keys cannot be listed. This does not mean you have no keys. <a href="settings-api-keys.html">Reload API keys</a></p>
 </div></div></div></main></div></body></html>

@@ -191,8 +191,8 @@ async function personalApiKeys(page: Page): Promise<void> {
   await expect(organization.locator("option").first()).toHaveAttribute("value", "");
   await expect(organization.locator("option").filter({ hasText: /^(?:null|undefined)$|null · null/ })).toHaveCount(0);
   await expect(page.getByRole("search", { name: "Filter API keys", exact: true })).toBeVisible();
-  await apiKeyTable(page, ["Name", "Organization", "Status", "Last used", "Expires"], "You have no API keys yet. Create one to use the Codewire CLI or SDK.");
-  const owners = await page.locator(".cw-table tbody tr").evaluateAll((rows) => rows.map((row) => row.querySelector(":scope > td:nth-child(2) > a")?.getAttribute("href") ?? ""));
+  await apiKeyTable(page, "Your API keys", ["Name", "Organization", "Expires"], "You have no API keys yet. Create one to use the Codewire CLI or SDK.");
+  const owners = await page.locator(".cw-api-key-row").evaluateAll((rows) => rows.map((row) => row.querySelector(":scope > td:nth-child(2) > a")?.getAttribute("href") ?? ""));
   for (const owner of owners) expect(owner).toMatch(/^\/[a-z0-9]+(?:-[a-z0-9]+)*\/api-keys\/$/);
 }
 
@@ -205,7 +205,7 @@ async function organizationApiKeys(page: Page, slug: string): Promise<void> {
   await expect(header.locator(".cw-page-description")).toHaveText(/^Codewire API keys for \S.*, for the CLI and SDK\.$/);
   await settingsShell(page, "organization", `/${slug}/api-keys/`);
   await expect(page.locator("#settings-organization-title")).toHaveText(/^Organization · \S/);
-  await apiKeyTable(page, ["Name", "Created by", "Status", "Last used", "Created"], "No API keys yet. Create one for programmatic access.");
+  await apiKeyTable(page, /^API keys in \S/, ["Name", "Created by", "Expires"], "No API keys yet. Create one for programmatic access.");
   await noUnsetValues(page);
   await fits(page);
 }
@@ -339,9 +339,10 @@ async function rowMenu(walk: Page, slug: string, name: string): Promise<void> {
 }
 
 // A table with declared column headers when keys exist, else the empty state.
-async function apiKeyTable(page: Page, columns: string[], empty: string): Promise<void> {
-  if (await page.locator(".cw-table").count()) {
-    await expect(page.locator('.cw-table thead th[scope="col"]')).toHaveText([...columns, "Actions"]);
+async function apiKeyTable(page: Page, name: string | RegExp, columns: string[], empty: string): Promise<void> {
+  const table = page.getByRole("table", { name });
+  if (await table.count()) {
+    await expect(table.locator('thead th[scope="col"]')).toHaveText([...columns, "Actions"]);
   } else {
     await expect(page.getByText(empty, { exact: true })).toBeVisible();
   }

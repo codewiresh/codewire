@@ -659,6 +659,47 @@ FIXTURE_SIDEBAR_SPECS: dict[str, SidebarFixtureSpec] = {
     "sandboxes-empty.html": _example_org_inventory(slug="example-org", sandboxes=[]),
     "sandboxes-panels.html": _example_org_inventory(slug="example-org"),
     "sandboxes.html": _example_org_inventory(slug="example-org"),
+    "settings-api-keys.html": SidebarFixtureSpec(
+        organizations=[
+            OrganizationRow(name="Alpha team", slug="alpha-team", role="Owner", href="#alpha-team"),
+            OrganizationRow(name="Beta lab", slug="beta-lab", role="Member", href="#beta-lab"),
+        ],
+        selected_organization_name="Alpha team",
+        selected_organization_slug="alpha-team",
+        selected_organization_url="sandboxes.html",
+        new_organization_url="create-organization.html",
+        sandboxes=_default_three_sandboxes(),
+        user_name="Codewire Owner",
+    ),
+    "settings-api-keys-empty.html": SidebarFixtureSpec(
+        organizations=[],
+        has_selected_organization=False,
+        selected_organization_name="",
+        selected_organization_slug="",
+        new_organization_url="create-organization.html",
+        user_name="Codewire Owner",
+    ),
+    "settings-api-keys-one-time.html": SidebarFixtureSpec(
+        organizations=[
+            OrganizationRow(name="Alpha team", slug="alpha-team", role="Owner", href="#alpha-team"),
+            OrganizationRow(name="Beta lab", slug="beta-lab", role="Member", href="#beta-lab"),
+        ],
+        selected_organization_name="Alpha team",
+        selected_organization_slug="alpha-team",
+        selected_organization_url="sandboxes.html",
+        new_organization_url="create-organization.html",
+        sandboxes=_default_three_sandboxes()[:1],
+        user_name="Codewire Owner",
+    ),
+    "settings-api-keys-unavailable.html": SidebarFixtureSpec(
+        organizations=[],
+        has_selected_organization=False,
+        organization_navigation_unavailable=True,
+        selected_organization_name="",
+        selected_organization_slug="",
+        new_organization_url="create-organization.html",
+        user_name="Codewire Owner",
+    ),
     "settings-secrets-empty.html": SidebarFixtureSpec(
         organizations=[
             OrganizationRow(name="Example organization", slug="example-org", role="member", href="sandboxes.html"),

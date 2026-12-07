@@ -2,16 +2,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    ApiKeyServiceClient, CreateApiKeyRequest, CreateInvitationRequest, DeleteApiKeyRequest,
-    InvitationStatus, ListApiKeysRequest, ListInvitationsRequest, ListMembersRequest,
-    OrgInvitation, OrgRole, OrganizationServiceClient, RemoveMemberRequest,
+    ApiKeyPermissionList, ApiKeyServiceClient, CreateApiKeyRequest, CreateInvitationRequest,
+    DeleteApiKeyRequest, InvitationStatus, ListApiKeysRequest, ListInvitationsRequest,
+    ListMembersRequest, OrgInvitation, OrgRole, OrganizationServiceClient, RemoveMemberRequest,
     RevokeInvitationRequest, UpdateApiKeyRequest, UpdateMemberAssignmentsRequest,
     UpdateMemberRoleRequest,
 };
+use codewire_server_core::auth::ApiKeyPermission;
 use connectrpc::{ConnectError, client::ClientConfig};
 
 use crate::{
+    api_key_permissions::canonical_permission_names,
     state::AppState,
+    time_display::calendar_datetime,
     transport::BrowserTransport,
     view::{ASSIGNMENTS, ApiKeyRow, InvitationRow, MemberRow},
 };
@@ -251,10 +254,14 @@ pub(crate) async fn api_keys(
         .into_iter()
         .map(|key| {
             let disabled = key.disabled_at.is_set();
-            let expired = key
-                .expires_at
-                .into_option()
+            let expires_at = key.expires_at.into_option();
+            let expired = expires_at
+                .as_ref()
                 .is_some_and(|timestamp| timestamp.seconds < now);
+            let expires = expires_at.map_or_else(
+                || "Never".to_owned(),
+                |timestamp| calendar_datetime(timestamp.seconds),
+            );
             let (status, status_tone) = if disabled {
                 ("Disabled", "warning")
             } else if expired {
@@ -279,11 +286,13 @@ pub(crate) async fn api_keys(
                     .into_option()
                     .map(|timestamp| past_time(timestamp.seconds))
                     .unwrap_or_else(|| "—".to_owned()),
+                expires,
                 last_used: key
                     .last_used_at
                     .into_option()
                     .map(|timestamp| past_time(timestamp.seconds))
                     .unwrap_or_else(|| "Never".to_owned()),
+                permissions: key.permissions,
                 status,
                 status_tone,
                 disabled,
@@ -293,24 +302,51 @@ pub(crate) async fn api_keys(
         .collect())
 }
 
+pub(crate) struct CreatedOrganizationApiKey {
+    pub(crate) key: String,
+    pub(crate) permissions: Vec<String>,
+    pub(crate) expires: String,
+}
+
 pub(crate) async fn create_api_key(
     state: &AppState,
     cookie: HeaderValue,
     org_id: String,
     name: String,
     expires_in_days: Option<i32>,
-) -> Result<String, ConnectError> {
+    permissions: Option<&[ApiKeyPermission]>,
+) -> Result<CreatedOrganizationApiKey, ConnectError> {
     let response = ApiKeyServiceClient::new(transport(state, cookie), client_config(state))
         .create_api_key(CreateApiKeyRequest {
             org_id,
             name,
             scopes: Vec::new(),
             expires_in_days,
+            permissions: permissions
+                .map(|selected| ApiKeyPermissionList {
+                    names: canonical_permission_names(selected),
+                    ..Default::default()
+                })
+                .into(),
             ..Default::default()
         })
         .await?
         .into_owned();
-    Ok(response.key)
+    let (permissions, expires) = response.api_key.into_option().map_or_else(
+        || (Vec::new(), "Never".to_owned()),
+        |metadata| {
+            let expires = metadata.expires_at.into_option().map_or_else(
+                || "Never".to_owned(),
+                |value| calendar_datetime(value.seconds),
+            );
+            (metadata.permissions, expires)
+        },
+    );
+    Ok(CreatedOrganizationApiKey {
+        key: response.key,
+        permissions,
+        expires,
+    })
 }
 
 pub(crate) async fn update_api_key(

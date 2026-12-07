@@ -5,10 +5,12 @@ use axum::{
     response::Response,
 };
 use codewire_proto::codewire::v1::OrgRole;
+use codewire_server_core::auth::ApiKeyPermission;
 use connectrpc::{ConnectError, ErrorCode};
 use serde::Deserialize;
 
 use crate::{
+    api_key_permissions::default_permissions,
     error::WebError,
     organization_connect,
     response::{
@@ -26,10 +28,11 @@ use crate::{
         OrganizationMembersContentTemplate, OrganizationMembersTemplate,
     },
     view::{
-        ASSIGNMENTS, ApiKeyCreateSubmission, ApiKeyFilterView, ApiKeyFormView, ApiKeyIdSubmission,
-        ApiKeyToggleSubmission, ApiKeysPageView, DashboardView, InvitationIdSubmission,
-        InviteFormView, InviteSubmission, MemberIdSubmission, MemberRoleSubmission,
-        MembersPageView, OrganizationContext, RemoveMemberSubmission, bad_request_fields,
+        API_KEY_PERMISSION_OPTIONS, ASSIGNMENTS, ApiKeyCreateSubmission, ApiKeyFilterView,
+        ApiKeyFormView, ApiKeyIdSubmission, ApiKeyToggleSubmission, ApiKeysPageView, DashboardView,
+        EVERY_KEY_REACH, InvitationIdSubmission, InviteFormView, InviteSubmission,
+        MemberIdSubmission, MemberRoleSubmission, MembersPageView, OrganizationContext,
+        RemoveMemberSubmission, bad_request_fields,
     },
 };
 
@@ -365,12 +368,13 @@ pub(super) async fn api_keys_page(
     let page = ApiKeysPageView {
         keys,
         filter: ApiKeyFilterView::new(&query.search, &query.status),
-        form: ApiKeyFormView {
-            expiration: "never".to_owned(),
-            ..Default::default()
-        },
+        form: ApiKeyFormView::for_role(organization.can_admin),
+        permission_options: &API_KEY_PERMISSION_OPTIONS,
+        every_key_reach: EVERY_KEY_REACH,
         csrf_token: token.clone(),
         one_time_key: String::new(),
+        one_time_permissions: Vec::new(),
+        one_time_expires: String::new(),
         has_one_time_key: false,
         message: api_keys_message(&query.message).to_owned(),
         error: api_keys_error(&query.error).to_owned(),
@@ -404,9 +408,15 @@ pub(super) async fn create_api_key(
         Ok(context) => context,
         Err(response) => return response,
     };
+    let parsed_permissions = submission.parsed_permissions();
+    let retained_permissions = match &parsed_permissions {
+        Ok(Some(selected)) => selected.clone(),
+        _ => default_permissions(organization.can_admin),
+    };
     let mut form = ApiKeyFormView {
         name: submission.name.trim().to_owned(),
         expiration: submission.expiration.clone(),
+        permissions: retained_permissions,
         expanded: true,
         ..Default::default()
     };
@@ -423,6 +433,17 @@ pub(super) async fn create_api_key(
             None
         }
     };
+    let requested_manage_members = parsed_permissions
+        .as_ref()
+        .ok()
+        .and_then(|selected| selected.as_ref())
+        .is_some_and(|selected| selected.contains(&ApiKeyPermission::ManageMembers));
+    if parsed_permissions.is_err() {
+        form.permissions_error = "Choose supported API key permissions.".to_owned();
+    } else if !organization.can_admin && requested_manage_members {
+        form.permissions_error =
+            "Only organization owners and admins can grant manage:members.".to_owned();
+    }
     if form.has_errors() {
         return render_api_key_form_error(
             &state,
@@ -436,16 +457,18 @@ pub(super) async fn create_api_key(
         .await;
     }
 
-    let raw_key = match organization_connect::create_api_key(
+    let permissions = parsed_permissions.expect("validated permissions");
+    let created = match organization_connect::create_api_key(
         &state,
         cookie.clone(),
         organization.id.clone(),
         form.name.clone(),
         expires_in_days,
+        permissions.as_deref(),
     )
     .await
     {
-        Ok(key) if !key.is_empty() => key,
+        Ok(created) if !created.key.is_empty() => created,
         Ok(_) => return error_page(WebError::Connect(ConnectError::internal("empty API key"))),
         Err(error) if error.code == ErrorCode::Unauthenticated => {
             return login_redirect(&api_keys_path(&slug), &headers);
@@ -471,12 +494,13 @@ pub(super) async fn create_api_key(
     let page = ApiKeysPageView {
         keys,
         filter: ApiKeyFilterView::default(),
-        form: ApiKeyFormView {
-            expiration: "never".to_owned(),
-            ..Default::default()
-        },
+        form: ApiKeyFormView::for_role(organization.can_admin),
+        permission_options: &API_KEY_PERMISSION_OPTIONS,
+        every_key_reach: EVERY_KEY_REACH,
         csrf_token: token.clone(),
-        one_time_key: raw_key,
+        one_time_key: created.key,
+        one_time_permissions: created.permissions,
+        one_time_expires: created.expires,
         has_one_time_key: true,
         message: String::new(),
         error: String::new(),
@@ -708,8 +732,12 @@ async fn render_api_key_form_error(
         keys,
         filter: ApiKeyFilterView::default(),
         form,
+        permission_options: &API_KEY_PERMISSION_OPTIONS,
+        every_key_reach: EVERY_KEY_REACH,
         csrf_token: csrf.to_owned(),
         one_time_key: String::new(),
+        one_time_permissions: Vec::new(),
+        one_time_expires: String::new(),
         has_one_time_key: false,
         message: String::new(),
         error: String::new(),
@@ -777,11 +805,19 @@ fn apply_api_key_error(form: &mut ApiKeyFormView, error: &ConnectError) {
         match field.trim_start_matches('/') {
             "name" => form.name_error = description,
             "expires_in_days" => form.expiration_error = description,
+            "permissions/names" => form.permissions_error = description,
             _ => {}
         }
     }
-    if form.name_error.is_empty() && form.expiration_error.is_empty() {
-        form.form_error = "The API key could not be created. Please try again.".to_owned();
+    if form.name_error.is_empty()
+        && form.expiration_error.is_empty()
+        && form.permissions_error.is_empty()
+    {
+        form.form_error = if error.code == ErrorCode::PermissionDenied {
+            "You do not have permission to create a key with those permissions.".to_owned()
+        } else {
+            "The API key could not be created. Please try again.".to_owned()
+        };
     }
 }
 
@@ -1088,8 +1124,12 @@ mod tests {
                 keys: Vec::new(),
                 filter: ApiKeyFilterView::default(),
                 form: ApiKeyFormView::default(),
+                permission_options: &API_KEY_PERMISSION_OPTIONS,
+                every_key_reach: EVERY_KEY_REACH,
                 csrf_token: "synthetic-csrf".into(),
                 one_time_key: marker.into(),
+                one_time_permissions: Vec::new(),
+                one_time_expires: "Never".into(),
                 has_one_time_key,
                 message: String::new(),
                 error: String::new(),

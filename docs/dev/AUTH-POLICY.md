@@ -947,9 +947,7 @@ retries, and only refreshes ahead of expiry.
 ## API key permissions and expiry
 
 Decided on 2026-11-21 (#5688). The journey is
-[`docs/journeys/api-keys.md`](../journeys/api-keys.md). The dashboard's
-permissions form and display are not yet shipped, and are marked where they
-appear.
+[`docs/journeys/api-keys.md`](../journeys/api-keys.md).
 
 - **One organization.** A `cw_` key belongs to one organization and acts as
   the person who made it, with their role there (`ApiKey.user_id`).
@@ -971,12 +969,12 @@ appear.
 - **Expiry.** Chosen when the key is made: up to 3650 days ahead, or never
   (`cw api-keys create NAME --expires DAYS|never`; `0` also means never). A
   key that never expires lives until it is revoked, so its last use is
-  always shown. The dashboard asking for an expiry is not yet shipped.
+  always shown. The dashboard's create form offers never, 30, 60 or 90 days.
 - **Made only from a sign-in.** Keys are made only with a browser session or
   a `cw login` sign-in. `CreateApiKey` refuses any API key caller with
   `permission_denied`.
-- **Last use.** `cw api-keys list` shows each key's last use, its permissions
-  and its expiry. Settings → API keys showing them is not yet shipped.
+- **Last use.** `cw api-keys list` and Settings → API keys show each key's
+  last use, its permissions and its expiry.
 
 **The permissions:**
 

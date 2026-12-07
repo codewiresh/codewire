@@ -49,12 +49,12 @@ test.describe.serial("API keys page user token controls", () => {
     await expect(page.getByRole("heading", { name: "User tokens", exact: true })).toBeVisible();
     const rows = page.locator(".cw-user-token");
     await expect(rows).toHaveCount(2);
-    expect(new Set(await rows.locator("header > code").allTextContents())).toEqual(new Set([expiring, forever]));
+    expect(new Set(await rows.locator("code").allTextContents())).toEqual(new Set([expiring, forever]));
     const foreverRow = rows.filter({ hasText: forever });
     await expect(foreverRow.getByText("Never expires", { exact: true })).toBeVisible();
     await expect(foreverRow).toContainText("Never used");
     const expiringRow = rows.filter({ hasText: expiring });
-    await expect(expiringRow).toContainText("Expires");
+    await expect(expiringRow.locator(".cw-user-token-expires")).toContainText("UTC");
     await expect(expiringRow).toContainText("Last used");
     await expect(expiringRow.getByText("Never expires", { exact: true })).toHaveCount(0);
     expect(await page.content()).not.toContain(foreignToken);

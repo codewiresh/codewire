@@ -10,6 +10,7 @@ use axum::{
     response::Response,
 };
 use codewire_proto::codewire::v1::ApiKey;
+use codewire_server_core::auth::ApiKeyPermission;
 use connectrpc::ErrorCode;
 use serde::Deserialize;
 use tokio::{
@@ -20,6 +21,7 @@ use tokio::{
 use crate::{
     account_sessions,
     account_user_tokens::UserTokensView,
+    api_key_permissions::{default_permissions, parse_permission_fields},
     auth::{authenticated_identity, enforce_two_factor},
     error::WebError,
     personal_api_keys_connect as api,
@@ -72,6 +74,90 @@ pub(super) struct CreateForm {
     org_id: String,
     name: String,
     expiration: String,
+    #[serde(default)]
+    permissions_configured: Option<String>,
+    #[serde(default)]
+    perm_write_environments: Option<String>,
+    #[serde(default)]
+    perm_delete_environments: Option<String>,
+    #[serde(default)]
+    perm_write_snapshots: Option<String>,
+    #[serde(default)]
+    perm_delete_snapshots: Option<String>,
+    #[serde(default)]
+    perm_write_presets: Option<String>,
+    #[serde(default)]
+    perm_delete_presets: Option<String>,
+    #[serde(default)]
+    perm_write_network_policies: Option<String>,
+    #[serde(default)]
+    perm_delete_network_policies: Option<String>,
+    #[serde(default)]
+    perm_manage_secrets: Option<String>,
+    #[serde(default)]
+    perm_manage_mesh: Option<String>,
+    #[serde(default)]
+    perm_manage_hosts: Option<String>,
+    #[serde(default)]
+    perm_manage_members: Option<String>,
+}
+
+impl CreateForm {
+    fn parsed_permissions(&self) -> Result<Option<Vec<ApiKeyPermission>>, ()> {
+        parse_permission_fields(
+            self.permissions_configured.as_deref(),
+            [
+                (
+                    ApiKeyPermission::WriteEnvironments,
+                    self.perm_write_environments.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::DeleteEnvironments,
+                    self.perm_delete_environments.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::WriteSnapshots,
+                    self.perm_write_snapshots.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::DeleteSnapshots,
+                    self.perm_delete_snapshots.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::WritePresets,
+                    self.perm_write_presets.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::DeletePresets,
+                    self.perm_delete_presets.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::WriteNetworkPolicies,
+                    self.perm_write_network_policies.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::DeleteNetworkPolicies,
+                    self.perm_delete_network_policies.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::ManageSecrets,
+                    self.perm_manage_secrets.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::ManageMesh,
+                    self.perm_manage_mesh.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::ManageHosts,
+                    self.perm_manage_hosts.as_deref(),
+                ),
+                (
+                    ApiKeyPermission::ManageMembers,
+                    self.perm_manage_members.as_deref(),
+                ),
+            ],
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -434,6 +520,8 @@ fn key_row(key: ApiKey) -> PersonalApiKeyRow {
     } else {
         ("Active", "success")
     };
+    let expires_display =
+        expires.map_or_else(|| "Never".into(), |value| calendar_datetime(value.seconds));
     PersonalApiKeyRow {
         key: ApiKeyRow {
             id: key.id,
@@ -444,16 +532,18 @@ fn key_row(key: ApiKey) -> PersonalApiKeyRow {
                 || "Unknown".into(),
                 |value| calendar_datetime(value.seconds),
             ),
+            expires: expires_display.clone(),
             last_used: key
                 .last_used_at
                 .into_option()
                 .map_or_else(|| "Never".into(), |value| calendar_datetime(value.seconds)),
+            permissions: key.permissions,
             status,
             status_tone,
             disabled,
             expired,
         },
-        expires: expires.map_or_else(|| "Never".into(), |value| calendar_datetime(value.seconds)),
+        expires: expires_display,
     }
 }
 
@@ -495,11 +585,17 @@ pub(super) async fn create_action(
             Ok(context) => context,
             Err(response) => return response,
         };
+    let parsed_permissions = form.parsed_permissions();
+    let retained_permissions = match &parsed_permissions {
+        Ok(Some(selected)) => selected.clone(),
+        _ => default_permissions(false),
+    };
     let mut page = PersonalApiKeysPageView {
         form: PersonalApiKeyFormView {
             org_id: form.org_id,
             name: form.name.trim().into(),
             expiration: form.expiration,
+            permissions: retained_permissions,
             expanded: true,
             ..Default::default()
         },
@@ -517,6 +613,11 @@ pub(super) async fn create_action(
         "90" => Some(Some(90)),
         _ => None,
     };
+    let requested_manage_members = parsed_permissions
+        .as_ref()
+        .ok()
+        .and_then(|selected| selected.as_ref())
+        .is_some_and(|selected| selected.contains(&ApiKeyPermission::ManageMembers));
     if !context.organizations_available {
         page.form.error = "Organizations are unavailable. Reload before creating a key.".into();
     } else if organization.is_none() {
@@ -529,9 +630,14 @@ pub(super) async fn create_action(
             "Enter a key name of at most 128 bytes, without control characters.".into();
     } else if expires.is_none() {
         page.form.error = "Choose a supported expiration.".into();
+    } else if parsed_permissions.is_err() {
+        page.form.error = "Choose supported API key permissions.".into();
+    } else if organization.is_some_and(|org| !org.can_admin) && requested_manage_members {
+        page.form.error = "Only organization owners and admins can grant manage:members.".into();
     }
     if page.form.error.is_empty() {
         let organization = organization.expect("validated membership");
+        let permissions = parsed_permissions.expect("validated permissions");
         match api::create_for_user(
             &state,
             context.cookie.clone(),
@@ -539,6 +645,7 @@ pub(super) async fn create_action(
             &context.account_id,
             &page.form.name,
             expires.expect("validated expiration"),
+            permissions.as_deref(),
         )
         .await
         {
@@ -548,6 +655,12 @@ pub(super) async fn create_action(
                 page.one_time_key = created.key;
                 page.one_time_name = created.metadata.name;
                 page.one_time_organization = organization.name.clone();
+                page.one_time_permissions = created.metadata.permissions;
+                page.one_time_expires = created
+                    .metadata
+                    .expires_at
+                    .into_option()
+                    .map_or_else(|| "Never".into(), |value| calendar_datetime(value.seconds));
                 page.form = PersonalApiKeyFormView::default();
                 return render(
                     &state,
@@ -562,7 +675,7 @@ pub(super) async fn create_action(
             }
             Err(error) if error.code == ErrorCode::InvalidArgument => {
                 page.form.error =
-                    "The key could not be accepted. Review the name, organization and expiration."
+                    "The key could not be accepted. Review the name, organization, expiration and permissions."
                         .into();
             }
             Err(error) => {

@@ -38,6 +38,7 @@ struct Source {
     hold_reads: Arc<AtomicBool>,
     released: Arc<Notify>,
     calls: Arc<Mutex<Vec<String>>>,
+    last_create_permissions: Arc<Mutex<Option<Option<Vec<String>>>>>,
 }
 
 impl Source {
@@ -166,6 +167,22 @@ async fn fixture() -> (AppState, Source, tokio::task::JoinHandle<()>) {
                 assert_eq!(request.org_id, "org-00"); assert!(request.scopes.is_empty());
                 let mut metadata = key("created", &request.org_id, "account-1");
                 metadata.name = request.name;
+                let asked_permissions = request
+                    .permissions
+                    .into_option()
+                    .map(|list| list.names);
+                *source.last_create_permissions.lock().unwrap() = Some(asked_permissions.clone());
+                metadata.permissions = match asked_permissions {
+                    Some(names) => names,
+                    None => ApiKeyPermission::ALL
+                        .into_iter()
+                        .filter(|permission| {
+                            source.role.load(Ordering::SeqCst) != 1
+                                || *permission != ApiKeyPermission::ManageMembers
+                        })
+                        .map(|permission| permission.as_str().to_owned())
+                        .collect(),
+                };
                 if request.expires_in_days.is_some() { metadata.expires_at = Some(Default::default()).into(); }
                 match source.mutation.load(Ordering::SeqCst) {
                     1 => { source.membership.store(1, Ordering::SeqCst); source.keys.store(1, Ordering::SeqCst); }
@@ -245,6 +262,19 @@ fn create(csrf: &str) -> Result<Form<CreateForm>, FormRejection> {
         org_id: "org-00".into(),
         name: "Synthetic key".into(),
         expiration: "never".into(),
+        permissions_configured: None,
+        perm_write_environments: None,
+        perm_delete_environments: None,
+        perm_write_snapshots: None,
+        perm_delete_snapshots: None,
+        perm_write_presets: None,
+        perm_delete_presets: None,
+        perm_write_network_policies: None,
+        perm_delete_network_policies: None,
+        perm_manage_secrets: None,
+        perm_manage_mesh: None,
+        perm_manage_hosts: None,
+        perm_manage_members: None,
     }))
 }
 
@@ -739,5 +769,87 @@ async fn personal_api_key_filters_narrow_rows_and_ignore_unlisted_organizations(
     assert!(html.contains("Name-own"));
     assert!(!html.contains("Name-foreign"));
     assert!(!html.contains("Clear filters"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn personal_api_key_create_forwards_selected_empty_and_refuses_member_admin_permission() {
+    let (state, source, server) = fixture().await;
+    let (headers, csrf) = headers();
+
+    // Explicit subset of permissions.
+    let mut selected = create(&csrf).unwrap().0;
+    selected.permissions_configured = Some("1".into());
+    selected.perm_write_environments = Some("selected".into());
+    selected.perm_manage_mesh = Some("selected".into());
+    let response = create_action(
+        State(state.clone()),
+        headers.clone(),
+        query(),
+        Ok(Form(selected)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains("write:environments"));
+    assert!(html.contains("manage:mesh"));
+    assert!(html.contains(
+        "Every key can run commands, use files and run agents in the environments you can reach."
+    ));
+    assert_eq!(
+        *source.last_create_permissions.lock().unwrap(),
+        Some(Some(vec![
+            "write:environments".into(),
+            "manage:mesh".into(),
+        ]))
+    );
+
+    // Explicit empty permission set (no checkboxes checked).
+    let mut empty = create(&csrf).unwrap().0;
+    empty.permissions_configured = Some("1".into());
+    let response = create_action(
+        State(state.clone()),
+        headers.clone(),
+        query(),
+        Ok(Form(empty)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(html.contains("<dt>Permissions</dt><dd>None</dd>"));
+    assert_eq!(
+        *source.last_create_permissions.lock().unwrap(),
+        Some(Some(vec![]))
+    );
+
+    // A member asking for manage:members is refused whole without calling CreateApiKey.
+    source.role.store(1, Ordering::SeqCst);
+    source.reset();
+    let mut forbidden = create(&csrf).unwrap().0;
+    forbidden.permissions_configured = Some("1".into());
+    forbidden.perm_write_environments = Some("selected".into());
+    forbidden.perm_manage_members = Some("selected".into());
+    let response = create_action(
+        State(state.clone()),
+        headers.clone(),
+        query(),
+        Ok(Form(forbidden)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = body(response).await;
+    assert!(html.contains("Only organization owners and admins can grant manage:members."));
+    assert_eq!(source.count("/CreateApiKey"), 0);
+
+    // Malformed checkbox value is rejected.
+    let mut invalid = create(&csrf).unwrap().0;
+    invalid.permissions_configured = Some("1".into());
+    invalid.perm_write_environments = Some("unexpected".into());
+    let response = create_action(State(state), headers, query(), Ok(Form(invalid))).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = body(response).await;
+    assert!(html.contains("Choose supported API key permissions."));
+    assert_eq!(source.count("/CreateApiKey"), 0);
+
     server.abort();
 }

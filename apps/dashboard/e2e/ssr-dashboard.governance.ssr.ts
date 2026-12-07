@@ -138,12 +138,12 @@ test.describe.serial("server-rendered organization governance", () => {
     await expect(page.locator('[data-secret-kind="api-key"]')).toHaveCount(0);
 
     await expect(page.locator(".cw-page-title-row .cw-badge")).toHaveText("1 key");
-    let keyRow = page.getByRole("row").filter({ hasText: keyName });
+    let keyRow = page.locator(".cw-api-key-row").filter({ hasText: keyName });
     await expect(keyRow).toBeVisible();
     await keyRow.locator("details.cw-menu > summary").click();
     await keyRow.getByRole("button", { name: "Disable", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("API key status updated");
-    keyRow = page.getByRole("row").filter({ hasText: keyName });
+    keyRow = page.locator(".cw-api-key-row").filter({ hasText: keyName });
     await expect(keyRow.getByText("Disabled")).toBeVisible();
 
     await keyRow.locator("details.cw-menu > summary").click();
@@ -152,7 +152,7 @@ test.describe.serial("server-rendered organization governance", () => {
     await expect(deletion).toContainText("All connections using this key are dropped when it is deleted.");
     await deletion.getByRole("button", { name: "Delete key", exact: true }).click();
     await expect(page.getByRole("status")).toContainText("API key deleted");
-    await expect(page.getByRole("row").filter({ hasText: keyName })).toHaveCount(0);
+    await expect(page.locator(".cw-api-key-row").filter({ hasText: keyName })).toHaveCount(0);
   });
 
   test("keeps an invitation attached through login, 2FA enrollment, and acceptance", async ({ page, isMobile }) => {

@@ -1,10 +1,314 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><title>API keys fixture</title><link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css"><link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/settings.css"><script src="../../dashboard.js" defer></script><script src="../../organizations.js" defer></script></head><body class="cw-body" hx-history="false"><div class="cw-app" data-dashboard-app><main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>settings</span><span>/</span><strong>api keys</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-settings-page"><div class="cw-settings-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header><nav class="cw-context-nav-links" aria-label="Settings"><h3 id="settings-personal-title" class="cw-section-label">Personal</h3><ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html" aria-current="page">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul></nav></aside><div class="cw-settings-content cw-personal-api-keys-page">
+<!doctype html><html lang="en"><head><meta charset="utf-8"><script src="../../theme.js"></script><meta name="viewport" content="width=device-width,initial-scale=1"><title>API keys fixture</title><link rel="stylesheet" href="../../styles.css"><link rel="stylesheet" href="../../components.css"><link rel="stylesheet" href="../../routes/dashboard.css"><link rel="stylesheet" href="../../routes/settings.css"><script src="../../dashboard.js" defer></script><script src="../../organizations.js" defer></script></head><body class="cw-body" data-route="dashboard-settings-api-keys" hx-history="false"><div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+<aside class="cw-sidebar-slot">
+  <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+    <header class="cw-console-brand-row">
+      <a class="cw-brand cw-console-brand" href="index.html">
+        <img src="../../assets/console-logo.svg" alt="">
+        <span>codewire</span>
+      </a>
+      <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+      <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+    </header>
+    <div class="cw-console-org-switcher">
+      <details class="cw-menu cw-org-switcher">
+        <summary class="cw-button cw-button--outline cw-button--pill">
+          <span class="cw-org-initial" aria-hidden="true">A</span>
+          <span class="cw-org-switcher-label">Alpha team</span>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+        </summary>
+        <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+          <h2 class="cw-menu-heading">Organizations</h2>
+          <ul>
+            <li><a href="#alpha-team" aria-current="true" data-search-item data-search-text="Alpha team alpha-team">Alpha team<span class="cw-menu-meta">Owner</span></a></li>
+            <li><a href="#beta-lab" data-search-item data-search-text="Beta lab beta-lab">Beta lab<span class="cw-menu-meta">Member</span></a></li>
+            <li><a href="create-organization.html">＋ New Organization</a></li>
+          </ul>
+        </section>
+      </details>
+    </div>
+    <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="alpha-team">
+      <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+      <header class="cw-console-rail-heading">
+        <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+        <h2>Sandboxes</h2>
+        <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+        <details class="cw-menu cw-rail-filter" data-rail-filter>
+          <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+          <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+            <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+          </div>
+        </details>
+        <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+      </header>
+      <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
+  <ul class="cw-rail-list">
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000001 running private">
+          <span class="cw-rail-name">quiet-mesa</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for quiet-mesa" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
+    </li>
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000002 running private">
+          <span class="cw-rail-name">amber-loop</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for amber-loop" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
+    </li>
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000003 stopped private">
+          <span class="cw-rail-name">dry-harbor</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="neutral" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for dry-harbor" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for dry-harbor" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
+    </li>
+  </ul>
+      </div>
+    </section>
+    <ul class="cw-console-get-started">
+      <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
+      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+    </ul>
+    <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+      <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+      <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+    </div>
+    <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+    <div class="cw-console-footer">
+      <details class="cw-menu cw-account-menu">
+        <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+        <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+          <p class="cw-user-menu-identity">Codewire Owner</p>
+          <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+          <hr class="cw-menu-separator">
+          <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+        </div>
+      </details>
+    </div>
+    <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+      <form method="dialog" class="cw-command-shell">
+        <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+        <ul class="cw-command-results" data-quick-search-results>
+          <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+          <li><a href="#alpha-team" data-search-item data-search-text="organization Alpha team alpha-team">Organization · Alpha team</a></li><li><a href="#beta-lab" data-search-item data-search-text="organization Beta lab beta-lab">Organization · Beta lab</a></li>
+          <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
+          <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
+          <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
+          <li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000001 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000002 running">Sandbox · amber-loop</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000003 stopped">Sandbox · dry-harbor</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+          <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+          <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+        </ul>
+        <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+      </form>
+    </dialog>
+  </nav>
+</aside>
+<header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-menu"/></svg></button><a class="cw-brand" href="index.html"><img src="../../assets/console-logo.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+<button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+<aside class="cw-mobile-drawer">
+  <nav class="cw-sidebar cw-console-sidebar" aria-label="Main navigation">
+    <header class="cw-console-brand-row">
+      <a class="cw-brand cw-console-brand" href="index.html">
+        <img src="../../assets/console-logo.svg" alt="">
+        <span>codewire</span>
+      </a>
+      <button class="cw-icon-button" type="button" data-sidebar-close aria-label="Collapse navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+      <button class="cw-icon-button cw-sidebar-expand" type="button" data-sidebar-expand aria-label="Expand navigation"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sidebar"/></svg></button>
+    </header>
+    <div class="cw-console-org-switcher">
+      <details class="cw-menu cw-org-switcher">
+        <summary class="cw-button cw-button--outline cw-button--pill">
+          <span class="cw-org-initial" aria-hidden="true">A</span>
+          <span class="cw-org-switcher-label">Alpha team</span>
+          <svg class="cw-icon cw-org-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg>
+        </summary>
+        <section class="cw-menu-panel cw-menu-panel--fill cw-org-menu">
+          <h2 class="cw-menu-heading">Organizations</h2>
+          <ul>
+            <li><a href="#alpha-team" aria-current="true" data-search-item data-search-text="Alpha team alpha-team">Alpha team<span class="cw-menu-meta">Owner</span></a></li>
+            <li><a href="#beta-lab" data-search-item data-search-text="Beta lab beta-lab">Beta lab<span class="cw-menu-meta">Member</span></a></li>
+            <li><a href="create-organization.html">＋ New Organization</a></li>
+          </ul>
+        </section>
+      </details>
+    </div>
+    <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="alpha-team">
+      <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+      <header class="cw-console-rail-heading">
+        <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
+        <h2>Sandboxes</h2>
+        <button class="cw-icon-button cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention" title="Attention filter"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+        <details class="cw-menu cw-rail-filter" data-rail-filter>
+          <summary class="cw-icon-button" aria-label="Filter by status"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-filter"/></svg></summary>
+          <div class="cw-menu-panel cw-menu-panel--end" role="group" aria-label="Show Sandboxes">
+            <button class="cw-menu-item" type="button" data-rail-filter-value="all" aria-pressed="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>All</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="running" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Running</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="starting" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Starting</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="stopped" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Stopped</span></button>
+            <button class="cw-menu-item" type="button" data-rail-filter-value="failed" aria-pressed="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-check"/></svg><span>Failed</span></button>
+          </div>
+        </details>
+        <a class="cw-icon-button" href="sandboxes.html" aria-label="View all sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-expand"/></svg></a>
+      </header>
+      <div class="cw-console-rail" data-sandbox-rail data-rail-loading="false" data-rail-static-sessions="true">
+  <ul class="cw-rail-list">
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000001" data-rail-sandbox-name="quiet-mesa" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#quiet-mesa" data-search-item data-search-text="quiet-mesa 00000000-0000-0000-0000-000000000001 running private">
+          <span class="cw-rail-name">quiet-mesa</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for quiet-mesa" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for quiet-mesa" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in quiet-mesa"></ul>
+    </li>
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000002" data-rail-sandbox-name="amber-loop" data-rail-sandbox-state="running" data-rail-sandbox-state-label="running" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="false" data-rail-sandbox-can-stop="true" data-rail-sandbox-can-suspend="true" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="true" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="true">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#amber-loop" data-search-item data-search-text="amber-loop 00000000-0000-0000-0000-000000000002 running private">
+          <span class="cw-rail-name">amber-loop</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="success" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-action" type="button" data-rail-new-session aria-label="New session in amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for amber-loop" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for amber-loop" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in amber-loop"></ul>
+    </li>
+    <li class="cw-rail-item" data-rail-sandbox-id="00000000-0000-0000-0000-000000000003" data-rail-sandbox-name="dry-harbor" data-rail-sandbox-state="stopped" data-rail-sandbox-state-label="stopped" data-rail-sandbox-hibernated="false" data-rail-sandbox-suspended="false" data-rail-sandbox-can-start="true" data-rail-sandbox-can-stop="false" data-rail-sandbox-can-suspend="false" data-rail-sandbox-can-resume="false" data-rail-sandbox-can-hibernate="false" data-rail-sandbox-can-destroy="true" data-rail-sandbox-deleting="false" data-rail-sandbox-visibility="private" data-rail-expanded="false">
+      <div class="cw-rail-sandbox-head">
+        <a class="cw-rail-row" href="#dry-harbor" data-search-item data-search-text="dry-harbor 00000000-0000-0000-0000-000000000003 stopped private">
+          <span class="cw-rail-name">dry-harbor</span>
+          <span class="cw-rail-meta">
+            <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
+            <span class="cw-rail-count" data-rail-session-count hidden></span>
+            <span class="cw-rail-visibility" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span class="cw-sr-only">Private</span></span>
+            <span class="cw-rail-dot" data-tone="neutral" aria-hidden="true"></span>
+          </span>
+        </a>
+        <div class="cw-rail-actions">
+          <button class="cw-rail-more" type="button" data-rail-more aria-label="More actions for dry-harbor" aria-haspopup="menu" aria-expanded="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg></button>
+          <button class="cw-rail-action cw-rail-toggle" type="button" data-rail-toggle hidden aria-label="Toggle sessions for dry-harbor" aria-expanded="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-down"/></svg></button>
+        </div>
+      </div>
+      <ul class="cw-rail-sessions" data-rail-sessions hidden aria-label="Sessions in dry-harbor"></ul>
+    </li>
+  </ul>
+      </div>
+    </section>
+    <ul class="cw-console-get-started">
+      <li><a class="cw-nav-link" href="hosts.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-monitor"/></svg><span>Hosts</span></a></li>
+      <li><a class="cw-nav-link" href="#docs-getting-started"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-play-circle"/></svg><span>Get Started</span></a></li>
+      <li><a class="cw-nav-link" href="dashboard-updates.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-spark"/></svg><span>Updates</span></a></li>
+      <li><a class="cw-nav-link" href="#docs"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-book"/></svg><span>Documentation</span></a></li>
+    </ul>
+    <div class="cw-mobile-dock" data-mobile-dock role="toolbar" aria-label="Quick navigation">
+      <a class="cw-mobile-dock-item" href="settings-account.html" aria-label="Settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg></a>
+      <button class="cw-mobile-dock-item" type="button" data-quick-search-open aria-label="Search"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg></button>
+      <button class="cw-mobile-dock-item cw-rail-attention" type="button" data-rail-attention aria-pressed="false" aria-label="Show only sessions needing attention"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye"/></svg><span class="cw-rail-attention-dot" data-rail-attention-dot hidden aria-hidden="true"></span></button>
+    </div>
+    <div class="cw-sidebar-collapsed-rail" data-sidebar-collapsed-rail aria-label="Active Sandboxes"></div>
+    <div class="cw-console-footer">
+      <details class="cw-menu cw-account-menu">
+        <summary class="cw-button cw-button--ghost cw-button--pill"><span class="cw-org-initial" aria-hidden="true">C</span><span class="cw-account-name">Codewire Owner</span><svg class="cw-icon cw-account-chevrons" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevrons-up-down"/></svg></summary>
+        <div class="cw-menu-panel cw-menu-panel--fill cw-menu-panel--up">
+          <p class="cw-user-menu-identity">Codewire Owner</p>
+          <a class="cw-menu-item" href="settings-account.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-settings"/></svg><span>Settings</span></a>
+          <button class="cw-menu-item cw-theme-switch" type="button" data-theme-switch data-theme-current="system"><svg class="cw-icon cw-theme-icon cw-theme-icon--system" aria-hidden="true"><use href="../../assets/icons.svg#icon-auto"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--light" aria-hidden="true"><use href="../../assets/icons.svg#icon-sun"/></svg><svg class="cw-icon cw-theme-icon cw-theme-icon--dark" aria-hidden="true"><use href="../../assets/icons.svg#icon-moon"/></svg><span>Theme</span><span class="cw-menu-meta" data-theme-value>System</span></button>
+          <hr class="cw-menu-separator">
+          <form data-sign-out><input type="hidden" name="_csrf" value="fixture-csrf"><button class="cw-menu-item" type="button"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-log-out"/></svg><span>Sign Out</span></button></form>
+        </div>
+      </details>
+    </div>
+    <dialog class="cw-command" data-quick-search aria-label="Search Codewire">
+      <form method="dialog" class="cw-command-shell">
+        <div class="cw-command-input-row"><label class="cw-input-group"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-search"/></svg><input data-quick-search-input aria-label="Search Codewire" autocomplete="off" placeholder="Search navigation, organizations, and Sandboxes"></label><button class="cw-button cw-button--outline cw-button--small" value="cancel" aria-label="Close search">Esc</button></div>
+        <ul class="cw-command-results" data-quick-search-results>
+          <li><a href="index.html" data-search-item data-search-text="dashboard overview home">Dashboard</a></li>
+          <li><a href="#alpha-team" data-search-item data-search-text="organization Alpha team alpha-team">Organization · Alpha team</a></li><li><a href="#beta-lab" data-search-item data-search-text="organization Beta lab beta-lab">Organization · Beta lab</a></li>
+          <li><a href="sandboxes.html" data-search-item data-search-text="sandboxes environments all">All Sandboxes</a></li>
+          <li><a href="application-secrets.html" data-search-item data-search-text="application secrets projects organization">Application-secret projects</a></li>
+          <li><a href="application-secrets.html#organization-secrets" data-search-item data-search-text="organization application secrets">Organization application secrets</a></li>
+          <li><a href="#quiet-mesa" data-search-item data-search-text="sandbox quiet-mesa 00000000-0000-0000-0000-000000000001 running">Sandbox · quiet-mesa</a></li><li><a href="#amber-loop" data-search-item data-search-text="sandbox amber-loop 00000000-0000-0000-0000-000000000002 running">Sandbox · amber-loop</a></li><li><a href="#dry-harbor" data-search-item data-search-text="sandbox dry-harbor 00000000-0000-0000-0000-000000000003 stopped">Sandbox · dry-harbor</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="settings account security sessions">Settings</a></li>
+          <li><a href="settings-account.html" data-search-item data-search-text="personal account details security active sessions">Account</a></li>
+          <li><a href="settings-credentials.html" data-search-item data-search-text="personal credentials provider accounts github profiles git commit identity">Credentials</a></li>
+          <li><a href="settings-secrets.html" data-search-item data-search-text="personal application secrets">Personal application secrets</a></li>
+        </ul>
+        <p class="cw-command-empty" data-quick-search-empty hidden>No matching destination.</p>
+      </form>
+    </dialog>
+  </nav>
+</aside>
+<main class="cw-main"><header class="cw-console-header"><div class="cw-console-breadcrumb"><span>settings</span><span>/</span><strong>api keys</strong></div><div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mailto:support@codewire.sh?subject=%5BSupport%5D">Support</a></div></header><div class="cw-page cw-settings-page"><div class="cw-settings-layout"><aside class="cw-context-nav"><header class="cw-context-nav-heading"><h2>Settings</h2></header><nav class="cw-context-nav-links" aria-label="Settings"><h3 id="settings-personal-title" class="cw-section-label">Personal</h3><ul aria-labelledby="settings-personal-title"><li><a class="cw-nav-link" href="settings-account.html">Account</a></li><li><a class="cw-nav-link" href="settings-credentials.html">Credentials</a></li><li><a class="cw-nav-link" href="settings-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="settings-api-keys.html" aria-current="page">API keys</a></li><li><a class="cw-nav-link" href="settings-invitations.html">Invitations</a></li></ul><h3 id="settings-organization-title" class="cw-section-label">Organization · Alpha team</h3><ul aria-labelledby="settings-organization-title"><li><a class="cw-nav-link" href="sandboxes.html">Sandboxes</a></li><li><a class="cw-nav-link" href="/alpha-team/snapshots/">Snapshots <span class="cw-badge">Soon</span></a></li><li><a class="cw-nav-link" href="/alpha-team/presets/">Presets</a></li><li><a class="cw-nav-link" href="application-secrets.html">Secrets</a></li><li><a class="cw-nav-link" href="network-policies.html">Network policies</a></li><li><a class="cw-nav-link" href="/alpha-team/api-keys/">API keys</a></li><li><a class="cw-nav-link" href="organization-members.html">Members</a></li><li><a class="cw-nav-link" href="organization-billing.html">Billing</a></li></ul></nav></aside><div class="cw-settings-content cw-personal-api-keys-page">
 <header class="cw-page-header cw-page-header--stacked"><div class="cw-page-header-row"><div class="cw-page-title-row"><h1 class="cw-page-title">API keys</h1><span class="cw-badge">3<span class="cw-sr-only"> keys</span></span></div><button class="cw-button" type="button" data-dialog-open="create-personal-api-key" aria-haspopup="dialog" aria-controls="create-personal-api-key">Create key</button></div><p class="cw-page-description">Your API keys and user tokens for the CLI and SDK. Each key belongs to one organization.</p></header>
 <noscript><details class="cw-disclosure cw-credential-secondary" open><summary>Create key</summary><p>Choose the organization this key will belong to. The key will be shown once after creation.</p><form class="cw-form" id="fallback-create-personal-api-key-form" aria-label="Create API key" method="post" action="/settings/api-keys/_actions/create?cursor=fixture-page">
-<input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user">
-<div class="cw-field"><label class="cw-label" for="fallback-create-personal-api-key-org">Organization</label><select class="cw-select" id="fallback-create-personal-api-key-org" name="org_id" required><option value="" selected>Choose an organization</option><option value="fixture-org-alpha">Alpha team</option><option value="fixture-org-beta">Beta lab</option><option value="fixture-org-gamma">Gamma group</option><option value="fixture-org-delta">Delta space</option></select></div>
+<input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="permissions_configured" value="1">
+<div class="cw-field"><label class="cw-label" for="fallback-create-personal-api-key-org">Organization</label><select class="cw-select" id="fallback-create-personal-api-key-org" name="org_id" required><option value="" selected>Choose an organization</option><option value="fixture-org-alpha" data-can-admin="true">Alpha team</option><option value="fixture-org-beta" data-can-admin="false">Beta lab</option><option value="fixture-org-gamma" data-can-admin="true">Gamma group</option><option value="fixture-org-delta" data-can-admin="false">Delta space</option></select></div>
 <div class="cw-field"><label class="cw-label" for="fallback-create-personal-api-key-name">Name</label><input class="cw-input" id="fallback-create-personal-api-key-name" name="name" value="" maxlength="128" autocomplete="off" required></div>
 <div class="cw-field"><label class="cw-label" for="fallback-create-personal-api-key-expiration">Expiration</label><select class="cw-select" id="fallback-create-personal-api-key-expiration" name="expiration"><option value="never" selected>Never</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select></div>
+<fieldset class="cw-field cw-api-key-permissions"><legend class="cw-label">Permissions</legend><p class="cw-field-help">Every key can run commands, use files and run agents in the environments you can reach. Permissions control what the key can change.</p><div class="cw-api-key-permissions-list"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_environments" value="selected" checked><span><code>write:environments</code></span><span class="cw-choice-description">Create, update, start, stop, hibernate, resize and share environments.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_environments" value="selected" checked><span><code>delete:environments</code></span><span class="cw-choice-description">Delete environments.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_snapshots" value="selected" checked><span><code>write:snapshots</code></span><span class="cw-choice-description">Create and update snapshots.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_snapshots" value="selected" checked><span><code>delete:snapshots</code></span><span class="cw-choice-description">Delete snapshots.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_presets" value="selected" checked><span><code>write:presets</code></span><span class="cw-choice-description">Create and update presets.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_presets" value="selected" checked><span><code>delete:presets</code></span><span class="cw-choice-description">Delete presets.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_network_policies" value="selected" checked><span><code>write:network_policies</code></span><span class="cw-choice-description">Create and update network policies.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_network_policies" value="selected" checked><span><code>delete:network_policies</code></span><span class="cw-choice-description">Delete network policies.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_secrets" value="selected" checked><span><code>manage:secrets</code></span><span class="cw-choice-description">Manage organization secrets, projects and sandbox identities.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_mesh" value="selected" checked><span><code>manage:mesh</code></span><span class="cw-choice-description">Manage Mesh networks, groups, invites, nodes and key-value store.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_hosts" value="selected" checked><span><code>manage:hosts</code></span><span class="cw-choice-description">Enroll, rename and revoke hosts.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_members" value="selected"><span><code>manage:members</code></span><span class="cw-choice-description">Invite and remove members and change roles. Owners and admins only.</span></label></div></fieldset>
 <button class="cw-button" type="submit">Create key</button></form></details></noscript>
 <p class="cw-alert cw-alert--warning" role="status">API keys in Gamma group are temporarily unavailable. This does not mean you have no keys there.</p>
 <form class="cw-inventory-toolbar" role="search" aria-label="Filter API keys" method="get" action="/settings/api-keys/">
@@ -14,41 +318,55 @@
 <label class="cw-sr-only" for="api-key-organization">Organization</label><select class="cw-select" id="api-key-organization" name="organization"><option value="">All organizations</option><option value="fixture-org-alpha">Alpha team</option><option value="fixture-org-beta">Beta lab</option><option value="fixture-org-gamma">Gamma group</option><option value="fixture-org-delta">Delta space</option></select>
 <button class="cw-button cw-button--outline" type="submit">Filter</button>
 </form>
-<div class="cw-table-shell cw-table-shell--menus cw-table-shell--plain"><table class="cw-table"><caption class="cw-sr-only">Your API keys</caption>
-<thead><tr><th scope="col">Name</th><th scope="col">Organization</th><th scope="col">Status</th><th class="cw-table-secondary" scope="col">Last used</th><th class="cw-table-secondary" scope="col">Expires</th><th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th></tr></thead>
+<div class="cw-table-shell cw-table-shell--menus cw-table-shell--plain"><table class="cw-table cw-api-key-table"><caption class="cw-sr-only">Your API keys</caption>
+<thead><tr><th scope="col">Name</th><th scope="col">Organization</th><th class="cw-table-secondary" scope="col">Expires</th><th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th></tr></thead>
 <tbody>
-<tr><th scope="row"><span class="cw-cell-stack"><strong>CI pipeline</strong><code class="cw-key">cw_y-ci…</code></span></th><td><a href="/alpha-team/api-keys/">Alpha team</a></td><td><span class="cw-status cw-status--quiet" data-tone="success">Active</span></td><td class="cw-table-secondary">Never</td><td class="cw-table-secondary">Never</td>
+<tr class="cw-api-key-row">
+<th scope="row"><div class="cw-api-key-row-main"><div class="cw-api-key-row-heading"><strong class="cw-api-key-name">CI pipeline</strong><code class="cw-key">cw_y-ci…</code><span class="cw-status cw-status--quiet" data-tone="success">Active</span></div><div class="cw-api-key-row-meta"><button class="cw-link-button cw-api-key-permissions-trigger" type="button" popovertarget="api-key-1-1-permissions" popovertargetaction="show" data-field-help-trigger><span>2 permissions</span><span class="cw-sr-only"> for CI pipeline</span></button><div class="cw-field-help-popover cw-api-key-permissions-popover" id="api-key-1-1-permissions" popover="auto" data-field-help-popover><p class="cw-api-key-permissions-title">2 permissions</p><ul><li><code>write:environments</code></li><li><code>delete:environments</code></li></ul><p>Every key can run commands, use files and run agents in the environments you can reach.</p></div><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Never used</span></div></div></th>
+<td><a href="/alpha-team/api-keys/">Alpha team</a></td>
+<td class="cw-table-secondary">Never</td>
 <td class="cw-table-actions"><details class="cw-menu"><summary class="cw-icon-button" aria-label="Actions for CI pipeline">•••</summary><div class="cw-menu-panel cw-menu-panel--end"><ul>
 <li><form method="post" action="/settings/api-keys/_actions/toggle?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-alpha"><input type="hidden" name="key_id" value="fixture-key-ci"><input type="hidden" name="disabled" value="true"><button class="cw-menu-item" type="submit">Disable</button></form></li>
 <li><button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="api-key-1-1-delete" aria-haspopup="dialog" aria-controls="api-key-1-1-delete">Delete</button></li><li data-scriptless><form aria-label="Delete CI pipeline" method="post" action="/settings/api-keys/_actions/delete?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-alpha"><input type="hidden" name="key_id" value="fixture-key-ci"><button class="cw-menu-item cw-menu-danger" type="submit">Delete permanently</button></form></li>
-</ul></div></details></td></tr>
-<tr><th scope="row"><span class="cw-cell-stack"><strong>Old deploy</strong><code class="cw-key">cw_-old…</code></span></th><td><a href="/alpha-team/api-keys/">Alpha team</a></td><td><span class="cw-status cw-status--quiet" data-tone="danger">Expired</span></td><td class="cw-table-secondary">Never</td><td class="cw-table-secondary">Sep 17, 2026, 10:00 UTC</td>
+</ul></div></details></td>
+</tr>
+<tr class="cw-api-key-row">
+<th scope="row"><div class="cw-api-key-row-main"><div class="cw-api-key-row-heading"><strong class="cw-api-key-name">Old deploy</strong><code class="cw-key">cw_-old…</code><span class="cw-status cw-status--quiet" data-tone="danger">Expired</span></div><div class="cw-api-key-row-meta"><button class="cw-link-button cw-api-key-permissions-trigger" type="button" popovertarget="api-key-1-2-permissions" popovertargetaction="show" data-field-help-trigger><span>All (12)</span><span class="cw-sr-only"> permissions for Old deploy</span></button><div class="cw-field-help-popover cw-api-key-permissions-popover" id="api-key-1-2-permissions" popover="auto" data-field-help-popover><p class="cw-api-key-permissions-title">All 12 permissions</p><ul><li><code>write:environments</code></li><li><code>delete:environments</code></li><li><code>write:snapshots</code></li><li><code>delete:snapshots</code></li><li><code>write:presets</code></li><li><code>delete:presets</code></li><li><code>write:network_policies</code></li><li><code>delete:network_policies</code></li><li><code>manage:secrets</code></li><li><code>manage:mesh</code></li><li><code>manage:hosts</code></li><li><code>manage:members</code></li></ul><p>Every key can run commands, use files and run agents in the environments you can reach.</p></div><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Never used</span></div></div></th>
+<td><a href="/alpha-team/api-keys/">Alpha team</a></td>
+<td class="cw-table-secondary">Sep 17, 2026, 10:00 UTC</td>
 <td class="cw-table-actions"><details class="cw-menu"><summary class="cw-icon-button" aria-label="Actions for Old deploy">•••</summary><div class="cw-menu-panel cw-menu-panel--end"><ul>
 <li><button class="cw-menu-item cw-menu-danger" type="button" data-dialog-open="api-key-1-2-delete" aria-haspopup="dialog" aria-controls="api-key-1-2-delete">Delete</button></li><li data-scriptless><form aria-label="Delete Old deploy" method="post" action="/settings/api-keys/_actions/delete?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-alpha"><input type="hidden" name="key_id" value="fixture-key-old"><button class="cw-menu-item cw-menu-danger" type="submit">Delete permanently</button></form></li>
-</ul></div></details></td></tr>
-<tr><th scope="row"><span class="cw-cell-stack"><strong>Beta helper</strong><code class="cw-key">cw_beta…</code></span></th><td><a href="/beta-lab/api-keys/">Beta lab</a></td><td><span class="cw-status cw-status--quiet" data-tone="warning">Disabled</span></td><td class="cw-table-secondary">Never</td><td class="cw-table-secondary">Never</td>
+</ul></div></details></td>
+</tr>
+<tr class="cw-api-key-row">
+<th scope="row"><div class="cw-api-key-row-main"><div class="cw-api-key-row-heading"><strong class="cw-api-key-name">Beta helper</strong><code class="cw-key">cw_beta…</code><span class="cw-status cw-status--quiet" data-tone="warning">Disabled</span></div><div class="cw-api-key-row-meta"><button class="cw-link-button cw-api-key-permissions-trigger" type="button" popovertarget="api-key-2-1-permissions" popovertargetaction="show" data-field-help-trigger><span>None</span><span class="cw-sr-only"> — permissions for Beta helper</span></button><div class="cw-field-help-popover cw-api-key-permissions-popover" id="api-key-2-1-permissions" popover="auto" data-field-help-popover><p class="cw-api-key-permissions-title">No extra permissions</p><p>Every key can run commands, use files and run agents in the environments you can reach.</p></div><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Never used</span></div></div></th>
+<td><a href="/beta-lab/api-keys/">Beta lab</a></td>
+<td class="cw-table-secondary">Never</td>
 <td class="cw-table-actions"><details class="cw-menu"><summary class="cw-icon-button" aria-label="Actions for Beta helper">•••</summary><div class="cw-menu-panel cw-menu-panel--end"><ul>
 <li><form method="post" action="/settings/api-keys/_actions/toggle?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-beta"><input type="hidden" name="key_id" value="fixture-key-beta"><input type="hidden" name="disabled" value="false"><button class="cw-menu-item" type="submit">Enable</button></form></li>
-
-</ul></div></details></td></tr>
+</ul></div></details></td>
+</tr>
 </tbody></table></div>
 <p class="cw-settings-muted">Only organization owners and admins can delete keys.</p>
 <dialog class="cw-dialog cw-credential-dialog" data-dialog id="api-key-1-1-delete" aria-labelledby="api-key-1-1-delete-title"><header class="cw-dialog-header"><h2 id="api-key-1-1-delete-title">Delete CI pipeline?</h2></header><div class="cw-dialog-body"><p>Delete <strong>CI pipeline</strong> from <strong>Alpha team</strong>? All connections using this key are dropped when it is deleted.</p><form id="api-key-1-1-delete-form" method="post" action="/settings/api-keys/_actions/delete?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-alpha"><input type="hidden" name="key_id" value="fixture-key-ci"></form></div><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button cw-danger-button" type="submit" form="api-key-1-1-delete-form">Delete key</button></footer></dialog>
 <dialog class="cw-dialog cw-credential-dialog" data-dialog id="api-key-1-2-delete" aria-labelledby="api-key-1-2-delete-title"><header class="cw-dialog-header"><h2 id="api-key-1-2-delete-title">Delete Old deploy?</h2></header><div class="cw-dialog-body"><p>Delete <strong>Old deploy</strong> from <strong>Alpha team</strong>? All connections using this key are dropped when it is deleted.</p><form id="api-key-1-2-delete-form" method="post" action="/settings/api-keys/_actions/delete?cursor=fixture-page"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="org_id" value="fixture-org-alpha"><input type="hidden" name="key_id" value="fixture-key-old"></form></div><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button cw-danger-button" type="submit" form="api-key-1-2-delete-form">Delete key</button></footer></dialog>
-<dialog class="cw-dialog cw-credential-dialog" data-dialog id="create-personal-api-key" aria-labelledby="create-personal-api-key-title"><header class="cw-dialog-header"><h2 id="create-personal-api-key-title">Create API key</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header><div class="cw-dialog-body"><p>Choose the organization this key will belong to. The key will be shown once after creation.</p><form data-dirty-guard class="cw-form" id="create-personal-api-key-form" aria-label="Create API key" method="post" action="/settings/api-keys/_actions/create?cursor=fixture-page">
-<input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user">
-<div class="cw-field"><label class="cw-label" for="create-personal-api-key-org">Organization</label><select class="cw-select" id="create-personal-api-key-org" name="org_id" required><option value="" selected>Choose an organization</option><option value="fixture-org-alpha">Alpha team</option><option value="fixture-org-beta">Beta lab</option><option value="fixture-org-gamma">Gamma group</option><option value="fixture-org-delta">Delta space</option></select></div>
+<dialog class="cw-dialog cw-credential-dialog cw-api-key-dialog" data-dialog id="create-personal-api-key" aria-labelledby="create-personal-api-key-title"><header class="cw-dialog-header"><h2 id="create-personal-api-key-title">Create API key</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close" title="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></header><div class="cw-dialog-body"><p>Choose the organization this key will belong to. The key will be shown once after creation.</p><form data-dirty-guard class="cw-form" id="create-personal-api-key-form" aria-label="Create API key" method="post" action="/settings/api-keys/_actions/create?cursor=fixture-page">
+<input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-current-user"><input type="hidden" name="permissions_configured" value="1">
+<div class="cw-field"><label class="cw-label" for="create-personal-api-key-org">Organization</label><select class="cw-select" id="create-personal-api-key-org" name="org_id" data-api-key-org-select required><option value="" selected>Choose an organization</option><option value="fixture-org-alpha" data-can-admin="true">Alpha team</option><option value="fixture-org-beta" data-can-admin="false">Beta lab</option><option value="fixture-org-gamma" data-can-admin="true">Gamma group</option><option value="fixture-org-delta" data-can-admin="false">Delta space</option></select></div>
 <div class="cw-field"><label class="cw-label" for="create-personal-api-key-name">Name</label><input class="cw-input" id="create-personal-api-key-name" name="name" value="" maxlength="128" autocomplete="off" required></div>
 <div class="cw-field"><label class="cw-label" for="create-personal-api-key-expiration">Expiration</label><select class="cw-select" id="create-personal-api-key-expiration" name="expiration"><option value="never" selected>Never</option><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select></div>
+<fieldset class="cw-field cw-api-key-permissions" data-api-key-permissions><legend class="cw-label">Permissions</legend><p class="cw-field-help">Every key can run commands, use files and run agents in the environments you can reach. Permissions control what the key can change.</p><div class="cw-api-key-permissions-actions"><button class="cw-text-action" type="button" data-api-key-permissions-select-all>Select all</button><button class="cw-text-action" type="button" data-api-key-permissions-clear-all>Clear all</button></div><div class="cw-api-key-permissions-list"><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_environments" value="selected" data-api-key-permission checked><span><code>write:environments</code></span><span class="cw-choice-description">Create, update, start, stop, hibernate, resize and share environments.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_environments" value="selected" data-api-key-permission checked><span><code>delete:environments</code></span><span class="cw-choice-description">Delete environments.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_snapshots" value="selected" data-api-key-permission checked><span><code>write:snapshots</code></span><span class="cw-choice-description">Create and update snapshots.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_snapshots" value="selected" data-api-key-permission checked><span><code>delete:snapshots</code></span><span class="cw-choice-description">Delete snapshots.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_presets" value="selected" data-api-key-permission checked><span><code>write:presets</code></span><span class="cw-choice-description">Create and update presets.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_presets" value="selected" data-api-key-permission checked><span><code>delete:presets</code></span><span class="cw-choice-description">Delete presets.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_write_network_policies" value="selected" data-api-key-permission checked><span><code>write:network_policies</code></span><span class="cw-choice-description">Create and update network policies.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_delete_network_policies" value="selected" data-api-key-permission checked><span><code>delete:network_policies</code></span><span class="cw-choice-description">Delete network policies.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_secrets" value="selected" data-api-key-permission checked><span><code>manage:secrets</code></span><span class="cw-choice-description">Manage organization secrets, projects and sandbox identities.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_mesh" value="selected" data-api-key-permission checked><span><code>manage:mesh</code></span><span class="cw-choice-description">Manage Mesh networks, groups, invites, nodes and key-value store.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_hosts" value="selected" data-api-key-permission checked><span><code>manage:hosts</code></span><span class="cw-choice-description">Enroll, rename and revoke hosts.</span></label><label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="perm_manage_members" value="selected" data-api-key-permission data-api-key-admin-permission><span><code>manage:members</code></span><span class="cw-choice-description">Invite and remove members and change roles. Owners and admins only.</span></label></div></fieldset>
 </form></div><footer class="cw-dialog-actions"><button class="cw-button" type="submit" form="create-personal-api-key-form">Create key</button></footer></dialog>
 <nav class="cw-session-pagination" aria-label="Organization pages"><a href="settings-api-keys.html">First page</a><a href="settings-api-keys.html?cursor=fixture-next">Next page</a></nav>
 <section id="user-tokens" class="cw-section" aria-labelledby="user-tokens-title">
 <header class="cw-section-header"><div><h2 id="user-tokens-title" class="cw-section-title">User tokens</h2><p class="cw-section-description">Tokens from <code>cw auth token</code> act as you until they expire or you revoke them.</p></div></header>
-<ul class="cw-row-list cw-user-tokens">
-<li class="cw-user-token"><header><h3>User token</h3><code>user-token-ci</code><p>Created Sep 15, 2026, 08:30 UTC · Expires Oct 15, 2026, 08:30 UTC · Last used Sep 16, 2026, 09:45 UTC</p></header><button class="cw-text-action" type="button" data-dialog-open="revoke-user-token-ci" aria-haspopup="dialog" aria-controls="revoke-user-token-ci">Revoke</button>
-<dialog class="cw-dialog" data-dialog id="revoke-user-token-ci" aria-labelledby="revoke-user-token-title-ci"><header class="cw-dialog-header"><h2 id="revoke-user-token-title-ci">Revoke user token?</h2></header><div class="cw-dialog-body"><p>Anything using <code>user-token-ci</code> stops working at once.</p></div><form method="post" action="/settings/api-keys/_actions/user-tokens/revoke"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-account"><input type="hidden" name="token_id" value="user-token-ci"><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button" type="submit">Revoke token</button></footer></form></dialog></li>
-<li class="cw-user-token"><header><h3>User token <span class="cw-status cw-status--quiet cw-status--sentence" data-tone="warning">Never expires</span></h3><code>user-token-script</code><p>Created Sep 16, 2026, 10:00 UTC · Never used</p></header><button class="cw-text-action" type="button" data-dialog-open="revoke-user-token-script" aria-haspopup="dialog" aria-controls="revoke-user-token-script">Revoke</button>
-<dialog class="cw-dialog" data-dialog id="revoke-user-token-script" aria-labelledby="revoke-user-token-title-script"><header class="cw-dialog-header"><h2 id="revoke-user-token-title-script">Revoke user token?</h2></header><div class="cw-dialog-body"><p>Anything using <code>user-token-script</code> stops working at once.</p></div><form method="post" action="/settings/api-keys/_actions/user-tokens/revoke"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-account"><input type="hidden" name="token_id" value="user-token-script"><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button" type="submit">Revoke token</button></footer></form></dialog></li>
-</ul>
+<div class="cw-table-shell cw-table-shell--menus cw-table-shell--plain"><table class="cw-table cw-api-key-table"><caption class="cw-sr-only">Your user tokens</caption>
+<thead><tr><th scope="col">Token</th><th scope="col">Expires</th><th class="cw-table-actions" scope="col"><span class="cw-sr-only">Actions</span></th></tr></thead>
+<tbody>
+<tr class="cw-user-token"><th scope="row"><div class="cw-api-key-row-main"><div class="cw-api-key-row-heading"><strong class="cw-api-key-name">User token</strong><code class="cw-key">user-token-ci</code></div><div class="cw-api-key-row-meta"><span>Created Sep 15, 2026, 08:30 UTC</span><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Last used Sep 16, 2026, 09:45 UTC</span></div></div></th><td class="cw-user-token-expires">Oct 15, 2026, 08:30 UTC</td><td class="cw-table-actions"><button class="cw-text-action" type="button" data-dialog-open="revoke-user-token-ci" aria-haspopup="dialog" aria-controls="revoke-user-token-ci">Revoke</button></td></tr>
+<tr class="cw-user-token"><th scope="row"><div class="cw-api-key-row-main"><div class="cw-api-key-row-heading"><strong class="cw-api-key-name">User token</strong><code class="cw-key">user-token-script</code></div><div class="cw-api-key-row-meta"><span>Created Sep 16, 2026, 10:00 UTC</span><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Never used</span></div></div></th><td class="cw-user-token-expires"><span class="cw-status cw-status--quiet cw-status--sentence" data-tone="warning">Never expires</span></td><td class="cw-table-actions"><button class="cw-text-action" type="button" data-dialog-open="revoke-user-token-script" aria-haspopup="dialog" aria-controls="revoke-user-token-script">Revoke</button></td></tr>
+</tbody></table></div>
+<dialog class="cw-dialog" data-dialog id="revoke-user-token-ci" aria-labelledby="revoke-user-token-title-ci"><header class="cw-dialog-header"><h2 id="revoke-user-token-title-ci">Revoke user token?</h2></header><div class="cw-dialog-body"><p>Anything using <code>user-token-ci</code> stops working at once.</p></div><form method="post" action="/settings/api-keys/_actions/user-tokens/revoke"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-account"><input type="hidden" name="token_id" value="user-token-ci"><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button" type="submit">Revoke token</button></footer></form></dialog>
+<dialog class="cw-dialog" data-dialog id="revoke-user-token-script" aria-labelledby="revoke-user-token-title-script"><header class="cw-dialog-header"><h2 id="revoke-user-token-title-script">Revoke user token?</h2></header><div class="cw-dialog-body"><p>Anything using <code>user-token-script</code> stops working at once.</p></div><form method="post" action="/settings/api-keys/_actions/user-tokens/revoke"><input type="hidden" name="_csrf" value="design-fixture-only"><input type="hidden" name="account_id" value="fixture-account"><input type="hidden" name="token_id" value="user-token-script"><footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button><button class="cw-button" type="submit">Revoke token</button></footer></form></dialog>
 </section>
 </div></div></div></main></div></body></html>

@@ -6,14 +6,19 @@ use std::{collections::HashSet, fmt, time::Duration};
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    ApiKey, ApiKeyServiceClient, CreateApiKeyRequest, CreateApiKeyResponse, DeleteApiKeyRequest,
-    ListApiKeysRequest, ListApiKeysResponse, ListOrganizationsRequest, ListOrganizationsResponse,
-    OrganizationServiceClient, UpdateApiKeyRequest,
+    ApiKey, ApiKeyPermissionList, ApiKeyServiceClient, CreateApiKeyRequest, CreateApiKeyResponse,
+    DeleteApiKeyRequest, ListApiKeysRequest, ListApiKeysResponse, ListOrganizationsRequest,
+    ListOrganizationsResponse, OrganizationServiceClient, UpdateApiKeyRequest,
 };
+use codewire_server_core::auth::ApiKeyPermission;
 use connectrpc::{ConnectError, client::ClientConfig};
 
 use crate::{
-    account_sessions::valid_id, state::AppState, transport::BrowserTransport, view::OrganizationRow,
+    account_sessions::valid_id,
+    api_key_permissions::{canonical_permission_names, valid_permission_names},
+    state::AppState,
+    transport::BrowserTransport,
+    view::OrganizationRow,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -210,6 +215,7 @@ fn validate_key_metadata(row: &ApiKey, org_id: &str) -> Result<(), ConnectError>
             .scopes
             .iter()
             .any(|scope| scope.len() > MAX_SCOPE_BYTES || scope.chars().any(char::is_control))
+        || !valid_permission_names(&row.permissions)
         || row.created_by_name.len() > MAX_TEXT_BYTES
         || row.created_by_email.len() > MAX_TEXT_BYTES
         || row.created_at.as_option().is_none()
@@ -238,6 +244,7 @@ pub(crate) async fn create_for_user(
     user_id: &str,
     name: &str,
     expires_in_days: Option<i32>,
+    permissions: Option<&[ApiKeyPermission]>,
 ) -> Result<CreatedPersonalApiKey, ConnectError> {
     validate_actor(org_id, user_id)?;
     let name = name.trim();
@@ -252,11 +259,24 @@ pub(crate) async fn create_for_user(
             org_id: org_id.to_owned(),
             name: name.to_owned(),
             expires_in_days,
+            permissions: permissions
+                .map(|selected| ApiKeyPermissionList {
+                    names: canonical_permission_names(selected),
+                    ..Default::default()
+                })
+                .into(),
             ..Default::default()
         })
         .await?
         .into_owned();
-    created_key(response, org_id, user_id, name, expires_in_days)
+    created_key(
+        response,
+        org_id,
+        user_id,
+        name,
+        expires_in_days,
+        permissions,
+    )
 }
 
 fn created_key(
@@ -265,6 +285,7 @@ fn created_key(
     user_id: &str,
     name: &str,
     expires_in_days: Option<i32>,
+    requested_permissions: Option<&[ApiKeyPermission]>,
 ) -> Result<CreatedPersonalApiKey, ConnectError> {
     let metadata = response
         .api_key
@@ -281,6 +302,8 @@ fn created_key(
         || metadata.last_used_at.as_option().is_some()
         || metadata.expires_at.as_option().is_some() != expires_in_days.is_some()
         || !metadata.scopes.is_empty()
+        || requested_permissions
+            .is_some_and(|asked| metadata.permissions != canonical_permission_names(asked))
         || raw_suffix.len() != 64
         || !raw_suffix
             .bytes()
@@ -555,10 +578,43 @@ mod tests {
             "actor_opaque-1",
             "Personal key",
             None,
+            None,
         )
         .unwrap();
         assert_eq!(valid.metadata, key());
         assert_eq!(valid.key.len(), 67);
+        let mut with_permissions = created();
+        with_permissions
+            .api_key
+            .as_option_mut()
+            .unwrap()
+            .permissions = vec!["write:environments".into(), "manage:mesh".into()];
+        let requested = [
+            ApiKeyPermission::WriteEnvironments,
+            ApiKeyPermission::ManageMesh,
+        ];
+        assert!(
+            created_key(
+                with_permissions.clone(),
+                "org_opaque-1",
+                "actor_opaque-1",
+                "Personal key",
+                None,
+                Some(&requested),
+            )
+            .is_ok()
+        );
+        assert!(
+            created_key(
+                with_permissions,
+                "org_opaque-1",
+                "actor_opaque-1",
+                "Personal key",
+                None,
+                Some(&[ApiKeyPermission::WriteEnvironments]),
+            )
+            .is_err()
+        );
         for field in [
             "missing",
             "actor",
@@ -570,6 +626,8 @@ mod tests {
             "expiry",
             "disabled",
             "scopes",
+            "unknown-permission",
+            "duplicate-permission",
         ] {
             let mut response = created();
             match field {
@@ -590,7 +648,16 @@ mod tests {
                     response.api_key.as_option_mut().unwrap().disabled_at =
                         Some(Default::default()).into()
                 }
-                _ => response.api_key.as_option_mut().unwrap().scopes = vec!["unexpected".into()],
+                "scopes" => {
+                    response.api_key.as_option_mut().unwrap().scopes = vec!["unexpected".into()]
+                }
+                "unknown-permission" => {
+                    response.api_key.as_option_mut().unwrap().permissions = vec!["admin".into()]
+                }
+                _ => {
+                    response.api_key.as_option_mut().unwrap().permissions =
+                        vec!["write:environments".into(), "write:environments".into()]
+                }
             }
             assert!(
                 created_key(
@@ -598,7 +665,8 @@ mod tests {
                     "org_opaque-1",
                     "actor_opaque-1",
                     "Personal key",
-                    None
+                    None,
+                    None,
                 )
                 .is_err()
             );
@@ -647,6 +715,7 @@ mod tests {
             "actor_opaque-1",
             "Personal key",
             None,
+            None,
         )
         .unwrap();
         let rendered = format!("{created:?}");
@@ -661,6 +730,7 @@ mod tests {
             "org_opaque-1",
             "actor_opaque-1",
             "Personal key",
+            None,
             None,
         )
         .unwrap_err();

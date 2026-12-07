@@ -61,11 +61,13 @@ fn each_token_shows_its_dates_and_one_that_never_expires_is_marked() {
     let body = render(&view);
     let created = time("2026-11-20T09:00:00Z");
     assert!(body.contains(&format!(
-        "<code>token-a</code><p>Created {created} · Expires {} · Last used {}</p>",
-        view.tokens[0].expires, view.tokens[0].last_used
+        r#"<code class="cw-key">token-a</code></div><div class="cw-api-key-row-meta"><span>Created {created}</span><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Last used {}</span></div></div></th>
+<td class="cw-user-token-expires">{}</td>"#,
+        view.tokens[0].last_used, view.tokens[0].expires
     )));
     assert!(body.contains(&format!(
-        r#"User token <span class="cw-status cw-status--quiet cw-status--sentence" data-tone="warning">Never expires</span></h3><code>token-b</code><p>Created {created} · Never used</p>"#
+        r#"<code class="cw-key">token-b</code></div><div class="cw-api-key-row-meta"><span>Created {created}</span><span class="cw-api-key-row-sep" aria-hidden="true">·</span><span>Never used</span></div></div></th>
+<td class="cw-user-token-expires"><span class="cw-status cw-status--quiet cw-status--sentence" data-tone="warning">Never expires</span></td>"#
     )));
     assert_eq!(body.matches("Never expires").count(), 1);
     assert!(body.contains(r#"action="/settings/api-keys/_actions/user-tokens/revoke""#));

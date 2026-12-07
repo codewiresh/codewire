@@ -5,7 +5,7 @@ import { artifactScreenshot, expect, test, type Locator, type Page } from "./hel
 test.use({ storageState: { cookies: [], origins: [] } });
 const fixture = (suffix = "") => `${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/settings-api-keys${suffix}.html`;
 const action = (owner: Page | Locator, name: string) => owner.getByRole("button", { name, exact: true });
-const row = (page: Page, name: string) => page.getByRole("row").filter({ has: page.locator("th strong").getByText(name, { exact: true }) });
+const row = (page: Page, name: string) => page.locator(".cw-api-key-row").filter({ has: page.locator(".cw-api-key-name").getByText(name, { exact: true }) });
 const rowMenu = async (owner: Locator) => {
   const menu = owner.locator("details.cw-menu");
   await menu.locator(":scope > summary").click();
@@ -54,16 +54,48 @@ test("one inventory lists every key with its organization, status and permitted 
   await expect(page.locator("main")).not.toContainText(" · alpha-team");
   await expect(page.locator("main")).not.toContainText("Scope");
   const desktop = (page.viewportSize()?.width || 0) >= 1024;
-  // Phones keep the name, organization, status and actions; dates are secondary.
-  await expect(page.getByRole("columnheader")).toHaveText(desktop
-    ? ["Name", "Organization", "Status", "Last used", "Expires", "Actions"]
-    : ["Name", "Organization", "Status", "Actions"]);
+  const apiKeysTable = page.getByRole("table", { name: "Your API keys", exact: true });
+  await expect(apiKeysTable).toBeVisible();
+  // Dedicated Organization and Expires columns (Expires secondary on phones); key name + metadata stacked on the left.
+  await expect(apiKeysTable.getByRole("columnheader")).toHaveText(desktop
+    ? ["Name", "Organization", "Expires", "Actions"]
+    : ["Name", "Organization", "Actions"]);
   const ci = row(page, "CI pipeline");
   await expect(ci.getByRole("cell").first()).toHaveText("Alpha team");
   await expect(ci.getByRole("link", { name: "Alpha team", exact: true })).toHaveAttribute("href", "/alpha-team/api-keys/");
   await expect(ci).toContainText("cw_y-ci…");
   await expect(ci).toContainText("Active");
-  if (desktop) expect(await ci.evaluate((node) => node.getBoundingClientRect().height)).toBeLessThan(80);
+  await expect(ci).toContainText("2 permissions");
+  await expect(ci).toContainText("Never used");
+  await expect(row(page, "Old deploy")).toContainText("All (12)");
+  if (desktop) {
+    await expect(ci).toContainText("Never");
+    await expect(row(page, "Old deploy")).toContainText("Sep 17, 2026, 10:00 UTC");
+  }
+  await expect(row(page, "Beta helper")).toContainText("None");
+  // Left-hand name stack keeps generous room on desktop without squishing.
+  const headingWidth = await ci.locator(".cw-api-key-row-heading").evaluate((node) => node.getBoundingClientRect().width);
+  if (desktop) {
+    expect(headingWidth).toBeGreaterThan(380);
+    expect(await ci.evaluate((node) => node.getBoundingClientRect().height)).toBeLessThan(90);
+  } else {
+    expect(headingWidth).toBeGreaterThan(150);
+  }
+  await ci.getByRole("button", { name: "2 permissions for CI pipeline", exact: true }).click();
+  const popover = page.locator("#api-key-1-1-permissions");
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText("write:environments");
+  await expect(popover).toContainText("delete:environments");
+  await expect(popover).toContainText("Every key can run commands, use files and run agents in the environments you can reach.");
+  await page.keyboard.press("Escape");
+  await expect(popover).toBeHidden();
+  // User tokens share the dedicated Expires column so "Never expires" sits cleanly apart from the title.
+  const userTokensTable = page.getByRole("table", { name: "Your user tokens", exact: true });
+  await expect(userTokensTable.getByRole("columnheader")).toHaveText(["Token", "Expires", "Actions"]);
+  const foreverToken = userTokensTable.locator(".cw-user-token").filter({ hasText: "user-token-script" });
+  const tokenTitleRight = await foreverToken.locator(".cw-api-key-name").evaluate((node) => node.getBoundingClientRect().right);
+  const neverExpiresLeft = await foreverToken.locator(".cw-user-token-expires .cw-status").evaluate((node) => node.getBoundingClientRect().left);
+  expect(neverExpiresLeft - tokenTitleRight).toBeGreaterThanOrEqual(desktop ? 100 : 16);
   await expectMenu(ci, ["Disable", "Delete"]);
   await expectMenu(row(page, "Old deploy"), ["Delete"]);
   await expectMenu(row(page, "Beta helper"), ["Enable"]);
@@ -104,12 +136,24 @@ test("Create requires an explicit organization, one footer and preserves dirty d
   const owner = page.getByRole("dialog", { name: "Create API key", exact: true });
   await expect(owner.locator(".cw-dialog-header [data-dialog-close]")).toHaveCount(1);
   await expect(owner.locator("[data-dialog-close]")).toHaveCount(1);
+  await expect(owner).toContainText("Every key can run commands, use files and run agents in the environments you can reach.");
   await expect(owner.getByLabel("Organization", { exact: true })).toHaveValue("");
   await owner.getByLabel("Name", { exact: true }).fill("Native test key");
   await action(owner, "Create key").click();
   expect(posts).toHaveLength(0);
+  // Selecting an admin org enables manage:members; switching to a member org disables and unchecks it.
+  const manageMembers = owner.locator('input[name="perm_manage_members"]');
+  await owner.getByLabel("Organization", { exact: true }).selectOption("fixture-org-alpha");
+  await expect(manageMembers).toBeEnabled();
+  await manageMembers.check();
+  await expect(manageMembers).toBeChecked();
   await owner.getByLabel("Organization", { exact: true }).selectOption("fixture-org-beta");
+  await expect(manageMembers).toBeDisabled();
+  await expect(manageMembers).not.toBeChecked();
   await owner.getByLabel("Expiration", { exact: true }).selectOption("30");
+  await action(owner, "Clear all").click();
+  await owner.locator('input[name="perm_write_environments"]').check();
+  await owner.locator('input[name="perm_manage_mesh"]').check();
   await action(owner, "Close").click();
   const confirm = page.getByRole("dialog", { name: "Discard changes?", exact: true });
   await expect(action(confirm, "Keep editing")).toBeFocused();
@@ -120,7 +164,14 @@ test("Create requires an explicit organization, one footer and preserves dirty d
   await artifactScreenshot(page, "create-personal-api-key.png");
   await submit.click();
   await expect.poll(() => posts.length).toBe(1);
-  expect(posts[0]).toEqual(submitted("create", { org_id: "fixture-org-beta", name: "Native test key", expiration: "30" }));
+  expect(posts[0]).toEqual(submitted("create", {
+    org_id: "fixture-org-beta",
+    name: "Native test key",
+    expiration: "30",
+    permissions_configured: "1",
+    perm_write_environments: "selected",
+    perm_manage_mesh: "selected",
+  }));
   await fits(page);
 });
 
@@ -147,28 +198,33 @@ test("menu actions and the Delete confirmation submit exact key and organization
 
 test("unavailable organization inventory is not confused with no memberships", { tag: "@mobile" }, async ({ page }) => {
   await page.goto(fixture("-unavailable"));
-  await expect(page.getByRole("status")).toContainText("does not mean you have no keys");
-  await expect(action(page, "Create key")).toBeDisabled();
-  await expect(page.locator("form:not([data-sign-out])")).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "New organization", exact: true })).toHaveCount(0);
+  const main = page.locator("main");
+  await expect(main.getByRole("status")).toContainText("does not mean you have no keys");
+  await expect(action(main, "Create key")).toBeDisabled();
+  await expect(main.locator("form")).toHaveCount(0);
+  await expect(main.getByRole("link", { name: "New organization", exact: true })).toHaveCount(0);
   await page.goto(fixture("-empty"));
-  await expect(page.getByText("Join or create an organization before creating an API key.")).toBeVisible();
-  await expect(page.getByRole("link", { name: "New organization", exact: true })).toHaveAttribute("href", "/organizations/new/");
-  await expect(action(page, "Create key")).toBeDisabled();
-  await expect(page.locator("form:not([data-sign-out])")).toHaveCount(0);
+  await expect(main.getByText("Join or create an organization before creating an API key.")).toBeVisible();
+  await expect(main.getByRole("link", { name: "New organization", exact: true })).toHaveAttribute("href", "/organizations/new/");
+  await expect(action(main, "Create key")).toBeDisabled();
+  await expect(main.locator("form")).toHaveCount(0);
   await fits(page);
 });
 
 test("one-time reveal replaces inventory, supports copy and clears only its raw value on pagehide", { tag: "@mobile" }, async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(fixture("-one-time"));
+  const main = page.locator("main");
   await expect(page.locator("body")).toHaveAttribute("hx-history", "false");
-  const value = page.locator("[data-one-time-api-key]");
+  const value = main.locator("[data-one-time-api-key]");
   await expect(value).toHaveCount(1);
   await expect(value).toHaveText(syntheticKey);
-  await expect(page.locator("table, form:not([data-sign-out]), dialog")).toHaveCount(0);
-  await expect(action(page, "Create key")).toHaveCount(0);
-  await expect(page.getByRole("link", { name: "Done", exact: true })).toHaveAttribute("href", "settings-api-keys.html");
+  await expect(main.locator("[data-api-key-reveal]")).toContainText("write:environments");
+  await expect(main.locator("[data-api-key-reveal]")).toContainText("delete:environments");
+  await expect(main.locator("[data-api-key-reveal]")).toContainText("Every key can run commands, use files and run agents in the environments you can reach.");
+  await expect(main.locator("table, form, dialog")).toHaveCount(0);
+  await expect(action(main, "Create key")).toHaveCount(0);
+  await expect(main.getByRole("link", { name: "Done", exact: true })).toHaveAttribute("href", "settings-api-keys.html");
   const copy = page.locator("[data-copy-api-key]");
   await copy.click();
   await expect(copy).toHaveText("Copied");
@@ -193,12 +249,29 @@ test.describe("without JavaScript", () => {
     const posts = await capturePosts(page);
     for (const launcher of await page.locator("[data-dialog-open]").all()) await expect(launcher).toBeHidden();
     const form = page.getByRole("form", { name: "Create API key", exact: true });
+    await expect(form).toContainText("Every key can run commands, use files and run agents in the environments you can reach.");
     await form.getByLabel("Organization", { exact: true }).selectOption("fixture-org-alpha");
     await form.getByLabel("Name", { exact: true }).fill("No JS key");
     await form.getByLabel("Expiration", { exact: true }).selectOption("60");
     await action(form, "Create key").click();
     await expect.poll(() => posts.length).toBe(1);
-    expect(posts[0]).toEqual(submitted("create", { org_id: "fixture-org-alpha", name: "No JS key", expiration: "60" }));
+    expect(posts[0]).toEqual(submitted("create", {
+      org_id: "fixture-org-alpha",
+      name: "No JS key",
+      expiration: "60",
+      permissions_configured: "1",
+      perm_write_environments: "selected",
+      perm_delete_environments: "selected",
+      perm_write_snapshots: "selected",
+      perm_delete_snapshots: "selected",
+      perm_write_presets: "selected",
+      perm_delete_presets: "selected",
+      perm_write_network_policies: "selected",
+      perm_delete_network_policies: "selected",
+      perm_manage_secrets: "selected",
+      perm_manage_mesh: "selected",
+      perm_manage_hosts: "selected",
+    }));
     const menu = await rowMenu(row(page, "CI pipeline"));
     await expect(menuItems(menu).filter({ visible: true })).toHaveText(["Disable", "Delete permanently"]);
     await action(menu, "Delete permanently").click();
@@ -215,7 +288,7 @@ test.describe("without JavaScript", () => {
     await expect(page.locator("[data-copy-api-key]")).toBeHidden();
     await value.click();
     expect(await page.evaluate(() => window.getSelection()?.toString())).toBe(syntheticKey);
-    await expect(page.locator("form:not([data-sign-out]), dialog")).toHaveCount(0);
+    await expect(page.locator("main").locator("form, dialog")).toHaveCount(0);
     await page.getByRole("link", { name: "Done", exact: true }).click();
     await expect(page.getByRole("table", { name: "Your API keys", exact: true })).toBeVisible();
     await expect(page.locator("[data-one-time-api-key]")).toHaveCount(0);

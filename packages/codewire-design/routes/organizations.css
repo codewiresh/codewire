@@ -13,6 +13,10 @@
 [data-dashboard-app] .cw-org-management-layout .cw-org-content { gap: var(--space-4); }
 
 .cw-org-dialog { width: min(var(--dialog-width), calc(100vw - var(--space-8))); }
+.cw-api-key-reveal-details { display: grid; gap: var(--space-2); margin: 0; font-size: var(--text-secondary); }
+.cw-api-key-reveal-details div { display: grid; grid-template-columns: var(--control-width-sm) minmax(0, 1fr); gap: var(--space-3); }
+.cw-api-key-reveal-details dt { color: var(--fg-tertiary); }
+.cw-api-key-reveal-details dd { margin: 0; overflow-wrap: anywhere; }
 .cw-org-form { display: grid; gap: var(--space-3); }
 .cw-org-form-row { display: grid; grid-template-columns: minmax(0, 1fr) var(--control-width-sm) auto; align-items: start; gap: var(--space-3); }
 .cw-org-invite-fields { display: grid; grid-template-columns: minmax(0, 1fr) var(--control-width-sm); align-items: start; gap: var(--space-3); }
