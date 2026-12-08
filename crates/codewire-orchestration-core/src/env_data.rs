@@ -55,6 +55,90 @@ pub struct EnvironmentRow {
         Result<codewire_access::ManagedCredentialClients, PlatformProjectionSelectionError>,
 }
 
+/// Inputs already known in memory immediately after a plain `insert_environment`
+/// commits, used to construct a candidate [`EnvironmentRow`] at generation 1
+/// without re-querying Postgres.
+#[derive(Debug, Clone)]
+pub struct PlainInlineEnvironmentInput {
+    pub id: String,
+    pub org_id: String,
+    pub created_by: String,
+    pub preset_id: Option<String>,
+    pub env_type: String,
+    pub state: String,
+    pub desired_state: String,
+    pub cpu_millicores: i32,
+    pub memory_mb: i32,
+    pub disk_gb: i32,
+    pub isolation_tier: String,
+    pub dedicated_cpu: bool,
+    pub systemd_workspace: bool,
+    pub runtime_profile: String,
+    pub systemd_environments_enabled: bool,
+    pub ttl_seconds: Option<i32>,
+    pub project_spec: ProjectSpec,
+}
+
+impl EnvironmentRow {
+    /// Constructs the generation-1 candidate [`EnvironmentRow`] in memory for
+    /// a freshly inserted plain create (no snapshot, no profile binding, no
+    /// project secrets, and no HTTPS `github.com` repository whose projection
+    /// depends on a live `github_connected` lookup). Returns `None` whenever
+    /// any live DB lookup is required so the caller falls back to
+    /// [`load_environment_for_candidate_generation`].
+    pub fn from_plain_inline_create(input: PlainInlineEnvironmentInput) -> Option<Self> {
+        if input.project_spec.credentials.is_some()
+            || !input.project_spec.secrets.project.is_empty()
+            || projection::has_https_github_repository(&input.project_spec)
+            || input.project_spec.validate().is_err()
+        {
+            return None;
+        }
+        let operation_generation = 1;
+        let captured = projection::ProjectionCapture {
+            creator: Some(input.created_by),
+            profile_id: None,
+            profile_revision: None,
+            profile_revision_exists: false,
+            profile_slots: Vec::new(),
+            profile_slots_overflow: false,
+            github_connected: false,
+            anthropic_subscription_token: false,
+            anthropic_sign_in: false,
+        };
+        let projection_selection =
+            captured.selection(&input.project_spec, &input.org_id, operation_generation);
+        let managed_credential_clients = projection_selection
+            .as_ref()
+            .map_err(|error| *error)
+            .and_then(|_| captured.managed_credential_clients(&input.project_spec));
+        Some(Self {
+            id: input.id,
+            org_id: input.org_id,
+            preset_id: input.preset_id,
+            env_type: input.env_type,
+            state: input.state,
+            desired_state: input.desired_state,
+            external_cleanup_completed_at: None,
+            cpu_millicores: input.cpu_millicores,
+            memory_mb: input.memory_mb,
+            disk_gb: input.disk_gb,
+            source_snapshot_id: None,
+            isolation_tier: input.isolation_tier,
+            dedicated_cpu: input.dedicated_cpu,
+            systemd_workspace: input.systemd_workspace,
+            runtime_profile: input.runtime_profile,
+            systemd_environments_enabled: input.systemd_environments_enabled,
+            never_ran: true,
+            ttl_seconds: input.ttl_seconds,
+            project_spec: input.project_spec,
+            operation_generation,
+            projection_selection,
+            managed_credential_clients,
+        })
+    }
+}
+
 fn decode_project_spec(value: serde_json::Value) -> anyhow::Result<ProjectSpec> {
     let spec: ProjectSpec = serde_json::from_value(value)
         .map_err(|error| anyhow::anyhow!("decode environment project_spec: {error}"))?;
@@ -294,5 +378,84 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn from_plain_inline_create_builds_generation_one_row_and_falls_back_when_db_projection_needed()
+    {
+        let base_input = |project_spec: ProjectSpec| PlainInlineEnvironmentInput {
+            id: "env-1".into(),
+            org_id: "org-1".into(),
+            created_by: "user-1".into(),
+            preset_id: None,
+            env_type: "sandbox".into(),
+            state: "pending".into(),
+            desired_state: "started".into(),
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            disk_gb: 20,
+            isolation_tier: "standard".into(),
+            dedicated_cpu: true,
+            systemd_workspace: false,
+            runtime_profile: "standard".into(),
+            systemd_environments_enabled: true,
+            ttl_seconds: Some(1800),
+            project_spec,
+        };
+
+        // Plain create with no credentials, project secrets, or GitHub repo succeeds in memory.
+        let plain_spec = ProjectSpec {
+            image: "ghcr.io/example/workspace:v1".into(),
+            ..Default::default()
+        };
+        let row = EnvironmentRow::from_plain_inline_create(base_input(plain_spec))
+            .expect("plain create builds EnvironmentRow in memory");
+        assert_eq!(row.operation_generation, 1);
+        assert!(row.never_ran);
+        assert!(row.dedicated_cpu);
+        assert!(row.systemd_environments_enabled);
+        assert_eq!(row.projection_selection, Ok(None));
+        assert_eq!(
+            row.managed_credential_clients,
+            Ok(codewire_access::ManagedCredentialClients::default())
+        );
+
+        // Org-secret create (no profile/project/GitHub repo) also computes exact selection in memory.
+        let mut org_secret_spec = ProjectSpec::default();
+        org_secret_spec.secrets.organization = true;
+        let org_row = EnvironmentRow::from_plain_inline_create(base_input(org_secret_spec))
+            .expect("org-secret plain create builds EnvironmentRow in memory");
+        let selection = org_row
+            .projection_selection
+            .expect("valid selection")
+            .expect("org secrets produce a projection selection");
+        assert!(selection.organization_selected);
+        assert_eq!(selection.creator, "user-1");
+
+        // Credential profile, project secret, or HTTPS github.com repo must fall back to DB load.
+        let with_creds = ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "platform:id:11111111-1111-4111-8111-111111111111".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(EnvironmentRow::from_plain_inline_create(base_input(with_creds)).is_none());
+
+        let mut with_project_secret = ProjectSpec::default();
+        with_project_secret.secrets.project =
+            "platform:id:22222222-2222-4222-8222-222222222222".into();
+        assert!(
+            EnvironmentRow::from_plain_inline_create(base_input(with_project_secret)).is_none()
+        );
+
+        let mut with_github_repo = ProjectSpec::default();
+        with_github_repo
+            .repositories
+            .push(codewire_project::RepositorySpec {
+                source: "https://github.com/org/repo.git".into(),
+                destination: "/workspace/repo".into(),
+                ..Default::default()
+            });
+        assert!(EnvironmentRow::from_plain_inline_create(base_input(with_github_repo)).is_none());
     }
 }

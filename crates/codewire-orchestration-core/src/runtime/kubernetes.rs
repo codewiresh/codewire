@@ -367,16 +367,12 @@ impl RuntimePools for KubernetesDriver {
 #[async_trait]
 impl RuntimeClaims for KubernetesDriver {
     async fn ensure_placement(&self, placement: &Placement) -> anyhow::Result<()> {
-        if self
-            .warm_pool_cache
-            .namespace_verified(&placement.namespace)
-        {
-            return Ok(());
-        }
-        self.sandbox_client(placement).ensure_namespace().await?;
-        self.warm_pool_cache
-            .record_namespace_verified(&placement.namespace);
-        Ok(())
+        warm_pool_cache::ensure_namespace_verified_with(
+            &self.warm_pool_cache,
+            &placement.namespace,
+            || async { self.sandbox_client(placement).ensure_namespace().await },
+        )
+        .await
     }
 
     async fn prepare_cold_claim(

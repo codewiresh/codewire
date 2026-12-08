@@ -497,3 +497,67 @@ async fn ensure_daemon_service_for_create_defers_when_claimed_policy_exact_and_f
         ])
     );
 }
+
+#[tokio::test]
+async fn ensure_placement_namespace_verification_coalesces_burst_and_retries_after_error() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cache = Arc::new(WarmPoolCache::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..32 {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&calls);
+        handles.push(tokio::spawn(async move {
+            ensure_namespace_verified_with(&cache, NS, || {
+                let calls = Arc::clone(&calls);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(())
+                }
+            })
+            .await
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap().unwrap();
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent cold burst must coalesce into a single Namespace verification"
+    );
+
+    // A different namespace is verified independently.
+    ensure_namespace_verified_with(&cache, "other-sandboxes", || {
+        let calls = Arc::clone(&calls);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Failures must not populate the verified cache, so the next caller retries live.
+    let err_cache = WarmPoolCache::default();
+    let err_calls = AtomicUsize::new(0);
+    let err = ensure_namespace_verified_with(&err_cache, NS, || async {
+        err_calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("apiserver transient failure")
+    })
+    .await;
+    assert!(err.is_err());
+    assert!(!err_cache.namespace_verified(NS));
+
+    ensure_namespace_verified_with(&err_cache, NS, || async {
+        err_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(err_calls.load(Ordering::SeqCst), 2);
+    assert!(err_cache.namespace_verified(NS));
+}

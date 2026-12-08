@@ -722,6 +722,17 @@ impl SetupStore for PgSetupStore {
 
 // ── Worker ops (port of worker/environment_setup.go + helpers) ─────────
 
+/// Whether a project spec has setup phases after `configure_environment`
+/// (repository checkout, install command, startup script, or application
+/// ports). Shared by `to_setup_inputs` and direct-warm TX3 no-op setup
+/// folding so eligibility never drifts.
+pub(crate) fn project_spec_has_setup(spec: &codewire_project::ProjectSpec) -> bool {
+    !spec.repositories.is_empty()
+        || !spec.install_command.is_empty()
+        || !spec.startup_script.is_empty()
+        || !spec.application_ports.is_empty()
+}
+
 /// Mirrors `toSetupInputs`.
 pub fn to_setup_inputs(env: &EnvironmentRow, backend: &BackendRow) -> Inputs {
     let spec = &env.project_spec;
@@ -737,10 +748,7 @@ pub fn to_setup_inputs(env: &EnvironmentRow, backend: &BackendRow) -> Inputs {
         // Work after `configure_environment`. The saved environment isn't:
         // that phase writes it, and a later phase uses it only with its own
         // work (#3684).
-        has_setup: !spec.repositories.is_empty()
-            || !spec.install_command.is_empty()
-            || !spec.startup_script.is_empty()
-            || !spec.application_ports.is_empty(),
+        has_setup: project_spec_has_setup(spec),
         working_directory: spec.working_directory.clone(),
         install_command: spec.install_command.clone(),
         startup_script: spec.startup_script.clone(),
@@ -2366,6 +2374,10 @@ pub async fn handle_environment_setup_after_create(
     activity_ctx: ActivityContext,
     handover: &CreateHandover,
 ) -> anyhow::Result<SetupAfterCreate> {
+    if handover.setup_completed() {
+        handover.record_pod_start_marks(ctx, authority).await;
+        return Ok(SetupAfterCreate::Ran);
+    }
     let outcome = run_setup(
         ctx,
         payload,
@@ -2388,6 +2400,10 @@ pub async fn handle_environment_setup_after_create_inline(
     authority: &ActivityAuthority,
     handover: &CreateHandover,
 ) -> anyhow::Result<SetupAfterCreate> {
+    if handover.setup_completed() {
+        handover.spawn_pod_start_marks(ctx, authority);
+        return Ok(SetupAfterCreate::Ran);
+    }
     let setup_identity = SetupActivityIdentity::new(
         authority.operation_generation(),
         "inline-warm-setup".to_owned(),

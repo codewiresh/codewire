@@ -13,7 +13,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use crate::api::ApiState;
+use crate::api::create::RecordedRuntime;
 use crate::api::environments::Environment;
+use crate::quota::OrgQuotaState;
 use crate::runtime::{Placement, RenderingIntent};
 use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
@@ -25,8 +27,11 @@ use crate::worker::create::inline_warm::InlineWarmSeed;
 use crate::worker::create::{
     CreateHandover, environment_rendering_intent, handle_environment_create_before_setup_inline,
     load_environment_template_config_for_runtime, pool_route,
+    resolve_environment_template_config_in_memory,
 };
-use crate::worker::env_data::{EnvironmentRow, load_environment_for_candidate_generation};
+use crate::worker::env_data::{
+    EnvironmentRow, PlainInlineEnvironmentInput, load_environment_for_candidate_generation,
+};
 use crate::worker::setup::{SetupAfterCreate, handle_environment_setup_after_create_inline};
 use crate::worker::{JobPayload, WorkerContext};
 
@@ -58,6 +63,60 @@ pub(crate) enum InlineWarmOutcome {
     FallbackToTemporal,
 }
 
+/// In-memory values already loaded during `create_environment_core` /
+/// `insert_environment` so the inline warm-create candidate check skips
+/// redundant post-insert Postgres re-reads.
+pub(crate) struct InlineWarmPrefetch {
+    pub row: Option<Box<EnvironmentRow>>,
+    pub preset_template_config: Option<(String, String)>,
+}
+
+impl InlineWarmPrefetch {
+    pub(crate) fn boxed(
+        row: Option<Box<EnvironmentRow>>,
+        preset_template_config: Option<(String, String)>,
+    ) -> Option<Box<Self>> {
+        if row.is_none() && preset_template_config.is_none() {
+            None
+        } else {
+            Some(Box::new(Self {
+                row,
+                preset_template_config,
+            }))
+        }
+    }
+}
+
+/// Builds a candidate generation-1 [`EnvironmentRow`] in memory from the exact
+/// row inserted on the plain-create path and the locked organization flags.
+pub(crate) fn build_plain_inline_row(
+    env: &Environment,
+    org_state: &OrgQuotaState,
+    runtime: &RecordedRuntime,
+    project_spec: &codewire_project::ProjectSpec,
+) -> Option<Box<EnvironmentRow>> {
+    EnvironmentRow::from_plain_inline_create(PlainInlineEnvironmentInput {
+        id: env.id.clone(),
+        org_id: env.org_id.clone(),
+        created_by: env.created_by.clone(),
+        preset_id: env.preset_id.clone(),
+        env_type: env.env_type.clone(),
+        state: env.state.clone(),
+        desired_state: env.desired_state.clone(),
+        cpu_millicores: env.cpu_millicores,
+        memory_mb: env.memory_mb,
+        disk_gb: env.disk_gb,
+        isolation_tier: env.isolation_tier.clone(),
+        dedicated_cpu: org_state.dedicated_cpu(),
+        systemd_workspace: runtime.systemd_workspace,
+        runtime_profile: runtime.profile.clone(),
+        systemd_environments_enabled: org_state.systemd_environments_enabled(),
+        ttl_seconds: env.ttl_seconds,
+        project_spec: project_spec.clone(),
+    })
+    .map(Box::new)
+}
+
 /// Attempts the inline warm-pool create fast path for a freshly inserted
 /// environment. Safe to call on every sandbox create: returns `NotCandidate`
 /// in sub-millisecond time whenever no cached pre-attested warm member matches.
@@ -68,6 +127,7 @@ pub(crate) enum InlineWarmOutcome {
 pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
+    prefetch: Option<Box<InlineWarmPrefetch>>,
 ) -> InlineWarmOutcome {
     let Some(wctx) = state.inline_worker.as_ref() else {
         return InlineWarmOutcome::NotCandidate;
@@ -78,15 +138,16 @@ pub(crate) async fn try_inline_warm_create(
     {
         return InlineWarmOutcome::NotCandidate;
     }
-    try_inline_warm_create_boxed(wctx, env).await
+    try_inline_warm_create_boxed(wctx, env, prefetch).await
 }
 
 #[inline(never)]
 fn try_inline_warm_create_boxed<'a>(
     wctx: &'a WorkerContext,
     env: &'a Environment,
+    prefetch: Option<Box<InlineWarmPrefetch>>,
 ) -> Pin<Box<dyn Future<Output = InlineWarmOutcome> + Send + 'a>> {
-    Box::pin(try_inline_warm_create_inner(wctx, env))
+    Box::pin(try_inline_warm_create_inner(wctx, env, prefetch))
 }
 
 #[inline(never)]
@@ -133,33 +194,48 @@ fn start_inline_setup<'a>(
 async fn try_inline_warm_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
+    prefetch: Option<Box<InlineWarmPrefetch>>,
 ) -> InlineWarmOutcome {
     let Some(runtime) = wctx.runtime.as_deref() else {
         return InlineWarmOutcome::NotCandidate;
+    };
+    let (prefetched_row, prefetched_template_config) = match prefetch {
+        Some(prefetch) => (prefetch.row, prefetch.preset_template_config),
+        None => (None, None),
     };
 
     // Freshly inserted rows have operation_generation = 0 until
     // ActivityAuthority::claim allocates generation 1 below; evaluate
     // projection selection at generation 1 for the candidate check only.
-    let row = match load_environment_for_candidate_generation(&wctx.pool, &env.id, 1).await {
-        Ok(row) => row,
-        Err(error) => {
-            tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: load_environment");
-            return InlineWarmOutcome::NotCandidate;
-        }
+    let row = match prefetched_row {
+        Some(row) => *row,
+        None => match load_environment_for_candidate_generation(&wctx.pool, &env.id, 1).await {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: load_environment");
+                return InlineWarmOutcome::NotCandidate;
+            }
+        },
     };
-    let (image_ref, template_base) = match load_environment_template_config_for_runtime(
-        &wctx.pool,
+    let (image_ref, template_base) = match resolve_environment_template_config_in_memory(
         wctx.sandbox_cfg.standard_runtime.as_ref(),
         &row,
-    )
-    .await
-    {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: template_config");
-            return InlineWarmOutcome::NotCandidate;
-        }
+        prefetched_template_config.as_ref(),
+    ) {
+        Some(cfg) => cfg,
+        None => match load_environment_template_config_for_runtime(
+            &wctx.pool,
+            wctx.sandbox_cfg.standard_runtime.as_ref(),
+            &row,
+        )
+        .await
+        {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                tracing::debug!(env = %env.id, error = %error, "inline warm create skipped: template_config");
+                return InlineWarmOutcome::NotCandidate;
+            }
+        },
     };
     let intent = match environment_rendering_intent(
         &image_ref,
@@ -259,6 +335,7 @@ async fn try_inline_warm_create_inner(
     };
 
     let outcome = match result {
+        Ok(Ok(Some(handover))) if handover.setup_completed() => InlineWarmOutcome::Completed(None),
         Ok(Ok(Some(handover))) => {
             let setup_payload = JobPayload {
                 action: "environment.setup".to_owned(),
@@ -329,7 +406,7 @@ async fn try_inline_warm_create_inner(
 mod tests {
     use super::*;
 
-    fn size_of_return2<A, B, R>(_: fn(A, B) -> R) -> usize {
+    fn size_of_return3<A, B, C, R>(_: fn(A, B, C) -> R) -> usize {
         std::mem::size_of::<R>()
     }
     fn size_of_return4<A, B, C, D, R>(_: fn(A, B, C, D) -> R) -> usize {
@@ -343,7 +420,7 @@ mod tests {
     #[test]
     fn inline_warm_and_create_futures_stay_bounded_on_the_stack() {
         let create_core_bytes = size_of_return4(crate::api::create::create_environment_core);
-        let inline_bytes = size_of_return2(try_inline_warm_create);
+        let inline_bytes = size_of_return3(try_inline_warm_create);
         assert!(
             create_core_bytes < 16 * 1024,
             "create_environment_core future grew to {create_core_bytes} bytes"

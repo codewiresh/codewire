@@ -68,7 +68,8 @@ mod start_failure_text;
 mod template_config;
 pub use template_config::{
     image_template_config, image_template_config_for_runtime, load_environment_template_config,
-    load_environment_template_config_for_runtime, normalize_image_ref, sanitize_image_name,
+    load_environment_template_config_for_runtime, normalize_image_ref,
+    resolve_environment_template_config_in_memory, sanitize_image_name,
 };
 mod warm_bridge;
 pub(super) use warm_bridge::ensure_access_objects_for_intent;
@@ -1922,6 +1923,7 @@ async fn run_environment_create(
                     proven_pod_uid: proven_pod_uid.take(),
                     defaults_generation,
                     daemon_ready,
+                    setup_completed: false,
                     pod_marks: deferred_pod_marks,
                 }));
             }
@@ -2048,6 +2050,10 @@ pub struct CreateHandover {
     defaults_generation: Option<i64>,
     /// Whether `DaemonRead` observed `DaemonState::Ready` on the proven Pod.
     daemon_ready: bool,
+    /// Whether an empty no-op setup was already committed atomically inside
+    /// create's final transition transaction (TX3) so callers skip the
+    /// redundant post-create setup round-trip.
+    setup_completed: bool,
     /// A warm member's start marks, not yet written.
     pod_marks: Option<DeferredPodMarks>,
 }
@@ -2110,6 +2116,12 @@ impl CreateHandover {
     /// clients treat the returned running+complete environment as ready.
     pub(super) fn daemon_is_ready(&self) -> bool {
         self.proved_its_runtime() && self.daemon_ready
+    }
+
+    /// Whether empty no-op setup already committed (`setup_phase = 2`,
+    /// `setup_complete = true`) atomically inside create's final transaction.
+    pub fn setup_completed(&self) -> bool {
+        self.setup_completed
     }
 }
 
@@ -4065,6 +4077,7 @@ mod tests {
             proven_pod_uid: proven.map(str::to_owned),
             defaults_generation: None,
             daemon_ready: false,
+            setup_completed: false,
             pod_marks: None,
         };
         assert!(handover(Some(BOUND_POD)).proved_its_runtime());
@@ -4087,6 +4100,7 @@ mod tests {
             proven_pod_uid: proven.map(str::to_owned),
             defaults_generation: written,
             daemon_ready: true,
+            setup_completed: false,
             pod_marks: None,
         };
         let live = Some((BOUND_POD, 7));

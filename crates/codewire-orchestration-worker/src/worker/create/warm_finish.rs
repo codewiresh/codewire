@@ -360,6 +360,7 @@ pub(super) async fn finish_fresh_warm_bind_inline(
         proven_pod_uid: Some(proven_pod_uid),
         defaults_generation,
         daemon_ready,
+        setup_completed: false,
         pod_marks: None,
     }))
 }

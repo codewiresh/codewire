@@ -288,6 +288,8 @@ pub struct OrgQuotaState {
     quota_max_sandbox: Option<i32>,
     quota_max_cpu_millicores: Option<i32>,
     quota_max_memory_mb: Option<i32>,
+    dedicated_cpu: bool,
+    systemd_environments_enabled: bool,
 }
 
 impl OrgQuotaState {
@@ -316,6 +318,14 @@ impl OrgQuotaState {
             && env_type == "sandbox"
             && self.plan_display_name.is_some()
             && self.max_concurrent_sandboxes.is_some()
+    }
+
+    pub fn dedicated_cpu(&self) -> bool {
+        self.dedicated_cpu
+    }
+
+    pub fn systemd_environments_enabled(&self) -> bool {
+        self.systemd_environments_enabled
     }
 
     /// Whether the locked organization row's effective quota or plan state
@@ -368,7 +378,9 @@ const ORG_QUOTA_STATE_SELECT: &str = r#"SELECT o.suspended_at IS NOT NULL AS sus
                   q.max_concurrent_environments AS quota_max_environments,
                   q.max_concurrent_sandbox AS quota_max_sandbox,
                   q.max_cpu_millicores AS quota_max_cpu_millicores,
-                  q.max_memory_mb AS quota_max_memory_mb
+                  q.max_memory_mb AS quota_max_memory_mb,
+                  o.dedicated_cpu,
+                  o.systemd_environments_enabled
            FROM organizations o
            LEFT JOIN environment_quotas q ON q.org_id = o.id
            LEFT JOIN org_subscriptions os ON os.org_id = o.id
@@ -628,6 +640,8 @@ mod tests {
             quota_max_sandbox: None,
             quota_max_cpu_millicores: None,
             quota_max_memory_mb: None,
+            dedicated_cpu: false,
+            systemd_environments_enabled: false,
         }
     }
 

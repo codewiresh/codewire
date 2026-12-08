@@ -100,6 +100,9 @@ fn key(namespace: &str, pool: &str) -> PoolKey {
 pub(crate) struct WarmPoolCache {
     pools: Mutex<HashMap<PoolKey, CachedPool>>,
     verified_namespaces: Mutex<HashMap<String, Instant>>,
+    /// Singleflight lock coalescing `ensure_namespace` lookups across a burst
+    /// so concurrent creates share one Namespace verification per TTL window.
+    namespace_refresh: tokio::sync::Mutex<()>,
     transport_zones: Mutex<HashMap<String, (Option<String>, Instant)>>,
     direct_udp_ports: Mutex<HashMap<PoolKey, CachedDirectUdpPorts>>,
     /// Singleflight lock coalescing cold/expired `used_direct_udp_ports` LIST
@@ -130,6 +133,10 @@ impl WarmPoolCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(namespace.to_owned(), Instant::now());
+    }
+
+    pub(crate) async fn lock_namespace_refresh(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.namespace_refresh.lock().await
     }
 
     pub(crate) fn transport_zone(&self, node: &str) -> Option<Option<String>> {
@@ -414,6 +421,31 @@ impl WarmPoolCache {
         refreshing.insert(key, Instant::now());
         true
     }
+}
+
+/// Verifies that `namespace` exists, coalescing concurrent cold or expired
+/// lookups behind a singleflight lock so a burst issues one Namespace GET per
+/// `NAMESPACE_VERIFIED_TTL` window. Errors are not cached so subsequent callers
+/// retry live.
+pub(crate) async fn ensure_namespace_verified_with<F, Fut>(
+    cache: &WarmPoolCache,
+    namespace: &str,
+    ensure: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    if cache.namespace_verified(namespace) {
+        return Ok(());
+    }
+    let _refresh_guard = cache.lock_namespace_refresh().await;
+    if cache.namespace_verified(namespace) {
+        return Ok(());
+    }
+    ensure().await?;
+    cache.record_namespace_verified(namespace);
+    Ok(())
 }
 
 /// Reads the pool as `pools::pool_state` does and, when it is claimable,

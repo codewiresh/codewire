@@ -482,6 +482,406 @@ async fn commit_binding_and_prove(
     ))
 }
 
+fn can_fast_path_noop_setup(
+    env: &EnvironmentRow,
+    slot_pod_uid: &str,
+    proven_pod_uid: &str,
+    daemon_ready: bool,
+    defaults_generation: Option<i64>,
+) -> bool {
+    env.desired_state == "started"
+        && !super::super::setup::project_spec_has_setup(&env.project_spec)
+        && !proven_pod_uid.is_empty()
+        && proven_pod_uid == slot_pod_uid
+        && daemon_ready
+        && defaults_generation.is_some()
+}
+
+struct DirectCreateCommitEntries {
+    log_ids: Vec<String>,
+    log_phases: Vec<&'static str>,
+    log_statuses: Vec<&'static str>,
+    log_messages: Vec<String>,
+    log_metadatas: Vec<Option<serde_json::Value>>,
+    journal_ids: Vec<String>,
+    journal_kinds: Vec<&'static str>,
+    journal_actors: Vec<&'static str>,
+    journal_phases: Vec<&'static str>,
+    journal_statuses: Vec<&'static str>,
+    journal_from_states: Vec<Option<&'static str>>,
+    journal_to_states: Vec<Option<&'static str>>,
+    journal_checkpoints: Vec<Option<&'static str>>,
+    journal_reasons: Vec<String>,
+    journal_metadatas: Vec<Option<serde_json::Value>>,
+}
+
+impl DirectCreateCommitEntries {
+    fn build(
+        gateway_meta: Option<serde_json::Value>,
+        daemon_msg_meta: Option<(String, serde_json::Value)>,
+        accepted: Option<Duration>,
+        setup_completed_inline: bool,
+        positive_ttl: Option<i32>,
+    ) -> Self {
+        let transition_meta = serde_json::json!({
+            "kind": "state_transition",
+            "from": "creating",
+            "to": "running",
+        });
+        let started_meta = serde_json::json!({ "kind": "started_at" });
+
+        let mut entries = Self {
+            log_ids: vec![
+                uuid::Uuid::new_v4().simple().to_string(),
+                uuid::Uuid::new_v4().simple().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().simple().to_string(),
+            ],
+            log_phases: vec![
+                "access_ready",
+                "store_backend",
+                "lifecycle_transition",
+                "lifecycle_checkpoint",
+                "mark_running",
+            ],
+            log_statuses: vec![
+                "completed",
+                "completed",
+                "completed",
+                "completed",
+                "completed",
+            ],
+            log_messages: vec![
+                String::new(),
+                "Backend updated".to_owned(),
+                "state transition creating -> running".to_owned(),
+                "started timestamp recorded".to_owned(),
+                "Sandbox running".to_owned(),
+            ],
+            log_metadatas: vec![
+                gateway_meta,
+                None,
+                Some(transition_meta.clone()),
+                Some(started_meta.clone()),
+                None,
+            ],
+            journal_ids: vec![
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+                uuid::Uuid::new_v4().to_string(),
+            ],
+            journal_kinds: vec!["transition", "checkpoint", "checkpoint"],
+            journal_actors: vec!["lifecycle_service", "lifecycle_service", "worker"],
+            journal_phases: vec![
+                "lifecycle_transition",
+                "lifecycle_checkpoint",
+                "publish_setup",
+            ],
+            journal_statuses: vec!["completed", "completed", "completed"],
+            journal_from_states: vec![Some("creating"), None, None],
+            journal_to_states: vec![Some("running"), None, None],
+            journal_checkpoints: vec![None, Some("started_at"), Some("publish_setup")],
+            journal_reasons: vec![
+                "state transition creating -> running".to_owned(),
+                "started timestamp recorded".to_owned(),
+                "Starting setup".to_owned(),
+            ],
+            journal_metadatas: vec![Some(transition_meta), Some(started_meta), None],
+        };
+
+        if let Some((message, metadata)) = daemon_msg_meta {
+            let label = if message.is_empty() {
+                super::super::env_log::env_phase_label("daemon_ready").to_owned()
+            } else {
+                message
+            };
+            entries.push_log("daemon_ready", "completed", label, Some(metadata));
+        }
+        entries.push_log(
+            "publish_setup",
+            "completed",
+            super::super::env_log::env_phase_label("publish_setup").to_owned(),
+            None,
+        );
+
+        if setup_completed_inline {
+            let health_label = super::super::env_log::env_phase_label("health_check").to_owned();
+            let health_meta = Some(serde_json::json!({ "duration_ms": 0 }));
+            let config_label =
+                super::super::env_log::env_phase_label("configure_environment").to_owned();
+            let complete_meta = with_since_accepted(None, accepted);
+
+            entries.push_worker_checkpoint("health_check", "started", health_label.clone(), None);
+            entries.push_worker_checkpoint("health_check", "completed", health_label, health_meta);
+            entries.push_worker_checkpoint(
+                "configure_environment",
+                "started",
+                config_label.clone(),
+                None,
+            );
+            entries.push_worker_checkpoint(
+                "configure_environment",
+                "completed",
+                config_label,
+                None,
+            );
+            entries.push_worker_checkpoint(
+                "complete",
+                "completed",
+                "Setup complete".to_owned(),
+                complete_meta,
+            );
+
+            if let Some(ttl_seconds) = positive_ttl {
+                let ttl_message = format!("scheduled shutdown after ttl {ttl_seconds}s");
+                let ttl_meta = Some(serde_json::json!({
+                    "kind": "shutdown_at",
+                    "ttl_seconds": ttl_seconds,
+                }));
+                entries.push_log(
+                    "lifecycle_checkpoint",
+                    "completed",
+                    ttl_message.clone(),
+                    ttl_meta.clone(),
+                );
+                entries.journal_ids.push(uuid::Uuid::new_v4().to_string());
+                entries.journal_kinds.push("checkpoint");
+                entries.journal_actors.push("lifecycle_service");
+                entries.journal_phases.push("lifecycle_checkpoint");
+                entries.journal_statuses.push("completed");
+                entries.journal_from_states.push(None);
+                entries.journal_to_states.push(None);
+                entries.journal_checkpoints.push(Some("shutdown_at"));
+                entries.journal_reasons.push(ttl_message);
+                entries.journal_metadatas.push(ttl_meta);
+            }
+        }
+
+        entries
+    }
+
+    fn push_log(
+        &mut self,
+        phase: &'static str,
+        status: &'static str,
+        message: String,
+        metadata: Option<serde_json::Value>,
+    ) {
+        self.log_ids.push(uuid::Uuid::new_v4().simple().to_string());
+        self.log_phases.push(phase);
+        self.log_statuses.push(status);
+        self.log_messages.push(message);
+        self.log_metadatas.push(metadata);
+    }
+
+    fn push_worker_checkpoint(
+        &mut self,
+        phase: &'static str,
+        status: &'static str,
+        message: String,
+        metadata: Option<serde_json::Value>,
+    ) {
+        self.push_log(phase, status, message.clone(), metadata.clone());
+        self.journal_ids.push(uuid::Uuid::new_v4().to_string());
+        self.journal_kinds.push("checkpoint");
+        self.journal_actors.push("worker");
+        self.journal_phases.push(phase);
+        self.journal_statuses.push(status);
+        self.journal_from_states.push(None);
+        self.journal_to_states.push(None);
+        self.journal_checkpoints.push(Some(phase));
+        self.journal_reasons.push(message);
+        self.journal_metadatas.push(metadata);
+    }
+}
+
+pub(super) struct DirectCreateTx3Input {
+    pub slot: WarmPoolSlotRow,
+    pub proven_pod_uid: String,
+    pub gateway_meta: Option<serde_json::Value>,
+    pub daemon_ready: bool,
+    pub defaults_generation: Option<i64>,
+    pub daemon_msg_meta: Option<(String, serde_json::Value)>,
+    pub accepted: Option<Duration>,
+}
+
+pub(super) async fn commit_direct_create_tx3(
+    authority: &ActivityAuthority,
+    input: DirectCreateTx3Input,
+) -> anyhow::Result<CreateHandover> {
+    let env_id = authority.environment_id();
+    let claim_name = direct_claim_name(env_id);
+    let claim_uid = input.slot.pod_uid.clone();
+
+    let mut tx = authority.pool().begin().await?;
+    let mut final_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, &["creating"])
+        .await?;
+    let eligible_noop_setup = can_fast_path_noop_setup(
+        &final_env,
+        &input.slot.pod_uid,
+        &input.proven_pod_uid,
+        input.daemon_ready,
+        input.defaults_generation,
+    );
+    let setup_completed_inline: Option<bool> = sqlx::query_scalar(
+        r#"WITH eligible AS (
+               SELECT b.environment_id,
+                      (
+                          $7
+                          AND b.setup_phase = 0
+                          AND NOT b.setup_complete
+                          AND b.setup_owner_generation IS NULL
+                          AND b.setup_owner_activity_id IS NULL
+                          AND b.setup_owner_attempt IS NULL
+                          AND b.setup_owner_phase IS NULL
+                          AND b.setup_owner_status IS NULL
+                          AND b.setup_owner_pod_uid IS NULL
+                          AND b.setup_owner_workflow_run_id IS NULL
+                          AND $8::bigint IS NOT NULL
+                          AND EXISTS(
+                              SELECT 1
+                                FROM sandbox_workspace_bindings sb
+                               WHERE sb.environment_id = b.environment_id
+                                 AND sb.pod_uid = b.pod_uid
+                                 AND sb.released_at IS NULL
+                                 AND sb.operation_generation = $8
+                          )
+                      ) AS complete_noop_setup
+                 FROM sandbox_environment_backend b
+                WHERE b.environment_id = $3
+                  AND b.namespace = $4
+                  AND b.sandbox_claim_uid = $5
+                  AND b.pod_uid = $6
+                  FOR UPDATE OF b
+           ),
+           backend_upd AS (
+               UPDATE sandbox_environment_backend b
+                  SET pod_ip = $1,
+                      pod_name = $2,
+                      setup_phase = CASE WHEN e.complete_noop_setup THEN 2 ELSE b.setup_phase END,
+                      setup_complete = CASE WHEN e.complete_noop_setup THEN true ELSE b.setup_complete END,
+                      setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
+                 FROM eligible e
+                WHERE b.environment_id = e.environment_id
+               RETURNING e.complete_noop_setup
+           )
+           SELECT complete_noop_setup FROM backend_upd"#,
+    )
+    .bind(&input.slot.pod_ip)
+    .bind(&input.slot.pod_name)
+    .bind(env_id)
+    .bind(&input.slot.namespace)
+    .bind(&claim_uid)
+    .bind(&input.slot.pod_uid)
+    .bind(eligible_noop_setup)
+    .bind(input.defaults_generation)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(setup_completed_inline) = setup_completed_inline else {
+        anyhow::bail!("direct warm backend changed before transition to running");
+    };
+
+    let positive_ttl = setup_completed_inline
+        .then_some(final_env.ttl_seconds)
+        .flatten()
+        .filter(|ttl| *ttl > 0);
+    let entries = DirectCreateCommitEntries::build(
+        input.gateway_meta,
+        input.daemon_msg_meta,
+        input.accepted,
+        setup_completed_inline,
+        positive_ttl,
+    );
+
+    sqlx::query(
+        r#"WITH env_upd AS (
+               UPDATE environments
+                  SET state = 'running',
+                      state_changed_at = NOW(),
+                      started_at = NOW(),
+                      stopped_at = NULL,
+                      last_activity_at = NOW(),
+                      error_reason = NULL,
+                      error_code = NULL,
+                      restart_pending_cause = NULL,
+                      shutdown_at = CASE
+                          WHEN $17::double precision IS NOT NULL
+                          THEN NOW() + make_interval(secs => $17)
+                          ELSE shutdown_at
+                      END
+                WHERE id = $1 AND state = 'creating'
+               RETURNING id
+           ),
+           log_ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata)
+               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
+                 FROM env_upd e
+                 CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+                   AS l(id, phase, status, message, metadata)
+           ),
+           journal_ins AS (
+               INSERT INTO environment_lifecycle_journal
+                   (id, environment_id, kind, actor, phase, status,
+                    from_state, to_state, checkpoint, reason, metadata)
+               SELECT j.id, e.id, j.kind, j.actor, j.phase, j.status,
+                      j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
+                 FROM env_upd e
+                 CROSS JOIN UNNEST(
+                     $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
+                     $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
+                 ) AS j(
+                     id, kind, actor, phase, status,
+                     from_state, to_state, checkpoint, reason, metadata
+                 )
+           )
+           SELECT pg_notify('environment_logs', id) FROM env_upd"#,
+    )
+    .bind(env_id)
+    .bind(&entries.log_ids)
+    .bind(&entries.log_phases)
+    .bind(&entries.log_statuses)
+    .bind(&entries.log_messages)
+    .bind(&entries.log_metadatas)
+    .bind(&entries.journal_ids)
+    .bind(&entries.journal_kinds)
+    .bind(&entries.journal_actors)
+    .bind(&entries.journal_phases)
+    .bind(&entries.journal_statuses)
+    .bind(&entries.journal_from_states)
+    .bind(&entries.journal_to_states)
+    .bind(&entries.journal_checkpoints)
+    .bind(&entries.journal_reasons)
+    .bind(&entries.journal_metadatas)
+    .bind(positive_ttl.map(f64::from))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    final_env.state = "running".to_owned();
+    final_env.never_ran = false;
+    let reconciled = ReconciledRuntime {
+        environment: final_env,
+        namespace: input.slot.namespace,
+        claim_name,
+        claim_uid,
+        pod_name: input.slot.pod_name,
+        pod_uid: input.slot.pod_uid,
+        pod_ip: input.slot.pod_ip,
+    };
+
+    Ok(CreateHandover {
+        runtime: reconciled,
+        proven_pod_uid: Some(input.proven_pod_uid),
+        defaults_generation: input.defaults_generation,
+        daemon_ready: input.daemon_ready,
+        setup_completed: setup_completed_inline,
+        pod_marks: None,
+    })
+}
+
 async fn finalize_direct_create(
     authority: &ActivityAuthority,
     slot: WarmPoolSlotRow,
@@ -491,11 +891,10 @@ async fn finalize_direct_create(
     env_id: &str,
     profile: StartProfile,
 ) -> anyhow::Result<Option<CreateHandover>> {
-    let claim_name = direct_claim_name(env_id);
-    let claim_uid = slot.pod_uid.clone();
     // Overlap daemon readiness RPC with accepted-time read, then commit
     // access_ready + store_backend + creating -> running + mark_started +
-    // daemon_ready + publish_setup in one fenced transaction (TX3).
+    // daemon_ready + publish_setup (plus no-op setup completion when eligible)
+    // in one fenced transaction (TX3).
     let (daemon, accepted) = tokio::join!(
         daemon_read.finish(),
         since_accepted(authority.pool(), env_id),
@@ -531,155 +930,37 @@ async fn finalize_direct_create(
         daemon_msg_meta = Some(super::super::setup::daemon_ready_log(&daemon));
     }
 
-    let mut tx = authority.pool().begin().await?;
-    let mut final_env = authority
-        .lock_transaction_for_states_with_env(&mut tx, &["creating"])
-        .await?;
-    let updated_backend = sqlx::query(
-        r#"UPDATE sandbox_environment_backend
-              SET pod_ip = $1, pod_name = $2
-            WHERE environment_id = $3
-              AND namespace = $4
-              AND sandbox_claim_uid = $5
-              AND pod_uid = $6"#,
+    let handover = commit_direct_create_tx3(
+        authority,
+        DirectCreateTx3Input {
+            slot,
+            proven_pod_uid,
+            gateway_meta,
+            daemon_ready,
+            defaults_generation,
+            daemon_msg_meta,
+            accepted,
+        },
     )
-    .bind(&slot.pod_ip)
-    .bind(&slot.pod_name)
-    .bind(env_id)
-    .bind(&slot.namespace)
-    .bind(&claim_uid)
-    .bind(&slot.pod_uid)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    anyhow::ensure!(
-        updated_backend == 1,
-        "direct warm backend changed before transition to running"
-    );
-
-    let transition_meta = serde_json::json!({
-        "kind": "state_transition",
-        "from": "creating",
-        "to": "running",
-    });
-    let started_meta = serde_json::json!({ "kind": "started_at" });
-    let mut log_ids = vec![
-        uuid::Uuid::new_v4().simple().to_string(),
-        uuid::Uuid::new_v4().simple().to_string(),
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().simple().to_string(),
-    ];
-    let mut log_phases = vec![
-        "access_ready",
-        "store_backend",
-        "lifecycle_transition",
-        "lifecycle_checkpoint",
-        "mark_running",
-    ];
-    let mut log_messages = vec![
-        String::new(),
-        "Backend updated".to_owned(),
-        "state transition creating -> running".to_owned(),
-        "started timestamp recorded".to_owned(),
-        "Sandbox running".to_owned(),
-    ];
-    let mut log_metadatas = vec![
-        gateway_meta,
-        None,
-        Some(transition_meta.clone()),
-        Some(started_meta.clone()),
-        None,
-    ];
-    if let Some((message, metadata)) = daemon_msg_meta {
-        let label = if message.is_empty() {
-            super::super::env_log::env_phase_label("daemon_ready").to_owned()
-        } else {
-            message
-        };
-        log_ids.push(uuid::Uuid::new_v4().simple().to_string());
-        log_phases.push("daemon_ready");
-        log_messages.push(label);
-        log_metadatas.push(Some(metadata));
-    }
-    log_ids.push(uuid::Uuid::new_v4().simple().to_string());
-    log_phases.push("publish_setup");
-    log_messages.push(super::super::env_log::env_phase_label("publish_setup").to_owned());
-    log_metadatas.push(None);
-
-    sqlx::query(
-        r#"WITH env_upd AS (
-               UPDATE environments
-                  SET state = 'running',
-                      state_changed_at = NOW(),
-                      started_at = NOW(),
-                      stopped_at = NULL,
-                      last_activity_at = NOW(),
-                      error_reason = NULL,
-                      error_code = NULL,
-                      restart_pending_cause = NULL
-                WHERE id = $1 AND state = 'creating'
-               RETURNING id
-           ),
-           log_ins AS (
-               INSERT INTO environment_logs
-                   (id, environment_id, phase, status, message, metadata)
-               SELECT l.id, e.id, l.phase, 'completed', l.message, l.metadata
-                 FROM env_upd e
-                 CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::jsonb[])
-                   AS l(id, phase, message, metadata)
-           ),
-           journal_ins AS (
-               INSERT INTO environment_lifecycle_journal
-                   (id, environment_id, kind, actor, phase, status,
-                    from_state, to_state, checkpoint, reason, metadata)
-               SELECT j.id, e.id, j.kind, j.actor, j.phase, 'completed',
-                      j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
-                 FROM env_upd e
-                 CROSS JOIN (VALUES
-                     ($6, 'transition', 'lifecycle_service', 'lifecycle_transition', 'creating', 'running', NULL,
-                      'state transition creating -> running', $9::jsonb),
-                     ($7, 'checkpoint', 'lifecycle_service', 'lifecycle_checkpoint', NULL, NULL, 'started_at',
-                      'started timestamp recorded', $10::jsonb),
-                     ($8, 'checkpoint', 'worker', 'publish_setup', NULL, NULL, 'publish_setup',
-                      'Starting setup', NULL::jsonb)
-                 ) AS j(id, kind, actor, phase, from_state, to_state, checkpoint, reason, metadata)
-           )
-           SELECT pg_notify('environment_logs', id) FROM env_upd"#,
-    )
-    .bind(env_id)
-    .bind(&log_ids)
-    .bind(&log_phases)
-    .bind(&log_messages)
-    .bind(&log_metadatas)
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&transition_meta)
-    .bind(&started_meta)
-    .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
 
-    final_env.state = "running".to_owned();
-    final_env.never_ran = false;
-    let reconciled = ReconciledRuntime {
-        environment: final_env,
-        namespace: slot.namespace,
-        claim_name,
-        claim_uid,
-        pod_name: slot.pod_name,
-        pod_uid: slot.pod_uid,
-        pod_ip: slot.pod_ip,
-    };
+    if handover.setup_completed() {
+        if let Some(since) = accepted {
+            record_create_milestone(
+                env_id,
+                CreateMilestone::SetupComplete,
+                StartPath::Warm,
+                profile,
+                since,
+            );
+        }
+        tracing::info!(
+            environment_id = env_id,
+            "environment.setup completed inline in direct create"
+        );
+    }
 
-    Ok(Some(CreateHandover {
-        runtime: reconciled,
-        proven_pod_uid: Some(proven_pod_uid),
-        defaults_generation,
-        daemon_ready,
-        pod_marks: None,
-    }))
+    Ok(Some(handover))
 }
 
 async fn patch_direct_pod_identity(
@@ -1240,6 +1521,178 @@ mod tests {
                 &RuntimeProbe::default()
             ),
             DirectCreateRecovery::RecreatePod
+        );
+    }
+
+    #[test]
+    fn noop_setup_fast_path_requires_empty_setup_started_intent_and_proven_ready_daemon() {
+        let env = direct_env("creating", true);
+        assert!(can_fast_path_noop_setup(
+            &env,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+
+        // Any real setup work disables the TX3 no-op fast path.
+        let mut with_install = env.clone();
+        with_install.project_spec.install_command = "npm ci".into();
+        assert!(!can_fast_path_noop_setup(
+            &with_install,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+
+        let mut with_startup = env.clone();
+        with_startup.project_spec.startup_script = "./start.sh".into();
+        assert!(!can_fast_path_noop_setup(
+            &with_startup,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+
+        let mut with_repo = env.clone();
+        with_repo
+            .project_spec
+            .repositories
+            .push(codewire_project::RepositorySpec {
+                source: "https://example.test/org/repo.git".into(),
+                destination: "/workspace/repo".into(),
+                ..Default::default()
+            });
+        assert!(!can_fast_path_noop_setup(
+            &with_repo,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+
+        let mut with_port = env.clone();
+        with_port
+            .project_spec
+            .application_ports
+            .push(codewire_project::ApplicationPort {
+                port: 3000,
+                label: "web".into(),
+                access: "private".into(),
+            });
+        assert!(!can_fast_path_noop_setup(
+            &with_port,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+
+        // Cancelled intent, unready daemon, missing defaults_generation, or Pod mismatch disable it.
+        let mut cancelled = env.clone();
+        cancelled.desired_state = "stopped".into();
+        assert!(!can_fast_path_noop_setup(
+            &cancelled,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            Some(1),
+        ));
+        assert!(!can_fast_path_noop_setup(
+            &env,
+            "pod-uid-1",
+            "pod-uid-1",
+            false,
+            Some(1),
+        ));
+        assert!(!can_fast_path_noop_setup(
+            &env,
+            "pod-uid-1",
+            "pod-uid-1",
+            true,
+            None,
+        ));
+        assert!(!can_fast_path_noop_setup(
+            &env,
+            "pod-uid-1",
+            "other-pod-uid",
+            true,
+            Some(1),
+        ));
+        assert!(!can_fast_path_noop_setup(
+            &env,
+            "pod-uid-1",
+            "",
+            true,
+            Some(1),
+        ));
+    }
+
+    #[test]
+    fn tx3_commit_entries_match_setup_complete_contract_for_noop_vs_real_setup() {
+        let accepted = Some(Duration::from_millis(420));
+
+        // Real setup path stops at publish_setup and leaves setup phases for setup runner.
+        let real = DirectCreateCommitEntries::build(None, None, accepted, false, None);
+        assert_eq!(
+            real.log_phases,
+            vec![
+                "access_ready",
+                "store_backend",
+                "lifecycle_transition",
+                "lifecycle_checkpoint",
+                "mark_running",
+                "publish_setup",
+            ]
+        );
+        assert_eq!(real.journal_phases.len(), 3);
+
+        // No-op fast path with TTL appends all setup logs and mirrored checkpoints + shutdown_at.
+        let noop = DirectCreateCommitEntries::build(None, None, accepted, true, Some(1800));
+        let pairs: Vec<_> = noop
+            .log_phases
+            .iter()
+            .copied()
+            .zip(noop.log_statuses.iter().copied())
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("access_ready", "completed"),
+                ("store_backend", "completed"),
+                ("lifecycle_transition", "completed"),
+                ("lifecycle_checkpoint", "completed"),
+                ("mark_running", "completed"),
+                ("publish_setup", "completed"),
+                ("health_check", "started"),
+                ("health_check", "completed"),
+                ("configure_environment", "started"),
+                ("configure_environment", "completed"),
+                ("complete", "completed"),
+                ("lifecycle_checkpoint", "completed"),
+            ]
+        );
+        let journal_checkpoints: Vec<_> = noop
+            .journal_checkpoints
+            .iter()
+            .copied()
+            .zip(noop.journal_statuses.iter().copied())
+            .collect();
+        assert_eq!(
+            journal_checkpoints,
+            vec![
+                (None, "completed"),
+                (Some("started_at"), "completed"),
+                (Some("publish_setup"), "completed"),
+                (Some("health_check"), "started"),
+                (Some("health_check"), "completed"),
+                (Some("configure_environment"), "started"),
+                (Some("configure_environment"), "completed"),
+                (Some("complete"), "completed"),
+                (Some("shutdown_at"), "completed"),
+            ]
         );
     }
 }

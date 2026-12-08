@@ -148,17 +148,7 @@ impl ProjectionCapture {
     /// Selecting a GitHub repository needs no profile: without one, the
     /// creator's active connection is the environment's GitHub client.
     fn account_github(&self, project: &ProjectSpec) -> bool {
-        self.profile_id.is_none()
-            && self.github_connected
-            && project.repositories.iter().any(|repository| {
-                url::Url::parse(&repository.source).is_ok_and(|url| {
-                    url.scheme() == "https"
-                        && url.host_str().is_some_and(|host| {
-                            host.trim_end_matches('.')
-                                .eq_ignore_ascii_case("github.com")
-                        })
-                })
-            })
+        self.profile_id.is_none() && self.github_connected && has_https_github_repository(project)
     }
 
     pub(super) fn selection(
@@ -229,6 +219,18 @@ impl ProjectionCapture {
             Ok(Some(selected))
         }
     }
+}
+
+pub(super) fn has_https_github_repository(project: &ProjectSpec) -> bool {
+    project.repositories.iter().any(|repository| {
+        url::Url::parse(&repository.source).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    host.trim_end_matches('.')
+                        .eq_ignore_ascii_case("github.com")
+                })
+        })
+    })
 }
 
 fn exact_platform_id(reference: &str) -> Result<String, Error> {

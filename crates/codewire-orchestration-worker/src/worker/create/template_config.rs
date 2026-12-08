@@ -118,6 +118,25 @@ pub async fn load_environment_template_config(
     load_environment_template_config_for_runtime(pool, None, env).await
 }
 
+/// Resolve `(image_ref, template_base)` in memory without querying Postgres
+/// when the environment does not reference a preset row, or when the caller
+/// already loaded the preset's `sandbox_template_config` row.
+pub fn resolve_environment_template_config_in_memory(
+    standard_runtime: Option<&StandardRuntime>,
+    env: &EnvironmentRow,
+    preset_template_config: Option<&(String, String)>,
+) -> Option<(String, String)> {
+    if env.preset_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        return preset_template_config.cloned();
+    }
+    let profile = env.runtime_profile.trim();
+    let active_standard = (env.isolation_tier == "standard"
+        && (profile.is_empty() || profile == RUNTIME_PROFILE_STANDARD))
+        .then_some(standard_runtime)
+        .flatten();
+    image_template_config_for_runtime(&env.project_spec.image, active_standard)
+}
+
 /// Resolve `(image_ref, template_base)` for a Sandbox environment, preserving
 /// a configured `standard` disk's workspace digest for `standard`-profile
 /// environments even after `codewire_workspace_image::DIGEST` advances ahead
@@ -130,12 +149,7 @@ pub async fn load_environment_template_config_for_runtime(
     if let Some(preset_id) = env.preset_id.as_deref().filter(|id| !id.is_empty()) {
         return load_sandbox_template_config(pool, preset_id).await;
     }
-    let profile = env.runtime_profile.trim();
-    let active_standard = (env.isolation_tier == "standard"
-        && (profile.is_empty() || profile == RUNTIME_PROFILE_STANDARD))
-        .then_some(standard_runtime)
-        .flatten();
-    image_template_config_for_runtime(&env.project_spec.image, active_standard).ok_or_else(|| {
+    resolve_environment_template_config_in_memory(standard_runtime, env, None).ok_or_else(|| {
         anyhow::anyhow!(
             "environment {} has neither preset_id nor project_spec.image",
             env.id
@@ -211,5 +225,62 @@ mod tests {
         let (from_public, _) = image_template_config_for_runtime(&public_prev, Some(&runtime))
             .expect("preserved from public ref");
         assert_eq!(from_public, disk_workspace);
+    }
+
+    #[test]
+    fn resolve_environment_template_config_in_memory_reuses_preset_or_direct_image() {
+        let mut env = EnvironmentRow {
+            id: "env-1".into(),
+            org_id: "org-1".into(),
+            preset_id: Some("preset-1".into()),
+            env_type: "sandbox".into(),
+            state: "pending".into(),
+            desired_state: "started".into(),
+            external_cleanup_completed_at: None,
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            disk_gb: 20,
+            source_snapshot_id: None,
+            isolation_tier: "standard".into(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+            systemd_environments_enabled: false,
+            never_ran: true,
+            ttl_seconds: None,
+            project_spec: codewire_project::ProjectSpec {
+                image: "ghcr.io/example/custom:v1".into(),
+                ..Default::default()
+            },
+            operation_generation: 1,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(codewire_access::ManagedCredentialClients::default()),
+        };
+
+        // Preset row with prefetched sandbox_template_config resolves in memory without DB.
+        let prefetched = (
+            "registry.example.test/preset-image:v2".to_owned(),
+            "preset-image-v2".to_owned(),
+        );
+        assert_eq!(
+            resolve_environment_template_config_in_memory(None, &env, Some(&prefetched)),
+            Some(prefetched.clone())
+        );
+
+        // Preset row without prefetched template config returns None to trigger DB fallback.
+        assert_eq!(
+            resolve_environment_template_config_in_memory(None, &env, None),
+            None
+        );
+
+        // Direct image create (preset_id = None) derives directly from project_spec.image.
+        env.preset_id = None;
+        assert_eq!(
+            resolve_environment_template_config_in_memory(None, &env, Some(&prefetched)),
+            Some((
+                "ghcr.io/example/custom:v1".to_owned(),
+                "example-custom-v1".to_owned(),
+            ))
+        );
     }
 }

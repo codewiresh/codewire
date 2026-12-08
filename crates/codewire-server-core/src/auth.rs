@@ -45,6 +45,7 @@ use crate::error::AppError;
 
 mod api_key_permissions;
 pub use api_key_permissions::{ApiKeyPermission, ApiKeyPermissions, UnknownApiKeyPermission};
+mod last_used_debounce;
 mod oauth_authority;
 pub use oauth_authority::{OAuthBearerAuthority, OAuthBearerAuthorityError};
 mod session_mutation_authority;
@@ -851,6 +852,11 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
 /// volume from producing one row update per RPC; the timeout bounds detached
 /// work when the row or database is unavailable.
 pub fn touch_api_key_last_used_best_effort(pool: &PgPool, key_id: &str) {
+    let debounce = last_used_debounce::api_key_last_used_debounce();
+    let debounce_key = last_used_debounce::PoolScopedKey::new(pool, key_id);
+    let Some(stamp) = debounce.try_acquire(debounce_key.clone(), std::time::Instant::now()) else {
+        return;
+    };
     let pool = pool.clone();
     let key_id = key_id.to_owned();
     std::mem::drop(tokio::spawn(async move {
@@ -872,7 +878,10 @@ pub fn touch_api_key_last_used_best_effort(pool: &PgPool, key_id: &str) {
         )
         .bind(key_id)
         .execute(&pool);
-        let _ = tokio::time::timeout(API_KEY_LAST_USED_TOUCH_TIMEOUT, update).await;
+        match tokio::time::timeout(API_KEY_LAST_USED_TOUCH_TIMEOUT, update).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => debounce.release_if_matching(&debounce_key, stamp),
+        }
     }));
 }
 
