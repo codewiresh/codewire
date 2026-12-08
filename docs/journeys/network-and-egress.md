@@ -51,7 +51,7 @@ separately.
 | `no-token-at-rest` | #3999 (#4897), #4001, #6194 | partly observed 2026-11-28, released v0.4.43 (shape scan on disks, VM checkpoint, logs and host state with synthetic Anthropic and OpenAI keys under interception, exit 0; real sign-ins not yet walked) | not yet observed | partly observed 2026-11-28, Dev source af17223b15 / f883f3a943, released v0.4.43 (shape scan on Sandbox filesystem, session logs, readable process `environ`/`cmdline` and streamed Dev cluster logs with synthetic Anthropic and OpenAI keys, exit 0; `--processes` as root blocked by dropped `CAP_SYS_PTRACE` and real sign-ins not yet walked) | not yet observed |
 | `agent-own-key` | #3999, #4001, #5215 | partly observed 2026-11-21 (main e62d4d033: `locked` Anthropic swap & refusal, #5555), 2026-11-25 (main 2974028837: unselected host public CA, selection-change bind/unbind, `credential_conflict`), and 2026-12-06 (released v0.4.51 / 6b480610b3, post-#6481: `api.openai.com` stand-in `403 selected_credential_only`, own key/no-cred forwarded under `open` & `403 name_not_allowed` under `locked`, live custom policy allow/rm on running VM; `claude -p` under `locked` with real sign-in not yet walked) | no command yet | partly observed 2026-11-25 (Dev source 2974028837: selected/unselected host CA and selection change) and 2026-12-06 (Dev source 132d0f4a20, `codewire/deploy` `2bfc93b5`, post-#6478: `api.openai.com` front door refuses stand-in, own key and no-cred `403 selected_credential_only` while `OPENAI_BASE_URL` loopback swaps the synthetic key; #5215) | no command yet |
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
-| `agent-switch-off` | #3999 | no command yet | no command yet | n/a | n/a |
+| `agent-switch-off` | #3999, #4002 | retired (#4002, #7272) | retired (#4002, #7272) | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
 | `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736); joined front-door 120 s idle end and fresh-stream recovery observed 2026-12-01, Dev source `609828ede5` (#4963) | no command yet |
 | `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), and 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`) | not yet observed |
@@ -2019,10 +2019,10 @@ The shape scan:
 - **Gotchas:**
   - A run needs about 40 GB free: a checkpoint holds all of the guest's
     memory.
-  - Until the local placement gives Codex placeholders (#4002), the Codex
-    access token is in the guest by the listed exception, and the canary
-    scan looks for it only after the VM is deleted. The shape scan reports
-    it as a finding wherever interception is on.
+  - Both local and hosted placements deliver placeholder-only login files for
+    Claude Code and Codex (#4002; no direct-delivery exception remains), so any
+    real provider token shape in a guest disk, checkpoint, volume or log is a
+    finding.
 - **Observed:**
   - **Linux local VM:** partly observed 2026-11-28 on an x86_64 KVM host with
     released `cw v0.4.43` (Linux local VM runtime `a69838cd3530`, default
@@ -2382,31 +2382,15 @@ Issues: #3999, #4001.
   `TERM=dumb` that build's restart line drew `→` where the rest of `cw`
   drew `->`; the line now takes `cw`'s own glyphs.
 
-## `agent-switch-off`: with interception switched off, a local VM behaves as before it
+## `agent-switch-off`: retired (#4002, #7272)
 
-Issue: #3999.
+Issue: #3999; retired by #4002 (#7272).
 
-- **Entry points:** the file `egress-intercept` in the local VM state root
-  holding `off`: the rollback, kept for one release and removed with D3
-  (#4002). No command.
-- **States to exercise:** the switch set to `off`; the switch absent, or
-  holding anything else (both on); a VM checkpoint taken with it off and
-  restored with it on, and the reverse.
-- **Driving it:** write `off` to the file, then stop and start the VM.
-- **Proof:**
-  - with the switch set to `off`, a VM boots and its agents use the
-    loopback routes, exactly as `docs/dev/SECRETS-AND-CREDENTIALS.md`
-    describes, and `cw --local info` names the file;
-  - with the switch absent, `on`, or anything else, the boot intercepts,
-    and anything but `on` or `off` is logged once;
-  - **with the switch off the guest has no certificate authority** (#4809,
-    #4884): the seed carries none, the guest publishes no certificate file,
-    and Codewire sets no `NODE_EXTRA_CA_CERTS`;
-  - a restore across a change of the switch is refused, and says that a stop
-    and start applies it.
-- **Gotchas:** hosted Sandboxes have no such switch; their rollout is a
-  deployment setting (#4000, #4001).
-- **Observed:** not yet observed.
+The temporary local `egress-intercept` rollback file in the local VM state root
+was retired in #7272 (`For #4002`). Local VM interception is now unconditionally
+on for every boot that can intercept; any pre-cutover `egress-intercept` file
+left on disk is ignored and never disables interception or re-enables direct
+delivery. Hosted Sandboxes likewise have no interception switch (#7250).
 
 ## `local-vm-disk-cleared`: a boot that intercepts after one that didn't starts with no earlier sign-in on the disk
 

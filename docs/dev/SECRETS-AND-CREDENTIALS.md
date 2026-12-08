@@ -2084,16 +2084,13 @@ Design notes retained for reference (implemented across #6736, #6339/#6786 and #
     in the old form is refused with `no_credential_selected` until its
     process restarts, since the old form's variable no longer names a
     credential.
-  - *An edit that starts or changes a direct delivery* (an API key replaced
-    by a Claude or Codex sign-in, or one sign-in replaced by another; see
-    [Direct delivery exceptions](#direct-delivery-exceptions)): the real
-    token then reaches every selecting environment, where anyone with
-    terminal access can read it. Binding used to confirm that for each
-    environment. So before such an edit commits, the CLI and the dashboard
-    name each environment it reaches, mark the ones other people can open,
-    and ask for confirmation: a prompt, or `--yes`. Nothing is delivered
-    until the edit commits. An edit that stays behind the front door, in the
-    same form, asks nothing. The wording is the owner's.
+  - *Switching to or between Claude or Codex sign-ins:* direct delivery of
+    real sign-in tokens is retired (#4002; [Direct delivery
+    exceptions](#direct-delivery-exceptions) has no active rows). Every
+    Claude or Codex sign-in stays behind the TLS front door with a
+    placeholder-backed login file, so editing a slot to a sign-in or
+    replacing one sign-in with another never delivers a real token into any
+    selecting environment and follows the same-slot rules above.
 - **When "next request" holds.** The lease's grant evaluation already reads
   the credential's generations on every request, so revocation and Reconnect
   apply at once (the table below). It also reads the profile's current
@@ -2146,18 +2143,20 @@ Selecting a personal credential profile, or personal application secrets, at
 create or update needs the person's own credential and the explicit personal
 confirmation:
 - **A sign-in**, a browser session or a `cw login` OAuth token, may confirm
-  both. Its binding admits the
-  [direct delivery exceptions](#direct-delivery-exceptions).
+  both. Its binding admits placeholder-backed agent login delivery
+  (`codex-login` and `claude-login`; see
+  [Direct delivery exceptions](#direct-delivery-exceptions) for the retired
+  direct-delivery record and current placeholder login conditions).
 - **A user token** from `cw auth token`, for a program acting as the person
   (#5688), confirms a personal profile with the same confirmation.
   - The binding records that a user token confirmed it, in
     `personal_owner_confirmed_by_user_token` and never
-    `personal_owner_confirmed_by`. It gets none of the direct delivery
-    exceptions: its credentials stay behind the proxy, with only
-    placeholders inside.
+    `personal_owner_confirmed_by`. It does not admit agent login delivery
+    (`codex-login` or `claude-login`): its credentials stay behind the front
+    door, with only environment placeholders inside.
   - Each rebind records its own caller's confirmation. A sign-in that rebinds
-    the selection gives it direct delivery, and a user token that rebinds it
-    takes that away.
+    the selection admits placeholder login delivery, and a user token that
+    rebinds it takes that away.
   - A server from before this rule reads only the sign-in column, so it
     finds no confirmation on a user token's binding and denies its personal
     grants.
@@ -2308,7 +2307,7 @@ What applies when, for a running hosted Sandbox:
 | Switch to a different profile | Through the restart it already triggers |
 | Edit the selected personal profile: change, add or clear a slot (#6736, #6339, #6798) | The next request; a slot added or a form changed reaches each process at its next launch |
 | SSH key change or revocation | The next signature |
-| Codex or Claude login direct delivery | Unchanged: every delivery runs full checks |
+| Codex or Claude placeholder login delivery | Unchanged: every delivery runs full checks |
 
 **A departed or disabled creator (#6406).** A hosted Sandbox's credential
 authority is its creator's. When the creator leaves or is removed from the
@@ -5098,15 +5097,18 @@ can leave a stale one beside the new login; `cw logout` removes it.
 
 **Clearing a local VM's state disk (#6277).** A local VM's own state disk is
 cleared by the same steps, in place, before a boot that intercepts when the
-disk may hold a delivered login. A boot that doesn't intercept may get the
-real login under the direct delivery exceptions below, and each rewrite of it
-leaves the earlier copy in a freed block. A root process in a later guest can
-read the raw disk, so that copy is a real token within an agent's reach: the
-user's own sign-in, or, on a platform profile, an organization's credential.
-Every VM a `cw` made before interception was on by default (v0.4.31 and
-earlier) is such a VM. A reader that doesn't replay the journal sees more: a
-disk copied while its guest runs, as a VM checkpoint's is, shows the old login
-as the current file until the journal is replayed (measured on #6277).
+disk may still hold a pre-cutover delivered login. Direct delivery of real
+sign-in tokens is retired (#4002), so new boots never write a real login to
+disk; however, a pre-cutover boot that did not intercept (such as one made by
+`cw` v0.4.31 and earlier, or before #4002 retired direct delivery and the
+`egress-intercept` `off` rollback) could have written a real login onto the
+disk, and each rewrite of it left the earlier copy in a freed block. A root
+process in a later guest can read the raw disk, so that copy would be a real
+token within an agent's reach: the user's own sign-in, or, on a platform
+profile, an organization's credential. A reader that doesn't replay the journal
+sees more: a disk copied while its guest runs, as a VM checkpoint's is, shows
+the old login as the current file until the journal is replayed (measured on
+#6277).
 
 - **The marker.** The supervisor keeps `state-disk-cleared` in the VM's
   directory beside its disks. It is written when the VM's state disk is made
@@ -5263,8 +5265,9 @@ A checkpoint records whether the VM's state disk was cleared when it was taken
 (`state_disk_cleared`, from the marker above). Its disk half is never cleared
 afterwards and a checkpoint is never removed automatically: it is the user's
 data. `cw checkpoint ls` and `cw checkpoint inspect` flag one that may hold an
-earlier real sign-in, and name `cw checkpoint rm`. That is one taken without
-interception, which holds it by the exceptions above, and one whose
+earlier real sign-in, and name `cw checkpoint rm`. That is a pre-cutover
+checkpoint taken without interception, which may hold a real sign-in written
+before #4002 retired direct delivery, and one whose
 `state_disk_cleared` is absent or false: absent on every checkpoint taken
 before #6277, false on one taken after a start with the override below, which
 intercepts with no marker. While interception is
@@ -5373,18 +5376,19 @@ rules to `claudeAiOauth`:
 - Your own login wins. A `claudeAiOauth` whose refresh token is not
   Codewire's placeholder (after `claude /login` in the Sandbox, for example)
   is never touched.
-- Each newly delivered token gets a new placeholder nonce, because Claude Code
-  remembers a refused refresh token for the life of its process. Claude Code
-  refreshes on its own within 5 minutes of `expiresAt`, or when Anthropic
-  answers one of its own account calls (profile, settings, `/usage`) with
-  401. Every delivered token keeps at least about 25 minutes of life and is a
-  token Anthropic accepts, so while delivery works it never tries the
-  placeholder. If it does, that refresh fails and Claude Code clears its own
-  copy; the next delivery restores it. Claude Code rereads the file when it
-  changes, so a running session picks up a rotated token without a restart.
-  After clearing its own copy, the first request it builds from the restored
-  file can still lack the OAuth beta header; the managed route adds that
-  header, so inference is unaffected.
+- Beside the paired TLS front door, the delivered `claudeAiOauth` carries the
+  environment's `sk-ant-oat01-cwp1_...` placeholder access token and a managed
+  placeholder refresh token. Each newly delivered placeholder login keeps at
+  least about 25 minutes of life and gets a new placeholder refresh-token
+  nonce, because Claude Code remembers a refused refresh token for the life of
+  its process. When Claude Code refreshes on its own within 5 minutes of
+  `expiresAt` (or when Anthropic answers one of its own account calls such as
+  profile, settings or `/usage` with 401), the front door terminates
+  `POST https://platform.claude.com/v1/oauth/token`, validates the managed
+  refresh token, refreshes upstream if needed, and returns the same
+  environment placeholder without exposing a real token. Claude Code rereads
+  the file when it changes, so a running session picks up updates without a
+  restart.
 - `/logout` (which deletes `claudeAiOauth`) stays logged out until Claude is
   re-selected or the Sandbox restarts.
 - A denied delivery (an API key, a setup token, a credential needing
@@ -5395,18 +5399,20 @@ rules to `claudeAiOauth`:
   scope beyond them, delivery is denied (and Codewire's login removed) until
   that is reviewed.
 
-A Claude sign-in selects the Anthropic client's sign-in form, which projects
-`ANTHROPIC_BASE_URL` only; `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and
-`ANTHROPIC_AUTH_TOKEN` are reserved and removed, because they would outrank
-the delivered login. Inference still goes through the managed route, where the
-broker replaces the guest's bearer with the same or a fresher token.
+A Claude sign-in selects the Anthropic client's sign-in form: with interception
+active (all local VMs and intercepted hosted Sandboxes, #4002),
+`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` are all reserved and removed, because they would outrank
+the placeholder login file. Claude Code talks directly to `api.anthropic.com`
+and `platform.claude.com` through the TLS front door, where the broker swaps
+the placeholder bearer for the real access token.
 
 ### Accepted exception: the README download URL token
 
-The direct delivery exceptions above list provider material that Codewire
-holds. This one is different: a value GitHub mints, which reaches a Sandbox
-through an admitted GitHub API request. It is accepted so that plain
-`gh repo view` works.
+The retired direct delivery exceptions above covered provider material that
+Codewire held (none remain active; #4002). This one is different: a value
+GitHub mints, which reaches a Sandbox through an admitted GitHub API request.
+It is accepted so that plain `gh repo view` works.
 
 - **What:** `GET /repos/{owner}/{repo}/readme` on `api.github.com`, GET only and
   with no query (no other ref or directory), is admitted for stock `gh`. For a
