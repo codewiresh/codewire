@@ -61,9 +61,9 @@ container builds can reach its files (build-runtime-kernel.sh --job-container);
 DIR must then be on its workspace. The build's scratch is a directory beside
 DIR, whose filesystem must allow executing files. LOCAL_RUNTIME_JOBS (default 4)
 bounds each kernel and cw build's parallel jobs. The linux side fetches every
-pinned download first, then builds the parts that do not depend on each other
-side by side: the two kernels, then the two targets' guest roots and cw
-runtimes.
+pinned download first, builds missing kernels side by side, and then builds
+each target's guest root and cw runtime sequentially (one Cargo build at a
+time) so at most one Rust target tree sits on disk at once.
 EOF
 }
 
@@ -239,11 +239,15 @@ else
 fi
 chmod 0700 "$work"
 cleanup() {
-  if [ "$disk_diag_enabled" -eq 1 ]; then
-    log_disk_usage end "$output_parent"
+  local rc=$?
+  if [ "$disk_diag_enabled" -eq 1 ] && [ "$rc" -ne 0 ]; then
+    log_disk_usage failure "$output_parent"
   fi
   chmod -R u+w "$work" 2>/dev/null || true
   rm -rf "$work"
+  if [ "$disk_diag_enabled" -eq 1 ]; then
+    log_disk_usage end "$output_parent"
+  fi
 }
 trap cleanup EXIT
 if [ -z "$check" ]; then
@@ -414,17 +418,29 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
   log "prepared shared Cargo cache and cargo-zigbuild in $(( $(date +%s) - started ))s"
 }
 
+# Parallelism for each serialized Cargo build: when building both targets in a
+# full release/dry-run with no explicit override, give each exclusive Cargo
+# build 8 jobs so serializing target chains keeps runner CPU utilization high.
+cargo_build_jobs() {
+  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-8}"
+  else
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
+  fi
+}
+
 # The TARGET guest root at FILE: the sealed probe built twice, with the pinned
 # Alpine BusyBox and official runc, in the pinned Rust container (not on the
 # runner's sealed toolchain).
 guest_root() {
-  local target="$1" file="$2" member
-  log "building the $target guest root"
+  local target="$1" file="$2" member jobs
+  jobs="${CARGO_BUILD_JOBS:-$(cargo_build_jobs)}"
+  log "building the $target guest root (jobs=$jobs)"
   member="$(pin initramfs_inputs "$target" busybox member)"
   mkdir "$work/busybox-$target"
   tar -xzf "$work/busybox-$target.apk" -C "$work/busybox-$target" "$member" 2>/dev/null ||
     die "the $target BusyBox package holds no $member"
-  CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${LOCAL_RUNTIME_JOBS:-4}}" \
+  CARGO_BUILD_JOBS="$jobs" \
     "$release_dir/build-runtime-guest-root.sh" --target "$target" --busybox "$work/busybox-$target/$member" \
     --runc "$work/runc-$target" "${rust_std[@]}" --protoc-zip "$work/protoc.zip" \
     --cargo-cache "$work/rust-cache/cargo-home" \
@@ -433,32 +449,21 @@ guest_root() {
 }
 
 # The sealed TARGET cw runtime in DIR, a cw of the release version built from
-# this checkout with no local runtime embedded. Serialize cw_runtime across
-# target chains so at most one musl release target/ tree sits on disk at once
-# (#7308), while still letting each target's guest root overlap beside it.
+# this checkout with no local runtime embedded.
 cw_runtime() {
-  local target="$1" dir="$2" jobs="${LOCAL_RUNTIME_JOBS:-4}"
-  if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
-    jobs="${LOCAL_RUNTIME_JOBS:-8}"
-  fi
-  (
-    flock 9
-    [ ! -e "$work/cw-runtime.failed" ] || exit 1
-    log "building the $target cw runtime (jobs=$jobs)"
-    if ! "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
-      --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
-      --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
-      --output "$dir" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}; then
-      : >"$work/cw-runtime.failed"
-      exit 1
-    fi
-  ) 9>>"$work/cw-runtime.lock"
+  local target="$1" dir="$2" jobs
+  jobs="$(cargo_build_jobs)"
+  log "building the $target cw runtime (jobs=$jobs)"
+  "$release_dir/build-runtime-cw.sh" --target "$target" --version "$version" "${rust_std[@]}" \
+    --protoc-zip "$work/protoc.zip" --zig "$work/zig.tar.xz" \
+    --cargo-cache "$work/rust-cache/cargo-home" --zigbuild-tools "$work/rust-cache/tools" \
+    --output "$dir" --jobs "$jobs" ${job_container_args[@]+"${job_container_args[@]}"}
 }
 
 # The two targets' guest roots and sealed cw runtimes, one chain per target.
-# Each target's guest root overlaps beside the other's cw build, while
-# cw_runtime holds $work/cw-runtime.lock so two musl release target/ trees
-# never coexist on disk (#7308).
+# linux() runs these chains sequentially so build-runtime-guest-root.sh and
+# build-runtime-cw.sh never overlap on disk and each builder removes its
+# .guest-root.* / .cw-runtime.* scratch dir before the next build starts (#7308).
 aarch64-parts() {
   guest_root aarch64-unknown-linux-musl "$output/initramfs.cpio"
   cw_runtime aarch64-unknown-linux-musl "$output/cw-runtime-aarch64"
@@ -506,15 +511,17 @@ linux() {
     side_by_side "${kernels_missing[@]/#/kernel-}"
     rm -rf "${work:?}/linux" "${work:?}/bc"
   fi
-  # Each target's guest root and cw runtime, beside the other target's, or
-  # the Linux x86_64 target's alone. Prepare the Cargo cache and cargo-zigbuild
-  # once first so the target chains reuse them read-only.
+  # Build each target chain sequentially so at most one Cargo release target/
+  # tree (guest root or cw runtime) sits on disk at once (#7308). Prepare the
+  # Cargo cache and cargo-zigbuild once first so every build reuses them
+  # read-only.
   prepare_rust_cache
   if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
     side_by_side x86_64-parts
   elif [ "$linux_target" = true ]; then
-    side_by_side aarch64-parts x86_64-parts
+    side_by_side aarch64-parts
+    side_by_side x86_64-parts
   else
     side_by_side aarch64-parts
   fi

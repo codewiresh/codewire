@@ -197,9 +197,13 @@ log_disk_usage start
 scratch="$(mktemp -d "$parent/.cw-runtime.XXXXXX")"
 printf '%s:%s\n' "$(hostname 2>/dev/null || uname -n)" "$$" >"$scratch/.pid"
 cleanup() {
-  log_disk_usage end
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    log_disk_usage failure
+  fi
   chmod -R u+w "$scratch" 2>/dev/null || true
   rm -rf "$scratch"
+  log_disk_usage end
 }
 trap cleanup EXIT
 if [ -n "$cargo_cache" ]; then

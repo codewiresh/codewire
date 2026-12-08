@@ -953,6 +953,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertIn('TMPDIR="$SCRATCH/tmp"', guest_script)
         self.assertIn('build-local-vmm-initramfs.sh" --verify-root --serial --target "$TARGET"', guest_script)
         self.assertIn('rm -rf "${scratch:?}/cargo-home" "${scratch:?}/home" "${scratch:?}/tmp"', guest_script)
+        guest_cleanup = guest_script.split("\ncleanup() {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(guest_cleanup.index('rm -rf "$scratch"'), guest_cleanup.index("log_disk_usage end"))
 
     def test_cw_runtime_seeds_only_compact_cargo_cache_and_cleans_target_before_packing(self):
         base = fx.scratch("runtime-cw-cache.")
@@ -1057,6 +1059,8 @@ class ScratchDiskBoundTest(unittest.TestCase):
             self.assertIn(expected, result.stdout)
         cw_script = (ROOT / "scripts/ci/release/build-runtime-cw.sh").read_text()
         self.assertIn("rm -rf /tmp/rust-std-extract/*", cw_script)
+        cw_cleanup = cw_script.split("\ncleanup() {\n", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(cw_cleanup.index('rm -rf "$scratch"'), cw_cleanup.index("log_disk_usage end"))
 
     def test_compact_cache_seeding_handles_missing_git_and_skips_symlinks(self):
         base = fx.scratch("runtime-cache-edge.")
@@ -1168,7 +1172,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
         self.assertIn('rm -rf \\"\\$PREP/cargo-home/registry/src\\" \\"\\$PREP/cargo-home/git/checkouts\\"', orchestrator)
         self.assertIn('rm -rf "${work:?}/rust-cache"', orchestrator)
 
-    def _make_orchestrator_harness(self, base, *, fail_first_cw=False):
+    def _make_orchestrator_harness(self, base, *, fail_first_cw=False, fail_first_guest=False):
         repo = base / "repo"
         for rel in (
             "scripts/ci/release/build-local-runtime.sh",
@@ -1225,40 +1229,76 @@ class ScratchDiskBoundTest(unittest.TestCase):
             "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
             "out.mkdir(parents=True, exist_ok=True)\n"
         )
+        active_file = base / "cargo-active"
+        out_root = base / "out-parent"
         guest_stub = repo / "scripts/ci/release/build-runtime-guest-root.sh"
         guest_stub.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
+            "import json, os, shutil, sys, time\n"
             "from pathlib import Path\n"
             "target = sys.argv[sys.argv.index('--target') + 1]\n"
             "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
-            "out.write_bytes(b'initramfs\\n')\n"
-            f"with open({str(events)!r}, 'a') as fh:\n"
-            "    fh.write(json.dumps({'kind': 'guest-root', 'target': target, "
-            "'cargo_build_jobs': os.environ.get('CARGO_BUILD_JOBS', '')}) + '\\n')\n"
+            f"active = Path({str(active_file)!r})\n"
+            f"out_root = Path({str(out_root)!r})\n"
+            "overlap_with = active.read_text() if active.exists() else None\n"
+            "lingering_scratch = sorted(\n"
+            "    str(p.relative_to(out_root)) for p in out_root.rglob('*')\n"
+            "    if p.is_dir() and (p.name.startswith('.guest-root.') or p.name.startswith('.cw-runtime.'))\n"
+            ")\n"
+            "active.write_text(f'guest-root:{target}')\n"
+            "scratch = out.parent / f'.guest-root.{target}'\n"
+            "scratch.mkdir()\n"
+            "try:\n"
+            "    time.sleep(0.15)\n"
+            f"    with open({str(events)!r}, 'a') as fh:\n"
+            "        fh.write(json.dumps({\n"
+            "            'kind': 'guest-root', 'target': target,\n"
+            "            'cargo_build_jobs': os.environ.get('CARGO_BUILD_JOBS', ''),\n"
+            "            'overlap_with': overlap_with,\n"
+            "            'lingering_scratch': lingering_scratch,\n"
+            "        }) + '\\n')\n"
+            f"    if {fail_first_guest!r}:\n"
+            "        sys.exit(1)\n"
+            "    out.write_bytes(b'initramfs\\n')\n"
+            "finally:\n"
+            "    shutil.rmtree(scratch, ignore_errors=True)\n"
+            "    active.unlink(missing_ok=True)\n"
         )
         guest_stub.chmod(0o755)
-        active_file = base / "cw-active"
         cw_stub = repo / "scripts/ci/release/build-runtime-cw.sh"
         cw_stub.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, sys, time\n"
+            "import json, shutil, sys, time\n"
             "from pathlib import Path\n"
             "target = sys.argv[sys.argv.index('--target') + 1]\n"
             "jobs = sys.argv[sys.argv.index('--jobs') + 1]\n"
             "out = Path(sys.argv[sys.argv.index('--output') + 1])\n"
             f"active = Path({str(active_file)!r})\n"
-            "overlap = active.exists()\n"
-            "active.write_text(target)\n"
-            "time.sleep(0.25)\n"
-            "active.unlink(missing_ok=True)\n"
-            f"with open({str(events)!r}, 'a') as fh:\n"
-            "    fh.write(json.dumps({'kind': 'cw', 'target': target, 'jobs': jobs, 'overlap': overlap}) + '\\n')\n"
-            f"if {fail_first_cw!r}:\n"
-            "    sys.exit(1)\n"
-            "out.mkdir(parents=True, exist_ok=True)\n"
-            "(out / 'cw-runtime.lock.json').write_text('{}')\n"
-            "(out / 'runtime.pack').write_bytes(b'pack\\n')\n"
+            f"out_root = Path({str(out_root)!r})\n"
+            "overlap_with = active.read_text() if active.exists() else None\n"
+            "lingering_scratch = sorted(\n"
+            "    str(p.relative_to(out_root)) for p in out_root.rglob('*')\n"
+            "    if p.is_dir() and (p.name.startswith('.guest-root.') or p.name.startswith('.cw-runtime.'))\n"
+            ")\n"
+            "active.write_text(f'cw:{target}')\n"
+            "scratch = out.parent / f'.cw-runtime.{target}'\n"
+            "scratch.mkdir()\n"
+            "try:\n"
+            "    time.sleep(0.15)\n"
+            f"    with open({str(events)!r}, 'a') as fh:\n"
+            "        fh.write(json.dumps({\n"
+            "            'kind': 'cw', 'target': target, 'jobs': jobs,\n"
+            "            'overlap_with': overlap_with,\n"
+            "            'lingering_scratch': lingering_scratch,\n"
+            "        }) + '\\n')\n"
+            f"    if {fail_first_cw!r}:\n"
+            "        sys.exit(1)\n"
+            "    out.mkdir(parents=True, exist_ok=True)\n"
+            "    (out / 'cw-runtime.lock.json').write_text('{}')\n"
+            "    (out / 'runtime.pack').write_bytes(b'pack\\n')\n"
+            "finally:\n"
+            "    shutil.rmtree(scratch, ignore_errors=True)\n"
+            "    active.unlink(missing_ok=True)\n"
         )
         cw_stub.chmod(0o755)
         bin_dir = base / "bin"
@@ -1298,7 +1338,7 @@ class ScratchDiskBoundTest(unittest.TestCase):
                               check=True).stdout.strip()
         return repo, bin_dir, head, events
 
-    def test_orchestrator_serializes_cw_runtime_bounds_jobs_and_scopes_fetch(self):
+    def test_orchestrator_serializes_all_cargo_builds_bounds_jobs_and_scopes_fetch(self):
         base = fx.scratch("runtime-orchestrator-serial.")
         self.addCleanup(shutil.rmtree, base)
         repo, bin_dir, head, events_path = self._make_orchestrator_harness(base)
@@ -1322,20 +1362,49 @@ class ScratchDiskBoundTest(unittest.TestCase):
             prep[0]["fetch_targets"],
             "x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-musl",
         )
-        guests = {r["target"]: r for r in records if r["kind"] == "guest-root"}
-        self.assertEqual(set(guests), {"aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"})
+        builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
+        self.assertEqual(
+            [(r["kind"], r["target"]) for r in builds],
+            [
+                ("guest-root", "aarch64-unknown-linux-musl"),
+                ("cw", "aarch64-unknown-linux-musl"),
+                ("cw", "x86_64-unknown-linux-musl"),
+                ("guest-root", "x86_64-unknown-linux-musl"),
+            ],
+        )
+        for r in builds:
+            self.assertIsNone(r["overlap_with"], f"Cargo builds overlapped: {builds}")
+            self.assertEqual(r["lingering_scratch"], [], f"scratch dir lingered before next build: {builds}")
+        guests = {r["target"]: r for r in builds if r["kind"] == "guest-root"}
         for r in guests.values():
-            self.assertEqual(r["cargo_build_jobs"], "4")
-        cws = [r for r in records if r["kind"] == "cw"]
-        self.assertEqual({r["target"] for r in cws}, {"aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"})
+            self.assertEqual(r["cargo_build_jobs"], "8")
+        cws = [r for r in builds if r["kind"] == "cw"]
         for r in cws:
-            self.assertFalse(r["overlap"], f"cw_runtime builds overlapped: {cws}")
             self.assertEqual(r["jobs"], "8")
 
-    def test_orchestrator_serialized_cw_runtime_fails_fast(self):
-        base = fx.scratch("runtime-orchestrator-failfast.")
+        # Single-target mode keeps the default 4-job budget and excludes aarch64.
+        events_path.unlink()
+        x86_only = subprocess.run(
+            ["bash", str(repo / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head, "--version", "v1.2.3", "--output", str(out_parent / "out-x86")],
+            capture_output=True, text=True, check=False,
+            env={**env, "LOCAL_RUNTIME_LINUX_X86_64_ONLY": "1"}, timeout=30,
+        )
+        self.assertEqual(x86_only.returncode, 0, x86_only.stderr + x86_only.stdout)
+        x86_records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
+        x86_builds = [r for r in x86_records if r["kind"] in ("guest-root", "cw")]
+        self.assertEqual(
+            [(r["kind"], r["target"]) for r in x86_builds],
+            [("cw", "x86_64-unknown-linux-musl"), ("guest-root", "x86_64-unknown-linux-musl")],
+        )
+        self.assertEqual(x86_builds[0]["jobs"], "4")
+        self.assertEqual(x86_builds[1]["cargo_build_jobs"], "4")
+
+    def test_orchestrator_serialized_cargo_builds_fail_fast(self):
+        # Failure in the first guest-root stops before cw_runtime or x86_64-parts runs.
+        base = fx.scratch("runtime-orchestrator-failfast-guest.")
         self.addCleanup(shutil.rmtree, base)
-        repo, bin_dir, head, events_path = self._make_orchestrator_harness(base, fail_first_cw=True)
+        repo, bin_dir, head, events_path = self._make_orchestrator_harness(base, fail_first_guest=True)
         out_parent = base / "out-parent"
         out_parent.mkdir()
         env = {
@@ -1351,9 +1420,43 @@ class ScratchDiskBoundTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         records = [json.loads(line) for line in events_path.read_text().splitlines() if line.strip()]
-        cws = [r for r in records if r["kind"] == "cw"]
-        self.assertEqual(len(cws), 1, f"second cw_runtime should fail fast after first fails: {cws}")
-        self.assertEqual(cws[0]["jobs"], "3")
+        builds = [r for r in records if r["kind"] in ("guest-root", "cw")]
+        self.assertEqual(
+            [(r["kind"], r["target"]) for r in builds],
+            [("guest-root", "aarch64-unknown-linux-musl")],
+            f"subsequent Cargo builds should not run after guest-root fails: {builds}",
+        )
+        self.assertEqual(builds[0]["cargo_build_jobs"], "3")
+
+        # Failure in the first cw_runtime stops before x86_64-parts runs.
+        base2 = fx.scratch("runtime-orchestrator-failfast-cw.")
+        self.addCleanup(shutil.rmtree, base2)
+        repo2, bin_dir2, head2, events_path2 = self._make_orchestrator_harness(base2, fail_first_cw=True)
+        out_parent2 = base2 / "out-parent"
+        out_parent2.mkdir()
+        env2 = {
+            "PATH": f"{bin_dir2}:/usr/bin:/bin",
+            "HOME": str(base2),
+            "CI": "true",
+            "LOCAL_RUNTIME_JOBS": "3",
+        }
+        result2 = subprocess.run(
+            ["bash", str(repo2 / "scripts/ci/release/build-local-runtime.sh"), "linux",
+             "--source-sha", head2, "--version", "v1.2.3", "--output", str(out_parent2 / "out")],
+            capture_output=True, text=True, check=False, env=env2, timeout=30,
+        )
+        self.assertNotEqual(result2.returncode, 0)
+        records2 = [json.loads(line) for line in events_path2.read_text().splitlines() if line.strip()]
+        builds2 = [r for r in records2 if r["kind"] in ("guest-root", "cw")]
+        self.assertEqual(
+            [(r["kind"], r["target"]) for r in builds2],
+            [
+                ("guest-root", "aarch64-unknown-linux-musl"),
+                ("cw", "aarch64-unknown-linux-musl"),
+            ],
+            f"x86_64-parts should not run after aarch64 cw_runtime fails: {builds2}",
+        )
+        self.assertEqual(builds2[1]["jobs"], "3")
 
     def _make_fake_initramfs_toolchain(self, base):
         bin_dir = base / "fake-bin"
