@@ -69,4 +69,46 @@ impl AuthorityLock {
             }
         }
     }
+
+    /// Whether an authority currently holds the root's singleton lock.
+    ///
+    /// Used during authority handover so a restarting caller waits until the
+    /// retiring authority has finished draining, unlinked its socket, and
+    /// dropped its state before launching the replacement.
+    pub(crate) fn is_held(root: &Path) -> bool {
+        #[cfg(not(unix))]
+        {
+            let _ = root;
+            false
+        }
+
+        #[cfg(unix)]
+        {
+            let path = root.join(AUTHORITY_LOCK_FILE);
+            let Ok(descriptor) = open(
+                &path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) else {
+                return false;
+            };
+            let file = fs::File::from(descriptor);
+            let Ok(metadata) = file.metadata() else {
+                return false;
+            };
+            if validate_private_file(&metadata).is_err() {
+                return false;
+            }
+            matches!(
+                flock(&file, FlockOperation::NonBlockingLockShared),
+                Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR)
+            )
+        }
+    }
+}
+
+/// Whether a local credential authority currently holds the singleton lock for
+/// `root`.
+pub fn authority_lock_is_held(root: &Path) -> bool {
+    AuthorityLock::is_held(root)
 }

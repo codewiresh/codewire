@@ -74,6 +74,7 @@ use workload_secret::{
     upgrade_project_environments_schema, upgrade_secret_bindings_schema, workload_secrets_schema,
 };
 
+pub use authority_lock::authority_lock_is_held;
 pub use boot_secrets::{
     BOOT_SECRET_BYTES, BootSecretPurpose, BrokerBootSecrets, InvalidBootSecrets,
     MAX_BOOT_SECRET_RECORDS_BYTES,

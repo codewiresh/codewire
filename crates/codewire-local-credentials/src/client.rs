@@ -43,7 +43,7 @@ use crate::service::{REPOSITORY_PREPARATION_TIMEOUT, auth_kind_to_proto};
 use crate::transport::{
     AUTHORITY_PROTOCOL_VERSION, AuthorityRuntimeConfig, AuthorityRuntimeError,
     INFO_REQUEST_TIMEOUT, MINIMUM_AUTHORITY_PROTOCOL_VERSION, connect_owner_only,
-    connect_owner_only_with_timeout, store_error_from_exit_status,
+    connect_owner_only_if_present, connect_owner_only_with_timeout, store_error_from_exit_status,
 };
 use crate::{
     AccessProfileRecord, AccessProfileRevisionRecord, AuthorityProtectedStore,
@@ -225,12 +225,17 @@ impl LocalCredentialClient {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(AuthorityRuntimeError::InvalidPrivatePath),
         }
-        if !socket_exists(config)? {
-            return Self::connect_legacy(config).await;
-        }
-        match Self::connect(config).await {
-            Err(AuthorityRuntimeError::Connect) if endpoint_refuses(config) => Ok(None),
-            result => result.map(Some),
+        match Self::connect_if_present(config).await {
+            Ok(Some(client)) => Ok(Some(client)),
+            Ok(None) => Self::connect_legacy(config).await,
+            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(config) => {
+                if socket_exists(config)? {
+                    Ok(None)
+                } else {
+                    Self::connect_legacy(config).await
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -244,15 +249,18 @@ impl LocalCredentialClient {
             socket_dir: config.root.clone(),
             ..config.clone()
         };
-        // No authority could bind a path over the limit.
-        if crate::transport::check_socket_path(&legacy.socket()).is_err()
-            || !socket_exists(&legacy)?
-        {
+        if legacy.socket() == config.socket() {
             return Ok(None);
         }
-        match Self::connect(&legacy).await {
-            Err(AuthorityRuntimeError::Connect) if endpoint_refuses(&legacy) => Ok(None),
-            result => result.map(Some),
+        // No authority could bind a path over the limit.
+        if crate::transport::check_socket_path(&legacy.socket()).is_err() {
+            return Ok(None);
+        }
+        match Self::connect_if_present(&legacy).await {
+            Ok(Some(client)) => Ok(Some(client)),
+            Ok(None) => Ok(None),
+            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(&legacy) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -272,27 +280,27 @@ impl LocalCredentialClient {
         C: SpawnedAuthority,
     {
         config.prepare_root()?;
-        if socket_exists(config)? {
-            match Self::connect(config).await {
-                Err(AuthorityRuntimeError::Connect) if endpoint_refuses(config) => {}
-                result => return result,
+        match Self::connect_if_present(config).await {
+            Ok(Some(client)) => return Ok(client),
+            Ok(None) => {
+                if let Some(client) = Self::connect_legacy(config).await? {
+                    return Ok(client);
+                }
             }
-        } else if let Some(client) = Self::connect_legacy(config).await? {
-            return Ok(client);
+            Err(AuthorityRuntimeError::Connect) if endpoint_refuses_or_absent(config) => {}
+            Err(error) => return Err(error),
         }
 
         let mut child = spawn(config)?;
         let mut child_exited = false;
         let deadline = tokio::time::Instant::now() + AUTHORITY_START_TIMEOUT;
         loop {
-            if socket_exists(config)? {
-                match Self::connect(config).await {
-                    Ok(client) => return Ok(client),
-                    Err(AuthorityRuntimeError::Connect) => {}
-                    Err(error) => {
-                        terminate_unadmitted_child(&mut child);
-                        return Err(error);
-                    }
+            match Self::connect_if_present(config).await {
+                Ok(Some(client)) => return Ok(client),
+                Ok(None) | Err(AuthorityRuntimeError::Connect) => {}
+                Err(error) => {
+                    terminate_unadmitted_child(&mut child);
+                    return Err(error);
                 }
             }
             if !child_exited
@@ -318,6 +326,15 @@ impl LocalCredentialClient {
 
     pub async fn connect(config: &AuthorityRuntimeConfig) -> Result<Self, AuthorityRuntimeError> {
         Self::over(connect_owner_only(config).await?).await
+    }
+
+    async fn connect_if_present(
+        config: &AuthorityRuntimeConfig,
+    ) -> Result<Option<Self>, AuthorityRuntimeError> {
+        match connect_owner_only_if_present(config).await? {
+            Some(channel) => Self::over(channel).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// A client whose control calls each run for at most `deadline`, so a
@@ -1342,12 +1359,17 @@ fn terminate_unadmitted_child(child: &mut impl SpawnedAuthority) {
     }
 }
 
-/// Nothing listens on the existing endpoint: the socket of an authority that
-/// is no longer running.
-fn endpoint_refuses(config: &AuthorityRuntimeConfig) -> bool {
+/// Nothing listens on the endpoint: either a stale socket left by an authority
+/// that is no longer running, or an endpoint that vanished as a retiring
+/// authority finished shutting down.
+fn endpoint_refuses_or_absent(config: &AuthorityRuntimeConfig) -> bool {
     matches!(
         std::os::unix::net::UnixStream::connect(config.socket()),
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
     )
 }
 

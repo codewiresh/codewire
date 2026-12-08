@@ -2923,6 +2923,227 @@ async fn an_authority_reports_the_runner_protocol_its_brokers_accept() {
     server.await.unwrap().unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn bind_owner_only_publishes_0600_atomically_and_rejects_invalid_entries() {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let sockets = temp.path().join("sockets");
+    fs::create_dir(&sockets).unwrap();
+    fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = AuthorityRuntimeConfig {
+        socket_dir: sockets.clone(),
+        ..runtime_config(&temp)
+    };
+    config.prepare_root().unwrap();
+
+    // First bind publishes both primary and legacy sockets at 0600 with no staging leftovers.
+    let (_incoming, first_identity) = bind_owner_only(&config).unwrap();
+    for path in [config.socket(), config.legacy_socket()] {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_socket());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+    }
+    for dir in [&config.socket_dir, &config.root] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = name.to_string_lossy();
+            assert!(
+                !name.ends_with(".tmp"),
+                "unexpected staging leftover {name} in {}",
+                dir.display()
+            );
+        }
+    }
+    drop(_incoming);
+
+    // Replacing a valid stale 0600 socket atomically publishes a live 0600 socket.
+    let (_replacement, replacement_identity) = bind_owner_only(&config).unwrap();
+    assert_ne!(first_identity, replacement_identity);
+    let meta = fs::symlink_metadata(config.socket()).unwrap();
+    assert!(meta.file_type().is_socket());
+    assert_eq!(meta.mode() & 0o7777, 0o600);
+    drop(_replacement);
+    remove_bound_socket(&config, &replacement_identity).unwrap();
+
+    // Security invariants: a 0700 socket or symlink at config.socket() is still
+    // rejected with InvalidPrivateSocket by bind, admission, and connect_or_start,
+    // without overwriting or removing the entry.
+    let wide_listener = std::os::unix::net::UnixListener::bind(config.socket()).unwrap();
+    fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(
+        bind_owner_only(&config),
+        Err(AuthorityRuntimeError::InvalidPrivateSocket)
+    ));
+    assert!(matches!(
+        LocalCredentialClient::admit_existing_or_replace_with(&config, |_| {
+            panic!("invalid 0700 socket must not spawn")
+        })
+        .await,
+        Err(AuthorityRuntimeError::InvalidPrivateSocket)
+    ));
+    assert!(matches!(
+        LocalCredentialClient::connect_or_start_with(
+            &config,
+            |_| -> Result<Child, AuthorityRuntimeError> {
+                panic!("invalid 0700 socket must not spawn")
+            }
+        )
+        .await,
+        Err(AuthorityRuntimeError::InvalidPrivateSocket)
+    ));
+    assert_eq!(
+        fs::symlink_metadata(config.socket()).unwrap().mode() & 0o7777,
+        0o700
+    );
+    drop(wide_listener);
+    fs::remove_file(config.socket()).unwrap();
+
+    std::os::unix::fs::symlink(config.root.join("other"), config.socket()).unwrap();
+    assert!(matches!(
+        bind_owner_only(&config),
+        Err(AuthorityRuntimeError::InvalidPrivateSocket)
+    ));
+    assert!(matches!(
+        LocalCredentialClient::admit_existing_or_replace_with(&config, |_| {
+            panic!("symlink socket must not spawn")
+        })
+        .await,
+        Err(AuthorityRuntimeError::InvalidPrivateSocket)
+    ));
+    assert!(
+        fs::symlink_metadata(config.socket())
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connect_or_start_survives_retiring_authority_unlinking_socket_mid_handover() {
+    let temp = tempfile::tempdir().unwrap();
+    let sockets = temp.path().join("sockets");
+    fs::create_dir(&sockets).unwrap();
+    fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = AuthorityRuntimeConfig {
+        socket_dir: sockets,
+        ..runtime_config(&temp)
+    };
+    config.prepare_root().unwrap();
+
+    // Simulate a retiring authority (e.g. v0.4.59 during `cw upgrade`): its
+    // listener already stopped accepting (ECONNREFUSED), leaving a valid 0600
+    // socket on disk that it unlinks during cleanup while `connect_or_start_with`
+    // is already running and polling for the replacement authority.
+    let stale_listener = std::os::unix::net::UnixListener::bind(config.socket()).unwrap();
+    fs::set_permissions(config.socket(), fs::Permissions::from_mode(0o600)).unwrap();
+    drop(stale_listener);
+
+    let (shutdown, shutdown_rx) = oneshot::channel::<()>();
+    let mut server = None;
+    let client = LocalCredentialClient::connect_or_start_with(&config, |config| {
+        let config = config.clone();
+        server = Some(tokio::spawn(async move {
+            // Unlink the retiring authority's socket mid-poll before starting
+            // the replacement authority.
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let _ = fs::remove_file(config.socket());
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            serve_until(
+                config,
+                TestProtectedStore::default(),
+                catalog(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        }));
+        Ok(InProcessAuthority)
+    })
+    .await
+    .expect("handover while retiring authority unlinks its socket must succeed");
+
+    assert_eq!(client.info().protocol_version, AUTHORITY_PROTOCOL_VERSION);
+    client.shutdown().await.unwrap();
+    server.unwrap().await.unwrap().unwrap();
+    drop(shutdown);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn authority_handover_waits_for_singleton_lock_release_and_restarts_cleanly() {
+    let temp = tempfile::tempdir().unwrap();
+    let sockets = temp.path().join("sockets");
+    fs::create_dir(&sockets).unwrap();
+    fs::set_permissions(&sockets, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = AuthorityRuntimeConfig {
+        socket_dir: sockets,
+        ..runtime_config(&temp)
+    };
+    config.prepare_root().unwrap();
+
+    assert!(!crate::authority_lock_is_held(&config.root));
+
+    let (mut shutdown, mut server) =
+        start_server(config.clone(), TestProtectedStore::default()).await;
+    let mut client = connect_when_ready(&config).await;
+    assert!(crate::authority_lock_is_held(&config.root));
+
+    // Repeat back-to-back shutdown -> wait-for-lock-release -> restart
+    // handovers like `cw upgrade` replacing an older authority.
+    for _ in 0..5 {
+        client.shutdown().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while std::os::unix::net::UnixStream::connect(config.socket()).is_ok()
+            || std::os::unix::net::UnixStream::connect(config.legacy_socket()).is_ok()
+            || crate::authority_lock_is_held(&config.root)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "retiring authority did not release its lock in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        server.await.unwrap().unwrap();
+        drop(shutdown);
+        assert!(!crate::authority_lock_is_held(&config.root));
+
+        let (next_shutdown, next_shutdown_rx) = oneshot::channel::<()>();
+        let mut next_server = None;
+        let next_client = LocalCredentialClient::connect_or_start_with(&config, |config| {
+            let config = config.clone();
+            next_server = Some(tokio::spawn(async move {
+                serve_until(
+                    config,
+                    TestProtectedStore::default(),
+                    catalog(),
+                    async move {
+                        let _ = next_shutdown_rx.await;
+                    },
+                )
+                .await
+            }));
+            Ok(InProcessAuthority)
+        })
+        .await
+        .expect("replacement authority start after handover must succeed");
+
+        assert_eq!(
+            next_client.info().protocol_version,
+            AUTHORITY_PROTOCOL_VERSION
+        );
+        assert!(crate::authority_lock_is_held(&config.root));
+        shutdown = next_shutdown;
+        server = next_server.unwrap();
+        client = next_client;
+    }
+
+    client.shutdown().await.unwrap();
+    server.await.unwrap().unwrap();
+    drop(shutdown);
+    assert!(!crate::authority_lock_is_held(&config.root));
+}
+
 mod store_refusal;
 
 mod abandoned_ssh_enrollment;

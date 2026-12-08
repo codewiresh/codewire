@@ -414,7 +414,7 @@ pub(crate) struct SocketIdentity {
 }
 
 impl SocketIdentity {
-    fn capture(path: &Path) -> Result<Self, AuthorityRuntimeError> {
+    pub(crate) fn capture_if_present(path: &Path) -> Result<Option<Self>, AuthorityRuntimeError> {
         #[cfg(not(unix))]
         {
             let _ = path;
@@ -423,8 +423,11 @@ impl SocketIdentity {
 
         #[cfg(unix)]
         {
-            let metadata = fs::symlink_metadata(path)
-                .map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(AuthorityRuntimeError::InvalidPrivateSocket),
+            };
             let identity = Self {
                 device: metadata.dev(),
                 inode: metadata.ino(),
@@ -437,8 +440,12 @@ impl SocketIdentity {
             {
                 return Err(AuthorityRuntimeError::InvalidPrivateSocket);
             }
-            Ok(identity)
+            Ok(Some(identity))
         }
+    }
+
+    fn capture(path: &Path) -> Result<Self, AuthorityRuntimeError> {
+        Self::capture_if_present(path)?.ok_or(AuthorityRuntimeError::InvalidPrivateSocket)
     }
 
     fn revalidate(&self, path: &Path) -> Result<(), AuthorityRuntimeError> {
@@ -446,6 +453,66 @@ impl SocketIdentity {
             Ok(())
         } else {
             Err(AuthorityRuntimeError::InvalidPrivateSocket)
+        }
+    }
+}
+
+/// Staging filename in the already-validated private socket directory. Always
+/// at most as long as [`AUTHORITY_SOCKET_FILE`] (14 bytes), so it fits
+/// [`MAXIMUM_SOCKET_PATH_BYTES`] whenever the target socket path does.
+fn staging_socket_name(pid: u32) -> String {
+    format!(".a{pid:x}.tmp")
+}
+
+/// Bind a Unix listener at `target` without ever publishing a socket whose
+/// permissions are wider than `0o600`.
+///
+/// `UnixListener::bind` creates the socket with `0o777 & ~umask` (typically
+/// `0o700` under `umask 0o077`), leaving a window before `chmod(0o600)` where a
+/// concurrent client checking [`SocketIdentity::capture`] observes an invalid
+/// mode. Staging in the same validated `0o700` directory, setting `0o600`,
+/// validating, and atomically renaming into `target` eliminates both that mode
+/// race and any `NotFound` gap when replacing a stale socket.
+#[cfg(unix)]
+fn bind_private_socket(
+    target: &Path,
+) -> Result<(UnixListener, SocketIdentity), AuthorityRuntimeError> {
+    let parent = target
+        .parent()
+        .ok_or(AuthorityRuntimeError::InvalidPrivatePath)?;
+    let staging = parent.join(staging_socket_name(std::process::id()));
+    match fs::symlink_metadata(&staging) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != current_uid()
+            {
+                return Err(AuthorityRuntimeError::InvalidPrivateSocket);
+            }
+            fs::remove_file(&staging).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(AuthorityRuntimeError::InvalidPrivateSocket),
+    }
+    let listener = UnixListener::bind(&staging).map_err(|source| AuthorityRuntimeError::Bind {
+        path: target.to_owned(),
+        source,
+    })?;
+    let publish = (|| {
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))
+            .map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
+        let identity = SocketIdentity::capture(&staging)?;
+        // Never overwrite a non-socket, symlink, foreign-owned, or non-0600 entry.
+        let _ = SocketIdentity::capture_if_present(target)?;
+        fs::rename(&staging, target).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
+        identity.revalidate(target)?;
+        Ok(identity)
+    })();
+    match publish {
+        Ok(identity) => Ok((listener, identity)),
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            Err(error)
         }
     }
 }
@@ -477,32 +544,27 @@ pub(crate) fn bind_owner_only_for_uid(
     let socket = config.socket();
     let legacy = config.legacy_socket();
     // The caller holds the singleton lock, so no authority is live at either
-    // endpoint: replace a dead one at each.
-    for stale in [socket.clone(), legacy.clone()] {
-        match fs::symlink_metadata(&stale) {
-            Ok(_) => {
-                SocketIdentity::capture(&stale)?;
-                fs::remove_file(&stale).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return Err(AuthorityRuntimeError::InvalidPrivateSocket),
-        }
+    // endpoint. Validate any existing entry before touching anything so an
+    // invalid file, symlink, foreign owner, or non-0600 mode fails closed.
+    let _ = SocketIdentity::capture_if_present(&socket)?;
+    if legacy != socket
+        && SocketIdentity::capture_if_present(&legacy)?.is_some()
+        && check_socket_path(&legacy).is_err()
+    {
+        fs::remove_file(&legacy).map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
     }
-    let listener = UnixListener::bind(&socket).map_err(|source| AuthorityRuntimeError::Bind {
-        path: socket.clone(),
-        source,
-    })?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
-        .map_err(|_| AuthorityRuntimeError::InvalidPrivateSocket)?;
-    let identity = SocketIdentity::capture(&socket)?;
+    let (listener, identity) = bind_private_socket(&socket)?;
     // A supervisor from before #2735 (v0.3.388's) dials the credential root's
     // own socket, and it keeps serving its VMs after a cw update: listen
     // there too, so they keep their credentials when this cw's authority
     // replaces theirs. A root whose path is too long never had one there.
-    let legacy = check_socket_path(&legacy)
-        .ok()
-        .and_then(|()| UnixListener::bind(&legacy).ok())
-        .filter(|_| fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).is_ok());
+    let legacy = (legacy != socket && check_socket_path(&legacy).is_ok())
+        .then(|| {
+            bind_private_socket(&legacy)
+                .ok()
+                .map(|(listener, _)| listener)
+        })
+        .flatten();
     let accepted = futures::stream::select(
         UnixListenerStream::new(listener),
         futures::StreamExt::flatten(futures::stream::iter(legacy.map(UnixListenerStream::new))),
@@ -524,6 +586,23 @@ pub(crate) async fn connect_owner_only(
     connect_owner_only_with_timeout(config, REQUEST_TIMEOUT).await
 }
 
+/// Connect to the authority only when its socket is present. Returns `Ok(None)`
+/// if the socket does not exist (including when a retiring authority just
+/// unlinked it), while still failing closed with `InvalidPrivateSocket` for any
+/// present entry that is not an owner-only `0o600` Unix socket.
+pub(crate) async fn connect_owner_only_if_present(
+    config: &AuthorityRuntimeConfig,
+) -> Result<Option<Channel>, AuthorityRuntimeError> {
+    config.validate()?;
+    let socket = config.socket();
+    let Some(identity) = SocketIdentity::capture_if_present(&socket)? else {
+        return Ok(None);
+    };
+    connect_with_connector(connector_for_identity(socket, identity), REQUEST_TIMEOUT)
+        .await
+        .map(Some)
+}
+
 /// A channel whose calls may each run for `timeout`. Control calls use the
 /// store-bounded default; repository preparation runs git first and needs
 /// longer.
@@ -531,8 +610,24 @@ pub(crate) async fn connect_owner_only_with_timeout(
     config: &AuthorityRuntimeConfig,
     timeout: Duration,
 ) -> Result<Channel, AuthorityRuntimeError> {
-    config.validate()?;
     let connector = owner_only_connector(config)?;
+    connect_with_connector(connector, timeout).await
+}
+
+async fn connect_with_connector<C>(
+    connector: C,
+    timeout: Duration,
+) -> Result<Channel, AuthorityRuntimeError>
+where
+    C: tower::Service<
+            http::Uri,
+            Response = TokioIo<UnixStream>,
+            Error = io::Error,
+            Future: Send + 'static,
+        > + Clone
+        + Send
+        + 'static,
+{
     Endpoint::from_static("http://codewire-local-credential-authority")
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -557,7 +652,21 @@ pub(crate) fn owner_only_connector(
     config.validate()?;
     let socket = config.socket();
     let identity = SocketIdentity::capture(&socket)?;
-    Ok(tower::service_fn(move |_| {
+    Ok(connector_for_identity(socket, identity))
+}
+
+fn connector_for_identity(
+    socket: PathBuf,
+    identity: SocketIdentity,
+) -> impl tower::Service<
+    http::Uri,
+    Response = TokioIo<UnixStream>,
+    Error = io::Error,
+    Future: Send + 'static,
+> + Clone
++ Send
++ 'static {
+    tower::service_fn(move |_| {
         let socket = socket.clone();
         let identity = identity.clone();
         async move {
@@ -575,7 +684,7 @@ pub(crate) fn owner_only_connector(
             }
             Ok::<_, io::Error>(TokioIo::new(stream))
         }
-    }))
+    })
 }
 
 pub(crate) fn remove_bound_socket(
@@ -753,6 +862,20 @@ mod exit_status_tests {
             assert!(!feature.served_by(since - 1), "{feature:?}");
             assert!(feature.served_by(since), "{feature:?}");
             assert!(feature.served_by(AUTHORITY_PROTOCOL_VERSION), "{feature:?}");
+        }
+    }
+
+    #[test]
+    fn staging_socket_name_never_exceeds_authority_socket_file_length() {
+        for pid in [0, 1, std::process::id(), u32::MAX] {
+            let name = staging_socket_name(pid);
+            assert!(
+                name.len() <= AUTHORITY_SOCKET_FILE.len(),
+                "staging name {name:?} ({} bytes) exceeds {AUTHORITY_SOCKET_FILE:?} ({} bytes)",
+                name.len(),
+                AUTHORITY_SOCKET_FILE.len()
+            );
+            assert_ne!(name, AUTHORITY_SOCKET_FILE);
         }
     }
 }

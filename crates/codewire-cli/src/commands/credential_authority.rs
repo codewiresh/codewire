@@ -357,18 +357,32 @@ async fn restart_authority(
         .shutdown()
         .await
         .context("stop local credential authority")?;
-    let deadline = tokio::time::Instant::now() + AUTHORITY_STOP_TIMEOUT;
+    wait_for_authority_stop(config, AUTHORITY_STOP_TIMEOUT).await?;
+    start_authority(config, store).await
+}
+
+/// Wait until the retiring authority has stopped accepting on both endpoints
+/// and released its singleton lock, ensuring its broker/repository drain and
+/// `remove_bound_socket` cleanup have completed before starting a replacement.
+async fn wait_for_authority_stop(
+    config: &AuthorityRuntimeConfig,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
     // Either endpoint: the client may have reached an authority that a cw
     // before #2745 started in the credential root.
     let accepting = |path: PathBuf| std::os::unix::net::UnixStream::connect(path).is_ok();
-    while accepting(config.socket()) || accepting(config.legacy_socket()) {
+    while accepting(config.socket())
+        || accepting(config.legacy_socket())
+        || codewire_local_credentials::authority_lock_is_held(&config.root)
+    {
         anyhow::ensure!(
             tokio::time::Instant::now() < deadline,
             "local credential authority did not stop"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    start_authority(config, store).await
+    Ok(())
 }
 
 async fn start_authority(
@@ -1331,5 +1345,65 @@ mod tests {
         assert!(
             local_credential_root(&MapEnv::new([(LOCAL_CREDENTIAL_ROOT_ENV, "relative")])).is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_for_authority_stop_waits_until_singleton_lock_is_released() {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("credentials-v1");
+        let sockets = temp.path().join("sockets");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(&sockets).unwrap();
+        std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = AuthorityRuntimeConfig {
+            root: root.clone(),
+            executable: canonical_current_executable().unwrap(),
+            socket_dir: sockets,
+        };
+
+        // Hold authority.lock while the socket already refuses connections:
+        // this mirrors the exact window after tonic stops accepting and before
+        // the retiring authority unlinks its socket and drops its state.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(root.join("authority.lock"))
+            .unwrap();
+        rustix::fs::flock(
+            &lock_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        let stale = std::os::unix::net::UnixListener::bind(config.socket()).unwrap();
+        std::fs::set_permissions(config.socket(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        drop(stale);
+
+        let err = wait_for_authority_stop(&config, Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("local credential authority did not stop"),
+            "{err}"
+        );
+
+        let socket_path = config.socket();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = std::fs::remove_file(socket_path);
+            drop(lock_file);
+        });
+        wait_for_authority_stop(&config, Duration::from_secs(2))
+            .await
+            .expect("wait_for_authority_stop should succeed once lock is released");
+        releaser.await.unwrap();
+        assert!(!config.socket().exists());
     }
 }
