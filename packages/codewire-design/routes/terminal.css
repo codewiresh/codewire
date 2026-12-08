@@ -36,7 +36,7 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 .cw-terminal-back:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
 .cw-workspace-actions { display: flex; flex: none; align-items: center; gap: var(--space-2); }
 .cw-workspace-actions form { display: contents; }
-.cw-workspace-more { --button-padding-x: var(--space-2); width: var(--control-height-sm); }
+.cw-workspace-more { --button-padding-x: var(--button-icon-padding-x); width: var(--control-height-sm); }
 .cw-workspace-menu-panel { width: min(20rem, calc(100vw - var(--space-8))); }
 .cw-workspace-details-popover { width: min(var(--control-width), calc(100vw - var(--space-8))); max-height: calc(100vh - var(--space-4)); }
 /* Sandbox facts in the menu and title card, on the menu items' inset. */

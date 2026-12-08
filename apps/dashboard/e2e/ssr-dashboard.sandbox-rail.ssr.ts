@@ -1211,3 +1211,64 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await page.locator("[data-sandbox-back]").click();
   await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
 });
+
+test("sidebar VM metadata keeps equal spacing and ellipsis indicators render unsquished", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 820 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  const sidebar = page.locator(".cw-sidebar-slot");
+  const core = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="codewire-core"]');
+  await expect(core.locator(".cw-rail-count")).toHaveText("4");
+  await expect(core.locator(".cw-rail-working-dots")).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const root = document.querySelector(".cw-sidebar-slot")!;
+    const item = root.querySelector('.cw-rail-item[data-rail-sandbox-name="codewire-core"]')!;
+    const count = item.querySelector(".cw-rail-count")!.getBoundingClientRect();
+    const visibility = item.querySelector(".cw-rail-visibility")!.getBoundingClientRect();
+    const dot = item.querySelector(".cw-rail-sandbox-head .cw-rail-dot")!.getBoundingClientRect();
+    const sessionDot = item.querySelector(".cw-rail-session-dot")!.getBoundingClientRect();
+    const workingDots = Array.from(item.querySelectorAll<HTMLElement>(".cw-rail-working-dots > span"));
+    const workingStyle = getComputedStyle(item.querySelector(".cw-rail-working-dots")!);
+    const workingDotStyle = getComputedStyle(workingDots[0]);
+    const railMoreIcon = item.querySelector(".cw-rail-more > .cw-icon")!.getBoundingClientRect();
+    const wsMoreIcon = document.querySelector(".cw-workspace-more > .cw-icon")?.getBoundingClientRect() ?? null;
+    const workingDotRects = workingDots.map((d) => d.getBoundingClientRect());
+    return {
+      countToVisibility: visibility.left - count.right,
+      visibilityToDot: dot.left - visibility.right,
+      dotAnchorDelta: Math.abs((dot.left + dot.width / 2) - (sessionDot.left + sessionDot.width / 2)),
+      workingDotCount: workingDots.length,
+      workingDotSize: Number.parseFloat(workingDotStyle.width),
+      workingDotGap: Number.parseFloat(workingStyle.columnGap || workingStyle.gap),
+      workingGapDelta: Math.abs((workingDotRects[1].left - workingDotRects[0].right) - (workingDotRects[2].left - workingDotRects[1].right)),
+      railMoreWidth: railMoreIcon.width,
+      railMoreHeight: railMoreIcon.height,
+      wsMoreWidth: wsMoreIcon?.width ?? null,
+      wsMoreHeight: wsMoreIcon?.height ?? null,
+    };
+  });
+
+  expect(Math.abs(metrics.countToVisibility - metrics.visibilityToDot)).toBeLessThanOrEqual(0.5);
+  expect(metrics.countToVisibility).toBeCloseTo(8, 0);
+  expect(metrics.dotAnchorDelta).toBeLessThanOrEqual(0.5);
+  expect(metrics.workingDotCount).toBe(3);
+  expect(metrics.workingDotSize).toBeCloseTo(3, 1);
+  expect(metrics.workingDotGap).toBeCloseTo(3, 1);
+  expect(metrics.workingGapDelta).toBeLessThanOrEqual(0.1);
+  expect(metrics.railMoreWidth).toBeCloseTo(16, 0);
+  expect(metrics.railMoreHeight).toBeCloseTo(16, 0);
+  if (metrics.wsMoreWidth !== null) {
+    expect(metrics.wsMoreWidth).toBeCloseTo(16, 0);
+    expect(metrics.wsMoreHeight).toBeCloseTo(16, 0);
+  }
+
+  // Also check workspace More actions icon on terminal-tabs.html (button width 30px, icon stays 16px).
+  await page.goto(`${origin}/reference/fixtures/terminal-tabs.html`);
+  const terminalMore = await page.locator(".cw-workspace-more > .cw-icon").boundingBox();
+  expect(terminalMore).not.toBeNull();
+  expect(terminalMore!.width).toBeCloseTo(16, 0);
+  expect(terminalMore!.height).toBeCloseTo(16, 0);
+});

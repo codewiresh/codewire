@@ -355,6 +355,7 @@
   --sidebar-footer-pad-y: var(--space-2);
   --sidebar-session-dot: 0.375rem;
   --sidebar-working-dot: 0.1875rem;
+  --sidebar-working-dot-gap: 0.1875rem;
   --ws-tab-gap: var(--space-1);
   --ws-tab-pad-x: calc((var(--sidebar-row-height) - var(--icon-size)) / 2);
   --mobile-dock-height: 3rem;
