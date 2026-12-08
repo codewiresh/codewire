@@ -67,7 +67,7 @@
           </form>
           {% endif %}
 
-          <div id="snapshots-list" data-snapshots-list hx-get="{{ page.list_fragment_url }}" hx-trigger="codewire:snapshots-refresh, codewire:live:sandbox from:body, codewire:live:resync from:body" hx-include="#snapshots-filters" hx-swap="innerHTML">
+          <div id="snapshots-list" data-snapshots-list hx-get="{{ page.list_fragment_url }}" hx-trigger="codewire:snapshots-refresh, codewire:live:sandbox from:body, codewire:live:resync from:body"{% if page.total_count > 0 || page.has_active_filters() %} hx-include="#snapshots-filters"{% endif %} hx-swap="innerHTML">
             {% include "snapshots-list.html" %}
           </div>
 
@@ -91,7 +91,7 @@
                 </div>
                 <div class="cw-field">
                   <label class="cw-label" for="take-snapshot-name">Snapshot name</label>
-                  <input class="cw-input" id="take-snapshot-name" name="name" value="{{ page.capturable_sandboxes[0].suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
+                  <input class="cw-input" id="take-snapshot-name" name="name" value="{{ page.capturable_sandboxes[0].suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
                   <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
                 </div>
               </form>

@@ -348,6 +348,7 @@ impl EnvironmentSubmission {
             name: input.name.trim().to_owned(),
             preset_id: input.preset_id.trim().to_owned(),
             source_snapshot_id: self.source_snapshot_id.clone(),
+            snapshot_query: String::new(),
             preset_name: self.preset_name.trim().to_owned(),
             preset_error: String::new(),
             preset_saved: false,
@@ -788,7 +789,16 @@ async fn render_page(
     canonicalize: bool,
 ) -> Response {
     let continuation = if create_open {
-        format!("/{slug}/new/{}", draft_return.query())
+        let draft_query = draft_return.query();
+        if !draft_query.is_empty() {
+            format!("/{slug}/new/{draft_query}")
+        } else if valid_identifier(&query.snapshot) {
+            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+            encoded.append_pair("snapshot", &query.snapshot);
+            format!("/{slug}/new/?{}", encoded.finish())
+        } else {
+            format!("/{slug}/new/")
+        }
     } else {
         environments_path(&slug)
     };
@@ -2050,27 +2060,35 @@ async fn build_page(
         environment_connect::mark_credential_attention(state, cookie.clone(), &mut environments),
     );
     hydrate_options(&mut form, options?);
-    if !query.snapshot.is_empty() && form.source_snapshot_id.is_empty() {
-        if valid_identifier(&query.snapshot)
-            && let Some(snapshot) = form
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.id == query.snapshot)
-                .cloned()
-        {
-            form.source_snapshot_id = snapshot.id;
-            if snapshot.size_gib > form.disk.parse::<u64>().unwrap_or(0) {
-                form.disk = snapshot.size_gib.to_string();
-            }
-            if form.name.is_empty() {
-                let mut suggested = format!("{}-fork", snapshot.name);
-                if suggested.chars().count() > 128 {
-                    suggested = suggested.chars().take(128).collect();
+    if !query.snapshot.is_empty() {
+        // Explicit snapshot launches pre-select the snapshot, disk floor, and
+        // suggested name; do not auto-restore a stale non-snapshot draft over them.
+        form.draft_restore_allowed = false;
+        if valid_identifier(&query.snapshot) {
+            form.snapshot_query = query.snapshot.clone();
+        }
+        if form.source_snapshot_id.is_empty() {
+            if valid_identifier(&query.snapshot)
+                && let Some(snapshot) = form
+                    .snapshots
+                    .iter()
+                    .find(|snapshot| snapshot.id == query.snapshot)
+                    .cloned()
+            {
+                form.source_snapshot_id = snapshot.id;
+                if snapshot.size_gib > form.disk.parse::<u64>().unwrap_or(0) {
+                    form.disk = snapshot.size_gib.to_string();
                 }
-                form.name = suggested;
+                if form.name.is_empty() {
+                    let mut suggested = format!("{}-fork", snapshot.name);
+                    if suggested.chars().count() > 128 {
+                        suggested = suggested.chars().take(128).collect();
+                    }
+                    form.name = suggested;
+                }
+            } else {
+                form.snapshot_error = "That snapshot is not ready or no longer exists.".to_owned();
             }
-        } else {
-            form.snapshot_error = "That snapshot is not ready or no longer exists.".to_owned();
         }
     }
     let source_editor = if valid_identifier(&query.sources) {
@@ -2363,6 +2381,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         name: String::new(),
         preset_id: String::new(),
         source_snapshot_id: String::new(),
+        snapshot_query: String::new(),
         preset_name: String::new(),
         preset_error: String::new(),
         preset_saved: false,
@@ -6014,6 +6033,178 @@ mod tests {
                 "session scenario `{session_token}` must continue back to the Sandbox detail page"
             );
         }
+
+        dashboard_task.abort();
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn new_page_with_snapshot_query_preserves_drawer_url_and_blocks_draft_restore() {
+        use axum::{
+            Json, Router, extract::Request, http::header, response::IntoResponse as _, routing::any,
+        };
+        use buffa::Message as _;
+        use codewire_proto::codewire::v1::{
+            ListEnvironmentsResponse, ListOrganizationsResponse, ListSnapshotsResponse, OrgRole,
+            Organization, OrganizationMembership, Snapshot, SnapshotState,
+        };
+
+        const ORIGIN: &str = "https://dashboard.example.test";
+        const ORG: &str = "org-snap-test";
+        const SNAP_ID: &str = "11111111-2222-4333-8444-555555555555";
+
+        async fn serve_router(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            (origin, task)
+        }
+
+        let (upstream_origin, upstream_task) = serve_router(Router::new().fallback(any(
+            move |request: Request| async move {
+                let path = request.uri().path().to_owned();
+                let cookie = request
+                    .headers()
+                    .get(header::COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path == "/api/auth/get-session" {
+                    if !cookie.contains("codewire.session_token=valid-session") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    return Json(serde_json::json!({
+                        "user": {
+                            "id": "synthetic-account",
+                            "email": "owner@example.com",
+                            "two_factor_enabled": true
+                        }
+                    }))
+                    .into_response();
+                }
+                let bytes = if path.ends_with("/ListOrganizations") {
+                    ListOrganizationsResponse {
+                        organizations: vec![OrganizationMembership {
+                            organization: Some(Organization {
+                                id: ORG.into(),
+                                name: "Synthetic".into(),
+                                slug: "synthetic".into(),
+                                ..Default::default()
+                            })
+                            .into(),
+                            role: OrgRole::Member.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                } else if path.ends_with("/ListEnvironments") {
+                    ListEnvironmentsResponse::default().encode_to_vec()
+                } else if path.ends_with("/ListSnapshots") {
+                    ListSnapshotsResponse {
+                        snapshots: vec![Snapshot {
+                            id: SNAP_ID.into(),
+                            org_id: ORG.into(),
+                            name: "before-refactor".into(),
+                            state: SnapshotState::Ready.into(),
+                            size_bytes: Some(120 * 1024 * 1024 * 1024),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                    .encode_to_vec()
+                } else {
+                    Vec::new()
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/proto")],
+                    bytes,
+                )
+                    .into_response()
+            },
+        )))
+        .await;
+
+        let config = crate::Config {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            runtime_mode: crate::RuntimeMode::CurrentThread,
+            public_origin: ORIGIN.into(),
+            api_origin: upstream_origin.parse().unwrap(),
+            credential_origin: upstream_origin.parse().unwrap(),
+            identity_origin_string: upstream_origin.clone(),
+            browser_api_origin: ORIGIN.into(),
+            billing_origin: upstream_origin.parse().unwrap(),
+            docs_root: std::path::PathBuf::new(),
+            confidential_storage_enabled: false,
+            turnstile_site_key: String::new(),
+            github_app_slug: String::new(),
+            github_app_client_id: String::new(),
+            support_email: None,
+            updates_site: None,
+            analytics: None,
+        };
+        let (dashboard_origin, dashboard_task) = serve_router(crate::app(config)).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(crate::test_support::LOOPBACK_HANG_GUARD)
+            .build()
+            .unwrap();
+
+        // Unauthenticated visitors preserve ?snapshot={id} across login redirect.
+        let unauth = client
+            .get(format!(
+                "{dashboard_origin}/synthetic/new/?snapshot={SNAP_ID}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("/login?return_to=%2Fsynthetic%2Fnew%2F%3Fsnapshot%3D{SNAP_ID}").as_str())
+        );
+
+        // Authenticated launch with ready snapshot keeps data-create-url aligned with ?snapshot={id}.
+        let ready = client
+            .get(format!(
+                "{dashboard_origin}/synthetic/new/?snapshot={SNAP_ID}"
+            ))
+            .header(header::COOKIE, "codewire.session_token=valid-session")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let ready_html = ready.text().await.unwrap();
+        assert!(
+            ready_html.contains(&format!(
+                r#"data-create-url="/synthetic/new/?snapshot={SNAP_ID}""#
+            )),
+            "data-create-url must include ?snapshot={{id}} so dashboard.js does not hide the drawer on load"
+        );
+        assert!(ready_html.contains(r#"data-open="true""#));
+        assert!(ready_html.contains(r#"data-create-draft-fresh="false""#));
+        assert!(ready_html.contains(r#"value="before-refactor-fork""#));
+
+        // Missing snapshot also keeps the drawer URL aligned so the inline error remains visible.
+        let missing = client
+            .get(format!(
+                "{dashboard_origin}/synthetic/new/?snapshot=missing-snap"
+            ))
+            .header(header::COOKIE, "codewire.session_token=valid-session")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::OK);
+        let missing_html = missing.text().await.unwrap();
+        assert!(
+            missing_html.contains(r#"data-create-url="/synthetic/new/?snapshot=missing-snap""#)
+        );
+        assert!(missing_html.contains(r#"data-open="true""#));
+        assert!(missing_html.contains("That snapshot is not ready or no longer exists."));
 
         dashboard_task.abort();
         upstream_task.abort();

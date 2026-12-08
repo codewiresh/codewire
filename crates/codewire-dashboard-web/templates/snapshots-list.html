@@ -100,7 +100,7 @@
                 <input type="hidden" name="source" value="{{ page.source }}">
                 <div class="cw-field">
                   <label class="cw-label" for="snapshot-{{ snapshot.id }}-rename-input">Snapshot name</label>
-                  <input class="cw-input" id="snapshot-{{ snapshot.id }}-rename-input" name="name" value="{{ snapshot.name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                  <input class="cw-input" id="snapshot-{{ snapshot.id }}-rename-input" name="name" value="{{ snapshot.name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
                   <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
                 </div>
               </form>

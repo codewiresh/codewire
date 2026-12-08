@@ -2216,6 +2216,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) name: String,
     pub(crate) preset_id: String,
     pub(crate) source_snapshot_id: String,
+    pub(crate) snapshot_query: String,
     pub(crate) preset_name: String,
     pub(crate) preset_error: String,
     pub(crate) preset_saved: bool,
@@ -2307,6 +2308,22 @@ impl EnvironmentCreateFormView {
         } else {
             String::new()
         }
+    }
+
+    /// Canonical URL that opens this rendered Create Sandbox drawer
+    /// (`data-create-url`), matching `window.location` so `dashboard.js` keeps
+    /// the drawer open on load and fragment refreshes.
+    pub(crate) fn create_url(&self, environments_url: &str) -> String {
+        let draft_query = self.draft_return.query();
+        if !draft_query.is_empty() {
+            return format!("{environments_url}new/{draft_query}");
+        }
+        if !self.snapshot_query.is_empty() {
+            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+            encoded.append_pair("snapshot", &self.snapshot_query);
+            return format!("{environments_url}new/?{}", encoded.finish());
+        }
+        format!("{environments_url}new/")
     }
 
     /// The GitHub browser's setup link: the Credentials page with the dialog

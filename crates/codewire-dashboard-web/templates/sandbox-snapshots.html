@@ -39,7 +39,7 @@
             <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
             <div class="cw-field">
               <label class="cw-label" for="{{ target_id }}-rename-{{ snapshot.id }}-input">Snapshot name</label>
-              <input class="cw-input" id="{{ target_id }}-rename-{{ snapshot.id }}-input" name="name" value="{{ snapshot.name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+              <input class="cw-input" id="{{ target_id }}-rename-{{ snapshot.id }}-input" name="name" value="{{ snapshot.name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
               <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
             </div>
           </form>
@@ -90,7 +90,7 @@
   <div class="cw-field-row cw-snapshot-quick-row">
     <div class="cw-field">
       <label class="cw-label" for="{{ target_id }}-create-name">Create snapshot</label>
-      <input class="cw-input" id="{{ target_id }}-create-name" name="name" value="{{ suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+      <input class="cw-input" id="{{ target_id }}-create-name" name="name" value="{{ suggested_snapshot_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
     </div>
     <button class="cw-button cw-button--outline cw-button--pill" type="submit">Create snapshot</button>
   </div>

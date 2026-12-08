@@ -107,7 +107,7 @@
                 <input type="hidden" name="list_search" value="{{ page.list_context.list_search }}"><input type="hidden" name="list_state" value="{{ page.list_context.list_state }}">
                 <div class="cw-field">
                   <label class="cw-label" for="sandbox-snapshot-name">Snapshot name</label>
-                  <input class="cw-input" id="sandbox-snapshot-name" name="name" value="{{ page.environment.suggested_snapshot_name() }}" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                  <input class="cw-input" id="sandbox-snapshot-name" name="name" value="{{ page.environment.suggested_snapshot_name() }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
                   <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
                 </div>
               </form>

@@ -645,3 +645,130 @@ pub(super) async fn delete(
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use askama::Template;
+
+    use super::*;
+
+    fn test_organization() -> OrganizationContext {
+        OrganizationContext {
+            id: "org-1".to_owned(),
+            name: "Example".to_owned(),
+            slug: "example".to_owned(),
+            can_admin: false,
+            agent_chat: false,
+            automations: false,
+            gvisor_environments: false,
+            tailscale: false,
+            cloud_activation_pending: false,
+            assistant_channels: false,
+            environments_url: "/example/".to_owned(),
+            presets_url: "/example/presets/".to_owned(),
+            secrets_url: "/example/secrets/".to_owned(),
+            api_keys_url: "/example/api-keys/".to_owned(),
+            members_url: "/example/members/".to_owned(),
+            billing_url: "/example/billing/".to_owned(),
+        }
+    }
+
+    #[test]
+    fn empty_snapshots_page_omits_missing_filters_hx_include() {
+        let view = DashboardView::default();
+        let organization = test_organization();
+        let page = SnapshotsPageView {
+            csrf_token: "csrf".to_owned(),
+            rows: Vec::new(),
+            total_count: 0,
+            capturable_sandboxes: Vec::new(),
+            source_filters: Vec::new(),
+            search: String::new(),
+            state: String::new(),
+            source: String::new(),
+            message: String::new(),
+            error: String::new(),
+            list_fragment_url: "/example/snapshots/_fragments/list".to_owned(),
+        };
+        let html = SnapshotsTemplate {
+            view: &view,
+            organization: &organization,
+            page: &page,
+        }
+        .render()
+        .unwrap();
+        assert!(!html.contains(r#"id="snapshots-filters""#));
+        assert!(
+            !html.contains(r##"hx-include="#snapshots-filters""##),
+            "empty Snapshots page must not reference absent #snapshots-filters in hx-include"
+        );
+    }
+
+    #[test]
+    fn populated_snapshots_page_includes_filters_and_v_mode_valid_patterns() {
+        let view = DashboardView::default();
+        let organization = test_organization();
+        let page = SnapshotsPageView {
+            csrf_token: "csrf".to_owned(),
+            rows: vec![SnapshotPageRow {
+                id: "snap-1".to_owned(),
+                name: "before-refactor".to_owned(),
+                source_environment_id: "env-1".to_owned(),
+                source_name: "sandbox-1".to_owned(),
+                source_url: "/example/env-1/".to_owned(),
+                source_short_id: "env-1".to_owned(),
+                source_exists: true,
+                state: "ready",
+                state_tone: "success",
+                size_gib: 120,
+                size_label: "120 GiB".to_owned(),
+                created: "just now".to_owned(),
+                created_iso: "2026-12-08T00:00:00Z".to_owned(),
+                last_used: String::new(),
+                has_been_used: false,
+                failure_reason: "",
+                is_ready: true,
+                is_capturing: false,
+                is_deleting: false,
+                can_rename: true,
+                can_delete: true,
+                create_sandbox_url: "/example/new/?snapshot=snap-1".to_owned(),
+            }],
+            total_count: 1,
+            capturable_sandboxes: vec![CapturableSandboxOption {
+                id: "env-1".to_owned(),
+                name: "sandbox-1".to_owned(),
+                state_label: "running".to_owned(),
+                suggested_snapshot_name: "sandbox-1-snapshot".to_owned(),
+                is_live: true,
+            }],
+            source_filters: vec![SnapshotSourceFilter {
+                value: "env-1".to_owned(),
+                label: "sandbox-1".to_owned(),
+            }],
+            search: String::new(),
+            state: String::new(),
+            source: String::new(),
+            message: String::new(),
+            error: String::new(),
+            list_fragment_url: "/example/snapshots/_fragments/list".to_owned(),
+        };
+        let html = SnapshotsTemplate {
+            view: &view,
+            organization: &organization,
+            page: &page,
+        }
+        .render()
+        .unwrap();
+        assert!(html.contains(r#"id="snapshots-filters""#));
+        assert!(html.contains(r##"hx-include="#snapshots-filters""##));
+        assert!(
+            html.contains(r#"pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}""#),
+            "snapshot name pattern must escape hyphen for HTML5 /v regex mode"
+        );
+        assert!(
+            !html.contains(r#"pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}""#),
+            "unescaped hyphen in [A-Za-z0-9._-] fails Chromium /v regex compilation"
+        );
+    }
+}

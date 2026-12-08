@@ -42,7 +42,7 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | `ckpt-local` | `cw checkpoint create`, `ls`, `inspect` and `rm` of a running local VM (Linux or a Mac) | does not apply; observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on a Mac with `v0.4.28`, 2026-11-22 | does not apply |
 | `ckpt-restore` | `cw checkpoint restore`: a local VM back at a checkpoint's instant, in place | does not apply; a running source observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
 | `ckpt-fork` | `cw create --local --checkpoint`: a running copy beside the source | does not apply; observed on a Mac and on Linux with development builds of #4654's branch, 2026-11-21, and on an unlocked Mac with `v0.4.28`, 2026-11-22; the locked-Mac refusal observed with a development build of #5976's branch, 2026-11-22 | does not apply |
-| `snap-dashboard` | the organization's Snapshots page, Rename, live snapshot unlock, and Create Sandbox from snapshot | not yet observed | not yet observed |
+| `snap-dashboard` | the organization's Snapshots page, Rename, live snapshot unlock, and Create Sandbox from snapshot | partial walk 2026-12-08 on `de8d946d1e` found 3 live UI bugs (fixed; clean re-walk pending Dev rollout) | not yet observed |
 | `sandbox-menu-sleep-and-fork` | Sandbox `...` overflow menu: Suspend, Resume, Hibernate, Snapshot and Fork (#6818) | not yet observed | not yet observed |
 
 ## Before any of these
@@ -758,7 +758,7 @@ Issues: #7116, #7242.
 
 ## `snap-dashboard`: the Snapshots page and Create Sandbox from snapshot
 
-- **Entry points:** **Snapshots** in the main console sidebar (`/{slug}/snapshots/`), **Snapshots** in organization settings navigation, `Cmd+K` quick search, the per-Sandbox `•••` menu (**Create snapshot** and **Snapshots**), and the **Snapshot** selector inside the **Create Sandbox** drawer (`/{slug}/new/?snapshot={id}`).
+- **Entry points:** **Snapshots** in the main console sidebar (`/{slug}/snapshots/`), **Snapshots** in organization settings navigation, `/` quick search, the per-Sandbox `•••` menu (**Create snapshot** and **Snapshots**), and the **Snapshot** selector inside the **Create Sandbox** drawer (`/{slug}/new/?snapshot={id}`).
 - **States to exercise:**
   - empty snapshots state: shows empty card with **Create snapshot** (when an eligible Sandbox exists) or **View Sandboxes** plus `cw --cloud snapshot create <sandbox>` hint;
   - creating a live snapshot of a running `standard` Sandbox (and a stopped non-confidential Sandbox) from either the Snapshots page `+ Create snapshot` dialog or a Sandbox's `••• → Create snapshot` / `Snapshots` dialog;
@@ -767,7 +767,9 @@ Issues: #7116, #7242.
   - deleting a snapshot via the confirmation dialog (verifying existing forks remain unaffected, and `capturing` snapshots hide Delete);
   - launching a new Sandbox from a snapshot: clicking **Create Sandbox** on a ready snapshot opens `/{slug}/new/?snapshot={id}` with the snapshot pre-selected, Repositories hidden/disabled, Disk constrained to `>= snapshot size`, Confidential disabled, `Save as preset` hidden, and Preset kept orthogonal (warning if a Preset with repositories is combined with a snapshot); submitting creates a new Sandbox from the snapshot with the chosen CPU/memory/disk/TTL/credentials/secrets/privacy/network/ports.
 - **Proof:** each action completes with matching status banners, updated snapshot rows, and a newly created Sandbox booted from the selected snapshot's workspace disk.
-- **Observed:** not yet observed on Dev or Production.
+- **Observed:**
+  - Dev, 2026-12-08, source `de8d946d1e` (deploy `f8a32bf0`), `cw v0.4.51`, headless Chromium 1440×900 as the synthetic `personal-walk` identity: sidebar and `/` quick search navigated cleanly to empty `/{slug}/snapshots/` ("No snapshots yet"); running `standard` Sandbox `••• → Create snapshot` captured a live 120 GiB snapshot (`capturing` → `ready` in 170 s) while keeping the source `running`; search and state/source filters worked; `••• → Rename` persisted via `RenameSnapshot` ("Snapshot renamed.") and matched `cw --cloud snapshot ls`; clicking **Create Sandbox** opened `/{slug}/new/?snapshot={id}` with the snapshot pre-selected, Repositories hidden/disabled, Disk floor enforced at `>= 120 GiB`, and submit label "Create from snapshot". Three live UI bugs were found and fixed on this branch (clean re-walk pending Dev rollout): (1) `/{slug}/new/?snapshot={id}` immediately hid `[data-drawer]` on load because `data-create-url` omitted `?snapshot={id}`, causing `dashboard-v1.js` `drawerPathMatches` to close the drawer; (2) empty `/{slug}/snapshots/` emitted `hx-include="#snapshots-filters"` on `#snapshots-list` while `#snapshots-filters` was absent, logging an HTMX console error on live SSE events; (3) `pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}"` failed Chromium HTML5 `/v` regex compilation with a console error on snapshot create/rename forms. Scratch resources were removed afterwards.
+  - Production: not yet observed.
 
 ## `sandbox-menu-sleep-and-fork`: Sandbox `...` menu Suspend, Resume, Hibernate, Snapshot and Fork
 

@@ -396,7 +396,7 @@
                       <form class="cw-form" id="snapshot-snap-1-rename-form" method="post" action="snapshots.html" data-dirty-guard>
                         <div class="cw-field">
                           <label class="cw-label" for="snapshot-snap-1-rename-input">Snapshot name</label>
-                          <input class="cw-input" id="snapshot-snap-1-rename-input" name="name" value="before-auth-refactor" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                          <input class="cw-input" id="snapshot-snap-1-rename-input" name="name" value="before-auth-refactor" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
                           <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
                         </div>
                       </form>
@@ -441,7 +441,7 @@
                       <form class="cw-form" id="snapshot-snap-2-rename-form" method="post" action="snapshots.html" data-dirty-guard>
                         <div class="cw-field">
                           <label class="cw-label" for="snapshot-snap-2-rename-input">Snapshot name</label>
-                          <input class="cw-input" id="snapshot-snap-2-rename-input" name="name" value="clean-deps-v2" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                          <input class="cw-input" id="snapshot-snap-2-rename-input" name="name" value="clean-deps-v2" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
                         </div>
                       </form>
                     </div>
@@ -510,7 +510,7 @@
             </div>
             <div class="cw-field">
               <label class="cw-label" for="take-snapshot-name">Snapshot name</label>
-              <input class="cw-input" id="take-snapshot-name" name="name" value="quiet-mesa-snapshot" pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
+              <input class="cw-input" id="take-snapshot-name" name="name" value="quiet-mesa-snapshot" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false" data-snapshot-name-input>
               <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
             </div>
           </form>
