@@ -3957,7 +3957,7 @@ mod tests {
             .map(|(dialog, _)| dialog)
             .expect("Resize dialog");
         assert_eq!(resize_dialog.matches("<footer").count(), 1);
-        assert!(!resize_dialog.contains("Close"));
+        assert!(!resize_dialog.contains(">Close<"));
         for form in ["sandbox-resize-plan-form", "sandbox-resize-apply-form"] {
             assert!(resize_dialog.contains(&format!("<form id=\"{form}\"")));
             assert!(resize_dialog.contains(&format!("type=\"submit\" form=\"{form}\"")));
@@ -5770,8 +5770,9 @@ mod tests {
         .expect("environment form");
 
         // Main screen order (docs/journeys/sandbox-settings.md): Name, Preset,
-        // resources and repositories, Credentials, then the rows that open
-        // Workspace image, Runtime commands, Network policy and Ports.
+        // Repositories, Resources drill-in, Credentials & secrets drill-in,
+        // Privacy, then Network policy, Ports, Workspace image and Runtime
+        // commands.
         let at = |marker: &str| {
             html.find(marker)
                 .unwrap_or_else(|| panic!("missing {marker}"))
@@ -5779,24 +5780,27 @@ mod tests {
         let manual = "<fieldset class=\"cw-sandbox-manual\" data-sandbox-manual";
         let first_manual = at(manual);
         let first_close = first_manual + html[first_manual..].find("</fieldset>").unwrap();
-        let optional =
-            at("<div class=\"cw-create-stack\" data-create-optional-options data-sandbox-primary>");
+        let optional = at("<div class=\"cw-create-stack\" data-create-optional-options>");
         let second_manual = optional + html[optional..].find(manual).expect("second fieldset");
         let second_close = second_manual + html[second_manual..].find("</fieldset>").unwrap();
         let order = [
             at("id=\"environment-name\""),
             at("id=\"environment-preset\""),
             first_manual,
-            at("id=\"create-resources-title\""),
             at("id=\"create-repositories-title\""),
+            at("data-sandbox-open=\"resources\""),
+            at("data-sandbox-detail=\"resources\""),
+            at("id=\"create-resources-title\""),
             first_close,
             optional,
+            at("data-sandbox-open=\"sources\""),
+            at("data-sandbox-detail=\"sources\""),
             at("id=\"environment-create-credentials-title\""),
             second_manual,
-            at("data-sandbox-open=\"image\""),
-            at("data-sandbox-open=\"runtime\""),
             at("data-sandbox-open=\"network\""),
             at("data-sandbox-open=\"ports\""),
+            at("data-sandbox-open=\"image\""),
+            at("data-sandbox-open=\"runtime\""),
             at("data-sandbox-detail=\"image\""),
             at("data-sandbox-detail=\"ports\""),
             second_close,

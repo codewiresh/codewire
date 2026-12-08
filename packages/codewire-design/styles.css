@@ -302,7 +302,14 @@
   --prose-narrow: 24rem;
   --card-narrow: 30rem;
   --hairline: 1px;
-  --button-padding-x: var(--space-4);
+  /* Optical text inset inside a pill: an icon keeps symmetric (H - icon) / 2
+     clearance on top, bottom, and its edge; a text-leading edge multiplies
+     that inset by pi / 2 so the semicircular end-cap feels visually balanced. */
+  --pill-text-ratio: calc(pi / 2);
+  --pill-icon-pad-x: calc((var(--sidebar-row-height) - var(--icon-size)) / 2);
+  --pill-text-pad-x: calc(var(--pill-icon-pad-x) * var(--pill-text-ratio));
+  --button-icon-padding-x: calc((var(--control-height) - var(--icon-size)) / 2);
+  --button-padding-x: calc(var(--button-icon-padding-x) * var(--pill-text-ratio));
   --border-width: 1px;
   --focus-ring-width: 2px;
   --focus-ring-offset: 2px;
@@ -315,7 +322,6 @@
   --tailscale-tile-bg: #242424;
   --tailscale-dot-on: #ffffff;
   --tailscale-dot-off: #737373;
-  --tailscale-headscale-border: #38bdf8;
   --tailscale-tile-size: 2rem;
   --tailscale-tile-size-sm: 1.5rem;
   /* The plus and arrow glyphs draw from 4 of their 24 units in, stroke
@@ -724,8 +730,9 @@
 }
 
 /* Buttons. The default is the primary action; variants change emphasis only. */
-/* --button-padding-x is the content inset from the button's outer edge, so a
-   container can align buttons with its own rows by setting that one token. */
+/* --button-padding-x is the optical text inset from the pill's outer edge
+   (--button-icon-padding-x * pi / 2). An edge that leads or ends with an icon
+   uses symmetric --button-icon-padding-x ((H - icon) / 2) automatically. */
 .cw-button {
   display: inline-flex;
   min-height: var(--control-height);
@@ -745,6 +752,14 @@
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.cw-button:where(:has(> .cw-icon:first-child):has(> :not(.cw-icon, .cw-sr-only))) {
+  padding-inline-start: calc(var(--button-icon-padding-x) - var(--border-width));
+}
+
+.cw-button:where(:has(> .cw-icon:last-child):has(> :not(.cw-icon, .cw-sr-only))) {
+  padding-inline-end: calc(var(--button-icon-padding-x) - var(--border-width));
 }
 
 .cw-button:hover { background: var(--bg-inverse-hover); }
@@ -806,7 +821,8 @@
 }
 
 .cw-button--small {
-  --button-padding-x: var(--space-3);
+  --button-icon-padding-x: calc((var(--control-height-sm) - var(--icon-size)) / 2);
+  --button-padding-x: calc(var(--button-icon-padding-x) * var(--pill-text-ratio));
   min-height: var(--control-height-sm);
   font-size: var(--text-small);
 }
@@ -814,7 +830,11 @@
 /* Every button is a pill (owner, 2026-11-10), so this modifier no longer
    changes anything; templates that still carry it are unaffected. */
 .cw-button--pill { border-radius: var(--radius-pill); }
-.cw-button--large { min-height: var(--control-height-lg); }
+.cw-button--large {
+  --button-icon-padding-x: calc((var(--control-height-lg) - var(--icon-size)) / 2);
+  --button-padding-x: calc(var(--button-icon-padding-x) * var(--pill-text-ratio));
+  min-height: var(--control-height-lg);
+}
 
 .cw-button:disabled,
 .cw-button[aria-disabled="true"] {

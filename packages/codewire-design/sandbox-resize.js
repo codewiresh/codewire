@@ -96,11 +96,13 @@
     // An event that arrives during a request asks for one more read after it.
     let owed = false;
     const locked = () => storageBlocked || attempt !== null;
+    const isOpen = () => dialog.open || Boolean(content.closest("dialog[open]"));
+    const embedded = () => content.closest("dialog") !== dialog;
     // Choosing and reviewing are editor steps (Cancel plus one primary action,
     // and Back while reviewing). A submitted change and its outcome are
     // read-only, so they offer Done.
     const step = () => locked() ? "pending" : result ? "result" : plan ? "review" : "choose";
-    const firstControl = () => ({ review: back, choose: inputs.disabled ? cancel : inputs.elements[0] })[step()] || done;
+    const firstControl = () => ({ review: back, choose: inputs.disabled ? (embedded() ? done : cancel) : inputs.elements[0] })[step()] || done;
     const notify = () => document.dispatchEvent(new CustomEvent("codewire:resize-mutation-status", {
       detail: { environmentId: environment, locked: locked() },
     }));
@@ -120,7 +122,7 @@
       const current = step();
       planForm.hidden = current === "review" || current === "result";
       back.hidden = current !== "review";
-      cancel.hidden = current !== "choose" && current !== "review";
+      cancel.hidden = embedded() || (current !== "choose" && current !== "review");
       done.hidden = current !== "pending" && current !== "result";
       reviewButton.hidden = current !== "choose";
       reviewButton.disabled = !eligible || locked();
@@ -167,7 +169,7 @@
       controls();
     }
     async function request(url, init, accept, unavailable) {
-      if (busy || !dialog.open || document.hidden) return;
+      if (busy || !isOpen() || document.hidden) return;
       const version = ++epoch;
       const controller = new AbortController();
       busy = controller;
@@ -177,9 +179,9 @@
         const response = await fetch(url, { ...init, credentials: "same-origin", cache: "no-store",
           redirect: "error", signal: controller.signal });
         const value = await boundedJson(response);
-        if (version === epoch && dialog.open && !document.hidden && dialog.isConnected) accept(value);
+        if (version === epoch && isOpen() && !document.hidden && content.isConnected) accept(value);
       } catch (error) {
-        if (version === epoch && dialog.open && dialog.isConnected) unavailable(error);
+        if (version === epoch && isOpen() && content.isConnected) unavailable(error);
       } finally {
         clearTimeout(timeout);
         if (busy === controller) busy = null;
@@ -207,7 +209,8 @@
             ? "Resize completed. Current resources are shown when Sandbox status refreshes."
             : "The resize operation failed. Current resources are shown when Sandbox status refreshes; nothing was retried.";
           controls();
-          if (!dialog.contains(document.activeElement) || document.activeElement === observeButton) done.focus();
+          const host = content.closest("dialog") || dialog;
+          if (!host.contains(document.activeElement) || document.activeElement === observeButton) done.focus();
         } catch { storageBlocked = true; unresolved(); }
       } else {
         status.textContent = `Resize ${value.state}. Requested: ${describe(value.desiredResources)}. Current resources remain source-owned Sandbox status.`;
@@ -218,7 +221,7 @@
     // operation is read on its events and on resync. Only a failed read is
     // retried by time, with backoff, since no event may follow.
     async function poll() {
-      if (!attempt?.operationId || storageBlocked || !dialog.open || document.hidden) return;
+      if (!attempt?.operationId || storageBlocked || !isOpen() || document.hidden) return;
       if (busy) { owed = true; return; }
       clearTimeout(timer);
       timer = null;
@@ -226,7 +229,7 @@
       await request(`${base}/_fragments/resize-operation?${new URLSearchParams({ account_id: actor, operation_id: attempt.operationId })}`,
         { headers: { Accept: "application/json" } }, observe,
         () => { failed = true; status.textContent = "Resize status is unavailable. The submitted change stays locked; nothing was retried."; });
-      if (!attempt?.operationId || storageBlocked || !dialog.open || document.hidden) return;
+      if (!attempt?.operationId || storageBlocked || !isOpen() || document.hidden) return;
       retryDelay = failed ? Math.min(retryDelay ? retryDelay * 2 : RETRY_FIRST_MS, RETRY_MAX_MS) : 0;
       if (owed) { owed = false; void poll(); }
       else if (failed) timer = setTimeout(retryAfterFailure, retryDelay);
@@ -250,19 +253,19 @@
         if (!validPlan(value, actor, environment, desired)) throw new Error("Invalid resize plan");
         plan = value;
         applyForm.reset();
-        dialog.querySelector("[data-resize-summary]").textContent = `${describe(value.previousResources)} → ${describe(value.desiredResources)}`;
-        dialog.querySelector("[data-resize-mode]").textContent = ({ noop: "These resources are already requested.",
+        content.querySelector("[data-resize-summary]").textContent = `${describe(value.previousResources)} → ${describe(value.desiredResources)}`;
+        content.querySelector("[data-resize-mode]").textContent = ({ noop: "These resources are already requested.",
           "apply-on-start": "The requested resources will be used when the Sandbox starts.",
           "in-place": "This change can be applied without restarting the Sandbox.",
           restart: `This change requires a restart. ${value.activeSessionCount} active terminal session(s) were observed.` })[value.mode];
-        dialog.querySelector("[data-resize-disk-warning]").hidden = value.desiredResources.diskGib <= value.previousResources.diskGib;
-        dialog.querySelector("[data-resize-restart-consent]").hidden = !value.restartRequired;
-        dialog.querySelector("[data-resize-session-consent]").hidden = !value.sessionsWillTerminate;
+        content.querySelector("[data-resize-disk-warning]").hidden = value.desiredResources.diskGib <= value.previousResources.diskGib;
+        content.querySelector("[data-resize-restart-consent]").hidden = !value.restartRequired;
+        content.querySelector("[data-resize-session-consent]").hidden = !value.sessionsWillTerminate;
         consents.hidden = !value.restartRequired && !value.sessionsWillTerminate;
         review.hidden = false;
         status.textContent = "Review complete. Nothing has been applied. The server will recheck this change and its required consent.";
         controls();
-        back.focus();
+        (embedded() ? content.closest("dialog")?.querySelector("[data-workspace-back]") || applyButton : back).focus();
       }, (error) => {
         plan = null;
         status.textContent = error instanceof SetupInProgress
@@ -306,19 +309,23 @@
         .then(() => { void poll(); });
     });
     observeButton.addEventListener("click", () => { void poll(); });
-    dialog.addEventListener("codewire:dialog-open", () => {
+    const onOpen = () => {
       if (plan && !equalResources(plan.desiredResources, selectedResources())) {
         chooseAgain("The current resources changed while Resize was closed. Review the requested resources again before applying.");
       }
       if (locked()) unresolved();
       controls();
       if (attempt?.operationId) void poll();
-    });
+    };
     // A finished outcome is read once; reopening starts a new choice.
-    dialog.addEventListener("close", () => {
+    const onClose = () => {
       if (result) { result = false; status.textContent = ""; }
       invalidate();
-    });
+    };
+    dialog.addEventListener("codewire:dialog-open", onOpen);
+    dialog.addEventListener("codewire:resize-embed-open", onOpen);
+    dialog.addEventListener("close", onClose);
+    dialog.addEventListener("codewire:resize-embed-close", onClose);
     window.addEventListener("pagehide", invalidate);
     window.addEventListener("pageshow", (event) => { if (event.persisted && attempt?.operationId) void poll(); });
     document.addEventListener("visibilitychange", () => { if (document.hidden) invalidate(); else if (attempt?.operationId) void poll(); });

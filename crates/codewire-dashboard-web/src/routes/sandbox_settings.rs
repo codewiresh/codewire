@@ -101,6 +101,7 @@ pub(super) async fn fragment(
         SandboxSettingsTemplate {
             organization: &organization,
             environment_id: &environment_id,
+            environment_resources: &environment.resources,
             editor,
             visibility: environment.visibility,
             can_edit_visibility,
@@ -410,6 +411,7 @@ mod tests {
             let html = SandboxSettingsTemplate {
                 organization: &organization,
                 environment_id: ENV_ID,
+                environment_resources: "2 vCPU · 4 GiB · 20 GiB",
                 editor: None,
                 visibility: "private",
                 can_edit_visibility: true,
@@ -426,16 +428,18 @@ mod tests {
                 html.contains(&format!("data-workspace-network-summary>{expected}</span>")),
                 "wire value `{wire}` should render `{expected}`, got:\n{html}"
             );
-            // Privacy, Network policy, and Ports follow the sources; Tailscale
+            // Resources, Privacy, Network policy, and Ports appear in order; Tailscale
             // stays hidden while the organization has not opted in.
             let at = |marker: &str| {
                 html.find(marker)
                     .unwrap_or_else(|| panic!("missing {marker}"))
             };
             let order = [
+                at("data-workspace-detail-open=\"resources\""),
                 at("data-workspace-detail-open=\"privacy\""),
                 at("data-workspace-detail-open=\"network\""),
                 at("data-workspace-detail-open=\"ports\""),
+                at("data-workspace-detail=\"resources\" hidden"),
                 at("data-workspace-detail=\"privacy\""),
                 at("data-workspace-detail=\"network\" hidden"),
                 at("data-workspace-detail=\"ports\" hidden"),
@@ -447,7 +451,7 @@ mod tests {
             assert_eq!(
                 html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                     .count(),
-                3
+                4
             );
             assert!(html.contains("data-workspace-ports-summary>Loading preview ports…</span>"));
         }
@@ -457,6 +461,7 @@ mod tests {
         let html = SandboxSettingsTemplate {
             organization: &opted_in,
             environment_id: ENV_ID,
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
@@ -474,7 +479,7 @@ mod tests {
         assert_eq!(
             html.matches("data-workspace-detail-back aria-label=\"Back to Sandbox settings\"")
                 .count(),
-            4
+            5
         );
     }
 
@@ -593,6 +598,7 @@ mod tests {
         let disabled_html = SandboxSettingsTemplate {
             organization: &organization,
             environment_id: ENV_ID,
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
             editor: None,
             visibility: "private",
             can_edit_visibility: true,
@@ -612,6 +618,7 @@ mod tests {
         let enabled_html = SandboxSettingsTemplate {
             organization: &organization,
             environment_id: ENV_ID,
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
             editor: None,
             visibility: "private",
             can_edit_visibility: true,

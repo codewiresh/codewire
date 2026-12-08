@@ -436,6 +436,7 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
   await expect(items).toHaveText([
+    "Edit",
     "Open in VS Code",
     "Audit log",
     "Suspend",
@@ -6769,4 +6770,38 @@ test("Sandbox details Mesh Network line updates live across attachment states wi
   const menuLink = page.locator("[data-sandbox-menu] [data-sandbox-mesh-network]").getByRole("link", { name: "Mesh Networks", exact: true });
   await expect(menuLink).toBeVisible();
   await expect(menuLink).toHaveAttribute("href", "/docs/agents/mesh");
+});
+
+test("More actions Edit stays enabled after readiness settles and hides when actionsAllowed is false", async ({ page }) => {
+  const state = await transport(page);
+  await openFixture(page);
+  await settleReadiness(page);
+
+  const editItem = await sandboxAction(page, "Edit");
+  await expect(editItem).toBeVisible();
+  await expect(editItem).toBeEnabled();
+  await editItem.click();
+  await expect(page.locator("#sandbox-ports")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#sandbox-ports")).toBeHidden();
+
+  state.detail = {
+    state: "running",
+    desiredState: "started",
+    tone: "success",
+    lastEvent: "just now",
+    resources: "1 vCPU · 2 GiB · 10 GiB",
+    cpuMillicores: 1000,
+    memoryMib: 2048,
+    diskGib: 10,
+    startEligible: false,
+    stopEligible: false,
+    deleteEligible: true,
+    deletionState: "unscheduled",
+    shutdownAt: null,
+    actionsAllowed: false,
+    pending: false,
+  };
+  await sandboxChanged(page);
+  await expect(await sandboxAction(page, "Edit")).toBeHidden();
 });

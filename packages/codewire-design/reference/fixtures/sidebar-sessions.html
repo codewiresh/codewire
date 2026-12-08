@@ -8,8 +8,12 @@
   <link rel="stylesheet" href="../../styles.css">
   <link rel="stylesheet" href="../../components.css">
   <link rel="stylesheet" href="../../routes/dashboard.css">
+  <link rel="stylesheet" href="../../routes/environments.css">
+  <link rel="stylesheet" href="../../routes/tailscale.css">
   <link rel="stylesheet" href="../../routes/terminal.css">
   <script src="../../dashboard.js" defer></script>
+  <script src="../../tailscale.js" defer></script>
+  <script src="../../sandbox-settings.js" defer></script>
 </head>
 <body class="cw-body cw-terminal-page" data-route="sandbox-detail">
 <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
@@ -40,7 +44,7 @@
         </details>
       </div>
       <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="personal">
-        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox-repository-picker.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
         <header class="cw-console-rail-heading">
           <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
           <h2>Sandboxes</h2>
@@ -211,7 +215,7 @@
         </details>
       </div>
       <section class="cw-console-sandboxes" aria-label="Sandboxes" data-rail-slug="personal">
-        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
+        <a class="cw-console-create cw-button cw-button--accent cw-button--pill" href="create-sandbox-repository-picker.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg><span>Create Sandbox</span></a>
         <header class="cw-console-rail-heading">
           <button class="cw-icon-button" type="button" data-rail-sort aria-label="Sort: newest first"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-sort"/></svg></button>
           <h2>Sandboxes</h2>
@@ -355,16 +359,247 @@
   </aside>
   <div class="cw-main cw-workspace">
     <header class="cw-workspace-header">
-      <div class="cw-workspace-title"><a class="cw-terminal-back" href="sandboxes.html" aria-label="Back to Sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></a><h1>codewire-core</h1><span class="cw-status cw-status--pill" data-tone="success">Running</span><span class="cw-workspace-resources">4 vCPU · 8 GB · 40 GB</span></div>
-      <div class="cw-workspace-actions"><button class="cw-button cw-button--outline cw-button--small" type="button">Edit</button><button class="cw-button cw-button--outline cw-button--small" type="button">Stop</button></div>
+      <div class="cw-workspace-title">
+        <a class="cw-terminal-back" href="sandboxes.html" aria-label="Back to Sandboxes"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></a>
+        <h1>codewire-core</h1>
+        <span class="cw-status cw-status--pill" data-tone="success">Running</span>
+        <button class="cw-visibility-pill" type="button" data-dialog-open="sandbox-ports" data-open-workspace-detail="privacy" title="Private — only you can open or use"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-eye-off"/></svg><span>Private</span></button>
+        <span class="cw-workspace-resources">4 vCPU · 8 GiB · 40 GiB</span>
+        <div class="cw-workspace-tailscale" data-workspace-tailscale>
+          <button class="cw-workspace-tailscale-trigger" type="button" data-ts-hover-trigger aria-expanded="false" aria-label="Tailscale: headscale.example.com (Connected)">
+            <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="../../assets/icons.svg#icon-tailscale"/></svg>
+            <span class="cw-workspace-ts-dot" data-tone="success" aria-hidden="true"></span>
+          </button>
+          <div class="cw-workspace-ts-card" data-ts-hover-card hidden>
+            <div class="cw-workspace-ts-card-head">
+              <div class="cw-workspace-ts-card-title">
+                <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="../../assets/icons.svg#icon-tailscale"/></svg>
+                <span>headscale.example.com</span>
+              </div>
+              <span class="cw-status cw-status--pill" data-tone="success">Connected</span>
+            </div>
+            <dl>
+              <div><dt>Tailnet</dt><dd>headscale.example.com</dd></div>
+              <div><dt>IP</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="100.64.0.11" title="Copy Tailscale IP"><span>100.64.0.11</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd></div>
+              <div><dt>MagicDNS</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="tailscale-headscale-walk.tail.example" title="Copy MagicDNS name"><span>tailscale-headscale-walk.tail.example</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd></div>
+              <div><dt>SOCKS5</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="socks5://127.0.0.1:1055" title="Copy SOCKS5 proxy address"><span>127.0.0.1:1055</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd></div>
+              <div><dt>HTTP</dt><dd><button class="cw-ts-copy-value" type="button" data-ts-copy="http://127.0.0.1:1056" title="Copy HTTP proxy address"><span>127.0.0.1:1056</span><span class="cw-ts-copy-glyph"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-copy"/></svg></span></button></dd></div>
+              <div><dt>Path</dt><dd>DERP (hs)</dd></div>
+            </dl>
+            <div class="cw-workspace-ts-card-foot">
+              <button class="cw-text-action" type="button" data-open-edit-tailscale>Manage in Edit Sandbox →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="cw-workspace-actions">
+        <button class="cw-button cw-button--outline cw-button--small" type="button" data-dialog-open="sandbox-ports">Edit</button>
+        <button class="cw-button cw-button--outline cw-button--small" type="button">Stop</button>
+        <details class="cw-menu" data-sandbox-menu data-menu-close-on-action>
+          <summary class="cw-button cw-button--outline cw-button--small cw-workspace-more" title="More actions"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-more"/></svg><span class="cw-sr-only">More actions</span></summary>
+          <div class="cw-menu-panel cw-menu-panel--end cw-workspace-menu-panel">
+            <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-ports">Edit</button>
+            <a class="cw-menu-item" href="#vscode"><span>Open in VS Code</span><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-external"/></svg></a>
+            <a class="cw-menu-item" href="sandbox-audit.html">Audit log</a>
+            <button class="cw-menu-item" type="button">Suspend</button>
+            <button class="cw-menu-item" type="button">Hibernate</button>
+            <hr class="cw-menu-separator">
+            <button class="cw-menu-item cw-menu-danger" type="button">Delete</button>
+          </div>
+        </details>
+      </div>
     </header>
     <main class="cw-workspace-main">
+      <dialog class="cw-dialog cw-port-dialog cw-sandbox-workspace-settings" data-dialog id="sandbox-ports" aria-labelledby="sandbox-ports-title">
+        <header class="cw-dialog-header">
+          <button class="cw-icon-button" type="button" hidden data-workspace-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+          <h2 id="sandbox-ports-title" tabindex="-1" data-workspace-settings-title>Edit Sandbox</h2>
+          <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close Edit Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+        </header>
+        <div class="cw-dialog-body cw-sandbox-inline" id="sandbox-settings-content">
+          <div class="cw-sandbox-overview" data-workspace-settings-overview>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="resources">
+              <span class="cw-sandbox-section-name">Resources</span>
+              <span class="cw-sandbox-section-value" data-workspace-resources-summary>4 vCPU · 8 GiB · 40 GiB</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="sources">
+              <span class="cw-sandbox-section-name">Credentials &amp; secrets</span>
+              <span class="cw-sandbox-section-value" data-workspace-sources-summary>default</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="privacy">
+              <span class="cw-sandbox-section-name">Privacy</span>
+              <span class="cw-sandbox-section-value cw-sandbox-section-value--icon" data-workspace-privacy-summary>
+                <svg class="cw-icon" aria-hidden="true"><use data-workspace-privacy-icon href="../../assets/icons.svg#icon-eye-off"/></svg>
+                <span data-workspace-privacy-text>Private · Only you</span>
+              </span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="network">
+              <span class="cw-sandbox-section-name">Network policy</span>
+              <span class="cw-sandbox-section-value" data-workspace-network-summary>Open</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="ports">
+              <span class="cw-sandbox-section-name">Ports</span>
+              <span class="cw-sandbox-section-value" data-workspace-ports-summary>No preview ports</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="tailscale">
+              <span class="cw-sandbox-section-name">Tailscale</span>
+              <span class="cw-sandbox-section-value">headscale.example.com · Connected</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="inbound-channels">
+              <span class="cw-sandbox-section-name">Inbound channels</span>
+              <span class="cw-sandbox-section-value" data-workspace-inbound-summary>Off</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+          </div>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-sources" data-workspace-detail="sources" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-sources" tabindex="-1">Credentials &amp; secrets</h3>
+            </header>
+            <form class="cw-environment-form" method="dialog" aria-label="Edit Sandbox sources">
+              <div class="cw-sandbox-inline">
+                <p class="cw-field-help">Changing selections restarts a running Sandbox and retains its workspace data. A stopped Sandbox remains stopped.</p>
+                <section class="cw-create-panel cw-credential-panel" aria-labelledby="edit-credentials-title">
+                  <header class="cw-create-panel-heading cw-create-panel-heading--help"><h3 id="edit-credentials-title">Credentials</h3><button class="cw-field-help-trigger" type="button" popovertarget="edit-credentials-help" popovertargetaction="show" aria-label="About provider credentials" data-field-help-trigger>i</button><p id="edit-credentials-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>The profile selects which credentials this Sandbox can use. Existing Sandboxes keep their bound revision until updated.</p><a class="cw-button cw-button--outline cw-button--pill cw-button--small cw-source-settings-link" href="settings-credentials.html">Manage credentials</a></header>
+                  <fieldset class="cw-source-fields" aria-describedby="edit-credentials-help">
+                    <legend class="cw-sr-only">Provider credential profile</legend>
+                    <div class="cw-field">
+                      <label class="cw-sr-only" for="edit-credential-profile">Credential profile</label>
+                      <select class="cw-select" id="edit-credential-profile" name="credential_profile">
+                        <option value="default" selected>default (default) · revision 8 · 4 identities</option>
+                        <option value="work">work · revision 3 · 2 identities</option>
+                        <option value="">No provider credentials</option>
+                      </select>
+                    </div>
+                  </fieldset>
+                </section>
+                <section class="cw-create-panel" aria-labelledby="edit-secrets-title">
+                  <header class="cw-create-panel-heading cw-create-panel-heading--help"><h3 id="edit-secrets-title">Application secrets</h3><button class="cw-field-help-trigger" type="button" popovertarget="edit-secrets-help" popovertargetaction="show" aria-label="About application secrets" data-field-help-trigger>i</button><p id="edit-secrets-help" class="cw-field-help-popover" popover="auto" role="tooltip" data-field-help-popover>Selected secrets become environment variables with their original names; Sandbox processes and root can read them.</p><a class="cw-button cw-button--outline cw-button--pill cw-button--small cw-source-settings-link" href="application-secrets.html">Manage secrets</a></header>
+                  <fieldset class="cw-source-fields" aria-describedby="edit-secrets-help">
+                    <legend class="cw-sr-only">Application secret sources</legend>
+                    <div class="cw-field">
+                      <label class="cw-sr-only" for="edit-secret-project">Secret project</label>
+                      <select class="cw-select" id="edit-secret-project" name="secret_project">
+                        <option value="" selected>No project secrets</option>
+                        <option value="backend-api">backend-api</option>
+                      </select>
+                    </div>
+                    <ul class="cw-source-choices cw-sandbox-secret-choices">
+                      <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_org_secrets" value="platform"><span>Include organization secrets</span></label></li>
+                      <li><label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="include_user_secrets" value="platform"><span>Include personal secrets</span></label></li>
+                    </ul>
+                  </fieldset>
+                </section>
+              </div>
+              <footer class="cw-sandbox-inline-actions">
+                <label class="cw-source-choice cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_restart" value="true"><span>I confirm the managed restart and interruption of current sessions.</span></label>
+                <button class="cw-button cw-button--accent cw-button--pill" type="submit">Save sources</button>
+              </footer>
+            </form>
+          </section>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-resources" data-workspace-detail="resources" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-resources" tabindex="-1">Resources</h3>
+            </header>
+            <div class="cw-sandbox-inline" data-workspace-resize-slot>
+              <p class="cw-field-help">Review the proposed change before applying it. Some changes require a restart.</p>
+              <form class="cw-form" method="dialog">
+                <div class="cw-field"><label class="cw-label" for="edit-resize-cpu">CPU</label><select class="cw-select" id="edit-resize-cpu" name="cpu_millicores"><option value="1000">1 vCPU</option><option value="2000">2 vCPU</option><option value="4000" selected>4 vCPU</option><option value="8000">8 vCPU</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="edit-resize-memory">Memory</label><select class="cw-select" id="edit-resize-memory" name="memory_mb"><option value="2048">2 GiB</option><option value="4096">4 GiB</option><option value="8192" selected>8 GiB</option><option value="16384">16 GiB</option></select></div>
+                <div class="cw-field"><label class="cw-label" for="edit-resize-disk">Disk (GiB)</label><input class="cw-input" id="edit-resize-disk" name="disk_gb" type="number" min="40" max="200" value="40"></div>
+                <footer class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="submit">Review resize</button></footer>
+              </form>
+            </div>
+          </section>
+          <section class="cw-sandbox-inline cw-privacy-page" aria-labelledby="sandbox-edit-privacy" data-workspace-detail="privacy" data-org-name="Personal" data-has-personal-sources="true" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-privacy" tabindex="-1">Privacy</h3>
+            </header>
+            <form class="cw-sandbox-inline" method="dialog">
+              <div class="cw-privacy-option-list" role="radiogroup" aria-label="Sandbox privacy">
+                <label class="cw-privacy-option">
+                  <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-eye-off"/></svg></span>
+                  <span class="cw-privacy-option-copy"><strong>Private</strong><small>Only its creator (and explicitly granted members) can open or use this Sandbox.</small></span>
+                  <input class="cw-radio" type="radio" name="visibility" value="private" checked>
+                </label>
+                <label class="cw-privacy-option">
+                  <span class="cw-privacy-option-icon" aria-hidden="true"><svg class="cw-icon"><use href="../../assets/icons.svg#icon-eye"/></svg></span>
+                  <span class="cw-privacy-option-copy"><strong>Organization</strong><small>Any member of Personal can open and work in this Sandbox.</small></span>
+                  <input class="cw-radio" type="radio" name="visibility" value="organization">
+                </label>
+              </div>
+              <p class="cw-panel-help" data-workspace-privacy-helper>Organization owners and admins can still see Private Sandboxes in billing and audit logs, and may Stop or Delete them, but cannot open sessions or edit settings.</p>
+              <p class="cw-alert cw-alert--warning cw-privacy-warning" role="status" data-workspace-privacy-warning hidden>Personal credentials or personal secrets attached to an Organization Sandbox can be used by any member of Personal who opens it.</p>
+              <dl class="cw-access-summary">
+                <div><dt>Creator</dt><dd>Full access</dd></div>
+                <div><dt>Organization members</dt><dd data-workspace-privacy-members>No access unless explicitly granted</dd></div>
+                <div><dt>Organization admins</dt><dd data-workspace-privacy-admins>Billing, audit logs, Stop and Delete only</dd></div>
+              </dl>
+              <div class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-privacy-save>Save privacy</button></div>
+            </form>
+          </section>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-network" data-workspace-detail="network" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-network" tabindex="-1">Network policy</h3>
+            </header>
+            <div class="cw-field">
+              <label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Open</span><small>Outbound HTTPS and package registries allowed.</small></span><input class="cw-radio" type="radio" name="network_policy" value="open" checked></label>
+              <label class="cw-sandbox-policy-option"><span class="cw-sandbox-policy-copy"><span>Locked</span><small>No outbound internet access.</small></span><input class="cw-radio" type="radio" name="network_policy" value="locked"></label>
+            </div>
+            <div class="cw-sandbox-inline-actions"><button class="cw-button cw-button--accent cw-button--pill" type="button" hidden data-workspace-network-save>Save network policy</button></div>
+          </section>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports" data-workspace-detail="ports" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-ports" tabindex="-1">Ports</h3>
+            </header>
+            <div class="cw-sandbox-inline" id="sandbox-ports-content"><p class="cw-empty-inline">No preview ports configured.</p></div>
+          </section>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-tailscale" data-workspace-detail="tailscale" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-tailscale" tabindex="-1">Tailscale</h3>
+            </header>
+            <div class="cw-edit-ts-status">
+              <div class="cw-workspace-ts-card-head">
+                <div class="cw-workspace-ts-card-title">
+                  <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="../../assets/icons.svg#icon-tailscale"/></svg>
+                  <span>headscale.example.com</span>
+                </div>
+                <span class="cw-status cw-status--pill" data-tone="success">Connected</span>
+              </div>
+              <p class="cw-field-help">IP <code>100.64.0.11</code> · <code>tailscale-headscale-walk.tail.example</code></p>
+              <div class="cw-edit-ts-actions">
+                <button class="cw-button cw-button--outline cw-button--small" type="button">Re-authenticate</button>
+                <button class="cw-button cw-button--outline cw-button--small" type="button">Disconnect</button>
+              </div>
+            </div>
+          </section>
+          <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-inbound-channels" data-workspace-detail="inbound-channels" hidden>
+            <header class="cw-create-section-label cw-sandbox-subpage-header">
+              <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-arrow-left"/></svg></button>
+              <h3 id="sandbox-edit-inbound-channels" tabindex="-1">Inbound channels</h3>
+            </header>
+            <p class="cw-field-help">Inbound channels are off for this Sandbox.</p>
+          </section>
+        </div>
+      </dialog>
       <section class="cw-sandbox-terminal cw-durable-terminal" aria-label="Sandbox terminal" data-durable-terminal data-terminal-environment-id="00000000-0000-0000-0000-000000000001">
         <header class="cw-terminal-tabs-bar">
           <nav aria-label="Sandbox tabs">
             <ul role="tablist" aria-label="Sandbox tabs">
               <li class="cw-terminal-tab-item" role="presentation"><button class="cw-terminal-tab" type="button" role="tab" aria-selected="true"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-claude"/></svg><span class="cw-terminal-tab-label">Refactor sidebar layout</span></button><button class="cw-terminal-tab-close" type="button" aria-label="Close Refactor sidebar layout"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li>
               <li class="cw-terminal-tab-item" role="presentation"><button class="cw-terminal-tab" type="button" role="tab" aria-selected="false"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-prompt"/></svg><span class="cw-terminal-tab-label">Terminal 1</span></button><button class="cw-terminal-tab-close" type="button" aria-label="Close Terminal 1"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li>
+              <li class="cw-terminal-tab-item" role="presentation"><button class="cw-terminal-tab" type="button" role="tab" aria-selected="false"><span class="cw-terminal-tab-label">New tab</span></button><button class="cw-terminal-tab-close" type="button" aria-label="Close New tab"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button></li>
             </ul>
           </nav>
           <button class="cw-icon-button cw-terminal-new" type="button" aria-label="New tab"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-plus"/></svg></button>

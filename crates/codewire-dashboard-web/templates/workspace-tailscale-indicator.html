@@ -1,13 +1,13 @@
 {% if let Some(ts) = tailscale %}{% if ts.is_active() %}
 <div class="cw-workspace-tailscale" data-workspace-tailscale>
   <button class="cw-workspace-tailscale-trigger" type="button" data-ts-hover-trigger aria-expanded="false" aria-label="Tailscale: {{ ts.display_name() }} ({{ ts.status_label() }})">
-    <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+    <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg>
     <span class="cw-workspace-ts-dot" data-tone="{{ ts.status_tone() }}" aria-hidden="true"></span>
   </button>
   <div class="cw-workspace-ts-card" data-ts-hover-card hidden>
     <div class="cw-workspace-ts-card-head">
       <div class="cw-workspace-ts-card-title">
-        <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+        <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg>
         <span>{{ ts.display_name() }}</span>
       </div>
       <span class="cw-status cw-status--pill" data-tone="{{ ts.status_tone() }}">{{ ts.status_label() }}</span>

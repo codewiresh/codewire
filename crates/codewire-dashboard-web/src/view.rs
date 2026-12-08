@@ -2414,6 +2414,40 @@ impl EnvironmentCreateFormView {
         })
     }
 
+    pub(crate) fn resources_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(cpu) = self
+            .cpu_choices()
+            .into_iter()
+            .find(|choice| choice.selected)
+        {
+            parts.push(cpu.label);
+        }
+        if let Some(mem) = self
+            .memory_choices()
+            .into_iter()
+            .find(|choice| choice.selected)
+        {
+            parts.push(mem.label);
+        }
+        if let Some(disk) = self
+            .disk_choices()
+            .into_iter()
+            .find(|choice| choice.selected)
+        {
+            parts.push(disk.label);
+        }
+        let ttl = self.ttl.trim();
+        if !ttl.is_empty() {
+            parts.push(format!("delete after {ttl}"));
+        }
+        if parts.is_empty() {
+            "Default".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
     /// The Delete after value that an empty field resolves to: the selected
     /// preset's default lifetime, if it has one.
     fn preset_ttl(&self) -> Option<String> {

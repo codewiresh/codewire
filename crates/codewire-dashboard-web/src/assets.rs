@@ -1346,7 +1346,7 @@ mod tests {
             &[
                 (
                     r##"href="#sandbox-inventorynew/" data-drawer-trigger"##,
-                    r#"href="create-sandbox.html""#,
+                    r#"href="create-sandbox-repository-picker.html""#,
                 ),
                 (
                     r#"hx-get="/personal/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,
@@ -1406,7 +1406,7 @@ mod tests {
             &[
                 (
                     r#"href="sandboxes-empty.htmlnew/" data-drawer-trigger"#,
-                    r#"href="create-sandbox.html""#,
+                    r#"href="create-sandbox-repository-picker.html""#,
                 ),
                 (
                     r#"hx-get="/example-org/_fragments/sandbox-rail" hx-trigger="sandbox-rail-refresh" hx-swap="innerHTML" data-sandbox-rail data-rail-loading="false""#,

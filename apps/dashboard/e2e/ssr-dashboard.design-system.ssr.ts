@@ -476,6 +476,62 @@ test("single-line controls centre their capitals, not a line box", { tag: "@mobi
   expect.soft(Math.abs(await capitalsOffset(chip, chip)), "toggle chip").toBeLessThanOrEqual(0.75);
 });
 
+test("pill buttons keep symmetric icon edges and pi/2 optical text edges", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/reference/fixtures/components.html`);
+
+  const metrics = await page.evaluate(() => {
+    const measure = (el: Element) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      const borderL = parseFloat(style.borderLeftWidth);
+      const borderR = parseFloat(style.borderRightWidth);
+      const icon = el.querySelector<SVGElement>(":scope > .cw-icon");
+      const iconRect = icon?.getBoundingClientRect();
+      return {
+        height: rect.height,
+        padStartOuter: parseFloat(style.paddingLeft) + borderL,
+        padEndOuter: parseFloat(style.paddingRight) + borderR,
+        iconInsetLeft: iconRect ? iconRect.left - rect.left : null,
+        iconInsetTop: iconRect ? iconRect.top - rect.top : null,
+        iconInsetRight: iconRect ? rect.right - iconRect.right : null,
+      };
+    };
+    const buttons = [...document.querySelectorAll("button.cw-button, summary.cw-button")];
+    const byText = (text: string) => buttons.find((b) => b.textContent?.trim() === text)!;
+    return {
+      primary: measure(byText("Primary")),
+      small: measure(byText("Small")),
+      smallIconLeft: measure(buttons.find((b) => b.classList.contains("cw-button--small") && b.querySelector(":scope > .cw-icon:first-child"))!),
+      defaultIconLeft: measure(buttons.find((b) => !b.classList.contains("cw-button--small") && b.querySelector(":scope > .cw-icon:first-child"))!),
+      smallIconRight: measure(buttons.find((b) => b.classList.contains("cw-button--small") && b.querySelector(":scope > .cw-icon:last-child"))!),
+      large: measure(byText("Sign in")),
+    };
+  });
+
+  const piHalf = Math.PI / 2;
+  // Default 36px text-only: (36 - 16)/2 * pi/2 = 15.71px
+  expect(Math.abs(metrics.primary.padStartOuter - 10 * piHalf)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.primary.padEndOuter - 10 * piHalf)).toBeLessThanOrEqual(0.5);
+  // Small 30px text-only: (30 - 16)/2 * pi/2 = 11.00px
+  expect(Math.abs(metrics.small.padStartOuter - 7 * piHalf)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.small.padEndOuter - 7 * piHalf)).toBeLessThanOrEqual(0.5);
+  // Small 30px leading icon + text: 7px icon edge (== top), 11.00px text edge
+  expect(Math.abs(metrics.smallIconLeft.iconInsetLeft! - metrics.smallIconLeft.iconInsetTop!)).toBeLessThanOrEqual(0.75);
+  expect(Math.abs(metrics.smallIconLeft.padEndOuter - 7 * piHalf)).toBeLessThanOrEqual(0.5);
+  // Default 36px leading icon + text: 10px icon edge (== top), 15.71px text edge
+  expect(Math.abs(metrics.defaultIconLeft.iconInsetLeft! - metrics.defaultIconLeft.iconInsetTop!)).toBeLessThanOrEqual(0.75);
+  expect(Math.abs(metrics.defaultIconLeft.padEndOuter - 10 * piHalf)).toBeLessThanOrEqual(0.5);
+  // Small 30px text + trailing icon: 11.00px text edge, 7px icon edge
+  expect(Math.abs(metrics.smallIconRight.padStartOuter - 7 * piHalf)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.smallIconRight.padEndOuter - 7)).toBeLessThanOrEqual(0.5);
+  // Large 48px text-only: (48 - 16)/2 * pi/2 = 25.13px
+  expect(Math.abs(metrics.large.padStartOuter - 16 * piHalf)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(metrics.large.padEndOuter - 16 * piHalf)).toBeLessThanOrEqual(0.5);
+});
+
 // What drew a control's label, named when its capitals are off centre: the
 // platform fonts Chromium used for the text, the label's computed font and
 // the self-hosted faces' load states. CI measured the login buttons 1.23 px

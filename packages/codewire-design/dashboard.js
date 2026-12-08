@@ -257,7 +257,19 @@ const app = document.querySelector("[data-dashboard-app]");
       header.className = "cw-dialog-header";
       const title = document.createElement("h2");
       title.textContent = "Discard changes?";
-      header.append(title);
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "cw-icon-button cw-dialog-close";
+      closeBtn.setAttribute("aria-label", "Close");
+      const closeIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      closeIcon.setAttribute("class", "cw-icon");
+      closeIcon.setAttribute("aria-hidden", "true");
+      const closeUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+      closeUse.setAttribute("href", "/assets/codewire/icons-v2.svg#icon-close");
+      closeIcon.append(closeUse);
+      closeBtn.append(closeIcon);
+      closeBtn.addEventListener("click", cancelDiscard);
+      header.append(title, closeBtn);
       const description = document.createElement("p");
       description.className = "cw-dialog-body";
       description.textContent = "Your unsaved changes will be lost. Keep editing to return to the form.";
@@ -544,6 +556,12 @@ const app = document.querySelector("[data-dashboard-app]");
   document.addEventListener("htmx:sendError", dialogRequestError);
   document.addEventListener("htmx:responseError", dialogRequestError);
   document.addEventListener("htmx:timeout", dialogRequestError);
+  document.addEventListener("codewire:open-dialog", (event) => {
+    const dialog = event.detail?.dialog;
+    if (dialog instanceof HTMLDialogElement && dialog.matches("dialog[data-dialog]")) {
+      openDialog(dialog, event.detail?.opener || document.activeElement);
+    }
+  });
   document.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const stopTrigger = target?.closest("[data-inventory-stop]");
@@ -1875,7 +1893,19 @@ if (app) {
     header.className = "cw-dialog-header";
     const title = document.createElement("h2");
     title.id = "rail-confirm-title";
-    header.append(title);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "cw-icon-button cw-dialog-close";
+    closeBtn.dataset.dialogClose = "";
+    closeBtn.setAttribute("aria-label", "Close");
+    const closeIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    closeIcon.setAttribute("class", "cw-icon");
+    closeIcon.setAttribute("aria-hidden", "true");
+    const closeUse = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    closeUse.setAttribute("href", "/assets/codewire/icons-v2.svg#icon-close");
+    closeIcon.append(closeUse);
+    closeBtn.append(closeIcon);
+    header.append(title, closeBtn);
 
     const body = document.createElement("div");
     body.className = "cw-dialog-body";
@@ -2027,6 +2057,8 @@ if (app) {
       const label = PROGRESS_LABELS[ctx.state] || (ctx.stateLabel ? `${ctx.stateLabel.charAt(0).toUpperCase()}${ctx.stateLabel.slice(1)}…` : "In progress…");
       groups.push([{ action: "", label, disabled: true }]);
     }
+
+    groups.push([{ action: "edit", label: "Edit", shortcut: "E", confirm: true }]);
 
     if (ctx.canDestroy) {
       groups.push([{ action: "delete", label: "Delete", shortcut: "D", danger: true, confirm: true }]);
@@ -2206,6 +2238,24 @@ if (app) {
     if (!action || !activeTrigger) return;
     const ctx = readContext(activeTrigger);
     if (!ctx) return;
+    if (action === "edit") {
+      closeMenu();
+      const custom = new CustomEvent("codewire:rail-action", {
+        bubbles: true,
+        cancelable: true,
+        detail: { ...ctx, action: "edit" },
+      });
+      if (!ctx.item.dispatchEvent(custom)) return;
+      const dialog = document.getElementById("sandbox-ports");
+      const onDetailPage = Boolean(ctx.org && ctx.id) && window.location.pathname === `/${ctx.org}/${ctx.id}/`;
+      const isFixture = window.location.pathname.includes("/reference/fixtures/");
+      if (dialog instanceof HTMLDialogElement && (onDetailPage || isFixture || !ctx.org || !ctx.id)) {
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: ctx.trigger } }));
+      } else if (ctx.org && ctx.id) {
+        window.location.assign(`/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/?edit=1`);
+      }
+      return;
+    }
     if (CONFIRM_COPY[action]) {
       closeMenu({ keepHold: true });
       openConfirm(ctx, action);

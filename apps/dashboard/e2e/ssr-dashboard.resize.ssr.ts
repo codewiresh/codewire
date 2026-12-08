@@ -529,3 +529,89 @@ test("Resize enables when readiness reported before its script arrived (#4762)",
   release();
   await expect(page.getByRole("button", { name: "Resize", exact: true })).toBeEnabled();
 });
+
+test("embedded Resize in Edit Sandbox routes header Back from Review to Choose and detaches on HTMX swap without leaking listeners", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN");
+  await transport(page);
+  await page.goto(`${origin}/reference/fixtures/sandbox-resize.html`);
+  await expect(page.getByRole("button", { name: "Resize", exact: true })).toBeEnabled();
+
+  await page.evaluate(() => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "cw-dialog cw-port-dialog cw-sandbox-workspace-settings";
+    dialog.id = "sandbox-ports";
+    dialog.dataset.dialog = "";
+    dialog.innerHTML = `
+      <header class="cw-dialog-header">
+        <button class="cw-icon-button" type="button" hidden data-workspace-back aria-label="Back to Sandbox settings"></button>
+        <h2 data-workspace-settings-title>Edit Sandbox</h2>
+        <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close Edit Sandbox"></button>
+      </header>
+      <div class="cw-dialog-body cw-sandbox-inline" id="sandbox-settings-content">
+        <div class="cw-sandbox-overview" data-workspace-settings-overview>
+          <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="resources">
+            <span class="cw-sandbox-section-name">Resources</span>
+            <span class="cw-sandbox-section-value">1 vCPU · 2 GiB · 10 GiB</span>
+          </button>
+        </div>
+        <section class="cw-sandbox-inline" data-workspace-detail="resources" hidden>
+          <div class="cw-sandbox-inline" data-workspace-resize-slot>
+            <p class="cw-field-help" data-workspace-resize-fallback>Fallback</p>
+          </div>
+        </section>
+      </div>
+    `;
+    document.body.append(dialog);
+  });
+  await page.addScriptTag({ url: `${origin}/sandbox-settings.js` });
+
+  const editDialog = page.locator("#sandbox-ports");
+  await page.evaluate(() => {
+    const dialog = document.getElementById("sandbox-ports") as HTMLDialogElement;
+    dialog.showModal();
+    dialog.dispatchEvent(new Event("codewire:dialog-open", { bubbles: true }));
+  });
+  await editDialog.locator('[data-workspace-detail-open="resources"]').click();
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Resources");
+  await expect(editDialog.locator("[data-resize-plan-form]")).toBeVisible();
+
+  await editDialog.getByLabel("CPU", { exact: true }).selectOption("2000");
+  await editDialog.getByLabel("Memory", { exact: true }).selectOption("4096");
+  await editDialog.getByLabel("Disk (GiB)", { exact: true }).fill("20");
+  await editDialog.getByRole("button", { name: "Review resize", exact: true }).click();
+  await expect(editDialog.locator("[data-resize-plan]")).toBeVisible();
+  await expect(editDialog.getByRole("button", { name: "Apply resize", exact: true })).toBeVisible();
+
+  // First Back click returns from Review step to Choose step without leaving Resources.
+  await editDialog.locator("[data-workspace-back]").click();
+  await expect(editDialog.locator("[data-resize-plan]")).toBeHidden();
+  await expect(editDialog.locator("[data-resize-plan-form]")).toBeVisible();
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Resources");
+
+  // Second Back click returns to Edit Sandbox overview and restores Resize nodes to #sandbox-resize.
+  await editDialog.locator("[data-workspace-back]").click();
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Edit Sandbox");
+  await expect(page.locator("#sandbox-resize [data-resize-content]")).toHaveCount(1);
+
+  // Re-open Resources and simulate repeated HTMX swaps: detach runs once per swap with no listener leak.
+  const detachEvents = await page.evaluate(() => {
+    let count = 0;
+    const resize = document.getElementById("sandbox-resize")!;
+    resize.addEventListener("codewire:resize-embed-close", () => { count += 1; });
+    const content = document.getElementById("sandbox-settings-content")!;
+    const template = content.innerHTML;
+    const swapAndRemount = () => {
+      content.dispatchEvent(new CustomEvent("htmx:beforeSwap", { bubbles: true }));
+      content.innerHTML = template;
+      document.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+    };
+    (content.querySelector('[data-workspace-detail-open="resources"]') as HTMLButtonElement).click();
+    swapAndRemount();
+    (content.querySelector('[data-workspace-detail-open="resources"]') as HTMLButtonElement).click();
+    swapAndRemount();
+    return { count, restored: resize.querySelectorAll("[data-resize-content]").length };
+  });
+  expect(detachEvents.count).toBe(2);
+  expect(detachEvents.restored).toBe(1);
+});

@@ -321,6 +321,7 @@
   overflow: hidden;
   color: var(--fg-tertiary);
   font-size: var(--text-small);
+  line-height: var(--leading-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -331,7 +332,6 @@
   gap: var(--space-1-5);
   overflow-x: clip;
   overflow-y: visible;
-  line-height: var(--leading-none);
 }
 
 .cw-sandbox-section-value--icon > .cw-icon {
@@ -343,7 +343,6 @@
 .cw-sandbox-section-value--icon > span {
   overflow-x: clip;
   text-overflow: ellipsis;
-  text-box: trim-both cap alphabetic;
 }
 
 .cw-sandbox-subpage-header {
@@ -523,14 +522,16 @@
 /* The live settings modal uses the page's existing modal and form controller. */
 .cw-sandbox-settings .cw-create-title-row { align-items: center; }
 .cw-sandbox-settings .cw-create-title-row h2 { flex: 1; }
-.cw-sandbox-settings .cw-drawer-body { gap: var(--space-3); }
+.cw-sandbox-settings .cw-drawer-body { gap: var(--space-2); }
+.cw-sandbox-settings [data-create-preset] { margin-top: var(--space-1); }
+.cw-sandbox-settings [data-sandbox-detail="resources"] .cw-create-resources { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .cw-sandbox-settings [data-create-footer][data-sandbox-detail-active] { display: none; }
 .cw-sandbox-settings .cw-drawer-footer { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--space-2); }
 .cw-sandbox-settings .cw-drawer-footer > .cw-button { width: auto; }
 .cw-sandbox-manual { margin: 0; padding: 0; min-width: 0; border: none; }
 .cw-sandbox-overview, .cw-sandbox-inline { display: grid; gap: var(--space-2); min-width: 0; }
 .cw-sandbox-overview:has(> .cw-sandbox-inline) { gap: var(--space-3); }
-.cw-sandbox-settings :is(.cw-create-stack, .cw-source-fields) { gap: var(--space-3); }
+.cw-sandbox-settings :is(.cw-create-stack, .cw-source-fields) { gap: var(--space-2); }
 .cw-sandbox-settings :is(.cw-create-stack > .cw-create-panel, .cw-runtime-options) {
   padding: 0;
   border: 0;
@@ -629,10 +630,15 @@
 .cw-sandbox-settings [data-manual-repositories]:has([data-repository-row]) [data-sandbox-repositories-empty] { display: none; }
 .cw-sandbox-settings [data-sandbox-repositories-empty] { padding: 0; line-height: var(--leading-none); text-align: center; }
 .cw-sandbox-settings .cw-app-port-row { grid-template-columns: 5rem minmax(4rem, 1fr) minmax(0, 2fr) auto; }
-.cw-sandbox-inline-actions { display: flex; justify-content: end; }
+.cw-sandbox-inline-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: var(--space-3); padding-top: var(--space-3); border-top: var(--border-width) solid var(--border-subtle); }
 .cw-sandbox-inline-actions:not(:has(> button:not([hidden]))) { display: none; }
+.cw-sandbox-inline-actions > .cw-source-choice { flex: 1 1 var(--context-nav-width); min-width: 0; }
+.cw-sandbox-workspace-settings { width: min(var(--drawer-width-sm), calc(100vw - var(--space-4))); }
 .cw-sandbox-workspace-settings .cw-dialog-body { overflow-y: auto; }
 .cw-sandbox-workspace-settings:has([data-workspace-detail]:not([hidden])) > .cw-dialog-actions { display: none; }
+/* When Edit Sandbox drives navigation in its fixed dialog header, hide the
+   redundant inline subpage header inside the scrolling body. */
+.cw-sandbox-workspace-settings:has([data-workspace-back]) [data-workspace-detail] > .cw-sandbox-subpage-header { display: none; }
 .cw-sandbox-workspace-settings .cw-port-list:has(> li),
 .cw-sandbox-workspace-settings .cw-sandbox-port-empty {
   border: var(--border-width) solid var(--border);

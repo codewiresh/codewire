@@ -35,29 +35,38 @@ radius), fit both viewports, and closed cleanly without mutating data. Full
 ## `sandbox-settings-create-layout`
 
 At desktop and phone widths, check that the main screen reads Name, Preset,
-resources, Repositories, Credentials and Application secrets, then the
-Workspace image, Runtime commands, Network policy and Ports rows, all four
-below Credentials. With a password manager such as 1Password or Bitwarden
-installed, focus Name and check that the manager shows no fill icon or
-menu on it. The Ports row reads "None" with no ports. Open it: the screen
-has only Back, its title is Ports, and Add adds a preview port row. Back
-shows the row reading "1 port". Edit a field and check that no "Draft
-saved" message appears anywhere; leave for Settings and return to check that
-the draft still comes back. The text in CPU, Memory, Disk and Delete after
+Repositories, then the Resources, Credentials &amp; secrets, Privacy, Network
+policy, Ports, Tailscale, Workspace image and Runtime commands drill-in rows,
+matching Edit Sandbox's modal width, row cadence, and fixed header layout.
+Opening Resources or Credentials &amp; secrets moves those fields onto a
+secondary screen with a fixed dialog header, Back button, and top-right close
+button. With a password manager such as 1Password or Bitwarden installed, focus
+Name and check that the manager shows no fill icon or menu on it. The Ports row
+reads "No preview ports" with no ports. Open it: the screen has only Back and
+Close in the fixed header, its title is Ports, and Add adds a preview port row.
+Back shows the row reading "1 preview port". Edit a field and check that no
+"Draft saved" message appears anywhere; leave for Settings and return to check
+that the draft still comes back. The text in CPU, Memory, Disk and Delete after
 sits in the vertical centre of each control.
 
 **Observed** · not yet observed.
 
 ## `sandbox-settings-edit`
 
-From a test Sandbox workspace, open Edit. Verify that the existing
-credential and secret sources come first, followed by the Privacy, Network
-policy and Ports rows. Open Ports, add a port, and reopen Edit to verify the
-saved value. Change the Sandbox's network policy and verify the current policy
-after returning to the main screen. Change a credential source on a running
-Sandbox, exercise the restart confirmation, then reopen Edit to verify the
-saved selection. A refused change keeps the currently applied settings and
-gives the user a way to recover.
+From a test Sandbox workspace (via the header Edit button, the workspace `•••`
+menu, or the sidebar Sandbox `•••` menu), open Edit Sandbox. Verify the dialog
+uses the same modal width and fixed header with a top-right `×` close button
+(and a Back button while viewing any sub-screen) and no duplicate inline
+sub-header or bottom Done bar. Verify the overview lists Resources, Credentials
+&amp; secrets, Privacy, Network policy, Ports, and Tailscale (when enabled) in
+the same order and spacing as Create Sandbox. Open Resources to review and apply
+a resize directly inside Edit Sandbox. Open Credentials &amp; secrets, verify the
+restart confirmation checkbox sits alongside Save sources, change a credential
+source on a running Sandbox, exercise the restart confirmation, then reopen
+Edit to verify the saved selection. Open Ports, add a port, and reopen Edit to
+verify the saved value. Change the Sandbox's network policy and verify the
+current policy after returning to the main screen. A refused change keeps the
+currently applied settings and gives the user a way to recover.
 
 **Observed** · not yet observed.
 

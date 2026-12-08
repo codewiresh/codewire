@@ -30,6 +30,7 @@
   --cw-sidebar-plain: calc(var(--cw-sidebar-row-padding) + var(--cw-sidebar-mark) / 2);
   --control-height: var(--sidebar-row-height);
   --section-label-padding-start: var(--cw-sidebar-plain);
+  --button-icon-padding-x: var(--cw-sidebar-row-padding);
   --button-padding-x: var(--cw-sidebar-row-padding);
   --nav-link-padding-start: var(--cw-sidebar-row-padding);
   --nav-link-padding-end: var(--cw-sidebar-row-padding);
@@ -40,8 +41,9 @@
 .cw-console-sidebar :is(.cw-org-initial, .cw-console-create > .cw-icon, .cw-rail-row > .cw-rail-dot, .cw-nav-link > .cw-icon) { grid-column: 1; justify-self: center; }
 .cw-console-sidebar :is(.cw-org-switcher-label, .cw-console-create > span, .cw-rail-row > .cw-rail-name, .cw-account-name) { grid-column: 2; justify-self: start; }
 .cw-console-sidebar :is(.cw-org-chevron, .cw-rail-state, .cw-account-chevrons) { grid-column: 3; justify-self: center; }
-/* Flush-left bold Sandbox headers with right-anchored count + status dot (#7039). */
-.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 calc((var(--sidebar-row-height) - var(--icon-size)) / 2); }
+/* Text-leading Sandbox header pills use --pill-text-pad-x (icon inset * pi/2)
+   so text clears the semicircular end-cap optically. */
+.cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row { grid-template-columns: minmax(0, 1fr) auto; padding: 0 var(--cw-sidebar-row-pad-end) 0 var(--pill-text-pad-x); }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-name { grid-column: 1; justify-self: start; }
 .cw-console-sidebar .cw-rail-sandbox-head > .cw-rail-row > .cw-rail-meta { grid-column: 2; justify-self: end; }
 .cw-console-sidebar .cw-nav-link:not(:has(> .cw-icon)) { display: block; --nav-link-padding-start: var(--cw-sidebar-plain); }

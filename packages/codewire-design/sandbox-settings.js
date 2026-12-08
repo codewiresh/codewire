@@ -5,14 +5,49 @@
   const names = adjectives.flatMap((adjective) => nouns.map((noun) => `${adjective}-${noun}`));
 
   const portsSummary = (count) => count === 0 ? "No preview ports" : `${count} preview port${count === 1 ? "" : "s"}`;
+  const setSpriteIcon = (useEl, iconId) => {
+    if (!useEl) return;
+    const base = (useEl.getAttribute("href") || "/assets/codewire/icons-v2.svg").split("#")[0];
+    useEl.setAttribute("href", `${base}#${iconId}`);
+  };
+  const resourcesSummary = (root) => {
+    const parts = [];
+    for (const name of ["cpu", "memory", "disk"]) {
+      const control = root.querySelector(`[name="${name}"]`);
+      if (control instanceof HTMLSelectElement && control.selectedOptions[0]) {
+        parts.push(control.selectedOptions[0].textContent.trim());
+      }
+    }
+    const ttl = root.querySelector('[name="ttl"]')?.value?.trim();
+    if (ttl) parts.push(`delete after ${ttl}`);
+    return parts.length ? parts.join(" · ") : "Default";
+  };
+  const sourcesSummary = (root) => {
+    const parts = [];
+    const profile = root.querySelector('[name="credential_profile"]');
+    if (profile instanceof HTMLSelectElement && profile.value) {
+      const label = profile.selectedOptions[0]?.textContent?.trim();
+      if (label) parts.push(label.split(" · ")[0].replace(/ \(default\)$/, ""));
+    }
+    const secretParts = [];
+    const project = root.querySelector('[name="secret_project"]');
+    if (project instanceof HTMLSelectElement && project.value) {
+      const label = project.selectedOptions[0]?.textContent?.trim();
+      if (label) secretParts.push(label);
+    }
+    if (root.querySelector('[name="include_org_secrets"]:checked')) secretParts.push("org");
+    if (root.querySelector('[name="include_user_secrets"]:checked')) secretParts.push("personal");
+    if (secretParts.length) parts.push(`${secretParts.join(" + ")} secrets`);
+    return parts.length ? parts.join(" · ") : "None";
+  };
 
   function mount(panel) {
     if (mounted.has(panel)) return;
     const form = panel.querySelector("[data-environment-form]");
     const title = panel.querySelector("[data-sandbox-settings-title]");
     const back = panel.querySelector("[data-sandbox-back]");
-    const overviews = [...(form?.querySelectorAll("[data-sandbox-overview]") || [])];
-    if (!form || !title || !back || !overviews.length) return;
+    const getOverviews = () => [...(form?.querySelectorAll("[data-sandbox-overview]") || [])];
+    if (!form || !title || !back || !getOverviews().length) return;
     mounted.add(panel);
 
     const heading = title.textContent;
@@ -24,16 +59,37 @@
     const imageChoices = form.querySelector("[data-sandbox-image-choices]");
     const presetName = form.elements.namedItem("preset_name");
     const saveFooter = form.querySelector("[data-sandbox-save-footer]");
-    const screens = [...form.querySelectorAll("[data-sandbox-detail]")];
-    const openers = [...form.querySelectorAll("[data-sandbox-open]")];
+    const getScreens = () => [...form.querySelectorAll("[data-sandbox-detail]")];
+    const getOpeners = () => [...form.querySelectorAll("[data-sandbox-open]")];
     const body = form.querySelector(".cw-drawer-body");
     let current = "";
     let overviewScroll = 0;
     let resize;
 
+    function prepareDynamic() {
+      for (const button of getOpeners()) button.hidden = false;
+      for (const screen of getScreens()) {
+        if (screen instanceof HTMLDetailsElement) {
+          screen.open = true;
+          const summaryEl = screen.querySelector("summary");
+          if (summaryEl) summaryEl.hidden = true;
+        }
+        // The modal title names the open screen, so its own heading would repeat it.
+        const own = screen.querySelector("[data-sandbox-detail-heading]");
+        if (own) own.hidden = true;
+      }
+    }
+
     function refreshDescriptions() {
-      for (const opener of openers) {
+      for (const opener of getOpeners()) {
         const summary = opener.querySelector("[data-sandbox-summary]");
+        if (!summary) continue;
+        if (opener.dataset.sandboxOpen === "resources") {
+          summary.textContent = resourcesSummary(form);
+        }
+        if (opener.dataset.sandboxOpen === "sources") {
+          summary.textContent = sourcesSummary(form);
+        }
         if (opener.dataset.sandboxOpen === "image") {
           const snapshotSelect = form.elements.namedItem("source_snapshot_id");
           const hasSnapshot = Boolean(snapshotSelect?.value);
@@ -67,7 +123,7 @@
           const orgName = privacyScreen?.dataset.orgName || "Organization";
           const icon = opener.querySelector("[data-privacy-summary-icon]");
           const text = opener.querySelector("[data-privacy-summary-text]");
-          if (icon) icon.setAttribute("href", `/assets/codewire/icons-v2.svg#${isOrg ? "icon-eye" : "icon-eye-off"}`);
+          if (icon) setSpriteIcon(icon, isOrg ? "icon-eye" : "icon-eye-off");
           if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
           const hasPersonalCreds = Boolean(form.querySelector('[name="credential_profile"]')?.value);
           const hasPersonalSecrets = Boolean(form.querySelector('[name="include_user_secrets"]:checked'));
@@ -163,9 +219,11 @@
     }
 
     function render() {
+      prepareDynamic();
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
       const hasSnapshot = syncSnapshotConstraints();
+      const screens = getScreens();
       const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
       for (const custom of customs) {
         custom.disabled = chosen;
@@ -174,7 +232,7 @@
       }
       form.dataset.sandboxDetailActive = current;
       for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
-      for (const overview of overviews) overview.hidden = Boolean(current);
+      for (const overview of getOverviews()) overview.hidden = Boolean(current);
       back.hidden = !current;
       for (const screen of screens) screen.hidden = screen !== active;
       const footer = form.querySelector("[data-create-footer]");
@@ -194,7 +252,7 @@
       current = key;
       render();
       const active = key || previous;
-      const opener = active === "preset" ? form.querySelector("[data-sandbox-preset-open]") : openers.find((button) => button.dataset.sandboxOpen === active);
+      const opener = active === "preset" ? form.querySelector("[data-sandbox-preset-open]") : getOpeners().find((button) => button.dataset.sandboxOpen === active);
       title.textContent = key ? (opener?.querySelector(".cw-sandbox-section-name") || opener)?.textContent || "Save as preset" : heading;
       body.scrollTop = key ? 0 : overviewScroll;
       (key === "preset" ? presetName : key ? title : opener)?.focus({ preventScroll: true });
@@ -247,7 +305,12 @@
 
     back.addEventListener("click", () => show(""));
     form.addEventListener("click", (event) => {
-      if (event.target.closest("[data-sandbox-preset-open]") && form.reportValidity()) show("preset");
+      if (event.target.closest("[data-sandbox-preset-open]") && form.reportValidity()) {
+        show("preset");
+        return;
+      }
+      const openButton = event.target.closest("[data-sandbox-open]");
+      if (openButton && form.contains(openButton)) show(openButton.dataset.sandboxOpen);
     });
     presetName?.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
@@ -255,19 +318,7 @@
         form.requestSubmit(saveFooter.querySelector("button"));
       }
     });
-    for (const button of openers) {
-      button.hidden = false;
-      button.addEventListener("click", () => show(button.dataset.sandboxOpen));
-    }
-    for (const screen of screens) {
-      if (screen instanceof HTMLDetailsElement) {
-        screen.open = true;
-        screen.querySelector("summary").hidden = true;
-      }
-      // The modal title names the open screen, so its own heading would repeat it.
-      const own = screen.querySelector("[data-sandbox-detail-heading]");
-      if (own) own.hidden = true;
-    }
+    prepareDynamic();
 
     const repositoryPicker = form.querySelector("[data-sandbox-repository-picker]");
     const repositoryOpen = form.querySelector("[data-sandbox-repository-open]");
@@ -317,9 +368,20 @@
     render();
     if (form.querySelector("[data-sandbox-show-on-load]")) show("preset");
     else if (!form.querySelector("[data-sandbox-manual]:disabled")) {
-      const refused = screens.find((screen) => screen.dataset.sandboxDetail !== "preset" && screen.querySelector('[aria-invalid="true"]'));
+      const refused = getScreens().find((screen) => screen.dataset.sandboxDetail !== "preset" && screen.querySelector('[aria-invalid="true"]'));
       if (refused) show(refused.dataset.sandboxDetail);
     }
+  }
+
+  const workspaceDialogs = new WeakMap();
+  function ensureWorkspaceDialog(dialog) {
+    if (!dialog || workspaceDialogs.has(dialog)) return;
+    const state = { onBack: null, onOpen: null, onClose: null, onBeforeSwap: null };
+    workspaceDialogs.set(dialog, state);
+    dialog.querySelector("[data-workspace-back]")?.addEventListener("click", () => state.onBack?.());
+    dialog.addEventListener("codewire:dialog-open", () => state.onOpen?.());
+    dialog.addEventListener("close", () => state.onClose?.());
+    dialog.addEventListener("htmx:beforeSwap", (event) => state.onBeforeSwap?.(event));
   }
 
   function mountWorkspace(content) {
@@ -327,37 +389,118 @@
     const details = [...content.querySelectorAll("[data-workspace-detail]")];
     if (!overview || !details.length || mounted.has(overview)) return;
     mounted.add(overview);
-    const save = overview.querySelector("[data-workspace-network-save]");
+    const dialog = content.closest("dialog");
+    ensureWorkspaceDialog(dialog);
+    const dialogState = dialog ? workspaceDialogs.get(dialog) : null;
+    const headerBack = dialog?.querySelector("[data-workspace-back]");
+    const headerTitle = dialog?.querySelector("[data-workspace-settings-title]");
+    const defaultTitle = headerTitle?.dataset.defaultTitle || headerTitle?.textContent?.trim() || "Edit Sandbox";
+    if (headerTitle && !headerTitle.dataset.defaultTitle) headerTitle.dataset.defaultTitle = defaultTitle;
+    const save = content.querySelector("[data-workspace-network-save]");
     const summary = overview.querySelector("[data-workspace-network-summary]");
     const network = details.find((detail) => detail.dataset.workspaceDetail === "network");
+    const sources = details.find((detail) => detail.dataset.workspaceDetail === "sources");
+    const sourcesValue = overview.querySelector("[data-workspace-sources-summary]");
     const initial = network?.querySelector('[name="network_policy"]:checked')?.value;
     const opener = (key) => overview.querySelector(`[data-workspace-detail-open="${key}"]`);
+    const resizeDialog = document.getElementById("sandbox-resize");
+    const resizeSlot = content.querySelector("[data-workspace-resize-slot]");
+    let current = "";
+    let embeddedResize = false;
+
+    const attachResize = () => {
+      if (embeddedResize || !resizeDialog || !resizeSlot) return;
+      const resizeContent = resizeDialog.querySelector("[data-resize-content]");
+      const resizeActions = resizeDialog.querySelector(".cw-dialog-actions");
+      if (!resizeContent || !resizeActions) return;
+      const fallback = resizeSlot.querySelector("[data-workspace-resize-fallback]");
+      if (fallback) fallback.hidden = true;
+      resizeSlot.append(resizeContent, resizeActions);
+      embeddedResize = true;
+      resizeDialog.dispatchEvent(new Event("codewire:resize-embed-open"));
+    };
+    const detachResize = () => {
+      if (!embeddedResize || !resizeDialog || !resizeSlot) return;
+      const resizeContent = resizeSlot.querySelector("[data-resize-content]");
+      const resizeActions = resizeSlot.querySelector(".cw-dialog-actions");
+      if (resizeContent) resizeDialog.append(resizeContent);
+      if (resizeActions) resizeDialog.append(resizeActions);
+      const fallback = resizeSlot.querySelector("[data-workspace-resize-fallback]");
+      if (fallback) fallback.hidden = false;
+      embeddedResize = false;
+      resizeDialog.dispatchEvent(new Event("codewire:resize-embed-close"));
+    };
+
     const show = (key) => {
+      if (current === "resources" && key !== "resources") detachResize();
+      current = key;
       overview.hidden = Boolean(key);
       for (const detail of details) detail.hidden = detail.dataset.workspaceDetail !== key;
+      if (key === "resources") attachResize();
+      if (headerBack) headerBack.hidden = !key;
+      if (headerTitle) {
+        const activeOpener = key ? opener(key) : null;
+        const activeDetail = key ? details.find((detail) => detail.dataset.workspaceDetail === key) : null;
+        headerTitle.textContent = key
+          ? activeOpener?.querySelector(".cw-sandbox-section-name")?.textContent?.trim()
+            || activeDetail?.querySelector("h3")?.textContent?.trim()
+            || defaultTitle
+          : defaultTitle;
+      }
+      content.scrollTop = 0;
     };
-    const pendingDetail = content.dataset.workspaceInitialDetail || "";
-    if (pendingDetail && details.some((detail) => detail.dataset.workspaceDetail === pendingDetail)) {
-      content.dataset.workspaceInitialDetail = "";
-      show(pendingDetail);
+
+    const goBack = () => {
+      if (current === "resources" && embeddedResize) {
+        const reviewBack = resizeDialog?.querySelector("[data-resize-back]:not([hidden])");
+        if (reviewBack instanceof HTMLButtonElement) {
+          reviewBack.click();
+          return;
+        }
+      }
+      const previous = current;
+      show("");
+      opener(previous)?.focus({ preventScroll: true });
+    };
+
+    const applyPending = () => {
+      const pendingDetail = content.dataset.workspaceInitialDetail || dialog?.dataset.pendingWorkspaceDetail || "";
+      if (content.dataset.workspaceInitialDetail) content.dataset.workspaceInitialDetail = "";
+      if (dialog?.dataset.pendingWorkspaceDetail) delete dialog.dataset.pendingWorkspaceDetail;
+      if (pendingDetail && details.some((detail) => detail.dataset.workspaceDetail === pendingDetail)) {
+        show(pendingDetail);
+        (headerTitle || details.find((detail) => detail.dataset.workspaceDetail === pendingDetail)?.querySelector("h3"))?.focus({ preventScroll: true });
+      } else {
+        show("");
+      }
+    };
+
+    if (dialogState) {
+      dialogState.onBack = goBack;
+      dialogState.onOpen = applyPending;
+      dialogState.onClose = () => show("");
+      dialogState.onBeforeSwap = (event) => {
+        if (event.target === content) detachResize();
+      };
     }
+
     overview.addEventListener("click", (event) => {
       const open = event.target.closest("[data-workspace-detail-open]");
       if (!open) return;
       const key = open.dataset.workspaceDetailOpen;
       show(key);
-      details.find((detail) => detail.dataset.workspaceDetail === key)?.querySelector("h3")?.focus();
+      (headerTitle || details.find((detail) => detail.dataset.workspaceDetail === key)?.querySelector("h3"))?.focus({ preventScroll: true });
     });
     for (const detail of details) {
-      detail.querySelector("[data-workspace-detail-back]")?.addEventListener("click", () => {
-        show("");
-        opener(detail.dataset.workspaceDetail)?.focus();
-      });
+      detail.querySelector("[data-workspace-detail-back]")?.addEventListener("click", goBack);
     }
+    sources?.addEventListener("change", () => {
+      if (sourcesValue) sourcesValue.textContent = sourcesSummary(sources);
+    });
     network?.addEventListener("change", (event) => {
       if (event.target.name !== "network_policy") return;
-      save.hidden = event.target.value === initial;
-      summary.textContent = event.target.closest("label").querySelector(".cw-sandbox-policy-copy span").textContent;
+      if (save) save.hidden = event.target.value === initial;
+      if (summary) summary.textContent = event.target.closest("label").querySelector(".cw-sandbox-policy-copy span").textContent;
     });
     const privacy = details.find((detail) => detail.dataset.workspaceDetail === "privacy");
     const privacySave = privacy?.querySelector("[data-workspace-privacy-save]");
@@ -370,7 +513,7 @@
       if (privacySave) privacySave.hidden = event.target.value === initialPrivacy;
       const icon = overview.querySelector("[data-workspace-privacy-icon]");
       const text = overview.querySelector("[data-workspace-privacy-text]");
-      if (icon) icon.setAttribute("href", `/assets/codewire/icons-v2.svg#${isOrg ? "icon-eye" : "icon-eye-off"}`);
+      if (icon) setSpriteIcon(icon, isOrg ? "icon-eye" : "icon-eye-off");
       if (text) text.textContent = isOrg ? `Organization · ${orgName}` : "Private · Only you";
       const warning = privacy.querySelector("[data-workspace-privacy-warning]");
       const helper = privacy.querySelector("[data-workspace-privacy-helper]");
@@ -385,12 +528,7 @@
       if (members) members.textContent = isOrg ? "Open, terminal, files, ports, start" : "No access unless explicitly granted";
       if (admins) admins.textContent = isOrg ? "Full access" : "Billing, audit logs, Stop and Delete only";
     });
-    const requested = content.closest("dialog")?.dataset.pendingWorkspaceDetail;
-    if (requested && details.some((detail) => detail.dataset.workspaceDetail === requested)) {
-      delete content.closest("dialog").dataset.pendingWorkspaceDetail;
-      show(requested);
-      details.find((detail) => detail.dataset.workspaceDetail === requested)?.querySelector("h3")?.focus();
-    }
+    applyPending();
     const ports = content.querySelector("#sandbox-ports-content");
     const portsValue = overview.querySelector("[data-workspace-ports-summary]");
     const countPorts = () => {
@@ -420,4 +558,16 @@
   document.addEventListener("htmx:afterSwap", wire);
   document.addEventListener("codewire:drawer-replaced", wire);
   wire();
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("edit") === "1") {
+    const dialog = document.getElementById("sandbox-ports");
+    if (dialog instanceof HTMLDialogElement) {
+      params.delete("edit");
+      const query = params.toString();
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`);
+      window.requestAnimationFrame(() => {
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog } }));
+      });
+    }
+  }
 })();

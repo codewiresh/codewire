@@ -142,6 +142,32 @@ dialog.cw-dialog {
   color: var(--fg-primary);
 }
 
+dialog.cw-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+dialog.cw-dialog[open] > .cw-dialog-header,
+dialog.cw-dialog[open] > .cw-dialog-actions,
+dialog.cw-dialog[open] > form > .cw-dialog-actions {
+  flex: none;
+}
+
+dialog.cw-dialog[open] > form:has(> .cw-dialog-body) {
+  display: flex;
+  min-height: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+}
+
+dialog.cw-dialog[open] > .cw-dialog-body,
+dialog.cw-dialog[open] > form > .cw-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 dialog.cw-dialog::backdrop {
   background: var(--backdrop);
 }
@@ -198,10 +224,16 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 .cw-dialog-header {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
+  align-items: center;
   justify-items: start;
   gap: var(--space-3) var(--space-4);
-  padding: var(--space-5) var(--space-6) 0;
+  padding: var(--space-4) var(--space-5);
+  border-bottom: var(--border-width) solid var(--border-subtle);
+  background: var(--bg-secondary);
+}
+.cw-dialog-header:has(> [data-workspace-back]:not([hidden])) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  column-gap: var(--space-2);
 }
 .cw-dialog-header:not(:has(.cw-dialog-close)) {
   grid-template-columns: minmax(0, 1fr);
@@ -211,10 +243,9 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 }
 .cw-dialog-close {
   justify-self: end;
-  margin: calc(var(--space-1-5) * -1) calc(var(--space-2) * -1) 0 0;
 }
-.cw-dialog-body { padding: var(--space-4) var(--space-6) var(--space-5); }
-.cw-dialog-actions { padding: var(--space-4) var(--space-6); }
+.cw-dialog-body { padding: var(--space-4) var(--space-5) var(--space-5); }
+.cw-dialog-actions { padding: var(--space-4) var(--space-5); }
 
 .cw-dialog-actions {
   display: flex;
@@ -265,6 +296,14 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-lg);
   animation: none;
+}
+
+.cw-drawer--centered > .cw-drawer-header {
+  padding: var(--space-4) var(--space-5);
+}
+
+.cw-drawer--centered .cw-drawer-body {
+  padding: var(--space-4) var(--space-5) var(--space-5);
 }
 
 .cw-drawer-header {
@@ -1177,6 +1216,9 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
    Group labels are .cw-section-label and links are .cw-nav-link, as in the
    main sidebar, so every navigation row shares one inset. */
 .cw-context-nav {
+  --nav-link-padding-start: var(--pill-text-pad-x);
+  --nav-link-padding-end: var(--pill-text-pad-x);
+  --section-label-padding-start: var(--pill-text-pad-x);
   display: grid;
   align-content: start;
   gap: var(--space-4);
@@ -1191,7 +1233,7 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 .cw-context-nav-heading {
   display: grid;
   gap: var(--space-0-5);
-  padding: 0 var(--space-3);
+  padding: 0 var(--pill-text-pad-x);
 }
 
 .cw-context-nav-heading :is(h1, h2) {
@@ -1215,7 +1257,7 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 
 .cw-context-nav-notice {
   margin: 0;
-  padding: 0 var(--space-3);
+  padding: 0 var(--pill-text-pad-x);
   color: var(--fg-secondary);
   font-size: var(--text-small);
   line-height: var(--leading-body);

@@ -651,6 +651,7 @@ pub(crate) struct EnvironmentPortsTemplate<'a> {
 pub(crate) struct SandboxSettingsTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) environment_id: &'a str,
+    pub(crate) environment_resources: &'a str,
     pub(crate) editor: Option<crate::view::EnvironmentSourcesEditView>,
     pub(crate) visibility: &'a str,
     pub(crate) can_edit_visibility: bool,
@@ -663,6 +664,34 @@ pub(crate) struct SandboxSettingsTemplate<'a> {
 }
 
 impl SandboxSettingsTemplate<'_> {
+    pub(crate) fn sources_summary(&self) -> String {
+        let Some(editor) = self.editor.as_ref() else {
+            return "None".to_owned();
+        };
+        let mut parts = Vec::new();
+        if let Some(profile) = editor.fields.profiles.iter().find(|p| p.selected) {
+            parts.push(profile.name.clone());
+        }
+        let mut secret_parts = Vec::new();
+        if let Some(project) = editor.fields.projects.iter().find(|p| p.selected) {
+            secret_parts.push(project.name.clone());
+        }
+        if editor.fields.organization_selected {
+            secret_parts.push("org".to_owned());
+        }
+        if editor.fields.personal_selected {
+            secret_parts.push("personal".to_owned());
+        }
+        if !secret_parts.is_empty() {
+            parts.push(format!("{} secrets", secret_parts.join(" + ")));
+        }
+        if parts.is_empty() {
+            "None".to_owned()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
     pub(crate) fn show_tailscale(&self) -> bool {
         self.organization.tailscale || self.tailscale.is_some_and(|ts| ts.is_active())
     }

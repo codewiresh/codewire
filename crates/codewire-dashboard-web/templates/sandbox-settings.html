@@ -1,8 +1,15 @@
 <div class="cw-sandbox-overview" data-workspace-settings-overview>
-  {% if let Some(editor) = editor %}
-    {% let source_csrf_token = csrf_token %}
-    {% let sources_in_workspace = true %}
-    {% include "environment-sources-editor-form.html" %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="resources">
+    <span class="cw-sandbox-section-name">Resources</span>
+    <span class="cw-sandbox-section-value" data-workspace-resources-summary>{{ environment_resources }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
+  {% if editor.is_some() %}
+  <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="sources">
+    <span class="cw-sandbox-section-name">Credentials &amp; secrets</span>
+    <span class="cw-sandbox-section-value" data-workspace-sources-summary>{{ self.sources_summary() }}</span>
+    <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+  </button>
   {% endif %}
   <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="privacy">
     <span class="cw-sandbox-section-name">Privacy</span>
@@ -17,10 +24,6 @@
     <span class="cw-sandbox-section-value" data-workspace-network-summary>{{ self.network_selection_label() }}</span>
     <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
   </button>
-  <form class="cw-sandbox-inline-actions" id="workspace-network-policy" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/network-policy">
-    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-    <button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-network-save>Save network policy</button>
-  </form>
   <button class="cw-row-button cw-sandbox-section-toggle" type="button" data-workspace-detail-open="ports">
     <span class="cw-sandbox-section-name">Ports</span>
     <span class="cw-sandbox-section-value" data-workspace-ports-summary>Loading preview ports…</span>
@@ -41,6 +44,26 @@
   </button>
   {% endif %}
 </div>
+{% if let Some(editor) = editor %}
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-sources" data-workspace-detail="sources" hidden>
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-sources" tabindex="-1">Credentials &amp; secrets</h3>
+  </header>
+  {% let source_csrf_token = csrf_token %}
+  {% let sources_in_workspace = true %}
+  {% include "environment-sources-editor-form.html" %}
+</section>
+{% endif %}
+<section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-resources" data-workspace-detail="resources" hidden>
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
+    <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
+    <h3 id="sandbox-edit-resources" tabindex="-1">Resources</h3>
+  </header>
+  <div class="cw-sandbox-inline" data-workspace-resize-slot>
+    <p class="cw-field-help" data-workspace-resize-fallback>Current allocation: <strong>{{ environment_resources }}</strong>.</p>
+  </div>
+</section>
 <section class="cw-sandbox-inline cw-privacy-page" aria-labelledby="sandbox-edit-privacy" data-workspace-detail="privacy" data-org-name="{{ organization.name }}" data-has-personal-sources="{{ has_personal_sources }}" hidden>
   <header class="cw-create-section-label cw-sandbox-subpage-header">
     <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
@@ -84,6 +107,10 @@
   {% let network_default = "hosted-default" %}
   {% let network_form_id = "workspace-network-policy" %}
   {% include "sandbox-network-policy-options.html" %}
+  <form class="cw-sandbox-inline-actions" id="workspace-network-policy" method="post" action="/{{ organization.slug }}/{{ environment_id }}/_actions/network-policy">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <button class="cw-button cw-button--accent cw-button--pill" type="submit" hidden data-workspace-network-save>Save network policy</button>
+  </form>
 </section>
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-ports" data-workspace-detail="ports" hidden>
   <header class="cw-create-section-label cw-sandbox-subpage-header">
@@ -96,7 +123,7 @@
 </section>
 {% if self.show_tailscale() %}
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-tailscale" data-workspace-detail="tailscale" hidden>
-  <header class="cw-create-section-label">
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
     <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
     <h3 id="sandbox-edit-tailscale" tabindex="-1">Tailscale</h3>
   </header>
@@ -105,7 +132,7 @@
   <div class="cw-edit-ts-status">
     <div class="cw-workspace-ts-card-head">
       <div class="cw-workspace-ts-card-title">
-        <span class="cw-ts-tile cw-ts-tile--sm{% if ts.is_headscale() %} cw-ts-tile--headscale{% endif %}" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg></span>
+        <svg class="cw-icon cw-ts-mark" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-tailscale"/></svg>
         <span>{{ ts.display_name() }}</span>
       </div>
       <span class="cw-status cw-status--pill" data-tone="{{ ts.status_tone() }}">{{ ts.status_label() }}</span>
@@ -174,7 +201,7 @@
 {% endif %}
 {% if organization.assistant_channels %}
 <section class="cw-sandbox-inline" aria-labelledby="sandbox-edit-inbound-channels" data-workspace-detail="inbound-channels" hidden>
-  <header class="cw-create-section-label">
+  <header class="cw-create-section-label cw-sandbox-subpage-header">
     <button class="cw-icon-button" type="button" data-workspace-detail-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button>
     <h3 id="sandbox-edit-inbound-channels" tabindex="-1">Inbound channels</h3>
   </header>

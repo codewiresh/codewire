@@ -513,7 +513,8 @@ mod tests {
         assert!(html.contains("data-workspace-tailscale"));
         assert!(html.contains("data-ts-hover-trigger"));
         assert!(html.contains("data-ts-hover-card"));
-        assert!(html.contains("cw-ts-tile--headscale"));
+        assert!(html.contains("cw-ts-mark"));
+        assert!(!html.contains("cw-ts-tile"));
         assert!(html.contains("data-ts-copy=\"100.64.0.12\""));
         assert!(html.contains("data-ts-copy=\"sandbox-1.tail.example\""));
         assert!(html.contains("data-ts-copy=\"socks5://127.0.0.1:1055\""));
@@ -577,6 +578,7 @@ mod tests {
         let html = crate::templates::SandboxSettingsTemplate {
             organization: &org,
             environment_id: "00000000-0000-4000-8000-000000000005",
+            environment_resources: "2 vCPU · 4 GiB · 20 GiB",
             editor: None,
             visibility: "private",
             can_edit_visibility: true,

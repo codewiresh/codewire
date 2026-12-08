@@ -51,11 +51,13 @@
     root.dataset.tsHoverWired = "true";
 
     let open = false;
+    let pinned = false;
     let closeTimer = 0;
     let lastAnchor = null;
 
-    const show = () => {
+    const show = (pin = false) => {
       window.clearTimeout(closeTimer);
+      if (pin) pinned = true;
       if (open) return;
       open = true;
       card.hidden = false;
@@ -64,6 +66,7 @@
 
     const hide = () => {
       window.clearTimeout(closeTimer);
+      pinned = false;
       if (!open) return;
       open = false;
       card.hidden = true;
@@ -83,20 +86,20 @@
 
     trigger.addEventListener("mouseenter", (event) => {
       lastAnchor = { x: event.clientX, y: event.clientY };
-      show();
+      show(false);
     });
     trigger.addEventListener("mousemove", (event) => {
       lastAnchor = { x: event.clientX, y: event.clientY };
     });
     trigger.addEventListener("click", () => {
-      if (open) hide();
-      else show();
+      if (open && pinned) hide();
+      else show(true);
     });
-    trigger.addEventListener("focus", show);
+    trigger.addEventListener("focus", () => show(false));
     card.addEventListener("mouseenter", () => window.clearTimeout(closeTimer));
 
     document.addEventListener("mousemove", (event) => {
-      if (!open) return;
+      if (!open || pinned) return;
       if (inSafeZone(event.clientX, event.clientY)) {
         window.clearTimeout(closeTimer);
         return;
@@ -124,7 +127,7 @@
     if (content) content.dataset.workspaceInitialDetail = "tailscale";
     const card = button.closest("[data-ts-hover-card]");
     if (card) card.hidden = true;
-    const openBtn = document.querySelector('[data-dialog-open="sandbox-ports"]');
+    const openBtn = document.querySelector('[data-dialog-open="sandbox-ports"]:not([data-open-workspace-detail])');
     if (openBtn) openBtn.click();
     else if (dialog && typeof dialog.showModal === "function") dialog.showModal();
   });

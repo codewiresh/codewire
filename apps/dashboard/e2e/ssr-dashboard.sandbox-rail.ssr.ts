@@ -173,14 +173,14 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
   // never collide with the workspace header's [data-sandbox-state] pill.
   await expect(page.locator("[data-sandbox-state]")).toHaveCount(0);
 
-  // Running sandbox: Suspend, Hibernate, Stop, Delete.
+  // Running sandbox: Suspend, Hibernate, Stop, Edit, Delete.
   const runningRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="sonica-music-platform-revolution"]');
   await runningRow.hover();
   const runningMore = runningRow.locator(".cw-rail-more");
   await runningMore.click();
   await expect(popover).toBeVisible();
   await expect(runningMore).toHaveAttribute("aria-expanded", "true");
-  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["SuspendS", "HibernateH", "Stop", "DeleteD"]);
+  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["SuspendS", "HibernateH", "Stop", "EditE", "DeleteD"]);
 
   // Live updates while the menu is open are deferred until it closes (#5383).
   await live(page, "sandbox");
@@ -201,11 +201,11 @@ test("the sidebar more menu reveals state-aware lifecycle actions, flips upward 
   await runningMore.click();
   await expect(popover).toBeHidden();
 
-  // Hibernated/stopped sandbox: Start, Delete.
+  // Hibernated/stopped sandbox: Start, Edit, Delete.
   const hibernatedRow = sidebar.locator('.cw-rail-item[data-rail-sandbox-name="frost-atelier-workspace"]');
   await hibernatedRow.hover();
   await hibernatedRow.locator(".cw-rail-more").click();
-  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["StartS", "DeleteD"]);
+  expect(await popover.locator("[role='menuitem']").allTextContents()).toEqual(["StartS", "EditE", "DeleteD"]);
   await page.keyboard.press("Escape");
 
   // Starting sandbox: disabled in-progress status + Delete.
@@ -344,6 +344,9 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
     const firstTab = document.querySelector(".cw-terminal-tab-item")!.getBoundingClientRect();
     const firstTabIcon = document.querySelector(".cw-terminal-tab .cw-icon")!.getBoundingClientRect();
     const firstTabClose = document.querySelector(".cw-terminal-tab-close")!.getBoundingClientRect();
+    const textOnlyBtn = [...document.querySelectorAll(".cw-terminal-tab")].find((b) => !b.querySelector(":scope > .cw-icon"))!;
+    const textOnlyTab = textOnlyBtn.closest(".cw-terminal-tab-item")!.getBoundingClientRect();
+    const textOnlyLabel = textOnlyBtn.querySelector(".cw-terminal-tab-label")!.getBoundingClientRect();
     const agentIcon = document.querySelector(".cw-agent-session-header-icon")!.getBoundingClientRect();
     const agentTitle = document.querySelector(".cw-agent-session-header-title")!.getBoundingClientRect();
     const footer = document.querySelector(".cw-sidebar-slot .cw-console-footer")!.getBoundingClientRect();
@@ -352,6 +355,7 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
       headerCenterDeltaY: Math.abs((brandRow.top + brandRow.height / 2) - (wsHeader.top + wsHeader.height / 2)),
       tabIconInsetLeft: firstTabIcon.left - firstTab.left,
       tabIconInsetTop: firstTabIcon.top - firstTab.top,
+      textOnlyTabInsetLeft: textOnlyLabel.left - textOnlyTab.left,
       tabCloseInsetRight: firstTab.right - firstTabClose.right,
       tabCloseInsetTop: firstTabClose.top - firstTab.top,
       agentIconCenterDeltaY: Math.abs((agentIcon.top + agentIcon.height / 2) - (agentTitle.top + agentTitle.height / 2)),
@@ -362,6 +366,7 @@ test("desktop sidebar renders per-Sandbox sessions, concentric pill chrome, atte
   });
   expect(geometry.headerCenterDeltaY).toBeLessThanOrEqual(1);
   expect(Math.abs(geometry.tabIconInsetLeft - geometry.tabIconInsetTop)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.textOnlyTabInsetLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.75);
   expect(Math.abs(geometry.tabCloseInsetRight - 5)).toBeLessThanOrEqual(1);
   expect(Math.abs(geometry.tabCloseInsetTop - 5)).toBeLessThanOrEqual(1);
   expect(geometry.agentIconCenterDeltaY).toBeLessThanOrEqual(2);
@@ -554,7 +559,8 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
 
   // Mark the first session active ([aria-current="page"]) and verify resting
   // background stays transparent on both Sandbox headers and active sessions,
-  // with tight 9px left / 4px right concentric pill padding.
+  // with optical pi/2 text inset on text-leading Sandbox headers and symmetric
+  // concentric padding on icon rows.
   const restMetrics = await page.evaluate(() => {
     const sbRow = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] > .cw-rail-sandbox-head > .cw-rail-row")!;
     const sbName = sbRow.querySelector(".cw-rail-name")!;
@@ -571,12 +577,14 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
     const actionsRect = sbActions.getBoundingClientRect();
     return {
       sbBg: sbStyle.backgroundColor,
-      sbPadLeft: sbStyle.paddingLeft,
+      sbPadLeft: parseFloat(sbStyle.paddingLeft),
       sbPadRight: sbStyle.paddingRight,
+      sbTextInsetLeft: sbName.getBoundingClientRect().left - sbRect.left,
       sessBg: sessStyle.backgroundColor,
       sessPadLeft: sessStyle.paddingLeft,
       sessPadRight: sessStyle.paddingRight,
-      flushLeftDelta: Math.abs(sbName.getBoundingClientRect().left - sessIcon.getBoundingClientRect().left),
+      sessIconInsetLeft: sessIcon.getBoundingClientRect().left - sessRect.left,
+      sessIconInsetTop: sessIcon.getBoundingClientRect().top - sessRect.top,
       closeRightInset: sessRect.right - closeRect.right,
       closeTopInset: closeRect.top - sessRect.top,
       actionsRightInset: sbRect.right - actionsRect.right,
@@ -584,11 +592,12 @@ test("sidebar Sandbox and session pills keep tight concentric padding and transp
   });
   expect(restMetrics.sbBg).toBe("rgba(0, 0, 0, 0)");
   expect(restMetrics.sessBg).toBe("rgba(0, 0, 0, 0)");
-  expect(restMetrics.sbPadLeft).toBe("8px");
+  expect(Math.abs(restMetrics.sbPadLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(restMetrics.sbTextInsetLeft - 8 * Math.PI / 2)).toBeLessThanOrEqual(0.75);
   expect(restMetrics.sbPadRight).toBe("5px");
   expect(restMetrics.sessPadLeft).toBe("7px");
   expect(restMetrics.sessPadRight).toBe("5px");
-  expect(restMetrics.flushLeftDelta).toBeLessThanOrEqual(1);
+  expect(Math.abs(restMetrics.sessIconInsetLeft - restMetrics.sessIconInsetTop)).toBeLessThanOrEqual(1);
   expect(Math.abs(restMetrics.closeRightInset - 5)).toBeLessThanOrEqual(1);
   expect(Math.abs(restMetrics.closeTopInset - 5)).toBeLessThanOrEqual(1);
   expect(Math.abs(restMetrics.actionsRightInset - 5)).toBeLessThanOrEqual(1);
@@ -1074,4 +1083,131 @@ test("mobile menu toggle surfaces live unread badge before opening the drawer (#
   // mobile toggle's unread dot lights up before the drawer opens.
   await expect(page.locator("[data-sidebar-toggle]")).toHaveAttribute("data-has-unread", "true");
   expect(fetchCount).toBe(1);
+});
+
+test("tailscale popover aligns columns without overflow or blue border, and Edit Sandbox unifies Credentials, Resources, and fixed close headers", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${origin}/reference/fixtures/sidebar-sessions.html`);
+
+  // 1. Tailscale popover: bare icon (no square tile box), aligned value column, zero overflow.
+  const tsTrigger = page.locator("[data-ts-hover-trigger]");
+  await expect(tsTrigger.locator(".cw-ts-tile")).toHaveCount(0);
+  await expect(tsTrigger.locator(".cw-ts-mark")).toBeVisible();
+  await tsTrigger.click();
+  const tsCard = page.locator("[data-ts-hover-card]");
+  await expect(tsCard).toBeVisible();
+  await expect(tsCard.locator(".cw-ts-tile")).toHaveCount(0);
+  await expect(tsCard.locator(".cw-ts-mark")).toBeVisible();
+  const tsMetrics = await tsCard.evaluate((card) => {
+    const cardRect = card.getBoundingClientRect();
+    const rows = [...card.querySelectorAll("dl dd")].map((dd) => {
+      const btn = dd.querySelector(".cw-ts-copy-value") as HTMLElement | null;
+      const textNode = (btn?.firstElementChild as HTMLElement | null) || (dd as HTMLElement);
+      const ddRect = dd.getBoundingClientRect();
+      const textRect = textNode.getBoundingClientRect();
+      const padLeft = btn ? parseFloat(getComputedStyle(btn).paddingLeft) : parseFloat(getComputedStyle(dd).paddingLeft);
+      return {
+        textLeft: btn ? textRect.left : ddRect.left + padLeft,
+        rightOverflow: ddRect.right - cardRect.right,
+      };
+    });
+    return { rows };
+  });
+  const baseLeft = tsMetrics.rows[0].textLeft;
+  for (const row of tsMetrics.rows) {
+    expect(Math.abs(row.textLeft - baseLeft)).toBeLessThanOrEqual(1);
+    expect(row.rightOverflow).toBeLessThanOrEqual(0.5);
+  }
+  await page.keyboard.press("Escape");
+
+  // 2. Sidebar ••• menu opens Edit Sandbox directly.
+  const firstHead = page.locator(".cw-sidebar-slot .cw-rail-item").first().locator(".cw-rail-sandbox-head");
+  await firstHead.hover();
+  await firstHead.locator(".cw-rail-more").click();
+  await page.locator("#rail-menu-popover").getByRole("menuitem", { name: /^Edit/ }).click();
+
+  const editDialog = page.locator("#sandbox-ports");
+  await expect(editDialog).toBeVisible();
+  await expect(editDialog.locator(".cw-dialog-header [data-workspace-settings-title]")).toHaveText("Edit Sandbox");
+  await expect(editDialog.locator(".cw-dialog-header .cw-dialog-close")).toBeVisible();
+  await expect(editDialog.locator("footer.cw-dialog-actions")).toHaveCount(0);
+
+  // Privacy row headline-to-value vertical gap matches sibling rows on Edit Sandbox.
+  const editRowGapDelta = await editDialog.evaluate((dialog) => {
+    const gapOf = (row: Element) => {
+      const name = row.querySelector(".cw-sandbox-section-name")!.getBoundingClientRect();
+      const value = row.querySelector(".cw-sandbox-section-value")!.getBoundingClientRect();
+      return value.top - name.bottom;
+    };
+    const privacy = dialog.querySelector('[data-workspace-detail-open="privacy"]')!;
+    const network = dialog.querySelector('[data-workspace-detail-open="network"]')!;
+    return {
+      delta: Math.abs(gapOf(privacy) - gapOf(network)),
+      width: dialog.getBoundingClientRect().width,
+    };
+  });
+  expect(editRowGapDelta.delta).toBeLessThanOrEqual(0.5);
+
+  // Drill into Credentials & secrets: fixed header updates, inline subheader stays hidden, restart checkbox sits with Save sources.
+  await editDialog.locator('[data-workspace-detail-open="sources"]').click();
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Credentials & secrets");
+  await expect(editDialog.locator("[data-workspace-back]")).toBeVisible();
+  await expect(editDialog.locator('[data-workspace-detail="sources"] .cw-sandbox-subpage-header')).toBeHidden();
+  await expect(editDialog.locator('[data-workspace-detail="sources"] footer.cw-sandbox-inline-actions [name="allow_restart"]')).toBeVisible();
+  await editDialog.locator("[data-workspace-back]").click();
+
+  // Drill into Resources (unified Resize).
+  await editDialog.locator('[data-workspace-detail-open="resources"]').click();
+  await expect(editDialog.locator("[data-workspace-settings-title]")).toHaveText("Resources");
+  await expect(editDialog.locator('[data-workspace-detail="resources"] [name="cpu_millicores"]')).toBeVisible();
+  await editDialog.locator(".cw-dialog-header .cw-dialog-close").click();
+  await expect(editDialog).toBeHidden();
+
+  // 3. Create Sandbox fixture: same width as Edit Sandbox, Repositories before Resources, Resources & Credentials drill-ins, visible Privacy icon & matching row gap.
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-repository-picker.html`);
+  const createChecks = await page.evaluate(() => {
+    const card = document.querySelector("#environment-create-card")!;
+    const repos = document.querySelector("#create-repositories-title")!.getBoundingClientRect();
+    const resourcesBtn = document.querySelector('[data-sandbox-open="resources"]')!.getBoundingClientRect();
+    const privacyRow = document.querySelector('[data-sandbox-open="privacy"]')!;
+    const networkRow = document.querySelector('[data-sandbox-open="network"]')!;
+    const gapOf = (row: Element) => {
+      const name = row.querySelector(".cw-sandbox-section-name")!.getBoundingClientRect();
+      const value = row.querySelector(".cw-sandbox-section-value")!.getBoundingClientRect();
+      return value.top - name.bottom;
+    };
+    const privacyUse = privacyRow.querySelector("[data-privacy-summary-icon]");
+    const privacySvg = privacyRow.querySelector(".cw-sandbox-section-value--icon > svg")!.getBoundingClientRect();
+    return {
+      width: card.getBoundingClientRect().width,
+      reposAboveResources: repos.bottom < resourcesBtn.top,
+      privacyGapDelta: Math.abs(gapOf(privacyRow) - gapOf(networkRow)),
+      privacyIconHref: privacyUse?.getAttribute("href") || "",
+      privacyIconSize: Math.min(privacySvg.width, privacySvg.height),
+    };
+  });
+  expect(Math.abs(createChecks.width - editRowGapDelta.width)).toBeLessThanOrEqual(1);
+  expect(createChecks.reposAboveResources).toBe(true);
+  expect(createChecks.privacyGapDelta).toBeLessThanOrEqual(0.5);
+  expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-eye-off");
+  expect(createChecks.privacyIconSize).toBeGreaterThanOrEqual(11);
+
+  const resourcesBtn = page.locator('[data-sandbox-open="resources"]');
+  await expect(resourcesBtn).toBeVisible();
+  await expect(page.locator('[data-sandbox-detail="resources"]')).toBeHidden();
+  await resourcesBtn.click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Resources");
+  await expect(page.locator('[data-sandbox-detail="resources"]')).toBeVisible();
+  await page.locator("[data-sandbox-back]").click();
+
+  const sourcesBtn = page.locator('[data-sandbox-open="sources"]');
+  await expect(sourcesBtn).toBeVisible();
+  await expect(page.locator('[data-sandbox-detail="sources"]')).toBeHidden();
+  await sourcesBtn.click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Credentials & secrets");
+  await expect(page.locator('[data-sandbox-detail="sources"]')).toBeVisible();
+  await page.locator("[data-sandbox-back]").click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
 });

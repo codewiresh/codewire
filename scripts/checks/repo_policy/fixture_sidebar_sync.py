@@ -427,7 +427,7 @@ class SidebarFixtureSpec:
     brand_href: str = "index.html"
     new_organization_url: str = "#new-organization"
     selected_organization_url: str = "sandboxes.html"
-    create_sandbox_href: str = "create-sandbox.html"
+    create_sandbox_href: str = "create-sandbox-repository-picker.html"
     snapshots_href: str = "snapshots.html"
     hosts_href: str = "hosts.html"
     automations_href: str = "#automations"

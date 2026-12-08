@@ -108,6 +108,28 @@ UI iteration checkpoint, which gates landing. Do not restate these elsewhere.
   0.75 px at 1440 and 390. "buttons with an icon centre their label's
   capitals" covers Create Sandbox, Add custom Git URL, Reconnect and Back.
 
+### Optical horizontal padding in pills (`× π / 2`)
+
+- Full-pill controls (`.cw-button`, `.cw-terminal-tab-item`, sidebar Sandbox
+  headers, `.cw-context-nav` links) differentiate icon edges from text edges
+  using `--pill-text-ratio: calc(pi / 2)` in `styles.css`:
+  - **Icon-leading or icon-trailing edge:** symmetric `(H − icon) / 2` so top,
+    bottom and horizontal clearance around the icon are equal (e.g. `8px` on a
+    `32px` pill with a `16px` icon, `10px` on a `36px` button, `7px` on a
+    `30px` small button).
+  - **Text-leading or text-trailing edge:** `((H − icon) / 2) × π / 2` so text
+    clears the semicircular end-cap optically (`12.57px` on `32px` pills via
+    `--pill-text-pad-x`, `15.71px` on `36px` buttons, `11px` on `30px` small
+    buttons, `25.13px` on `48px` large buttons).
+- `.cw-button` enforces this automatically for every button via
+  `:where(:has(> .cw-icon:first-child):has(> :not(.cw-icon, .cw-sr-only)))` and
+  `:where(:has(> .cw-icon:last-child):has(> :not(.cw-icon, .cw-sr-only)))`;
+  text-only `.cw-terminal-tab:not(:has(> .cw-icon))` and
+  `.cw-rail-sandbox-head > .cw-rail-row` use `--pill-text-pad-x`.
+- Prove it in `ssr-dashboard.design-system.ssr.ts` (`pill buttons keep symmetric
+  icon edges and pi/2 optical text edges`) and
+  `ssr-dashboard.sandbox-rail.ssr.ts` (Sandbox headers and text-only tabs).
+
 ## 2. Anchor lines
 
 Owner, 2026-11-10: "there should be a grid, gutters, standard spacing that
