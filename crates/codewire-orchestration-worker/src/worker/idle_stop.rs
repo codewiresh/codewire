@@ -202,31 +202,58 @@ pub(crate) async fn stop_idle_environments(ctx: &WorkerContext) {
             .unwrap_or_else(|poison| poison.into_inner()),
         &candidates,
     );
+    enum ActivityProbe {
+        Suspended,
+        Locked,
+        Checked(Result<DaemonActivity, String>),
+    }
+
     let include_guest_cpu = counts_guest_cpu(&ctx.sandbox_cfg.runtime_profile);
-    // `None` for a suspended Sandbox, whose daemon isn't asked.
-    let answers: Vec<(Candidate, Option<Result<DaemonActivity, String>>)> =
-        futures::stream::iter(candidates)
-            .map(|candidate| async move {
-                if candidate.suspended {
-                    return (candidate, None);
-                }
-                let answer = environment_daemon_activity_for_worker(
-                    &ctx.pool,
-                    ctx.runtime.as_deref(),
-                    &ctx.sandbox_cfg.session_secret,
-                    &candidate.namespace,
-                    &candidate.id,
-                    include_guest_cpu,
-                )
-                .await
-                .map_err(|error| error.to_string());
-                (candidate, Some(answer))
-            })
-            .buffer_unordered(DAEMON_CALLS_AT_ONCE)
-            .collect()
-            .await;
+    let answers: Vec<(Candidate, ActivityProbe)> = futures::stream::iter(candidates)
+        .map(|candidate| async move {
+            if candidate.suspended {
+                return (candidate, ActivityProbe::Suspended);
+            }
+            // Skip Sandboxes held under the sleep/quiesce lock (e.g., live
+            // snapshot/checkpoint/fork capture) so polling port 7777 never
+            // wakes a frozen VM.
+            let sleep_lock =
+                match crate::sleep_lock::try_lock_environment_sleep(&ctx.pool, &candidate.id).await
+                {
+                    Ok(Some(guard)) => guard,
+                    Ok(None) => return (candidate, ActivityProbe::Locked),
+                    Err(error) => {
+                        tracing::warn!(
+                            environment_id = candidate.id,
+                            error = %error,
+                            "reconciler: acquire sleep lock for idle stop activity check"
+                        );
+                        return (candidate, ActivityProbe::Locked);
+                    }
+                };
+            let answer = environment_daemon_activity_for_worker(
+                &ctx.pool,
+                ctx.runtime.as_deref(),
+                &ctx.sandbox_cfg.session_secret,
+                &candidate.namespace,
+                &candidate.id,
+                include_guest_cpu,
+            )
+            .await
+            .map_err(|error| error.to_string());
+            sleep_lock.release().await;
+            (candidate, ActivityProbe::Checked(answer))
+        })
+        .buffer_unordered(DAEMON_CALLS_AT_ONCE)
+        .collect()
+        .await;
     let svc = Service::<PgLifecycleStore>::for_pool(ctx.pool.clone());
-    for (candidate, answer) in answers {
+    for (candidate, probe) in answers {
+        let answer = match probe {
+            ActivityProbe::Locked => continue,
+            ActivityProbe::Suspended => None,
+            ActivityProbe::Checked(answer) => Some(answer),
+        };
         let silent_since = {
             let mut silent = SILENT_SINCE
                 .lock()

@@ -15,7 +15,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use codewire_vmm_guest_probe::hosted_control::{
@@ -193,6 +193,115 @@ pub(super) struct SnapshotCaptureContext {
     pub(super) emit_line: SnapshotLineSink,
 }
 
+const PHASE_MASK: u64 = 0b11;
+const MAX_SNAPSHOT_EPOCH: u64 = u64::MAX >> 2;
+
+/// Lock-free mirror of [`Suspender`]'s pause phase packed alongside the
+/// monotonic snapshot epoch inside a single [`AtomicU64`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PausePhase {
+    Running,
+    IdlePaused,
+    SnapshotCapturing,
+    SnapshotPaused,
+}
+
+impl PausePhase {
+    const fn to_bits(self) -> u64 {
+        match self {
+            Self::Running => 0,
+            Self::IdlePaused => 1,
+            Self::SnapshotCapturing => 2,
+            Self::SnapshotPaused => 3,
+        }
+    }
+
+    const fn from_bits(bits: u64) -> Self {
+        match bits & PHASE_MASK {
+            1 => Self::IdlePaused,
+            2 => Self::SnapshotCapturing,
+            3 => Self::SnapshotPaused,
+            _ => Self::Running,
+        }
+    }
+}
+
+const fn pack_phase(epoch: u64, phase: PausePhase) -> u64 {
+    ((epoch & MAX_SNAPSHOT_EPOCH) << 2) | phase.to_bits()
+}
+
+const fn unpack_phase(packed: u64) -> (u64, PausePhase) {
+    (packed >> 2, PausePhase::from_bits(packed))
+}
+
+/// Why the VM is currently paused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PauseKind {
+    /// Normal idle/manual suspend (`suspend\n`): any inbound connection or
+    /// bytes on an already-open stream wakes the VM immediately.
+    Idle,
+    /// Live snapshot/checkpoint/fork freeze (`snapshot\n`): inbound wakes
+    /// arriving while capture is in flight or on pre-snapshot streams must
+    /// leave the VM paused until orchestration completes its VolumeSnapshot.
+    Snapshot { epoch: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActivePause {
+    operation: Uuid,
+    kind: PauseKind,
+}
+
+/// Outcome of an inbound connection or stream attempting to wake the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WakeOutcome {
+    /// The VM was already running; no resume was needed.
+    AlreadyRunning { snapshot_epoch: u64 },
+    /// The VM was paused and has been resumed and thawed.
+    Woke { snapshot_epoch: u64 },
+    /// A live snapshot/checkpoint/fork freeze is active or started after this
+    /// inbound traffic arrived; the VM was left paused.
+    DeferredForSnapshotFreeze,
+}
+
+/// Restores `phase` on cancellation/early return while a pause transition holds
+/// `state.lock()` so the lock-free mirror never gets stuck in an in-progress
+/// phase.
+struct PhaseResetGuard<'a> {
+    phase: &'a AtomicU64,
+    epoch: u64,
+    fallback: PausePhase,
+    disarmed: bool,
+}
+
+impl<'a> PhaseResetGuard<'a> {
+    fn new(phase: &'a AtomicU64, epoch: u64, fallback: PausePhase) -> Self {
+        Self {
+            phase,
+            epoch,
+            fallback,
+            disarmed: false,
+        }
+    }
+
+    fn set_fallback(&mut self, fallback: PausePhase) {
+        self.fallback = fallback;
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for PhaseResetGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.phase
+                .store(pack_phase(self.epoch, self.fallback), Ordering::Release);
+        }
+    }
+}
+
 /// A boot's suspend state. One lock serializes every pause, live snapshot
 /// capture, wake, and token delivery, so a wake can't come between a pause's
 /// answer and the pause or while `vm.snapshot` is still writing.
@@ -202,15 +311,17 @@ pub(super) struct Suspender<V> {
     read_tokens: ReadTokens,
     record: RecordSink,
     snapshot_capture: Option<SnapshotCaptureContext>,
-    /// True while a pause is in progress or active; lets `wake()` skip the
-    /// mutex on hot inbound reads while the VM is running.
-    paused: AtomicBool,
+    /// Packed `(snapshot_epoch, PausePhase)`; lets hot inbound reads skip the
+    /// mutex while running and refuse inbound wakes immediately while
+    /// `suspend_and_snapshot` is capturing.
+    phase: AtomicU64,
     state: tokio::sync::Mutex<State>,
 }
 
 struct State {
-    /// The operation of the pause in force, while the VM is paused.
-    paused: Option<Uuid>,
+    /// The active pause (operation + whether it is an idle pause or live
+    /// snapshot freeze), while the VM is paused.
+    paused: Option<ActivePause>,
     /// Whether temporary live-snapshot checkpoint files may still be present on
     /// the source PVC and must be deleted on wake.
     snapshot_artifacts_present: bool,
@@ -242,7 +353,7 @@ impl<V: PausableVm> Suspender<V> {
             read_tokens,
             record,
             snapshot_capture: None,
-            paused: AtomicBool::new(false),
+            phase: AtomicU64::new(pack_phase(0, PausePhase::Running)),
             state: tokio::sync::Mutex::new(State {
                 paused: None,
                 snapshot_artifacts_present: false,
@@ -253,6 +364,15 @@ impl<V: PausableVm> Suspender<V> {
                 state_written: None,
             }),
         }
+    }
+
+    fn load_phase(&self) -> (u64, PausePhase) {
+        unpack_phase(self.phase.load(Ordering::Acquire))
+    }
+
+    fn store_phase(&self, epoch: u64, phase: PausePhase) {
+        self.phase
+            .store(pack_phase(epoch, phase), Ordering::Release);
     }
 
     pub(super) fn with_snapshot_capture(mut self, context: SnapshotCaptureContext) -> Self {
@@ -277,22 +397,33 @@ impl<V: PausableVm> Suspender<V> {
     {
         let mut state = self.state.lock().await;
         let accepted = state.paused.is_none();
+        let (epoch, _) = self.load_phase();
         // Mark before answering so a wake arriving between the answer and the
         // pause serializes on `state` rather than taking the unlocked fast path.
-        if accepted {
-            self.paused.store(true, Ordering::Release);
-        }
+        let mut phase_guard = if accepted {
+            self.store_phase(epoch, PausePhase::IdlePaused);
+            Some(PhaseResetGuard::new(
+                &self.phase,
+                epoch,
+                PausePhase::Running,
+            ))
+        } else {
+            None
+        };
         answer(accepted).await;
         if !accepted {
             return Ok(false);
         }
         self.wait_for_snapshot_cleanup_locked(&mut state).await;
         let operation = Uuid::new_v4();
-        if let Err(error) = self.vm.freeze_and_pause(operation).await {
-            self.paused.store(false, Ordering::Release);
-            return Err(error);
+        self.vm.freeze_and_pause(operation).await?;
+        state.paused = Some(ActivePause {
+            operation,
+            kind: PauseKind::Idle,
+        });
+        if let Some(guard) = phase_guard.as_mut() {
+            guard.disarm();
         }
-        state.paused = Some(operation);
         self.note(&mut state, PauseEvent::Paused);
         Ok(true)
     }
@@ -304,9 +435,12 @@ impl<V: PausableVm> Suspender<V> {
     ///
     /// Emits `vm-snapshot-record` BEFORE `vm-pause-record {"event":"paused"}`
     /// so orchestration sees both durable artifacts and the host log line as
-    /// soon as the fresh pause is observed. If `vm.snapshot` fails or times
-    /// out, cleans up partial files and leaves the VM paused so disk-only live
-    /// snapshot still succeeds cleanly.
+    /// soon as the fresh pause is observed. While capture is in progress,
+    /// inbound wakes refuse immediately without queuing behind `state.lock()`,
+    /// so an unrelated inbound probe cannot resume the VM right after
+    /// `vm-pause-record paused`. If `vm.snapshot` fails or times out, cleans up
+    /// partial files and leaves the VM paused so disk-only live snapshot still
+    /// succeeds cleanly.
     pub(super) async fn suspend_and_snapshot<F>(
         &self,
         answer: impl FnOnce(bool) -> F,
@@ -326,15 +460,22 @@ impl<V: PausableVm> Suspender<V> {
             answer(false).await;
             return Ok(false);
         };
-        self.paused.store(true, Ordering::Release);
+        let (prior_epoch, _) = self.load_phase();
+        let epoch = prior_epoch.wrapping_add(1) & MAX_SNAPSHOT_EPOCH;
+        // Publish `(epoch, SnapshotCapturing)` atomically before answering so
+        // inbound wakes arriving before or during capture never queue behind
+        // `state.lock()` to resume the VM right after `vm-pause-record paused`.
+        self.store_phase(epoch, PausePhase::SnapshotCapturing);
+        let mut phase_guard = PhaseResetGuard::new(&self.phase, epoch, PausePhase::Running);
         answer(true).await;
         self.wait_for_snapshot_cleanup_locked(&mut state).await;
         let operation = Uuid::new_v4();
-        if let Err(error) = self.vm.freeze_and_pause(operation).await {
-            self.paused.store(false, Ordering::Release);
-            return Err(error);
-        }
-        state.paused = Some(operation);
+        self.vm.freeze_and_pause(operation).await?;
+        state.paused = Some(ActivePause {
+            operation,
+            kind: PauseKind::Snapshot { epoch },
+        });
+        phase_guard.set_fallback(PausePhase::SnapshotPaused);
         // Leave `snapshot_artifacts_present = true` even when capture fails or
         // times out so `wake()` retries cleanup after `vm.resume()` in case
         // Cloud Hypervisor was still flushing `checkpoints/out-<op>/vmm`.
@@ -386,24 +527,142 @@ impl<V: PausableVm> Suspender<V> {
             }
         }
         self.note(&mut state, PauseEvent::Paused);
+        self.store_phase(epoch, PausePhase::SnapshotPaused);
+        phase_guard.disarm();
         Ok(true)
     }
 
-    /// Wakes a paused VM: resumes its vCPUs, delivers any token renewed since
-    /// the pause while the workload is still frozen, then thaws it. Schedules
-    /// background removal of any temporary live-snapshot checkpoint files from
-    /// the source PVC after releasing the pause lock so inbound ingress is not
-    /// blocked on large-file unlink while thin-LVM blocks are reclaimed. A VM
-    /// that isn't paused is left alone. Returns whether it woke.
+    /// Explicit or shutdown wake (Pod SIGTERM stop/hibernate): waits for any
+    /// in-flight pause or snapshot capture, resumes vCPUs, delivers renewed
+    /// tokens while the workload is still frozen, thaws it, and schedules
+    /// background removal of any temporary live-snapshot checkpoint files.
     pub(super) async fn wake(&self) -> Result<bool, PodRuntimeError> {
-        if !self.paused.load(Ordering::Acquire) {
+        let (_, phase) = self.load_phase();
+        if phase == PausePhase::Running {
             return Ok(false);
         }
-        let mut state = self.state.lock().await;
-        let Some(operation) = state.paused else {
-            self.paused.store(false, Ordering::Release);
+        let state = self.state.lock().await;
+        let (current_epoch, _) = self.load_phase();
+        let Some(active) = state.paused else {
+            self.store_phase(current_epoch, PausePhase::Running);
             return Ok(false);
         };
+        let epoch = match active.kind {
+            PauseKind::Idle => current_epoch,
+            PauseKind::Snapshot { epoch } => epoch,
+        };
+        self.resume_locked(state, active.operation, epoch).await?;
+        Ok(true)
+    }
+
+    /// Wakes a paused VM for a newly accepted inbound connection (published
+    /// ports `7777`/`2222` or host-terminated tailnet SSH).
+    ///
+    /// Normal idle pauses wake immediately (even when the connection arrived
+    /// while `suspend()` was in flight). Live snapshot freezes refuse any wake
+    /// that arrived before `suspend_and_snapshot` finished emitting
+    /// `vm-pause-record paused`, leaving the VM paused for orchestration.
+    pub(super) async fn wake_inbound(&self) -> Result<WakeOutcome, PodRuntimeError> {
+        let (seen_epoch, seen_phase) = self.load_phase();
+        match seen_phase {
+            PausePhase::Running => {
+                return Ok(WakeOutcome::AlreadyRunning {
+                    snapshot_epoch: seen_epoch,
+                });
+            }
+            PausePhase::SnapshotCapturing => {
+                return Ok(WakeOutcome::DeferredForSnapshotFreeze);
+            }
+            PausePhase::IdlePaused | PausePhase::SnapshotPaused => {}
+        }
+        let state = self.state.lock().await;
+        let (current_epoch, _) = self.load_phase();
+        let Some(active) = state.paused else {
+            self.store_phase(current_epoch, PausePhase::Running);
+            return Ok(WakeOutcome::AlreadyRunning {
+                snapshot_epoch: current_epoch,
+            });
+        };
+        match active.kind {
+            PauseKind::Idle => {
+                self.resume_locked(state, active.operation, current_epoch)
+                    .await?;
+                Ok(WakeOutcome::Woke {
+                    snapshot_epoch: current_epoch,
+                })
+            }
+            PauseKind::Snapshot { epoch } => {
+                if seen_phase != PausePhase::SnapshotPaused || epoch != seen_epoch {
+                    return Ok(WakeOutcome::DeferredForSnapshotFreeze);
+                }
+                self.resume_locked(state, active.operation, epoch).await?;
+                Ok(WakeOutcome::Woke {
+                    snapshot_epoch: epoch,
+                })
+            }
+        }
+    }
+
+    /// Wakes a paused VM before forwarding inbound bytes on a connection that
+    /// was already open at `opened_epoch`.
+    ///
+    /// Normal idle pauses wake identically to a fresh connection (#6920), while
+    /// any live snapshot freeze started after `opened_epoch` is left intact so
+    /// delayed frames (e.g. HTTP/2 GOAWAY, TLS `close_notify`, or pooled
+    /// keepalives) on pre-snapshot streams never prematurely resume the VM.
+    pub(super) async fn wake_existing_stream(
+        &self,
+        opened_epoch: u64,
+    ) -> Result<WakeOutcome, PodRuntimeError> {
+        let (seen_epoch, seen_phase) = self.load_phase();
+        match seen_phase {
+            PausePhase::Running => {
+                return Ok(WakeOutcome::AlreadyRunning {
+                    snapshot_epoch: seen_epoch,
+                });
+            }
+            PausePhase::SnapshotCapturing => {
+                return Ok(WakeOutcome::DeferredForSnapshotFreeze);
+            }
+            PausePhase::SnapshotPaused if seen_epoch != opened_epoch => {
+                return Ok(WakeOutcome::DeferredForSnapshotFreeze);
+            }
+            PausePhase::IdlePaused | PausePhase::SnapshotPaused => {}
+        }
+        let state = self.state.lock().await;
+        let (current_epoch, _) = self.load_phase();
+        let Some(active) = state.paused else {
+            self.store_phase(current_epoch, PausePhase::Running);
+            return Ok(WakeOutcome::AlreadyRunning {
+                snapshot_epoch: current_epoch,
+            });
+        };
+        match active.kind {
+            PauseKind::Idle => {
+                self.resume_locked(state, active.operation, current_epoch)
+                    .await?;
+                Ok(WakeOutcome::Woke {
+                    snapshot_epoch: current_epoch,
+                })
+            }
+            PauseKind::Snapshot { epoch } => {
+                if epoch != opened_epoch {
+                    return Ok(WakeOutcome::DeferredForSnapshotFreeze);
+                }
+                self.resume_locked(state, active.operation, epoch).await?;
+                Ok(WakeOutcome::Woke {
+                    snapshot_epoch: epoch,
+                })
+            }
+        }
+    }
+
+    async fn resume_locked(
+        &self,
+        mut state: tokio::sync::MutexGuard<'_, State>,
+        operation: Uuid,
+        epoch: u64,
+    ) -> Result<(), PodRuntimeError> {
         let clear_snapshot = state.snapshot_artifacts_present;
         self.vm.resume().await?;
         state.paused = None;
@@ -412,13 +671,13 @@ impl<V: PausableVm> Suspender<V> {
         // this wake's error, as a failed refresh is the running loop's.
         let delivered = self.deliver_if_renewed(&mut state).await;
         let thawed = self.vm.thaw(operation).await;
-        self.paused.store(false, Ordering::Release);
+        self.store_phase(epoch, PausePhase::Running);
         if clear_snapshot {
             self.spawn_snapshot_cleanup(&mut state);
         }
         drop(state);
         thawed?;
-        delivered.map(|()| true)
+        delivered
     }
 
     /// Waits for any in-flight background snapshot cleanup spawned by

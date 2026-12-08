@@ -23,12 +23,17 @@ use tokio::sync::{Notify, watch};
 
 use super::HostedPaths;
 use super::PodRuntimeError;
-use super::suspend::{PausableVm, Suspender};
+use super::suspend::{PausableVm, Suspender, WakeOutcome};
 
 /// Asynchronous VM wake callback invoked before splicing an authenticated
-/// tailnet SSH connection into the guest.
+/// tailnet SSH connection (`None`) or forwarding inbound bytes on an already
+/// open stream (`Some(opened_epoch)`) into the guest. Returns the active
+/// snapshot epoch on success so pre-snapshot streams never wake a later live
+/// snapshot freeze.
 pub type WakeVmFn = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), PodRuntimeError>> + Send>> + Send + Sync,
+    dyn Fn(Option<u64>) -> Pin<Box<dyn Future<Output = Result<u64, PodRuntimeError>> + Send>>
+        + Send
+        + Sync,
 >;
 
 /// Boxed future returned by [`HostTailnetLauncher::launch`].
@@ -83,9 +88,21 @@ impl HostTailnetGuard {
         bound_notify: Arc<Notify>,
     ) -> Self {
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let wake_vm: WakeVmFn = Arc::new(move || {
+        let wake_vm: WakeVmFn = Arc::new(move |opened_epoch| {
             let suspender = Arc::clone(&suspender);
-            Box::pin(async move { suspender.wake().await.map(|_| ()) })
+            Box::pin(async move {
+                let outcome = match opened_epoch {
+                    None => suspender.wake_inbound().await?,
+                    Some(epoch) => suspender.wake_existing_stream(epoch).await?,
+                };
+                match outcome {
+                    WakeOutcome::AlreadyRunning { snapshot_epoch }
+                    | WakeOutcome::Woke { snapshot_epoch } => Ok(snapshot_epoch),
+                    WakeOutcome::DeferredForSnapshotFreeze => Err(PodRuntimeError::GuestFailed(
+                        "live snapshot freeze active".to_owned(),
+                    )),
+                }
+            })
         });
         let context = HostTailnetContext {
             udp_socket: Arc::clone(runtime.udp_socket),
@@ -164,15 +181,16 @@ fn ensure_socket_option_zero(
 }
 
 /// Wakes a suspended VM if needed and dials the guest's SSH ingress hybrid
-/// vsock port (`7782` -> guest `127.0.0.1:2222`).
+/// vsock port (`7782` -> guest `127.0.0.1:2222`), returning the connected stream
+/// together with the snapshot epoch observed when the connection was admitted.
 pub async fn connect_guest_ssh(
     vsock_socket: &Path,
     wake_vm: &WakeVmFn,
-) -> io::Result<tokio::net::UnixStream> {
-    (wake_vm)()
+) -> io::Result<(tokio::net::UnixStream, u64)> {
+    let opened_epoch = (wake_vm)(None)
         .await
         .map_err(|error| io::Error::other(format!("wake VM for tailnet SSH: {error}")))?;
-    tokio::time::timeout(
+    let stream = tokio::time::timeout(
         HOSTED_INGRESS_CONNECT,
         crate::hybrid_vsock::connect_hybrid_vsock(vsock_socket, HOSTED_SSH_INGRESS_VSOCK_PORT),
     )
@@ -183,7 +201,8 @@ pub async fn connect_guest_ssh(
             "timed out connecting guest SSH vsock",
         )
     })?
-    .map_err(|error| io::Error::other(format!("connect guest SSH vsock: {error}")))
+    .map_err(|error| io::Error::other(format!("connect guest SSH vsock: {error}")))?;
+    Ok((stream, opened_epoch))
 }
 
 #[cfg(test)]

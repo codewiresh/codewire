@@ -72,8 +72,26 @@ pub(crate) async fn hibernate_idle_environments(ctx: &WorkerContext) {
             async move {
                 // Suspended Sandboxes are not polled (polling port 7777 would
                 // wake the paused VM); their suspended stretch counts directly
-                // toward `idle_hibernate`.
+                // toward `idle_hibernate`. Also skip active Sandboxes held
+                // under the sleep/quiesce lock (e.g., live snapshot capture).
                 if !candidate.suspended {
+                    let sleep_lock = match crate::sleep_lock::try_lock_environment_sleep(
+                        &ctx.pool,
+                        &candidate.id,
+                    )
+                    .await
+                    {
+                        Ok(Some(guard)) => guard,
+                        Ok(None) => return,
+                        Err(error) => {
+                            tracing::warn!(
+                                environment_id = candidate.id,
+                                error = %error,
+                                "reconciler: acquire sleep lock for idle hibernate activity check"
+                            );
+                            return;
+                        }
+                    };
                     let activity = environment_daemon_activity_for_worker(
                         &ctx.pool,
                         Some(runtime),
@@ -83,6 +101,7 @@ pub(crate) async fn hibernate_idle_environments(ctx: &WorkerContext) {
                         true,
                     )
                     .await;
+                    sleep_lock.release().await;
                     let timeout = i64::from(candidate.idle_hibernate_seconds);
                     let now = chrono::Utc::now();
                     let seen = match activity {

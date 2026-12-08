@@ -403,9 +403,9 @@ pub(super) fn seal_vmm_files(vmm: &Path, memory_mib: u32) -> Result<u64, RunnerE
             source,
         };
         let file = File::open(&path).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))
+        file.set_permissions(std::fs::Permissions::from_mode(0o400))
             .map_err(io_error)?;
+        file.sync_all().map_err(io_error)?;
     }
     // Cloud Hypervisor writes the memory as it is; Virtualization.framework's
     // saved state is opaque, so the VM's memory is what it saved.

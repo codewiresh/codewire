@@ -11,6 +11,8 @@ struct FakeVm {
     calls: Arc<Mutex<Vec<String>>>,
     fail_freeze: bool,
     fail_snapshot: bool,
+    snapshot_entered: Option<Arc<tokio::sync::Notify>>,
+    snapshot_release: Option<Arc<tokio::sync::Notify>>,
     on_clear_snapshot: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -38,6 +40,12 @@ impl PausableVm for FakeVm {
         operation: Uuid,
     ) -> Result<RestoreBoot, PodRuntimeError> {
         self.note("snapshot".to_owned());
+        if let Some(entered) = self.snapshot_entered.as_ref() {
+            entered.notify_one();
+        }
+        if let Some(release) = self.snapshot_release.as_ref() {
+            release.notified().await;
+        }
         if self.fail_snapshot {
             return Err(PodRuntimeError::GuestFailed(
                 "vm.snapshot failed".to_owned(),
@@ -1204,6 +1212,370 @@ async fn snapshot_cleanup_panic_preserves_retry_on_next_wake() {
             "pause",
             "resume",
             "thaw",
+            "clear-snapshot"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn inbound_wake_during_active_snapshot_freeze_does_not_prematurely_resume_vm() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let snapshot_entered = Arc::new(tokio::sync::Notify::new());
+    let snapshot_release = Arc::new(tokio::sync::Notify::new());
+    let (mut vm, current, records) = parts();
+    vm.snapshot_entered = Some(Arc::clone(&snapshot_entered));
+    vm.snapshot_release = Some(Arc::clone(&snapshot_release));
+
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
+        SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(|_| {}),
+        },
+    ));
+
+    let socket = dir.path().join("vsock.sock");
+    let ingress_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let guest = tokio::spawn(fake_guest_ingress(ingress_listener, vm.clone()));
+
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = daemon_listener.local_addr().unwrap();
+    let daemon_serving = tokio::spawn(super::super::hosted::serve_published(
+        daemon_listener,
+        socket,
+        codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        Arc::clone(&suspender),
+        None,
+    ));
+
+    // Start live snapshot freeze; wait until `capture_snapshot_while_paused` is
+    // actively running while holding `state.lock()`.
+    let snapshotting = {
+        let suspender = Arc::clone(&suspender);
+        tokio::spawn(async move { ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await })
+    };
+    tokio::time::timeout(BOUND, snapshot_entered.notified())
+        .await
+        .expect("snapshot capture never started");
+
+    // 1. Direct inbound wake arriving during capture refuses immediately
+    // without queuing behind `state.lock()`.
+    let direct_outcome = tokio::time::timeout(BOUND, suspender.wake_inbound())
+        .await
+        .expect("wake_inbound blocked behind snapshot capture")
+        .unwrap();
+    assert_eq!(direct_outcome, WakeOutcome::DeferredForSnapshotFreeze);
+
+    // 2. An unrelated inbound TCP connection arriving on a published port
+    // during capture is closed cleanly without queuing to resume the VM.
+    let mut probe = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut probe_buf = [0_u8; 4];
+    let probe_read = tokio::time::timeout(BOUND, probe.read(&mut probe_buf))
+        .await
+        .expect("inbound probe hung while snapshot freeze was active");
+    assert!(
+        matches!(probe_read, Ok(0) | Err(_)),
+        "probe during snapshot freeze must not reach guest: {probe_read:?}"
+    );
+
+    // Release capture and let `suspend_and_snapshot` emit `vm-pause-record paused`.
+    snapshot_release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(BOUND, snapshotting)
+            .await
+            .expect("snapshot capture hung")
+            .unwrap(),
+        b"ok\n"
+    );
+
+    // The VM must stay paused with its snapshot artifacts intact (no 2 ms
+    // post-pause resume from the earlier inbound wakes).
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(suspender.is_paused().await);
+    assert_eq!(vm.calls(), ["pause", "snapshot"]);
+    assert_eq!(events(&records), [(PauseEvent::Paused, 7, 1)]);
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("record.json")
+            .is_file()
+    );
+
+    // 3. A fresh connection arriving AFTER `vm-pause-record paused` (matching
+    // orchestration's post-VolumeSnapshot `wake_vm`) resumes cleanly.
+    let mut post_snapshot =
+        tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+            .await
+            .unwrap()
+            .unwrap();
+    post_snapshot.write_all(b"wake").await.unwrap();
+    let mut echoed = [0_u8; 4];
+    tokio::time::timeout(BOUND, post_snapshot.read_exact(&mut echoed))
+        .await
+        .expect("post-snapshot wake did not reach guest")
+        .unwrap();
+    assert_eq!(&echoed, b"wake");
+    assert!(!suspender.is_paused().await);
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("background snapshot cleanup timed out");
+    assert_eq!(
+        events(&records),
+        [(PauseEvent::Paused, 7, 1), (PauseEvent::Resumed, 7, 2)]
+    );
+
+    daemon_serving.abort();
+    guest.abort();
+}
+
+#[tokio::test]
+async fn pre_snapshot_open_stream_bytes_do_not_wake_snapshot_freeze_while_idle_sleep_still_wakes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (vm, current, records) = parts();
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
+        SnapshotCaptureContext {
+            engine_root: engine.clone(),
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(|_| {}),
+        },
+    ));
+
+    let socket = dir.path().join("vsock.sock");
+    let ingress_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let guest = tokio::spawn(fake_guest_ingress(ingress_listener, vm.clone()));
+
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_addr = daemon_listener.local_addr().unwrap();
+    let daemon_serving = tokio::spawn(super::super::hosted::serve_published(
+        daemon_listener,
+        socket,
+        codewire_vmm_guest_probe::hosted_control::HOSTED_DAEMON_INGRESS_VSOCK_PORT,
+        Arc::clone(&suspender),
+        None,
+    ));
+
+    // Open a stream BEFORE the snapshot freeze (e.g. the Suspend RPC TCP
+    // connection or a pooled PreviewUpstream stream).
+    let mut stale = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    stale.write_all(b"ping").await.unwrap();
+    let mut echoed = [0_u8; 4];
+    tokio::time::timeout(BOUND, stale.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed, b"ping");
+
+    // Complete a live snapshot freeze while `stale` stays open.
+    assert_eq!(
+        ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await,
+        b"ok\n"
+    );
+    assert!(suspender.is_paused().await);
+
+    // Late bytes on the pre-snapshot stream (e.g. HTTP/2 GOAWAY or TLS
+    // close_notify) must close the stale stream without resuming the VM.
+    let _ = stale.write_all(b"late").await;
+    let mut late_buf = [0_u8; 4];
+    let late_read = tokio::time::timeout(BOUND, stale.read(&mut late_buf))
+        .await
+        .expect("stale pre-snapshot stream hung");
+    assert!(
+        matches!(late_read, Ok(0) | Err(_)),
+        "stale pre-snapshot stream must not wake snapshot-frozen VM: {late_read:?}"
+    );
+    assert!(
+        suspender.is_paused().await,
+        "VM must remain paused during live snapshot freeze"
+    );
+    assert_eq!(events(&records), [(PauseEvent::Paused, 7, 1)]);
+    assert!(
+        engine
+            .join(snapshot_checkpoint::SNAPSHOT_CHECKPOINT_DIR_NAME)
+            .join("record.json")
+            .is_file()
+    );
+
+    // Explicit post-snapshot wake resumes cleanly.
+    assert!(suspender.wake().await.unwrap());
+    tokio::time::timeout(BOUND, suspender.wait_for_snapshot_cleanup())
+        .await
+        .expect("snapshot cleanup timed out");
+
+    // Normal idle sleep (`suspend\n`) still wakes on inbound bytes over an
+    // already-open stream identically to before.
+    let mut pooled = tokio::time::timeout(BOUND, tokio::net::TcpStream::connect(daemon_addr))
+        .await
+        .unwrap()
+        .unwrap();
+    pooled.write_all(b"ping").await.unwrap();
+    tokio::time::timeout(BOUND, pooled.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ask(&suspender, HOSTED_SUSPEND_REQUEST).await, b"ok\n");
+    assert!(suspender.is_paused().await);
+
+    pooled.write_all(b"wake").await.unwrap();
+    tokio::time::timeout(BOUND, pooled.read_exact(&mut echoed))
+        .await
+        .expect("idle-sleep pooled stream did not wake VM")
+        .unwrap();
+    assert_eq!(&echoed, b"wake");
+    assert!(!suspender.is_paused().await);
+
+    daemon_serving.abort();
+    guest.abort();
+}
+
+#[tokio::test]
+async fn inbound_wake_during_idle_suspend_still_waits_and_resumes() {
+    let (vm, current, records) = parts();
+    let suspender = Arc::new(suspender(&vm, &current, &records));
+    let (answering, answered) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let pausing = {
+        let suspender = Arc::clone(&suspender);
+        tokio::spawn(async move {
+            suspender
+                .suspend(|_| async move {
+                    answering.send(()).unwrap();
+                    released.await.unwrap();
+                })
+                .await
+        })
+    };
+    tokio::time::timeout(BOUND, answered)
+        .await
+        .unwrap()
+        .unwrap();
+    let waking = {
+        let suspender = Arc::clone(&suspender);
+        tokio::spawn(async move { suspender.wake_inbound().await })
+    };
+    release.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(BOUND, pausing)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(
+        tokio::time::timeout(BOUND, waking)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        WakeOutcome::Woke { snapshot_epoch: 0 }
+    );
+    assert_eq!(vm.calls(), ["pause", "resume", "thaw"]);
+}
+
+#[tokio::test]
+async fn stop_awake_during_active_snapshot_freeze_waits_and_resumes_cleanly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    std::fs::create_dir(&engine).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let snapshot_entered = Arc::new(tokio::sync::Notify::new());
+    let snapshot_release = Arc::new(tokio::sync::Notify::new());
+    let (mut vm, current, records) = parts();
+    vm.snapshot_entered = Some(Arc::clone(&snapshot_entered));
+    vm.snapshot_release = Some(Arc::clone(&snapshot_release));
+
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let suspender = Arc::new(suspender(&vm, &current, &records).with_snapshot_capture(
+        SnapshotCaptureContext {
+            engine_root: engine,
+            settings: snapshot_settings(Some(&digest)),
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+            vmm_sha256: "c".repeat(64),
+            runtime_image_digest: digest,
+            emit_line: Box::new(|_| {}),
+        },
+    ));
+
+    let snapshotting = {
+        let suspender = Arc::clone(&suspender);
+        tokio::spawn(async move { ask(&suspender, HOSTED_SNAPSHOT_PAUSE_REQUEST).await })
+    };
+    tokio::time::timeout(BOUND, snapshot_entered.notified())
+        .await
+        .expect("snapshot capture never started");
+
+    // Pod SIGTERM (`stop_awake`) waits for the snapshot critical section, then
+    // wakes the VM and runs stop cleanly.
+    let stopping = {
+        let suspender = Arc::clone(&suspender);
+        let vm = vm.clone();
+        tokio::spawn(async move {
+            stop_awake(&suspender, async move {
+                vm.note("stop".to_owned());
+                "stopped"
+            })
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(vm.calls(), ["pause", "snapshot"]);
+
+    snapshot_release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(BOUND, snapshotting)
+            .await
+            .unwrap()
+            .unwrap(),
+        b"ok\n"
+    );
+    assert_eq!(
+        tokio::time::timeout(BOUND, stopping)
+            .await
+            .unwrap()
+            .unwrap(),
+        "stopped"
+    );
+    assert_eq!(
+        vm.calls(),
+        [
+            "pause",
+            "snapshot",
+            "resume",
+            "thaw",
+            "stop",
             "clear-snapshot"
         ]
     );

@@ -149,12 +149,28 @@ impl SuspendControl {
         }
         let snapshot_ms = snapshot_started.elapsed().as_millis();
         let seal_started = Instant::now();
-        let memory_bytes = match super::checkpoint::seal_vmm_files(&vmm, self.request.memory_mib) {
-            Ok(bytes) => bytes,
-            Err(error) => {
+        let vmm_for_seal = vmm.clone();
+        let memory_mib = self.request.memory_mib;
+        // Offload multi-GiB `fsync` to the blocking pool so sealing never
+        // starves async timeouts or inbound reject loops while preserving full
+        // durability before CSI VolumeSnapshot.
+        let memory_bytes = match tokio::task::spawn_blocking(move || {
+            super::checkpoint::seal_vmm_files(&vmm_for_seal, memory_mib)
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => {
                 // Best effort cleanup of incomplete snapshot staging files.
                 let _ = remove_checkpoint_tree(&checkpoints, &out_name);
                 return Err(error);
+            }
+            Err(_) => {
+                // Best effort cleanup if sealing panicked or was cancelled.
+                let _ = remove_checkpoint_tree(&checkpoints, &out_name);
+                return Err(RunnerError::Checkpoint(
+                    "sealing live snapshot checkpoint files did not finish",
+                ));
             }
         };
         let seal_ms = seal_started.elapsed().as_millis();

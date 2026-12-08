@@ -341,7 +341,7 @@ struct FakeGuestSsh {
 
 #[async_trait]
 impl GuestSshDialer for FakeGuestSsh {
-    async fn connect(&self) -> io::Result<UnixStream> {
+    async fn connect(&self) -> io::Result<(UnixStream, u64)> {
         self.wakes.fetch_add(1, Ordering::SeqCst);
         let (host_end, mut guest_end) = UnixStream::pair()?;
         tokio::spawn(async move {
@@ -355,10 +355,10 @@ impl GuestSshDialer for FakeGuestSsh {
                 }
             }
         });
-        Ok(host_end)
+        Ok((host_end, 0))
     }
 
-    async fn wake(&self) -> io::Result<()> {
+    async fn wake(&self, _opened_epoch: u64) -> io::Result<()> {
         self.wakes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }

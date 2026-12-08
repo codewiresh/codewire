@@ -177,38 +177,9 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
             if cant_suspend().contains(&key) {
                 return;
             }
-            let activity = environment_daemon_activity_for_worker(
-                &ctx.pool,
-                Some(runtime),
-                &ctx.sandbox_cfg.session_secret,
-                &candidate.namespace,
-                &candidate.id,
-                include_guest_cpu,
-            )
-            .await;
-            let timeout = i64::from(candidate.idle_suspend_seconds);
-            let now = chrono::Utc::now();
-            let seen = match activity {
-                Ok(DaemonActivity::LastActive(seen)) => seen
-                    .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
-                    .map(|seen| seen.min(now)),
-                Ok(DaemonActivity::Unsupported) => {
-                    cant_suspend().insert(key);
-                    return;
-                }
-                Err(error) => {
-                    tracing::debug!(environment_id = candidate.id, error = %error, "reconciler: idle suspend check could not reach the daemon");
-                    return;
-                }
-            };
-            if let Some(seen) = seen {
-                if let Err(error) = super::idle_stop::record_activity(&ctx.pool, &candidate.id, seen).await {
-                    tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: record daemon activity");
-                }
-                if now.signed_duration_since(seen).num_seconds() < timeout {
-                    return;
-                }
-            }
+            // Acquire the sleep/quiesce lock before dialing port 7777 so an
+            // idle activity probe never wakes a VM frozen for a live snapshot,
+            // checkpoint, or fork.
             let sleep_lock = match crate::sleep_lock::try_lock_environment_sleep(
                 &ctx.pool,
                 &candidate.id,
@@ -222,32 +193,67 @@ async fn ask(ctx: &WorkerContext, runtime: &dyn RuntimeDriver, candidates: Vec<C
                     return;
                 }
             };
-            let answer = environment_daemon_suspend_for_worker(
-                &ctx.pool,
-                Some(runtime),
-                &ctx.sandbox_cfg.session_secret,
-                &candidate.namespace,
-                &candidate.id,
-            )
-            .await;
-            match answer {
-                Ok(DaemonSuspend::Accepted) => match mark(&ctx.pool, &candidate.id).await {
-                    Ok(()) => tracing::info!(
-                        environment_id = candidate.id,
-                        idle_suspend_seconds = candidate.idle_suspend_seconds,
-                        "reconciler: suspending an idle sandbox"
-                    ),
-                    Err(error) => tracing::error!(environment_id = candidate.id, error = %error, "reconciler: mark a sandbox suspended"),
-                },
-                Ok(DaemonSuspend::NotAccepted) => {}
-                Ok(DaemonSuspend::CantSuspend) => {
-                    tracing::info!(environment_id = candidate.id, "reconciler: this sandbox's runtime can't suspend");
-                    cant_suspend().insert(key);
+            async {
+                let activity = environment_daemon_activity_for_worker(
+                    &ctx.pool,
+                    Some(runtime),
+                    &ctx.sandbox_cfg.session_secret,
+                    &candidate.namespace,
+                    &candidate.id,
+                    include_guest_cpu,
+                )
+                .await;
+                let timeout = i64::from(candidate.idle_suspend_seconds);
+                let now = chrono::Utc::now();
+                let seen = match activity {
+                    Ok(DaemonActivity::LastActive(seen)) => seen
+                        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                        .map(|seen| seen.min(now)),
+                    Ok(DaemonActivity::Unsupported) => {
+                        cant_suspend().insert(key);
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(environment_id = candidate.id, error = %error, "reconciler: idle suspend check could not reach the daemon");
+                        return;
+                    }
+                };
+                if let Some(seen) = seen {
+                    if let Err(error) = super::idle_stop::record_activity(&ctx.pool, &candidate.id, seen).await {
+                        tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: record daemon activity");
+                    }
+                    if now.signed_duration_since(seen).num_seconds() < timeout {
+                        return;
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: ask a sandbox to suspend");
+                let answer = environment_daemon_suspend_for_worker(
+                    &ctx.pool,
+                    Some(runtime),
+                    &ctx.sandbox_cfg.session_secret,
+                    &candidate.namespace,
+                    &candidate.id,
+                )
+                .await;
+                match answer {
+                    Ok(DaemonSuspend::Accepted) => match mark(&ctx.pool, &candidate.id).await {
+                        Ok(()) => tracing::info!(
+                            environment_id = candidate.id,
+                            idle_suspend_seconds = candidate.idle_suspend_seconds,
+                            "reconciler: suspending an idle sandbox"
+                        ),
+                        Err(error) => tracing::error!(environment_id = candidate.id, error = %error, "reconciler: mark a sandbox suspended"),
+                    },
+                    Ok(DaemonSuspend::NotAccepted) => {}
+                    Ok(DaemonSuspend::CantSuspend) => {
+                        tracing::info!(environment_id = candidate.id, "reconciler: this sandbox's runtime can't suspend");
+                        cant_suspend().insert(key);
+                    }
+                    Err(error) => {
+                        tracing::warn!(environment_id = candidate.id, error = %error, "reconciler: ask a sandbox to suspend");
+                    }
                 }
             }
+            .await;
             sleep_lock.release().await;
         })
         .await;

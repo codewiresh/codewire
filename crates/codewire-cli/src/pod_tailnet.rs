@@ -84,11 +84,11 @@ impl HostTailnetLauncher for PodTailnetLauncher {
 /// without a live Cloud Hypervisor process.
 #[async_trait]
 trait GuestSshDialer: Send + Sync + 'static {
-    async fn connect(&self) -> io::Result<tokio::net::UnixStream>;
+    async fn connect(&self) -> io::Result<(tokio::net::UnixStream, u64)>;
 
     /// Wakes a suspended VM before forwarding inbound bytes over an already-open
-    /// spliced SSH stream.
-    async fn wake(&self) -> io::Result<()>;
+    /// spliced SSH stream opened at `opened_epoch`.
+    async fn wake(&self, opened_epoch: u64) -> io::Result<()>;
 }
 
 struct VsocksGuestSshDialer {
@@ -98,13 +98,14 @@ struct VsocksGuestSshDialer {
 
 #[async_trait]
 impl GuestSshDialer for VsocksGuestSshDialer {
-    async fn connect(&self) -> io::Result<tokio::net::UnixStream> {
+    async fn connect(&self) -> io::Result<(tokio::net::UnixStream, u64)> {
         connect_guest_ssh(&self.vsock_socket, &self.wake_vm).await
     }
 
-    async fn wake(&self) -> io::Result<()> {
-        (self.wake_vm)()
+    async fn wake(&self, opened_epoch: u64) -> io::Result<()> {
+        (self.wake_vm)(Some(opened_epoch))
             .await
+            .map(|_| ())
             .map_err(|error| io::Error::other(format!("wake VM for tailnet SSH: {error}")))
     }
 }
@@ -150,10 +151,10 @@ impl TailnetSshServer for PodTailnetSshSplice {
             return;
         };
         let mut shutdown = self.shutdown.clone();
-        let guest = tokio::select! {
+        let (guest, opened_epoch) = tokio::select! {
             _ = shutdown.wait_for(|stopped| *stopped) => return,
             connected = self.dialer.connect() => match connected {
-                Ok(guest) => guest,
+                Ok(connected) => connected,
                 Err(error) => {
                     tracing::warn!(
                         error = %error,
@@ -167,7 +168,7 @@ impl TailnetSshServer for PodTailnetSshSplice {
             _ = shutdown.wait_for(|stopped| *stopped) => {}
             _ = join_until_idle_waking(stream, guest, HOSTED_INGRESS_IDLE, || {
                 let dialer = Arc::clone(&self.dialer);
-                async move { dialer.wake().await }
+                async move { dialer.wake(opened_epoch).await }
             }) => {}
         }
     }

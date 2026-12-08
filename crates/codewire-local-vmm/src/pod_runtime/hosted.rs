@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use super::hibernate::HibernateControl;
-use super::suspend::{PausableVm, Suspender};
+use super::suspend::{PausableVm, Suspender, WakeOutcome};
 use super::*;
 use crate::runner::RunningVm;
 
@@ -363,10 +363,15 @@ pub(super) async fn serve_published<V: PausableVm>(
         let suspender = Arc::clone(&suspender);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = suspender.wake().await {
-                eprintln!("standard runtime: a connection could not wake the VM: {error}");
-                return;
-            }
+            let opened_epoch = match suspender.wake_inbound().await {
+                Ok(WakeOutcome::AlreadyRunning { snapshot_epoch })
+                | Ok(WakeOutcome::Woke { snapshot_epoch }) => snapshot_epoch,
+                Ok(WakeOutcome::DeferredForSnapshotFreeze) => return,
+                Err(error) => {
+                    eprintln!("standard runtime: a connection could not wake the VM: {error}");
+                    return;
+                }
+            };
             let Ok(Ok(guest)) = tokio::time::timeout(
                 HOSTED_INGRESS_CONNECT,
                 crate::hybrid_vsock::connect_hybrid_vsock(&socket, ingress),
@@ -377,14 +382,24 @@ pub(super) async fn serve_published<V: PausableVm>(
             };
             // Either side closing, or an idle join, ends it. Wake the VM before
             // forwarding inbound bytes in case it suspended while this stream
-            // was open (e.g. PreviewUpstream's pooled ForwardTcp connection).
+            // was open (e.g. PreviewUpstream's pooled ForwardTcp connection),
+            // without letting pre-snapshot traffic resume a live snapshot freeze.
             let _ = join_until_idle_waking(inbound, guest, HOSTED_INGRESS_IDLE, || {
                 let suspender = Arc::clone(&suspender);
                 async move {
-                    suspender.wake().await.map(|_| ()).map_err(|error| {
-                        eprintln!("standard runtime: inbound data could not wake the VM: {error}");
-                        io::Error::other(error.to_string())
-                    })
+                    match suspender.wake_existing_stream(opened_epoch).await {
+                        Ok(WakeOutcome::AlreadyRunning { .. } | WakeOutcome::Woke { .. }) => Ok(()),
+                        Ok(WakeOutcome::DeferredForSnapshotFreeze) => Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "live snapshot freeze active",
+                        )),
+                        Err(error) => {
+                            eprintln!(
+                                "standard runtime: inbound data could not wake the VM: {error}"
+                            );
+                            Err(io::Error::other(error.to_string()))
+                        }
+                    }
                 }
             })
             .await;
