@@ -40,12 +40,12 @@ the `TailscaleIPs: null` parser bug, and Production.
 | `own-tailnet-bad-key` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-leave` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-sandbox-unchanged` | observed 2026-11-23, 2026-12-03, and 2026-12-08 (`cw network connect` + port 1055/1056 refusal) | not yet observed |
-| `own-tailnet-org-opt-in` | observed 2026-12-08 (partial: Admin overview checkbox readback bug) | not yet observed |
+| `own-tailnet-org-opt-in` | observed 2026-12-08 (source `254bd9f764`) | not yet observed |
 | `own-tailnet-org-connection` | observed 2026-12-08 | not yet observed |
-| `own-tailnet-wif-create` | observed 2026-12-08 (partial: Create Sandbox async options hydration bug & warm-pool boot DNS retry bug) | not yet observed |
-| `own-tailnet-workspace-status` | observed 2026-12-08 (partial: `needs_login` `TailscaleIPs: null` parser bug) | not yet observed |
+| `own-tailnet-wif-create` | observed 2026-12-08 (UI hydration observed on `254bd9f764`; warm-pool boot retry pending `pod-runtime` refresh) | not yet observed |
+| `own-tailnet-workspace-status` | observed 2026-12-08 (partial: `needs_login` `TailscaleIPs: null` fix pending `pod-runtime` refresh) | not yet observed |
 | `own-tailnet-disconnect` | observed 2026-12-08 | not yet observed |
-| `own-tailnet-transparent` | not yet observed | not yet observed |
+| `own-tailnet-transparent` | not yet observed (pending `pod-runtime` refresh + `ClassINET`/`TypeA` DNS parser fix) | not yet observed |
 
 ## Before the walk
 
@@ -359,12 +359,13 @@ the `TailscaleIPs: null` parser bug, and Production.
     connected Sandbox untouched, refused a new `UpdateEnvironmentTailscale`
     connect with `failed_precondition` (`TAILSCALE_NOT_ENABLED`), and still
     allowed `Disconnect` cleanly over SSE.
-  - **Bug found on `77066b9dfb`:** `GetOrganizationOverviewResponse` in
-    `crates/codewire-orchestration/src/connect/admin.rs` omits
-    `tailscale: value.tailscale`, so `/admin/organizations/<id>/` renders the
-    `Tailscale` checkbox unchecked (`tailscale_was="false"`) even after
-    enabling, preventing global admins from disabling it via the Admin UI
-    (RPC `SetOrganizationTailscale(false)` works).
+  - **Bug found on `77066b9dfb` (fixed in #7398, observed fixed 2026-12-08 on
+    Dev source `254bd9f764`):** `GetOrganizationOverviewResponse` in
+    `crates/codewire-orchestration/src/connect/admin.rs` previously omitted
+    `tailscale: value.tailscale`. Re-walked on `254bd9f764` in headless
+    Chromium against `/admin/organizations/<id>/`: initial checkbox read
+    `false`, enabling + full reload read `true`, disabling + full reload read
+    `false`, and re-enabling + full reload read `true`.
 
 ## `own-tailnet-org-connection`: add an organization Tailscale or Headscale WIF connection
 
@@ -442,17 +443,20 @@ the `TailscaleIPs: null` parser bug, and Production.
     status (`tailnetName`, `tailscaleIp`, `magicDns`, `DERP (hs)`) via
     `ReportTailscaleStatus` (#7329).
   - Preview port creation refused `1055` and `1056`.
-  - **Two bugs found on `77066b9dfb`:**
-    1. `packages/codewire-design/environments.js` omits
-       `[data-sandbox-tailscale-options]` from `loadCreateOptions` `regions`
-       (and `tailscale.js` does not re-wire on `codewire:sandbox-choices-loaded`),
-       so org connections hydrated by `/_fragments/create-options` never appear
-       in the `Create Sandbox → Tailscale` UI.
-    2. On warm-pool Sandbox boot, `codewire-daemon` ran `tailscale up` ~412 ms
-       after attach before hosted egress DNS (`192.0.2.1:53`) finished opening
-       from warm-pool locked policy, failing with `no such host` and staying in
-       `error` with no transient boot retry (a manual reconnect succeeded in
-       ~6 s).
+  - **Two bugs found on `77066b9dfb` (fixed in #7398):**
+    1. `packages/codewire-design/environments.js` previously omitted
+       `[data-sandbox-tailscale-options]` from `loadCreateOptions` `regions`.
+       **Observed fixed 2026-12-08 on Dev source `254bd9f764`:** in headless
+       Chromium on `/{slug}/new/`, `[data-sandbox-tailscale-options]` hydrated
+       asynchronously with the org's Headscale OIDC WIF connection, selecting
+       it in the `Tailscale` secondary screen updated the Create Sandbox
+       summary, and submitting `Create Sandbox` launched the Sandbox with the
+       connection attached.
+    2. On warm-pool Sandbox boot, `codewire-daemon` previously ran
+       `tailscale up` ~412 ms after attach before hosted egress DNS opened.
+       Fix landed in #7398; not yet observed on Dev `standard` VMs because Dev
+       `pod-runtime` is still pinned to `cw v0.0.0-main.243f3b33dc03` (before
+       #7398 and #7403).
 
 ## `own-tailnet-workspace-status`: compact Workspace icon, hover card, details, and SSE panel
 
@@ -540,4 +544,11 @@ the `TailscaleIPs: null` parser bug, and Production.
     shows no `tailscale0`, and `ip route` and `/etc/resolv.conf` are unchanged.
   - After `Disconnect`, step 1 immediately fails to resolve or reach
     `TARGET_NAME`.
-- **Observed:** not yet observed.
+- **Observed:** not yet observed. On 2026-12-08 against Dev source
+  `254bd9f764`, `standard` VM Sandboxes were still serving
+  `cw v0.0.0-main.243f3b33dc03` from the pinned `pod-runtime` image (pre-#7398
+  and pre-#7403), so the transparent bridge is not active in Dev `standard` VMs
+  until `pod-runtime` is refreshed. Inspecting live `tailscale 1.104.7` inside
+  the Dev Sandbox confirmed `tailscale debug netmap` emits top-level `"DNS"`
+  (matching `route_table.rs`) and `tailscale dns query <name> A` emits
+  `ClassINET TypeA <ip>` (fixed in `parse_tailscale_dns_query_a`).

@@ -266,17 +266,26 @@ async fn query_tailscale_dns_a(socket_path: &Path, name: &str) -> DnsAnswer {
     }
 }
 
-/// Parse the first IPv4 `IN A` record returned by `tailscale dns query <name> A`.
+/// Parse the first IPv4 A record returned by `tailscale dns query <name> A`.
+///
+/// `tailscale dns query` outputs either `IN A <ip>` or Go `dnsmessage` names
+/// (`ClassINET TypeA <ip>`).
 fn parse_tailscale_dns_query_a(output: &str) -> Option<Ipv4Addr> {
     for line in output.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 5
-            && fields[fields.len() - 3].eq_ignore_ascii_case("IN")
-            && fields[fields.len() - 2].eq_ignore_ascii_case("A")
-            && let Ok(ip) = fields[fields.len() - 1].parse::<Ipv4Addr>()
-            && codewire_daemon::tailscale::Ipv4Cidr::host(ip).is_admitted_tailnet_route()
-        {
-            return Some(ip);
+        if fields.len() >= 5 {
+            let class = fields[fields.len() - 3];
+            let record_type = fields[fields.len() - 2];
+            let is_in = class.eq_ignore_ascii_case("IN") || class.eq_ignore_ascii_case("ClassINET");
+            let is_a =
+                record_type.eq_ignore_ascii_case("A") || record_type.eq_ignore_ascii_case("TypeA");
+            if is_in
+                && is_a
+                && let Ok(ip) = fields[fields.len() - 1].parse::<Ipv4Addr>()
+                && codewire_daemon::tailscale::Ipv4Cidr::host(ip).is_admitted_tailnet_route()
+            {
+                return Some(ip);
+            }
         }
     }
     None
@@ -361,7 +370,20 @@ mod tests {
             Some(Ipv4Addr::new(10, 47, 0, 10))
         );
 
-        let forbidden = "meta.example.test.\t60\tIN\tA\t169.254.169.254\n";
+        let tailscale_1_104 = "\
+DNS query for \"registry.example.test\" (A) using internal resolver:\n\
+\n\
+Response code: RCodeSuccess\n\
+\n\
+Name                    TTL  Class      Type   Body\n\
+----                    ---  -----      ----   ----\n\
+registry.example.test.  5    ClassINET  TypeA  10.47.0.10\n";
+        assert_eq!(
+            parse_tailscale_dns_query_a(tailscale_1_104),
+            Some(Ipv4Addr::new(10, 47, 0, 10))
+        );
+
+        let forbidden = "meta.example.test.\t60\tClassINET\tTypeA\t169.254.169.254\n";
         assert_eq!(parse_tailscale_dns_query_a(forbidden), None);
 
         let header_only = "Response from 100.100.100.100\n;; SERVER: 100.64.0.1\n";
