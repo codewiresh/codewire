@@ -1254,3 +1254,301 @@ fn another_revisions_members_count_against_the_node_cap() {
         Reservation::default()
     );
 }
+
+fn scheduled_pod(
+    node_name: Option<&str>,
+    cpu: &str,
+    memory: &str,
+    kvm: Option<&str>,
+    overhead_cpu: Option<&str>,
+    overhead_mem: Option<&str>,
+    phase: &str,
+) -> k8s_openapi::api::core::v1::Pod {
+    use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, PodStatus, ResourceRequirements};
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+    let mut requests = BTreeMap::from([
+        ("cpu".to_owned(), Quantity(cpu.to_owned())),
+        ("memory".to_owned(), Quantity(memory.to_owned())),
+    ]);
+    let mut limits = BTreeMap::new();
+    if let Some(kvm) = kvm {
+        requests.insert("codewire.sh/kvm".to_owned(), Quantity(kvm.to_owned()));
+        limits.insert("codewire.sh/kvm".to_owned(), Quantity(kvm.to_owned()));
+    }
+    let mut overhead = BTreeMap::new();
+    if let Some(c) = overhead_cpu {
+        overhead.insert("cpu".to_owned(), Quantity(c.to_owned()));
+    }
+    if let Some(m) = overhead_mem {
+        overhead.insert("memory".to_owned(), Quantity(m.to_owned()));
+    }
+    Pod {
+        spec: Some(PodSpec {
+            node_name: node_name.map(str::to_owned),
+            runtime_class_name: Some("standard".to_owned()),
+            overhead: (!overhead.is_empty()).then_some(overhead),
+            containers: vec![Container {
+                name: "workspace".to_owned(),
+                resources: Some(ResourceRequirements {
+                    requests: Some(requests),
+                    limits: (!limits.is_empty()).then_some(limits),
+                    ..ResourceRequirements::default()
+                }),
+                ..Container::default()
+            }],
+            ..PodSpec::default()
+        }),
+        status: Some(PodStatus {
+            phase: Some(phase.to_owned()),
+            ..PodStatus::default()
+        }),
+        ..Pod::default()
+    }
+}
+
+#[test]
+fn pod_reservation_counts_requests_overhead_kvm_and_ignores_terminal_pods() {
+    let mut overheads = ClassOverheads::new();
+    overheads.insert(
+        "standard".to_owned(),
+        BTreeMap::from([
+            ("cpu".to_owned(), "250m".to_owned()),
+            ("memory".to_owned(), "256Mi".to_owned()),
+        ]),
+    );
+
+    // Explicit Pod.spec.overhead takes precedence.
+    let pod_with_overhead = scheduled_pod(
+        Some("rt-1"),
+        "500m",
+        "8Gi",
+        Some("1"),
+        Some("250m"),
+        Some("256Mi"),
+        "Running",
+    );
+    assert_eq!(
+        pod_reservation(&pod_with_overhead, &overheads),
+        Reservation {
+            cpu_millis: 750,
+            memory_bytes: (8192 + 256) << 20,
+            kvm_devices: 1,
+        }
+    );
+
+    // Fallback to RuntimeClass overhead when Pod.spec.overhead is absent.
+    let pod_fallback = scheduled_pod(
+        Some("rt-1"),
+        "500m",
+        "4Gi",
+        Some("1"),
+        None,
+        None,
+        "Pending",
+    );
+    assert_eq!(
+        pod_reservation(&pod_fallback, &overheads),
+        Reservation {
+            cpu_millis: 750,
+            memory_bytes: (4096 + 256) << 20,
+            kvm_devices: 1,
+        }
+    );
+
+    // Terminal pods reserve nothing.
+    let succeeded = scheduled_pod(
+        Some("rt-1"),
+        "500m",
+        "8Gi",
+        Some("1"),
+        Some("250m"),
+        Some("256Mi"),
+        "Succeeded",
+    );
+    let failed = scheduled_pod(
+        Some("rt-1"),
+        "500m",
+        "8Gi",
+        Some("1"),
+        Some("250m"),
+        Some("256Mi"),
+        "Failed",
+    );
+    assert_eq!(
+        pod_reservation(&succeeded, &overheads),
+        Reservation::default()
+    );
+    assert_eq!(pod_reservation(&failed, &overheads), Reservation::default());
+}
+
+/// Regression: when a single runtime node runs active leased/cold workspaces
+/// alongside a large warm pool (e.g. Dev's 256 GiB node with 78% max_node_percent
+/// and 100 x 1c/1GiB Burst-100 slots), `available_pool_budget` shrinks excess
+/// warm-pool capacity so at least 15% node headroom stays free for cold creates
+/// and stop/start cycles (such as host-key rotation) instead of filling the node
+/// to 99% and triggering `Insufficient memory`.
+#[test]
+fn available_pool_budget_preserves_headroom_when_active_workspaces_fill_runtime_node() {
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+    let mut rt_node = node("rt-dev-1", "128", "256Gi", true, false);
+    rt_node
+        .status
+        .as_mut()
+        .unwrap()
+        .allocatable
+        .as_mut()
+        .unwrap()
+        .insert("codewire.sh/kvm".into(), Quantity("240".into()));
+    let nodes = [rt_node];
+    let overheads = ClassOverheads::new();
+    let static_cap = node_budget(&nodes, 78, true);
+
+    let cfg = dev_cfg(
+        "1000m/4096Mi/120Gi=2,2000m/8192Mi/120Gi=2,2000m/16384Mi/120Gi=1,8000m/16384Mi/120Gi=1,1000m/1024Mi/120Gi=16",
+    );
+    let mut pools = rendered(&cfg).pools;
+    // SANDBOX_RUNTIME_CONFIG_JSON allows >16 members (Dev configures 100 for Burst-100).
+    pools[4].configured.members = 100;
+    let res = |cpu: i128, mem_mib: i128| {
+        Some(Reservation {
+            cpu_millis: cpu,
+            memory_bytes: mem_mib << 20,
+            kvm_devices: 1,
+        })
+    };
+    let reservations = [
+        res(500, 4096 + 256),
+        res(750, 8192 + 256),
+        res(750, 16384 + 256),
+        res(2250, 16384 + 256),
+        res(500, 1024 + 256),
+    ];
+
+    // 1. Clean node (1 continuity sandbox = 4352 MiB): full Burst-100 pool fits.
+    let continuity = scheduled_pod(
+        Some("rt-dev-1"),
+        "500m",
+        "4Gi",
+        Some("1"),
+        Some("250m"),
+        Some("256Mi"),
+        "Running",
+    );
+    let clean_pods = [&continuity];
+    let clean_budget = static_cap.min_with(available_pool_budget(
+        &nodes,
+        &clean_pods,
+        &overheads,
+        78,
+        true,
+    ));
+    assert_eq!(
+        clamp_members(&pools, &reservations, clean_budget),
+        [2, 2, 1, 1, 100]
+    );
+
+    // 2. Busy Dev node (7 x 8 GiB + 1 x 4 GiB active sandboxes = 63,488 MiB):
+    //    static_cap alone would keep all 100 slots (186,880 MiB + 63,488 MiB = 95.5%+),
+    //    crowding out host-key stop/start. Intersecting with available_pool_budget
+    //    preserves all primary interactive shapes and shrinks the tail 1 GiB pool
+    //    so >= 15% (~38.4 GiB) of the 256 GiB node remains free.
+    let mut busy_owned = vec![continuity];
+    for _ in 0..7 {
+        busy_owned.push(scheduled_pod(
+            Some("rt-dev-1"),
+            "500m",
+            "8Gi",
+            Some("1"),
+            Some("250m"),
+            Some("256Mi"),
+            "Running",
+        ));
+    }
+    let busy_pods: Vec<&_> = busy_owned.iter().collect();
+    let busy_budget = static_cap.min_with(available_pool_budget(
+        &nodes, &busy_pods, &overheads, 78, true,
+    ));
+    let allowed = clamp_members(&pools, &reservations, busy_budget);
+    assert_eq!(&allowed[..4], &[2, 2, 1, 1]);
+    assert!(
+        allowed[4] < 100 && allowed[4] >= 70,
+        "tail 1 GiB pool should shrink to preserve 15% headroom, got {}",
+        allowed[4]
+    );
+    let warm_mem: i128 = allowed
+        .iter()
+        .zip(&reservations)
+        .map(|(&n, r)| i128::from(n) * r.unwrap().memory_bytes)
+        .sum();
+    let active_mem: i128 = busy_pods
+        .iter()
+        .map(|p| pod_reservation(p, &overheads).memory_bytes)
+        .sum();
+    let free_mem = (256_i128 << 30) - warm_mem - active_mem;
+    assert!(
+        free_mem >= (38_i128 << 30),
+        "must keep >= 38 GiB headroom free for cold creates and stop/start, got {} MiB",
+        free_mem >> 20
+    );
+
+    // 3. A Pending non-pool Pod waiting to schedule immediately reduces available
+    //    pool budget further so idle slots drain to admit it.
+    let pending_start = scheduled_pod(
+        None,
+        "500m",
+        "4Gi",
+        Some("1"),
+        Some("250m"),
+        Some("256Mi"),
+        "Pending",
+    );
+    busy_owned.push(pending_start);
+    let with_pending: Vec<&_> = busy_owned.iter().collect();
+    let pending_budget = static_cap.min_with(available_pool_budget(
+        &nodes,
+        &with_pending,
+        &overheads,
+        78,
+        true,
+    ));
+    assert_eq!(
+        pending_budget.memory_bytes,
+        busy_budget.memory_bytes - ((4096 + 256) << 20)
+    );
+}
+
+#[test]
+fn available_pool_budget_keeps_full_pool_on_multi_node_cluster_with_free_peer_nodes() {
+    use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+
+    let with_kvm = |name: &str| {
+        let mut n = node(name, "64", "256Gi", true, false);
+        n.status
+            .as_mut()
+            .unwrap()
+            .allocatable
+            .as_mut()
+            .unwrap()
+            .insert("codewire.sh/kvm".into(), Quantity("100".into()));
+        n
+    };
+    let nodes = [with_kvm("rt-1"), with_kvm("rt-2")];
+    let overheads = ClassOverheads::new();
+    let static_cap = node_budget(&nodes, 30, true); // 76.8 GiB
+
+    // rt-1 is 90% full (230 GiB), but rt-2 is idle (217.6 GiB available under 85% cap).
+    let heavy_on_rt1 = scheduled_pod(
+        Some("rt-1"),
+        "32",
+        "230Gi",
+        Some("50"),
+        None,
+        None,
+        "Running",
+    );
+    let pods = [&heavy_on_rt1];
+    let effective = static_cap.min_with(available_pool_budget(&nodes, &pods, &overheads, 30, true));
+    assert_eq!(effective, static_cap);
+}

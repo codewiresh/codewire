@@ -78,9 +78,10 @@ use crate::sandbox::warm_pool::{
 };
 use crate::sandbox::{CRD_VERSION, EXTENSIONS_GROUP, SANDBOX_GROUP};
 pub use plan::{
-    Budget, ClassOverheads, Observed, Placement, Plan, Reservation, Write, bootstrap_writes,
-    budget_after, clamp_members, controller_capable, image_cache_warm, member_reservation,
-    node_budget, node_unfit, pod_overhead, pool_observed_by_capable_controller, quantity_millis,
+    Budget, ClassOverheads, MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL, Observed, Placement, Plan,
+    Reservation, Write, available_pool_budget, bootstrap_writes, budget_after, clamp_members,
+    controller_capable, image_cache_warm, member_reservation, node_budget, node_unfit,
+    pod_overhead, pod_reservation, pool_observed_by_capable_controller, quantity_millis,
     quantity_units, settle_budget, superseded_reservation, template_spec_current,
 };
 

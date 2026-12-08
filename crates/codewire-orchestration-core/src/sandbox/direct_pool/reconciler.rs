@@ -23,9 +23,9 @@ use super::store::{
 use super::{DIRECT_SLOT_PREFIX, generate_slot_name, render_direct_slot_objects};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools::{
-    self, Budget, DesiredPool, RenderedPools, Reservation, clamp_members, image_cache_gate,
-    member_reservation, node_budget, node_unfit, plan::MEMBER_MAX_AGE, pod_overhead,
-    runtime_classes, selector_of, settle_budget,
+    self, Budget, DesiredPool, RenderedPools, Reservation, available_pool_budget, clamp_members,
+    image_cache_gate, member_reservation, node_budget, node_unfit, plan::MEMBER_MAX_AGE,
+    pod_overhead, runtime_classes, selector_of, settle_budget,
 };
 use crate::runtime::{Isolation, Placement, PoolPass, RuntimeDriver, RuntimeFacts, WantedPools};
 use crate::sandbox::template::{RUNTIME_CLASS_STANDARD, RUNTIME_PROFILE_STANDARD, TemplateOpts};
@@ -105,8 +105,34 @@ pub async fn reconcile_once(
         draining: wanted.draining,
     };
 
+    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
+    let label_selector = ListParams::default().labels(DIRECT_WARM_POOL_LABEL);
+
+    let (slots, all_pods_list, live_pvcs_list) = tokio::try_join!(
+        list_reconciler_slots(pool, namespace),
+        async {
+            pods_api
+                .list(&ListParams::default())
+                .await
+                .map_err(anyhow::Error::from)
+        },
+        async {
+            pvcs_api
+                .list(&label_selector)
+                .await
+                .map_err(anyhow::Error::from)
+        },
+    )?;
+
+    let non_pool_pods: Vec<&Pod> = all_pods_list
+        .items
+        .iter()
+        .filter(|p| is_non_pool_occupancy_pod(p))
+        .collect();
+
     let (nodes, allowed_targets) =
-        compute_targets(client, &rendered, &rendered_pools, state).await?;
+        compute_targets(client, &rendered, &rendered_pools, &non_pool_pods, state).await?;
     let cache_warm = if wanted.draining || rendered.is_empty() {
         false
     } else {
@@ -120,29 +146,15 @@ pub async fn reconcile_once(
         true
     };
 
-    let pods_api: Api<Pod> = Api::namespaced(client.clone(), namespace);
-    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), namespace);
-    let label_selector = ListParams::default().labels(DIRECT_WARM_POOL_LABEL);
-
-    let (slots, live_pods_list, live_pvcs_list) = tokio::try_join!(
-        list_reconciler_slots(pool, namespace),
-        async {
-            pods_api
-                .list(&label_selector)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-        async {
-            pvcs_api
-                .list(&label_selector)
-                .await
-                .map_err(anyhow::Error::from)
-        },
-    )?;
-
-    let live_pods: BTreeMap<String, Pod> = live_pods_list
+    let live_pods: BTreeMap<String, Pod> = all_pods_list
         .items
         .into_iter()
+        .filter(|p| {
+            p.metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(DIRECT_WARM_POOL_LABEL))
+        })
         .filter_map(|p| Some((p.metadata.name.clone()?, p)))
         .collect();
     let live_pvcs: BTreeMap<String, PersistentVolumeClaim> = live_pvcs_list
@@ -377,10 +389,28 @@ fn render_wanted_pools(
     Ok(out)
 }
 
+/// Whether `pod` in the sandbox namespace is an active non-pool workload
+/// (cold workspace Pod, legacy adopted Pod, or leased direct warm-pool Pod
+/// carrying `LABEL_ENV_ID`) that occupies runtime node capacity alongside
+/// unclaimed direct warm-pool slots.
+fn is_non_pool_occupancy_pod(pod: &Pod) -> bool {
+    if matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    ) {
+        return false;
+    }
+    let labels = pod.metadata.labels.as_ref();
+    let is_direct_pool = labels.is_some_and(|l| l.contains_key(DIRECT_WARM_POOL_LABEL));
+    let is_leased_to_env = labels.is_some_and(|l| l.contains_key(LABEL_ENV_ID));
+    !is_direct_pool || is_leased_to_env
+}
+
 async fn compute_targets(
     client: &kube::Client,
     rendered: &[RenderedDirectPool],
     rendered_pools: &RenderedPools,
+    non_pool_pods: &[&Pod],
     state: &mut DirectPoolReconcilerState,
 ) -> anyhow::Result<(BTreeMap<String, Node>, Vec<i32>)> {
     if rendered.is_empty() || rendered_pools.draining {
@@ -413,12 +443,20 @@ async fn compute_targets(
         .iter()
         .flatten()
         .any(|reservation| reservation.kvm_devices > 0);
-    let (budget, lower) = settle_budget(
+    let (settled_budget, lower) = settle_budget(
         state.budget,
         node_budget(&nodes_list, rendered_pools.max_node_percent, kvm),
     );
-    state.budget = Some((budget, lower));
-    let allowed = clamp_members(&rendered_pools.pools, &reservations, budget);
+    state.budget = Some((settled_budget, lower));
+    let headroom_budget = available_pool_budget(
+        &nodes_list,
+        non_pool_pods,
+        &overheads,
+        rendered_pools.max_node_percent,
+        kvm,
+    );
+    let effective_budget = settled_budget.min_with(headroom_budget);
+    let allowed = clamp_members(&rendered_pools.pools, &reservations, effective_budget);
     for (pool_def, &target) in rendered.iter().zip(&allowed) {
         let key = (pool_def.shape.clone(), pool_def.profile.clone());
         let configured = pool_def.desired.configured.members;
@@ -932,5 +970,51 @@ mod tests {
         assert_eq!(refill_create_budget(10), 6);
         assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING), 0);
         assert_eq!(refill_create_budget(MAX_CONCURRENT_WARMING + 9), 0);
+    }
+
+    #[test]
+    fn non_pool_occupancy_pod_classifies_active_workloads_and_excludes_unclaimed_slots() {
+        use k8s_openapi::api::core::v1::PodStatus;
+
+        let make_pod = |labels: &[(&str, &str)], phase: Option<&str>| Pod {
+            metadata: ObjectMeta {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                ),
+                ..ObjectMeta::default()
+            },
+            status: phase.map(|p| PodStatus {
+                phase: Some(p.to_owned()),
+                ..PodStatus::default()
+            }),
+            ..Pod::default()
+        };
+
+        // Unclaimed direct warm-pool Pod: excluded from non-pool occupancy.
+        let unclaimed = make_pod(&[(DIRECT_WARM_POOL_LABEL, "cw-pool-test")], Some("Running"));
+        assert!(!is_non_pool_occupancy_pod(&unclaimed));
+
+        // Leased direct warm-pool Pod (carries environment-id): counted as active workload.
+        let leased = make_pod(
+            &[
+                (DIRECT_WARM_POOL_LABEL, "cw-pool-test"),
+                (LABEL_ENV_ID, "env-123"),
+            ],
+            Some("Running"),
+        );
+        assert!(is_non_pool_occupancy_pod(&leased));
+
+        // Cold workspace Pod (no direct warm-pool label): counted even while Pending.
+        let cold_pending = make_pod(&[(LABEL_ENV_ID, "env-456")], Some("Pending"));
+        assert!(is_non_pool_occupancy_pod(&cold_pending));
+
+        // Terminal Pods never hold node resources.
+        let succeeded = make_pod(&[(LABEL_ENV_ID, "env-789")], Some("Succeeded"));
+        let failed = make_pod(&[(LABEL_ENV_ID, "env-999")], Some("Failed"));
+        assert!(!is_non_pool_occupancy_pod(&succeeded));
+        assert!(!is_non_pool_occupancy_pod(&failed));
     }
 }

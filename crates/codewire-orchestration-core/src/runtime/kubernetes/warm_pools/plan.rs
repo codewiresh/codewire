@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Node, Taint, Toleration};
+use k8s_openapi::api::core::v1::{Container, Node, Pod, Taint, Toleration};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::DynamicObject;
 use serde_json::Value;
@@ -49,6 +49,14 @@ pub struct Reservation {
     pub kvm_devices: i128,
 }
 
+/// Maximum share of each runtime node's allocatable resources that
+/// `(non-pool Pods + warm-pool Pods)` may occupy together before the warm pool
+/// shrinks to keep headroom free for cold creates, stop/start restarts, and
+/// cluster DaemonSets. When `max_node_percent <= 85`, at least 15% of each
+/// runtime node stays free; when an operator explicitly sets
+/// `max_node_percent > 85`, the ceiling rises to `max_node_percent`.
+pub const MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL: u8 = 85;
+
 /// What all pools together may reserve. `kvm_devices` bounds only members
 /// that take a device.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +64,17 @@ pub struct Budget {
     pub cpu_millis: i128,
     pub memory_bytes: i128,
     pub kvm_devices: i128,
+}
+
+impl Budget {
+    /// Component-wise minimum of two budgets.
+    pub fn min_with(self, other: Self) -> Self {
+        Self {
+            cpu_millis: self.cpu_millis.min(other.cpu_millis),
+            memory_bytes: self.memory_bytes.min(other.memory_bytes),
+            kvm_devices: self.kvm_devices.min(other.kvm_devices),
+        }
+    }
 }
 
 /// A quantity in thousandths of its unit (CPU millicores), rounded up.
@@ -160,6 +179,101 @@ pub fn member_reservation(
             + overhead_memory,
         kvm_devices: running.kvm_devices,
     })
+}
+
+fn container_spec_requests(container: &Container) -> Reservation {
+    let resources = container.resources.as_ref();
+    let requests = resources.and_then(|r| r.requests.as_ref());
+    let limits = resources.and_then(|r| r.limits.as_ref());
+    let cpu_millis = requests
+        .and_then(|r| r.get("cpu"))
+        .and_then(|q| quantity_millis(&q.0))
+        .unwrap_or(0);
+    let memory_bytes = requests
+        .and_then(|r| r.get("memory"))
+        .and_then(|q| quantity_units(&q.0))
+        .unwrap_or(0);
+    let kvm_devices = requests
+        .and_then(|r| r.get(KVM_DEVICE_RESOURCE))
+        .or_else(|| limits.and_then(|l| l.get(KVM_DEVICE_RESOURCE)))
+        .and_then(|q| quantity_units(&q.0))
+        .unwrap_or(0);
+    Reservation {
+        cpu_millis,
+        memory_bytes,
+        kvm_devices,
+    }
+}
+
+/// Effective scheduler reservation of a live Kubernetes `Pod` (containers,
+/// restartable sidecars, init-container peak, `/dev/kvm`, and Pod overhead).
+/// Terminal Pods (`Succeeded` / `Failed`) reserve nothing.
+pub fn pod_reservation(pod: &Pod, overheads: &ClassOverheads) -> Reservation {
+    if matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    ) {
+        return Reservation::default();
+    }
+    let Some(spec) = pod.spec.as_ref() else {
+        return Reservation::default();
+    };
+    let mut running = Reservation::default();
+    for container in &spec.containers {
+        let req = container_spec_requests(container);
+        running.cpu_millis += req.cpu_millis;
+        running.memory_bytes += req.memory_bytes;
+        running.kvm_devices += req.kvm_devices;
+    }
+    let mut sidecars = Reservation::default();
+    let mut init_peak = Reservation::default();
+    for container in spec.init_containers.as_deref().unwrap_or_default() {
+        let req = container_spec_requests(container);
+        if container.restart_policy.as_deref() == Some("Always") {
+            sidecars.cpu_millis += req.cpu_millis;
+            sidecars.memory_bytes += req.memory_bytes;
+        } else {
+            init_peak.cpu_millis = init_peak
+                .cpu_millis
+                .max(req.cpu_millis + sidecars.cpu_millis);
+            init_peak.memory_bytes = init_peak
+                .memory_bytes
+                .max(req.memory_bytes + sidecars.memory_bytes);
+        }
+    }
+    let (overhead_cpu, overhead_memory) = match spec.overhead.as_ref().filter(|ov| !ov.is_empty()) {
+        Some(ov) => (
+            ov.get("cpu")
+                .and_then(|q| quantity_millis(&q.0))
+                .unwrap_or(0),
+            ov.get("memory")
+                .and_then(|q| quantity_units(&q.0))
+                .unwrap_or(0),
+        ),
+        None => match spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .and_then(|name| overheads.get(name))
+        {
+            Some(ov) => (
+                ov.get("cpu")
+                    .and_then(|value| quantity_millis(value))
+                    .unwrap_or(0),
+                ov.get("memory")
+                    .and_then(|value| quantity_units(value))
+                    .unwrap_or(0),
+            ),
+            None => (0, 0),
+        },
+    };
+    Reservation {
+        cpu_millis: (running.cpu_millis + sidecars.cpu_millis).max(init_peak.cpu_millis)
+            + overhead_cpu,
+        memory_bytes: (running.memory_bytes + sidecars.memory_bytes).max(init_peak.memory_bytes)
+            + overhead_memory,
+        kvm_devices: running.kvm_devices,
+    }
 }
 
 /// Whether a node can take a new member: Ready and not cordoned.
@@ -360,6 +474,105 @@ pub fn node_budget(runtime_nodes: &[Node], max_node_percent: u8, kvm: bool) -> B
         cpu_millis: cpu * percent / 100,
         memory_bytes: memory * percent / 100,
         kvm_devices: if kvm { devices * percent / 100 } else { 0 },
+    }
+}
+
+/// Live headroom budget left for unclaimed warm-pool Pods across schedulable
+/// runtime nodes after accounting for active non-pool Pods (leased warm slots,
+/// cold workspace Pods, and any Pending workspace Pods waiting to schedule).
+///
+/// Each eligible runtime node contributes up to
+/// `allocatable * max(max_node_percent, MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL)%`
+/// minus the non-pool Pods already scheduled on it, so idle warm-pool Pods
+/// automatically shrink instead of crowding out cold creates or stop/start
+/// cycles on busy nodes. Unscheduled (Pending) non-pool Pods are subtracted
+/// from the aggregate headroom so excess warm slots drain immediately.
+pub fn available_pool_budget(
+    runtime_nodes: &[Node],
+    non_pool_pods: &[&Pod],
+    overheads: &ClassOverheads,
+    max_node_percent: u8,
+    kvm: bool,
+) -> Budget {
+    let mut occupied_by_node: BTreeMap<&str, Reservation> = BTreeMap::new();
+    let mut pending = Reservation::default();
+    for pod in non_pool_pods {
+        let res = pod_reservation(pod, overheads);
+        if res == Reservation::default() {
+            continue;
+        }
+        match pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.as_deref())
+            .filter(|name| !name.is_empty())
+        {
+            Some(node_name) => {
+                let entry = occupied_by_node.entry(node_name).or_default();
+                entry.cpu_millis += res.cpu_millis;
+                entry.memory_bytes += res.memory_bytes;
+                entry.kvm_devices += res.kvm_devices;
+            }
+            None => {
+                pending.cpu_millis += res.cpu_millis;
+                pending.memory_bytes += res.memory_bytes;
+                pending.kvm_devices += res.kvm_devices;
+            }
+        }
+    }
+
+    let total_cap_percent = i128::from(max_node_percent.max(MAX_TOTAL_NODE_PERCENT_WITH_WARM_POOL));
+    let mut cluster_avail = Budget::default();
+    let mut eligible_nodes = 0usize;
+    for node in runtime_nodes.iter().filter(|node| node_schedulable(node)) {
+        let allocatable = node
+            .status
+            .as_ref()
+            .and_then(|status| status.allocatable.as_ref());
+        let read = |name: &str, parse: fn(&str) -> Option<i128>| {
+            allocatable
+                .and_then(|allocatable| allocatable.get(name))
+                .and_then(|quantity| parse(&quantity.0))
+        };
+        let devices = read(KVM_DEVICE_RESOURCE, quantity_units).unwrap_or(0);
+        if kvm && devices <= 0 {
+            continue;
+        }
+        let (Some(cpu), Some(memory)) =
+            (read("cpu", quantity_millis), read("memory", quantity_units))
+        else {
+            return Budget::default();
+        };
+        eligible_nodes += 1;
+        let occupied = node
+            .metadata
+            .name
+            .as_deref()
+            .and_then(|name| occupied_by_node.get(name))
+            .copied()
+            .unwrap_or_default();
+        let cap_cpu = cpu * total_cap_percent / 100;
+        let cap_mem = memory * total_cap_percent / 100;
+        let cap_kvm = if kvm {
+            devices * total_cap_percent / 100
+        } else {
+            0
+        };
+        cluster_avail.cpu_millis += (cap_cpu - occupied.cpu_millis).max(0);
+        cluster_avail.memory_bytes += (cap_mem - occupied.memory_bytes).max(0);
+        cluster_avail.kvm_devices += (cap_kvm - occupied.kvm_devices).max(0);
+    }
+    if eligible_nodes == 0 {
+        return Budget::default();
+    }
+    Budget {
+        cpu_millis: (cluster_avail.cpu_millis - pending.cpu_millis).max(0),
+        memory_bytes: (cluster_avail.memory_bytes - pending.memory_bytes).max(0),
+        kvm_devices: if kvm {
+            (cluster_avail.kvm_devices - pending.kvm_devices).max(0)
+        } else {
+            0
+        },
     }
 }
 
