@@ -12,7 +12,7 @@ yet; its owner adds it. The format is in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-12-07.
+Updated 2026-12-08.
 
 | ID | Owner | Dev | Production |
 | --- | --- | --- | --- |
@@ -34,7 +34,7 @@ Updated 2026-12-07.
 | `sandbox-list-ttl-and-last-event` | cw-web | not yet observed | not yet observed |
 | `sandbox-row-menu` | cw-web | partly observed 2026-11-24 (open, held, dialog items and Escape at 1440, on every delivery) | not yet observed |
 | `sandbox-setup-retry` | cw-hosted-runtime | observed 2026-11-23 (the dashboard on every delivery; the CLI on 2026-11-21, all but the 2-minute note) | not yet observed |
-| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (#5997, #7275, Dev source `51eab92721`): direct warm-pool (`cw-dpool-*`) Pod delete (`runtime_replaced`), >60 s container crash auto-recovery (`pod_failed`), <60 s early crash + manual `cw start` (`pod_failed`), planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery (`sandbox_restart_notices` + `codewire-idp`); `node_lost`, `configuration_changed`, inbox rendering, and R15/R16/R7–R9 not yet walked | not yet observed |
+| `sandbox-unplanned-restart` | cw-hosted-runtime | partly observed 2026-12-07 (`51eab92721`) and 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #5997, #7275): R1 Pod delete (`runtime_replaced`), R2 >60 s crash auto-recovery & <60 s early crash + manual `cw start` (`pod_failed`), R15 Pod replacement with open dashboard terminal (`runtime_replaced` + `sandbox_restart_notices`), R16 workload readiness failure (`ContainersNotReady` replacement recovers without recording restart cause, confirming #6104/#5384), R7/R8 no-restart continuity across sweeps & `promote-dev` rollout, planned `cw stop`+`start` clearing, `cw ls`/`info`/JSON, TypeScript & Python SDK fields, and single + 10-min batched owner email delivery; `node_lost` (#6104), `configuration_changed`, R9 GitHub disconnect (#6093), and inbox rendering not yet walked | not yet observed |
 | `sandbox-attach-repaint` | cw-direct-udp | partly observed 2026-11-18 (#5120) | not yet observed |
 | `sandbox-cp-upload` | cw-workspace-mount | observed 2026-11-14 (#4460) | not yet observed |
 | `sandbox-cp-resume` | cw-workspace-mount | observed 2026-11-13 (#4373) | not yet observed; v0.4.17 lacks it |
@@ -1386,6 +1386,62 @@ never saw (#5950). Builds on #3772's restart notice
   - A deleted Pod stands in for a node drain on Dev; a lost node is walked on
     Kind or in a planned drill, never by taking a Production node away.
 - **Observed:**
+  - Dev, 2026-12-08, remaining forceable checklist items (`#5997`, R15, R16,
+    R7/R8): Dev ran source `c45393c1f16ffec6d80817328bf6bf2cb2558620`
+    (`dashboard` `sha256:d45bcf79fccd`, `services` `sha256:de24f52a8315`) then
+    rolled to `77066b9dfb52494c6f1ae314360d70f0b1e6f988` (`codewire/deploy`
+    `f3c4dc80d9`, `dashboard` `sha256:6aefd4a9f604`, `services`
+    `sha256:a017054e851e`); `cw v0.4.51` and headless Chromium (`1440×900`)
+    under dedicated synthetic scratch accounts (all scratch Sandboxes,
+    organizations, and accounts removed cleanly afterwards):
+    - **R15 (Pod replacement with an open dashboard terminal):** created
+      `w5997-r15-1208b` (`0c22a7a0-db26-4672-9559-401401334749`,
+      `cw-dpool-2000m-8192mi-120gi-222fa684-da5eb4c7`, initial `podUid`
+      `a71a66b7-ccf3-415b-97f8-3373a694ac98`), opened the dashboard terminal to
+      `Connected`, wrote `/workspace/r15-persist.txt` (`R15_PERSIST`), and
+      verified `0` active `environment_runtime_dispatch` rows in
+      `organization_mutation_leases` while the interactive terminal was open.
+      Deleted the Pod at `11:00:34.484Z`: the terminal WebSocket closed at
+      `11:00:36.023Z`, the terminal banner transitioned `Connected` →
+      `"This Sandbox is starting. Terminals open when it is ready."` →
+      `"Disconnected. Reconnect to resume this terminal."`, and within 15 s
+      (`11:00:50Z`) orchestration replaced the Pod (`podUid`
+      `c637a409-a53e-4482-9cf4-2173030c4b61`), recovered `state=running` with
+      `/workspace/r15-persist.txt` intact (`R15_PERSIST`), recorded
+      `"restarted_at": "2026-12-08T11:00:50Z"` and
+      `"restart_cause": "runtime_replaced"` (displayed in `cw info` and
+      `cw ls`), and enqueued `sandbox_restart_notices` row
+      `cfc7c6b5-502e-4f28-b906-21b08aa5b8eb` (`runtime_replaced`).
+    - **R16 (workload readiness failure, `#5384` / `#6104`):** created
+      `w5997-r16-1208c` (`01e179a7-cbd0-411a-9f37-7e87c30f4b11`,
+      `cw-dpool-2000m-8192mi-120gi-222fa684-a8f95da0`, initial `podUid`
+      `4f3018bd-04f9-4a53-a8f8-7d241312820a`), wrote `/workspace/r16-persist.txt`
+      (`R16_PERSIST_1208C`), waited past 60 s uptime, and forced the workspace
+      `readinessProbe` (`test -f /codewire/run/daemon/ready`) to fail at
+      `11:16:24Z` (`phase=Running`, `ready=False`, `reason=ContainersNotReady`).
+      `sandbox-liveness` triggered `EnvironmentReconcileActivity` within 7 s;
+      after the 60 s direct warm-Pod unready timeout (`ErrorReason: environment
+      runtime reconciliation failed: direct warm-Pod runtime recovery timed
+      out`), orchestration replaced the Pod (`podUid`
+      `de4e1b54-c3ff-47ed-85aa-72420ecb44af`), which recovered to
+      `state=running`, `ready=True` with `/workspace/r16-persist.txt` intact
+      (`R16_PERSIST_1208C`), while leaving `restarted_at = null`,
+      `restart_cause = null`, and `0` rows in `sandbox_restart_notices` —
+      confirming the live `#6104`/`#5384` gap where readiness-timeout
+      replacements do not yet record a restart cause or notify owners.
+    - **R7/R8 (no-restart continuity verification, `#6092`, `#6103`):**
+      verified zero unplanned restarts (`podUid` unchanged,
+      `environment_operation_generation = 1`, `restarted_at = null`,
+      `restart_cause = null`, `0` `sandbox_restart_notices`, continuous
+      detached session ticks) on scratch Sandboxes (`w5997-r78-1208b`,
+      `w5997-r7-1208c` — 59 uninterrupted ticks) AND on `w6145-stream-1208a`
+      (`661855bd-228a-4c08-9f76-a1a8ee3fc5d2`), which kept the exact same
+      `podUid` (`0901af53-7337-49f7-9643-f30c48735c83`) and
+      `environment_operation_generation = 1` across `promote-dev` `#102653`
+      rolling `codewire-orchestration` from `c45393c1f1` to `77066b9dfb`.
+    - **Not yet observed:** `node_lost` (`#6104`), `configuration_changed`, R9
+      (disconnecting creator's GitHub connection, `#6093`), and inbox rendering
+      of delivered restart emails; Production not yet observed.
   - Dev, 2026-12-07, partly observed (`#7275`, `#5997`): Dev ran exact source
     `51eab92721e87349c5209d530c64fb829729cc5c` (carrying `#7280` `10e6795478`,
     deployed by `codewire/deploy` `4dabb4fc`, services digest

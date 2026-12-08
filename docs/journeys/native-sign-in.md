@@ -9,11 +9,11 @@ lifetimes". This journey was written before the code. The format is in
 
 ## Where it stands
 
-Updated 2026-12-07.
+Updated 2026-12-08.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `native-lifetime` | observed (2026-12-07, Dev source `d1d96d1a6a`, `promote-dev` #100888, `cw v0.4.51`; also 2026-12-02 on `a7542654ae`) | not yet observed (pre-#6238 tokens aging out under Option A; read-only DB check not yet run) |
+| `native-lifetime` | observed (2026-12-07, Dev source `d1d96d1a6a`, `promote-dev` #100888, `cw v0.4.51`; also 2026-12-02 on `a7542654ae`) | observed step 2 read-only DB check (2026-12-08, `v0.4.64`, source `1326e22775`: `codewire-cli`, `codewire-desktop`, `codewire-ios` all `01:00:00` access / `2160:00:00` refresh / `01:00:00` ID; pre-#6238 tokens aging out under Option A) |
 | `native-refresh-ahead` | observed (2026-12-07, Dev source `d1d96d1a6a`, `promote-dev` #100888, `cw v0.4.51`) | observed (2026-12-06–2026-12-07, `v0.4.59`, #4786: first real `codewire_idp_refresh_grants_total{client="codewire-cli", outcome="rotated"} = 1`, `0` `replayed`, `0` `revoked`, alerts inactive/ok) |
 | `native-refresh-on-401` | observed (2026-12-07, Dev source `d1d96d1a6a`, `promote-dev` #100888, `cw v0.4.51`) | Dev only: it revokes tokens |
 | `native-stream-past-expiry` | partly observed (2026-12-07, Dev source `d1d96d1a6a`, `promote-dev` #100888, `cw v0.4.51`: live `cw logs <sandbox> --session <session> --follow` with expiry moved `+11m` and `0` refreshes; 60-minute real-time wait past server-side expiry not yet observed) | not yet observed |
@@ -58,8 +58,14 @@ pipe it straight into the next command.
     for `codewire-cli`, `codewire-desktop`, and `codewire-ios` (earlier Dev
     walk on `a7542654ae`, 2026-12-02, recorded on #6145; pre-release token
     carryover verified via Option A rollout on Production).
-  - Production: not yet observed (read-only DB check not yet run; desktop and
-    iOS sign-in lifetimes on Production not yet observed).
+  - Production, 2026-12-08 (`v0.4.64`, `codewire/deploy` `d362f599`, exact
+    source `1326e227755906d4d05b916fb19a7e6d65aadd70`, `codewire-idp`
+    `sha256:beb8002d4217`): read-only `BEGIN TRANSACTION READ ONLY` query on
+    Production Postgres `oidc_clients` confirmed all three native clients
+    registered with `01:00:00` access-token lifetime, `2160:00:00` (90-day)
+    refresh-token lifetime, and `01:00:00` ID-token lifetime (`codewire-cli`,
+    `codewire-desktop`, `codewire-ios`). Live desktop and iOS sign-in walks on
+    Production still require owner devices.
 
 ## `native-refresh-ahead`: `cw` refreshes in the last 10 minutes
 

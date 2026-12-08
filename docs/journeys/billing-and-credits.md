@@ -9,7 +9,7 @@ same steps on Production. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-07. Production does not enforce credit yet: it starts with
+Updated 2026-12-08. Production does not enforce credit yet: it starts with
 the first Production release after codewire/deploy#245.
 
 - **Dashboard Billing layout (#6350):** observed on Dev, 2026-12-06, Dev
@@ -28,9 +28,15 @@ the first Production release after codewire/deploy#245.
   pre-existing `#6659` regression on active-plan organizations (`cw-stat-grid`
   inside `cw-plan-card` missing `cw-stat-grid--plain`, drawing 3 boxed stat
   cards): fixed in `organization-billing-stack.html` and verified in
-  `organization-billing.html` design-fixture tests at 1440 and 390 px; live
-  Dev observation on an active-plan organization not yet observed after
-  delivery.
+  `organization-billing.html` design-fixture tests at 1440 and 390 px, and
+  **observed live on Dev on 2026-12-08** (`c45393c1f1`, dashboard
+  `sha256:d45bcf79fccd`, active-plan Pro organization `cw-bp-pro-1208b`,
+  headless Chromium at `1440×900` and `390×844`): `.cw-plan-card` rendered
+  `dl.cw-stat-grid.cw-stat-grid--plain` with all 3 `.cw-stat` cells boxless
+  (`background: rgba(0, 0, 0, 0)`, `border: 0px`, `border-radius: 0px`),
+  `Pro Plan` + `Active` badge on the same line as **Switch plan** and **Manage
+  in Stripe ↗** at desktop, `0` `.cw-card` boxes, `0` horizontal overflow
+  (`1440/1440` and `390/390`), and `0` console/API/CSP errors.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -45,11 +51,11 @@ the first Production release after codewire/deploy#245.
 | `billing-admin-prices` | observed 2026-12-07 at `ea9855ea7d` (#5782) | not yet observed |
 | `billing-operator-notice` | not yet observed (#5358) | not yet observed |
 | `billing-notice` | sent once observed 2026-11-13 (#4087); failure backoff not observed | not yet observed |
-| `billing-stripe-delivery` | observed 2026-10-24 (#3263) | endpoint created 2026-10-24; delivery not yet observed |
-| `billing-plan-subscribe` | not yet observed (#6659) | not yet observed |
-| `billing-plan-allowance-draw` | not yet observed (#6659) | not yet observed |
-| `billing-plan-switch-and-cancel` | not yet observed (#6659) | not yet observed |
-| `billing-plan-quotas` | not yet observed (#6659) | not yet observed |
+| `billing-stripe-delivery` | observed 2026-10-24 (#3263) and 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659: `codewire_billing_stripe_webhook_endpoint_healthy=1` + live `customer.subscription.{created,updated,deleted}` deliveries) | endpoint created 2026-10-24 (`codewire_billing_stripe_webhook_endpoint_healthy=1` observed 2026-12-08); live delivery not yet observed |
+| `billing-plan-subscribe` | observed 2026-12-08 (`c45393c1f1`/`77066b9dfb`, #6659, #6350) | not yet observed |
+| `billing-plan-allowance-draw` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
+| `billing-plan-switch-and-cancel` | observed 2026-12-08 (`77066b9dfb`, #6659; `past_due` failed renewal not induced live) | not yet observed |
+| `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
 
 ## Before the walk
@@ -577,7 +583,44 @@ Issue: #6659. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
   (`$100` or `$250`). The Billing page top card shows the plan name and
   `Active` badge on the same line as **Switch plan** and **Manage in Stripe**.
 - **Gotchas:** local VMs (`cw create --local`) never require a plan.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1` / `77066b9dfb`, dashboard `sha256:d45bcf79fccd`
+    / `sha256:6aefd4a9f604`, services `sha256:de24f52a8315` /
+    `sha256:a017054e851e`, `cw v0.4.51`, headless Chromium `1440×900` &
+    `390×844`, Stripe test card `4242 4242 4242 4242`, synthetic scratch
+    organizations removed cleanly via `cw org delete` afterwards):
+    - Stripe webhook coverage confirmed read-only on Dev (and Production)
+      Prometheus: `codewire_billing_stripe_webhook_endpoint_healthy = 1` on
+      both billing replicas (confirming all 8 `HANDLED_EVENT_TYPES`, including
+      `customer.subscription.{created,updated,deleted}`), with live Dev
+      deliveries recorded in `stripe_webhook_events` (`checkout.session.completed`
+      ×3, `customer.subscription.created` ×4, `customer.subscription.updated`
+      ×3, `customer.subscription.deleted` ×3, `invoice.{created,finalized,paid}`
+      ×7–8).
+    - **Cancel Checkout:** clicking **Choose Pro** on `cw-bp-pro-1208b`
+      redirected to `checkout.stripe.com`; cancelling returned to
+      `/cw-bp-pro-1208b/onboarding/plan?canceled=1` with `billing_plan=none`,
+      `billing_status=none`.
+    - **Pro via Stripe Hosted Checkout:** completing test Checkout activated
+      `billing_plan=pro`, `billing_status=active`, subscription
+      `sub_1UkMIeIezUhNxMWstRbLJmSM`, renewal `2027-01-08T11:11:10Z`, and
+      `$100` monthly allowance (`100,000,000,000` nano-USD). On
+      `/cw-bp-pro-1208b/billing/`, `.cw-plan-card` showed `Pro Plan` +
+      `Active` on the same line as **Switch plan** and **Manage in Stripe ↗**,
+      and satisfied `#6350` boxless layout (`cw-stat-grid--plain`, 0 `.cw-card`
+      boxes, 0 overflow, 0 errors at `1440×900` and `390×844`).
+    - **Max via Stripe Hosted Checkout:** completing test Checkout auto-created
+      and cached Max's Stripe test price (`price_1UkMK4IezUhNxMWsMuFGRbF6`),
+      activated `billing_plan=max`, `billing_status=active`, subscription
+      `sub_1UkMKBIezUhNxMWsN7hBVOnN`, renewal `2027-01-08T11:12:45Z`, and
+      `$250` monthly allowance (`250,000,000,000` nano-USD).
+    - **Pay as you go via in-page card modal:** saving Visa 4242 in
+      `#payg-card-dialog` on `cw-bp-payg2-1208b` activated `billing_plan=payg`,
+      `billing_status=active`, `has_payment_method=true`, with the initial
+      `$20` top-up (`20,000,000,000` nano-USD).
+    - **`unlimited` bypass:** visiting `/cw-bp-unlim-1208b/onboarding/plan`
+      redirected immediately to `/cw-bp-unlim-1208b/`.
+  - Production: not yet observed.
 
 ## 14. `billing-plan-allowance-draw`: monthly allowance draws before prepaid credit
 
@@ -603,7 +646,34 @@ Issue: #6659.
   low/out-of-credit notices.
 - **Gotchas:** `invoice.paid` idempotency keys ensure a redelivered Stripe
   webhook never grants a second monthly allowance.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`77066b9dfb`, `codewire/deploy` `f3c4dc80d9`, services
+    `sha256:a017054e851e`, `cw v0.4.51`, synthetic scratch Pro organization
+    `cw-bp-pro-1208b`, deleted cleanly afterwards):
+    - Granted `$5.00` (`5,000,000,000` nano-USD) prepaid credit via temporary
+      synthetic Dev-only admin (`/admin/organizations/{id}/`, ledger-backed),
+      leaving `granted_nano_usd=100,000,000,000`, `drawn_nano_usd=0`, prepaid
+      `balance_nano_eur=5,000,000,000`.
+    - Started scratch cloud Sandbox `w6659-draw2` (`1 vCPU / 1 GiB / 20 GiB`);
+      after one 60 s metering tick, `billing_plan_allowances.drawn_nano_usd`
+      rose to `912,277` while prepaid credit remained untouched at
+      `5,000,000,000`.
+    - Advanced `drawn_nano_usd` on the scratch Pro organization to leave
+      `$0.001` (`1,000,000` nano-USD) remaining; on the next 60 s metering
+      tick, `billing_plan_allowances.drawn_nano_usd` hit exact
+      `100,000,000,000` (`$0` remaining) and spilled the exact remainder
+      (`133,540` nano-USD) into `billing_credit_balances` (`4,999,866,460`,
+      `1` negative `billing_credit_ledger` debit row).
+    - `cw cost` reported both monthly allowance and prepaid balance cleanly:
+      `Plan: Max — Monthly allowance: $250.00 remaining of $250.00 / Balance
+      $0.00` on `cw-bp-max-1208b`, and `Plan: Pro — Monthly allowance: $0.00
+      remaining of $100.00 / Balance $4.999866 / This month $0.000133` on
+      `cw-bp-pro-1208b`.
+    - Waiting/pending-plan zero-top-up invariant (`#6983`) confirmed during
+      `onboarding-plan` and `onboarding-waiting-and-activation` (`0`
+      `billing_top_ups` rows, `credit_exhausted_at = NULL`). Renewal rollover
+      reset not waited a full month live on Dev (covered by billing tests).
+  - Production: not yet observed.
 
 ## 15. `billing-plan-switch-and-cancel`: switch plans or cancel
 
@@ -623,7 +693,40 @@ Issue: #6659.
   period end, and `cancel_at_period_end` state accurately.
 - **Gotchas:** organization deletion cancels all non-terminal Stripe
   subscriptions before removing the organization.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`77066b9dfb`, `codewire/deploy` `f3c4dc80d9`, dashboard
+    `sha256:6aefd4a9f604`, services `sha256:a017054e851e`, Stripe test mode on
+    synthetic scratch organization `cw-bp-payg2-1208b`, deleted cleanly via
+    `cw org delete` afterwards):
+    - **PAYG → Pro:** **Switch plan** → **Choose Pro** redirected through
+      Stripe Hosted Checkout (`?message=plan-switched`), creating subscription
+      `sub_1UkMW9IezUhNxMWscWl6bGOE`, activating `billing_plan=pro`, and
+      granting `$100` (`100,000,000,000` nano-USD) monthly allowance.
+    - **Pro → Max:** **Switch plan** → **Choose Max** upgraded in-place via
+      Stripe (`?message=plan-switched`), immediately updating `billing_plan=max`
+      and bumping the monthly allowance to `$250` (`250,000,000,000` nano-USD);
+      Billing UI displayed `Max Plan · Active · $100 / month · Renews Jan 8,
+      2027 on Visa •••• 4242 · Unlimited concurrent sandboxes (16 vCPU / 32 GB
+      max)`.
+    - **Max → Pro:** **Switch plan** → **Choose Pro** (`?message=plan-switched`)
+      switched `org_subscriptions` and `organizations.billing_plan` to `pro`
+      (note: applied immediately in `org_subscriptions` while keeping the
+      current cycle's `$250` granted allowance rather than deferring the plan
+      key until period end).
+    - **Cancel at period end:** **Switch plan** → **Choose PAYG**
+      (`?message=plan-cancel-scheduled`) set `cancel_at_period_end = true`
+      while keeping `billing_plan=pro`, `billing_status=active` through
+      `2027-01-08T11:25:07Z`; Billing UI displayed `Pro Plan · Cancels at
+      period end · $40 / month · Ends Jan 8, 2027 on Visa •••• 4242`.
+    - **Manage in Stripe ↗:** invoked `CreatePortalSession` (`code=ok`, HTTP
+      `200`, trace `278541b52790bc2b628169536d9b5586`).
+    - **Organization deletion cancels Stripe subscriptions:** `cw org delete
+      --yes` on `cw-bp-pro-1208b`, `cw-bp-max-1208b`, and `cw-bp-payg2-1208b`
+      completed cleanly and cancelled all 3 Stripe test subscriptions,
+      confirmed by `3` `customer.subscription.deleted` webhook deliveries in
+      `stripe_webhook_events`.
+    - Failed renewal (`past_due` warning banner) was not induced live on Dev.
+  - Production: not yet observed.
 
 ## 16. `billing-plan-quotas`: plan concurrency, VM size and member caps
 
@@ -648,7 +751,35 @@ Issue: #6659.
 - **Gotchas:** existing running Sandboxes or members above a lower plan's cap
   after a downgrade are never forcibly deleted; only new creates/starts and
   invitations are gated.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`77066b9dfb`, `cw v0.4.51`, synthetic scratch
+    organizations deleted cleanly afterwards):
+    - **No plan (`none`):** at `$0` balance `cw create --cloud` exited `1` with
+      `"code": "credit_exhausted"` and `cw create --local` reminder; with `$5`
+      prepaid credit granted on `cw-bp-none-1208b` (`billing_plan=none`),
+      `cw create --cloud` was admitted (prepaid-credit grandfathered path;
+      `plan_required` refusal did not trigger ahead of prepaid balance).
+    - **Pay as you go (`cw-bp-payg2-1208b`):** `--cpu 12`, `--memory 24Gi`, and
+      `--disk 150` each exited `1` with *"Pay as you go allows up to 8 vCPU,
+      16 GB RAM, and 100 GB disk per sandbox; upgrade your plan on Billing for
+      larger sizes"*; inviting a 2nd member was refused; `3/3` concurrent
+      Sandboxes (`1 vCPU / 1 GiB / 20 GiB`) were admitted and the 4th exited
+      `1` with *"Pay as you go allows up to 3 concurrent sandboxes; stop one or
+      upgrade your plan on Billing"*.
+    - **Pro (`cw-bp-pro-1208b`):** `--cpu 12` and default `120 GiB` disk each
+      exited `1` with *"Pro allows up to 8 vCPU, 16 GB RAM, and 100 GB disk
+      per sandbox; upgrade your plan on Billing for larger sizes"* (live UX
+      finding: `cw create --cloud` defaults to `120 GiB` disk while PAYG/Pro
+      cap disk at `100 GiB`); `4/4` member invitations (5 total) succeeded and
+      the 6th was refused; `10/10` concurrent Sandboxes (`1 vCPU / 1 GiB /
+      20 GiB`) were admitted and the 11th exited `1` with *"Pro allows up to 10
+      concurrent sandboxes; stop one or upgrade your plan on Billing"*.
+    - **Max (`cw-bp-max-1208b`):** `--cpu 16 --memory 32Gi --disk 200` was
+      admitted (`rc=0`), and `6` additional teammates (`7` total members) were
+      admitted without error.
+    - **`unlimited` (`cw-bp-unlim-1208b`):** `--cpu 12 --disk 120` with no plan
+      was admitted (`rc=0`).
+  - Production: not yet observed.
 
 ## 17. `billing-create-rate-limits`: paid and card-on-file sandbox creation rate limits
 

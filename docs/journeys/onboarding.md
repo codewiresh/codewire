@@ -9,19 +9,19 @@ format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activation); every step is **not yet observed**.
+Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacity-gated activation, Dev source `c45393c1f1` / `77066b9dfb`, `cw v0.4.51`, headless Chromium `1440×900`, Stripe test mode).
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
-| `onboarding-welcome` | not yet observed | not yet observed | not yet observed |
-| `onboarding-workspace` | not yet observed | not yet observed | not yet observed |
-| `onboarding-plan` | not yet observed | not yet observed | not yet observed |
-| `onboarding-2fa` | not yet observed | not yet observed | not yet observed |
-| `onboarding-code` | not yet observed | not yet observed | not yet observed |
-| `onboarding-ai` | not yet observed | not yet observed | not yet observed |
-| `onboarding-cli` | not yet observed | not yet observed | not yet observed |
-| `onboarding-waiting-and-activation` | not yet observed | not yet observed | not yet observed |
-| `onboarding-resume-and-bypass` | not yet observed | not yet observed | not yet observed |
+| `onboarding-welcome` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659) | not yet observed |
+| `onboarding-workspace` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659) | not yet observed |
+| `onboarding-plan` | not yet observed | observed 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #6659, #6983) | not yet observed |
+| `onboarding-2fa` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659) | not yet observed |
+| `onboarding-code` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659; synthetic SSH + GitHub inline dialog actions; human GitHub OAuth/App install not driven) | not yet observed |
+| `onboarding-ai` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659; all 4 inline dialogs + synthetic Anthropic API key; human OAuth providers not driven) | not yet observed |
+| `onboarding-cli` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659) | not yet observed |
+| `onboarding-waiting-and-activation` | not yet observed | observed 2026-12-08 (`c45393c1f1`, #6659, #6983, #6999; open-tab SSE auto-unlock did not fire within 15 s, reload unlocked cleanly) | not yet observed |
+| `onboarding-resume-and-bypass` | not yet observed | observed 2026-12-08 (`c45393c1f1` / `77066b9dfb`, #6659; self-hosted billing-disabled mode not run on hosted Dev) | not yet observed |
 
 ## Before the walk
 
@@ -49,7 +49,21 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **Proof:** an unactivated account sees no pre-signup Request Access wall,
   signs in directly after email verification, sees `/onboarding/welcome` once,
   and an activated/invited account never sees it.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, dashboard `sha256:d45bcf79fccd`, services
+    `sha256:de24f52a8315`, headless Chromium `1440×900`, synthetic scratch
+    accounts):
+    - Unactivated account (`users.cloud_activated_at IS NULL`,
+      `success+cw-onb-a-1208d@simulator.amazonses.com`) landed on
+      `/onboarding/welcome` with heading **Welcome to Codewire**, email copy,
+      the 3-item setup overview (`1. Create your organization`, `2. Choose your
+      plan`, `3. Install the CLI`), and **Continue setup** advancing to
+      `/onboarding/workspace`.
+    - Already-activated account (`users.cloud_activated_at IS NOT NULL`,
+      `success+cw-onb-b-1208d@simulator.amazonses.com`) skipped
+      `/onboarding/welcome` completely and landed directly on
+      `/onboarding/workspace`.
+  - Production: not yet observed.
 
 ## 1. `onboarding-workspace`: name your organization
 
@@ -73,7 +87,21 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   billing is disabled).
 - **Gotchas:** no separate "Edit URL" toggle button; the slug field is editable
   inline.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, headless Chromium `1440×900`, synthetic
+    scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`):
+    - Full-screen overlay showed progress dots, bottom-left `Sign out` and
+      `Delete account`, and bottom-right
+      `Signed in as success+cw-onb-a-1208d@simulator.amazonses.com`.
+    - Typing `Acme Walk Org` auto-filled slug `acme-walk-org`; editing the URL
+      field directly to `cw-onb-a-1208d` locked it against subsequent name
+      edits.
+    - Submitting a taken slug rendered
+      `"An organization with this slug already exists"`.
+    - Submitting `cw-onb-a-1208d` created the organization with that exact
+      slug, added `Delete organization` to the bottom-left footer, and advanced
+      to `/cw-onb-a-1208d/onboarding/plan`.
+  - Production: not yet observed.
 
 ## 2. `onboarding-plan`: choose a plan to unlock Cloud
 
@@ -116,7 +144,32 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   without waiting for a webhook retry.
 - **Gotchas:** local VMs (`cw create --local`) remain unaffected regardless of
   plan state.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1` / `77066b9dfb`, headless Chromium `1440×900`,
+    Stripe test mode with test card `4242 4242 4242 4242`, synthetic scratch
+    organizations removed cleanly afterwards):
+    - Visiting `/signup?plan=pro` preserved `codewire_onboarding_plan=pro` and
+      rendered the `Selected` badge on **Pro** alongside the `Recommended`
+      badge on **Max**; all 3 plan cards stacked vertically with `tabular-nums`
+      amounts and zero horizontal overflow.
+    - **Waiting for cloud activation (`#6983`):** subtitle read *"$0 charged
+      today — your card won’t be billed until your account is activated. Local
+      VMs stay free forever."* Choosing **Pro** opened `#payg-card-dialog`
+      ("Save a card for Pro", `$0` charged today); saving Visa 4242 advanced
+      immediately to `/cw-onb-a-1208d/onboarding/2fa` with
+      `billing_plan=none`, `pending_plan=pro`, `has_payment_method=true`,
+      `credit_exhausted_at=NULL`, `0` `billing_top_ups` rows, and `0`
+      `billing_credit_ledger` rows.
+    - **Already activated:** cancelling Stripe Hosted Checkout returned to
+      `/{slug}/onboarding/plan?canceled=1` with `billing_plan=none`;
+      completing **Pro** and **Max** via Stripe Hosted Checkout and **Pay as
+      you go** via `#payg-card-dialog` each activated immediately (see
+      `billing-plan-subscribe` in [billing-and-credits.md](billing-and-credits.md));
+      **Skip for now — don’t add a card today** advanced to Step 3 without a
+      card. Stripe 3DS bank confirmation stacking order was verified in
+      Playwright fixture tests (`ssr-dashboard.onboarding.ssr.ts`), not
+      triggered live with a 3DS test card on Dev.
+  - Production: not yet observed.
 
 ## 3. `onboarding-2fa`: secure your account
 
@@ -151,7 +204,25 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   users reach 2FA at Step 3 rather than before organization creation, while
   all protected dashboard, sandbox, settings, and API routes still enforce 2FA
   server-side.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, headless Chromium `1440×900`, synthetic
+    scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`):
+    - First-run sign-in never intercepted with 2FA before organization
+      creation.
+    - On `/cw-onb-a-1208d/onboarding/2fa`, the setup key started masked
+      (`6VBV •••• •••• KE22`), toggled to the full 39-character spaced Base32
+      key via **Show setup key** and back to masked via **Hide setup key**.
+    - Submitting wrong 6-digit code `000000` returned `"The verification code
+      is invalid. Enter the current code from your authenticator."` while
+      keeping the exact same TOTP secret.
+    - Clicking **Set up later** advanced to `/cw-onb-a-1208d/onboarding/code`
+      with Step 3's progress dot left unfinished (`data-state=null`); opening a
+      fresh browser session and visiting `/cw-onb-a-1208d/billing/` redirected
+      to `/cw-onb-a-1208d/onboarding/2fa?return_to=%2Fcw-onb-a-1208d%2Fbilling%2F`.
+    - Submitting a valid RFC 6238 TOTP code enabled 2FA
+      (`/setup-2fa/_actions/verify`), rendered one-time recovery codes, and
+      continued cleanly to `/cw-onb-a-1208d/onboarding/code`.
+  - Production: not yet observed.
 
 ## 4. `onboarding-code`: connect GitHub, Git, and SSH
 
@@ -202,7 +273,23 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   direct POST target, automatic install-then-OAuth chaining, one-hop loop
   guard, and Step 5 return can be verified with a mock GitHub endpoint or live
   OAuth redirect inspection.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, headless Chromium `1440×900`, synthetic
+    scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`):
+    - Rendered heading **Connect GitHub, Git, and SSH** with card headings
+      **Connect GitHub** and **Create or import SSH key**.
+    - Clicking **Connect GitHub** opened the shared `Connect GitHub` dialog
+      inline over Step 4 with `#connect-github-form` posting to
+      `/cw-onb-a-1208d/onboarding/code/_actions/github/authorize` and
+      `#install-github-app-form` posting to
+      `/cw-onb-a-1208d/onboarding/code/_actions/github/install`. (Live human
+      GitHub OAuth and GitHub App installation were not driven.)
+    - Clicking **Add SSH key** → **Generate** → **Generate SSH key** generated
+      a synthetic SSH key inline and returned directly to
+      `/cw-onb-a-1208d/onboarding/code?message=credential-generated` with the
+      `Key added` badge; **Continue** advanced to
+      `/cw-onb-a-1208d/onboarding/ai`.
+  - Production: not yet observed.
 
 ## 5. `onboarding-ai`: bring your AI subscription
 
@@ -231,7 +318,21 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **Gotchas:** real Claude, Codex, and Antigravity sign-ins require a human
   account; API key and Claude token enrollment prove the shared inline modal
   path with synthetic values.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, headless Chromium `1440×900`, synthetic
+    scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`):
+    - Trust line read `"Protected by Codewire’s credential proxy. Sandboxes
+      never see your keys."` with no em dash.
+    - All four buttons (**Connect Claude**, **Connect Codex**, **Connect
+      Antigravity**, **Add key**) opened their shared Settings → Credentials
+      dialogs inline over Step 5 (`Connect Claude (token)`, `Connect Codex`,
+      `Connect Antigravity`, `Add API key`).
+    - Submitting a synthetic canary Anthropic API key via **Add key** → **Add
+      Anthropic key** saved inline and returned directly to
+      `/cw-onb-a-1208d/onboarding/ai?message=credential-added` with the `Key
+      saved` badge; **Continue** advanced to `/cw-onb-a-1208d/onboarding/cli`.
+      (Real human OAuth sign-ins for Claude/Codex/Antigravity were not driven.)
+  - Production: not yet observed.
 
 ## 6. `onboarding-cli`: install the Codewire CLI
 
@@ -248,7 +349,21 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   `users.onboarding_completed_at` and lands on `/{slug}/`; for an unactivated
   account, finishing marks `users.onboarding_completed_at` and advances to
   `/{slug}/onboarding/waiting`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, `cw v0.4.51`, headless Chromium `1440×900`,
+    synthetic scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`):
+    - Rendered the three `.cw-copy-command` rows
+      (`curl -fsSL https://get.codewire.sh | sh`, `cw login`,
+      `cw create --local --name app --path .`) and the agent-prompt copy link.
+    - Running real `cw login` as the unactivated account printed
+      `-> Cloud sandboxes are waiting for capacity activation; local sandboxes
+      work now: cw create --local`, set `users.cli_signed_in_at`, made
+      `/cw-onb-a-1208d/onboarding/cli/_status` return
+      `{"cli_signed_in":true}`, and revealed the live `CLI signed in` badge on
+      tab focus.
+    - Clicking **Continue** advanced the unactivated account to
+      `/cw-onb-a-1208d/onboarding/waiting`.
+  - Production: not yet observed.
 
 ## 7. `onboarding-waiting-and-activation`: waiting confirmation, dashboard gate, CLI refusal, and Admin 1-click Enable
 
@@ -296,7 +411,40 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
   CLI while `cw create --local` succeeds; after 1-click Enable, the activation
   email is delivered, the reserved plan starts (when saved), and cloud
   create/start succeeds.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1`, `cw v0.4.51`, headless Chromium `1440×900`,
+    synthetic scratch account `success+cw-onb-a-1208d@simulator.amazonses.com`
+    and temporary synthetic Dev-only admin demoted and deleted afterwards):
+    - `/cw-onb-a-1208d/onboarding/waiting` showed heading **Your account is
+      waiting for activation** with badges `Ready`, `Saved`, `Confirmed`,
+      `Waiting for activation`; **Go to Dashboard** set
+      `users.onboarding_completed_at` and landed on `/cw-onb-a-1208d/` showing
+      the two-column waiting layout (**On your machine** + **In the cloud**
+      with **Waiting for activation**).
+    - Opening `/cw-onb-a-1208d/new/` while locked (`#6999`) rendered the
+      locked Create Sandbox dialog with `#icon-lock` and *"Account locked while
+      waiting for activation"* with zero create-sandbox form fields inside the
+      dialog.
+    - `cw --cloud create --output json` exited `1` with
+      `"code": "waiting_for_activation"`, `"local_create": "cw create --local"`,
+      and *"Walk Onb A 1208d is waiting for cloud activation while we scale up
+      capacity. We'll email you the moment your account is activated."*
+    - On `/admin/accounts/`, User A appeared at the top with `CLI active`,
+      `Pro reserved ($0 charged)`, `Verified`, and 1-click **Enable**. Clicking
+      **Enable** redirected to `/admin/accounts/?message=account-activated`
+      ("Account activated and activation email sent."), set
+      `users.cloud_activated_at` and `organizations.cloud_activated_at`,
+      started the reserved Pro Stripe subscription (`billing_plan=pro`,
+      `billing_status=active`, `1` row in `org_subscriptions`), granted the
+      `$100` monthly allowance (`100,000,000,000` nano-USD) before clearing
+      `pending_plan`, and charged `$0` in automatic top-ups (`0` rows in
+      `billing_top_ups`, `credit_exhausted_at = NULL`, `#6983`).
+    - Side observations: the open waiting dashboard tab did not auto-unlock via
+      SSE within 15 s (reloading `/cw-onb-a-1208d/` immediately showed zero
+      waiting banners or locks); post-activation `cw create --cloud` with
+      explicit `--disk 50` succeeded cleanly (whereas default `120 GiB` disk
+      hit Pro's `100 GiB` cap — see `billing-plan-quotas`).
+  - Production: not yet observed.
 
 ## 8. `onboarding-resume-and-bypass`: resume, second org, invitations and self-hosted
 
@@ -333,4 +481,25 @@ Updated 2026-12-02. Written first (#6659, open sign-up + capacity-gated activati
 - **Gotchas:** existing accounts migrated from before #6659 have
   `onboarding_completed_at` backfilled and are not forced back through
   onboarding.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08 (`c45393c1f1` / `77066b9dfb`, headless Chromium `1440×900`,
+    synthetic scratch accounts removed cleanly afterwards):
+    - Dismissing (`X`) before 2FA kept 2FA unfinished and redirected protected
+      routes (`/{slugB}/`) back to `/{slugB}/onboarding/2fa?return_to=...`;
+      after enabling 2FA without a plan, `/onboarding/` routed deterministically
+      to `/{slugB}/onboarding/plan` while `/{slugB}/billing/` stayed reachable
+      (HTTP `200`).
+    - Setting `organizations.rate_card = 'unlimited'` on `{slugB}` skipped Step
+      2 automatically (`/onboarding/` routed to `/{slugB}/onboarding/code`),
+      and dismissing (`X`) with 2FA enabled landed cleanly on `/{slugB}/`
+      (HTTP `200`).
+    - Creating a second organization via `/organizations/new/` as an
+      already-onboarded account redirected to
+      `/{slugA2}/onboarding/plan?flow=org` with `2` progress dots, and **Skip
+      for now** landed directly on `/{slugA2}/` without replaying 2FA/code/AI.
+    - Accepting an organization invitation as a fresh un-onboarded account
+      (`success+cw-onb-inv-1208b@simulator.amazonses.com` invited to
+      `cw-bp-max-1208b`) caused `/onboarding/` on a fresh session to skip Steps
+      1–2 and land directly on `/cw-bp-max-1208b/onboarding/2fa`.
+    - Self-hosted (`STRIPE_SECRET_KEY` unset) bypass was not run on hosted Dev.
+  - Production: not yet observed.
