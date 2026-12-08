@@ -48,7 +48,10 @@ pub use observation::{
     ContainerFact, ControllerFact, EnvFact, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts,
     RuntimeFacts, RuntimeObservation, VerifiedChain, VolumeFact,
 };
-pub use rendering::{Isolation, RenderingIdentity, RenderingIntent, WorkspaceShape};
+pub use rendering::{
+    DeferredDaemonServiceOp, Isolation, PostBindAccess, RenderingIdentity, RenderingIntent,
+    WorkspaceShape,
+};
 
 /// Where a runtime object lives. A caller names this rather than holding a
 /// client per location; for Kubernetes it is the namespace.
@@ -1336,12 +1339,7 @@ pub trait RuntimeAccess: Send + Sync {
         self.ensure_access(placement, intent).await
     }
 
-    /// Direct warm-Pod pre-bind access path: ensures only the direct-UDP
-    /// Service required before `BindWorkspace` / `Admit` (direct warm Pods are
-    /// already governed by `cw-direct-warm-pool` NetworkPolicy), deferring
-    /// `cw-daemon-<env>` Service and `cw-daemon-net-<env>` NetworkPolicy to
-    /// [`Self::ensure_daemon_service_for_create`] in parallel with
-    /// `bound -> access_ready`.
+    /// Pre-bind direct warm access: only the direct-UDP Service before bind.
     async fn ensure_pre_bind_access_for_create(
         &self,
         placement: &Placement,
@@ -1350,14 +1348,22 @@ pub trait RuntimeAccess: Send + Sync {
         self.ensure_access_for_create(placement, intent).await
     }
 
-    /// Completes the `cw-daemon-<env>` ClusterIP Service and
-    /// `cw-daemon-net-<env>` NetworkPolicy deferred by
-    /// [`Self::ensure_pre_bind_access_for_create`]. Awaited before the create
-    /// commits `running`.
+    /// Post-bind access before `running`, or `DaemonServiceDeferred` when
+    /// `cw-direct-warm-claimed` is verified exact.
     async fn ensure_daemon_service_for_create(
         &self,
         _placement: &Placement,
         _intent: &RenderingIntent,
+    ) -> anyhow::Result<PostBindAccess> {
+        Ok(PostBindAccess::Complete)
+    }
+
+    /// Applies a deferred post-running `cw-daemon-<env>` Service operation.
+    async fn apply_deferred_daemon_service(
+        &self,
+        _placement: &Placement,
+        _intent: &RenderingIntent,
+        _op: DeferredDaemonServiceOp,
     ) -> anyhow::Result<()> {
         Ok(())
     }

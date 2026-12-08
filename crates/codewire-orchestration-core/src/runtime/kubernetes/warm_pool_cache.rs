@@ -43,6 +43,10 @@ const DIRECT_UDP_PORTS_REFRESH_AGE: Duration = Duration::from_secs(15);
 /// Age past which a cached live `cw-direct-warm-claimed` NetworkPolicy lookup
 /// is re-fetched from Kubernetes.
 const DIRECT_CLAIMED_POLICY_TTL: Duration = Duration::from_secs(30);
+/// Age past which a locally confirmed direct-UDP Service endpoint (`ip:port`)
+/// is re-read live from Kubernetes.
+const DIRECT_UDP_ENDPOINT_TTL: Duration = Duration::from_secs(30);
+const MAX_CACHED_DIRECT_UDP_ENDPOINTS: usize = 4096;
 
 #[derive(Clone, Debug)]
 struct CachedDirectClaimedPolicy {
@@ -101,6 +105,10 @@ pub(crate) struct WarmPoolCache {
     /// Singleflight lock coalescing cold/expired `used_direct_udp_ports` LIST
     /// refreshes so a 100-way burst executes one Service LIST instead of 100.
     direct_udp_refresh: tokio::sync::Mutex<()>,
+    /// Public `ip:port` endpoints of direct-UDP LoadBalancer Services confirmed
+    /// created by this replica, keyed by `(namespace, environment_id)`, so
+    /// immediate `BindWorkspace` grants avoid redundant `GET Service` reads.
+    direct_udp_endpoints: Mutex<HashMap<PoolKey, (String, Instant)>>,
     direct_claimed_policies: Mutex<HashMap<String, CachedDirectClaimedPolicy>>,
     /// Singleflight lock coalescing `cw-direct-warm-claimed` NetworkPolicy GETs
     /// across a burst so 100 creates share one lookup per TTL window.
@@ -302,6 +310,54 @@ impl WarmPoolCache {
                 entry.used.remove(&port);
             }
         }
+        drop(guard);
+        self.direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key(namespace, environment_id));
+    }
+
+    pub(crate) fn record_direct_udp_endpoint(&self, namespace: &str, rendering: &TemplateOpts) {
+        if !rendering.direct_udp_lb_enabled || rendering.direct_udp_lb_port == 0 {
+            return;
+        }
+        let Ok(ip) = rendering
+            .direct_udp_lb_ip
+            .trim()
+            .parse::<std::net::IpAddr>()
+        else {
+            return;
+        };
+        let endpoint = match ip {
+            std::net::IpAddr::V4(ip) => format!("{ip}:{}", rendering.direct_udp_lb_port),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]:{}", rendering.direct_udp_lb_port),
+        };
+        let mut guard = self
+            .direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_CACHED_DIRECT_UDP_ENDPOINTS {
+            guard.retain(|_, (_, at)| at.elapsed() < DIRECT_UDP_ENDPOINT_TTL);
+        }
+        if guard.len() < MAX_CACHED_DIRECT_UDP_ENDPOINTS {
+            guard.insert(
+                key(namespace, &rendering.environment_id),
+                (endpoint, Instant::now()),
+            );
+        }
+    }
+
+    pub(crate) fn cached_direct_udp_endpoint(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+    ) -> Option<String> {
+        self.direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(namespace, environment_id))
+            .filter(|(_, at)| at.elapsed() < DIRECT_UDP_ENDPOINT_TTL)
+            .map(|(endpoint, _)| endpoint.clone())
     }
 
     /// Acquires the singleflight guard around a cold/stale direct-UDP Service LIST.
@@ -512,12 +568,15 @@ pub(crate) async fn ensure_create_access(
 ) -> anyhow::Result<()> {
     let sandboxes = SandboxClient::new(client.clone(), namespace);
     let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
-    sandboxes.ensure_access_stack(&rendering).await
+    sandboxes.ensure_access_stack(&rendering).await?;
+    cache.record_direct_udp_endpoint(namespace, &rendering);
+    Ok(())
 }
 
 /// Ensures only the bind-required direct-UDP Service before `BindWorkspace` on
 /// a direct warm create (`cw-daemon-<env>` and `cw-daemon-net-<env>` run
-/// overlapped with `bound -> access_ready`).
+/// overlapped with `bound -> access_ready`, or `cw-daemon-<env>` is deferred
+/// post-`running` once `cw-direct-warm-claimed` is verified).
 pub(crate) async fn ensure_pre_bind_create_access(
     cache: &Arc<WarmPoolCache>,
     client: &kube::Client,
@@ -526,7 +585,23 @@ pub(crate) async fn ensure_pre_bind_create_access(
 ) -> anyhow::Result<()> {
     let sandboxes = SandboxClient::new(client.clone(), namespace);
     let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
-    sandboxes.ensure_pre_bind_access_stack(&rendering).await
+    sandboxes.ensure_pre_bind_access_stack(&rendering).await?;
+    cache.record_direct_udp_endpoint(namespace, &rendering);
+    Ok(())
+}
+
+/// Returns the environment's direct-UDP endpoint from `cache` when freshly
+/// confirmed created by this replica, otherwise reads the live Service.
+pub(crate) async fn direct_udp(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    placement: &crate::runtime::Placement,
+    environment_id: &str,
+) -> Vec<String> {
+    if let Some(endpoint) = cache.cached_direct_udp_endpoint(&placement.namespace, environment_id) {
+        return vec![endpoint];
+    }
+    attestation::direct_udp_endpoints(client, &placement.namespace, environment_id).await
 }
 
 /// A live, Ready member Sandbox.

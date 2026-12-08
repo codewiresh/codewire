@@ -27,16 +27,13 @@ pub async fn push_environment_app_ports(
         let ports = crate::workspace_binding::exposed_app_ports(pool, environment_id)
             .await
             .map_err(|_| AppError::InternalMsg("load environment app ports".into()))?;
-        let endpoint = match endpoints {
-            Some(endpoints) => endpoints.endpoint(&namespace, environment_id),
-            None => cluster_daemon_endpoint(&namespace, environment_id),
-        };
-        let (channel, token) = daemon_channel_for_endpoint(
+        let (channel, token) = daemon_channel_for_runtime_with_budget(
             pool,
             runtime,
             session_secret,
+            endpoints,
+            &namespace,
             environment_id,
-            endpoint,
             DaemonRequestBudget::Control,
         )
         .await?;
@@ -100,16 +97,13 @@ pub async fn push_environment_access_refresh(
         let Some(namespace) = namespace.filter(|namespace| !namespace.is_empty()) else {
             return Ok(false);
         };
-        let endpoint = match endpoints {
-            Some(endpoints) => endpoints.endpoint(&namespace, environment_id),
-            None => cluster_daemon_endpoint(&namespace, environment_id),
-        };
-        let (channel, token) = daemon_channel_for_endpoint(
+        let (channel, token) = daemon_channel_for_runtime_with_budget(
             pool,
             runtime,
             session_secret,
+            endpoints,
+            &namespace,
             environment_id,
-            endpoint,
             DaemonRequestBudget::Control,
         )
         .await?;

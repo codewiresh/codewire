@@ -12,12 +12,12 @@ use tokio::sync::oneshot;
 
 use super::{
     CaptureKind, CaptureStage, ClaimReadiness, ClaimRef, ClearingOpts, ClearingProgress,
-    ExecTarget, FailedLiveResize, Incarnation, KeptSnapshot, MemberEvidence, MemberReplacement,
-    Pick, Placement, PoolBornClaim, PoolPass, PoolState, RenderingIntent, ResizeState,
-    RuntimeAccess, RuntimeClaims, RuntimeExec, RuntimeLifecycle, RuntimeMember, RuntimePools,
-    RuntimeProbe, RuntimeResize, RuntimeSnapshots, RuntimeStorage, RuntimeStream, RuntimeTeardown,
-    ScaledDownRuntime, VolumeGrowth, VolumeIdentity, VolumeMode, VolumeRef, WantedPool,
-    WantedPools,
+    DeferredDaemonServiceOp, ExecTarget, FailedLiveResize, Incarnation, KeptSnapshot,
+    MemberEvidence, MemberReplacement, Pick, Placement, PoolBornClaim, PoolPass, PoolState,
+    PostBindAccess, RenderingIntent, ResizeState, RuntimeAccess, RuntimeClaims, RuntimeExec,
+    RuntimeLifecycle, RuntimeMember, RuntimePools, RuntimeProbe, RuntimeResize, RuntimeSnapshots,
+    RuntimeStorage, RuntimeStream, RuntimeTeardown, ScaledDownRuntime, VolumeGrowth,
+    VolumeIdentity, VolumeMode, VolumeRef, WantedPool, WantedPools,
 };
 use super::{
     Isolation, MemberFacts, NamedNetworkPolicy, NetworkPolicyFacts, RuntimeAttestation,
@@ -93,8 +93,13 @@ pub struct FakeRuntimeDriver {
     /// When true, `ensure_access` and `ensure_access_for_create` succeed and
     /// record their method name in `ensure_access_calls`.
     pub ensure_access_ok: Mutex<bool>,
+    /// When true, `ensure_daemon_service_for_create` returns
+    /// [`PostBindAccess::DaemonServiceDeferred`].
+    pub defer_daemon_service: Mutex<bool>,
     /// Recorded calls to `ensure_access` / `ensure_access_for_create`, in order.
     pub ensure_access_calls: Mutex<Vec<&'static str>>,
+    /// Recorded `apply_deferred_daemon_service` operations, in order.
+    pub deferred_daemon_service_ops: Mutex<Vec<(String, DeferredDaemonServiceOp)>>,
     /// Environments whose re-apply never answers.
     pub reapply_hangs: Mutex<Vec<String>>,
     /// What a read of a `standard` member's runtime log returns.
@@ -1193,12 +1198,33 @@ impl RuntimeAccess for FakeRuntimeDriver {
         &self,
         placement: &Placement,
         _intent: &RenderingIntent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PostBindAccess> {
         self.placements.lock().unwrap().push(placement.clone());
         self.ensure_access_calls
             .lock()
             .unwrap()
             .push("ensure_daemon_service_for_create");
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(if *self.defer_daemon_service.lock().unwrap() {
+                PostBindAccess::DaemonServiceDeferred
+            } else {
+                PostBindAccess::Complete
+            });
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn apply_deferred_daemon_service(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        op: DeferredDaemonServiceOp,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.deferred_daemon_service_ops
+            .lock()
+            .unwrap()
+            .push((intent.identity.environment_id.clone(), op));
         if *self.ensure_access_ok.lock().unwrap() {
             return Ok(());
         }

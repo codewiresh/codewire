@@ -132,6 +132,10 @@ impl EnvironmentDaemonEndpointOverrides {
         })
     }
 
+    pub fn override_for(&self, environment_id: &str) -> Option<&str> {
+        self.endpoints.get(environment_id).map(String::as_str)
+    }
+
     pub fn endpoint(&self, namespace: &str, environment_id: &str) -> String {
         self.endpoints
             .get(environment_id)
@@ -410,17 +414,42 @@ pub async fn daemon_channel_for_runtime(
     namespace: &str,
     environment_id: &str,
 ) -> AppResult<(Channel, String)> {
+    daemon_channel_for_runtime_with_budget(
+        pool,
+        runtime,
+        session_secret,
+        None,
+        namespace,
+        environment_id,
+        DaemonRequestBudget::Control,
+    )
+    .await
+}
+
+pub(crate) async fn daemon_channel_for_runtime_with_budget(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    session_secret: &str,
+    endpoints: Option<&EnvironmentDaemonEndpointOverrides>,
+    namespace: &str,
+    environment_id: &str,
+    budget: DaemonRequestBudget,
+) -> AppResult<(Channel, String)> {
     // Resolve the credential once up front so DaemonNotBound fails immediately
     // without a second lookup and ClusterIP fallback reuses the same token.
     let token = resolve_daemon_credential(pool, runtime, session_secret, environment_id).await?;
+    if let Some(override_endpoint) = endpoints.and_then(|o| o.override_for(environment_id)) {
+        let channel =
+            connect_daemon_endpoint(environment_id, override_endpoint.to_owned(), budget).await?;
+        return Ok((channel, token));
+    }
     let verified_pod_ip =
         load_verified_runtime_pod_ip(pool, runtime, namespace, environment_id).await;
     let candidates =
         runtime_daemon_endpoints(namespace, environment_id, verified_pod_ip.as_deref());
     let last_index = candidates.len().saturating_sub(1);
     for (index, endpoint) in candidates.into_iter().enumerate() {
-        match connect_daemon_endpoint(environment_id, endpoint, DaemonRequestBudget::Control).await
-        {
+        match connect_daemon_endpoint(environment_id, endpoint, budget).await {
             Ok(channel) => return Ok((channel, token)),
             Err(AppError::Upstream(_)) if index < last_index => continue,
             Err(error) => return Err(error),
@@ -432,7 +461,9 @@ pub async fn daemon_channel_for_runtime(
 }
 
 /// A daemon client for an environment's bound Pod whose calls have no
-/// deadline, for the preview proxy's forwarded connections (#4357).
+/// deadline, for the preview proxy's forwarded connections (#4357). Prefers a
+/// live-verified Pod IP over the cluster Service so newly created direct warm
+/// Sandboxes are immediately reachable even while `cw-daemon-<env>` converges.
 pub async fn streaming_daemon_client(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
@@ -441,12 +472,13 @@ pub async fn streaming_daemon_client(
     namespace: &str,
     environment_id: &str,
 ) -> AppResult<codewire_daemon::client::SessionClient> {
-    let (channel, token) = daemon_channel_for_endpoint(
+    let (channel, token) = daemon_channel_for_runtime_with_budget(
         pool,
         runtime,
         session_secret,
+        Some(endpoints),
+        namespace,
         environment_id,
-        endpoints.endpoint(namespace, environment_id),
         DaemonRequestBudget::Stream,
     )
     .await?;

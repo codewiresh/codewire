@@ -7,11 +7,12 @@
 //! (1 K8s RTT), commit the Pod-scoped binding + in-process wakeup, prove SSH
 //! access directly on `pod_ip`, and commit `creating -> running` in one pass.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, Patch, PatchParams};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::super::activity_authority::{
     ActivityAuthority, await_external_mutation, is_authority_lost,
@@ -37,7 +38,10 @@ use super::{
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools;
-use crate::runtime::{BoundPodHint, Placement, RenderingIntent, RuntimeProbe};
+use crate::runtime::{
+    BoundPodHint, DeferredDaemonServiceOp, Placement, PostBindAccess, RenderingIntent,
+    RuntimeAccess, RuntimeDriver, RuntimeProbe,
+};
 use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
     direct_claim_name, direct_warm_pool_enabled, identity_label_json_patch,
@@ -169,10 +173,10 @@ pub async fn try_direct_warm_create(
     })
     .await?;
 
-    let (proven_pod_uid, gateway_elapsed, daemon_read) =
+    let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) =
         commit_binding_and_prove(ctx, authority, &placement, intent, &leased, profile).await?;
 
-    finalize_direct_create(
+    let handover = finalize_direct_create(
         authority,
         leased.slot,
         proven_pod_uid,
@@ -181,7 +185,15 @@ pub async fn try_direct_warm_create(
         env_id,
         profile,
     )
-    .await
+    .await?;
+
+    if post_bind_access == PostBindAccess::DaemonServiceDeferred
+        && let Some(runtime_arc) = ctx.runtime.as_ref().map(Arc::clone)
+    {
+        spawn_deferred_daemon_service(ctx.pool.clone(), runtime_arc, placement, intent.clone());
+    }
+
+    Ok(handover)
 }
 
 struct LeasedDirectSlot {
@@ -353,7 +365,7 @@ async fn commit_binding_and_prove(
     intent: &RenderingIntent,
     leased: &LeasedDirectSlot,
     profile: StartProfile,
-) -> anyhow::Result<(String, Duration, DaemonRead)> {
+) -> anyhow::Result<(String, Duration, DaemonRead, PostBindAccess)> {
     let slot = &leased.slot;
     let env_id = intent.identity.environment_id.as_str();
     // TX2: Re-fence authority and template metadata (since K8s mutations ran
@@ -430,15 +442,16 @@ async fn commit_binding_and_prove(
     // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
     wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
-    // Prove workspace SSH access directly on the bound Pod IP while overlapping
-    // the deferred `cw-daemon-<env>` Service and `cw-daemon-net-<env>`
-    // NetworkPolicy creation for fresh slots so both finish during VM thaw and
-    // are guaranteed present before `running`.
+    // Prove workspace SSH access directly on the bound Pod IP while checking
+    // post-bind access: when `cw-direct-warm-claimed` is verified exact, no
+    // per-environment K8s writes block `running` and `cw-daemon-<env>` is
+    // created asynchronously post-`running`; otherwise both `cw-daemon-<env>`
+    // and `cw-daemon-net-<env>` complete synchronously before `running`.
     // TX2 just verified authority, so defer the first background authority poll.
     let runtime = ctx.require_runtime()?;
     let daemon_svc_fut = async {
         if leased.resumed {
-            Ok(())
+            Ok(PostBindAccess::Complete)
         } else {
             await_external_mutation(runtime.ensure_daemon_service_for_create(placement, intent))
                 .await
@@ -446,7 +459,7 @@ async fn commit_binding_and_prove(
     };
     let host_keys = RecordedHostKeys(&ctx.pool);
     let gateway_started = std::time::Instant::now();
-    let (proven_pod_uid, ()) = authority
+    let (proven_pod_uid, post_bind_access) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
             let prove_fut = readiness_wait(front_door_hosts::prove_access_fast(
                 ctx,
@@ -461,7 +474,12 @@ async fn commit_binding_and_prove(
         .await?;
     let gateway_elapsed = gateway_started.elapsed();
     let daemon_read = DaemonRead::spawn_at(ctx, &slot.namespace, env_id, Some(&slot.pod_ip));
-    Ok((proven_pod_uid, gateway_elapsed, daemon_read))
+    Ok((
+        proven_pod_uid,
+        gateway_elapsed,
+        daemon_read,
+        post_bind_access,
+    ))
 }
 
 async fn finalize_direct_create(
@@ -682,6 +700,108 @@ async fn patch_direct_pod_identity(
     .await
     .map_err(|error| anyhow::anyhow!("patch direct warm-Pod {pod_name} identity: {error}"))?;
     Ok(())
+}
+
+const DEFERRED_DAEMON_SERVICE_MAX_IN_FLIGHT: usize = 8;
+
+fn deferred_daemon_service_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(DEFERRED_DAEMON_SERVICE_MAX_IN_FLIGHT)))
+}
+
+async fn environment_needs_daemon_service(
+    pool: &sqlx::PgPool,
+    environment_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let live: Option<bool> = sqlx::query_scalar(
+        "SELECT desired_state = 'started' \
+            AND deletion_requested_at IS NULL \
+            AND state NOT IN ('destroying', 'destroyed') \
+           FROM environments \
+          WHERE id = $1",
+    )
+    .bind(environment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(live.unwrap_or(false))
+}
+
+async fn reconcile_deferred_daemon_service_with<F, Fut>(
+    runtime: &dyn RuntimeAccess,
+    placement: &Placement,
+    intent: &RenderingIntent,
+    mut needs_service: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, sqlx::Error>>,
+{
+    let env_id = intent.identity.environment_id.as_str();
+    match needs_service().await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            tracing::warn!(
+                env = env_id,
+                %error,
+                "deferred daemon service pre-check failed; skipping creation"
+            );
+            return;
+        }
+    }
+    if let Err(error) = runtime
+        .apply_deferred_daemon_service(placement, intent, DeferredDaemonServiceOp::Ensure)
+        .await
+    {
+        tracing::warn!(
+            env = env_id,
+            %error,
+            "deferred cw-daemon Service creation failed"
+        );
+        return;
+    }
+    match needs_service().await {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(error) = runtime
+                .apply_deferred_daemon_service(placement, intent, DeferredDaemonServiceOp::Delete)
+                .await
+            {
+                tracing::warn!(
+                    env = env_id,
+                    %error,
+                    "cleanup of raced deferred cw-daemon Service failed"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                env = env_id,
+                %error,
+                "deferred daemon service post-check failed"
+            );
+        }
+    }
+}
+
+fn spawn_deferred_daemon_service(
+    pool: sqlx::PgPool,
+    runtime: Arc<dyn RuntimeDriver>,
+    placement: Placement,
+    intent: RenderingIntent,
+) {
+    tokio::spawn(async move {
+        let Ok(_permit) = Arc::clone(deferred_daemon_service_semaphore())
+            .acquire_owned()
+            .await
+        else {
+            return;
+        };
+        let env_id = intent.identity.environment_id.clone();
+        reconcile_deferred_daemon_service_with(runtime.as_ref(), &placement, &intent, || {
+            environment_needs_daemon_service(&pool, &env_id)
+        })
+        .await;
+    });
 }
 
 /// Ensures the pre-bind access stack for a direct warm-Pod slot: freshly leased
@@ -921,6 +1041,86 @@ mod tests {
         assert_eq!(
             *runtime.ensure_access_calls.lock().unwrap(),
             vec!["ensure_pre_bind_access_for_create", "ensure_access"]
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_daemon_service_reconciler_skips_destroying_and_cleans_up_raced_teardown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::runtime::{Isolation, RenderingIdentity, WorkspaceShape};
+
+        let placement = Placement::new("dev-sandboxes");
+        let env_id = "1d214e0a-9808-49f9-9a69-9615faf820f7";
+        let intent = RenderingIntent {
+            image: "registry.example/workspace:v1".into(),
+            template_base: String::new(),
+            isolation: Isolation::Standard,
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into(),
+            systemd_opted_in: false,
+            shape: WorkspaceShape {
+                cpu_millicores: 1000,
+                memory_mib: 1024,
+                disk_gib: 120,
+            },
+            identity: RenderingIdentity {
+                environment_id: env_id.into(),
+                organization_id: "org-1".into(),
+                operation_generation: 1,
+                projection_selection_sha256: None,
+                earlier_projection_selection_sha256: Vec::new(),
+                managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+                source_snapshot_id: None,
+                source_capture_kind: None,
+                vm_restore_generation: None,
+                confidential_storage_manifest_uri: String::new(),
+            },
+        };
+
+        // 1. Live environment -> Ensure only.
+        let live_runtime = FakeRuntimeDriver::default();
+        *live_runtime.ensure_access_ok.lock().unwrap() = true;
+        reconcile_deferred_daemon_service_with(&live_runtime, &placement, &intent, || async {
+            Ok(true)
+        })
+        .await;
+        assert_eq!(
+            *live_runtime.deferred_daemon_service_ops.lock().unwrap(),
+            vec![(env_id.to_owned(), DeferredDaemonServiceOp::Ensure)]
+        );
+
+        // 2. Already destroying before permit -> zero K8s writes.
+        let destroyed_runtime = FakeRuntimeDriver::default();
+        *destroyed_runtime.ensure_access_ok.lock().unwrap() = true;
+        reconcile_deferred_daemon_service_with(&destroyed_runtime, &placement, &intent, || async {
+            Ok(false)
+        })
+        .await;
+        assert!(
+            destroyed_runtime
+                .deferred_daemon_service_ops
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. Teardown raced during POST Service -> Ensure followed immediately by Delete.
+        let raced_runtime = FakeRuntimeDriver::default();
+        *raced_runtime.ensure_access_ok.lock().unwrap() = true;
+        let checks = AtomicUsize::new(0);
+        reconcile_deferred_daemon_service_with(&raced_runtime, &placement, &intent, || {
+            let n = checks.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(n == 0) }
+        })
+        .await;
+        assert_eq!(
+            *raced_runtime.deferred_daemon_service_ops.lock().unwrap(),
+            vec![
+                (env_id.to_owned(), DeferredDaemonServiceOp::Ensure),
+                (env_id.to_owned(), DeferredDaemonServiceOp::Delete),
+            ]
         );
     }
 

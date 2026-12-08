@@ -271,3 +271,229 @@ async fn direct_warm_claimed_policy_verification_coalesces_and_fails_closed_on_d
         .await
     );
 }
+
+#[test]
+fn direct_udp_endpoint_cache_records_valid_static_ip_and_clears_on_release() {
+    let cache = WarmPoolCache::default();
+    let env_id = "1d214e0a-9808-49f9-9a69-9615faf820f7";
+
+    let disabled = TemplateOpts {
+        environment_id: env_id.to_owned(),
+        direct_udp_lb_enabled: false,
+        direct_udp_lb_ip: "203.0.113.10".to_owned(),
+        direct_udp_lb_port: 41001,
+        ..Default::default()
+    };
+    cache.record_direct_udp_endpoint(NS, &disabled);
+    assert_eq!(cache.cached_direct_udp_endpoint(NS, env_id), None);
+
+    let zero_port = TemplateOpts {
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_port: 0,
+        ..disabled.clone()
+    };
+    cache.record_direct_udp_endpoint(NS, &zero_port);
+    assert_eq!(cache.cached_direct_udp_endpoint(NS, env_id), None);
+
+    let v4 = TemplateOpts {
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "203.0.113.10".to_owned(),
+        direct_udp_lb_port: 41001,
+        ..disabled.clone()
+    };
+    cache.record_direct_udp_endpoint(NS, &v4);
+    assert_eq!(
+        cache.cached_direct_udp_endpoint(NS, env_id).as_deref(),
+        Some("203.0.113.10:41001")
+    );
+
+    cache.release_direct_udp_port(NS, env_id);
+    assert_eq!(cache.cached_direct_udp_endpoint(NS, env_id), None);
+
+    let v6 = TemplateOpts {
+        direct_udp_lb_enabled: true,
+        direct_udp_lb_ip: "2001:db8::10".to_owned(),
+        direct_udp_lb_port: 41002,
+        ..disabled
+    };
+    cache.record_direct_udp_endpoint(NS, &v6);
+    assert_eq!(
+        cache.cached_direct_udp_endpoint(NS, env_id).as_deref(),
+        Some("[2001:db8::10]:41002")
+    );
+}
+
+#[tokio::test]
+async fn ensure_daemon_service_for_create_defers_when_claimed_policy_exact_and_falls_back_otherwise()
+ {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+    use std::sync::Mutex;
+
+    use crate::runtime::kubernetes::KubernetesDriver;
+    use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+    use crate::runtime::{
+        DeferredDaemonServiceOp, Isolation, Placement, PostBindAccess, RenderingIdentity,
+        RenderingIntent, RuntimeAccess as _, WorkspaceShape,
+    };
+    use crate::sandbox::template::workspace_daemon_service_name;
+
+    let env_id = "1d214e0a-9808-49f9-9a69-9615faf820f7";
+    let intent = RenderingIntent {
+        image: "registry.example/workspace:v1".into(),
+        template_base: String::new(),
+        isolation: Isolation::Standard,
+        dedicated_cpu: false,
+        systemd_workspace: false,
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
+        systemd_opted_in: false,
+        shape: WorkspaceShape {
+            cpu_millicores: 1000,
+            memory_mib: 1024,
+            disk_gib: 120,
+        },
+        identity: RenderingIdentity {
+            environment_id: env_id.into(),
+            organization_id: "org-1".into(),
+            operation_generation: 1,
+            projection_selection_sha256: None,
+            earlier_projection_selection_sha256: Vec::new(),
+            managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+            source_snapshot_id: None,
+            source_capture_kind: None,
+            vm_restore_generation: None,
+            confidential_storage_manifest_uri: String::new(),
+        },
+    };
+    let render_cfg = KubernetesRenderConfig {
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
+        server_namespace: "dev".into(),
+        workspace_binding_url: "https://binding.dev.svc.cluster.local:8443".into(),
+        network_policy_management: "Managed".into(),
+        ..Default::default()
+    };
+    let expected_opts = render_cfg.environment(&intent).unwrap();
+    let exact_claimed = render_direct_warm_claimed_network_policy(&expected_opts);
+
+    let make_driver = |claimed_policy: Option<serde_json::Value>| {
+        let mutations = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let mutations_srv = Arc::clone(&mutations);
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let mutations = Arc::clone(&mutations_srv);
+            let claimed_policy = claimed_policy.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                if method == Method::GET
+                    && path.ends_with(&format!(
+                        "/networkpolicies/{}",
+                        crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
+                    ))
+                {
+                    return match claimed_policy {
+                        Some(doc) => Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Body::from(doc.to_string()))
+                            .unwrap(),
+                        None => Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                serde_json::json!({
+                                    "apiVersion": "v1",
+                                    "kind": "Status",
+                                    "status": "Failure",
+                                    "reason": "NotFound",
+                                    "code": 404
+                                })
+                                .to_string(),
+                            ))
+                            .unwrap(),
+                    };
+                }
+                let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or_default();
+                let name = doc
+                    .pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_owned());
+                mutations.lock().unwrap().push((method.to_string(), name));
+                let resp_body = if method == Method::DELETE {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                } else if path.contains("/services") {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ok"}})
+                } else {
+                    serde_json::json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "ok"}})
+                };
+                Response::builder()
+                    .status(if method == Method::POST {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    })
+                    .header("content-type", "application/json")
+                    .body(Body::from(resp_body.to_string()))
+                    .unwrap()
+            }
+        });
+        let driver = KubernetesDriver::new(kube::Client::new(service, NS), render_cfg.clone());
+        (driver, mutations)
+    };
+
+    let placement = Placement::new(NS);
+
+    // Exact cw-direct-warm-claimed -> zero K8s writes on hot path, returns DaemonServiceDeferred.
+    let (driver_exact, mutations_exact) = make_driver(Some(exact_claimed));
+    let outcome = driver_exact
+        .ensure_daemon_service_for_create(&placement, &intent)
+        .await
+        .unwrap();
+    assert_eq!(outcome, PostBindAccess::DaemonServiceDeferred);
+    assert!(
+        mutations_exact.lock().unwrap().is_empty(),
+        "verified cw-direct-warm-claimed must issue zero synchronous post-bind K8s writes"
+    );
+
+    // Background Ensure creates cw-daemon-<env>, and Delete removes it cleanly.
+    driver_exact
+        .apply_deferred_daemon_service(&placement, &intent, DeferredDaemonServiceOp::Ensure)
+        .await
+        .unwrap();
+    driver_exact
+        .apply_deferred_daemon_service(&placement, &intent, DeferredDaemonServiceOp::Delete)
+        .await
+        .unwrap();
+    assert_eq!(
+        *mutations_exact.lock().unwrap(),
+        vec![
+            ("POST".to_owned(), workspace_daemon_service_name(env_id)),
+            ("DELETE".to_owned(), workspace_daemon_service_name(env_id)),
+        ]
+    );
+
+    // Absent cw-direct-warm-claimed -> fail closed, creates both cw-daemon-<env> and cw-daemon-net-<env> synchronously.
+    let (driver_absent, mutations_absent) = make_driver(None);
+    let outcome_absent = driver_absent
+        .ensure_daemon_service_for_create(&placement, &intent)
+        .await
+        .unwrap();
+    assert_eq!(outcome_absent, PostBindAccess::Complete);
+    let absent_ops: std::collections::BTreeSet<_> =
+        mutations_absent.lock().unwrap().iter().cloned().collect();
+    assert_eq!(
+        absent_ops,
+        std::collections::BTreeSet::from([
+            ("POST".to_owned(), workspace_daemon_service_name(env_id)),
+            (
+                "POST".to_owned(),
+                crate::sandbox::template::workspace_daemon_network_policy_name(env_id),
+            ),
+        ])
+    );
+}

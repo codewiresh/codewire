@@ -80,3 +80,22 @@ pub struct RenderingIntent {
     pub shape: WorkspaceShape,
     pub identity: RenderingIdentity,
 }
+
+/// Outcome of the synchronous post-bind access check on a fresh direct warm
+/// create before transitioning to `running`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostBindAccess {
+    /// All required per-environment access objects are already present.
+    Complete,
+    /// Cluster-owned `cw-direct-warm-claimed` already enforces network policy;
+    /// `cw-daemon-<env>` Service creation is deferred asynchronously after
+    /// `running`.
+    DaemonServiceDeferred,
+}
+
+/// Action for a deferred `cw-daemon-<env>` ClusterIP Service task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredDaemonServiceOp {
+    Ensure,
+    Delete,
+}

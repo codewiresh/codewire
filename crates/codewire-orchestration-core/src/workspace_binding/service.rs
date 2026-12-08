@@ -610,12 +610,11 @@ impl WorkspaceBindingState {
         // §4.7: respond only while the reviewed token is still valid.
         still_valid(&caller.identity)?;
 
-        // #5602 / #4003 / #6200 / #6790: after confirm() + still_valid(), run
-        // the Postgres bind-record chain (trust/secrets/front-door check ->
-        // record_interception + record_bind_host_key) in parallel with the
-        // Sandbox K8s PATCH (`mark_vm_state_existing`) and `access_grant` K8s
-        // reads so host-key and interception wakeups fire without waiting on
-        // the Sandbox PATCH round trip.
+        // #5602 / #4003 / #6200 / #6790: run the interception bind-record chain
+        // in parallel with `mark_vm_state_existing` and `access_grant`, then
+        // record the carried host key only after those succeed and release the
+        // per-Pod slot before notifying access probes so `prove_access_fast`
+        // cannot wake `HostTailnetGuard` while this bind still holds `pod_slot`.
         let runtime = self.runtime()?;
         let proposed = intercepted(&member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
@@ -668,29 +667,23 @@ impl WorkspaceBindingState {
                 self.front_door_serves_reported(pod_uid, &binding, &bound_secrets, &reported)
                     .await?;
             }
-            let interception_fut = async {
-                self.store
-                    .record_interception(
-                        caller.identity.pod_uid(),
-                        trusted && proposed,
-                        &bound_secrets,
-                    )
-                    .await
-                    .map_err(|_| BindError::Unavailable)
-            };
-            let host_key_fut = async {
-                match host_key {
-                    Some(key) => self.record_bind_host_key(&member, &binding, &key).await,
-                    None => Ok(false),
-                }
-            };
-            let (interception, host_key_recorded) =
-                tokio::try_join!(interception_fut, host_key_fut)?;
+            let interception = self
+                .store
+                .record_interception(
+                    caller.identity.pod_uid(),
+                    trusted && proposed,
+                    &bound_secrets,
+                )
+                .await
+                .map_err(|_| BindError::Unavailable)?;
             self.interception_recorded(caller.identity.pod_uid());
-            Ok::<_, BindError>((interception, host_key_recorded))
+            Ok::<_, BindError>(interception)
         };
-        let ((), access, (interception, host_key_recorded)) =
-            tokio::try_join!(mark_fut, access_fut, bind_records_fut)?;
+        let ((), access, interception) = tokio::try_join!(mark_fut, access_fut, bind_records_fut)?;
+        let host_key_recorded = match host_key {
+            Some(key) => self.record_bind_host_key(&member, &binding, &key).await?,
+            None => false,
+        };
         let mut response = respond(
             &self.session_secret,
             &caller.identity,
@@ -700,6 +693,10 @@ impl WorkspaceBindingState {
         )?;
         response.server_url.clone_from(&self.server_url);
         response.host_key_recorded = host_key_recorded;
+        drop(caller);
+        if host_key_recorded {
+            self.host_key_recorded(&response.environment_id);
+        }
         Ok(response)
     }
 
@@ -731,10 +728,7 @@ impl WorkspaceBindingState {
             .await
             .map_err(|_| BindError::Unavailable)?;
         match recorded {
-            HostKeyRecord::Recorded | HostKeyRecord::Unchanged => {
-                self.host_key_recorded(&binding.environment_id);
-                Ok(true)
-            }
+            HostKeyRecord::Recorded | HostKeyRecord::Unchanged => Ok(true),
             HostKeyRecord::Conflict => Ok(false),
         }
     }

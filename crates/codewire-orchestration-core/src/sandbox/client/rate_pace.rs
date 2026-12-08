@@ -26,12 +26,16 @@ use super::{SandboxClient, workspace_binding};
 /// Maximum concurrent paced pre-bind Kubernetes mutations across a burst,
 /// leaving APF headroom for concurrent `TokenReview` and Pod reads from waking
 /// guests.
-const K8S_MUTATION_MAX_IN_FLIGHT: usize = 64;
-/// Dedicated concurrency lane for post-bind access completion (`cw-daemon-<env>`
-/// Service and `cw-daemon-net-<env>` NetworkPolicy) so already-bound Sandboxes
-/// finishing `prove_access_fast` never starve in FIFO order behind newly
-/// arriving pre-bind mutations.
-const K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT: usize = 64;
+const K8S_MUTATION_MAX_IN_FLIGHT: usize = 32;
+/// Dedicated concurrency lane for synchronous post-bind access fallback
+/// (`cw-daemon-<env>` Service and `cw-daemon-net-<env>` NetworkPolicy when
+/// `cw-direct-warm-claimed` is absent) so already-bound Sandboxes finishing
+/// `prove_access_fast` never starve behind newly arriving pre-bind mutations
+/// without doubling kube-apiserver write saturation.
+const K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT: usize = 16;
+/// Low-concurrency lane for deferred post-`running` `cw-daemon-<env>` Service
+/// writes so background completion never competes with burst creates or reads.
+const K8S_BACKGROUND_MUTATION_MAX_IN_FLIGHT: usize = 8;
 
 const K8S_429_RETRY_BASE_DELAYS: [Duration; 4] = [
     Duration::from_millis(50),
@@ -49,6 +53,11 @@ fn k8s_mutation_semaphore() -> &'static Arc<Semaphore> {
 fn k8s_post_bind_mutation_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(K8S_POST_BIND_MUTATION_MAX_IN_FLIGHT)))
+}
+
+fn k8s_background_mutation_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(K8S_BACKGROUND_MUTATION_MAX_IN_FLIGHT)))
 }
 
 /// Whether `error` is a Kubernetes API `429 TooManyRequests` throttling status.
@@ -239,6 +248,35 @@ impl SandboxClient {
         };
         tokio::try_join!(daemon_service, network_policy)?;
         Ok(())
+    }
+
+    /// Creates only `cw-daemon-<env>` ClusterIP Service on the low-concurrency
+    /// background lane after a direct warm create has already transitioned to
+    /// `running` under the static `cw-direct-warm-claimed` NetworkPolicy.
+    pub async fn ensure_daemon_service_background(
+        &self,
+        opts: &TemplateOpts,
+    ) -> anyhow::Result<()> {
+        if opts.environment_id.trim().is_empty() {
+            anyhow::bail!("ensure background daemon service: environment_id is required");
+        }
+        let daemon_service_name = workspace_daemon_service_name(&opts.environment_id);
+        self.ensure_dynamic_create_first_on(
+            k8s_background_mutation_semaphore(),
+            self.services(),
+            &daemon_service_name,
+            render_workspace_daemon_service(&self.namespace, opts),
+        )
+        .await
+    }
+
+    /// Deletes only `cw-daemon-<env>` ClusterIP Service (404 is success), used
+    /// when a deferred post-running create raced with environment teardown.
+    pub async fn delete_daemon_service(&self, env_id: &str) -> anyhow::Result<()> {
+        if env_id.trim().is_empty() {
+            anyhow::bail!("delete daemon service: environment_id is required");
+        }
+        super::delete_dynamic(&self.services(), &workspace_daemon_service_name(env_id)).await
     }
 }
 
@@ -464,6 +502,20 @@ mod tests {
         assert!(
             created.lock().unwrap().is_empty(),
             "pre-bind access stack with direct-UDP disabled must not issue K8s mutations"
+        );
+
+        // Background daemon service helper creates only cw-daemon-<env> Service.
+        client
+            .ensure_daemon_service_background(&opts)
+            .await
+            .unwrap();
+        let bg = std::mem::take(&mut *created.lock().unwrap());
+        assert_eq!(
+            bg,
+            vec![(
+                "Service".to_owned(),
+                workspace_daemon_service_name(&opts.environment_id),
+            )]
         );
     }
 }

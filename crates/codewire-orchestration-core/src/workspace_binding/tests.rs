@@ -288,6 +288,8 @@ pub(super) struct FakeCluster {
     /// Every Sandbox patch's body, and how the next one is answered.
     sandbox_patches: Mutex<Vec<Value>>,
     sandbox_patch_status: Mutex<StatusCode>,
+    /// Optional delay before answering `GET Service` (used to test slow `access_grant`).
+    service_delay: Mutex<Duration>,
 }
 
 impl FakeCluster {
@@ -306,6 +308,7 @@ impl FakeCluster {
             requests: Mutex::new(Vec::new()),
             sandbox_patches: Mutex::new(Vec::new()),
             sandbox_patch_status: Mutex::new(StatusCode::OK),
+            service_delay: Mutex::new(Duration::ZERO),
         })
     }
 
@@ -422,6 +425,10 @@ impl FakeCluster {
                             crate::sandbox::template::direct_udp_service_name(ENVIRONMENT_ID)
                         )
                 {
+                    let delay = *cluster.service_delay.lock().unwrap();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     match cluster.service.lock().unwrap().clone() {
                         Some(service) => json_response(StatusCode::OK, service),
                         None => not_found(),
@@ -3348,6 +3355,82 @@ async fn bind_workspace_parallel_section_4_6_refuses_missing_or_replaced_sandbox
         .expect_err("replaced Sandbox UID must be refused");
     assert_eq!(err, BindError::PermissionDenied);
     assert!(store.host_keys.lock().unwrap().is_empty());
+}
+
+/// Regression test (#7140): `BindWorkspace` must finish `access_grant` and
+/// release its per-Pod slot BEFORE notifying `host_key_notifications`.
+/// Otherwise `prove_access_fast` dials `:2222` and wakes `HostTailnetGuard`
+/// while the guest's bind still holds `pod_slot`, causing 429
+/// `ResourceExhausted`.
+#[tokio::test]
+async fn bind_workspace_releases_pod_slot_before_notifying_host_key_recorded() {
+    use super::HostKeyNotifications;
+    use super::limits::RequestLimits;
+    use super::service::BindHostKey;
+    use crate::runtime::kubernetes::KubernetesDriver;
+
+    let cluster = FakeCluster::new(
+        valid_review(),
+        vec![Some(workspace_pod())],
+        vec![Some(sandbox())],
+    );
+    *cluster.service.lock().unwrap() = Some(direct_udp_service());
+    *cluster.service_delay.lock().unwrap() = Duration::from_millis(60);
+
+    let store = FakeStore::bound(WorkspaceCredentialScope::Pod);
+    let host_keys = Arc::new(HostKeyNotifications::default());
+    let state = Arc::new(
+        WorkspaceBindingState::new(
+            Some(KubernetesDriver::shared(
+                cluster.client(),
+                Default::default(),
+            )),
+            store,
+            Arc::new(BindingNotifications::default()),
+            NAMESPACE,
+            SECRET,
+        )
+        .with_limits(RequestLimits::with_pod_slot_config(
+            Duration::from_millis(10),
+            16,
+        ))
+        .with_host_key_notifications(Arc::clone(&host_keys)),
+    );
+
+    let notified = host_keys.subscribe(ENVIRONMENT_ID);
+    let started = tokio::time::Instant::now();
+    let tailnet_state = Arc::clone(&state);
+    let host_tailnet_bind = tokio::spawn(async move {
+        notified.notified().await;
+        let woken_after = started.elapsed();
+        let response = tailnet_state
+            .bind(&valid_bearer(), Some(PEER), 0, None)
+            .await;
+        (woken_after, response)
+    });
+
+    let guest_response = state
+        .bind(
+            &valid_bearer(),
+            Some(PEER),
+            0,
+            Some(BindHostKey {
+                public_key: HOST_KEY,
+                self_check: None,
+            }),
+        )
+        .await
+        .expect("guest bind must succeed");
+    assert!(guest_response.host_key_recorded);
+
+    let (woken_after, tailnet_result) = host_tailnet_bind.await.unwrap();
+    assert!(
+        woken_after >= Duration::from_millis(55),
+        "host_key_recorded must not wake prove_access_fast/HostTailnetGuard before slow access_grant completes (woke after {woken_after:?})"
+    );
+    let tailnet_response = tailnet_result
+        .expect("HostTailnetGuard bind triggered by host_key_recorded must not hit pod_slot 429");
+    assert_eq!(tailnet_response.environment_id, ENVIRONMENT_ID);
 }
 
 #[path = "authorize_tests.rs"]

@@ -656,12 +656,8 @@ impl RuntimeAttestation for KubernetesDriver {
         Ok(None)
     }
 
-    async fn direct_udp_endpoints(
-        &self,
-        placement: &Placement,
-        environment_id: &str,
-    ) -> Vec<String> {
-        attestation::direct_udp_endpoints(&self.client, &placement.namespace, environment_id).await
+    async fn direct_udp_endpoints(&self, placement: &Placement, env_id: &str) -> Vec<String> {
+        warm_pool_cache::direct_udp(&self.warm_pool_cache, &self.client, placement, env_id).await
     }
 }
 

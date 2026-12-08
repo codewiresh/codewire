@@ -9,8 +9,8 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, LogParams};
 
 use super::super::{
-    BoundPodHint, ClaimReadiness, ExecTarget, MemberEvidence, Placement, RenderingIntent,
-    RuntimeAccess, RuntimeExec, RuntimeStream,
+    BoundPodHint, ClaimReadiness, DeferredDaemonServiceOp, ExecTarget, MemberEvidence, Placement,
+    PostBindAccess, RenderingIntent, RuntimeAccess, RuntimeExec, RuntimeStream,
 };
 use super::{KubernetesDriver, WORKSPACE_DAEMON_PORT, evidence, warm_pool_cache};
 use crate::sandbox::host_keys::HostKeyStore;
@@ -91,18 +91,43 @@ impl RuntimeAccess for KubernetesDriver {
         &self,
         placement: &Placement,
         intent: &RenderingIntent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PostBindAccess> {
         let rendering = self.render(intent)?;
-        let create_network_policy = !warm_pool_cache::direct_warm_claimed_policy_current(
+        if warm_pool_cache::direct_warm_claimed_policy_current(
             &self.warm_pool_cache,
             &self.client,
             &placement.namespace,
             &rendering,
         )
-        .await;
+        .await
+        {
+            return Ok(PostBindAccess::DaemonServiceDeferred);
+        }
         self.sandbox_client(placement)
-            .ensure_post_bind_access_stack(&rendering, create_network_policy)
-            .await
+            .ensure_post_bind_access_stack(&rendering, true)
+            .await?;
+        Ok(PostBindAccess::Complete)
+    }
+
+    async fn apply_deferred_daemon_service(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        op: DeferredDaemonServiceOp,
+    ) -> anyhow::Result<()> {
+        match op {
+            DeferredDaemonServiceOp::Ensure => {
+                let rendering = self.render(intent)?;
+                self.sandbox_client(placement)
+                    .ensure_daemon_service_background(&rendering)
+                    .await
+            }
+            DeferredDaemonServiceOp::Delete => {
+                self.sandbox_client(placement)
+                    .delete_daemon_service(&intent.identity.environment_id)
+                    .await
+            }
+        }
     }
 
     async fn reapply_broker_policy(
