@@ -151,11 +151,11 @@ pub async fn resolve_org_quota_row(
             max_memory_mb: mem,
         }),
         Some(OrgQuotaRow {
-            plan_key: Some(plan_key),
+            plan_key: Some(_),
             plan_max_concurrent_sandboxes,
             ..
         }) => {
-            if plan_key == "max" {
+            if plan_max_concurrent_sandboxes.is_none() {
                 Ok(NO_QUOTA)
             } else {
                 let defaults = quota_defaults(pool).await?;

@@ -634,7 +634,9 @@ fn settlement_deferred(org: &OrganizationSettlementState, after_new_card: bool) 
         ) {
             return true;
         }
-        if matches!(org.billing_plan.as_str(), "pro" | "max") && !org.has_active_allowance_row {
+        if matches!(org.billing_plan.as_str(), "pro" | "max" | "ultra")
+            && !org.has_active_allowance_row
+        {
             return true;
         }
         let active_payg = org.billing_plan == "payg" && org.billing_status == "active";

@@ -37,8 +37,8 @@ pub(crate) const OAUTH_LINK_PATH: &str = "/login/link";
 /// The IdP sets this on the browser that started a sign-in needing a link
 /// confirmation; the confirmation completes only with it.
 pub(crate) const OAUTH_LINK_REQUESTER_COOKIE: &str = "codewire_oauth_link_requester";
-/// Plan selected on `/pricing` (`pro`, `max`, or `payg`), preserved across
-/// sign-up verification and OAuth so Step 2 highlights the user's choice.
+/// Plan selected on `/pricing` (`pro`, `max`, `ultra`, or `payg`), preserved
+/// across sign-up verification and OAuth so Step 2 highlights the user's choice.
 pub(crate) const ONBOARDING_PLAN_COOKIE: &str = "codewire_onboarding_plan";
 const ONBOARDING_PLAN_TTL_SECONDS: u32 = 24 * 60 * 60;
 
@@ -46,6 +46,7 @@ pub(crate) fn valid_onboarding_plan(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "pro" => Some("pro"),
         "max" => Some("max"),
+        "ultra" => Some("ultra"),
         "payg" => Some("payg"),
         _ => None,
     }

@@ -400,6 +400,7 @@ pub(crate) fn pending_plan_display(plan: &str) -> Option<&'static str> {
     match plan.trim().to_ascii_lowercase().as_str() {
         "pro" => Some("Pro"),
         "max" => Some("Max"),
+        "ultra" => Some("Ultra"),
         "payg" => Some("Pay as you go"),
         _ => None,
     }
@@ -1060,8 +1061,9 @@ struct PlanCardSummary {
 
 fn plan_card_summary(overview: &GetBillingOverviewResponse, default_card: &str) -> PlanCardSummary {
     let key = overview.plan.trim().to_ascii_lowercase();
-    let has_plan = matches!(key.as_str(), "payg" | "pro" | "max");
+    let has_plan = matches!(key.as_str(), "payg" | "pro" | "max" | "ultra");
     let plan_title = match key.as_str() {
+        "ultra" => "Ultra Plan",
         "max" => "Max Plan",
         "pro" => "Pro Plan",
         "payg" => "Pay as you go",
@@ -1086,6 +1088,7 @@ fn plan_card_summary(overview: &GetBillingOverviewResponse, default_card: &str) 
         format!("${}", top_up_euros(overview.plan_price_cents))
     } else {
         match key.as_str() {
+            "ultra" => "$500".to_owned(),
             "max" => "$100".to_owned(),
             "pro" => "$40".to_owned(),
             _ => "$0".to_owned(),
@@ -1125,9 +1128,9 @@ fn plan_card_summary(overview: &GetBillingOverviewResponse, default_card: &str) 
         )
     } else {
         match key.as_str() {
-            "max" => (16, 32, -1),
-            "pro" => (8, 16, 10),
-            _ => (8, 16, 3),
+            "ultra" | "max" => (16, 32, -1),
+            "pro" => (8, 16, 50),
+            _ => (8, 16, 10),
         }
     };
     let plan_limits_line = if max_conc < 0 {
@@ -1193,7 +1196,9 @@ fn card_save_charges_immediately(overview: &GetBillingOverviewResponse) -> bool 
             return false;
         }
         let plan = overview.plan.trim().to_ascii_lowercase();
-        if matches!(plan.as_str(), "pro" | "max") && overview.allowance_granted_nano_usd <= 0 {
+        if matches!(plan.as_str(), "pro" | "max" | "ultra")
+            && overview.allowance_granted_nano_usd <= 0
+        {
             return false;
         }
     }
@@ -1212,7 +1217,7 @@ pub(crate) fn overview_has_active_plan(overview: &GetBillingOverviewResponse) ->
     }
     let plan = overview.plan.trim().to_ascii_lowercase();
     let status = overview.status.trim().to_ascii_lowercase();
-    let has_named_plan = matches!(plan.as_str(), "payg" | "pro" | "max")
+    let has_named_plan = matches!(plan.as_str(), "payg" | "pro" | "max" | "ultra")
         && (status.is_empty() || matches!(status.as_str(), "active" | "trialing" | "past_due"));
     has_named_plan || overview.active_subscriptions > 0
 }
@@ -1510,7 +1515,7 @@ mod tests {
             status: "active".into(),
             max_vcpu: 8,
             max_memory_gib: 16,
-            max_concurrent_sandboxes: 3,
+            max_concurrent_sandboxes: 10,
             ..Default::default()
         };
         let payg = plan_card_summary(&payg_overview, "");
@@ -1520,9 +1525,33 @@ mod tests {
         assert_eq!(payg.plan_price_line, "$0 / month · Pay per second");
         assert_eq!(
             payg.plan_limits_line,
-            "Up to 3 concurrent sandboxes (8 vCPU / 16 GB max)."
+            "Up to 10 concurrent sandboxes (8 vCPU / 16 GB max)."
         );
         assert_eq!(payg.auto_top_up_summary, "Off");
+
+        let ultra_overview = GetBillingOverviewResponse {
+            plan: "ultra".into(),
+            status: "active".into(),
+            plan_price_cents: 50_000,
+            max_vcpu: 16,
+            max_memory_gib: 32,
+            max_concurrent_sandboxes: -1,
+            allowance_granted_nano_usd: 1_250_000_000_000,
+            allowance_drawn_nano_usd: 250_000_000_000,
+            ..Default::default()
+        };
+        let ultra = plan_card_summary(&ultra_overview, "Visa •••• 4242");
+        assert!(ultra.has_plan);
+        assert_eq!(ultra.plan_title, "Ultra Plan");
+        assert!(ultra.plan_price_line.contains("$500 / month"));
+        assert_eq!(
+            ultra.plan_limits_line,
+            "Unlimited concurrent sandboxes (16 vCPU / 32 GB max)."
+        );
+        assert!(ultra.has_allowance);
+        assert_eq!(ultra.allowance_granted, "$1250.00");
+        assert_eq!(ultra.allowance_remaining, "$1000.00");
+        assert_eq!(ultra.allowance_percent, 20);
     }
 
     #[test]
@@ -2062,7 +2091,7 @@ mod tests {
             .unwrap()
         };
         let off = render(None);
-        for promise in ["of compute", "sign up", "$50"] {
+        for promise in ["of compute", "sign up", "$50 "] {
             assert!(!off.contains(promise), "{promise}");
         }
         assert!(off.contains(

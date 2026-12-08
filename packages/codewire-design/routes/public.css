@@ -454,13 +454,13 @@ td.r, th.r { text-align: right; padding-right: 0; }
 .ptitle h1 { grid-column: 1 / 13; margin: 0; font: 500 var(--fs-d3)/var(--lh-d3) var(--f-sans); line-height: var(--lh-d3-snap); letter-spacing: var(--track-d3); }
 .ptitle .lede { grid-column: 4 / 13; }
 
-/* Local across the row, its text on the left and its feature list on the right; the three cloud plans side by side
+/* Local across the row, its text on the left and its feature list on the right; the four cloud plans in two rows of two
    below it; Custom across the row. The section has no visible heading, so it follows the page header with only the
    gap a heading leaves before its content. */
 .plans { padding-top: 0; }
 ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
-.plans .body { margin-top: 0; align-items: stretch; }   /* the three cloud plans stand the same height */
-.plan { grid-column: span 4; padding: var(--pad-y) var(--pad-x); box-shadow: var(--line-top); }
+.plans .body { margin-top: 0; align-items: stretch; }   /* cloud plans in each row stand the same height */
+.plan { grid-column: span 6; padding: var(--pad-y) var(--pad-x); box-shadow: var(--line-top); }
 .plan--local, .plan--wide { grid-column: 1 / -1; }
 .plan--local article { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--gap); align-items: start; }
 .plan-intro { display: grid; gap: var(--plan-title-gap); align-content: start; }
@@ -2476,7 +2476,7 @@ body[data-route="pricing"] .pricing-plan-wide {
 body[data-route="pricing"] .pricing-plan-intro { display: grid; gap: var(--space-l); align-content: start; min-width: 0; }
 body[data-route="pricing"] .pricing-cloud-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--bento-gap);
   list-style: none;
   margin: 0;

@@ -563,25 +563,27 @@ The rules are in `docs/CONFIGURATION.md`, "Operator notices".
   notice goes only to the operator, and never to the buyer.
 - **Observed:** not yet observed.
 
-## 13. `billing-plan-subscribe`: subscribe to Pro, Max or Pay as you go
+## 13. `billing-plan-subscribe`: subscribe to Pro, Max, Ultra or Pay as you go
 
-Issue: #6659. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
-"Plans and monthly allowances (#6659)".
+Issue: #6659, #7412. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
+"Plans and monthly allowances (#6659, #7412)".
 
 - **Entry points:** Step 2 of onboarding (`/{slug}/onboarding/plan`), the
   Billing page (`/{slug}/billing/`), and the refusal link from `cw create
   --cloud` when an organization has no plan.
 - **States to exercise:** subscribing to Pro ($40/mo, $100 compute) via Stripe
   Hosted Checkout; subscribing to Max ($100/mo, $250 compute) via Stripe Hosted
-  Checkout; selecting Pay as you go ($0/mo, 3 sandboxes) through the in-page
-  card setup modal; cancelling Checkout before completing; an `unlimited`
-  organization bypassing plan selection.
+  Checkout; subscribing to Ultra ($500/mo, $1,250 compute, #7412) via Stripe
+  Hosted Checkout; selecting Pay as you go ($0/mo, 10 sandboxes) through the
+  in-page card setup modal; cancelling Checkout before completing; an
+  `unlimited` organization bypassing plan selection.
 - **Driving it:** on a fresh metered organization, select each plan in Stripe
   test mode and verify the return path (`/{slug}/onboarding/plan/return`).
-- **Proof:** `GetBillingOverview` reports the active plan key (`pro`, `max`, or
-  `payg`), renewal period end (for Pro/Max), and included monthly allowance
-  (`$100` or `$250`). The Billing page top card shows the plan name and
-  `Active` badge on the same line as **Switch plan** and **Manage in Stripe**.
+- **Proof:** `GetBillingOverview` reports the active plan key (`pro`, `max`,
+  `ultra`, or `payg`), renewal period end (for Pro/Max/Ultra), and included
+  monthly allowance (`$100`, `$250`, or `$1,250`). The Billing page top card
+  shows the plan name and `Active` badge on the same line as **Switch plan**
+  and **Manage in Stripe**.
 - **Gotchas:** local VMs (`cw create --local`) never require a plan.
 - **Observed:**
   - Dev, 2026-12-08 (`c45393c1f1` / `77066b9dfb`, dashboard `sha256:d45bcf79fccd`
@@ -620,16 +622,18 @@ Issue: #6659. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
       `$20` top-up (`20,000,000,000` nano-USD).
     - **`unlimited` bypass:** visiting `/cw-bp-unlim-1208b/onboarding/plan`
       redirected immediately to `/cw-bp-unlim-1208b/`.
+  - Dev (#7412 Ultra checkout & allowance): not yet observed.
   - Production: not yet observed.
 
 ## 14. `billing-plan-allowance-draw`: monthly allowance draws before prepaid credit
 
-Issue: #6659.
+Issue: #6659, #7412.
 
-- **Entry points:** running a cloud Sandbox on Pro or Max, `cw cost`, and the
-  Billing page's monthly compute allowance meter.
+- **Entry points:** running a cloud Sandbox on Pro, Max or Ultra, `cw cost`,
+  and the Billing page's monthly compute allowance meter.
 - **States to exercise:** usage within the monthly allowance (`$100` Pro /
-  `$250` Max); usage exhausting the monthly allowance and spilling seamlessly
+  `$250` Max / `$1,250` Ultra); usage exhausting the monthly allowance and
+  spilling seamlessly
   into prepaid credit; automatic `$20` top-up triggering once both buckets
   reach `$0` (never while `organizations.cloud_activated_at IS NULL`, never
   while `organizations.pending_plan` is set, and never when a plan subscription
@@ -730,19 +734,23 @@ Issue: #6659.
 
 ## 16. `billing-plan-quotas`: plan concurrency, VM size and member caps
 
-Issue: #6659.
+Issue: #6659, #7412.
 
 - **Entry points:** `cw create --cloud`, `cw start`, dashboard Create Sandbox
   and Resize, and organization member invitations.
 - **States to exercise:**
   - no plan (`none`/`canceled`): `cw create --cloud` fails with `plan_required`
     and prints the plan URL while reminding that `cw create --local` is free;
-  - Pay as you go: 4th concurrent cloud Sandbox refused; VM above 8 vCPU / 16
-    GB RAM / 100 GB disk refused; inviting a 2nd member refused;
-  - Pro: 11th concurrent cloud Sandbox refused; VM above 8 vCPU / 16 GB RAM /
-    100 GB disk refused; inviting a 6th member refused;
+  - Pay as you go: 11th concurrent cloud Sandbox refused (up to 10 allowed,
+    #7412, not yet observed); VM above 8 vCPU / 16 GB RAM / 100 GB disk
+    refused; inviting a 2nd member refused;
+  - Pro: 51st concurrent cloud Sandbox refused (up to 50 allowed, #7412, not
+    yet observed); VM above 8 vCPU / 16 GB RAM / 100 GB disk refused; inviting
+    a 6th member refused;
   - Max: unlimited concurrent Sandboxes; up to 16 vCPU / 32 GB RAM / 200 GB
     disk allowed; unlimited teammates allowed;
+  - Ultra (#7412, not yet observed): unlimited concurrent Sandboxes; up to
+    16 vCPU / 32 GB RAM / 200 GB disk allowed; unlimited teammates allowed;
   - `unlimited` rate card or billing disabled: no plan cap enforced.
 - **Driving it:** attempt creates, resizes, and member invitations at and above
   each plan boundary.

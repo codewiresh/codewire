@@ -185,7 +185,7 @@ pub async fn ensure_stripe_price_id(
     Ok(stored.flatten().unwrap_or(price_id))
 }
 
-/// Opens a Stripe Checkout session in `subscription` mode for `pro` or `max`.
+/// Opens a Stripe Checkout session in `subscription` mode for `pro`, `max`, or `ultra`.
 pub async fn create_plan_checkout(
     state: &BillingState,
     user: &AuthUser,
@@ -195,9 +195,9 @@ pub async fn create_plan_checkout(
     cancel_url: &str,
 ) -> AppResult<String> {
     require_billing_admin(state, user, org_id).await?;
-    if !matches!(plan_key, "pro" | "max") {
+    if !matches!(plan_key, "pro" | "max" | "ultra") {
         return Err(AppError::BadRequest(
-            "plan must be \"pro\" or \"max\"".into(),
+            "plan must be \"pro\", \"max\", or \"ultra\"".into(),
         ));
     }
     state
@@ -556,7 +556,7 @@ async fn activate_payg_plan_db(pool: &PgPool, org_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Switches an organization between `payg`, `pro`, and `max`.
+/// Switches an organization between `payg`, `pro`, `max`, and `ultra`.
 pub async fn switch_organization_plan(
     state: &BillingState,
     user: &AuthUser,
@@ -566,9 +566,9 @@ pub async fn switch_organization_plan(
     cancel_url: &str,
 ) -> AppResult<SwitchedPlan> {
     require_billing_admin(state, user, org_id).await?;
-    if !matches!(target_plan, "payg" | "pro" | "max") {
+    if !matches!(target_plan, "payg" | "pro" | "max" | "ultra") {
         return Err(AppError::BadRequest(
-            "plan must be \"payg\", \"pro\", or \"max\"".into(),
+            "plan must be \"payg\", \"pro\", \"max\", or \"ultra\"".into(),
         ));
     }
 
@@ -644,7 +644,7 @@ pub async fn switch_organization_plan(
         });
     }
 
-    // Target is pro or max.
+    // Target is pro, max, or ultra.
     let Some(sub_id) = active_sub_id else {
         let checkout_url =
             create_plan_checkout(state, user, org_id, target_plan, success_url, cancel_url).await?;

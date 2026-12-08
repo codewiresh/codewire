@@ -106,11 +106,11 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         disk_gb: 10,
     };
 
-    // Pay as you go: 3 sandboxes, 8 vCPU / 16 GB RAM max.
+    // Pay as you go: 10 sandboxes, 8 vCPU / 16 GB RAM max.
     upsert_subscription(pool, org_id, "payg", "active").await;
     let payg_quota = get_org_quota(pool, org_id).await.unwrap();
-    assert_eq!(payg_quota.max_concurrent_sandbox, 3);
-    assert_eq!(payg_quota.max_concurrent_environments, 3);
+    assert_eq!(payg_quota.max_concurrent_sandbox, 10);
+    assert_eq!(payg_quota.max_concurrent_environments, 10);
 
     let mut tx = pool.begin().await.unwrap();
     admission::check_plan_in(
@@ -192,8 +192,8 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         &mut tx,
         org_id,
         OrgEnvironmentUsage {
-            active_total: 3,
-            active_sandbox: 3,
+            active_total: 10,
+            active_sandbox: 10,
             total_cpu: 0,
             total_memory_mb: 0,
         },
@@ -205,7 +205,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         ),
     )
     .await
-    .expect_err("PAYG refuses 4th concurrent sandbox");
+    .expect_err("PAYG refuses 11th concurrent sandbox");
     assert_eq!(coded_code(&err), Some("plan_sandbox_limit_reached"));
 
     // Non-platform (local/host) runtimes are never restricted by cloud plans.
@@ -224,18 +224,18 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .expect("host runtime bypasses cloud plan caps");
     tx.rollback().await.unwrap();
 
-    // Pro: 10 sandboxes, 8 vCPU / 16 GB RAM max.
+    // Pro: 50 sandboxes, 8 vCPU / 16 GB RAM max.
     upsert_subscription(pool, org_id, "pro", "active").await;
     let pro_quota = get_org_quota(pool, org_id).await.unwrap();
-    assert_eq!(pro_quota.max_concurrent_sandbox, 10);
+    assert_eq!(pro_quota.max_concurrent_sandbox, 50);
 
     let mut tx = pool.begin().await.unwrap();
     let err = admission::check_plan_in(
         &mut tx,
         org_id,
         OrgEnvironmentUsage {
-            active_total: 10,
-            active_sandbox: 10,
+            active_total: 50,
+            active_sandbox: 50,
             total_cpu: 0,
             total_memory_mb: 0,
         },
@@ -247,7 +247,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         ),
     )
     .await
-    .expect_err("Pro refuses 11th concurrent sandbox");
+    .expect_err("Pro refuses 51st concurrent sandbox");
     assert_eq!(coded_code(&err), Some("plan_sandbox_limit_reached"));
     tx.rollback().await.unwrap();
 
@@ -298,6 +298,35 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .await
     .expect_err("Max refuses 32 vCPU");
     assert_eq!(coded_code(&err), Some("plan_vm_size_exceeded"));
+    tx.rollback().await.unwrap();
+
+    // Ultra: unlimited concurrent sandboxes, 16 vCPU / 32 GB RAM max.
+    upsert_subscription(pool, org_id, "ultra", "active").await;
+    let ultra_quota = get_org_quota(pool, org_id).await.unwrap();
+    assert_eq!(ultra_quota.max_concurrent_sandbox, -1);
+    assert_eq!(ultra_quota.max_concurrent_environments, -1);
+    assert_eq!(ultra_quota.max_cpu_millicores, -1);
+    assert_eq!(ultra_quota.max_memory_mb, -1);
+
+    let mut tx = pool.begin().await.unwrap();
+    admission::check_plan_in(
+        &mut tx,
+        org_id,
+        OrgEnvironmentUsage {
+            active_total: 100,
+            active_sandbox: 100,
+            total_cpu: 0,
+            total_memory_mb: 0,
+        },
+        &req(
+            16_000,
+            32_768,
+            RuntimeBackend::Kubernetes,
+            CreditEnforcement::On,
+        ),
+    )
+    .await
+    .expect("Ultra admits 100 concurrent sandboxes at 16 vCPU / 32 GB");
     tx.rollback().await.unwrap();
 
     // Canceled subscription refuses cloud creates (via check_quota_in BEFORE credit_exhausted)
@@ -468,11 +497,15 @@ async fn db_plan_team_member_cap_enforces_payg_pro_and_max() {
             .unwrap();
     assert_eq!(still_pending, "pending");
 
-    // Max: unlimited members.
+    // Max & Ultra: unlimited members.
     upsert_subscription(pool, org_id, "max", "active").await;
     invite("m6")
         .await
         .expect("Max must allow inviting beyond 5 members");
+    upsert_subscription(pool, org_id, "ultra", "active").await;
+    invite("m7")
+        .await
+        .expect("Ultra must allow inviting beyond 5 members");
 
     sqlx::query("DELETE FROM org_invitations WHERE org_id = $1")
         .bind(org_id)

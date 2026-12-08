@@ -40,9 +40,9 @@ pub async fn reserve_plan(
 ) -> AppResult<String> {
     require_org_billing_admin(&state.pool, user, org_id).await?;
     let plan = plan_key.trim();
-    if !matches!(plan, "" | "payg" | "pro" | "max") {
+    if !matches!(plan, "" | "payg" | "pro" | "max" | "ultra") {
         return Err(AppError::BadRequest(
-            "plan must be \"\", \"payg\", \"pro\", or \"max\"".into(),
+            "plan must be \"\", \"payg\", \"pro\", \"max\", or \"ultra\"".into(),
         ));
     }
     if !plan.is_empty()
@@ -77,7 +77,7 @@ pub async fn reserve_plan(
     .bind(db_plan)
     .execute(&state.pool)
     .await?;
-    if matches!(plan, "pro" | "max")
+    if matches!(plan, "pro" | "max" | "ultra")
         && let Some(prev) = previous
         && !prev.cloud_activated
         && prev.pending_plan.as_deref() != Some(plan)
@@ -101,7 +101,7 @@ pub async fn reserve_plan(
 ///
 /// - `None`: no-op, returns empty plan/status.
 /// - `"payg"`: activates Pay as you go and clears `pending_plan`.
-/// - `"pro" | "max"`: starts the monthly subscription off-session on the saved
+/// - `"pro" | "max" | "ultra"`: starts the monthly subscription off-session on the saved
 ///   default card (or activates locally when Stripe is unconfigured). If the
 ///   card requires 3DS/confirmation or declines, `pending_plan` is cleared and
 ///   `payment_action_required = true` is returned so the organization still
@@ -156,7 +156,7 @@ pub async fn activate_pending_plan(
         });
     }
 
-    if !matches!(plan_key.as_str(), "pro" | "max") {
+    if !matches!(plan_key.as_str(), "pro" | "max" | "ultra") {
         clear_pending_plan(&state.pool, org_id).await?;
         return Ok(ActivatedPendingPlan::default());
     }

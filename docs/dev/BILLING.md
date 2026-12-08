@@ -169,26 +169,30 @@ Discounted and Unlimited (#5782).
   it started; it never shows a copied number. The usage documentation points
   to the pricing page.
 
-## Plans and monthly allowances (#6659)
+## Plans and monthly allowances (#6659, #7412)
 
-**Not yet built (#6659).** Journeys live in
+Journeys live in
 [`docs/journeys/billing-and-credits.md`](../journeys/billing-and-credits.md)
 and [`docs/journeys/onboarding.md`](../journeys/onboarding.md).
 
-Every metered Cloud organization runs on one of three USD plans defined in
+Every metered Cloud organization runs on one of four USD plans defined in
 `billing_plan_definitions`:
 
 - **`payg` (Pay as you go, $0/month):** no monthly allowance; requires a saved
   card and draws per-second usage directly from prepaid credit (`$20` default
-  automatic top-up). Up to 3 concurrent cloud Sandboxes, up to 8 vCPU / 16 GB
+  automatic top-up). Up to 10 concurrent cloud Sandboxes, up to 8 vCPU / 16 GB
   RAM / 100 GB disk per Sandbox, 1 member.
 - **`pro` (Pro, $40/month):** includes `$100/month` of cloud compute allowance
-  per billing cycle (does not roll over). Up to 10 concurrent cloud Sandboxes,
+  per billing cycle (does not roll over). Up to 50 concurrent cloud Sandboxes,
   up to 8 vCPU / 16 GB RAM / 100 GB disk per Sandbox, up to 5 team members.
 - **`max` (Max, $100/month):** includes `$250/month` of cloud compute
   allowance per billing cycle (does not roll over). Unlimited concurrent cloud
   Sandboxes, up to 16 vCPU / 32 GB RAM / 200 GB disk per Sandbox, unlimited
   team members.
+- **`ultra` (Ultra, $500/month, #7412, not yet observed):** includes
+  `$1,250/month` of cloud compute allowance per billing cycle (does not roll
+  over). Unlimited concurrent cloud Sandboxes, up to 16 vCPU / 32 GB RAM /
+  200 GB disk per Sandbox, unlimited team members.
 
 Metering draws each organization's running usage from its active
 `billing_plan_allowances` period row first, then from its non-expiring

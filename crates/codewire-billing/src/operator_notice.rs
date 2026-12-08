@@ -267,6 +267,7 @@ fn plan_display_label(plan_key: &str) -> &'static str {
     match plan_key.trim().to_ascii_lowercase().as_str() {
         "pro" => "Pro ($40/month)",
         "max" => "Max ($100/month)",
+        "ultra" => "Ultra ($500/month)",
         "payg" => "Pay as you go ($0/month)",
         _ => "Cloud",
     }

@@ -833,7 +833,7 @@ pub(super) async fn choose_plan_action(
     let waiting_activation = !identity.cloud_activated()
         || org.cloud_activation_pending
         || facts.cloud_activation_pending;
-    if waiting_activation && matches!(plan.as_str(), "payg" | "pro" | "max") {
+    if waiting_activation && matches!(plan.as_str(), "payg" | "pro" | "max" | "ultra") {
         return match billing_connect::reserve_plan(&state, cookie.clone(), org.id, plan).await {
             Ok(_) => {
                 let next =
@@ -872,7 +872,7 @@ pub(super) async fn choose_plan_action(
                 &headers,
             ),
         },
-        "pro" | "max" => {
+        "pro" | "max" | "ultra" => {
             let origin = state.public_origin.as_str().trim_end_matches('/');
             let flow_suffix = if org_only { "&flow=org" } else { "" };
             let success_url = format!(
@@ -1011,6 +1011,7 @@ pub(super) async fn payg_card_finish_action(
     let chosen_plan = match form.plan.trim().to_ascii_lowercase().as_str() {
         "pro" => "pro",
         "max" => "max",
+        "ultra" => "ultra",
         _ => "payg",
     };
     let org_only = is_org_only_flow(&identity, &query.flow);
@@ -1030,7 +1031,7 @@ pub(super) async fn payg_card_finish_action(
                 "Card saved, but saving your plan choice failed. Please try again.",
             );
         }
-    } else if matches!(chosen_plan, "pro" | "max") {
+    } else if matches!(chosen_plan, "pro" | "max" | "ultra") {
         // The account became activated while the waiting Pro/Max card modal was
         // open: the card is saved with $0 charged, so return to the activated
         // plan step with the chosen plan selected rather than activating PAYG.

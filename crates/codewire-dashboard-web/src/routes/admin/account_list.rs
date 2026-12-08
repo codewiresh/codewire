@@ -224,7 +224,7 @@ fn account_org_billing_summary(org: &AccountOrganizationResponse) -> String {
         return format!("{pending} reserved ($0 charged)");
     }
     let plan = org.billing_plan.trim().to_ascii_lowercase();
-    if matches!(plan.as_str(), "pro" | "max" | "payg")
+    if matches!(plan.as_str(), "pro" | "max" | "ultra" | "payg")
         && matches!(org.billing_status.as_str(), "active" | "trialing")
     {
         let label =

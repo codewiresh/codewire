@@ -621,7 +621,7 @@ pub(super) async fn switch_plan(
         return mutation_redirect(canonical_path, "", "not-authorized", &headers);
     }
     let target_plan = submission.plan.trim().to_ascii_lowercase();
-    if !matches!(target_plan.as_str(), "payg" | "pro" | "max") {
+    if !matches!(target_plan.as_str(), "payg" | "pro" | "max" | "ultra") {
         return mutation_redirect(canonical_path, "", "invalid-plan", &headers);
     }
     let origin = state.public_origin.as_str().trim_end_matches('/');
@@ -833,7 +833,7 @@ fn billing_error(value: &str) -> &'static str {
             "Too many tries at adding a card, so nothing was saved or charged. Try again later, or contact support."
         }
         "invalid-top-up" => "Enter a top-up amount from $5 to $1,000, with at most two decimals.",
-        "invalid-plan" => "Choose a valid billing plan (Pay as you go, Pro, or Max).",
+        "invalid-plan" => "Choose a valid billing plan (Pay as you go, Pro, Max, or Ultra).",
         "plan-precondition" => {
             "This plan change couldn't be completed right now. Make sure your subscription is active and a default payment method is saved, then try again."
         }
@@ -885,7 +885,7 @@ mod tests {
         );
         assert_eq!(
             billing_error("invalid-plan"),
-            "Choose a valid billing plan (Pay as you go, Pro, or Max)."
+            "Choose a valid billing plan (Pay as you go, Pro, Max, or Ultra)."
         );
         assert!(!billing_error("plan-precondition").is_empty());
         assert_eq!(

@@ -571,8 +571,8 @@ pub async fn billing_overview(
         .single()
         .expect("first of month is always valid");
     let usage = usage_sums(pool, org_id, month_start).await?;
-    let awaiting_plan_allowance =
-        matches!(effective.plan.as_str(), "pro" | "max") && allowance.granted_nano_usd == 0;
+    let awaiting_plan_allowance = matches!(effective.plan.as_str(), "pro" | "max" | "ultra")
+        && allowance.granted_nano_usd == 0;
     let settlement_deferred = effective.cloud_activation_pending
         || effective
             .pending_plan

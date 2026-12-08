@@ -108,26 +108,27 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
 - **Entry points:** Step 2 of onboarding (`/{slug}/onboarding/plan`), and any
   direct visit to `/{slug}/` sandbox routes while the organization has no
   active plan.
-- **States to exercise:** the 3 vertically stacked plan cards (**Pro** $40/mo
-  with $100 compute, up to 10 sandboxes, 8 vCPU / 16 GB RAM, up to 5 teammates;
+- **States to exercise:** the 4 vertically stacked plan cards (**Pro** $40/mo
+  with $100 compute, up to 50 sandboxes, 8 vCPU / 16 GB RAM, up to 5 teammates;
   **Max** $100/mo Recommended in green with $250 compute, unlimited sandboxes,
-  16 vCPU / 32 GB RAM, unlimited teammates; **Pay as you go** $0/mo with up to
-  3 sandboxes, card required) with hover/selection feedback across each plan
-  card; when arriving from `/pricing` via `/signup?plan=pro|max|payg`, the
-  chosen plan is preserved in a short-lived cookie through email verification
-  and OAuth and highlighted with a `Selected` badge on Step 2 until chosen or
-  skipped; while waiting for cloud activation, the subtitle states *"$0 charged
-  today — your card won't be billed until your account is activated. Local VMs
-  stay free forever."* and choosing Pro, Max, or PAYG opens the in-page Stripe
-  card modal saving the card securely with Stripe (`$0` charged today) and
-  recording `organizations.pending_plan` without starting a Stripe charge
-  (neither card finish, `credit_changes` notifications from `pending_plan`, nor
-  the settlement sweep ever charges automatic top-up or marks the organization
-  out of credit while `organizations.cloud_activated_at IS NULL`; Pro/Max retain
-  automatic top-up for spillover only after activation and monthly allowance
-  exhaustion, #6983); when
-  already activated, Pro/Max use Stripe Hosted Checkout and PAYG uses the
-  in-page card modal; during Stripe 3DS bank confirmation, the card dialog stays
+  16 vCPU / 32 GB RAM, unlimited teammates; **Ultra** $500/mo with $1,250
+  compute, unlimited sandboxes, 16 vCPU / 32 GB RAM, unlimited teammates
+  (#7412, not yet observed); **Pay as you go** $0/mo with up to 10 sandboxes,
+  card required) with hover/selection feedback across each plan
+  card; when arriving from `/pricing` via `/signup?plan=pro|max|ultra|payg`,
+  the chosen plan is preserved in a short-lived cookie through email
+  verification and OAuth and highlighted with a `Selected` badge on Step 2
+  until chosen or skipped; while waiting for cloud activation, the subtitle
+  states *"$0 charged today — your card won't be billed until your account is
+  activated. Local VMs stay free forever."* and choosing Pro, Max, Ultra, or
+  PAYG opens the in-page Stripe card modal saving the card securely with Stripe
+  (`$0` charged today) and recording `organizations.pending_plan` without
+  starting a Stripe charge (neither card finish, `credit_changes` notifications
+  from `pending_plan`, nor the settlement sweep ever charges automatic top-up
+  or marks the organization out of credit while `organizations.cloud_activated_at
+  IS NULL`; Pro/Max/Ultra retain automatic top-up for spillover only after
+  activation and monthly allowance exhaustion, #6983); when already activated,
+  Pro/Max/Ultra use Stripe Hosted Checkout and PAYG uses the in-page card modal; during Stripe 3DS bank confirmation, the card dialog stays
   centered in its mid-layer (`Plans` bottom → `Save a card` middle → 3DS bank
   confirmation top) with no panel jump or reorder; **Skip for now — don't add a card today** (below the
   plans) and **Skip adding a card** (inside the PAYG card modal) advance

@@ -355,12 +355,13 @@ impl OrgQuotaState {
             }
             .has_finite_usage_limit(env_type, backend);
         }
-        let active_max_plan = self.plan_key.as_deref() == Some("max")
+        let active_unlimited_plan = self.plan_key.is_some()
+            && self.max_concurrent_sandboxes.is_none()
             && matches!(
                 self.sub_status.as_deref(),
                 Some("active" | "trialing" | "past_due")
             );
-        !active_max_plan
+        !active_unlimited_plan
     }
 }
 
@@ -712,6 +713,12 @@ mod tests {
 
         active_max.sub_status = Some("canceled".into());
         assert!(active_max.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
+
+        let mut active_ultra = base_org_state("regular");
+        active_ultra.sub_status = Some("active".into());
+        active_ultra.plan_key = Some("ultra".into());
+        active_ultra.plan_display_name = Some("Ultra".into());
+        assert!(!active_ultra.requires_exclusive_org_lock("sandbox", RuntimeBackend::Kubernetes));
 
         let fallback_defaults = base_org_state("regular");
         assert!(

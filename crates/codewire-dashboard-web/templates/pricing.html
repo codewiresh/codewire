@@ -75,7 +75,7 @@
     <div class="tile tile--light pricing-hero-tile">
       <p class="kicker"><i aria-hidden="true"></i>Local VMs free forever · Cloud billed per second</p>
       <h1 class="pricing-hero-title" id="pricing-title">Pricing</h1>
-      <p class="pricing-hero-lead"><strong>Security isn’t an enterprise upsell.</strong> Local VMs are free forever, and every plan — from Local to Max — includes our Credentials + Secrets Proxy and Network Egress Controls.</p>
+      <p class="pricing-hero-lead"><strong>Security isn’t an enterprise upsell.</strong> Local VMs are free forever, and every plan — from Local to Ultra — includes our Credentials + Secrets Proxy and Network Egress Controls.</p>
       <div class="pill-row">
         <a class="pill pill--primary" href="#plans">View plans</a>
         <a class="pill pill--secondary" href="#compare">Compare plans</a>
@@ -145,7 +145,7 @@
         <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of compute when you sign up. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run. Card required.</p>
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
-          <li>Up to 3 concurrent sandboxes</li>
+          <li>Up to 10 concurrent sandboxes</li>
           <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
@@ -173,7 +173,7 @@
         <a class="pill pill--primary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>$100/mo included compute allowance</li>
-          <li>Up to 10 concurrent sandboxes</li>
+          <li>Up to 50 concurrent sandboxes</li>
           <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
           <li>Up to 5 teammates</li>
           <li>Credentials + Secrets Proxy included</li>
@@ -203,6 +203,33 @@
         <a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>$250/mo included compute allowance</li>
+          <li>Unlimited concurrent sandboxes</li>
+          <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
+          <li>Unlimited teammates</li>
+          <li>Credentials + Secrets Proxy included</li>
+          <li>Network Egress Controls included</li>
+        </ul>
+      </li>
+
+      <li class="tile tile--light pricing-plan-card">
+        <header class="pricing-plan-head">
+          <h3 id="plan-ultra-title">Ultra</h3>
+          <p class="pricing-plan-price">$500 / month</p>
+        </header>
+        <div class="pricing-multiplier">
+          <div class="pricing-multiplier-head">
+            <span>$500 paid</span>
+            <strong>$1,250 compute · 2.5×</strong>
+          </div>
+          <div class="pricing-multiplier-bar" aria-hidden="true">
+            <span class="pricing-multiplier-paid"></span>
+            <span class="pricing-multiplier-bonus"></span>
+          </div>
+        </div>
+        <p class="pricing-plan-copy">$1,250/mo of included cloud compute every billing cycle, with unlimited sandboxes and teammates.</p>
+        <a class="pill pill--primary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <ul class="pricing-feats">
+          <li>$1,250/mo included compute allowance</li>
           <li>Unlimited concurrent sandboxes</li>
           <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
           <li>Unlimited teammates</li>
@@ -252,12 +279,13 @@
             <th scope="col">Pay as you go<span>$0 / mo</span></th>
             <th scope="col">Pro<span>$40 / mo</span></th>
             <th scope="col" class="is-featured">Max<span>$100 / mo</span></th>
+            <th scope="col">Ultra<span>$500 / mo</span></th>
             <th scope="col">Custom<span>Talk to us</span></th>
           </tr>
         </thead>
         <tbody>
           <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="6">Security &amp; isolation <span class="pricing-compare-group-badge">Every plan</span></th>
+            <th scope="colgroup" colspan="7">Security &amp; isolation <span class="pricing-compare-group-badge">Every plan</span></th>
           </tr>
           <tr>
             <th scope="row">Credentials + Secrets Proxy<small>API keys and tokens stay outside the VM</small></th>
@@ -265,6 +293,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
@@ -274,6 +303,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
             <th scope="row">Dedicated Linux VM &amp; kernel<small>Full KVM / Apple Virtualization with Docker and systemd</small></th>
@@ -282,6 +312,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
             <th scope="row">SSO &amp; audit logs</th>
@@ -289,11 +320,12 @@
             <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
             <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
             <td class="is-featured"><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
 
           <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="6">Compute &amp; limits</th>
+            <th scope="colgroup" colspan="7">Compute &amp; limits</th>
           </tr>
           <tr>
             <th scope="row">Included monthly compute</th>
@@ -301,14 +333,16 @@
             <td>Per-second billing</td>
             <td>$100 / mo</td>
             <td class="is-featured">$250 / mo</td>
+            <td>$1,250 / mo</td>
             <td>Volume pricing</td>
           </tr>
           <tr>
             <th scope="row">Concurrent sandboxes</th>
             <td>Unlimited</td>
-            <td>Up to 3</td>
             <td>Up to 10</td>
+            <td>Up to 50</td>
             <td class="is-featured">Unlimited</td>
+            <td>Unlimited</td>
             <td>Unlimited</td>
           </tr>
           <tr>
@@ -317,6 +351,7 @@
             <td>8 vCPU · 16 GB · 100 GB</td>
             <td>8 vCPU · 16 GB · 100 GB</td>
             <td class="is-featured">16 vCPU · 32 GB · 200 GB</td>
+            <td>16 vCPU · 32 GB · 200 GB</td>
             <td>32 vCPU · 128 GB+</td>
           </tr>
           <tr>
@@ -326,10 +361,11 @@
             <td>Up to 5</td>
             <td class="is-featured">Unlimited</td>
             <td>Unlimited</td>
+            <td>Unlimited</td>
           </tr>
 
           <tr class="pricing-compare-group">
-            <th scope="colgroup" colspan="6">Platform &amp; deployment</th>
+            <th scope="colgroup" colspan="7">Platform &amp; deployment</th>
           </tr>
           <tr>
             <th scope="row">CLI, SDKs &amp; agent integrations<small>Python, TypeScript, Go, Rust, Claude, Codex, Cursor, and more</small></th>
@@ -337,6 +373,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
@@ -346,6 +383,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
             <th scope="row">Instant HTTPS preview URLs</th>
@@ -354,6 +392,7 @@
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
             <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
           </tr>
           <tr>
             <th scope="row">Deployment &amp; residency</th>
@@ -361,6 +400,7 @@
             <td>EU cloud (AMS / FRA)</td>
             <td>EU cloud (AMS / FRA)</td>
             <td class="is-featured">EU cloud (AMS / FRA)</td>
+            <td>EU cloud (AMS / FRA)</td>
             <td>EU &amp; US or self-hosted</td>
           </tr>
         </tbody>
@@ -371,6 +411,7 @@
             <td><a class="pill pill--secondary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start PAYG</a></td>
             <td><a class="pill pill--secondary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro</a></td>
             <td class="is-featured"><a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra</a></td>
             <td><a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-compare">Book a demo</a></td>
           </tr>
         </tfoot>
@@ -461,13 +502,13 @@
     </div>
     <dl class="pricing-faq-grid">
       <div><dt>Do local VMs cost anything?</dt><dd>No. A local VM runs on your own machine and is never billed. <a href="/docs/install">Download the Codewire CLI</a> to run sandboxes as local VMs.</dd></div>
-      <div><dt>Are Credentials + Secrets Proxy and Network Egress Controls on every plan?</dt><dd>Yes. Both are included on every level — Local, Pay as you go, Pro, Max, and Custom. Security controls are never gated behind an enterprise tier.</dd></div>
+      <div><dt>Are Credentials + Secrets Proxy and Network Egress Controls on every plan?</dt><dd>Yes. Both are included on every level — Local, Pay as you go, Pro, Max, Ultra, and Custom. Security controls are never gated behind an enterprise tier.</dd></div>
       <div><dt>Where do the sandboxes run?</dt><dd>On a private network of bare-metal machines in Amsterdam, Netherlands, and Frankfurt, Germany. Locations in the US are coming soon.</dd></div>
       <div><dt>How does billing work?</dt><dd>Your organization keeps a balance. Running sandboxes draw it down per second at the rates above. Paid plans include a monthly compute allowance.</dd></div>
       <div><dt>What do I get for free?</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of compute when you sign up, and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
       <div><dt>What happens if my balance runs out?</dt><dd>Without a card, or if a top-up fails, new sandboxes and starts are refused at once, and running sandboxes stop after 24 hours. Their storage is kept.</dd></div>
       <div><dt>Do credits expire?</dt><dd>No.</dd></div>
-      <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and teammates are included within your plan’s limit (unlimited on Max and Custom).</dd></div>
+      <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and teammates are included within your plan’s limit (unlimited on Max, Ultra, and Custom).</dd></div>
       <div><dt>What if I want to run Codewire myself?</dt><dd>Codewire is <a href="https://github.com/codewiresh/codewire">open source</a>. You can run it on a Kubernetes cluster. If you’d like our help, email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
     </dl>
   </section>

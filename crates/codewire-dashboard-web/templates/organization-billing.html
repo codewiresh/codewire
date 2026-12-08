@@ -60,7 +60,7 @@
               <div class="cw-plan-switch-row">
                 <div class="cw-plan-switch-info">
                   <strong>Pro · $40 / month</strong>
-                  <p>$100/mo compute · Up to 10 sandboxes · 8 vCPU, 16 GB RAM · Up to 5 teammates</p>
+                  <p>$100/mo compute · Up to 50 sandboxes · 8 vCPU, 16 GB RAM · Up to 5 teammates</p>
                 </div>
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
@@ -81,8 +81,19 @@
               </div>
               <div class="cw-plan-switch-row">
                 <div class="cw-plan-switch-info">
+                  <strong>Ultra · $500 / month</strong>
+                  <p>$1,250/mo compute · Unlimited sandboxes · 16 vCPU, 32 GB RAM · Unlimited teammates</p>
+                </div>
+                <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
+                  <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">
+                  <input type="hidden" name="plan" value="ultra">
+                  <button class="cw-button cw-button--outline cw-button--small" type="submit"{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %} disabled{% endif %}>{% if billing.plan_is_active && billing.plan_key == "ultra" && !billing.cancel_at_period_end %}Current{% else %}Choose Ultra{% endif %}</button>
+                </form>
+              </div>
+              <div class="cw-plan-switch-row">
+                <div class="cw-plan-switch-info">
                   <strong>Pay as you go · $0 / month</strong>
-                  <p>Pay per second · Up to 3 sandboxes · 8 vCPU, 16 GB RAM · No monthly fee</p>
+                  <p>Pay per second · Up to 10 sandboxes · 8 vCPU, 16 GB RAM · No monthly fee</p>
                 </div>
                 <form method="post" action="/{{ organization.slug }}/billing/_actions/switch-plan">
                   <input type="hidden" name="_csrf" value="{{ billing.csrf_token }}">

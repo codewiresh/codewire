@@ -381,7 +381,7 @@
     const plan = returned.get("plan") || "";
     if (returned.get("redirect_status") === "succeeded" && /^seti_[A-Za-z0-9]{1,64}$/.test(intent)) {
       const finishFields = { setup_intent: intent };
-      if (plan === "pro" || plan === "max" || plan === "payg") finishFields.plan = plan;
+      if (plan === "pro" || plan === "max" || plan === "ultra" || plan === "payg") finishFields.plan = plan;
       post(setup.dataset.cardFinish, finishFields)
         .then((answer) => {
           const next = safeLocation(answer.location);

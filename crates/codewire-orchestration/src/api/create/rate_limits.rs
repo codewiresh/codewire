@@ -34,7 +34,7 @@ pub(crate) fn classify_create_rate_limit_tier(
     has_payment_method: bool,
     rate_card: &str,
 ) -> DefaultTier {
-    let active_paid_plan = matches!(billing_plan.trim(), "payg" | "pro" | "max")
+    let active_paid_plan = matches!(billing_plan.trim(), "payg" | "pro" | "max" | "ultra")
         && matches!(billing_status.trim(), "active" | "trialing" | "past_due");
     if has_payment_method || billing_exempt || rate_card.trim() == "unlimited" || active_paid_plan {
         DefaultTier::Paid
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn inactive_or_canceled_paid_plans_without_card_stay_in_free_tier() {
-        for plan in ["payg", "pro", "max"] {
+        for plan in ["payg", "pro", "max", "ultra"] {
             for status in [
                 "none",
                 "",
@@ -164,7 +164,7 @@ mod tests {
             DefaultTier::Paid
         );
         // Active, trialing, or past_due paid plans elevate.
-        for plan in ["payg", "pro", "max"] {
+        for plan in ["payg", "pro", "max", "ultra"] {
             for status in ["active", "trialing", "past_due"] {
                 assert_eq!(
                     classify_create_rate_limit_tier(plan, status, false, false, "regular"),
