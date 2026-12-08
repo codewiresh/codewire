@@ -77,6 +77,7 @@ pub(super) fn identity(runtime_uid: &str) -> Identity {
         runtime_uid: runtime_uid.into(),
         runtime_name: "cw-pool-1000m-4096mi-10gi-78909fe3-x7k2p".into(),
         namespace: NAMESPACE.into(),
+        destroying_or_destroyed: false,
     }
 }
 
@@ -841,6 +842,100 @@ async fn db_a_running_member_that_resolves_to_no_environment_is_unbillable() -> 
             let reconciled = reconcile(&db.pool, &FakeRuntimeDriver::default(), &pending).await;
             ensure!(!reconciled.unbillable, "{expected}: {reconciled:?}");
         }
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// #7399: transitioning an environment into `destroying` / `desired_state =
+/// 'destroyed'` closes its open billing session at `last_observed_at`, and
+/// `billing_sessions::reconcile` / `open_or_heartbeat` never re-open or
+/// advance usage billing even if a direct warm-pool Pod stays Running while
+/// external cleanup stalls.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_destroying_environment_closes_open_session_and_never_bills_running_pod() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let bound_at = bind(&db.pool).await?;
+        sqlx::query("UPDATE environments SET state = 'running' WHERE id = $1")
+            .bind(ENV)
+            .execute(&db.pool)
+            .await?;
+
+        let t1 = bound_at + Duration::minutes(5);
+        ensure!(
+            open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), t1).await?
+                == SessionWrite::Opened
+        );
+
+        // Transitioning to `destroying` closes the open session at
+        // `last_observed_at` (never NOW()) immediately.
+        let lifecycle = crate::lifecycle::Service::for_pool(db.pool.clone());
+        let snap = crate::lifecycle::Snapshot {
+            id: ENV.into(),
+            state: "running".into(),
+            desired_state: "started".into(),
+            external_cleanup_complete: false,
+        };
+        ensure!(lifecycle.prepare_destroy(&snap).await?);
+        lifecycle.set_desired_state(ENV, "destroyed").await?;
+
+        let rows = sessions(&db.pool).await?;
+        ensure!(rows.len() == 1, "{rows:?}");
+        ensure!(rows[0].2 == Some(t1.trunc_subsecs(6)), "{rows:?}");
+        let end_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            end_reason.as_deref() == Some("environment_destroyed"),
+            "{end_reason:?}"
+        );
+
+        // Even while the Pod is still Running in K8s, neither `reconcile` nor
+        // `open_or_heartbeat` may open a new session or advance `last_observed_at`.
+        let running = member(Phase::Running, "");
+        let reconciled = reconcile(&db.pool, &FakeRuntimeDriver::default(), &running).await;
+        ensure!(!reconciled.unbillable && !reconciled.awaiting_bind);
+        let t2 = t1 + Duration::minutes(10);
+        ensure!(
+            open_or_heartbeat(&db.pool, &identity(SANDBOX), &resources(), t2).await?
+                == SessionWrite::AwaitingBind
+        );
+        let after = sessions(&db.pool).await?;
+        ensure!(after.len() == 1, "{after:?}");
+        ensure!(after[0].2 == Some(t1.trunc_subsecs(6)), "{after:?}");
+
+        // If an open session somehow lingers on a `destroying` row (e.g.
+        // predating this fix), `reconcile` closes it at `last_observed_at`
+        // instead of heartbeating it.
+        sqlx::query(
+            "UPDATE sandbox_running_sessions
+                SET ended_at = NULL, end_reason = NULL
+              WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .execute(&db.pool)
+        .await?;
+        reconcile(&db.pool, &FakeRuntimeDriver::default(), &running).await;
+        let closed = sessions(&db.pool).await?;
+        ensure!(closed.len() == 1, "{closed:?}");
+        ensure!(closed[0].2 == Some(t1.trunc_subsecs(6)), "{closed:?}");
+        let closed_reason: Option<String> = sqlx::query_scalar(
+            "SELECT end_reason FROM sandbox_running_sessions WHERE environment_id = $1",
+        )
+        .bind(ENV)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            closed_reason.as_deref() == Some("environment_destroyed"),
+            "{closed_reason:?}"
+        );
         Ok(())
     }
     .await;

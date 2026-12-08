@@ -430,8 +430,8 @@ impl ActivityAuthority {
             .execute(&mut *tx)
             .await?;
         }
-        let current_generation: Option<i64> = sqlx::query_scalar(
-            "SELECT environment_operation_generation
+        let current_env: Option<(i64, String)> = sqlx::query_as(
+            "SELECT environment_operation_generation, desired_state
                FROM environments
               WHERE id = $1
                 FOR UPDATE",
@@ -439,7 +439,7 @@ impl ActivityAuthority {
         .bind(environment_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(current_generation) = current_generation else {
+        let Some((current_generation, desired_state)) = current_env else {
             return Err(AuthorityLost.into());
         };
 
@@ -499,6 +499,26 @@ impl ActivityAuthority {
         match current_scheduled_at {
             Some(current) if scheduled_at_unix_nanos <= current => {
                 return Err(AuthorityLost.into());
+            }
+            None if current_generation != 0 && desired_state == "destroyed" => {
+                // Terminal destroy recovery (#7399): if an environment with
+                // `desired_state = 'destroyed'` lost its claim row for the
+                // current generation (e.g. from an out-of-band generation
+                // bump), allow a strictly newer run to advance past the
+                // highest previously recorded claim timestamp so external
+                // cleanup can delete leaked Pods/PVCs/Services and finalize
+                // `destroyed`.
+                let max_scheduled_at: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(scheduled_at_unix_nanos)
+                       FROM environment_operation_generation_claims
+                      WHERE environment_id = $1",
+                )
+                .bind(environment_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if max_scheduled_at.is_some_and(|max| scheduled_at_unix_nanos <= max) {
+                    return Err(AuthorityLost.into());
+                }
             }
             None if current_generation != 0 => return Err(AuthorityLost.into()),
             _ => {}

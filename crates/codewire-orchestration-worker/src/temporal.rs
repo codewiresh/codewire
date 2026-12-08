@@ -698,7 +698,11 @@ impl EnvironmentActivities {
         async move {
             let authority = match self.run_authority(&ctx, &cmd).await {
                 Ok(authority) => authority,
-                Err(error) if is_authority_lost(&error) => return Ok(ReconcileOutcome::Continue),
+                // This workflow run's cached generation or claim row has been
+                // superseded; it can never regain authority, so exit cleanly
+                // (returning `Destroyed`) instead of staying open and
+                // swallowing future reconcile/recovery signals (#7399).
+                Err(error) if is_authority_lost(&error) => return Ok(ReconcileOutcome::Destroyed),
                 Err(error) => return Err(error.into()),
             };
             let setup_identity = setup_activity_identity(&ctx, &cmd)?;
@@ -706,7 +710,7 @@ impl EnvironmentActivities {
                 return Ok(ReconcileOutcome::Continue);
             }
             run_cleanup_aware_environment_activity(ctx.clone(), async {
-                lifecycle::handle_environment_reconcile(
+                match lifecycle::handle_environment_reconcile(
                     &self.wctx,
                     &job_payload(&cmd, "environment.reconcile"),
                     &authority,
@@ -714,6 +718,10 @@ impl EnvironmentActivities {
                     ctx,
                 )
                 .await
+                {
+                    Err(error) if is_authority_lost(&error) => Ok(ReconcileOutcome::Destroyed),
+                    other => other,
+                }
             })
             .await
         }

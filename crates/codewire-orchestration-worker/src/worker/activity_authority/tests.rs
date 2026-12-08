@@ -1228,3 +1228,67 @@ async fn run_destroy_external_step_releases_db_lock_and_enforces_fencing() {
     .unwrap_err();
     assert!(is_authority_lost(&err));
 }
+
+/// #7399: a positive generation with no matching claim row stays `AuthorityLost`
+/// for non-destroyed environments (fencing invariant), but a terminal
+/// `desired_state = 'destroyed'` environment can still be claimed by a strictly
+/// newer run so external-cleanup recovery can delete leaked direct warm-pool
+/// Pods/PVCs/Services instead of looping every 30s forever.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn claim_recovers_missing_generation_claim_only_for_terminal_destroy() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("ignored DB test requires TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.unwrap();
+    let env_id = seed_environment(&pool).await;
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'running', desired_state = 'started',
+                environment_operation_generation = 0
+          WHERE id = $1",
+    )
+    .bind(&env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Generation 1 has a claim row at t=10; simulate an out-of-band bump to
+    // generation 2 without a claim row (pre-#7367 restore admission).
+    let gen1 = ActivityAuthority::claim(&pool, &env_id, "run-1", 10)
+        .await
+        .unwrap();
+    assert_eq!(gen1, 1);
+    sqlx::query("UPDATE environments SET environment_operation_generation = 2 WHERE id = $1")
+        .bind(&env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Non-destroyed environment still refuses to claim.
+    let non_destroy = ActivityAuthority::claim(&pool, &env_id, "run-2", 20)
+        .await
+        .unwrap_err();
+    assert!(is_authority_lost(&non_destroy));
+
+    // Once desired_state = 'destroyed', an older/equal scheduled_at is still
+    // rejected, while a strictly newer run advances to generation 3.
+    sqlx::query(
+        "UPDATE environments
+            SET state = 'destroying', desired_state = 'destroyed'
+          WHERE id = $1",
+    )
+    .bind(&env_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let stale_retry = ActivityAuthority::claim(&pool, &env_id, "run-stale", 10)
+        .await
+        .unwrap_err();
+    assert!(is_authority_lost(&stale_retry));
+
+    let recovered = ActivityAuthority::claim(&pool, &env_id, "run-destroy-recovery", 20)
+        .await
+        .unwrap();
+    assert_eq!(recovered, 3);
+}

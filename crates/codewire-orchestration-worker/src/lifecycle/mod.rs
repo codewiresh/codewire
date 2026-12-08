@@ -820,6 +820,16 @@ impl PgLifecycleStore {
         query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
         entry: LogEntry,
     ) -> anyhow::Result<u64> {
+        self.exec_logged_inner(env_id, query, entry, false).await
+    }
+
+    async fn exec_logged_inner(
+        &self,
+        env_id: &str,
+        query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+        entry: LogEntry,
+        close_billing_sessions: bool,
+    ) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         if let Some(authority) = &self.authority {
             authority.lock_transaction(&mut tx).await?;
@@ -830,9 +840,33 @@ impl PgLifecycleStore {
             return Ok(0);
         }
 
+        if close_billing_sessions {
+            Self::close_open_billing_sessions(&mut tx, env_id).await?;
+        }
         Self::append_log_and_journal(&mut tx, env_id, entry).await?;
         tx.commit().await?;
         Ok(tag.rows_affected())
+    }
+
+    /// Closes any open `sandbox_running_sessions` for an environment entering
+    /// destroy, capped at `last_observed_at` (#5675, #7399) so stalled
+    /// external cleanup cannot accrue indefinite usage billing.
+    async fn close_open_billing_sessions(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        env_id: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE sandbox_running_sessions
+                  SET ended_at = COALESCE(ended_at, last_observed_at), -- not NOW(): #5675
+                      end_reason = COALESCE(end_reason, 'environment_destroyed'),
+                      updated_at = NOW()
+                WHERE environment_id = $1
+                  AND ended_at IS NULL"#,
+        )
+        .bind(env_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     async fn append_log_and_journal(
@@ -939,7 +973,7 @@ impl LifecycleStore for PgLifecycleStore {
         to_state: &str,
     ) -> anyhow::Result<bool> {
         let rows = self
-            .exec_logged(
+            .exec_logged_inner(
                 env_id,
                 sqlx::query(
                     r#"UPDATE environments SET state = $1, state_changed_at = NOW()
@@ -958,6 +992,7 @@ impl LifecycleStore for PgLifecycleStore {
                         "to": to_state,
                     }),
                 },
+                matches!(to_state, "destroying" | "destroyed"),
             )
             .await?;
         Ok(rows == 1)
@@ -973,7 +1008,7 @@ impl LifecycleStore for PgLifecycleStore {
         // Go renders []string with %v: "[a b]".
         let from_disp = format!("[{}]", from_vec.join(" "));
         let rows = self
-            .exec_logged(
+            .exec_logged_inner(
                 env_id,
                 sqlx::query(
                     r#"UPDATE environments SET state = $3, state_changed_at = NOW()
@@ -992,6 +1027,7 @@ impl LifecycleStore for PgLifecycleStore {
                         "to": to_state,
                     }),
                 },
+                matches!(to_state, "destroying" | "destroyed"),
             )
             .await?;
         Ok(rows == 1)
@@ -1074,7 +1110,7 @@ impl LifecycleStore for PgLifecycleStore {
                 anyhow::bail!("environment is protected from deletion");
             }
         }
-        self.exec_logged(
+        self.exec_logged_inner(
             env_id,
             sqlx::query(
                 r#"UPDATE environments SET desired_state = $2, state_changed_at = NOW()
@@ -1088,6 +1124,7 @@ impl LifecycleStore for PgLifecycleStore {
                 message: format!("desired state -> {desired_state}"),
                 metadata: serde_json::json!({ "kind": "desired_state", "desired_state": desired_state }),
             },
+            desired_state == "destroyed",
         )
         .await?;
         Ok(())

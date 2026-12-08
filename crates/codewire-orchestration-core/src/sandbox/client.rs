@@ -3619,6 +3619,14 @@ impl SandboxClient {
                 pods.push(pod);
             }
         }
+        // Include every discovered workspace Pod name (e.g. direct warm-pool
+        // slots `cw-dpool-...` when no Sandbox CR or backend row exists) so
+        // their `<slot>-workspace` PVCs are deleted too (#7399).
+        for pod in &pods {
+            if !pod.name.is_empty() {
+                sandbox_names.insert(pod.name.clone());
+            }
+        }
         for pod in pods {
             match self
                 .pods()
@@ -3780,7 +3788,7 @@ impl SandboxClient {
             }
         }
 
-        let sandbox_names = if let Some(frozen) = teardown_state
+        let mut sandbox_names = if let Some(frozen) = teardown_state
             .as_deref()
             .filter(|s| s.sandboxes_absent)
             .and_then(|s| s.frozen_sandbox_names.as_ref())
@@ -3874,10 +3882,12 @@ impl SandboxClient {
             }
             pods_remaining = !pod_names.is_empty();
             for name in &pod_names {
+                sandbox_names.insert(name.clone());
                 resources.push(format!("Pod/{name}"));
             }
             if controllers_absent && let Some(state) = teardown_state.as_deref_mut() {
                 state.remaining_pods = Some(pod_names);
+                state.frozen_sandbox_names = Some(sandbox_names.clone());
             }
         }
 

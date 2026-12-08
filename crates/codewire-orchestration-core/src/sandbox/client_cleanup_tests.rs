@@ -875,3 +875,166 @@ async fn delete_environment_resources_keeps_full_scanning_until_controllers_exit
     // after PVC exited (tick 3 found PV, tick 4 proved PV gone).
     assert_eq!(lists.get("persistentvolumes"), Some(&2));
 }
+
+/// #7399: a claimed direct warm-pool Pod (`cw-dpool-...`) with no Sandbox CR
+/// and no `known_sandbox_name` hint must still have both its Pod and its
+/// `<slot>-workspace` PVC deleted and proven absent.
+#[tokio::test]
+async fn delete_environment_resources_deletes_direct_warm_pod_and_workspace_pvc_without_known_name()
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ENV_ID: &str = "env-direct-no-hint";
+    const SLOT_NAME: &str = "cw-dpool-2000m-8192mi-120gi-d6e5ee70-168511d7";
+    const PVC_NAME: &str = "cw-dpool-2000m-8192mi-120gi-d6e5ee70-168511d7-workspace";
+
+    let deleted: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let deleted_srv = Arc::clone(&deleted);
+    let pod_deleted = Arc::new(AtomicUsize::new(0));
+    let pvc_deleted = Arc::new(AtomicUsize::new(0));
+    let pod_deleted_srv = Arc::clone(&pod_deleted);
+    let pvc_deleted_srv = Arc::clone(&pvc_deleted);
+
+    let service = Router::new().fallback(move |req: Request<Body>| {
+        let deleted = Arc::clone(&deleted_srv);
+        let pod_deleted = Arc::clone(&pod_deleted_srv);
+        let pvc_deleted = Arc::clone(&pvc_deleted_srv);
+        async move {
+            let method = req.method().clone();
+            let path = req.uri().path().to_string();
+            let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+            let (status, body) = match method {
+                Method::DELETE => {
+                    let resource = segments
+                        .get(segments.len().saturating_sub(2))
+                        .copied()
+                        .unwrap_or("")
+                        .to_string();
+                    let name = segments.last().copied().unwrap_or("").to_string();
+                    if resource == "pods" && name == SLOT_NAME {
+                        pod_deleted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if resource == "persistentvolumeclaims" && name == PVC_NAME {
+                        pvc_deleted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    deleted.lock().unwrap().push((resource, name));
+                    (
+                        StatusCode::OK,
+                        json!({ "apiVersion": "v1", "kind": "Status", "status": "Success" }),
+                    )
+                }
+                Method::GET => {
+                    let tail = segments.last().copied().unwrap_or("");
+                    let parent = segments
+                        .get(segments.len().saturating_sub(2))
+                        .copied()
+                        .unwrap_or("");
+                    match (parent, tail) {
+                        (_, "pods") => {
+                            if pod_deleted.load(Ordering::SeqCst) == 0 {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PodList",
+                                        "items": [{
+                                            "metadata": {
+                                                "name": SLOT_NAME,
+                                                "uid": "pod-uid-7399",
+                                                "labels": {
+                                                    "codewire.sh/environment-id": ENV_ID,
+                                                    "codewire.sh/direct-warm-pool": "cw-pool-2000m-8192mi-120gi-d6e5ee70"
+                                                }
+                                            }
+                                        }]
+                                    }),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    json!({ "apiVersion": "v1", "kind": "PodList", "items": [] }),
+                                )
+                            }
+                        }
+                        (_, "persistentvolumeclaims") => {
+                            if pvc_deleted.load(Ordering::SeqCst) == 0 {
+                                // Unlabeled warm-pool PVC matched solely via `<slot>-workspace`.
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PersistentVolumeClaimList",
+                                        "items": [{
+                                            "metadata": {
+                                                "name": PVC_NAME,
+                                                "uid": "pvc-uid-7399"
+                                            }
+                                        }]
+                                    }),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    json!({
+                                        "apiVersion": "v1",
+                                        "kind": "PersistentVolumeClaimList",
+                                        "items": []
+                                    }),
+                                )
+                            }
+                        }
+                        (
+                            _,
+                            "sandboxclaims"
+                            | "sandboxes"
+                            | "sandboxtemplates"
+                            | "sandboxwarmpools"
+                            | "services"
+                            | "networkpolicies"
+                            | "secrets",
+                        ) => (StatusCode::OK, json!({ "items": [] })),
+                        _ => (
+                            StatusCode::NOT_FOUND,
+                            json!({
+                                "kind": "Status",
+                                "apiVersion": "v1",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            }),
+                        ),
+                    }
+                }
+                _ => (StatusCode::OK, json!({})),
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+    client
+        .delete_environment_resources_with_recorded_storage(
+            ENV_ID,
+            "",
+            None,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    let deleted = deleted.lock().unwrap();
+    assert!(
+        deleted.contains(&("pods".into(), SLOT_NAME.into())),
+        "expected direct warm-pool Pod to be deleted, got {deleted:?}"
+    );
+    assert!(
+        deleted.contains(&("persistentvolumeclaims".into(), PVC_NAME.into())),
+        "expected direct warm-pool workspace PVC to be deleted, got {deleted:?}"
+    );
+}

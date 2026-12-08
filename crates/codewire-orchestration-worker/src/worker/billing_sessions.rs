@@ -65,6 +65,9 @@ pub(crate) struct Identity {
     pub(crate) runtime_uid: String,
     pub(crate) runtime_name: String,
     pub(crate) namespace: String,
+    /// True once the environment has entered `destroying`/`destroyed` or its
+    /// `desired_state` is `destroyed`: never open or advance billing (#7399).
+    pub(crate) destroying_or_destroyed: bool,
 }
 
 #[derive(Debug)]
@@ -270,16 +273,24 @@ async fn resolve_identity(
         return Ok(IdentityResolution::NotManaged);
     }
 
-    let row = sqlx::query("SELECT org_id, isolation_tier FROM environments WHERE id = $1")
-        .bind(&env_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| anyhow::anyhow!("resolve environment billing identity: {e}"))?;
+    let row = sqlx::query(
+        "SELECT org_id, isolation_tier, state, desired_state
+           FROM environments
+          WHERE id = $1",
+    )
+    .bind(&env_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("resolve environment billing identity: {e}"))?;
     let Some(row) = row else {
         return Ok(IdentityResolution::Unresolved("environment_not_found"));
     };
     let stored_org_id: String = row.try_get(0).unwrap_or_default();
     let runtime_tier: String = row.try_get(1).unwrap_or_default();
+    let env_state: String = row.try_get(2).unwrap_or_default();
+    let desired_state: String = row.try_get(3).unwrap_or_default();
+    let destroying_or_destroyed =
+        matches!(env_state.as_str(), "destroying" | "destroyed") || desired_state == "destroyed";
     if org_id.is_empty() {
         org_id = stored_org_id;
     } else if org_id != stored_org_id {
@@ -301,6 +312,7 @@ async fn resolve_identity(
         runtime_uid: runtime_uid.to_string(),
         runtime_name: runtime_name.to_string(),
         namespace: namespace.to_string(),
+        destroying_or_destroyed,
     }))
 }
 
@@ -331,7 +343,7 @@ pub(crate) async fn open_or_heartbeat(
     observed_at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<SessionWrite> {
     let refreshed = sqlx::query(
-        r#"UPDATE sandbox_running_sessions SET
+        r#"UPDATE sandbox_running_sessions s SET
                environment_id = $1,
                organization_id = $2,
                runtime_name = $4,
@@ -341,9 +353,15 @@ pub(crate) async fn open_or_heartbeat(
                disk_gib = $8,
                runtime_class = $9,
                runtime_tier = $10,
-               last_observed_at = GREATEST(last_observed_at, $11),
+               last_observed_at = GREATEST(s.last_observed_at, $11),
                updated_at = $11
-           WHERE runtime_type = 'sandbox' AND runtime_uid = $3 AND ended_at IS NULL"#,
+           FROM environments e
+           WHERE s.runtime_type = 'sandbox'
+             AND s.runtime_uid = $3
+             AND s.ended_at IS NULL
+             AND e.id = $1
+             AND e.state NOT IN ('destroying', 'destroyed')
+             AND e.desired_state <> 'destroyed'"#,
     )
     .bind(&id.environment_id)
     .bind(&id.org_id)
@@ -367,6 +385,10 @@ pub(crate) async fn open_or_heartbeat(
         r#"WITH bound AS (
                SELECT w.bound_at
                  FROM sandbox_environment_backend b
+                 JOIN environments e
+                   ON e.id = b.environment_id
+                  AND e.state NOT IN ('destroying', 'destroyed')
+                  AND e.desired_state <> 'destroyed'
                  JOIN sandbox_workspace_bindings w
                    ON w.environment_id = b.environment_id
                   AND w.pod_uid = b.pod_uid
@@ -454,6 +476,33 @@ async fn close_by_uid(
     Ok(())
 }
 
+/// Closes any open session for `runtime_uid` at its `last_observed_at`
+/// (never advancing past what was already observed running, #5675 / #7399).
+async fn close_at_last_observed_by_uid(
+    pool: &PgPool,
+    runtime_uid: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    if runtime_uid.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"UPDATE sandbox_running_sessions
+              SET ended_at = COALESCE(ended_at, last_observed_at),
+                  end_reason = COALESCE(end_reason, $1),
+                  updated_at = NOW()
+            WHERE runtime_type = 'sandbox'
+              AND runtime_uid = $2
+              AND ended_at IS NULL"#,
+    )
+    .bind(reason)
+    .bind(runtime_uid)
+    .execute(pool)
+    .await
+    .map_err(|e| anyhow::anyhow!("close sandbox session at last observed: {e}"))?;
+    Ok(())
+}
+
 /// Mirrors `Store.ListOpen`: open rows in (or across, when `namespace` is
 /// empty) the namespace, for the recovery sweep.
 async fn list_open(pool: &PgPool, namespace: &str) -> anyhow::Result<Vec<OpenSession>> {
@@ -532,6 +581,22 @@ async fn reconcile(
             return Reconciled::default();
         }
     };
+    if id.destroying_or_destroyed {
+        // An environment in `destroying`/`destroyed` (or with
+        // `desired_state = 'destroyed'`) must never accrue further usage
+        // billing even if its Pod is still Running while external cleanup
+        // runs or stalls (#7399). Close any lingering open session at its
+        // last observed timestamp (#5675).
+        if let Err(e) = close_at_last_observed_by_uid(pool, uid, "environment_destroyed").await {
+            tracing::error!(
+                environment_id = id.environment_id,
+                sandbox = name,
+                error = %e,
+                "billing-session: close session for destroying environment"
+            );
+        }
+        return Reconciled::default();
+    }
     let now = chrono::Utc::now();
     match phase {
         Phase::Running => {
