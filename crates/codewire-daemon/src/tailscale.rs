@@ -46,6 +46,9 @@ const POLL_FAST_INTERVAL: Duration = Duration::from_secs(2);
 const POLL_STEADY_INTERVAL: Duration = Duration::from_secs(15);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(5);
 const WIF_UP_TIMEOUT: Duration = Duration::from_secs(35);
+// Warm-pool Sandboxes can run `tailscale up` before hosted egress DNS finishes
+// switching from the warm-pool locked policy to the Sandbox's policy.
+const WIF_TRANSIENT_RETRY_DELAYS: &[Duration] = &[Duration::from_secs(2), Duration::from_secs(4)];
 
 /// Observed Tailscale runtime state sent back to orchestration via
 /// `WorkspaceBindingService.ReportTailscaleStatus`.
@@ -157,9 +160,10 @@ struct RawTailscaleStatus {
     #[serde(rename = "BackendState", default)]
     backend_state: String,
     #[serde(rename = "AuthURL", default)]
-    auth_url: String,
+    auth_url: Option<String>,
+    // `tailscale status --json` emits `"TailscaleIPs": null` before login completes.
     #[serde(rename = "TailscaleIPs", default)]
-    tailscale_ips: Vec<String>,
+    tailscale_ips: Option<Vec<String>>,
     #[serde(rename = "CurrentTailnet", default)]
     current_tailnet: Option<RawCurrentTailnet>,
     #[serde(rename = "Self", default)]
@@ -169,15 +173,15 @@ struct RawTailscaleStatus {
 #[derive(Deserialize)]
 struct RawCurrentTailnet {
     #[serde(rename = "Name", default)]
-    name: String,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RawSelfNode {
     #[serde(rename = "DNSName", default)]
-    dns_name: String,
+    dns_name: Option<String>,
     #[serde(rename = "Relay", default)]
-    relay: String,
+    relay: Option<String>,
 }
 
 /// Parse `tailscale status --json` output into a status report for `generation`.
@@ -188,30 +192,35 @@ pub fn parse_tailscale_status_json(
     let parsed: RawTailscaleStatus = serde_json::from_str(raw_json).ok()?;
     let tailnet_name = parsed
         .current_tailnet
-        .map(|t| t.name.trim().to_owned())
+        .and_then(|t| t.name)
+        .map(|name| name.trim().to_owned())
         .filter(|s| !s.is_empty());
     let tailscale_ip = parsed
         .tailscale_ips
+        .unwrap_or_default()
         .into_iter()
         .map(|ip| ip.trim().to_owned())
         .find(|ip| !ip.is_empty());
     let magic_dns = parsed
         .self_node
         .as_ref()
-        .map(|node| node.dns_name.trim().trim_end_matches('.').to_owned())
+        .and_then(|node| node.dns_name.as_deref())
+        .map(|name| name.trim().trim_end_matches('.').to_owned())
         .filter(|s| !s.is_empty());
     let transport = parsed.self_node.as_ref().map(|node| {
-        let relay = node.relay.trim();
+        let relay = node.relay.as_deref().unwrap_or("").trim();
         if relay.is_empty() {
             "Direct".to_owned()
         } else {
             format!("DERP ({relay})")
         }
     });
-    let auth_url = {
-        let trimmed = parsed.auth_url.trim();
-        (trimmed.starts_with("https://") && trimmed.len() <= 1024).then(|| trimmed.to_owned())
-    };
+    let auth_url = parsed
+        .auth_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|trimmed| trimmed.starts_with("https://") && trimmed.len() <= 1024)
+        .map(ToOwned::to_owned);
 
     match parsed.backend_state.as_str() {
         "Running" => Some(TailscaleStatusUpdate {
@@ -483,56 +492,64 @@ async fn start_tailscale<S: IdentityTokenSource>(
                 }
             };
             let jwt_path = runtime_dir.join(JWT_FILE_NAME);
-            if let Err(error) = write_private_file(&jwt_path, token.token.as_bytes()).await {
-                managed.stop().await;
-                return Err(("jwt_write_failed".to_owned(), error));
-            }
             let args = build_tailscale_up_args(&socket_path, target, Some(&jwt_path));
-            let up_result = tokio::time::timeout(
-                WIF_UP_TIMEOUT,
-                Command::new("tailscale").args(&args).output(),
-            )
-            .await;
-            // Always delete the one-shot JWT file immediately after `tailscale up`.
-            let _ = tokio::fs::remove_file(&jwt_path).await;
-
-            match up_result {
-                Ok(Ok(output)) if output.status.success() => Ok(managed),
-                Ok(Ok(output)) => {
-                    // Check if the node actually registered and is awaiting machine approval.
-                    if let Some(status) = query_status(&socket_path, target.generation).await
-                        && matches!(status.status, "connected" | "needs_approval")
-                    {
-                        return Ok(managed);
-                    }
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                    let detail = if stderr.is_empty() {
-                        format!("tailscale up exited with {}", output.status)
-                    } else {
-                        stderr
-                    };
-                    managed.stop().await;
-                    Err(("tailscale_up_failed".to_owned(), detail))
+            let up_outcome = run_wif_up_with_retry(WIF_TRANSIENT_RETRY_DELAYS, || async {
+                if let Err(error) = write_private_file(&jwt_path, token.token.as_bytes()).await {
+                    return Err(("jwt_write_failed".to_owned(), error, false));
                 }
-                Ok(Err(error)) => {
-                    managed.stop().await;
-                    Err((
+                let up_result = tokio::time::timeout(
+                    WIF_UP_TIMEOUT,
+                    Command::new("tailscale").args(&args).output(),
+                )
+                .await;
+                // Always delete the one-shot JWT file immediately after `tailscale up`.
+                let _ = tokio::fs::remove_file(&jwt_path).await;
+
+                match up_result {
+                    Ok(Ok(output)) if output.status.success() => Ok(()),
+                    Ok(Ok(output)) => {
+                        // Check if the node actually registered and is awaiting machine approval.
+                        if let Some(status) = query_status(&socket_path, target.generation).await
+                            && matches!(status.status, "connected" | "needs_approval")
+                        {
+                            return Ok(());
+                        }
+                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                        let detail = if stderr.is_empty() {
+                            format!("tailscale up exited with {}", output.status)
+                        } else {
+                            stderr
+                        };
+                        let retryable = is_transient_tailscale_up_error(&detail);
+                        Err(("tailscale_up_failed".to_owned(), detail, retryable))
+                    }
+                    Ok(Err(error)) => Err((
                         "tailscale_cli_failed".to_owned(),
                         format!("could not run tailscale up: {error}"),
-                    ))
-                }
-                Err(_) => {
-                    // Timed out — check if waiting on machine approval before failing.
-                    if let Some(status) = query_status(&socket_path, target.generation).await
-                        && matches!(status.status, "connected" | "needs_approval")
-                    {
-                        return Ok(managed);
+                        false,
+                    )),
+                    Err(_) => {
+                        // Timed out — check if waiting on machine approval before failing.
+                        if let Some(status) = query_status(&socket_path, target.generation).await
+                            && matches!(status.status, "connected" | "needs_approval")
+                        {
+                            return Ok(());
+                        }
+                        Err((
+                            "tailscale_up_timeout".to_owned(),
+                            "tailscale up timed out waiting to join the tailnet".to_owned(),
+                            false,
+                        ))
                     }
+                }
+            })
+            .await;
+
+            match up_outcome {
+                Ok(()) => Ok(managed),
+                Err(error) => {
                     managed.stop().await;
-                    Err((
-                        "tailscale_up_timeout".to_owned(),
-                        "tailscale up timed out waiting to join the tailnet".to_owned(),
-                    ))
+                    Err(error)
                 }
             }
         }
@@ -647,6 +664,48 @@ fn refusal_message(refusal: IdentityRefusal) -> String {
             "Organization OIDC signing key is not published yet; retry shortly".to_owned()
         }
         other => format!("could not mint Sandbox OIDC token ({})", other.name()),
+    }
+}
+
+fn is_transient_tailscale_up_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "no such host",
+        "temporary failure in name resolution",
+        "i/o timeout",
+        "connection refused",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+async fn run_wif_up_with_retry<F, Fut>(
+    retry_delays: &[Duration],
+    mut attempt: F,
+) -> Result<(), (String, String)>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), (String, String, bool)>>,
+{
+    let mut retries = retry_delays.iter().copied();
+    loop {
+        match attempt().await {
+            Ok(()) => return Ok(()),
+            Err((code, detail, true)) => {
+                if let Some(delay) = retries.next() {
+                    tracing::warn!(
+                        error = %detail,
+                        delay_secs = delay.as_secs(),
+                        "transient tailscale up failure during boot; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                return Err((code, detail));
+            }
+            Err((code, detail, false)) => return Err((code, detail)),
+        }
     }
 }
 
@@ -765,5 +824,99 @@ mod tests {
         }"#;
         let parsed = parse_tailscale_status_json(5, approval).unwrap();
         assert_eq!(parsed.status, "needs_approval");
+    }
+
+    #[test]
+    fn parses_needs_login_with_null_tailscale_ips_and_null_tailnet() {
+        let login = r#"{
+            "BackendState": "NeedsLogin",
+            "AuthURL": "https://login.tailscale.com/a/gddf07f697d61d676",
+            "TailscaleIPs": null,
+            "CurrentTailnet": null,
+            "Self": {"DNSName": "", "Relay": ""}
+        }"#;
+        let parsed = parse_tailscale_status_json(6, login).unwrap();
+        assert_eq!(parsed.generation, 6);
+        assert_eq!(parsed.status, "needs_login");
+        assert_eq!(
+            parsed.auth_url.as_deref(),
+            Some("https://login.tailscale.com/a/gddf07f697d61d676")
+        );
+        assert!(parsed.tailscale_ip.is_none());
+        assert!(parsed.tailnet_name.is_none());
+    }
+
+    #[tokio::test]
+    async fn wif_retry_recovers_after_transient_dns_error() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let result = run_wif_up_with_retry(
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            || {
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        let detail =
+                            "dial tcp: lookup headscale.example.test on 192.0.2.1:53: no such host";
+                        Err((
+                            "tailscale_up_failed".to_owned(),
+                            detail.to_owned(),
+                            is_transient_tailscale_up_error(detail),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wif_retry_does_not_retry_non_transient_error_and_bounds_transient_attempts() {
+        let non_transient_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let non_transient = run_wif_up_with_retry(
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            || {
+                non_transient_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    let detail = "failed to exchange JWT: invalid_grant";
+                    Err((
+                        "tailscale_up_failed".to_owned(),
+                        detail.to_owned(),
+                        is_transient_tailscale_up_error(detail),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(non_transient.is_err());
+        assert_eq!(
+            non_transient_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let transient_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let exhausted = run_wif_up_with_retry(
+            &[Duration::from_millis(1), Duration::from_millis(1)],
+            || {
+                transient_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {
+                    let detail = "lookup headscale.example.test on 192.0.2.1:53: no such host";
+                    Err((
+                        "tailscale_up_failed".to_owned(),
+                        detail.to_owned(),
+                        is_transient_tailscale_up_error(detail),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(exhausted.is_err());
+        assert_eq!(
+            transient_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
     }
 }

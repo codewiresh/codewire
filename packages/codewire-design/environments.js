@@ -384,6 +384,7 @@
       if (form.querySelector("[data-create-preset]")) regions.push("[data-create-preset]");
       if (form.querySelector("[data-create-snapshot]")) regions.push("[data-create-snapshot]");
       if (form.querySelector("[data-sandbox-network-options]")) regions.push("[data-sandbox-network-options]");
+      if (form.querySelector("[data-sandbox-tailscale-options]")) regions.push("[data-sandbox-tailscale-options]");
       const updates = regions.map((selector) => {
         const current = form.querySelectorAll(selector);
         const next = replacement.querySelectorAll(selector);
@@ -395,7 +396,7 @@
       form.dataset.createOptionsLoading = "false";
       form.querySelector('[type="submit"]')?.removeAttribute("disabled");
       wireGithubBrowsers();
-      form.dispatchEvent(new Event("codewire:sandbox-choices-loaded"));
+      form.dispatchEvent(new Event("codewire:sandbox-choices-loaded", { bubbles: true }));
     } catch (error) {
       if (state.sequence !== sequence || state.suspended || !form.isConnected) return;
       // The same transient failures as repositories retry twice on their own.

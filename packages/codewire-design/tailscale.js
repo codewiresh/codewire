@@ -216,5 +216,6 @@
   };
   document.addEventListener("htmx:afterSwap", wireAll);
   document.addEventListener("codewire:drawer-replaced", wireAll);
+  document.addEventListener("codewire:sandbox-choices-loaded", wireAll);
   wireAll();
 })();

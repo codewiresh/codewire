@@ -952,6 +952,7 @@ fn proto_organization_overview(
             automations: value.automations,
             gvisor_environments: value.gvisor_environments,
             assistant_channels: value.assistant_channels,
+            tailscale: value.tailscale,
             ..Default::default()
         })
         .into(),
@@ -1241,5 +1242,60 @@ mod tests {
         .unwrap();
 
         assert!(audit_log.metadata.as_option().is_none());
+    }
+
+    #[test]
+    fn organization_overview_preserves_tailscale_flag() {
+        for enabled in [false, true] {
+            let response = proto_organization_overview(AdminOrganizationOverview {
+                id: "org-1".into(),
+                name: "Example".into(),
+                slug: "example".into(),
+                created_at: None,
+                dedicated_cpu: false,
+                agent_chat: true,
+                automations: false,
+                gvisor_environments: false,
+                assistant_channels: false,
+                tailscale: enabled,
+                members: Vec::new(),
+                billing: admin::AdminOrganizationBilling {
+                    billing_plan: "none".into(),
+                    billing_status: "none".into(),
+                    billing_exempt: false,
+                    effective_plan: "none".into(),
+                    subscriptions: Vec::new(),
+                },
+                credit: admin::credit::AdminOrganizationCredit {
+                    rate_card: "regular".into(),
+                    balance_nano_eur: 0,
+                    auto_top_up_enabled: false,
+                    auto_top_up_cents: 0,
+                    recent: Vec::new(),
+                },
+                quota: admin::AdminOrganizationEnvironmentQuota {
+                    organization_id: "org-1".into(),
+                    explicit: None,
+                    effective: admin::AdminEnvironmentQuota {
+                        max_concurrent_environments: 1,
+                        max_concurrent_sandbox: 1,
+                        max_cpu_millicores: 1000,
+                        max_memory_mb: 1024,
+                    },
+                },
+                usage: admin::AdminOrganizationUsage {
+                    active_environments: 0,
+                    active_sandboxes: 0,
+                    cpu_millicores: 0,
+                    memory_mb: 0,
+                },
+                api_keys: Vec::new(),
+            });
+            let org = response
+                .organization
+                .as_option()
+                .expect("overview response carries organization");
+            assert_eq!(org.tailscale, enabled);
+        }
     }
 }

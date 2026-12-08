@@ -1272,3 +1272,56 @@ test("the Create drawer is modal and returns focus to its opener", async ({ page
   await expect(layer).toBeHidden();
   await expect(trigger).toBeFocused();
 });
+
+test("late Create choices hydrate organization Tailscale connections and re-wire Tailscale controls", async ({ page }) => {
+  const url = fixtureUrl();
+  const tailscaleScript = '<script src="../../tailscale.js" defer></script>';
+  const tailscaleShell = `
+    <div data-sandbox-tailscale-options>
+      <p data-ts-locked-warning hidden>Locked warning</p>
+      <label><input type="radio" name="tailscale_selection" value="" checked><span>Off</span></label>
+      <label><input type="radio" name="tailscale_selection" value="interactive"><span>Interactive sign-in</span></label>
+      <div data-ts-interactive-fields hidden><input type="url" name="tailscale_control_url"></div>
+    </div>
+    <input type="radio" name="network_policy" value="open" checked>
+    <input type="radio" name="network_policy" value="locked">`;
+  const tailscaleHydrated = `
+    <div data-sandbox-tailscale-options>
+      <p data-ts-locked-warning hidden>Locked warning</p>
+      <label><input type="radio" name="tailscale_selection" value="" checked><span>Off</span></label>
+      <label><input type="radio" name="tailscale_selection" value="conn:ts-conn-1"><span data-tailscale-option-name>corp-tailnet</span></label>
+      <label><input type="radio" name="tailscale_selection" value="interactive"><span>Interactive sign-in</span></label>
+      <div data-ts-interactive-fields hidden><input type="url" name="tailscale_control_url"></div>
+    </div>
+    <input type="radio" name="network_policy" value="open" checked>
+    <input type="radio" name="network_policy" value="locked">`;
+  let hydratedHtml = "";
+  let releaseOptions!: () => void;
+  const heldOptions = new Promise<void>((resolve) => { releaseOptions = resolve; });
+  await page.route(url, async (route) => {
+    const original = await route.fetch();
+    hydratedHtml = await original.text();
+    const loading = loadingCreateFixture(hydratedHtml)
+      .replace("</head>", `${tailscaleScript}</head>`)
+      .replace("</form>", `${tailscaleShell}</form>`);
+    await route.fulfill({ response: original, body: loading });
+  });
+  await page.route("**/fixture/_fragments/create-options", async (route) => {
+    await heldOptions;
+    const card = hydratedCreateCard(hydratedHtml).replace("</form>", `${tailscaleHydrated}</form>`);
+    await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: card });
+  });
+  const pending = page.waitForRequest((request) => request.url().endsWith("/fixture/_fragments/create-options"));
+  await page.goto(url);
+  await pending;
+  const form = page.locator("[data-environment-form]");
+  await expect(form.locator('input[name="tailscale_selection"][value="conn:ts-conn-1"]')).toHaveCount(0);
+  releaseOptions();
+  await expect(form).toHaveAttribute("data-create-options-loading", "false");
+  await expect(form.locator('input[name="tailscale_selection"][value="conn:ts-conn-1"]')).toHaveCount(1);
+  await expect(form.locator("[data-sandbox-tailscale-options]")).toHaveAttribute("data-ts-options-wired", "true");
+  await form.locator('input[name="tailscale_selection"][value="interactive"]').check({ force: true });
+  await expect(form.locator("[data-ts-interactive-fields]")).toBeVisible();
+  await form.locator('input[name="network_policy"][value="locked"]').check({ force: true });
+  await expect(form.locator("[data-ts-locked-warning]")).toBeVisible();
+});
