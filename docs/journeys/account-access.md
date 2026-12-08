@@ -9,17 +9,18 @@ The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-11-25.
+Updated 2026-12-08.
 
 | ID | Dev | Production |
 | --- | --- | --- |
-| `access-ticket` | not yet observed | not yet observed |
-| `access-streams` | not yet observed | not yet observed |
-| `access-websockets` | the SSH proxy's API-key leg observed on Dev 2026-11-21, source 6ef416acfb; its `cw logout` leg not yet observed; the terminal half observed on Kind only (2026-11-20, main 6557aa7e83), and its revoked wording (#5660) on Kind 2026-11-22, main 253add63cd, and since #5946 the line holds until the page reaches sign-in (Kind 2026-11-23, main 4b20950d80); the terminal's sign-out leg and its revoked wording observed on Dev 2026-11-24, source 3e020c3405 | not yet observed |
+| `access-ticket` | observed on Dev 2026-12-08, source `c45393c1f1` (`codewire/deploy` `a94553ba`): full `101` WebSocket handshake, replay `401`, sign-out `401`, admin account-disable `401`, and API-key `403 permission_denied` | not yet observed |
+| `access-streams` | observed on Dev 2026-12-08, source `c45393c1f1` (`codewire/deploy` `a94553ba`): `cw logout` on A (`attach`/`oauth_token`), API-key disable on `StreamExec` (`exec`/`api_key`), admin account-disable on B (`attach`/`oauth_token` beside `admin.account.disabled`), and post-re-enable `cw login` + exec | not yet observed |
+| `access-websockets` | the SSH proxy's API-key leg observed on Dev 2026-11-21, source `6ef416acfb`, and its `cw logout` and admin account-disable legs observed on Dev 2026-12-08, source `c45393c1f1` (`codewire/deploy` `a94553ba`, OpenSSH `CW_SSH_TRANSPORT=websocket cw-cloud-*`, `stream.revoked` surface `ssh_proxy`); the terminal half observed on Kind (2026-11-20 to 2026-11-23), and the terminal's sign-out leg and its revoked wording observed on Dev 2026-11-24, source `3e020c3405` | not yet observed |
 | `access-org-deleting` | partly observed on Kind 2026-11-20, #5674's source (the owner only), and the dashboard's terminal area (#5677) on Kind 2026-11-22, main 253add63cd and an open terminal's Refresh sessions, reconnect check and return to the page (#5944) on Kind 2026-11-23, main 4b20950d80 (the preview pages not walkable on Kind); observed on Dev 2026-11-25, source 569a5c7a53, except that its tailnet sessions, which carried nothing once it started, ended only about 46 s later (#6422), and the new-stream tries but `cw exec` and the preview pages were not walked | not yet observed |
-| `access-org-removal` | a removal and a leave observed on Dev 2026-11-24, source 569a5c7a53, before a departure ended grants, and another organization's streams on Dev 2026-11-25, source 569a5c7a53; the desktop viewer and the re-invite without the old grant not yet observed | not yet observed |
+| `access-org-removal` | removal, leave, and another organization's streams observed on Dev 2026-11-24 to 2026-11-25, source `569a5c7a53`; re-invite with zero stale `environment_access` grant and `environment.access.removed_with_membership` audit row observed on Dev 2026-12-08, source `c45393c1f1` (`codewire/deploy` `a94553ba`); desktop viewer leg not yet observed | not yet observed |
 | `access-tailnet` | partly observed 2026-11-20, source adc886de2 (an API key; a sign-out and a disable on Kind, not on Dev) | not yet observed |
 | `access-key-org-create` | the key half observed 2026-11-22, source ba20ac0df; the signed-in half by its database test | not yet observed |
+| `access-mesh-dial` | observed on Dev 2026-12-08, source `77066b9dfb` (`codewire/deploy` `edf9feea`): 2 Mesh Dial sessions + Peer partner over `https://mesh.codewire-dev.sh`, sub-second drop + `PEER_REMOVE` on API-key disable, `cw logout`, org removal, admin account-disable (Dial B surviving), and org deletion (both Dial A & Dial B dropping `failed_precondition`), plus `codewire_mesh_revocation_relay_connected 1` on both replicas | not yet observed |
 
 ## `access-ticket`: a terminal ticket from a session that has ended
 
@@ -67,6 +68,26 @@ Issue: #3586, its first step (cw-security, 2026-11-16).
   On 2026-11-18, on a Kind cluster brought up from main 4199fd0f6 with a
   running Sandbox, a live session's ticket opened the terminal WebSocket
   (`101`), and the same ticket used again was refused.
+
+  Observed on Dev, 2026-12-08, source `c45393c1f1` (`codewire/deploy`
+  `a94553ba`, `cw 0.1.0`), using disposable synthetic Dev accounts (`admin`,
+  `owner`, `member1`) in scratch organization `w3586-wauth261208` with running
+  Sandbox `w3586-sbx` (`36a7bdf8-4fc7-4a4e-8542-cad897c56f61`, all cleaned up
+  by exact name/id afterwards):
+  - a live session ticket from `IssueTerminalTicket` completed the WebSocket
+    upgrade handshake with HTTP `101` (`11:00:36.977Z`);
+  - replaying the same ticket answered HTTP `401` (`{"error":"invalid or
+    expired ticket"}`);
+  - a ticket minted, then its session signed out via `POST /api/auth/sign-out`,
+    answered HTTP `401` (`{"error":"invalid or expired ticket"}`);
+  - a ticket minted, then the account disabled via Admin → Accounts (`POST
+    /admin/accounts/_actions/enabled` `enabled=false`, `admin.account.disabled`
+    written at `11:00:55.531Z`), answered HTTP `401` (`{"error":"invalid or
+    expired ticket"}`), and the account was re-enabled afterwards;
+  - calling `IssueTerminalTicket` with an organization API key answered HTTP
+    `403` `permission_denied` (`API_KEY_PERMISSION_DENIED`, `an API key cannot
+    call /codewire.console.v1.EnvironmentSetupService/IssueTerminalTicket; use
+    a sign-in instead`).
 
 ## `access-streams`: a stream already open when its authority is lost
 
@@ -132,6 +153,27 @@ terminal and the SSH proxy are `access-websockets`.
     `admin.account.disabled`);
   - enabled again: the old browser session had ended, and a new `cw login`
     and shell worked at once.
+
+  Observed on Dev, 2026-12-08, source `c45393c1f1` (`codewire/deploy`
+  `a94553ba`, `cw 0.1.0`), on scratch Sandbox `w3586-sbx`
+  (`36a7bdf8-4fc7-4a4e-8542-cad897c56f61`) with two isolated `CW_CONFIG_DIR`s
+  (A and B) for synthetic `member1`, a scratch API key
+  (`1bbbe3dd-dcf3-4e61-b9f4-e91ab6f6c4ad`) for `POST
+  /codewire.v1.ExecService/StreamExec`, and synthetic `admin` for the disable:
+  - `cw logout` on A at `11:03:58.739Z`: A's `CW_SSH_TRANSPORT=websocket cw
+    shell` ("via API") ended by `11:03:58.946Z` (0.21 s) with `✗ Access
+    revoked` (`stream.revoked` at `11:03:58.867Z`, surface `attach`,
+    `oauth_token`); B's shell and `StreamExec` kept running;
+  - disabling the API key via `UpdateApiKey` at `11:03:58.954Z`: `StreamExec`
+    ended at `11:03:59.067Z` (0.11 s) with `permission_denied` `"access
+    revoked"` (`stream.revoked` at `11:03:59.056Z`, surface `exec`, `api_key`);
+    B's shell kept running;
+  - admin disabling `member1` at `11:03:59.105Z` (`admin.account.disabled` at
+    `11:03:59.873Z`): B's shell ended by `11:04:00.402Z` (< 1.3 s) with `✗
+    Access revoked` (`stream.revoked` at `11:03:59.885Z`, surface `attach`,
+    `oauth_token`);
+  - after re-enabling (`11:04:01.234Z`), a fresh `cw login` and `cw --cloud
+    exec` (`POST_REENABLE_OK`) succeeded at once.
 
 ## `access-websockets`: the dashboard's terminal and the SSH proxy when their authority is lost
 
@@ -253,6 +295,20 @@ Kind, and its sign-out leg on Dev; the SSH proxy is not yet observed.
   The helper signed every session out afterwards
   (`browser_sessions_ended=1`). Not walked here: the second browser that
   keeps printing, the reattach after a fresh sign-in, and the account disable.
+
+  The SSH proxy's `cw logout` and admin account-disable legs, on Dev,
+  2026-12-08, source `c45393c1f1` (`codewire/deploy` `a94553ba`, `cw 0.1.0`),
+  using two throwaway `HOME`s and isolated `CW_CONFIG_DIR`s after `cw setup
+  ssh`, running OpenSSH `CW_SSH_TRANSPORT=websocket ssh cw-cloud-w3586-sbx`
+  (`cw --cloud shell --stdio %n`) with a 0.2 s timestamp loop:
+  - `cw logout` on session 1 at `11:07:18.231Z`: last printed line
+    `11:07:17.988`, ended by `11:07:18.938Z` (0.71 s) with `x The connection
+    ended: access revoked`, writing `stream.revoked` at `11:07:18.337Z`
+    (surface `ssh_proxy`, `oauth_token`), while session 2 kept running;
+  - admin disabling `member1` at `11:07:18.941Z`: session 2's last line was
+    `11:07:19.228`, ended by `11:07:20.130Z` (1.19 s) with `x The connection
+    ended: access revoked`, writing `stream.revoked` at `11:07:19.614Z`
+    (surface `ssh_proxy`, `oauth_token`).
 
 ## `access-org-deleting`: no new stream into an organization being deleted
 
@@ -466,8 +522,18 @@ Issue: #3586, the `membership` kind.
   - `cw org leave` in a second run ended the same streams 0.26–1.54 s after
     it, with the same lines and audit rows.
   - Before #6411 the old `operator` grant was still listed after the
-    re-invite and applied again; the re-invite state above is not yet
-    observed.
+    re-invite and applied again; verified fixed on Dev 2026-12-08, source
+    `c45393c1f1` (`codewire/deploy` `a94553ba`, `cw 0.1.0`), on scratch Sandbox
+    `w3586-sbx` (`36a7bdf8-4fc7-4a4e-8542-cad897c56f61`): synthetic `member1`
+    held an `operator` grant in `environment_access`, was removed at
+    `11:05:07.358Z` via `cw org member rm`, leaving `0` rows for `member1` in
+    `environment_access` and writing one
+    `environment.access.removed_with_membership` audit row at `11:05:07.616Z`
+    by the owner naming `environment_ids:
+    ["36a7bdf8-4fc7-4a4e-8542-cad897c56f61"]`; after re-invite and `cw org
+    accept`, `cw share list` listed only the owner, `environment_access` had
+    `0` rows for `member1`, and `member1`'s `cw --cloud exec` on `w3586-sbx`
+    was refused (exit 1).
   - Another organization, on Dev 2026-11-25, source 569a5c7a53, in the
     deletion walk above: the invitee, with a `cw exec` loop and a browser
     terminal open in its own organization, was removed from
@@ -635,6 +701,40 @@ Issue: #3586. The rule: [`docs/dev/AUTH-POLICY.md`](../dev/AUTH-POLICY.md),
   - member B's Dial stream stays open on member A's revocation;
   - `/metrics` exposes `codewire_mesh_revocation_relay_connected` (`1` while
     synced, `0` while disconnected).
-- **Observed:** not yet observed on Dev.
+- **Observed:** observed on Dev, 2026-12-08, source `77066b9dfb`
+  (`codewire/deploy` `edf9feea`, `cw 0.1.0`), against hosted Mesh
+  (`https://mesh.codewire-dev.sh`, gRPC `MeshCoordinatorService/Coordinate`)
+  with disposable synthetic accounts (`owner`, `member1`, `member2`) in scratch
+  organization `w3586-wauth261208` (network `w3586-net3-wauth261208`, enrolled
+  `PEER` node `peer-target`, Dial B held open by `member2` throughout legs
+  1–4) and disposable scratch organization `w3586-mdel3-wauth261208` (network
+  `w3586-dnet3-wauth261208`, `PEER` node `peer-del`) for leg 5, all deleted
+  afterwards:
+  - `/metrics` on both live `codewire-mesh` replicas
+    (`codewire-mesh-6fc744f4fc-8cgzk`, `codewire-mesh-6fc744f4fc-q4cxf`)
+    exposed `codewire_mesh_revocation_relay_connected 1`;
+  - **API key disabled (`11:14:07.150Z`, key `fdabddad-…`):** Dial A ended at
+    `11:14:07.248Z` (98 ms) with gRPC `7 (permission_denied)` `"access
+    revoked"`, `peer-target` received `PEER_REMOVE` at `11:14:07.246Z`
+    (`peerId=8dfc6097-2f0d-43ab-a688-bd5bb7256fdc`), and Dial B stayed open;
+  - **OAuth token revoked (`cw logout` at `11:14:10.185Z`):** Dial A ended at
+    `11:14:10.298Z` (113 ms) with gRPC `7 (permission_denied)` `"access
+    revoked"`, `peer-target` received `PEER_REMOVE` at `11:14:10.297Z`
+    (`peerId=6bb852a0-06d0-4d95-9396-624ddea8ac22`), and Dial B stayed open;
+  - **Member removed from org (`cw org member rm` at `11:14:18.883Z`):** Dial A
+    ended at `11:14:19.066Z` (183 ms) with gRPC `7 (permission_denied)`
+    `"access revoked"`, `peer-target` received `PEER_REMOVE` at
+    `11:14:19.066Z` (`peerId=662d2268-0a87-4ab9-84a7-a15e6e374790`), and Dial B
+    stayed open;
+  - **Admin account disable (`11:14:23.294Z`):** Dial A ended at
+    `11:14:23.921Z` (627 ms) with gRPC `7 (permission_denied)` `"access
+    revoked"`, `peer-target` received `PEER_REMOVE` at `11:14:23.922Z`
+    (`peerId=367d4335-e0a6-496c-a290-dc694f54b742`), and Dial B stayed open;
+  - **Organization deletion (`cw org delete` at `11:14:33.435Z`):** both
+    `owner`'s Dial session (`11:14:33.667Z`, 232 ms) and `member2`'s Dial
+    session (`11:14:33.668Z`, 233 ms) ended with gRPC `9 (failed_precondition)`
+    `"organization is being deleted"`, and `peer-del` received `PEER_REMOVE`
+    for both peers at `11:14:33.667Z`. Relay outage/retention-gap recovery is
+    covered by unit/relay tests; Production not yet observed.
 
 

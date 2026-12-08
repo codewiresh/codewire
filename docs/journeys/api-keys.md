@@ -7,21 +7,21 @@ is made, is made only from a sign-in, shows its last use, and is audited
 
 ## Where it stands
 
-Updated 2026-12-07. `cw api-keys`, the enforced permissions (#5958), the API
+Updated 2026-12-08. `cw api-keys`, the enforced permissions (#5958), the API
 key audit rows (#7239), and the dashboard's permissions form and redesigned
-tables (#7337) are shipped on Dev (`2176b94711`, `codewire/deploy`
-`1e3e126c37`). `key-create` is observed on Dev; `key-permissions`,
-`key-existing`, and `key-revoke` are partly observed on Dev with the remaining
-multi-account, upgrade-replay, and destructive legs noted below; `key-audit`
-and Production are not yet observed.
+tables (#7337) are shipped on Dev (`77066b9dfb`, `codewire/deploy`
+`edf9feea`). `key-create`, `key-permissions`, `key-revoke`, and `key-audit` are
+observed on Dev; `key-existing` is partly observed on Dev (pre-permissions keys
+display `All (12)`; live before/after upgrade replay not walked); Production is
+not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `key-create` | observed 2026-12-07 (`2176b94711`, `codewire/deploy` `1e3e126c37`, `#5688`, `#7337`) via Settings → API keys, `/<slug>/api-keys/`, and `cw api-keys` | not yet observed |
-| `key-permissions` | partly observed 2026-12-07 (`2176b94711`, `#5688`, `#7337`): `write:environments`-only, `--no-permissions`, default all-12, and never-a-key refusals verified live; role-drop-to-member and Mesh `cw mesh` legs not yet observed | not yet observed |
+| `key-permissions` | observed 2026-12-07 (`2176b94711`) and 2026-12-08 (`77066b9dfb`, `codewire/deploy` `edf9feea`, `#5688`, `#7337`): `write:environments`-only, `--no-permissions`, default all-12, never-a-key refusals, admin-to-member role drop, and live `cw --cloud network` (`manage:mesh`) refusal all verified live | not yet observed |
 | `key-existing` | partly observed 2026-12-07 (`2176b94711`, `#5688`): pre-permissions keys display `All (12)` in `cw api-keys list` and Settings → API keys; live before/after upgrade replay not yet observed | not yet observed |
-| `key-revoke` | partly observed 2026-12-07 (`2176b94711`, `#5688`, `#7337`): Settings UI Disable → immediate `401` → Enable → `200` → Disable → `401` verified live; live `cw shell` 30s drop, expired-key refusal, owner UI Delete click, org leave, account disable, password reset, and admin-disables-member legs not yet observed | not yet observed |
-| `key-audit` | not yet observed (covered by #7239 database tests; live Dev `audit_logs` read requires platform admin/DB inspection) | not yet observed |
+| `key-revoke` | observed 2026-12-07 (`2176b94711`) and 2026-12-08 (`77066b9dfb`, `codewire/deploy` `edf9feea`, `#5688`, `#7337`): Settings UI Disable/Enable, live `cw shell` 30s drop (0.37 s), expired-key refusal (`401`), owner disables member's key (`401`), member `cw org leave` (`401`), password reset (key keeps `200`), and admin account disable (`401`) all verified live | not yet observed |
+| `key-audit` | observed 2026-12-08 (`77066b9dfb`, `codewire/deploy` `edf9feea`, `#5688`, `#7239`): live Dev `audit_logs` read confirming `api_key.created`, 1 throttled `api_key.refused` across 3 refusals within 1m, `api_key.disabled`, `api_key.enabled`, `api_key.deleted`, and 0 rows containing key secret bytes | not yet observed |
 
 ## Before the walk
 
@@ -123,12 +123,23 @@ and Production are not yet observed.
     used` to `Last used`.
   - **Default key (owner, no `--permission` flag):** received all 12
     permissions.
-  - **Cleanup:** the scratch Sandbox was deleted with the signed-in `cw`
-    session (`totalEnvs=0`), scratch keys disabled (`activeScratchKeysRemaining=0`),
-    and the owner scratch organization deleted (`orgCount=0`).
-  - **Not yet observed:** lowering an admin's role to member after key
-    creation, live `cw mesh` create refusal with a key lacking `manage:mesh`,
-    and Production.
+  - **Multi-account & Mesh legs (2026-12-08, Dev source `77066b9dfb`,
+    `codewire/deploy` `edf9feea`, `cw 0.1.0`, `#5688`):** in disposable scratch
+    organization `w5688-wauth261208` (`8d68ee7edc8f44fdad0b49b9999adfae`) with
+    synthetic `owner` and `member3`:
+    - **Admin-to-member role drop:** as `admin`, `member3` created a
+      `manage:members` key (`8ba0d470-1259-48ff-8d26-3d932ab5c47b`) that
+      succeeded on `CreateInvitation` (`HTTP 200`); after `owner` lowered
+      `member3` to `ORG_ROLE_MEMBER` via `UpdateMemberRole`, the same key was
+      refused `CreateInvitation` with `HTTP 403` `permission_denied` (`only
+      owner or admin can invite members`).
+    - **Live `cw --cloud network` (Mesh) refusal:** with a `--no-permissions`
+      key (lacking `manage:mesh`), `cw --cloud network list` succeeded (`No
+      networks yet.`) while `cw --cloud network create` exited 1 naming `this
+      API key lacks the manage:mesh permission`.
+  - **Cleanup:** all scratch Sandboxes, keys, organizations, and synthetic
+    accounts were deleted with 0 leftovers verified in Dev Postgres. Production
+    not yet observed.
 
 ## `key-existing`: a key made before permissions
 
@@ -177,12 +188,31 @@ and Production are not yet observed.
     `200`; disabling both scratch keys again returned immediate HTTP `401` on
     both. On the member account, the page displayed `Only organization owners
     and admins can delete keys.` and hid the Delete action.
-  - **Not yet observed:** live `cw shell` 30-second stream termination on
-    disable/delete, expired-key refusal, owner UI Delete confirmation flow on
-    Dev (the `invitee` identity hit Dev's 5/day org-create cap on the second
-    run; covered by `ssr-dashboard.personal-api-keys-live.ssr.ts`), member
-    leaving organization, account disable, password reset, admin disabling a
-    member's key, and Production.
+  - **Remaining multi-account & destructive legs (2026-12-08, Dev source
+    `77066b9dfb`, `codewire/deploy` `edf9feea`, `cw 0.1.0`, `#5688`):** in
+    disposable scratch organization `w5688-wauth261208` with synthetic `admin`,
+    `owner`, and `member3` (all deleted afterwards with 0 leftovers):
+    - **Live `cw shell` 30s drop:** disabling key
+      `2e42e626-4646-4f29-aef1-6acf8fa11a57` at `11:19:44.745Z` ended an active
+      `CW_SSH_TRANSPORT=websocket cw --cloud shell` session on scratch Sandbox
+      `w5688-sbx` (`fec51c60-c326-4f5d-ac04-64400c66cc4b`) by `11:19:45.114Z`
+      (0.37 s) with `✗ Access revoked`;
+    - **Expired-key refusal:** a live scratch key returned `HTTP 200` on
+      `ListEnvironments` before expiry and immediate `HTTP 401`
+      (`unauthenticated`, `BEARER_REFUSED`) once `expires_at` passed;
+    - **Owner disables member's key:** `member3`'s key
+      (`2f3241b8-5178-40fe-b0a4-fa4b6cfff5fa`) went from `HTTP 200` to
+      immediate `HTTP 401` after `owner` disabled it via `UpdateApiKey`;
+    - **Member org-leave:** `member3`'s key
+      (`5885ae5f-8deb-4240-ae1d-c7b3fe82bd66`) went from `HTTP 200` to
+      immediate `HTTP 401` after `cw org leave` (`api_key.disabled` with
+      `reason: membership_ended` recorded in `audit_logs`);
+    - **Password reset:** after `member3` completed `POST
+      /api/auth/reset-password` (`200 {"reset":true}`), `member3`'s API key
+      (`0a170cde-4dc4-42d0-ac9c-843b9d4392fd`) kept returning `HTTP 200`;
+    - **Account disable:** after `admin` disabled `member3` via Admin →
+      Accounts, the same API key immediately returned `HTTP 401`.
+  - Production not yet observed.
 
 ## `key-audit`: every key change and refusal is recorded
 
@@ -192,3 +222,22 @@ and Production are not yet observed.
   after the steps above.
 - **Proof:** one row for each, naming the key's id. The repeated refusal
   writes one row. No row holds a key's secret.
+- **Observed:** observed on Dev, 2026-12-08, Dev source `77066b9dfb`
+  (`codewire/deploy` `edf9feea`, `cw 0.1.0`, `#5688`, `#7239`), in disposable
+  scratch organization `w5688-wauth261208` (`8d68ee7edc8f44fdad0b49b9999adfae`,
+  deleted afterwards with 0 leftovers): created `write:environments`-only key
+  `133ccf4e-4f51-4165-b7ba-68ffbb80bff2`, triggered 3 `DeleteEnvironment`
+  permission refusals within 0.2 s (`11:19:32.105Z`–`11:19:32.299Z`, all `HTTP
+  403` `this API key lacks the delete:environments permission`), disabled the
+  key (`401`), re-enabled it (`200`), and deleted it (`401`). Reading
+  `audit_logs` on Dev Postgres returned exactly 5 rows for `api_key_id =
+  133ccf4e-4f51-4165-b7ba-68ffbb80bff2`:
+  - `11:19:31.800Z` `api_key.created` (`permissions: ["write:environments"]`)
+  - `11:19:32.087Z` `api_key.refused` (exactly 1 row despite 3 refusals within
+    1 minute, confirming 1m throttling; `reason: missing_permission`,
+    `missing_permission: delete:environments`)
+  - `11:19:32.358Z` `api_key.disabled`
+  - `11:19:32.505Z` `api_key.enabled`
+  - `11:19:32.758Z` `api_key.deleted`
+  Searching `audit_logs.metadata::text` for the key's secret bytes returned `0`
+  rows. Production not yet observed.

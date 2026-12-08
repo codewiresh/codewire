@@ -10,12 +10,12 @@ and names in it are the ones that section proposes. The format is in
 
 ## Where it stands
 
-Updated 2026-12-07. `sdk-config` and `cli-env` observed on Dev; `user-token` and `user-token-bind` observed on Dev except the remaining real-account/destructive legs noted in the table; Production not yet observed.
+Updated 2026-12-08. `sdk-config`, `user-token`, and `cli-env` observed on Dev; `user-token-bind` observed on Dev except the real provider OAuth sign-in comparison noted in the table; Production not yet observed.
 
 | ID | Dev | Production |
 | --- | --- | --- |
 | `sdk-config` | observed 2026-12-07 (`94aa53e8b8`, `#5687`) across Python (`0.1.0`), TypeScript (`0.1.1`), Go (`codewire.sh/sdk-go`), and Rust (`0.1.0`) SDKs (full precedence, code-arg override, `.env`/`.env.local`, warning, redaction, and pre-request refusal matrices) | not yet observed |
-| `user-token` | observed 2026-11-26 and re-verified 2026-12-07 (`2176b94711`, `codewire/deploy` `1e3e126c37`, `#5688`, `#7337`) including the redesigned Settings → User tokens UI, except a password reset and an account disable | not yet observed |
+| `user-token` | observed 2026-11-26, 2026-12-07 (`2176b94711`, `codewire/deploy` `1e3e126c37`, `#5688`, `#7337`), and 2026-12-08 (`77066b9dfb`, `codewire/deploy` `edf9feea`, `#5688`) including redesigned Settings → User tokens UI, password reset, account disable, and `audit_logs` rows | not yet observed |
 | `user-token-bind` | partly observed 2026-11-26 through `cw` (#5688), 2026-12-06 (`224d1a029f`), and 2026-12-07 (`94aa53e8b8`, `#5687`, `#5109`) across Python, TypeScript, Go, and Rust SDKs (one-call profile bind, placeholders + front-door interception, and all refusal legs); real Active Claude/Codex OAuth sign-in placeholder-login comparison (direct delivery of real tokens retired in `#4002`; requires real provider accounts forbidden on the synthetic Dev walk account) not yet observed | not yet observed |
 | `cli-env` | observed 2026-12-06 (`224d1a029f`, `#5687`) | not yet observed |
 
@@ -151,8 +151,22 @@ Updated 2026-12-07. `sdk-config` and `cli-env` observed on Dev; `user-token` and
     (`200`); confirming `Revoke token` on each row showed `User token
     revoked.`, caused immediate HTTP `401` refusal on all three tokens, and
     returned the section to `You have no user tokens.` (`strayUserTokens=0`).
-  - **Not yet observed:** password reset and account disable on Dev (covered by
-    #6391 database tests), and Production.
+  - **Password reset & account disable (2026-12-08, Dev source `77066b9dfb`,
+    `codewire/deploy` `edf9feea`, `cw 0.1.0`, `#5688`):** on disposable
+    synthetic account `member3` in scratch organization `w5688-wauth261208`
+    (all cleaned up with 0 leftovers):
+    - user token `379a05153eb4232193db0bca3b0ab004` (`cw auth token --expires
+      1`) returned `HTTP 200` on `ListEnvironments` before `POST
+      /api/auth/reset-password` (`200 {"reset":true}`) and immediate `HTTP 401`
+      afterwards (`user_token.issued`, `user_token.revoked`, and
+      `user.password.reset` recorded in `audit_logs`);
+    - after signing in with the new password, user token
+      `7886f0c8a37159b86862114b36a57a22` returned `HTTP 200` before admin
+      account disable (`POST /admin/accounts/_actions/enabled` `enabled=false`)
+      and immediate `HTTP 401` afterwards (`user_token.issued`,
+      `admin.account.disabled`, and `user_token.revoked` recorded in
+      `audit_logs`).
+  - Production not yet observed.
 
 ## `user-token-bind`: binding a profile with a user token
 

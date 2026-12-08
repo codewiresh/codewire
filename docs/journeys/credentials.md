@@ -9,7 +9,7 @@ surface proves nothing about another. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-07. Every step not listed as observed is **not yet
+Updated 2026-12-08. Every step not listed as observed is **not yet
 observed**.
 
 - **Dashboard Settings → Credentials layout (#6350):** observed on Dev,
@@ -56,7 +56,7 @@ observed**.
 | `profile-default` | not yet observed | not yet observed | not yet observed |
 | `profile-edit-live` | not yet observed | not yet observed | observed on Dev, 2026-11-29 (`7f5f85da80`, `#6781` + `#6787`, `codewire/deploy` `cec03f42`) and 2026-12-06 (`codewire/deploy` `d8b19e86`, `cw` from `3dc841f282`, via `with-dev-personal-walk.sh --browser-sessions 1`, `#6339` + `#6798`): live personal profile edits (`set anthropic` key A→B, `unset anthropic`, dashboard `set` A, live add/swap `claude_sign_in`) hot-sync with zero restarts and identical slot-only `cwp1_` placeholder (persistent `claude` stream-json PID completes Turn 1 and Turn 2 across OAuth swap; stale placeholder after `unset` refused `403` `codewire-refusal: no_credential_selected`); plain user secret live add/update/rename/delete (`--user-secrets platform`) take effect on the next `cw --cloud exec` with unchanged `operation_generation=1` and `boot_id`; CLI `set`/`unset` and dashboard `/settings/credentials/` status banner report exact reach (`Applied to 1 running environment. 1 stopped one gets it when it starts.`); `cw --cloud audit --kind credentials` records per-Sandbox `detached`/`attached` events on the running Sandbox only (`events: []` on stopped); stopped Sandbox boots cleanly on the latest revision (#6736). Live Dev direct-delivery confirmation prompt (needs real Claude/Codex sign-in; verified in unit/SSR tests), admin-only `audit_logs` (`access_profile.updated`) live query, and org profiles (#6354) not yet observed |
 | `cred-delivery-diagnosis` | observed, #5237 at a8c2d9625, 2026-11-17 (the token, no-profile and stopped states; the sign-in and older-guest states not yet observed) | not yet observed | local VMs only |
-| `cred-creator-departed` | not applicable | not applicable | partly observed on Dev, 2026-12-06, Dev source `224d1a029f` (`codewire/deploy` `acfb4936`, `promote-dev` `99548`, built `cw` from `224d1a029f`, `#6406`): both `cw org member rm` (56 s) and `cw org leave` (57 s) legs transitioned an open owner exec loop from `HTTP 401` (`Codewire-Refusal: none`) to `HTTP 403` `Codewire-Refusal: credential_owner_departed` while the owner session stayed open, and a fresh `cw exec` refused launch projection (`environment launch denied or expired`); account-disable (`credential_owner_disabled`), Claude sign-in `~/.claude/.credentials.json` clearance, re-invite/re-enable next-epoch recovery, and user-session owner restart of a stopped Sandbox not yet observed |
+| `cred-creator-departed` | not applicable | not applicable | observed on Dev, 2026-12-06 (`224d1a029f`, `codewire/deploy` `acfb4936`) and 2026-12-08 (`77066b9dfb`, `codewire/deploy` `edf9feea`, `cw 0.1.0`, `#6406`): `cw org member rm` (56 s / 3.6 s), `cw org leave` (57 s), and admin account-disable (`HTTP 403 Codewire-Refusal: credential_owner_disabled` in 29.6 s / 57.9 s) all refused open owner exec loops while keeping the owner session open; both admin re-enable (84.7 s) and org re-invite (385.7 s, < 10 min, after intermediate plain `403`) automatically recovered at the next credential epoch; user-token owner `StartEnvironment` of a stopped departed-creator Sandbox (with `operator` grant) returned `HTTP 200 START_OUTCOME_STARTED` and booted `running` while both `cw exec` and OpenSSH failed closed (`environment launch denied or expired`); real Claude OAuth sign-in `~/.claude/.credentials.json` clearance (forbidden on synthetic Dev accounts; covered by broker/daemon tests) and Production not yet observed |
 | `cred-provider-unresolved` | observed, #5286: #5295 at bdcb89c00, the early replacements on that build plus their change, and `main` at 4cae0f601 through the smoke, 2026-11-18 (a name that resolves only to an address Codewire won't dial, and a sign-in's token host, not walked) | observed, #5286: main's tree at 57b68c6be (#5295 and #5312), 2026-11-18, with a name resolving only to private addresses; the provider came back at the regular replacement, not the early ones (a sign-in's token host not walked) | local VMs only |
 | `cred-file-store` | observed, #5552 on main 22bcc705e (2026-11-20), main 8880d56e7 (2026-11-21), main `224d1a029f` (2026-12-06), and main `7d265ac37f` (2026-12-07, #5255): a local VM from a `file` root is served a lease; a new `file` root keeps its key in `protected-v1` alone (0700 dir, 0600 entry), `cw credentials --local list` prints the file-store line on stderr and `"protected_store": "file"` in JSON, `cw doctor` reports `local credential store ok accepts a test write (file, not encrypted by cw)`, and a `0644` `config.toml` is refused with `chmod 600` remediation; a root with nothing set uses Secret Service and says so first; an existing Secret Service root created by released `v0.4.26` stays on Secret Service after updating to `8880d56e7`; on `7d265ac37f` in isolated `file` roots with `DBUS_SESSION_BUS_ADDRESS` unset, `chmod 0644` on the material entry is refused at the VM's lease (`HTTP/2 503`, `codewire-refusal: credential_unavailable`) without repairing mode `0644` while `list` still reads metadata, and a due synthetic Codex sign-in refreshes in-VM (`HTTP/2 200`, `material_generation` 1→2, `material-v2` mode `0600`, 0 journal rows, no broker exit) | the macOS file store; not part of this check | local stores only |
 | `cred-same-name` | observed, #4928 on released v0.4.26, 2026-11-21 (steps 1 to 6, with an Anthropic and an OpenAI API key in place of the two sign-ins; a store holding a literal `github/work` not walked); step 6 with a running VM holding the credential, `main` at 569a5c7a53, 2026-11-25 (#6128) | observed, #4928 on released v0.4.43 (macOS 27.2.1, Apple silicon), 2026-11-28 (steps 1 to 6, with synthetic Anthropic and OpenAI API keys in a throwaway keychain, including step 6 with a running VM holding the earlier profile revision; a store holding a literal `github/work` not walked); earlier step 6 on `main` at 3e020c3405, 2026-11-25 (#6128) | observed on Dev, 2026-11-28, Dev source af17223b15 with released v0.4.43, as the personal-walk identity (step 7: steps 1 to 6 in the cloud with synthetic Anthropic and OpenAI API keys and the dashboard's credentials list; step 8 and a store holding a literal `github/work` not walked) |
@@ -1932,11 +1932,49 @@ credentials are its creator's own computer's.
     body while staying open (`session_still_open=yes`).
   - **Cleanup:** both scratch Sandboxes, the synthetic profile and credential,
     and the invitee's org membership were removed cleanly.
-  - **Not yet observed:** admin account-disable leg
-    (`credential_owner_disabled`), Claude sign-in `~/.claude/.credentials.json`
-    clearance and daemon log check, re-invite/re-enable next-epoch recovery, and
-    a human user-session owner starting the stopped Sandbox; Production not yet
-    observed.
+  - **Remaining synthetic Dev legs (2026-12-08, Dev source `77066b9dfb`,
+    `codewire/deploy` `edf9feea`, `cw 0.1.0`, `#6406`):** walked in disposable
+    scratch organization `w3586-wauth261208` with disposable synthetic accounts
+    (`admin`, `owner`, `member1`, `member2`) and synthetic Anthropic API keys
+    bound to personal profiles (`w6406-m1-prof`, `w6406-m2-prof`):
+    - **Admin account-disable (`credential_owner_disabled`):** disabling
+      `member1` via Admin → Accounts (`11:22:04.660Z` on `w6406-dis2`,
+      `76808895-8a72-4de9-ac43-9e8ea53a952b`, and verbatim header check at
+      `11:37:59.524Z` on `w6406-hdr`) transitioned the owner's open `cw --cloud
+      exec` loop from `HTTP 401` (`Codewire-Refusal: none`) to `HTTP 403`
+      `Codewire-Refusal: credential_owner_disabled` with body `Codewire: this
+      Sandbox's creator's account is disabled, so its credentials aren't used.`
+      in 29.6 s (`11:22:34.280Z`) and 57.9 s (`11:38:57.444Z`), while keeping
+      the owner session open (`session_open=yes`).
+    - **Re-enable and re-invite next-epoch recovery:** after admin re-enabled
+      `member1` at `11:23:25.447Z`, `w6406-dis2`'s open owner exec loop
+      automatically recovered to `HTTP 401` (`Codewire-Refusal: none`,
+      Anthropic `authentication_error`) at the next credential epoch in 84.7 s
+      (`11:24:50.122Z`); on `w6406-reinv2`
+      (`be34807e-d49d-43a8-81bd-00254b62f734`), removing `member2` at
+      `11:23:26.379Z` transitioned the open loop to `HTTP 403`
+      (`Codewire: this Sandbox's creator is no longer in its organization, so
+      its credentials aren't used.`) in 3.6 s (`11:23:29.958Z`), and after
+      re-invite (`11:24:47.556Z`) passed through intermediate plain `HTTP 403`
+      (`Codewire: this request was refused.`) and automatically recovered back
+      to `HTTP 401` (`Codewire-Refusal: none`) at the next credential epoch in
+      385.7 s (`11:31:13.206Z`, < 10 min) while the owner session stayed open.
+    - **User-token owner restart of a stopped Sandbox:** after `member2`
+      stopped `w6406-stop2` (`c0b24974-28ab-40c6-b1f2-5364c0e9623c`), granted
+      `owner` `operator` on the private Sandbox (org owners hold implicit
+      `viewer` only on private Sandboxes), and ran `cw org leave`, calling
+      `StartEnvironment` with an owner user token (`cw auth token --expires 1`)
+      returned `HTTP 200` (`START_OUTCOME_STARTED`) and booted the Sandbox to
+      `state=running`, while both `cw --cloud exec` and OpenSSH
+      (`cw-cloud-w6406-stop2`) failed closed with `environment launch denied or
+      expired` (no launch credential projection or login delivered).
+    - **Cleanup:** all scratch Sandboxes, synthetic credentials and profiles,
+      the scratch organization, and all disposable synthetic accounts were
+      removed with 0 leftovers verified in Dev Postgres.
+  - **Not yet observed:** real Claude OAuth sign-in
+    `~/.claude/.credentials.json` clearance and daemon log check (real provider
+    accounts are forbidden on synthetic Dev accounts; covered by broker/daemon
+    tests), and Production.
 
 ## 19. `cred-gemini-key`: add a Gemini API key
 
