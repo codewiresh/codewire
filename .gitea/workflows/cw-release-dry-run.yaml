@@ -922,7 +922,9 @@ jobs:
     # build-cw-linux.sh drops the ID-token request credentials once it is
     # done and before anything compiles.
     name: Build the Linux arm64 cw
-    needs: [protected-main, pack-runtime]
+    # Serialize after build-linux-musl so the two thin-LTO Rust compiles never
+    # contend on the 16 GiB trusted BuildKit builder (codewire#7422).
+    needs: [protected-main, pack-runtime, build-linux-musl]
     if: needs.pack-runtime.outputs.superseded == 'false'
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true

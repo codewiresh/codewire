@@ -947,7 +947,9 @@ jobs:
     # that login is done and before anything compiles, and its in-job
     # recovery compiles under an environment without the job's tokens.
     name: Build the Linux arm64 cw
-    needs: [release-selection, pack-runtime]
+    # Serialize after build-linux-musl so the two thin-LTO Rust compiles never
+    # contend on the 16 GiB trusted BuildKit builder (codewire#7422).
+    needs: [release-selection, pack-runtime, build-linux-musl]
     runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
     enable-openid-connect: true
     timeout-minutes: 60

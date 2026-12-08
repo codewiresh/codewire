@@ -498,8 +498,13 @@ def check(text, ci_text):
              f"{job} may embed a runtime other than the one pack-runtime packed")
     for job, target in LINUX_BUILDS:
         block = blocks.get(job, "")
-        need("    needs: [release-selection, pack-runtime]\n    runs-on: " + TRUSTED_LIGHT + "\n" in block,
-             f"{job} does not build on a protected runner as soon as the runtime is packed")
+        expected_needs = (
+            "[release-selection, pack-runtime]"
+            if job == "build-linux-musl"
+            else "[release-selection, pack-runtime, build-linux-musl]"
+        )
+        need(f"    needs: {expected_needs}\n    runs-on: " + TRUSTED_LIGHT + "\n" in block,
+             f"{job} does not build on a protected runner with expected needs {expected_needs}")
         errors.extend(linux_build_errors(block, job, target, RELEASE_BUILD_ROLE, ".release-source", "$RELEASE_TAG"))
         need("      cw_sha256: ${{ steps.build.outputs.cw_sha256 }}\n" in block
              and f"name: cw-release-{target}-${{{{ github.run_id }}}}" in block,
@@ -1490,11 +1495,13 @@ def check_dry_run(text, release):
          in pack, "the runtime pack does not wait for the main-only guard, the runtime's Linux side and the helper")
     # As in a release, the packed runtime is the one output the macOS pair
     # and each Linux cw wait for; they then build at the same time.
-    for job, runner in (("build-darwin", MACOS), ("build-linux-musl", TRUSTED_LIGHT),
-                        ("build-linux-gnu", TRUSTED_LIGHT)):
-        need("    needs: [protected-main, pack-runtime]\n    if: needs.pack-runtime.outputs.superseded == 'false'\n"
+    for job, runner, expected_needs in (
+            ("build-darwin", MACOS, "[protected-main, pack-runtime]"),
+            ("build-linux-musl", TRUSTED_LIGHT, "[protected-main, pack-runtime]"),
+            ("build-linux-gnu", TRUSTED_LIGHT, "[protected-main, pack-runtime, build-linux-musl]")):
+        need(f"    needs: {expected_needs}\n    if: needs.pack-runtime.outputs.superseded == 'false'\n"
              f"    runs-on: {runner}\n" in blocks.get(job, ""),
-             f"dry-run job {job} does not build as soon as the runtime is packed")
+             f"dry-run job {job} does not build with expected needs {expected_needs}")
         verify = dict(steps(blocks.get(job, ""))).get("Verify the received runtime is the packed runtime", "")
         need("          DOCUMENT_SHA256: ${{ needs.pack-runtime.outputs.document_sha256 }}\n" in verify
              and '.local-runtime/local-runtime.json | cut -c1-64)" = "$DOCUMENT_SHA256" ]' in verify
