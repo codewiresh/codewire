@@ -31,8 +31,8 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 
 use super::{
-    GuestBridgeError, GuestSession, PROBE_TIMEOUT, SelfCheckProbes, bridge_guest, read_tun_packet,
-    self_check,
+    GuestBridgeError, GuestSession, LocalPacketBridge, PROBE_TIMEOUT, SelfCheckProbes,
+    bridge_guest_with_local, read_tun_packet, self_check,
 };
 use crate::hosted::HOSTED_TUN_MTU;
 use crate::{EgressTrust, SelfCheck, SelfCheckFailure, SessionLimits};
@@ -167,12 +167,40 @@ where
     Fut: Future<Output = SelfCheck>,
     E: EgressEvents,
 {
+    run_with_local(config, connector, self_check, tun, None, events).await
+}
+
+/// [`run`] with an optional [`LocalPacketBridge`] evaluated on `cwegress0`
+/// packets before they cross to `cw-egress`.
+pub async fn run_with_local<C, F, Fut, E>(
+    config: &HostedEgressConfig,
+    connector: &C,
+    self_check: F,
+    tun: Arc<AsyncFd<OwnedFd>>,
+    local: Option<LocalPacketBridge>,
+    events: &mut E,
+) -> Infallible
+where
+    C: EgressConnector,
+    F: Fn() -> Fut,
+    Fut: Future<Output = SelfCheck>,
+    E: EgressEvents,
+{
     // The trust of the session that first became ready; `Some` once ready.
     let mut pinned = None;
     let mut backoff = config.first_backoff;
     let mut unhealed_backoff = config.unhealed_backoff;
     loop {
-        let (end, bridged) = round(config, connector, &self_check, &tun, events, &mut pinned).await;
+        let (end, bridged) = round(
+            config,
+            connector,
+            &self_check,
+            &tun,
+            local.as_ref(),
+            events,
+            &mut pinned,
+        )
+        .await;
         events.round_ended(&end);
         match end {
             RoundEnd::TrustChanged | RoundEnd::VersionRefused(_) => {
@@ -219,6 +247,7 @@ async fn round<C, F, Fut, E>(
     connector: &C,
     self_check: &F,
     tun: &Arc<AsyncFd<OwnedFd>>,
+    local: Option<&LocalPacketBridge>,
     events: &mut E,
     pinned: &mut Option<EgressTrust>,
 ) -> (RoundEnd, Duration)
@@ -271,7 +300,8 @@ where
         events.ready();
     }
     let bridged = Instant::now();
-    let end = bridge_guest(stream, session, Arc::clone(tun), config.mtu).await;
+    let end =
+        bridge_guest_with_local(stream, session, Arc::clone(tun), config.mtu, local.cloned()).await;
     (RoundEnd::Bridge(end), bridged.elapsed())
 }
 

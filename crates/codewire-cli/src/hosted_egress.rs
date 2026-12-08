@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, anyhow};
 use codewire_daemon_proto::{CLUSTER_DNS_IP_ENV, EGRESS_SIDECAR_ENV, EGRESS_TOKEN_PATH};
 use codewire_network_session::guest::hosted::{
-    EgressEvents, HostedEgressConfig, PodConnector, RoundEnd, VersionRefused, run,
+    EgressEvents, HostedEgressConfig, PodConnector, RoundEnd, VersionRefused, run, run_with_local,
 };
 use codewire_network_session::guest::{
     InterfaceProbes, PROBE_TIMEOUT, ProbeOutcome, SelfCheckProbes, self_check,
@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod derp_roots;
 pub(crate) use derp_roots::derp_extra_roots;
 pub mod gvisor_tunnel;
+mod tailscale_transparent;
 mod trust;
 pub(crate) use trust::{install_trust, verify_sidecar_trust};
 
@@ -364,15 +365,20 @@ impl EgressHandle {
             settings.pod_uid,
             config.self_check_bound + PROBE_TIMEOUT,
         );
+        let local_bridge = tailscale_transparent::spawn_local_bridge(
+            codewire_daemon::tailscale::route_table_receiver(),
+        )
+        .context("start transparent Tailscale egress bridge")?;
         let dns = settings.cluster_dns;
         let tun = Arc::clone(&self.tun);
         let join = tokio::spawn(async move {
             let routing_log = Mutex::new(RoundLog::default());
-            run(
+            run_with_local(
                 &config,
                 &connector,
                 || after_routing(routing::verify, &routing_log, pod_probes(dns)),
                 tun,
+                Some(local_bridge),
                 &mut events,
             )
             .await
@@ -480,14 +486,19 @@ where
         settings.pod_uid,
         config.self_check_bound + PROBE_TIMEOUT,
     );
+    let local_bridge = tailscale_transparent::spawn_local_bridge(
+        codewire_daemon::tailscale::route_table_receiver(),
+    )
+    .context("start transparent Tailscale egress bridge")?;
     let dns = settings.cluster_dns;
     tokio::spawn(async move {
         let routing_log = Mutex::new(RoundLog::default());
-        run(
+        run_with_local(
             &config,
             &connector,
             || after_routing(routing::verify, &routing_log, pod_probes(dns)),
             tun,
+            Some(local_bridge),
             &mut events,
         )
         .await

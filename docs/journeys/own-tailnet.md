@@ -45,6 +45,7 @@ the `TailscaleIPs: null` parser bug, and Production.
 | `own-tailnet-wif-create` | observed 2026-12-08 (partial: Create Sandbox async options hydration bug & warm-pool boot DNS retry bug) | not yet observed |
 | `own-tailnet-workspace-status` | observed 2026-12-08 (partial: `needs_login` `TailscaleIPs: null` parser bug) | not yet observed |
 | `own-tailnet-disconnect` | observed 2026-12-08 | not yet observed |
+| `own-tailnet-transparent` | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -520,3 +521,23 @@ the `TailscaleIPs: null` parser bug, and Production.
   - Re-connecting via OIDC WIF over SSE and then deleting the Sandbox ran
     `tailscale logout` on shutdown and removed the ephemeral node from
     Headscale promptly (zero remaining nodes).
+
+## `own-tailnet-transparent`: reach tailnet services without proxy flags
+
+- **Driving it:**
+  1. On a hosted broker-mode Sandbox with managed Tailscale `connected`, run
+     `curl -sS https://TARGET_NAME/TARGET_PATH` with no `--proxy` or
+     `--socks5-hostname` flag.
+  2. Reach a permitted `100.64.x.y` peer port directly (no proxy flag).
+  3. Attempt a direct request to `http://169.254.169.254/` and check
+     `ip link`, `ip route`, and `/etc/resolv.conf`.
+  4. Click `Disconnect` in `Edit Sandbox → Tailscale`, then repeat step 1.
+- **Proof:**
+  - Steps 1 and 2 succeed transparently through the `cwegress0` local bridge
+    into managed `tailscaled` (`127.0.0.1:1055`) with zero proxy environment
+    variables or flags.
+  - Step 3 is still refused by `cw-egress` as `protected_address`; `ip link`
+    shows no `tailscale0`, and `ip route` and `/etc/resolv.conf` are unchanged.
+  - After `Disconnect`, step 1 immediately fails to resolve or reach
+    `TARGET_NAME`.
+- **Observed:** not yet observed.

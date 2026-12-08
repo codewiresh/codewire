@@ -141,6 +141,37 @@ enum FrameReadError {
     Frame(NetworkError),
 }
 
+type PacketInterceptFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
+/// Optional local packet hook on `cwegress0` before packets cross to `cw-egress`.
+///
+/// Used for transparent managed Tailscale routing (`own-tailnet-transparent` in
+/// `docs/journeys/own-tailnet.md`, #5741): `try_intercept` returns `true` when
+/// the packet was handled locally (skipping `cw-egress`), and `inbound` yields
+/// locally synthesized IPv4 reply packets to write back into `cwegress0`.
+#[derive(Clone)]
+pub struct LocalPacketBridge {
+    try_intercept: PacketInterceptFn,
+    inbound: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>>,
+}
+
+impl LocalPacketBridge {
+    /// Construct a local packet bridge from an outbound classifier and inbound reply channel.
+    pub fn new(
+        try_intercept: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
+        inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Self {
+        Self {
+            try_intercept: Arc::new(try_intercept),
+            inbound: Arc::new(tokio::sync::Mutex::new(inbound)),
+        }
+    }
+
+    fn try_intercept(&self, packet: &[u8]) -> bool {
+        (self.try_intercept)(packet)
+    }
+}
+
 /// Carry packets between `tun` and the authenticated `stream` until either
 /// side fails. Only canonical IPv4 packets of at most `mtu` bytes, the TUN's
 /// own MTU, cross in either direction: the guest drops others it reads, and a
@@ -155,17 +186,39 @@ pub async fn bridge_guest<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    bridge_guest_with_local(stream, session, tun, mtu, None).await
+}
+
+/// [`bridge_guest`] with an optional [`LocalPacketBridge`] evaluated on each
+/// canonical IPv4 packet read from `tun` before it is framed for `cw-egress`.
+pub async fn bridge_guest_with_local<S>(
+    stream: S,
+    session: NetworkSession,
+    tun: Arc<AsyncFd<OwnedFd>>,
+    mtu: usize,
+    local: Option<LocalPacketBridge>,
+) -> Result<(), GuestBridgeError>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let bound = session.packet_bound();
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let (mut stream_read, mut stream_write) = tokio::io::split(stream);
     let outbound_session = Arc::clone(&session);
     let outbound_tun = Arc::clone(&tun);
+    let outbound_local = local.clone();
     let outbound = async move {
         loop {
             let packet = read_tun_packet(&outbound_tun, bound)
                 .await
                 .map_err(GuestBridgeError::ReadTun)?;
             if !canonical_ipv4_packet(&packet, mtu) {
+                continue;
+            }
+            if outbound_local
+                .as_ref()
+                .is_some_and(|bridge| bridge.try_intercept(&packet))
+            {
                 continue;
             }
             let frame = outbound_session
@@ -182,6 +235,7 @@ where
         Ok::<(), GuestBridgeError>(())
     };
     let inbound_session = Arc::clone(&session);
+    let inbound_tun = Arc::clone(&tun);
     let inbound = async move {
         loop {
             let frame = read_frame(&mut stream_read, bound)
@@ -198,14 +252,29 @@ where
             if !canonical_ipv4_packet(&packet, mtu) {
                 return Err(GuestBridgeError::NonCanonicalPacket);
             }
-            write_tun_packet(&tun, &packet)
+            write_tun_packet(&inbound_tun, &packet)
                 .await
                 .map_err(GuestBridgeError::WriteTun)?;
         }
         #[allow(unreachable_code)]
         Ok::<(), GuestBridgeError>(())
     };
-    tokio::try_join!(outbound, inbound)?;
+    let local_inbound = async move {
+        let Some(bridge) = local else {
+            return std::future::pending::<Result<(), GuestBridgeError>>().await;
+        };
+        let mut rx = bridge.inbound.lock().await;
+        while let Some(packet) = rx.recv().await {
+            if !canonical_ipv4_packet(&packet, mtu) {
+                continue;
+            }
+            write_tun_packet(&tun, &packet)
+                .await
+                .map_err(GuestBridgeError::WriteTun)?;
+        }
+        std::future::pending::<Result<(), GuestBridgeError>>().await
+    };
+    tokio::try_join!(outbound, inbound, local_inbound)?;
     Ok(())
 }
 

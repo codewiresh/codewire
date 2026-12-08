@@ -12,6 +12,7 @@
 //! succeeds or fails.
 
 use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -21,6 +22,9 @@ use codewire_daemon_proto::{TAILSCALE_HTTP_PROXY_PORT, TAILSCALE_SOCKS5_PROXY_PO
 use serde::Deserialize;
 use tokio::process::{Child, Command};
 use tokio::sync::{Notify, watch};
+
+mod route_table;
+pub use route_table::{Ipv4Cidr, TAILSCALE_CGNAT, TailscaleRouteTable, route_table_receiver};
 
 use crate::access::{TailscaleAuth, TailscaleDesired, TailscaleTarget, WorkspaceAccessGrant};
 use crate::identity_socket::{IdentityRefusal, IdentityTokenSource, IdentityTokens};
@@ -272,12 +276,14 @@ pub fn parse_tailscale_status_json(
 struct ManagedTailscaled {
     runtime_dir: PathBuf,
     socket_path: PathBuf,
+    accept_routes: bool,
     tailscaled: Child,
     interactive_up: Option<Child>,
 }
 
 impl ManagedTailscaled {
     async fn stop(mut self) {
+        route_table::publish_route_table(TailscaleRouteTable::default());
         if let Some(mut up) = self.interactive_up.take() {
             let _ = up.kill().await;
             let _ = up.wait().await;
@@ -380,7 +386,23 @@ pub async fn serve<S, R>(
                     ),
                 )
                 .await;
-            } else if let Some(update) = query_status(&running.socket_path, generation).await {
+            } else if let Some((update, raw_status)) =
+                query_status_raw(&running.socket_path, generation).await
+            {
+                if update.status == "connected" {
+                    let netmap = query_netmap_json(&running.socket_path).await;
+                    let table = TailscaleRouteTable::from_status_and_netmap(
+                        running.socket_path.clone(),
+                        SocketAddr::from((Ipv4Addr::LOCALHOST, TAILSCALE_SOCKS5_PROXY_PORT)),
+                        running.accept_routes,
+                        &raw_status,
+                        netmap.as_deref(),
+                    )
+                    .unwrap_or_default();
+                    route_table::publish_route_table(table);
+                } else {
+                    route_table::publish_route_table(TailscaleRouteTable::default());
+                }
                 report_if_changed(reporter.as_ref(), &mut last_reported, update).await;
             }
         }
@@ -472,6 +494,7 @@ async fn start_tailscale<S: IdentityTokenSource>(
     let mut managed = ManagedTailscaled {
         runtime_dir: runtime_dir.clone(),
         socket_path: socket_path.clone(),
+        accept_routes: target.accept_routes,
         tailscaled,
         interactive_up: None,
     };
@@ -575,6 +598,15 @@ async fn start_tailscale<S: IdentityTokenSource>(
 }
 
 async fn query_status(socket_path: &Path, generation: u64) -> Option<TailscaleStatusUpdate> {
+    query_status_raw(socket_path, generation)
+        .await
+        .map(|(update, _)| update)
+}
+
+async fn query_status_raw(
+    socket_path: &Path,
+    generation: u64,
+) -> Option<(TailscaleStatusUpdate, String)> {
     let output = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new("tailscale")
@@ -586,8 +618,27 @@ async fn query_status(socket_path: &Path, generation: u64) -> Option<TailscaleSt
     .await
     .ok()?
     .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_tailscale_status_json(generation, &stdout)
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let update = parse_tailscale_status_json(generation, &stdout)?;
+    Some((update, stdout))
+}
+
+async fn query_netmap_json(socket_path: &Path) -> Option<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new("tailscale")
+            .arg(format!("--socket={}", socket_path.display()))
+            .arg("debug")
+            .arg("netmap")
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 async fn wait_for_socket(socket_path: &Path, child: &mut Child, timeout: Duration) -> bool {

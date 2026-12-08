@@ -1992,6 +1992,26 @@ storing any long-lived Tailscale OAuth secret or static auth key in Codewire:
   (`--tun=userspace-networking --state=mem: --socket=/dev/shm/cw-tailscale/tailscaled.sock --outbound-http-proxy-listen=127.0.0.1:1056 --socks5-server=127.0.0.1:1055`),
   mints a short-lived ES256 Sandbox Identity JWT into a `0600` file on tmpfs,
   runs `tailscale up --client-id="<id>?ephemeral=true&preauthorized=true" --id-token="file:..." --advertise-tags="<tag>" --shields-up` (plus `--login-server=...` for Headscale and `--accept-routes` when enabled), removes the JWT file immediately, and reports live status (`starting`, `connected`, `needs_login`, `needs_approval`, `disconnected`, `error`, with tailnet name, IP, MagicDNS, transport, and auth URL) back to orchestration. Disconnect and Sandbox stop run `tailscale logout` and stop `tailscaled` so ephemeral nodes are removed promptly. Preview ports refuse loopback proxy ports `1055` and `1056`. All egress rules above remain unchanged (under `locked`, the UI warns and `cw-egress` refuses the control server).
+- **Transparent tailnet routing over `cwegress0` (managed broker-mode Sandboxes).**
+  While managed `tailscaled` is `connected` in a broker-mode hosted Sandbox,
+  the daemon's `cwegress0` packet bridge transparently intercepts:
+  1. **Tailnet DNS queries** to `192.0.2.1:53` whose name matches the connected
+     tailnet's MagicDNS suffix, search domains, peer names, or extra records,
+     answering them through managed `tailscaled` so private tailnet names
+     resolve transparently without leaking to public DNS.
+  2. **Tailnet IPv4 TCP flows** destined for `100.64.0.0/10` or accepted
+     non-protected IPv4 subnet routes advertised by tailnet peers (when
+     `accept_routes` is enabled), terminating them in an unprivileged local
+     `codewire-netstack` and dialing through `tailscaled`'s loopback SOCKS5
+     proxy (`127.0.0.1:1055`).
+  Default routes (`0.0.0.0/0`), loopback (`127.0.0.0/8`), link-local/metadata
+  (`169.254.0.0/16`), multicast/broadcast (`224.0.0.0/4`), and `cwegress0`'s
+  own `192.0.2.0/24` subnet are never intercepted. `tailscaled`'s own control-plane
+  and DERP egress, all non-tailnet traffic, UDP, and protected addresses
+  (including `169.254.169.254`) still traverse `cwegress0` → `cw-egress` under
+  the Sandbox's network policy. The workspace still receives no `/dev/net/tun`
+  or `CAP_NET_ADMIN`, `/etc/resolv.conf` and `ip route` stay unchanged, and
+  `127.0.0.1:1055`/`:1056` remain available (and refused for preview ports).
 - **Dashboard surfaces.** `Organization → Tailscale` manages org connections;
   `Create Sandbox` adds a `Tailscale` secondary screen beside `Network policy`
   and `Ports`; the Workspace header shows a compact Tailscale icon when active

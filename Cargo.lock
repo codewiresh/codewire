@@ -1539,6 +1539,7 @@ dependencies = [
  "codewire-egress-policy",
  "codewire-local-credentials",
  "codewire-local-vmm",
+ "codewire-netstack",
  "codewire-network-session",
  "codewire-project",
  "codewire-project-proto",
