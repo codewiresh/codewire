@@ -941,6 +941,8 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-gap: clamp(8px, 0.85vw, 12px);
   --bento-radius: calc(var(--bento-gap) * 2.65);
   --bento-radius-md: calc(var(--bento-radius) - var(--bento-gap));
+  --bento-radius-nav-inner: calc(var(--bento-radius-md) - 5px);
+  --bento-nav-inset: calc(var(--bento-gap) * 2);
   --bento-radius-sm: calc(var(--bento-radius) * 0.44);
   --bento-radius-xs: calc(var(--bento-radius) * 0.5);
   --bento-radius-chip: calc(var(--bento-radius) * 0.375);
@@ -1007,7 +1009,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-browser-page-pad: 22px 24px 26px;
   --bento-cta-cmd-pad: 0 8px 0 14px;
   --bento-footer-pad: 12px 2px 4px;
-  --bento-menu-top: 60px;
+  --bento-menu-top: calc(var(--bento-nav-inset) + 40px + var(--bento-gap));
   --bento-menu-pad: 12px 18px 18px;
   --bento-tick-claim: 25.45%;
   --bento-tick-ssh: 62.73%;
@@ -1150,16 +1152,16 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   outline-offset: var(--focus-offset);
 }
 
-/* Floating navigation pill */
+/* Floating navigation bar */
 :is(body[data-route="home"], body[data-route="pricing"]) .float-nav {
   position: fixed;
-  top: var(--bento-18);
-  right: var(--bento-18);
+  top: var(--bento-nav-inset);
+  right: var(--bento-nav-inset);
   z-index: 50;
   display: flex;
   align-items: center;
   padding: var(--bento-nav-pad);
-  border-radius: var(--radius-pill);
+  border-radius: var(--bento-radius-md);
   background: var(--bento-nav-bg);
   backdrop-filter: blur(var(--bento-blur-nav)) saturate(1.2);
   -webkit-backdrop-filter: blur(var(--bento-blur-nav)) saturate(1.2);
@@ -1214,7 +1216,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   justify-content: center;
   height: var(--bento-32);
   padding: var(--bento-nav-cta-pad);
-  border-radius: var(--radius-pill);
+  border-radius: var(--bento-radius-nav-inner);
   background: var(--ink);
   color: var(--paper);
   font: 500 var(--bento-fs-13)/var(--lh-none) var(--f-sans);
@@ -1229,7 +1231,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   width: var(--bento-32);
   height: var(--bento-32);
   margin-left: var(--bento-6);
-  border-radius: var(--radius-pill);
+  border-radius: var(--bento-radius-nav-inner);
   color: var(--grey);
   transition: background-color .15s ease, color .15s ease;
 }
@@ -1243,7 +1245,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   margin-left: var(--bento-6);
   padding: 0;
   border: 0;
-  border-radius: var(--radius-pill);
+  border-radius: var(--bento-radius-nav-inner);
   background: transparent;
   color: var(--grey);
   cursor: pointer;
@@ -1263,8 +1265,8 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   z-index: 48;
   position: fixed;
   top: var(--bento-menu-top);
-  right: var(--bento-14);
-  left: var(--bento-14);
+  right: var(--bento-gap);
+  left: var(--bento-gap);
   flex-direction: column;
   align-items: stretch;
   gap: 0;
@@ -1284,6 +1286,7 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   margin-top: var(--space-m);
   text-align: center;
   border-bottom: 0;
+  border-radius: var(--bento-radius-md);
   background: var(--ink);
   color: var(--paper);
 }
@@ -2822,7 +2825,7 @@ body[data-route="pricing"] .pricing-faq-grid dd a:hover { color: var(--signal); 
   body[data-route="home"] .cw-proxy-pair,
   body[data-route="pricing"] .pricing-calc-row { display: grid; grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .arch-stack { grid-template-rows: auto; }
-  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav { top: var(--bento-14); right: var(--bento-14); padding: var(--bento-nav-pad-sm); }
+  :is(body[data-route="home"], body[data-route="pricing"]) .float-nav { padding: var(--bento-nav-pad-sm); }
   :is(body[data-route="home"], body[data-route="pricing"]) .float-nav.scrolled,
   :is(body[data-route="home"], body[data-route="pricing"]) .float-nav:has(.nav-brand:focus-visible),
   body[data-route="pricing"] .float-nav { padding: var(--bento-nav-pad-sm-scrolled); }
