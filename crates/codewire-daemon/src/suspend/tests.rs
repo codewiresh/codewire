@@ -574,6 +574,7 @@ impl crate::hibernate::HibernatePlatform for SnapshotFakeHibernate {
                 daemon_credential: token,
                 environment_id: env_id,
                 operation_generation: 1,
+                projection: None,
             })
         })
     }

@@ -214,6 +214,11 @@ impl std::fmt::Debug for PreparedProcess {
 }
 
 impl PreparedProcess {
+    #[cfg(test)]
+    pub(crate) fn launch_rendezvous_absent_for_test(&self) -> bool {
+        self.launch.is_none()
+    }
+
     pub fn prepare(
         execution: &ProcessExecution,
         command: &[String],

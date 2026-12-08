@@ -141,6 +141,7 @@ fn rebound_identity(env_id: Uuid, generation: u64) -> ReboundIdentity {
         daemon_credential: DaemonAuthToken::new(NEW_TOKEN).unwrap(),
         environment_id: env_id,
         operation_generation: generation,
+        projection: None,
     }
 }
 
@@ -472,4 +473,180 @@ async fn refuses_outside_frozen_workload_concurrent_and_unimplemented() {
         .with_answer_lead(Duration::from_millis(5));
     assert!(hibernate.begin(&auth, &bridge).await.unwrap());
     assert!(!hibernate.begin(&auth, &bridge).await.unwrap());
+}
+
+/// Regression for #6819: forking a running standard Sandbox whose source had a
+/// credential profile/secrets (hosted `launch_projection` + `interception`)
+/// into a zero-credential fork (`projection_selection_sha256: None`) must clear
+/// the daemon's hosted projection on re-bind so post-fork launches run
+/// immediately without stalling on a non-existent credential bridge epoch or
+/// failing with `environment launch denied or expired`.
+#[tokio::test]
+async fn live_fork_rebind_clears_source_projection_when_fork_has_no_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let src_env_id = Uuid::new_v4();
+    let fork_env_id = Uuid::new_v4();
+    let src_digest = [0x42; 32];
+
+    let mut source_config = crate::Config {
+        listen_addr: "unused:0".into(),
+        workspace_root: temp.path().to_path_buf(),
+        home_root: temp.path().to_path_buf(),
+        mount_roots: Vec::new(),
+        file_roots: Vec::new(),
+        auth_token: DaemonAuthToken::new(OLD_TOKEN).unwrap(),
+        process_execution: crate::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: None,
+        interception: Some(codewire_access::Interception::new(None)),
+    };
+    source_config.apply_hosted_projection(
+        src_env_id,
+        1,
+        src_digest,
+        codewire_access::ManagedCredentialClients::default(),
+    );
+
+    let bridge = CredentialBridge::new(source_config.credential_bridge.clone()).intercepting(true);
+    let auth = DaemonAuth::new(DaemonAuthToken::new(OLD_TOKEN).unwrap());
+    let platform = FakeHibernatePlatform::new(
+        AskOutcome::Ok,
+        Ok(ReboundIdentity {
+            daemon_credential: DaemonAuthToken::new(NEW_TOKEN).unwrap(),
+            environment_id: fork_env_id,
+            operation_generation: 1,
+            projection: Some(ReboundHostedProjection {
+                selection_sha256: None,
+                managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+                interception: false,
+            }),
+        }),
+    );
+    let hibernate = Hibernate::new(platform.clone()).with_answer_lead(Duration::from_millis(5));
+    let rebind = tokio::spawn({
+        let auth = auth.clone();
+        let bridge = bridge.clone();
+        async move {
+            hibernate.rebind_from_snapshot_restore(&auth, &bridge).await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    platform.trigger_restore();
+    tokio::time::timeout(Duration::from_secs(2), rebind)
+        .await
+        .expect("rebind timed out")
+        .unwrap();
+
+    // Bridge must be disabled now that the fork carries no credentials/secrets.
+    assert!(!bridge.is_enabled());
+    let (_tx, rx) =
+        tokio::sync::mpsc::channel::<Result<bridge_v1::CredentialBridgeHostMessage, Status>>(1);
+    let connect_err = bridge
+        .connect_stream_for_test(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .err()
+        .expect("zero-credential fork must refuse credential bridge epochs");
+    assert_eq!(connect_err.code(), tonic::Code::FailedPrecondition);
+
+    // `launch_config` must return immediately (not wait 28s for an epoch) with
+    // all source projection/interception fields cleared.
+    let launch = tokio::time::timeout(
+        Duration::from_millis(200),
+        bridge.launch_config(&source_config),
+    )
+    .await
+    .expect("launch_config must not stall waiting for a credential bridge epoch");
+    assert!(launch.credential_bridge.is_none());
+    assert!(launch.launch_projection.is_none());
+    assert!(launch.interception.is_none());
+    assert_eq!(
+        launch.managed_credential_clients,
+        codewire_access::ManagedCredentialClients::default()
+    );
+
+    // Preparing a command launch under the rebound config succeeds without
+    // requiring a projection rendezvous or failing with launch denied.
+    let env = crate::env::build_process_env(&launch, &[], "xterm-256color").unwrap();
+    let prepared = crate::execution::PreparedProcess::prepare_configured(
+        (&launch, &bridge),
+        &["/bin/true".into()],
+        temp.path().to_str().unwrap(),
+        &env,
+        false,
+        80,
+        24,
+    )
+    .expect("zero-credential fork launch must succeed");
+    assert!(prepared.launch_rendezvous_absent_for_test());
+}
+
+/// Regression for #6819: re-binding with a rotated `environment_id`,
+/// `operation_generation`, and `projection_selection_sha256` (live fork with
+/// explicit `--profile`, or hibernate restore across generations) updates
+/// `launch_config` so `ProjectionContext` matches the rotated bridge identity.
+#[tokio::test]
+async fn rebind_updates_launch_projection_identity_and_enables_bridge_from_no_profile_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let fork_env_id = Uuid::new_v4();
+    let fork_digest = [0x99; 32];
+
+    let no_profile_config = crate::Config {
+        listen_addr: "unused:0".into(),
+        workspace_root: temp.path().to_path_buf(),
+        home_root: temp.path().to_path_buf(),
+        mount_roots: Vec::new(),
+        file_roots: Vec::new(),
+        auth_token: DaemonAuthToken::new(OLD_TOKEN).unwrap(),
+        process_execution: crate::execution::ProcessExecution::Native,
+        credential_bridge: None,
+        managed_credential_clients: Default::default(),
+        host: None,
+        launch_projection: None,
+        session_working_dir: None,
+        sandbox_server_url: None,
+        interception: None,
+    };
+
+    let bridge = CredentialBridge::new(None);
+    assert!(!bridge.is_enabled());
+    bridge
+        .rotate_identity_after_restore(
+            fork_env_id,
+            2,
+            Some(ReboundHostedProjection {
+                selection_sha256: Some(fork_digest),
+                managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+                interception: false,
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(bridge.is_enabled());
+    let shared = bridge
+        .shared_bridge()
+        .expect("dynamic shared bridge created on rebind");
+    assert_eq!(shared.identity().environment_id, fork_env_id);
+    assert_eq!(shared.identity().environment_generation, 2);
+
+    let launch = tokio::time::timeout(
+        Duration::from_millis(200),
+        bridge.launch_config(&no_profile_config),
+    )
+    .await
+    .expect("non-intercepted launch_config returns promptly");
+    let cb = launch
+        .credential_bridge
+        .as_ref()
+        .expect("rebound credential_bridge present");
+    assert_eq!(cb.environment_id, fork_env_id);
+    assert_eq!(cb.environment_generation, 2);
+    assert_eq!(
+        launch.launch_projection.as_ref().unwrap().selection_sha256,
+        fork_digest
+    );
 }

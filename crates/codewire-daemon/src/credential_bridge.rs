@@ -63,6 +63,17 @@ pub(crate) fn hosted_loopback_address() -> std::net::SocketAddr {
     (Ipv4Addr::LOCALHOST, CREDENTIAL_BRIDGE_LOOPBACK_PORT).into()
 }
 
+#[derive(Clone)]
+struct ReboundBridgeState {
+    environment_id: uuid::Uuid,
+    environment_generation: u64,
+    projection: Option<crate::hibernate::ReboundHostedProjection>,
+    /// Shared bridge created on demand when the pre-restore daemon booted
+    /// without a credential bridge and the restored/forked Sandbox bound with
+    /// an explicit projection (`--profile` / `--secrets`, #6819).
+    bridge: Option<SharedCredentialBridge>,
+}
+
 pub(crate) struct BridgeOwner {
     accepting: Mutex<bool>,
     // One active epoch, the epoch draining behind it and one prepared
@@ -73,6 +84,10 @@ pub(crate) struct BridgeOwner {
     /// Cancelled when a suspend holds the bridge, which ends the epochs
     /// open then; `None` while held, when no epoch opens (#5529).
     open_epochs: std::sync::Mutex<Option<CancellationToken>>,
+    /// Updated identity and hosted launch projection installed by
+    /// `rotate_identity_after_restore` across live forks, checkpoint restores,
+    /// and hibernate restores (#6819).
+    rebound: std::sync::Mutex<Option<ReboundBridgeState>>,
 }
 
 impl BridgeOwner {
@@ -180,6 +195,7 @@ impl CredentialBridge {
                 tasks: TaskTracker::new(),
                 shutdown: CancellationToken::new(),
                 open_epochs: std::sync::Mutex::new(Some(CancellationToken::new())),
+                rebound: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -221,29 +237,108 @@ impl CredentialBridge {
     /// its boot-seed placeholders for slots still selected by the active
     /// epoch's `managed_credential_clients`, and drops them when deselected.
     /// A daemon with no active epoch uses its configuration as it is.
+    fn rebound_state(&self) -> Option<ReboundBridgeState> {
+        self.owner
+            .rebound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn effective_config(&self) -> Option<CredentialBridgeConfig> {
+        let Some(rebound) = self.rebound_state() else {
+            return self.config.clone();
+        };
+        match rebound.projection {
+            Some(projection) if projection.selection_sha256.is_none() => None,
+            Some(_) => {
+                let mut config = self.config.clone().unwrap_or(CredentialBridgeConfig {
+                    transport: CredentialBridgeTransport::Hosted,
+                    environment_id: rebound.environment_id,
+                    environment_generation: rebound.environment_generation,
+                    ingress_socket: crate::config::HOSTED_CREDENTIAL_SOCKET.into(),
+                    ingress_uid: 1000,
+                    ingress_gid: 1000,
+                });
+                config.environment_id = rebound.environment_id;
+                config.environment_generation = rebound.environment_generation;
+                Some(config)
+            }
+            None => self.config.clone().map(|mut config| {
+                config.environment_id = rebound.environment_id;
+                config.environment_generation = rebound.environment_generation;
+                config
+            }),
+        }
+    }
+
+    fn effective_intercepted(&self) -> bool {
+        match self.rebound_state().and_then(|state| state.projection) {
+            Some(projection) => projection.selection_sha256.is_some() && projection.interception,
+            None => self.intercepted,
+        }
+    }
+
     pub(crate) async fn launch_config<'a>(
         &self,
         config: &'a crate::Config,
     ) -> std::borrow::Cow<'a, crate::Config> {
-        let Some(bridge_config) = config.credential_bridge.as_ref() else {
-            return std::borrow::Cow::Borrowed(config);
+        let base = if let Some(rebound) = self.rebound_state() {
+            let mut updated = config.clone();
+            match rebound.projection {
+                Some(projection) => {
+                    if let Some(selection_sha256) = projection.selection_sha256 {
+                        updated.apply_hosted_projection(
+                            rebound.environment_id,
+                            rebound.environment_generation,
+                            selection_sha256,
+                            projection.managed_credential_clients,
+                        );
+                        updated.interception = projection
+                            .interception
+                            .then(|| codewire_access::Interception::new(None));
+                    } else {
+                        updated.clear_hosted_projection();
+                        #[cfg(target_os = "linux")]
+                        if let Some(gh_config) = &self.gh_config {
+                            gh_config.prepare(
+                                updated.managed_credential_clients,
+                                updated.interception.as_ref(),
+                            );
+                        }
+                        return std::borrow::Cow::Owned(updated);
+                    }
+                }
+                None => {
+                    if let Some(bridge_config) = updated.credential_bridge.as_mut() {
+                        bridge_config.environment_id = rebound.environment_id;
+                        bridge_config.environment_generation = rebound.environment_generation;
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(updated)
+        } else {
+            std::borrow::Cow::Borrowed(config)
+        };
+        let Some(bridge_config) = base.credential_bridge.as_ref() else {
+            return base;
         };
         let hosted_intercepted = bridge_config.transport == CredentialBridgeTransport::Hosted
-            && config.interception.is_some();
+            && base.interception.is_some();
         let hosted_projection = bridge_config.transport == CredentialBridgeTransport::Hosted
-            && config.launch_projection.is_some();
+            && base.launch_projection.is_some();
         let local_intercepted = bridge_config.transport == CredentialBridgeTransport::Local
-            && config.interception.is_some();
+            && base.interception.is_some();
         let projection = if hosted_intercepted {
             let deadline = tokio::time::Instant::now()
                 + Duration::from_millis(codewire_workload_secrets::PROJECTION_REQUEST_LIFETIME_MS);
             match self.shared() {
                 Ok(shared) => shared.active_projection(deadline).await.unwrap_or_default(),
-                Err(_) => return std::borrow::Cow::Borrowed(config),
+                Err(_) => return base,
             }
         } else {
             let Ok(shared) = self.shared() else {
-                return std::borrow::Cow::Borrowed(config);
+                return base;
             };
             let current = if hosted_projection || local_intercepted {
                 shared.current_or_successor_projection().await
@@ -252,10 +347,10 @@ impl CredentialBridge {
             };
             match current {
                 Some(projection) => projection,
-                None => return std::borrow::Cow::Borrowed(config),
+                None => return base,
             }
         };
-        let launch = hotsync::apply_epoch_projection(config, &projection);
+        let launch = hotsync::apply_epoch_projection(&base, &projection);
         #[cfg(target_os = "linux")]
         if let Some(gh_config) = &self.gh_config {
             gh_config.prepare(
@@ -267,21 +362,33 @@ impl CredentialBridge {
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
-        self.config.is_some()
+        self.effective_config().is_some()
     }
 
-    fn shared(&self) -> Result<&SharedCredentialBridge, Status> {
+    fn shared(&self) -> Result<SharedCredentialBridge, Status> {
+        if let Some(rebound) = self.rebound_state() {
+            if let Some(projection) = rebound.projection
+                && projection.selection_sha256.is_none()
+            {
+                return Err(Status::failed_precondition(
+                    "credential bridge is unavailable",
+                ));
+            }
+            if let Some(bridge) = rebound.bridge {
+                return Ok(bridge);
+            }
+        }
         self.inner
             .as_ref()
             .map_err(Clone::clone)?
-            .as_ref()
+            .clone()
             .ok_or_else(|| Status::failed_precondition("credential bridge is unavailable"))
     }
 
     /// The shared bridge itself, for the agent login writers and a local
     /// guest daemon's identity rotation.
     pub(crate) fn shared_bridge(&self) -> Option<SharedCredentialBridge> {
-        self.shared().ok().cloned()
+        self.shared().ok()
     }
 
     pub(crate) async fn project_environment_for_recipient(
@@ -324,9 +431,9 @@ impl CredentialBridge {
         S: Stream<Item = Result<v1::CredentialBridgeHostMessage, Status>> + Send + Unpin + 'static,
     {
         let config = self
-            .config
-            .as_ref()
+            .effective_config()
             .ok_or_else(|| Status::failed_precondition("credential bridge is unavailable"))?;
+        let intercepted = self.effective_intercepted();
         let permit = self
             .owner
             .permits
@@ -360,7 +467,7 @@ impl CredentialBridge {
             Some(tokio::select! {
                 biased;
                 _ = self.owner.shutdown.cancelled() => return Err(hosted::unavailable()),
-                result = read_open(&mut input, identity, deadline, self.intercepted, false) => match result? {
+                result = read_open(&mut input, identity, deadline, intercepted, false) => match result? {
                     Opening::Open(capabilities, projection) => (capabilities, *projection),
                     Opening::Refused(_) => {
                         return Err(Status::invalid_argument(
@@ -377,7 +484,6 @@ impl CredentialBridge {
             ));
         }
         let owner = self.owner.clone();
-        let intercepted = self.intercepted;
         let accepting = self.owner.accepting.lock().await;
         if !*accepting || self.owner.shutdown.is_cancelled() {
             return Err(hosted::unavailable());
@@ -489,13 +595,15 @@ impl CredentialBridge {
     }
 
     /// Moves the credential bridge to the restored Pod's binding generation
-    /// after a hibernate restore (#6647, `docs/dev/SANDBOX-SLEEP.md`, "After a
-    /// restore"), ending any lingering epoch and refusing every old epoch
-    /// handle before allowing new epochs to open.
+    /// and hosted launch projection after a hibernate restore, checkpoint
+    /// restore, or live fork (#6647, #6819, `docs/dev/SANDBOX-SLEEP.md`,
+    /// "After a restore"), ending any lingering epoch and refusing every old
+    /// epoch handle before allowing new epochs to open.
     pub(crate) async fn rotate_identity_after_restore(
         &self,
         environment_id: uuid::Uuid,
         environment_generation: u64,
+        projection: Option<crate::hibernate::ReboundHostedProjection>,
     ) -> Result<(), Status> {
         if environment_id.is_nil() || environment_generation == 0 {
             return Err(Status::invalid_argument(
@@ -508,6 +616,30 @@ impl CredentialBridge {
                 .rotate_identity(environment_id, environment_generation)
                 .await?;
         }
+        let mut dynamic_bridge = self.rebound_state().and_then(|state| state.bridge);
+        if let Some(shared) = dynamic_bridge.as_ref() {
+            shared
+                .rotate_identity(environment_id, environment_generation)
+                .await?;
+        }
+        let needs_dynamic_bridge = matches!(self.inner, Ok(None))
+            && projection.is_some_and(|proj| proj.selection_sha256.is_some());
+        if needs_dynamic_bridge && dynamic_bridge.is_none() {
+            dynamic_bridge = Some(SharedCredentialBridge::new(
+                environment_id,
+                environment_generation,
+            )?);
+        }
+        *self
+            .owner
+            .rebound
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ReboundBridgeState {
+            environment_id,
+            environment_generation,
+            projection,
+            bridge: dynamic_bridge,
+        });
         self.release().await;
         Ok(())
     }

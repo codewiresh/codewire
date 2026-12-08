@@ -46,12 +46,24 @@ const OWN_CGROUPS: &str = "/proc/self/cgroup";
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Hosted launch projection state returned by `BindWorkspace` after a
+/// post-restore or live-fork re-bind (#6819).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReboundHostedProjection {
+    pub selection_sha256: Option<[u8; 32]>,
+    pub managed_credential_clients: codewire_access::ManagedCredentialClients,
+    pub interception: bool,
+}
+
 /// The new Pod's authority returned by `BindWorkspace` after a hibernate
 /// restore (`docs/dev/SANDBOX-SLEEP.md`, "After a restore").
 pub struct ReboundIdentity {
     pub daemon_credential: DaemonAuthToken,
     pub environment_id: Uuid,
     pub operation_generation: u64,
+    /// Updated hosted launch projection from `BindWorkspace`. `None` preserves
+    /// the pre-restore projection config while still updating the identity.
+    pub projection: Option<ReboundHostedProjection>,
 }
 
 /// Non-blocking result of inspecting guest PID 1's restore settings file.
@@ -290,7 +302,11 @@ async fn complete_rebind(
     };
 
     if let Err(error) = bridge
-        .rotate_identity_after_restore(rebound.environment_id, rebound.operation_generation)
+        .rotate_identity_after_restore(
+            rebound.environment_id,
+            rebound.operation_generation,
+            rebound.projection,
+        )
         .await
     {
         tracing::error!(

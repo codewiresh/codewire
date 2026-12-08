@@ -301,6 +301,16 @@ impl Config {
             }),
         });
     }
+
+    /// Clears hosted launch projection, credential bridge, interception, and
+    /// managed credential clients when a restored or live-forked Sandbox binds
+    /// without selected credentials or application secrets (#6819).
+    pub(crate) fn clear_hosted_projection(&mut self) {
+        self.credential_bridge = None;
+        self.launch_projection = None;
+        self.managed_credential_clients = ManagedCredentialClients::default();
+        self.interception = None;
+    }
 }
 
 /// Placement fields shared by both hosted modes. They carry no credential and
@@ -604,6 +614,18 @@ impl WorkspaceBinding {
 
     pub fn daemon_credential(&self) -> &DaemonAuthToken {
         &self.daemon_credential
+    }
+
+    /// The resolved projection selection digest returned by `BindWorkspace`,
+    /// or `None` when the Sandbox has no selected credentials or application
+    /// secrets.
+    pub fn projection_selection_sha256(&self) -> Option<[u8; 32]> {
+        self.projection_selection_sha256
+    }
+
+    /// The managed credential clients authorized by `BindWorkspace`.
+    pub fn managed_credential_clients(&self) -> ManagedCredentialClients {
+        self.managed_credential_clients
     }
 
     /// Whether this sandbox's agents are intercepted (#4001): orchestration

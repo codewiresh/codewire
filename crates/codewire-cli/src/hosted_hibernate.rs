@@ -37,7 +37,9 @@ use std::time::Duration;
 
 use codewire_daemon::WorkspaceBindingConfig;
 use codewire_daemon::app_ports::AppPortsSender;
-use codewire_daemon::hibernate::{HibernatePlatform, Pending, PendingRestore, ReboundIdentity};
+use codewire_daemon::hibernate::{
+    HibernatePlatform, Pending, PendingRestore, ReboundHostedProjection, ReboundIdentity,
+};
 use codewire_daemon::hosted_state::HostedStatePaths;
 use codewire_daemon::local_transport::LocalDaemonConnector;
 use codewire_daemon::platform_refusal::PlatformRefusal;
@@ -384,6 +386,11 @@ impl HostedHibernate {
             daemon_credential: bound.binding.daemon_credential().clone(),
             environment_id: bound.binding.environment_id(),
             operation_generation: bound.binding.operation_generation(),
+            projection: Some(ReboundHostedProjection {
+                selection_sha256: bound.binding.projection_selection_sha256(),
+                managed_credential_clients: bound.binding.managed_credential_clients(),
+                interception: bound.binding.interception(),
+            }),
         })
     }
 
