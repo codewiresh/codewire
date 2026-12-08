@@ -178,8 +178,8 @@ void main() {
   const webgl = (canvas, opts) => { const c = canvas.getContext('webgl', opts); c?.getExtension('KHR_parallel_shader_compile'); return c; };
   const linked = async (c, pr) => {
     const par = c.getExtension('KHR_parallel_shader_compile');
-    if (par) while (!c.getProgramParameter(pr, par.COMPLETION_STATUS_KHR)) await new Promise(requestAnimationFrame);
-    return c.getProgramParameter(pr, c.LINK_STATUS);
+    if (par) while (!c.isContextLost() && !c.getProgramParameter(pr, par.COMPLETION_STATUS_KHR)) await new Promise(requestAnimationFrame);
+    return !c.isContextLost() && Boolean(c.getProgramParameter(pr, c.LINK_STATUS));
   };
   const NS_SVG = 'http://www.w3.org/2000/svg';
   const el = (tag, attrs, parent) => {
@@ -264,7 +264,7 @@ void main() {
         const entry = es[0];
         if (entry.isIntersecting) footMark.classList.add('in');
         else if (entry.boundingClientRect.top > innerHeight) footMark.classList.remove('in');
-      }, { threshold: 0.28 }).observe(footMark);
+      }, { threshold: 0.1 }).observe(footMark);
     }
   }
 
@@ -461,7 +461,7 @@ void main() {
         visible = es[0].isIntersecting;
         if (visible && !raf) { lastFlip = 0; raf = requestAnimationFrame(loop); }
         else if (!visible && raf) { cancelAnimationFrame(raf); raf = 0; }
-      }, { threshold: 0.25 }).observe(miniTerm);
+      }, { threshold: 0.1 }).observe(miniTerm);
     }
   }
 
@@ -509,7 +509,7 @@ void main() {
       });
       wbSec.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') wbHover = true; });
       wbSec.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { wbHover = false; wbLast = 0; } });
-      new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.25 }).observe(wbSec);
+      new IntersectionObserver((es) => { wbVis = es[0].isIntersecting; if (!wbVis) wbLast = 0; }, { threshold: 0.05 }).observe(wbSec);
 
       if (reduce) {
         const fill = $('.wb-dot-fill', wbDots[wbIndex]);
@@ -724,14 +724,15 @@ void main() {
     const what = startFigure && $('.cw-start-what', startFigure), restLabel = what ? what.textContent : '';
     const drawings = $$('[data-reveal-clip]', sec).map((rect) => {
       const svg = rect.closest('svg'), figure = svg.closest('figure'), box = svg.getAttribute('viewBox').split(/\s+/).map(Number);
-      return { rect, figure, width: box[2], run: parseInt(svg.dataset.revealMs, 10) || 6000, cursor: $('[data-reveal-cursor]', svg), events: $$('[data-at]', figure) };
+      const clipGroup = $('[clip-path]', svg);
+      return { rect, clipGroup, figure, width: box[2], run: parseInt(svg.dataset.revealMs, 10) || 6000, cursor: $('[data-reveal-cursor]', svg), events: $$('[data-at]', figure), elapsed: 0, visible: false, started: false };
     });
     if (!clock || !what || !rungs.length || !drawings.length) return;
     const PER_STAGE = 800, READY = 600, HOLD = 2600, ats = rungs.map((rung) => parseFloat(rung.dataset.at)), RUN = rungs.length * PER_STAGE, LOOP = READY + RUN + HOLD;
     const show = (ms) => (ms >= 100 ? String(Math.round(ms)) : ms.toFixed(1));
-    let elapsed = 0, last = 0, frame = 0, visible = false;
-    const paint = (still) => {
-      const at = still ? LOOP : elapsed % LOOP, sweep = Math.min(rungs.length, Math.max(0, (at - READY) / PER_STAGE)), timing = !still && sweep < rungs.length;
+    let startElapsed = 0, startVisible = false, startStarted = false, last = 0, frame = 0;
+    const paintStart = (still) => {
+      const at = still ? LOOP : startElapsed % LOOP, sweep = Math.min(rungs.length, Math.max(0, (at - READY) / PER_STAGE)), timing = !still && sweep < rungs.length;
       let time = ats[ats.length - 1];
       rungs.forEach((rung, i) => {
         const from = i ? ats[i - 1] : 0, p = still ? 1 : Math.min(1, Math.max(0, sweep - i));
@@ -742,24 +743,50 @@ void main() {
       clock.textContent = show(time);
       startFigure.dataset.startState = timing ? 'running' : 'done';
       what.textContent = timing ? what.dataset.startLive : restLabel;
-      drawings.forEach((d) => {
-        const p = still ? 1 : Math.min(1, (elapsed % (d.run + HOLD)) / d.run), x = (p * d.width).toFixed(2);
-        d.rect.setAttribute('width', x);
-        if (d.cursor) { d.cursor.setAttribute('x1', x); d.cursor.setAttribute('x2', x); }
-        if (p < 1) d.figure.dataset.revealLive = ''; else delete d.figure.dataset.revealLive;
-        d.events.forEach((li) => { li.dataset.state = p * d.width >= parseFloat(li.dataset.at) ? 'done' : 'pending'; });
-      });
     };
-    const tick = (now) => { elapsed += last ? Math.min(100, now - last) : 0; last = now; paint(false); frame = requestAnimationFrame(tick); };
+    const paintDrawing = (d, still) => {
+      const p = still ? 1 : Math.min(1, (d.elapsed % (d.run + HOLD)) / d.run), x = (p * d.width).toFixed(2);
+      d.rect.setAttribute('width', x);
+      if (d.clipGroup) d.clipGroup.style.clipPath = p >= 1 ? 'none' : `inset(0 ${(100 - p * 100).toFixed(2)}% 0 0)`;
+      if (d.cursor) { d.cursor.setAttribute('x1', x); d.cursor.setAttribute('x2', x); }
+      if (p < 1) d.figure.dataset.revealLive = ''; else delete d.figure.dataset.revealLive;
+      d.events.forEach((li) => { li.dataset.state = p * d.width >= parseFloat(li.dataset.at) ? 'done' : 'pending'; });
+    };
+    const anyVisible = () => startVisible || drawings.some((d) => d.visible);
+    const tick = (now) => {
+      const dt = last ? Math.min(100, now - last) : 0;
+      last = now;
+      if (startVisible) { startElapsed += dt; paintStart(false); }
+      drawings.forEach((d) => { if (d.visible) { d.elapsed += dt; paintDrawing(d, false); } });
+      if (anyVisible() && !document.hidden && !motion.matches) frame = requestAnimationFrame(tick);
+      else { frame = 0; last = 0; }
+    };
     const sync = () => {
       cancelAnimationFrame(frame); frame = 0; last = 0;
-      if (motion.matches) paint(true);
-      else if (visible && !document.hidden) frame = requestAnimationFrame(tick);
+      if (motion.matches) {
+        paintStart(true);
+        drawings.forEach((d) => paintDrawing(d, true));
+      } else if (anyVisible() && !document.hidden) {
+        frame = requestAnimationFrame(tick);
+      }
     };
-    new IntersectionObserver((entries) => { visible = entries[0].isIntersecting; sync(); }).observe($('.cw-speed-trio', sec));
+    new IntersectionObserver((entries) => {
+      startVisible = entries[0].isIntersecting;
+      if (startVisible && !startStarted) { startStarted = true; startElapsed = 0; paintStart(motion.matches); }
+      sync();
+    }, { threshold: 0.05 }).observe(startFigure);
+    drawings.forEach((d) => {
+      new IntersectionObserver((entries) => {
+        d.visible = entries[0].isIntersecting;
+        if (d.visible && !d.started) { d.started = true; d.elapsed = 0; paintDrawing(d, motion.matches); }
+        sync();
+      }, { threshold: 0.05 }).observe(d.figure);
+    });
     document.addEventListener('visibilitychange', sync);
     motion.addEventListener('change', sync);
-    paint(motion.matches); sync();
+    paintStart(true);
+    drawings.forEach((d) => paintDrawing(d, true));
+    sync();
 
     const cb = $('[data-create-live]', sec);
     if (cb) {
@@ -808,7 +835,7 @@ void main() {
         cVis = es[0].isIntersecting;
         if (cVis && !cT0) cT0 = performance.now();
         cSync();
-      }, { threshold: 0.2 }).observe(cb);
+      }, { threshold: 0.05 }).observe(cb);
       document.addEventListener('visibilitychange', cSync);
       motion.addEventListener('change', cSync);
       paintCreate(C_RUN, false);
@@ -1164,10 +1191,31 @@ void main() {
     ['you', 'billing', "cw msg billing --session claude 'trace failed invoice'"], ['billing', 'you', 'inbox · root cause found'],
   ];
   const netc = $('#netc'), ng = netc.getContext('2d'), log = $('#log'), lines = [];
-  let NW = 0, NH = 0, NDPR = 1;
-  const fitNet = () => { const r = netc.getBoundingClientRect(); NDPR = Math.min(devicePixelRatio || 1, 2); NW = r.width; NH = r.height; netc.width = Math.round(NW * NDPR); netc.height = Math.round(NH * NDPR); };
-  new ResizeObserver(fitNet).observe(netc); fitNet();
-  let netVisible = true; new IntersectionObserver((es) => es.forEach((e) => (netVisible = e.isIntersecting)), { rootMargin: '200px' }).observe(netc);
+  let NW = 0, NH = 0, NDPR = 1, netFrame = 0, netDrawn = false;
+  const fitNet = () => {
+    const r = netc.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    NDPR = Math.min(devicePixelRatio || 1, 2);
+    NW = r.width; NH = r.height;
+    netc.width = Math.round(NW * NDPR); netc.height = Math.round(NH * NDPR);
+    if (netVisible || reduce || !netDrawn) { drawNet(performance.now()); netDrawn = true; }
+  };
+  let netVisible = true;
+  const netLoop = (now) => {
+    netFrame = 0;
+    if (!netVisible || document.hidden) return;
+    drawNet(now);
+    netDrawn = true;
+    if (!reduce) netFrame = requestAnimationFrame(netLoop);
+  };
+  const syncNet = () => {
+    if (netFrame) { cancelAnimationFrame(netFrame); netFrame = 0; }
+    if (reduce) { drawNet(performance.now()); netDrawn = true; }
+    else if (netVisible && !document.hidden) netFrame = requestAnimationFrame(netLoop);
+  };
+  new ResizeObserver(fitNet).observe(netc);
+  new IntersectionObserver((es) => { netVisible = es[0].isIntersecting; syncNet(); }, { rootMargin: '200px' }).observe(netc);
+  document.addEventListener('visibilitychange', syncNet);
 
   let mode = 'ind', mval = 0, manualUntil = 0, phaseStart = performance.now(), mi = 0, nextMsg = 0;
   const PHASE = { ind: 8000, mesh: 12000 };
@@ -1282,7 +1330,9 @@ void main() {
     }
   }
   setMode('ind', false);
-  if (reduce) onLook.push(() => drawNet(performance.now()));
+  fitNet();
+  syncNet();
+  onLook.push(() => { drawNet(performance.now()); netDrawn = true; });
 
   /* ---------- exploded isolation diagram (#isoc) ---------- */
   let confOn = false;
@@ -1293,9 +1343,9 @@ void main() {
   const mixT = (a, b, t) => { const A = rgbT(a), B = rgbT(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`; };
   const easeT = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
   const ISOC = { w: 0, h: 0, k: 1, conf: 0, t0: null, oy: null, hover: -1, hoverKey: null, rects: [], keys: [], vis: false };
-  let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (force !== true && Math.abs(w - isoW) < 0.5) return; isoW = w; const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
+  let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (!w || (force !== true && Math.abs(w - isoW) < 0.5)) return; isoW = w; const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
   new ResizeObserver(() => isoFit()).observe(isoBox); isoFit(true); window.cwRelayout = () => isoFit();
-  new IntersectionObserver((es) => es.forEach((e) => { ISOC.vis = e.isIntersecting; if (e.isIntersecting && ISOC.t0 == null) ISOC.t0 = performance.now() / 1000; }), { threshold: 0.3 }).observe(isoCv);
+  new IntersectionObserver((es) => es.forEach((e) => { ISOC.vis = e.isIntersecting; if (e.isIntersecting && ISOC.t0 == null) ISOC.t0 = performance.now() / 1000; }), { threshold: 0.05 }).observe(isoCv);
   isoCv.addEventListener('pointermove', (e) => { const r = isoCv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top; ISOC.hover = ISOC.rects.findIndex((q) => x >= q[0] - 4 && x <= q[2] + 4 && y >= q[1] - 4 && y <= q[3] + 4); isoCv.style.cursor = ISOC.hover >= 0 ? 'pointer' : 'default'; });
   isoCv.addEventListener('pointerleave', () => { ISOC.hover = -1; });
   // the list beside it points at the same parts
@@ -1470,9 +1520,9 @@ void main() {
     const cv = $('#szc'), box = cv.parentNode, g = cv.getContext('2d');
     const Z = { w: 0, h: 0, vis: false, t0: null, mx: -1, my: -1, hits: [], hoverRow: -1, hT: null, hk: 0 };
     const ph = SESS.map(() => Math.random() * 10), use = SESS.map(() => 0.4), HOGS = [1, 4, 0, 2, 5, 3];
-    let zW = 0; const fit = (force) => { const w = box.clientWidth; if (force !== true && Math.abs(w - zW) < 0.5) return; zW = w; const h = Math.round(w * 0.64 + 16), d = Math.min(devicePixelRatio || 1, 2); cv.style.height = h + 'px'; cv.width = Math.round(w * d); cv.height = Math.round(h * d); Z.w = w; Z.h = h; g.setTransform(d, 0, 0, d, 0, 0); };
+    let zW = 0; const fit = (force) => { const w = box.clientWidth; if (!w || (force !== true && Math.abs(w - zW) < 0.5)) return; zW = w; const h = Math.round(w * 0.64 + 16), d = Math.min(devicePixelRatio || 1, 2); cv.style.height = h + 'px'; cv.width = Math.round(w * d); cv.height = Math.round(h * d); Z.w = w; Z.h = h; g.setTransform(d, 0, 0, d, 0, 0); };
     new ResizeObserver(() => fit()).observe(box); fit(true);
-    new IntersectionObserver((es) => es.forEach((e) => { Z.vis = e.isIntersecting; if (e.isIntersecting && Z.t0 == null) Z.t0 = performance.now() / 1000; }), { threshold: 0.3 }).observe(cv);
+    new IntersectionObserver((es) => es.forEach((e) => { Z.vis = e.isIntersecting; if (e.isIntersecting && Z.t0 == null) Z.t0 = performance.now() / 1000; }), { threshold: 0.05 }).observe(cv);
     cv.addEventListener('pointermove', (e) => { const r = cv.getBoundingClientRect(); Z.mx = e.clientX - r.left; Z.my = e.clientY - r.top; });
     cv.addEventListener('pointerleave', () => { Z.mx = Z.my = -1; });
     const rows = $$('[data-sz-row]'); rows.forEach((row, i) => { row.addEventListener('mouseenter', () => (Z.hoverRow = i)); row.addEventListener('mouseleave', () => (Z.hoverRow = -1)); });
@@ -1550,7 +1600,7 @@ void main() {
 
   /* ---------- the wire behind the page ---------- */
   const canvas = $('#wire'), gl = webgl(canvas, { antialias: false, alpha: false, powerPreference: 'high-performance' });
-  if (!gl) { canvas.remove(); if (reduce) drawNet(performance.now()); return; }
+  if (!gl) { canvas.remove(); return; }
   const ST = {
     top:       { cam: [-0.8, 0.0, 7.2],  tgt: [0.2, 0.0, 0],    roll: -0.14,  spread: 1.0, twist: 1.0,  fade: 0.0,  fov: 40, ws: 1.0 },
     speed:     { cam: [4.2, 0.9, 5.8],   tgt: [-0.4, 0.0, 0],   roll: 0.52,   spread: 1.6, twist: 0.6,  fade: 0.18, fov: 42, ws: 1.0 },
@@ -1565,7 +1615,11 @@ void main() {
   const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
   const prog = gl.createProgram(), vs = sh(gl.VERTEX_SHADER, 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'), fs = sh(gl.FRAGMENT_SHADER, WIRE_SHADER);
   gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-  if (!(await linked(gl, prog))) [vs, fs].forEach((s) => gl.getShaderParameter(s, gl.COMPILE_STATUS) || console.error(gl.getShaderInfoLog(s)));
+  if (!(await linked(gl, prog))) {
+    [vs, fs].forEach((s) => gl.getShaderParameter(s, gl.COMPILE_STATUS) || console.warn(gl.getShaderInfoLog(s)));
+    canvas.remove();
+    return;
+  }
   gl.useProgram(prog);
   const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
   const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
@@ -1602,8 +1656,18 @@ void main() {
   };
   onLook.push(setColours); setColours(palette());
 
-  let scale = Math.min(devicePixelRatio || 1, 2);
-  const resize = () => { canvas.width = Math.max(2, Math.floor(innerWidth * scale)); canvas.height = Math.max(2, Math.floor(innerHeight * scale)); gl.viewport(0, 0, canvas.width, canvas.height); if (reduce) requestAnimationFrame(frame); };
+  const maxWireScale = () => (innerWidth <= 900 ? 1 : Math.min(devicePixelRatio || 1, 2));
+  let scale = maxWireScale();
+  const resize = () => {
+    scale = Math.min(scale, maxWireScale());
+    canvas.width = Math.max(2, Math.floor(innerWidth * scale));
+    canvas.height = Math.max(2, Math.floor(innerHeight * scale));
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    if (reduce && !wireLost) requestAnimationFrame(frame);
+  };
+  let wireLost = false, wireRaf = 0;
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); wireLost = true; if (wireRaf) { cancelAnimationFrame(wireRaf); wireRaf = 0; } });
+  canvas.addEventListener('webglcontextrestored', () => { wireLost = false; syncWire(); });
   addEventListener('resize', resize); resize();
 
   const secs = $$('[data-st]'), keys = secs.map((s) => s.id);
@@ -1638,13 +1702,16 @@ void main() {
 
   let time = 0, rainT = 0, last = performance.now(), acc = 0, frames = 0, placed = false;
   function frame(now) {
+    wireRaf = 0;
+    if (wireLost || document.hidden) return;
     const dt = Math.min(0.05, (now - last) / 1000); last = now;
     if (!reduce) { time += dt; rainT += dt * LOOK.fx.rainSpeed; }
     acc += dt; frames++;
-    if (!reduce && acc > 2) {
+    if (!reduce && acc > 1.5) {
       const fps = frames / acc;
-      if (fps < 28 && scale > 1) { scale = Math.max(1, scale * 0.85); resize(); }
-      else if (fps > 52 && scale < Math.min(devicePixelRatio || 1, 2)) { scale = Math.min(Math.min(devicePixelRatio || 1, 2), scale / 0.85); resize(); }
+      const maxS = maxWireScale();
+      if (fps < 28 && scale > 0.5) { scale = Math.max(0.5, scale * 0.8); resize(); }
+      else if (fps > 52 && scale < maxS) { scale = Math.min(maxS, scale / 0.85); resize(); }
       acc = 0; frames = 0;
     }
     const mid = innerHeight * 0.5; let i = 0, prog = 0;
@@ -1675,8 +1742,14 @@ void main() {
     if (Math.abs(HV.s) < 0.002 && Math.abs(HV.v) < 0.02) { HV.s = 0; HV.v = 0; }
     gl.uniform3f(U.uHov, HV.x, HV.s, 1.15);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    drawNet(now);
-    if (!reduce) requestAnimationFrame(frame);
+    if (!reduce && !document.hidden && !wireLost) wireRaf = requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
+  const syncWire = () => {
+    if (wireRaf) { cancelAnimationFrame(wireRaf); wireRaf = 0; }
+    if (wireLost || document.hidden) return;
+    last = performance.now();
+    wireRaf = requestAnimationFrame(frame);
+  };
+  document.addEventListener('visibilitychange', syncWire);
+  syncWire();
 })();

@@ -7,8 +7,8 @@ use serde::Deserialize;
 
 use crate::{
     response::{
-        render_page, render_public_page, render_public_updates_page, render_template,
-        render_updates_page,
+        render_page, render_public_home_page, render_public_page, render_public_updates_page,
+        render_template, render_updates_page,
     },
     security::HOME_CACHE_CONTROL,
     state::AppState,
@@ -34,7 +34,7 @@ struct VerifyEmailResponse {
 
 /// The homepage, which a shared cache keeps one copy of (#5054).
 pub(super) async fn home(State(state): State<AppState>) -> Response {
-    let mut response = render_public_page(HomeTemplate {
+    let mut response = render_public_home_page(HomeTemplate {
         public_origin: state.public_origin.clone(),
     });
     if response.status() == StatusCode::OK {

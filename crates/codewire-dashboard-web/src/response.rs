@@ -18,6 +18,8 @@ pub(crate) const HTMX_REQUEST: &str = "hx-request";
 const HTMX_REDIRECT: &str = "hx-redirect";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'";
 const PUBLIC_DEMO_FRAME_ORIGINS: &str = "https://app.cal.com https://cal.com";
+const PUBLIC_HOME_FRAME_ORIGINS: &str =
+    "https://app.cal.com https://cal.com https://www.youtube-nocookie.com";
 
 /// Only server-generated nonces can extend the terminal's style policy. This
 /// capability never permits inline script or style attributes.
@@ -62,7 +64,21 @@ pub(crate) fn render_page(template: impl Template) -> Response {
 /// embed iframe inside a native `<dialog>`. Scripts and styles stay strictly
 /// `'self'`; only `frame-src` adds Cal.com on these pages.
 pub(crate) fn render_public_page(template: impl Template) -> Response {
-    with_demo_frame_policy(render_page(template), StatusCode::OK)
+    with_frame_policy(
+        render_page(template),
+        StatusCode::OK,
+        PUBLIC_DEMO_FRAME_ORIGINS,
+    )
+}
+
+/// The homepage also embeds the YouTube product walkthrough via
+/// `youtube-nocookie.com` alongside the booking dialog.
+pub(crate) fn render_public_home_page(template: impl Template) -> Response {
+    with_frame_policy(
+        render_page(template),
+        StatusCode::OK,
+        PUBLIC_HOME_FRAME_ORIGINS,
+    )
 }
 
 pub(crate) fn render_public_updates_page(
@@ -70,10 +86,14 @@ pub(crate) fn render_public_updates_page(
     template: impl Template,
     media_origin: Option<&str>,
 ) -> Response {
-    with_demo_frame_policy(render_updates_page(status, template, media_origin), status)
+    with_frame_policy(
+        render_updates_page(status, template, media_origin),
+        status,
+        PUBLIC_DEMO_FRAME_ORIGINS,
+    )
 }
 
-fn with_demo_frame_policy(mut response: Response, status: StatusCode) -> Response {
+fn with_frame_policy(mut response: Response, status: StatusCode, frame_origins: &str) -> Response {
     if response.status() != status {
         return response;
     }
@@ -81,7 +101,7 @@ fn with_demo_frame_policy(mut response: Response, status: StatusCode) -> Respons
         .headers()
         .get(header::CONTENT_SECURITY_POLICY)
         .and_then(|value| value.to_str().ok())
-        .map(|policy| format!("{policy}; frame-src {PUBLIC_DEMO_FRAME_ORIGINS}"));
+        .map(|policy| format!("{policy}; frame-src {frame_origins}"));
     if let Some(policy) = policy.and_then(|policy| HeaderValue::from_str(&policy).ok()) {
         response
             .headers_mut()
@@ -700,7 +720,37 @@ mod tests {
                 .to_str()
                 .unwrap();
             assert!(!policy.contains("cal.com"), "{policy}");
+            assert!(!policy.contains("youtube-nocookie.com"), "{policy}");
         }
+    }
+
+    #[test]
+    fn only_homepage_allows_the_youtube_embed_frame() {
+        #[derive(Template)]
+        #[template(source = "<main>Home</main>", ext = "html")]
+        struct HomePage;
+
+        let home = render_public_home_page(HomePage);
+        assert_eq!(home.status(), StatusCode::OK);
+        let policy = home.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            policy.strip_suffix(
+                "; frame-src https://app.cal.com https://cal.com https://www.youtube-nocookie.com"
+            ),
+            Some(CONTENT_SECURITY_POLICY),
+            "{policy}"
+        );
+
+        let other_public = render_public_page(HomePage);
+        let other_policy = other_public.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(
+            !other_policy.contains("youtube-nocookie.com"),
+            "{other_policy}"
+        );
     }
 
     #[test]

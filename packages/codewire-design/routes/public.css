@@ -937,13 +937,13 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-chip-bg: rgba(255, 255, 255, .055);
   --bento-os-dim: rgba(255, 255, 255, .78);
 
-  /* Bento geometry, spacing & sizing tokens */
-  --bento-gap: 8px;
-  --bento-radius: 16px;
-  --bento-radius-md: 14px;
-  --bento-radius-sm: 11px;
-  --bento-radius-xs: 10px;
-  --bento-radius-chip: 8px;
+  /* Bento geometry, spacing & sizing tokens (derived from --bento-gap) */
+  --bento-gap: clamp(8px, 0.85vw, 12px);
+  --bento-radius: calc(var(--bento-gap) * 2.65);
+  --bento-radius-md: calc(var(--bento-radius) - var(--bento-gap));
+  --bento-radius-sm: calc(var(--bento-radius) * 0.44);
+  --bento-radius-xs: calc(var(--bento-radius) * 0.5);
+  --bento-radius-chip: calc(var(--bento-radius) * 0.375);
   --bento-radius-bar: 2px;
   --bento-pad: clamp(24px, 3.6vw, 48px);
   --bento-pad-hero: clamp(24px, 3vw, 40px);
@@ -973,9 +973,11 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   --bento-460: 460px; --bento-690: 690px;
   --bento-neg-9: -9px; --bento-neg-10: -10px; --bento-neg-6: -6px; --bento-neg-3: -3px;
   --bento-brand-h: 17px;
-  --bento-hero-min-h: max(680px, calc(100svh - 16px));
+  --bento-hero-min-h: max(680px, calc(100svh - 2 * var(--bento-gap)));
   --bento-hero-cols: minmax(360px, 82fr) minmax(0, 59fr) minmax(0, 59fr);
   --bento-hero-rows: minmax(0, 1fr) minmax(min-content, 25%);
+  --bento-speed-rows: minmax(min-content, 1fr) minmax(min-content, 2fr);
+  --bento-speed-video-max-w: 56%;
   --bento-hero-qs-cols: minmax(0, 40fr) minmax(0, 60fr);
   --bento-wb-cols: minmax(0, 42fr) minmax(0, 58fr);
   --bento-eco-cols: minmax(0, 38fr) minmax(0, 62fr);
@@ -1717,18 +1719,55 @@ body[data-route="home"] .os-icons { display: inline-flex; align-items: center; g
 body[data-route="home"] .os-icons svg { display: block; width: var(--bento-15); height: var(--bento-15); }
 body[data-route="home"] .os-icons svg.os-win { width: var(--bento-fs-13); height: var(--bento-fs-13); }
 
-/* Row 2: 4-box bento speed chapter (1 wide top + 3 below) */
+/* Row 2: 5-box bento speed chapter (2 top + 3 below) */
 body[data-route="home"] .speed-group {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto 1fr;
+  grid-template-rows: var(--bento-speed-rows);
   gap: var(--bento-gap);
   min-height: var(--bento-hero-min-h);
 }
-body[data-route="home"] .speed-head-tile { padding: var(--bento-pad-speed-head); }
+body[data-route="home"] .speed-head-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--bento-gap);
+  min-width: 0;
+  min-height: 0;
+}
+body[data-route="home"] .speed-head-tile {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: var(--bento-pad-speed-head);
+}
 body[data-route="home"] .speed-head-tile .statement--lg {
   font-size: var(--bento-fs-speed);
   max-width: var(--bento-ch-speed);
+}
+body[data-route="home"] .speed-video-tile {
+  margin: 0;
+  flex: 0 0 auto;
+  height: 100%;
+  aspect-ratio: 16 / 9;
+  max-width: var(--bento-speed-video-max-w);
+  background: var(--bento-stage-bg);
+}
+body[data-route="home"] .speed-video-tile::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: var(--bento-obsidian-shadow);
+  pointer-events: none;
+}
+body[data-route="home"] .speed-video-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: inherit;
 }
 body[data-route="home"] .cw-speed-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: auto; gap: var(--bento-gap); }
 body[data-route="home"] .cw-speed-sub {
@@ -2313,6 +2352,9 @@ body[data-route="home"] .toast {
   body[data-route="home"] .hero-left { padding-top: var(--bento-72); }
   body[data-route="home"] .hero-stage { min-height: var(--bento-460); padding-top: var(--space-xl); }
   body[data-route="home"] .speed-group { grid-template-rows: auto; min-height: auto; }
+  body[data-route="home"] .speed-head-row { flex-direction: column; }
+  body[data-route="home"] .speed-head-tile { flex: 0 0 auto; }
+  body[data-route="home"] .speed-video-tile { width: 100%; height: auto; max-width: none; }
   body[data-route="home"] .cw-speed-trio { grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .wb-body { grid-template-columns: minmax(0, 1fr); }
   body[data-route="home"] .eco-row { grid-template-columns: minmax(0, 1fr); }
