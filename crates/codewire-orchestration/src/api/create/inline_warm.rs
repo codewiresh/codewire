@@ -12,16 +12,22 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use codewire_server_core::error::{AppError, AppResult};
+use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
+
 use crate::api::ApiState;
-use crate::api::create::RecordedRuntime;
-use crate::api::environments::Environment;
+use crate::api::create::{CreateEnvironmentBody, RecordedRuntime};
+use crate::api::environments::{ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, scan_environment};
 use crate::quota::OrgQuotaState;
 use crate::runtime::{Placement, RenderingIntent};
 use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
 };
 use crate::worker::create::direct_warm::{
-    DirectWarmPoolTarget, has_ready_direct_slot, match_direct_warm_pool, try_direct_warm_create,
+    DirectWarmInsertLease, DirectWarmPoolTarget, PreLeasedDirectSlot, has_ready_direct_slot,
+    match_direct_warm_pool, record_preleased_direct_slot_committed,
+    try_claim_and_lease_direct_slot_in_tx, try_direct_warm_create,
+    try_direct_warm_create_preleased,
 };
 use crate::worker::create::inline_warm::InlineWarmSeed;
 use crate::worker::create::{
@@ -63,26 +69,139 @@ pub(crate) enum InlineWarmOutcome {
     FallbackToTemporal,
 }
 
-/// In-memory values already loaded during `create_environment_core` /
-/// `insert_environment` so the inline warm-create candidate check skips
-/// redundant post-insert Postgres re-reads.
-pub(crate) struct InlineWarmPrefetch {
-    pub row: Option<Box<EnvironmentRow>>,
-    pub preset_template_config: Option<(String, String)>,
+/// Prepared plain direct-warm context whose sandbox namespace placement has
+/// already been verified outside Postgres so `insert_environment` can
+/// atomically insert + claim generation 1 + lease a ready slot in one commit.
+pub(crate) struct DirectWarmInsertPlan<'a> {
+    pub(crate) wctx: &'a WorkerContext,
+    pub(crate) preset_template_config: Option<&'a (String, String)>,
+}
+
+/// Verifies plain direct-warm eligibility and ensures sandbox namespace
+/// placement before `insert_environment` opens its Postgres transaction.
+pub(crate) async fn prepare_direct_warm_insert<'a>(
+    state: &'a ApiState,
+    body: &CreateEnvironmentBody,
+    preset_template_config: Option<&'a (String, String)>,
+) -> Option<DirectWarmInsertPlan<'a>> {
+    let wctx = state.inline_worker.as_ref()?;
+    if !wctx.sandbox_cfg.has_warm_pools_configured()
+        || !crate::sandbox::direct_pool::direct_warm_pool_enabled()
+        || wctx.kube.is_none()
+    {
+        return None;
+    }
+    let plain_sandbox = body.placement_host.is_none()
+        && body.source_snapshot_id.is_none()
+        && body.project_spec.secrets.project.is_empty()
+        && body.project_spec.credentials.is_none()
+        && body.network.is_none()
+        && body.network_policy.is_none()
+        && body.tailscale.is_none();
+    if !plain_sandbox {
+        return None;
+    }
+    let runtime = wctx.runtime.as_deref()?;
+    let placement = Placement::new(&wctx.sandbox_cfg.sandbox_namespace);
+    if let Err(error) = runtime.ensure_placement(&placement).await {
+        tracing::debug!(error = %error, "atomic direct warm insert skipped: ensure_placement");
+        return None;
+    }
+    Some(DirectWarmInsertPlan {
+        wctx,
+        preset_template_config,
+    })
+}
+
+/// Attempts the atomic claim + direct warm-Pod slot lease inside
+/// `insert_environment`'s open transaction and returns the prefetch state to
+/// hand to [`try_inline_warm_create`].
+pub(crate) async fn try_prelease_in_insert_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    environment: &mut Environment,
+    inline_row: Option<Box<EnvironmentRow>>,
+    plan: Option<&DirectWarmInsertPlan<'_>>,
+) -> AppResult<Option<Box<InlineWarmPrefetch>>> {
+    if let (Some(plan), Some(row)) = (plan, inline_row.as_deref()) {
+        return match try_claim_and_lease_direct_slot_in_tx(
+            tx,
+            &plan.wctx.pool,
+            &plan.wctx.sandbox_cfg,
+            row,
+            plan.preset_template_config,
+        )
+        .await
+        .map_err(AppError::Internal)?
+        {
+            DirectWarmInsertLease::Leased(preleased) => {
+                environment.state = "creating".to_owned();
+                environment.operation_generation = 1;
+                Ok(Some(Box::new(InlineWarmPrefetch::PreLeasedDirect(
+                    preleased,
+                ))))
+            }
+            DirectWarmInsertLease::NotLeased => {
+                Ok(Some(Box::new(InlineWarmPrefetch::DirectWarmMissed)))
+            }
+        };
+    }
+    Ok(InlineWarmPrefetch::standard(inline_row, None))
+}
+
+/// Emits post-commit observability and warm-pool refill signals when
+/// `insert_environment` atomically pre-leased a direct warm-Pod slot.
+pub(crate) fn record_insert_commit_side_effects(
+    plan: Option<&DirectWarmInsertPlan<'_>>,
+    prefetch: Option<&InlineWarmPrefetch>,
+) {
+    if let (Some(plan), Some(InlineWarmPrefetch::PreLeasedDirect(preleased))) = (plan, prefetch) {
+        record_preleased_direct_slot_committed(&plan.wctx.sandbox_cfg, preleased);
+    }
+}
+
+/// In-memory values and/or pre-leased direct warm-Pod state carried from
+/// `insert_environment` into `try_inline_warm_create`.
+pub(crate) enum InlineWarmPrefetch {
+    /// Plain direct-warm create already claimed generation 1 and leased a
+    /// ready slot atomically inside `insert_environment`'s commit.
+    PreLeasedDirect(Box<PreLeasedDirectSlot>),
+    /// Plain direct-warm candidate already checked inside `insert_environment`
+    /// and found no ready slot (or no pool match); skip redundant probes.
+    DirectWarmMissed,
+    /// Non-preleased prefetch carrying the in-memory candidate row and preset
+    /// template config.
+    Standard {
+        row: Option<Box<EnvironmentRow>>,
+        preset_template_config: Option<(String, String)>,
+    },
 }
 
 impl InlineWarmPrefetch {
-    pub(crate) fn boxed(
+    pub(crate) fn standard(
         row: Option<Box<EnvironmentRow>>,
         preset_template_config: Option<(String, String)>,
     ) -> Option<Box<Self>> {
         if row.is_none() && preset_template_config.is_none() {
             None
         } else {
-            Some(Box::new(Self {
+            Some(Box::new(Self::Standard {
                 row,
                 preset_template_config,
             }))
+        }
+    }
+
+    pub(crate) fn with_preset_template_config(
+        existing: Option<Box<Self>>,
+        preset_template_config: Option<(String, String)>,
+    ) -> Option<Box<Self>> {
+        match existing.map(|b| *b) {
+            Some(Self::PreLeasedDirect(preleased)) => {
+                Some(Box::new(Self::PreLeasedDirect(preleased)))
+            }
+            Some(Self::DirectWarmMissed) => Some(Box::new(Self::DirectWarmMissed)),
+            Some(Self::Standard { row, .. }) => Self::standard(row, preset_template_config),
+            None => Self::standard(None, preset_template_config),
         }
     }
 }
@@ -128,6 +247,7 @@ pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> InlineWarmOutcome {
     let Some(wctx) = state.inline_worker.as_ref() else {
         return InlineWarmOutcome::NotCandidate;
@@ -138,7 +258,7 @@ pub(crate) async fn try_inline_warm_create(
     {
         return InlineWarmOutcome::NotCandidate;
     }
-    try_inline_warm_create_boxed(wctx, env, prefetch).await
+    try_inline_warm_create_boxed(wctx, env, prefetch, org_mutation_lease).await
 }
 
 #[inline(never)]
@@ -146,8 +266,27 @@ fn try_inline_warm_create_boxed<'a>(
     wctx: &'a WorkerContext,
     env: &'a Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
+    org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
 ) -> Pin<Box<dyn Future<Output = InlineWarmOutcome> + Send + 'a>> {
-    Box::pin(try_inline_warm_create_inner(wctx, env, prefetch))
+    Box::pin(try_inline_warm_create_inner(
+        wctx,
+        env,
+        prefetch,
+        org_mutation_lease,
+    ))
+}
+
+#[inline(never)]
+fn start_preleased_direct_inline_create<'a>(
+    wctx: &'a WorkerContext,
+    preleased: PreLeasedDirectSlot,
+    org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Option<CreateHandover>>> + Send + 'a>> {
+    Box::pin(try_direct_warm_create_preleased(
+        wctx,
+        preleased,
+        org_mutation_lease,
+    ))
 }
 
 #[inline(never)]
@@ -195,12 +334,29 @@ async fn try_inline_warm_create_inner(
     wctx: &WorkerContext,
     env: &Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> InlineWarmOutcome {
     let Some(runtime) = wctx.runtime.as_deref() else {
         return InlineWarmOutcome::NotCandidate;
     };
-    let (prefetched_row, prefetched_template_config) = match prefetch {
-        Some(prefetch) => (prefetch.row, prefetch.preset_template_config),
+    let (prefetched_row, prefetched_template_config) = match prefetch.map(|b| *b) {
+        Some(InlineWarmPrefetch::PreLeasedDirect(preleased)) => {
+            return finish_preleased_direct_inline_create(
+                wctx,
+                env,
+                *preleased,
+                org_mutation_lease,
+            )
+            .await;
+        }
+        Some(InlineWarmPrefetch::DirectWarmMissed) => {
+            tracing::debug!(env = %env.id, "inline direct warm create skipped: no ready parked slot in insert tx");
+            return InlineWarmOutcome::NotCandidate;
+        }
+        Some(InlineWarmPrefetch::Standard {
+            row,
+            preset_template_config,
+        }) => (row, preset_template_config),
         None => (None, None),
     };
 
@@ -334,8 +490,45 @@ async fn try_inline_warm_create_inner(
         .await
     };
 
+    finalize_inline_create_outcome(wctx, env, &authority, result, create_payload).await
+}
+
+async fn finish_preleased_direct_inline_create(
+    wctx: &WorkerContext,
+    env: &Environment,
+    preleased: PreLeasedDirectSlot,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+) -> InlineWarmOutcome {
+    let authority = preleased.authority.clone();
+    let create_payload = JobPayload {
+        tenant_id: env.org_id.clone(),
+        resource_id: env.id.clone(),
+        environment_id: env.id.clone(),
+        resource_type: "sandbox".to_owned(),
+        action: "environment.create".to_owned(),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        DIRECT_INLINE_WARM_TIMEOUT,
+        start_preleased_direct_inline_create(wctx, preleased, org_mutation_lease),
+    )
+    .await;
+    finalize_inline_create_outcome(wctx, env, &authority, result, create_payload).await
+}
+
+async fn finalize_inline_create_outcome(
+    wctx: &WorkerContext,
+    env: &Environment,
+    authority: &ActivityAuthority,
+    result: Result<anyhow::Result<Option<CreateHandover>>, tokio::time::error::Elapsed>,
+    create_payload: JobPayload,
+) -> InlineWarmOutcome {
+    let mut inline_claim_done_in_tx3 = false;
     let outcome = match result {
-        Ok(Ok(Some(handover))) if handover.setup_completed() => InlineWarmOutcome::Completed(None),
+        Ok(Ok(Some(handover))) if handover.setup_completed() => {
+            inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
+            InlineWarmOutcome::Completed(None)
+        }
         Ok(Ok(Some(handover))) => {
             let setup_payload = JobPayload {
                 action: "environment.setup".to_owned(),
@@ -343,7 +536,7 @@ async fn try_inline_warm_create_inner(
             };
             match tokio::time::timeout(
                 INLINE_WARM_TIMEOUT,
-                start_inline_setup(wctx, &setup_payload, &authority, &handover),
+                start_inline_setup(wctx, &setup_payload, authority, &handover),
             )
             .await
             {
@@ -373,11 +566,20 @@ async fn try_inline_warm_create_inner(
     };
 
     if matches!(outcome, InlineWarmOutcome::Completed(_)) {
-        match crate::api::create::finish_inline_create_and_load_api_environment(
-            &wctx.pool, &authority,
-        )
-        .await
-        {
+        if inline_claim_done_in_tx3 {
+            return match crate::api::create::load_api_environment(&wctx.pool, &env.id).await {
+                Ok(updated) => InlineWarmOutcome::Completed(updated.map(Box::new)),
+                Err(error) => {
+                    tracing::warn!(
+                        env = %env.id,
+                        error = %format!("{error:?}"),
+                        "failed to reload environment after inline TX3 completion"
+                    );
+                    InlineWarmOutcome::Completed(None)
+                }
+            };
+        }
+        match finish_inline_create_and_load_api_environment(&wctx.pool, authority).await {
             Ok(updated) => return InlineWarmOutcome::Completed(updated.map(Box::new)),
             Err(error) => {
                 tracing::warn!(
@@ -402,13 +604,42 @@ async fn try_inline_warm_create_inner(
     outcome
 }
 
+/// Marks an active inline warm-create claim done and reloads the published API
+/// environment row in one round trip on one connection.
+pub(super) async fn finish_inline_create_and_load_api_environment(
+    pool: &sqlx::PgPool,
+    authority: &ActivityAuthority,
+) -> AppResult<Option<Environment>> {
+    let Some((generation, active, done)) = authority.inline_create_done_transition() else {
+        return crate::api::create::load_api_environment(pool, authority.environment_id()).await;
+    };
+    let sql = format!(
+        r#"WITH claim_done AS (
+               UPDATE environment_operation_generation_claims
+                  SET workflow_run_id = $4
+                WHERE environment_id = $1
+                  AND generation = $2
+                  AND workflow_run_id = $3
+           )
+           SELECT {ENV_SELECT_COLS}
+             FROM environments e
+             {ENV_SELECT_JOINS}
+            WHERE e.id = $1"#
+    );
+    let row = sqlx::query(&sql)
+        .bind(authority.environment_id())
+        .bind(generation)
+        .bind(active)
+        .bind(&done)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.as_ref().map(scan_environment).transpose()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn size_of_return3<A, B, C, R>(_: fn(A, B, C) -> R) -> usize {
-        std::mem::size_of::<R>()
-    }
     fn size_of_return4<A, B, C, D, R>(_: fn(A, B, C, D) -> R) -> usize {
         std::mem::size_of::<R>()
     }
@@ -420,7 +651,7 @@ mod tests {
     #[test]
     fn inline_warm_and_create_futures_stay_bounded_on_the_stack() {
         let create_core_bytes = size_of_return4(crate::api::create::create_environment_core);
-        let inline_bytes = size_of_return3(try_inline_warm_create);
+        let inline_bytes = size_of_return4(try_inline_warm_create);
         assert!(
             create_core_bytes < 16 * 1024,
             "create_environment_core future grew to {create_core_bytes} bytes"

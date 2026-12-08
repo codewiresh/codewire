@@ -834,6 +834,19 @@ pub trait RuntimeObservations: Send + Sync {
 /// [`review_member_credential`](Self::review_member_credential) and
 /// [`attested_member`](Self::attested_member) it applies the namespace check
 /// and the per-member slot, so no request limit crosses this trait.
+/// Expected stamped identity of a direct warm-pool Pod returned by
+/// `PATCH Pod` before pre-populating the positive attestation cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectPodAttestationExpectation<'a> {
+    pub namespace: &'a str,
+    pub pod_name: &'a str,
+    pub pod_uid: &'a str,
+    pub pod_ip: &'a str,
+    pub environment_id: &'a str,
+    pub organization_id: &'a str,
+    pub operation_generation: i64,
+}
+
 #[async_trait]
 pub trait RuntimeAttestation: Send + Sync {
     /// Authenticate an incarnation's credential for the binding audience: the
@@ -960,6 +973,18 @@ pub trait RuntimeAttestation: Send + Sync {
     /// Evicts any cached `TokenReview` and Pod metadata entries for
     /// `namespace/pod_name`.
     fn invalidate_pod_name_attestation(&self, _namespace: &str, _pod_name: &str) {}
+
+    /// Pre-populates the short-TTL positive Pod attestation cache from a
+    /// `PATCH Pod` response only after verifying exact namespace, pod name,
+    /// Pod UID, Pod IP, running/non-terminating state, and stamped identity
+    /// labels. Falls back to fail-closed invalidation on any mismatch.
+    fn observe_patched_direct_pod_attestation(
+        &self,
+        expected: &DirectPodAttestationExpectation<'_>,
+        _facts: &MemberFacts,
+    ) {
+        self.invalidate_pod_name_attestation(expected.namespace, expected.pod_name);
+    }
 
     /// Evicts any cached `TokenReview` and Pod metadata entries associated
     /// with `environment_id` (optionally scoped to `namespace`).

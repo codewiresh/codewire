@@ -375,9 +375,11 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 defaults_generation: Some(1),
                 daemon_msg_meta: None,
                 accepted: Some(std::time::Duration::from_millis(350)),
+                org_mutation_lease_id: None,
             },
         )
-        .await?;
+        .await?
+        .handover;
         ensure!(handover_noop.setup_completed());
         let (state, has_shutdown, setup_phase, setup_complete): (String, bool, i32, bool) =
             sqlx::query_as(
@@ -427,9 +429,11 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 defaults_generation: Some(1),
                 daemon_msg_meta: None,
                 accepted: Some(std::time::Duration::from_millis(350)),
+                org_mutation_lease_id: None,
             },
         )
-        .await?;
+        .await?
+        .handover;
         ensure!(!handover_real.setup_completed());
         let (state, setup_phase, setup_complete): (String, i32, bool) = sqlx::query_as(
             "SELECT e.state, b.setup_phase, b.setup_complete \
@@ -463,9 +467,11 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 defaults_generation: Some(99),
                 daemon_msg_meta: None,
                 accepted: None,
+                org_mutation_lease_id: None,
             },
         )
-        .await?;
+        .await?
+        .handover;
         ensure!(!handover_mm.setup_completed());
         let (setup_phase, setup_complete): (i32, bool) = sqlx::query_as(
             "SELECT setup_phase, setup_complete FROM sandbox_environment_backend WHERE environment_id = $1",
@@ -475,6 +481,485 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
         .await?;
         ensure!(setup_phase == 0 && !setup_complete);
 
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// Atomic plain direct-warm `insert_environment` + `claim_inline_creating` +
+/// `lease_ready_slot_in_tx` in ONE Postgres transaction:
+/// 1. Leases a ready parked slot and commits `creating`/generation 1, claim,
+///    backend anchors, logs, and journal atomically.
+/// 2. Falls back cleanly (`NotLeased`) when no ready slot exists, committing
+///    `pending`/generation 0 with zero claim/backend/log/journal rows.
+/// 3. Under concurrent contention for 1 slot, `FOR UPDATE SKIP LOCKED` gives
+///    the slot to exactly one create and leaves the other cleanly `pending`.
+/// 4. Rolling back the transaction returns the slot to `ready` with no leaked
+///    `leased_environment_id`.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_atomic_insert_claim_and_lease_direct_slot_and_fallback_when_empty() -> Result<()> {
+    use crate::sandbox::direct_pool::store::{
+        NewWarmPoolSlot, insert_warming_slot, promote_slot_ready, record_daemon_parked,
+    };
+    use crate::worker::create::direct_warm::{
+        DirectWarmInsertLease, DirectWarmPoolTarget, claim_and_lease_direct_slot_for_target_in_tx,
+    };
+    use crate::worker::env_data::{EnvironmentRow, PlainInlineEnvironmentInput};
+    use crate::worker::workspace_binding::pod_scope_capture;
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(CREATOR).await?;
+        db.organization(ORGANIZATION).await?;
+
+        let target = DirectWarmPoolTarget {
+            shape: "1000m-1024mi-20gi".into(),
+            runtime_profile: "standard".into(),
+            pool_name: "cw-dpool-test".into(),
+            pool_revision: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        };
+
+        let make_row = |env_id: &str| {
+            let row = EnvironmentRow::from_plain_inline_create(PlainInlineEnvironmentInput {
+                id: env_id.into(),
+                org_id: ORGANIZATION.into(),
+                created_by: CREATOR.into(),
+                preset_id: None,
+                env_type: "sandbox".into(),
+                state: "pending".into(),
+                desired_state: "started".into(),
+                cpu_millicores: 1000,
+                memory_mb: 1024,
+                disk_gb: 20,
+                isolation_tier: "standard".into(),
+                dedicated_cpu: false,
+                systemd_workspace: true,
+                runtime_profile: "standard".into(),
+                systemd_environments_enabled: true,
+                ttl_seconds: Some(1800),
+                project_spec: codewire_project::ProjectSpec::default(),
+            })
+            .expect("plain inline row");
+            let intent =
+                environment_rendering_intent("ghcr.io/codewire/base:v1", "base", &row, 1)?;
+            let bootstrap = pod_scope_capture(&row).expect("pod scope capture");
+            Ok::<_, anyhow::Error>((row, intent, bootstrap))
+        };
+
+        let seed_ready_slot = |pod_uid: &str, pod_name: &str, pod_ip: &str, pvc_uid: &str| {
+            let pool = db.pool.clone();
+            let target = target.clone();
+            let pod_uid = pod_uid.to_owned();
+            let pod_name = pod_name.to_owned();
+            let pod_ip = pod_ip.to_owned();
+            let pvc_uid = pvc_uid.to_owned();
+            async move {
+                insert_warming_slot(
+                    &pool,
+                    &NewWarmPoolSlot {
+                        pod_uid: &pod_uid,
+                        namespace: "dev-sandboxes",
+                        pod_name: &pod_name,
+                        pod_ip: &pod_ip,
+                        pool_name: &target.pool_name,
+                        pool_revision: &target.pool_revision,
+                        shape: &target.shape,
+                        runtime_profile: &target.runtime_profile,
+                        workspace_pvc_name: &format!("{pod_name}-workspace"),
+                        workspace_pvc_uid: &pvc_uid,
+                    },
+                )
+                .await?;
+                promote_slot_ready(&pool, &pod_uid, &pod_ip).await?;
+                record_daemon_parked(&pool, &pod_uid).await?;
+                Ok::<_, anyhow::Error>(())
+            }
+        };
+
+        // 1. Empty pool -> NotLeased, row commits pending/gen 0 with zero extra rows.
+        let env_empty = "44444444-4444-4444-8444-444444444444";
+        let (row_empty, intent_empty, boot_empty) = make_row(env_empty)?;
+        let mut tx = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+        )
+        .bind(env_empty)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(to_value(&row_empty.project_spec)?)
+        .execute(&mut *tx)
+        .await?;
+        let lease_empty = claim_and_lease_direct_slot_for_target_in_tx(
+            &mut tx,
+            &db.pool,
+            &row_empty,
+            intent_empty,
+            boot_empty,
+            &target,
+        )
+        .await?;
+        ensure!(matches!(lease_empty, DirectWarmInsertLease::NotLeased));
+        tx.commit().await?;
+
+        let (state, generation): (String, i64) = sqlx::query_as(
+            "SELECT state, environment_operation_generation FROM environments WHERE id = $1",
+        )
+        .bind(env_empty)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(state == "pending" && generation == 0);
+        let claim_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_operation_generation_claims WHERE environment_id = $1",
+        )
+        .bind(env_empty)
+        .fetch_one(&db.pool)
+        .await?;
+        let backend_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sandbox_environment_backend WHERE environment_id = $1",
+        )
+        .bind(env_empty)
+        .fetch_one(&db.pool)
+        .await?;
+        let log_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_logs WHERE environment_id = $1",
+        )
+        .bind(env_empty)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(claim_count == 0 && backend_count == 0 && log_count == 0);
+
+        // 2. Seed 1 ready slot, verify rollback leaves slot ready and unleased.
+        let slot_uid = "eeee1111-1111-4111-8111-111111111111";
+        seed_ready_slot(
+            slot_uid,
+            "cw-dpool-atomic-1",
+            "10.92.0.51",
+            "ffff1111-1111-4111-8111-111111111111",
+        )
+        .await?;
+        let env_rb = "55555555-5555-4555-8555-555555555555";
+        let (row_rb, intent_rb, boot_rb) = make_row(env_rb)?;
+        let mut tx_rb = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+        )
+        .bind(env_rb)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(to_value(&row_rb.project_spec)?)
+        .execute(&mut *tx_rb)
+        .await?;
+        let leased_rb = claim_and_lease_direct_slot_for_target_in_tx(
+            &mut tx_rb, &db.pool, &row_rb, intent_rb, boot_rb, &target,
+        )
+        .await?;
+        ensure!(matches!(leased_rb, DirectWarmInsertLease::Leased(_)));
+        tx_rb.rollback().await?;
+        let (slot_state, slot_env): (String, Option<String>) = sqlx::query_as(
+            "SELECT state, leased_environment_id FROM warm_pool_slots WHERE pod_uid = $1",
+        )
+        .bind(slot_uid)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(slot_state == "ready" && slot_env.is_none());
+
+        // 3. Concurrent contention for the single ready slot: one leases atomically,
+        //    the other returns NotLeased and commits pending/gen 0 cleanly.
+        let env_a = "66666666-6666-4666-8666-666666666666";
+        let env_b = "77777777-7777-4777-8777-777777777777";
+        let (row_a, intent_a, boot_a) = make_row(env_a)?;
+        let (row_b, intent_b, boot_b) = make_row(env_b)?;
+
+        let mut tx_a = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+        )
+        .bind(env_a)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(to_value(&row_a.project_spec)?)
+        .execute(&mut *tx_a)
+        .await?;
+        let leased_a = claim_and_lease_direct_slot_for_target_in_tx(
+            &mut tx_a, &db.pool, &row_a, intent_a, boot_a, &target,
+        )
+        .await?;
+        ensure!(matches!(leased_a, DirectWarmInsertLease::Leased(_)));
+
+        // While tx_a still holds the FOR UPDATE SKIP LOCKED row lock, tx_b runs.
+        let mut tx_b = db.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
+             VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+        )
+        .bind(env_b)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(to_value(&row_b.project_spec)?)
+        .execute(&mut *tx_b)
+        .await?;
+        let leased_b = claim_and_lease_direct_slot_for_target_in_tx(
+            &mut tx_b, &db.pool, &row_b, intent_b, boot_b, &target,
+        )
+        .await?;
+        ensure!(matches!(leased_b, DirectWarmInsertLease::NotLeased));
+        tx_a.commit().await?;
+        tx_b.commit().await?;
+
+        // Verify winner (env_a) committed creating/gen 1, claim, backend, 5 logs, 1 journal.
+        let (state_a, gen_a): (String, i64) = sqlx::query_as(
+            "SELECT state, environment_operation_generation FROM environments WHERE id = $1",
+        )
+        .bind(env_a)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(state_a == "creating" && gen_a == 1);
+        let (b_ns, b_pod, b_ip): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT namespace, pod_name, pod_ip FROM sandbox_environment_backend WHERE environment_id = $1",
+        )
+        .bind(env_a)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(
+            b_ns == "dev-sandboxes"
+                && b_pod.as_deref() == Some("cw-dpool-atomic-1")
+                && b_ip.as_deref() == Some("10.92.0.51")
+        );
+        let logs_a: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_logs WHERE environment_id = $1",
+        )
+        .bind(env_a)
+        .fetch_one(&db.pool)
+        .await?;
+        let journal_a: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM environment_lifecycle_journal \
+              WHERE environment_id = $1 AND from_state = 'pending' AND to_state = 'creating'",
+        )
+        .bind(env_a)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(logs_a == 5 && journal_a == 1);
+
+        // Verify loser (env_b) committed cleanly as pending/gen 0 for Temporal fallback.
+        let (state_b, gen_b): (String, i64) = sqlx::query_as(
+            "SELECT state, environment_operation_generation FROM environments WHERE id = $1",
+        )
+        .bind(env_b)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(state_b == "pending" && gen_b == 0);
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}
+
+/// `commit_direct_create_tx3` folds both `inline-create-done:*` claim update
+/// and `organization_mutation_leases` release into TX3 ONLY when empty no-op
+/// setup completes inline, leaving both active when real setup work remains.
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() -> Result<()> {
+    use codewire_server_core::org_deletion::{
+        OrganizationMutationClass, acquire_organization_mutation_lease,
+    };
+
+    use crate::sandbox::direct_pool::{direct_claim_name, store::WarmPoolSlotRow};
+    use crate::worker::create::direct_warm::{DirectCreateTx3Input, commit_direct_create_tx3};
+    use crate::worker::environment_auth::WorkspaceCredentialScope;
+    use crate::worker::workspace_binding::{BindingRecord, write_binding};
+
+    let db = TestDatabase::create().await?;
+    let result = async {
+        db.user(CREATOR).await?;
+        db.organization(ORGANIZATION).await?;
+
+        let seed = |env_id: &str, pod_uid: &str, pvc_uid: &str, spec: codewire_project::ProjectSpec| {
+            let pool = db.pool.clone();
+            let env_id = env_id.to_owned();
+            let pod_uid = pod_uid.to_owned();
+            let pvc_uid = pvc_uid.to_owned();
+            async move {
+                sqlx::query(
+                    "INSERT INTO environments(id,org_id,created_by,type,state,desired_state,project_spec) \
+                     VALUES ($1,$2,$3,'sandbox','pending','started',$4)",
+                )
+                .bind(&env_id)
+                .bind(ORGANIZATION)
+                .bind(CREATOR)
+                .bind(to_value(&spec)?)
+                .execute(&pool)
+                .await?;
+                let authority = ActivityAuthority::claim_inline_creating(
+                    &pool,
+                    &env_id,
+                    &format!("inline-create-active:{env_id}"),
+                    1,
+                    "dev-sandboxes",
+                )
+                .await?;
+                let claim_name = direct_claim_name(&env_id);
+                sqlx::query(
+                    "UPDATE sandbox_environment_backend \
+                        SET sandbox_claim_name = $1, sandbox_claim_uid = $2, \
+                            pod_name = 'cw-dpool-tx3-1', pod_ip = '10.92.0.70', \
+                            workspace_pvc_name = 'cw-dpool-tx3-1-workspace', \
+                            workspace_pvc_uid = $3 \
+                      WHERE environment_id = $4",
+                )
+                .bind(&claim_name)
+                .bind(&pod_uid)
+                .bind(&pvc_uid)
+                .bind(&env_id)
+                .execute(&pool)
+                .await?;
+                let mut tx = pool.begin().await?;
+                write_binding(
+                    &mut tx,
+                    &BindingRecord {
+                        environment_id: env_id.clone(),
+                        organization_id: ORGANIZATION.to_owned(),
+                        pod_uid: pod_uid.clone(),
+                        namespace: "dev-sandboxes".to_owned(),
+                        pod_name: "cw-dpool-tx3-1".to_owned(),
+                        claim_uid: pod_uid.clone(),
+                        sandbox_uid: pod_uid.clone(),
+                        workspace_pvc_uid: Some(pvc_uid.clone()),
+                        operation_generation: 1,
+                        projection_selection_sha256: None,
+                        managed_credential_clients:
+                            codewire_access::ManagedCredentialClients::default().encode(),
+                        credential_scope: WorkspaceCredentialScope::Pod,
+                    },
+                )
+                .await?;
+                tx.commit().await?;
+                let slot = WarmPoolSlotRow {
+                    pod_name: "cw-dpool-tx3-1".into(),
+                    pod_uid,
+                    namespace: "dev-sandboxes".into(),
+                    pod_ip: "10.92.0.70".into(),
+                    workspace_pvc_name: "cw-dpool-tx3-1-workspace".into(),
+                    workspace_pvc_uid: pvc_uid,
+                    shape: "1000m-1024mi-20gi".into(),
+                    runtime_profile: "standard".into(),
+                    pool_name: "cw-dpool".into(),
+                    pool_revision: "rev-1".into(),
+                    state: "leased".into(),
+                    daemon_parked_at: None,
+                    leased_environment_id: Some(env_id),
+                };
+                Ok::<_, anyhow::Error>((authority, slot))
+            }
+        };
+
+        // 1. No-op setup folds BOTH inline-create-done and org mutation lease release into TX3.
+        let env_noop = "88888888-8888-4888-8888-888888888888";
+        let pod_noop = "aaaa8888-8888-4888-8888-888888888888";
+        let (auth_noop, slot_noop) = seed(
+            env_noop,
+            pod_noop,
+            "bbbb8888-8888-4888-8888-888888888888",
+            codewire_project::ProjectSpec::default(),
+        )
+        .await?;
+        let lease_noop = acquire_organization_mutation_lease(
+            &db.pool,
+            ORGANIZATION,
+            OrganizationMutationClass::EnvironmentRuntimeDispatch,
+        )
+        .await?;
+        let out_noop = commit_direct_create_tx3(
+            &auth_noop,
+            DirectCreateTx3Input {
+                slot: slot_noop,
+                proven_pod_uid: pod_noop.into(),
+                gateway_meta: None,
+                daemon_ready: true,
+                defaults_generation: Some(1),
+                daemon_msg_meta: None,
+                accepted: None,
+                org_mutation_lease_id: Some(lease_noop.id.clone()),
+            },
+        )
+        .await?;
+        ensure!(out_noop.handover.setup_completed());
+        ensure!(out_noop.handover.inline_claim_marked_done());
+        ensure!(out_noop.org_mutation_lease_released);
+
+        let claim_run: String = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM environment_operation_generation_claims \
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(env_noop)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(claim_run == format!("inline-create-done:{env_noop}"));
+        let lease_state: String = sqlx::query_scalar(
+            "SELECT state FROM organization_mutation_leases WHERE id = $1",
+        )
+        .bind(&lease_noop.id)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(lease_state == "released");
+
+        // 2. Real setup MUST leave BOTH inline claim and org mutation lease active.
+        let env_real = "99999999-9999-4999-8999-999999999999";
+        let pod_real = "aaaa9999-9999-4999-8999-999999999999";
+        let (auth_real, slot_real) = seed(
+            env_real,
+            pod_real,
+            "bbbb9999-9999-4999-8999-999999999999",
+            codewire_project::ProjectSpec {
+                install_command: "npm ci".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let lease_real = acquire_organization_mutation_lease(
+            &db.pool,
+            ORGANIZATION,
+            OrganizationMutationClass::EnvironmentRuntimeDispatch,
+        )
+        .await?;
+        let out_real = commit_direct_create_tx3(
+            &auth_real,
+            DirectCreateTx3Input {
+                slot: slot_real,
+                proven_pod_uid: pod_real.into(),
+                gateway_meta: None,
+                daemon_ready: true,
+                defaults_generation: Some(1),
+                daemon_msg_meta: None,
+                accepted: None,
+                org_mutation_lease_id: Some(lease_real.id.clone()),
+            },
+        )
+        .await?;
+        ensure!(!out_real.handover.setup_completed());
+        ensure!(!out_real.handover.inline_claim_marked_done());
+        ensure!(!out_real.org_mutation_lease_released);
+
+        let claim_run_real: String = sqlx::query_scalar(
+            "SELECT workflow_run_id FROM environment_operation_generation_claims \
+              WHERE environment_id = $1 AND generation = 1",
+        )
+        .bind(env_real)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(claim_run_real == format!("inline-create-active:{env_real}"));
+        let lease_state_real: String = sqlx::query_scalar(
+            "SELECT state FROM organization_mutation_leases WHERE id = $1",
+        )
+        .bind(&lease_real.id)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(lease_state_real == "active");
         Ok(())
     }
     .await;

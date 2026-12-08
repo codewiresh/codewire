@@ -419,8 +419,10 @@ const DEFAULT_DIRECT_UDP_LB_PORT_END: u16 = 60999;
 
 #[path = "client/bind_readiness.rs"]
 mod bind_readiness;
+mod cleanup_absent;
 mod rate_pace;
 pub(crate) use bind_readiness::runtime_bind_ready;
+use cleanup_absent::ProvenAbsentAccessResources;
 pub use rate_pace::{is_k8s_too_many_requests, retry_paced_k8s_mutation};
 #[path = "client/resize.rs"]
 mod resize;
@@ -3661,14 +3663,16 @@ impl SandboxClient {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut proven_absent_access = ProvenAbsentAccessResources::default();
         loop {
             let residue = self
-                .environment_residue_with_recorded_storage(
+                .environment_residue_with_recorded_storage_inner(
                     env_id,
                     known_sandbox_name,
                     per_environment_template,
                     prove_confidential_storage_absent,
                     recorded_pvc_uid,
+                    Some(&mut proven_absent_access),
                 )
                 .await?;
             if residue.is_empty() {
@@ -3708,6 +3712,26 @@ impl SandboxClient {
         per_environment_template: Option<&str>,
         prove_confidential_storage_absent: bool,
         recorded_pvc_uid: Option<&str>,
+    ) -> anyhow::Result<EnvironmentResidue> {
+        self.environment_residue_with_recorded_storage_inner(
+            env_id,
+            known_sandbox_name,
+            per_environment_template,
+            prove_confidential_storage_absent,
+            recorded_pvc_uid,
+            None,
+        )
+        .await
+    }
+
+    async fn environment_residue_with_recorded_storage_inner(
+        &self,
+        env_id: &str,
+        known_sandbox_name: &str,
+        per_environment_template: Option<&str>,
+        prove_confidential_storage_absent: bool,
+        recorded_pvc_uid: Option<&str>,
+        proven_absent_access: Option<&mut ProvenAbsentAccessResources>,
     ) -> anyhow::Result<EnvironmentResidue> {
         let mut resources = Vec::new();
         let mut claim_names = BTreeSet::new();
@@ -3787,28 +3811,13 @@ impl SandboxClient {
             resources.extend(self.confidential_storage_residue(&sandbox_names).await?);
         }
 
-        for (kind, api, name) in [
-            (
-                "Service",
-                self.services(),
-                workspace_daemon_service_name(env_id),
-            ),
-            ("Service", self.services(), direct_udp_service_name(env_id)),
-            (
-                "NetworkPolicy",
-                self.network_policies(),
-                workspace_daemon_network_policy_name(env_id),
-            ),
-            (
-                "NetworkPolicy",
-                self.network_policies(),
-                warm_member_daemon_bridge_name(env_id),
-            ),
-        ] {
-            if dynamic_exists(&api, &name).await? {
-                resources.push(format!("{kind}/{name}"));
-            }
-        }
+        ProvenAbsentAccessResources::collect_access_residue(
+            self,
+            env_id,
+            proven_absent_access,
+            &mut resources,
+        )
+        .await?;
 
         let shadow_hint = per_environment_template.map(super::shadow_warm_pool_name);
         for (kind, api, hint) in [

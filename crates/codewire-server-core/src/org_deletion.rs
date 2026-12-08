@@ -22,12 +22,16 @@ use crate::error::AppError;
 
 mod admin;
 mod lease_admission;
+mod lease_handle;
 mod rows;
 pub use admin::{
     OrganizationDeletionPlan, OrganizationDeletionState, begin_admin_organization_deletion_in,
     organization_deletion_plan,
 };
 use lease_admission::admit_mutation_lease_in;
+pub use lease_handle::{
+    OrganizationMutationLeaseHandle, run_organization_runtime_mutation_with_lease,
+};
 
 const DELETION_REQUESTED_ACTION: &str = "org.deletion_requested";
 const DELETION_RETRY_REQUESTED_ACTION: &str = "org.deletion_retry_requested";
@@ -811,7 +815,7 @@ where
 /// Spawn before admission so there is no cancellation gap between committing
 /// the lease and handing it to its owner. Dropping the returned future drops
 /// only the `JoinHandle`, which detaches the owner task without cancelling it.
-async fn run_owned_runtime_mutation<T, F>(owner: F) -> Result<T, AppError>
+pub(super) async fn run_owned_runtime_mutation<T, F>(owner: F) -> Result<T, AppError>
 where
     F: Future<Output = Result<T, AppError>> + Send + 'static,
     T: Send + 'static,

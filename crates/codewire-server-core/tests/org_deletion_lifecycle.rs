@@ -26,7 +26,8 @@ use codewire_server_core::org_deletion::{
     resolve_organization_mutation_lease, run_environment_runtime_mutation,
     run_environment_runtime_mutation_with_outcome, run_organization_billing_mutation,
     run_organization_database_mutation, run_organization_runtime_mutation,
-    run_organization_tenant_secret_mutation, unresolved_organization_mutation_leases,
+    run_organization_runtime_mutation_with_lease, run_organization_tenant_secret_mutation,
+    unresolved_organization_mutation_leases,
 };
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -1152,6 +1153,111 @@ async fn expired_lease_requires_explicit_class_recovery() {
             .unwrap()
             .is_empty()
     );
+    require_organization_mutation_barrier_drained(&pool, &fixture.org_id)
+        .await
+        .unwrap();
+
+    cleanup(&pool, &fixture).await;
+}
+
+#[tokio::test]
+async fn runtime_mutation_with_lease_folds_atomic_release_and_preserves_failure_invariants() {
+    let Some(pool) = pool().await else { return };
+    let fixture = seed(&pool).await;
+
+    // 1. Operation releases its own lease atomically in a transaction and marks the handle.
+    let pool_for_op = pool.clone();
+    let value = run_organization_runtime_mutation_with_lease(
+        &pool,
+        &fixture.org_id,
+        move |lease| async move {
+            let mut tx = pool_for_op.begin().await.unwrap();
+            let released: Option<String> = sqlx::query_scalar(
+                "UPDATE organization_mutation_leases \
+                    SET state = 'released', released_at = NOW(), updated_at = NOW() \
+                  WHERE id = $1 AND state = 'active' \
+                 RETURNING id",
+            )
+            .bind(lease.lease_id())
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(released.as_deref(), Some(lease.lease_id()));
+            tx.commit().await.unwrap();
+            lease.mark_released_atomically();
+            Ok::<_, OrganizationRuntimeMutationError>("folded")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(value, "folded");
+    assert!(
+        unresolved_organization_mutation_leases(&pool, &fixture.org_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Known error without atomic release still releases the lease.
+    let known =
+        run_organization_runtime_mutation_with_lease(&pool, &fixture.org_id, |_lease| async {
+            Err::<(), _>(AppError::Conflict("known rejection".into()).into())
+        })
+        .await;
+    assert!(matches!(known, Err(AppError::Conflict(_))));
+    assert!(
+        unresolved_organization_mutation_leases(&pool, &fixture.org_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Ambiguous error without atomic release marks resolution_required.
+    let ambiguous =
+        run_organization_runtime_mutation_with_lease(&pool, &fixture.org_id, |_lease| async {
+            Err::<(), _>(OrganizationRuntimeMutationError::ambiguous(
+                AppError::ServiceUnavailable("dispatch ambiguous".into()),
+            ))
+        })
+        .await;
+    assert!(matches!(ambiguous, Err(AppError::ServiceUnavailable(_))));
+    let unresolved = unresolved_organization_mutation_leases(&pool, &fixture.org_id)
+        .await
+        .unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].state, "resolution_required");
+    resolve_organization_mutation_lease(&pool, &unresolved[0].id)
+        .await
+        .unwrap();
+
+    // 4. Dropped caller still runs owner task to completion and settles lease.
+    let task_pool = pool.clone();
+    let task_org_id = fixture.org_id.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_organization_runtime_mutation_with_lease(
+            &task_pool,
+            &task_org_id,
+            |_lease| async move {
+                entered_tx.send(()).unwrap();
+                let _ = finish_rx.await;
+                Ok::<_, OrganizationRuntimeMutationError>(())
+            },
+        )
+        .await
+    });
+    entered_rx.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let unresolved = unresolved_organization_mutation_leases(&pool, &fixture.org_id)
+        .await
+        .unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].state, "active");
+    let _ = finish_tx.send(());
+    let settled = settled_runtime_lease(&pool, &unresolved[0].id).await;
+    assert_eq!(settled.state, "released");
     require_organization_mutation_barrier_drained(&pool, &fixture.org_id)
         .await
         .unwrap();

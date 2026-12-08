@@ -1246,6 +1246,8 @@ impl WorkspaceBindingState {
         // the paths the daemon advertises.
         let runtime = self.runtime()?;
         let placement = Placement::new(&binding.namespace);
+        let direct_udp_deferred_before =
+            runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id);
         let (direct_udp_endpoints, zone, app_ports, mesh, identity_files, tailscale) = tokio::join!(
             runtime.direct_udp_endpoints(&placement, &binding.environment_id),
             self.node_zone(member),
@@ -1265,21 +1267,29 @@ impl WorkspaceBindingState {
         let identity_files = identity_files.map_err(|_| BindError::Unavailable)?;
         let tailscale = tailscale?;
         let zone = zone.ok().flatten();
-        if !runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id)
-            && should_warn_missing_direct_udp_endpoints(
-                &direct_udp_endpoints,
-                zone.as_ref(),
-                self.hosted_egress,
-                member,
-            )
-        {
-            tracing::warn!(
+        match missing_direct_udp_log_level(
+            &direct_udp_endpoints,
+            zone.as_ref(),
+            self.hosted_egress,
+            member,
+            direct_udp_deferred_before
+                || runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id),
+        ) {
+            MissingDirectUdpLogLevel::None => {}
+            MissingDirectUdpLogLevel::Debug => tracing::debug!(
                 environment_id = %binding.environment_id,
                 pod_uid = %binding.pod_uid,
                 namespace = %binding.namespace,
                 transport_zone = zone.as_ref().map(|z| z.name.as_str()).unwrap_or(""),
                 "workspace access grant has no direct UDP endpoints despite direct-UDP-capable transport zone"
-            );
+            ),
+            MissingDirectUdpLogLevel::Warn => tracing::warn!(
+                environment_id = %binding.environment_id,
+                pod_uid = %binding.pod_uid,
+                namespace = %binding.namespace,
+                transport_zone = zone.as_ref().map(|z| z.name.as_str()).unwrap_or(""),
+                "workspace access grant has no direct UDP endpoints despite direct-UDP-capable transport zone"
+            ),
         }
         let peer_relay_endpoints = zone
             .and_then(|zone| zone.peer_relay)
@@ -1786,6 +1796,31 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
 fn non_empty_string(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MissingDirectUdpLogLevel {
+    None,
+    Debug,
+    Warn,
+}
+
+pub(super) fn missing_direct_udp_log_level(
+    direct_udp_endpoints: &[String],
+    zone: Option<&RuntimeTransportZone>,
+    hosted_egress: bool,
+    member: &MemberFacts,
+    direct_udp_deferred: bool,
+) -> MissingDirectUdpLogLevel {
+    if !should_warn_missing_direct_udp_endpoints(direct_udp_endpoints, zone, hosted_egress, member)
+    {
+        return MissingDirectUdpLogLevel::None;
+    }
+    if direct_udp_deferred {
+        MissingDirectUdpLogLevel::Debug
+    } else {
+        MissingDirectUdpLogLevel::Warn
+    }
 }
 
 /// Returns `true` when an access grant unexpectedly omits direct-UDP endpoints

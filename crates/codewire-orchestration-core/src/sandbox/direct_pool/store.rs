@@ -265,47 +265,42 @@ pub async fn lease_ready_slot_in_tx(
     env_id: &str,
 ) -> anyhow::Result<Option<WarmPoolSlotRow>> {
     let slot = sqlx::query_as::<_, WarmPoolSlotRow>(
-        r#"SELECT pod_uid, namespace, pod_name, pod_ip, pool_name, pool_revision,
-                  shape, runtime_profile, workspace_pvc_name, workspace_pvc_uid,
-                  state, daemon_parked_at, leased_environment_id
-             FROM warm_pool_slots
-            WHERE shape = $1
-              AND runtime_profile = $2
-              AND pool_name = $3
-              AND pool_revision = $4
-              AND state = 'ready'
-              AND (
-                  daemon_parked_at > now() - interval '45 seconds'
-                  OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
-              )
-            ORDER BY daemon_parked_at DESC
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED"#,
+        r#"WITH candidate AS (
+               SELECT pod_uid
+                 FROM warm_pool_slots
+                WHERE shape = $1
+                  AND runtime_profile = $2
+                  AND pool_name = $3
+                  AND pool_revision = $4
+                  AND state = 'ready'
+                  AND (
+                      daemon_parked_at > now() - interval '45 seconds'
+                      OR (runtime_profile = 'standard' AND daemon_parked_at IS NOT NULL)
+                  )
+                ORDER BY daemon_parked_at DESC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+           )
+           UPDATE warm_pool_slots AS s
+              SET state = 'leased',
+                  leased_environment_id = $5,
+                  updated_at = now()
+             FROM candidate
+            WHERE s.pod_uid = candidate.pod_uid
+           RETURNING s.pod_uid, s.namespace, s.pod_name, s.pod_ip, s.pool_name,
+                     s.pool_revision, s.shape, s.runtime_profile,
+                     s.workspace_pvc_name, s.workspace_pvc_uid, s.state,
+                     s.daemon_parked_at, s.leased_environment_id"#,
     )
     .bind(shape)
     .bind(runtime_profile)
     .bind(pool_name)
     .bind(pool_revision)
+    .bind(env_id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some(mut slot) = slot else {
-        return Ok(None);
-    };
-
-    sqlx::query(
-        r#"UPDATE warm_pool_slots
-              SET state = 'leased', leased_environment_id = $2, updated_at = now()
-            WHERE pod_uid = $1"#,
-    )
-    .bind(&slot.pod_uid)
-    .bind(env_id)
-    .execute(&mut *tx)
-    .await?;
-
-    slot.state = DirectSlotState::Leased.as_str().to_owned();
-    slot.leased_environment_id = Some(env_id.to_owned());
-    Ok(Some(slot))
+    Ok(slot)
 }
 
 /// Load the slot row leased to `env_id` inside an existing transaction, if any.

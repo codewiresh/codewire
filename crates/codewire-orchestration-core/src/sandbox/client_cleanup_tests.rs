@@ -421,3 +421,150 @@ async fn warm_member_bridge_applies_the_daemon_half_for_a_canonical_uid_only() {
         json!({"matchLabels": {"agents.x-k8s.io/sandbox-uid": SANDBOX, "codewire.sh/type": "workspace"}})
     );
 }
+
+/// #7140: While waiting for Terminating Pods to exit across retry ticks,
+/// `delete_environment_resources_with_recorded_storage` checks each already-
+/// absent (404) Service and NetworkPolicy once instead of re-polling it on
+/// every 250ms tick. An object still present on tick 1 is re-checked until it
+/// returns 404, and standalone `environment_residue` still performs live GETs.
+#[tokio::test]
+async fn delete_environment_resources_skips_repolling_access_objects_already_proven_absent() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ENV_ID: &str = "env-teardown-poll";
+    let daemon_svc = workspace_daemon_service_name(ENV_ID);
+    let direct_udp_svc = direct_udp_service_name(ENV_ID);
+    let daemon_np = workspace_daemon_network_policy_name(ENV_ID);
+    let warm_np = warm_member_daemon_bridge_name(ENV_ID);
+
+    let pod_list_ticks = Arc::new(AtomicUsize::new(0));
+    let get_counts: Arc<Mutex<BTreeMap<(String, String), usize>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let pod_list_ticks_srv = Arc::clone(&pod_list_ticks);
+    let get_counts_srv = Arc::clone(&get_counts);
+    let direct_udp_svc_srv = direct_udp_svc.clone();
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let pod_list_ticks = Arc::clone(&pod_list_ticks_srv);
+        let get_counts = Arc::clone(&get_counts_srv);
+        let direct_udp_svc = direct_udp_svc_srv.clone();
+        async move {
+            let uri = request.uri().clone();
+            let method = request.method().clone();
+            let path: Vec<_> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
+            let is_list = method == Method::GET && uri.query().is_some();
+            let (status, body) = if method == Method::DELETE {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                )
+            } else if is_list {
+                let plural = *path.last().unwrap();
+                if plural == "pods" {
+                    // Initial delete sweep = tick 0, then residue loop polls 3 times:
+                    // ticks 1 and 2 still observe the Terminating Pod; tick 3 sees it gone.
+                    let tick = pod_list_ticks.fetch_add(1, Ordering::SeqCst);
+                    let items = if tick <= 2 {
+                        vec![json!({
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": "cw-dpool-terminating-1",
+                                "namespace": "dev-sandboxes",
+                                "uid": "pod-uid-1",
+                                "labels": {LABEL_ENV_ID: ENV_ID}
+                            }
+                        })]
+                    } else {
+                        vec![]
+                    };
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"List","metadata":{},"items":items}),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"List","metadata":{},"items":[]}),
+                    )
+                }
+            } else {
+                let resource = path[path.len() - 2].to_owned();
+                let name = path[path.len() - 1].to_owned();
+                let count = {
+                    let mut map = get_counts.lock().unwrap();
+                    let entry = map.entry((resource.clone(), name.clone())).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                // Simulate direct-UDP Service still terminating on its first GET
+                // (tick 1), then returning 404 on tick 2 so tick 3 skips it.
+                if resource == "services" && name == direct_udp_svc && count == 1 {
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name,"namespace":"dev-sandboxes"}}),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                    )
+                }
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+    client
+        .delete_environment_resources_with_recorded_storage(
+            ENV_ID,
+            "",
+            None,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    // 1 initial pod list + 3 residue poll ticks = 4 total pod lists.
+    assert_eq!(pod_list_ticks.load(Ordering::SeqCst), 4);
+    {
+        let counts = get_counts.lock().unwrap();
+        // Absent on tick 1 -> proven absent and NEVER re-polled on ticks 2 or 3.
+        assert_eq!(
+            counts.get(&("services".into(), daemon_svc.clone())),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.get(&("networkpolicies".into(), daemon_np.clone())),
+            Some(&1)
+        );
+        assert_eq!(
+            counts.get(&("networkpolicies".into(), warm_np.clone())),
+            Some(&1)
+        );
+        // Present on tick 1 (200), absent on tick 2 (404), skipped on tick 3.
+        assert_eq!(
+            counts.get(&("services".into(), direct_udp_svc.clone())),
+            Some(&2)
+        );
+    }
+
+    // Standalone `environment_residue` still performs fresh live GETs for all 4.
+    let residue = client
+        .environment_residue(ENV_ID, "", None, false)
+        .await
+        .unwrap();
+    assert!(residue.is_empty());
+    let counts = get_counts.lock().unwrap();
+    assert_eq!(counts.get(&("services".into(), daemon_svc)), Some(&2));
+    assert_eq!(counts.get(&("services".into(), direct_udp_svc)), Some(&3));
+    assert_eq!(counts.get(&("networkpolicies".into(), daemon_np)), Some(&2));
+    assert_eq!(counts.get(&("networkpolicies".into(), warm_np)), Some(&2));
+}

@@ -795,3 +795,297 @@ async fn kubernetes_driver_shares_attestation_cache_and_invalidates_on_delete_ac
     let digest = bearer_token_digest(&bind_headers, PodIdentityPurpose::WorkspaceBinding).unwrap();
     assert_ne!(digest.as_slice(), guest_bind_token.as_bytes());
 }
+
+#[tokio::test]
+async fn observe_patched_direct_pod_prepopulates_and_fails_closed_on_every_mismatch() {
+    use crate::runtime::DirectPodAttestationExpectation;
+
+    let cache = PodAttestationCache::default();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = jwt_with_exp(now_unix + 600, "patched-pod");
+    let expected = DirectPodAttestationExpectation {
+        namespace: NS,
+        pod_name: POD_NAME,
+        pod_uid: POD_UID,
+        pod_ip: "10.92.0.15",
+        environment_id: ENV_ID,
+        organization_id: "org-1",
+        operation_generation: 1,
+    };
+
+    let mut valid = bound_workspace_facts(ENV_ID, POD_UID);
+    valid
+        .labels
+        .insert(crate::sandbox::LABEL_ORG_ID.into(), "org-1".into());
+    valid.labels.insert(
+        crate::sandbox::LABEL_OPERATION_GENERATION.into(),
+        "1".into(),
+    );
+
+    assert!(cache.observe_patched_direct_pod(&expected, &valid));
+    let id = make_verified_identity(
+        PodIdentityPurpose::WorkspaceBinding,
+        NS,
+        POD_NAME,
+        POD_UID,
+        &token,
+    )
+    .await;
+    assert_eq!(
+        cache.get_member_for_identity(&id).and_then(|f| f.uid),
+        Some(POD_UID.to_owned())
+    );
+    assert_eq!(
+        cache.get_pod(NS, POD_NAME).and_then(|f| f.uid),
+        Some(POD_UID.to_owned())
+    );
+
+    // Every mismatch must return false AND fail-closed by evicting the cached entry.
+    let mismatches: Vec<(&str, MemberFacts)> = vec![
+        ("uid mismatch", {
+            let mut f = valid.clone();
+            f.uid = Some("99999999-9999-4999-8999-999999999999".into());
+            f
+        }),
+        ("namespace mismatch", {
+            let mut f = valid.clone();
+            f.namespace = Some("other-ns".into());
+            f
+        }),
+        ("pod name mismatch", {
+            let mut f = valid.clone();
+            f.name = Some("other-pod".into());
+            f
+        }),
+        ("pod ip mismatch", {
+            let mut f = valid.clone();
+            f.ip = "10.42.0.99".into();
+            f
+        }),
+        ("env label mismatch", {
+            let mut f = valid.clone();
+            f.labels
+                .insert(crate::sandbox::LABEL_ENV_ID.into(), "env-other".into());
+            f
+        }),
+        ("org label mismatch", {
+            let mut f = valid.clone();
+            f.labels
+                .insert(crate::sandbox::LABEL_ORG_ID.into(), "org-other".into());
+            f
+        }),
+        ("generation label mismatch", {
+            let mut f = valid.clone();
+            f.labels.insert(
+                crate::sandbox::LABEL_OPERATION_GENERATION.into(),
+                "2".into(),
+            );
+            f
+        }),
+        ("terminating pod", {
+            let mut f = valid.clone();
+            f.terminating = true;
+            f
+        }),
+        ("non-running pod", {
+            let mut f = valid.clone();
+            f.phase = Some("Pending".into());
+            f
+        }),
+        ("missing spec", {
+            let mut f = valid.clone();
+            f.has_spec = false;
+            f
+        }),
+    ];
+
+    for (case, bad) in mismatches {
+        // Re-seed valid entry first to verify mismatch actively evicts it.
+        assert!(cache.observe_patched_direct_pod(&expected, &valid));
+        assert!(
+            !cache.observe_patched_direct_pod(&expected, &bad),
+            "expected fail-closed rejection for {case}"
+        );
+        assert!(
+            cache.get_pod(NS, POD_NAME).is_none(),
+            "stale pod metadata must be evicted on {case}"
+        );
+        assert!(
+            cache.get_member_for_identity(&id).is_none(),
+            "stale member lookup must be evicted on {case}"
+        );
+    }
+
+    // Re-seed and verify invalidate_environment evicts pre-populated Pod immediately.
+    assert!(cache.observe_patched_direct_pod(&expected, &valid));
+    cache.invalidate_environment(Some(NS), ENV_ID);
+    assert!(cache.get_pod(NS, POD_NAME).is_none());
+}
+
+#[tokio::test]
+async fn singleflight_coalesces_cold_token_review_and_pod_get_without_caching_failures() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(PodAttestationCache::default());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = jwt_with_exp(now_unix + 600, "singleflight");
+    let verified_id = make_verified_identity(
+        PodIdentityPurpose::WorkspaceBinding,
+        NS,
+        POD_NAME,
+        POD_UID,
+        &token,
+    )
+    .await;
+    let digest = [7_u8; 32];
+    let token_calls = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let leader_entered = Arc::new(Notify::new());
+
+    // 1. 12 concurrent cold TokenReview calls coalesce into exactly 1 upstream fetch.
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&token_calls);
+        let release = Arc::clone(&release);
+        let entered = Arc::clone(&leader_entered);
+        let verified_id = verified_id.clone();
+        handles.push(tokio::spawn(async move {
+            cache
+                .coalesce_token_review(
+                    PodIdentityPurpose::WorkspaceBinding,
+                    Some(digest),
+                    None,
+                    || async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(verified_id)
+                    },
+                )
+                .await
+        }));
+    }
+    leader_entered.notified().await;
+    tokio::task::yield_now().await;
+    release.notify_waiters();
+    for handle in handles {
+        let id = handle.await.unwrap().unwrap();
+        assert_eq!(id.pod_uid(), POD_UID);
+    }
+    assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.token_review_flights.tracked_key_count(), 0);
+
+    // 2. Concurrent cold attested_member + attested_pod coalesce into 1 GET Pod.
+    let pod_calls = Arc::new(AtomicUsize::new(0));
+    let pod_release = Arc::new(Notify::new());
+    let pod_entered = Arc::new(Notify::new());
+    let member_id = verified_id.clone();
+    let mut pod_handles = Vec::new();
+    for i in 0..12 {
+        let cache = Arc::clone(&cache);
+        let calls = Arc::clone(&pod_calls);
+        let release = Arc::clone(&pod_release);
+        let entered = Arc::clone(&pod_entered);
+        let member_id = member_id.clone();
+        pod_handles.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                cache
+                    .coalesce_member_lookup(&member_id, || async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(Some(bound_workspace_facts(ENV_ID, POD_UID)))
+                    })
+                    .await
+            } else {
+                cache
+                    .coalesce_pod_lookup(NS, POD_NAME, || async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok(Some(bound_workspace_facts(ENV_ID, POD_UID)))
+                    })
+                    .await
+            }
+        }));
+    }
+    pod_entered.notified().await;
+    tokio::task::yield_now().await;
+    pod_release.notify_waiters();
+    for handle in pod_handles {
+        let facts = handle.await.unwrap().unwrap().unwrap();
+        assert_eq!(facts.uid.as_deref(), Some(POD_UID));
+    }
+    assert_eq!(pod_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.pod_flights.tracked_key_count(), 0);
+
+    // 3. Negative / failed TokenReview and Pod lookups are NEVER cached.
+    let bad_digest = [9_u8; 32];
+    let bad_calls = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        let calls = Arc::clone(&bad_calls);
+        let res = cache
+            .coalesce_token_review(
+                PodIdentityPurpose::Egress,
+                Some(bad_digest),
+                Some(NS),
+                || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err(PodIdentityError::Unauthenticated)
+                },
+            )
+            .await;
+        assert_eq!(res, Err(PodIdentityError::Unauthenticated));
+    }
+    assert_eq!(bad_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        cache
+            .get_token_review(PodIdentityPurpose::Egress, bad_digest)
+            .is_none()
+    );
+
+    // 4. Invalidation racing with an in-flight cold lookup prevents caching stale state.
+    let race_digest = [11_u8; 32];
+    let race_entered = Arc::new(Notify::new());
+    let race_release = Arc::new(Notify::new());
+    let cache_race = Arc::clone(&cache);
+    let entered_task = Arc::clone(&race_entered);
+    let release_task = Arc::clone(&race_release);
+    let race_id = verified_id.clone();
+    let task = tokio::spawn(async move {
+        cache_race
+            .coalesce_token_review(
+                PodIdentityPurpose::WorkspaceBinding,
+                Some(race_digest),
+                None,
+                || async move {
+                    entered_task.notify_one();
+                    release_task.notified().await;
+                    Ok(race_id)
+                },
+            )
+            .await
+    });
+    race_entered.notified().await;
+    cache.invalidate_pod_uid(POD_UID);
+    race_release.notify_one();
+    assert!(task.await.unwrap().is_ok());
+    assert!(
+        cache
+            .get_token_review(PodIdentityPurpose::WorkspaceBinding, race_digest)
+            .is_none(),
+        "invalidation during in-flight cold lookup must prevent resurrecting stale token"
+    );
+}

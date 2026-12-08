@@ -623,13 +623,29 @@ impl ActivityAuthority {
         if claimed != 1 {
             return Err(AuthorityLost.into());
         }
-        Ok(Self {
+        Ok(Self::from_inline_claimed(
+            pool,
+            environment_id,
+            workflow_run_id,
+            generation,
+        ))
+    }
+
+    /// Constructs an [`ActivityAuthority`] for a generation-1 inline warm
+    /// create already atomically claimed inside the caller's transaction.
+    pub(crate) fn from_inline_claimed(
+        pool: &PgPool,
+        environment_id: &str,
+        workflow_run_id: &str,
+        generation: i64,
+    ) -> Self {
+        Self {
             pool: pool.clone(),
             environment_id: environment_id.to_owned(),
             desired_state: "started".to_owned(),
             operation_generation: generation,
             claim_run: Some(workflow_run_id.to_owned()),
-        })
+        }
     }
 
     /// Revalidate intent without taking a long-lived lock. Use this before

@@ -361,6 +361,7 @@ pub(super) async fn finish_fresh_warm_bind_inline(
         defaults_generation,
         daemon_ready,
         setup_completed: false,
+        inline_claim_marked_done: false,
         pod_marks: None,
     }))
 }

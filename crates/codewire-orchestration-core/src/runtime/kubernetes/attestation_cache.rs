@@ -17,12 +17,18 @@
 //!   closed immediately.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use codewire_server_core::pod_identity::{PodIdentityPurpose, VerifiedPodIdentity};
+use codewire_server_core::pod_identity::{
+    PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity,
+};
 
-use crate::runtime::MemberFacts;
+use crate::runtime::{DirectPodAttestationExpectation, MemberFacts};
+
+mod singleflight;
+use singleflight::SingleflightMap;
 
 /// Short TTL for positive `TokenReview` cache entries (capped by token `exp`).
 pub(crate) const TOKEN_REVIEW_CACHE_TTL: Duration = Duration::from_secs(12);
@@ -66,12 +72,17 @@ struct CacheInner {
     /// so `invalidate_environment` evicts `TokenReview` entries even if the
     /// corresponding Pod metadata entry was already evicted.
     env_pods: HashMap<String, HashSet<PodCoord>>,
+    /// Monotonically incremented on every invalidation so an in-flight cold
+    /// lookup that raced with an invalidation never re-inserts stale state.
+    invalidation_epoch: u64,
 }
 
 /// Shared bounded positive-only attestation cache owned by `KubernetesDriver`.
 #[derive(Default)]
 pub(crate) struct PodAttestationCache {
     inner: Mutex<CacheInner>,
+    token_review_flights: SingleflightMap<TokenReviewKey>,
+    pod_flights: SingleflightMap<(String, String)>,
 }
 
 impl PodAttestationCache {
@@ -109,20 +120,150 @@ impl PodAttestationCache {
             .map(|entry| entry.identity.clone())
     }
 
-    /// Caches a positive verified `TokenReview` identity, capping TTL at the
-    /// token's remaining lifetime and enforcing `MAX_TOKEN_REVIEW_ENTRIES`.
-    pub(crate) fn put_token_review(
+    pub(crate) fn invalidation_epoch(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .invalidation_epoch
+    }
+
+    /// Coalesces cold `TokenReview` lookups for the same `(purpose, digest)`
+    /// while preserving positive-only caching and invalidation epoch fencing.
+    /// Failed or denied reviews are never cached.
+    pub(crate) async fn coalesce_token_review<F, Fut>(
+        &self,
+        purpose: PodIdentityPurpose,
+        digest: Option<[u8; 32]>,
+        required_namespace: Option<&str>,
+        fetch: F,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<VerifiedPodIdentity, PodIdentityError>>,
+    {
+        let Some(digest) = digest else {
+            return fetch().await;
+        };
+        if let Some(identity) = self.get_token_review(purpose, digest) {
+            return check_required_namespace(identity, required_namespace);
+        }
+        let key = TokenReviewKey { purpose, digest };
+        let flight = self.token_review_flights.acquire(key);
+        let _guard = flight.lock().await;
+        if let Some(identity) = self.get_token_review(purpose, digest) {
+            return check_required_namespace(identity, required_namespace);
+        }
+        let epoch = self.invalidation_epoch();
+        let identity = fetch().await?;
+        self.put_token_review_if_epoch(purpose, digest, identity.clone(), epoch);
+        Ok(identity)
+    }
+
+    /// Coalesces cold `GET Pod` lookups for `(namespace, pod_name)` across
+    /// concurrent `attested_pod` and `attested_member` callers. Negative or
+    /// failed lookups are never cached; uncacheable / terminating / missing
+    /// Pods evict stale entries immediately.
+    pub(crate) async fn coalesce_pod_lookup<F, Fut>(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        fetch: F,
+    ) -> anyhow::Result<Option<MemberFacts>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<MemberFacts>>>,
+    {
+        if let Some(cached) = self.get_pod(namespace, pod_name) {
+            return Ok(Some(cached));
+        }
+        let flight = self
+            .pod_flights
+            .acquire((namespace.to_owned(), pod_name.to_owned()));
+        let _guard = flight.lock().await;
+        if let Some(cached) = self.get_pod(namespace, pod_name) {
+            return Ok(Some(cached));
+        }
+        let epoch = self.invalidation_epoch();
+        let live = fetch().await?;
+        self.observe_live_pod_if_epoch(namespace, pod_name, live.as_ref(), epoch);
+        Ok(live)
+    }
+
+    /// Coalesces cold `GET Pod` lookups for a verified Pod identity, verifying
+    /// exact Pod UID match on cache hit and evicting stale entries on UID
+    /// mismatch.
+    pub(crate) async fn coalesce_member_lookup<F, Fut>(
+        &self,
+        identity: &VerifiedPodIdentity,
+        fetch: F,
+    ) -> anyhow::Result<Option<MemberFacts>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<Option<MemberFacts>>>,
+    {
+        if let Some(cached) = self.get_member_for_identity(identity) {
+            return Ok(Some(cached));
+        }
+        let flight = self.pod_flights.acquire((
+            identity.namespace().to_owned(),
+            identity.pod_name().to_owned(),
+        ));
+        let _guard = flight.lock().await;
+        if let Some(cached) = self.get_member_for_identity(identity) {
+            return Ok(Some(cached));
+        }
+        let epoch = self.invalidation_epoch();
+        let live = fetch().await?;
+        self.observe_live_pod_if_epoch(
+            identity.namespace(),
+            identity.pod_name(),
+            live.as_ref(),
+            epoch,
+        );
+        Ok(live)
+    }
+
+    /// Pre-populates Pod metadata directly from `patch_direct_pod_identity`'s
+    /// returned Pod object only after strictly verifying namespace, pod name,
+    /// Pod UID, Pod IP, running/non-terminating state, spec presence, and
+    /// stamped `(environment_id, organization_id, operation_generation)`
+    /// labels. On any mismatch, fails closed by evicting the Pod's cached
+    /// entries and returns `false`.
+    pub(crate) fn observe_patched_direct_pod(
+        &self,
+        expected: &DirectPodAttestationExpectation<'_>,
+        facts: &MemberFacts,
+    ) -> bool {
+        if !matches_patched_direct_pod(expected, facts) {
+            self.invalidate_pod(expected.namespace, expected.pod_name);
+            self.invalidate_pod_uid(expected.pod_uid);
+            return false;
+        }
+        self.observe_live_pod(expected.namespace, expected.pod_name, Some(facts));
+        true
+    }
+
+    pub(crate) fn put_token_review_if_epoch(
         &self,
         purpose: PodIdentityPurpose,
         digest: [u8; 32],
         identity: VerifiedPodIdentity,
+        expected_epoch: u64,
     ) {
         let Some(now_unix) = unix_now() else {
             return;
         };
-        self.put_token_review_at(purpose, digest, identity, Instant::now(), now_unix);
+        self.put_token_review_at_epoch(
+            purpose,
+            digest,
+            identity,
+            Instant::now(),
+            now_unix,
+            Some(expected_epoch),
+        );
     }
 
+    #[cfg(test)]
     pub(crate) fn put_token_review_at(
         &self,
         purpose: PodIdentityPurpose,
@@ -130,6 +271,18 @@ impl PodAttestationCache {
         identity: VerifiedPodIdentity,
         now: Instant,
         now_unix: u64,
+    ) {
+        self.put_token_review_at_epoch(purpose, digest, identity, now, now_unix, None);
+    }
+
+    fn put_token_review_at_epoch(
+        &self,
+        purpose: PodIdentityPurpose,
+        digest: [u8; 32],
+        identity: VerifiedPodIdentity,
+        now: Instant,
+        now_unix: u64,
+        expected_epoch: Option<u64>,
     ) {
         if identity.purpose() != purpose {
             return;
@@ -147,6 +300,9 @@ impl PodAttestationCache {
         };
         let key = TokenReviewKey { purpose, digest };
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if expected_epoch.is_some_and(|epoch| inner.invalidation_epoch != epoch) {
+            return;
+        }
         if !inner.token_reviews.contains_key(&key)
             && inner.token_reviews.len() >= MAX_TOKEN_REVIEW_ENTRIES
         {
@@ -243,9 +399,26 @@ impl PodAttestationCache {
         pod_name: &str,
         facts: Option<&MemberFacts>,
     ) {
-        self.observe_live_pod_at(namespace, pod_name, facts, Instant::now());
+        self.observe_live_pod_at_epoch(namespace, pod_name, facts, Instant::now(), None);
     }
 
+    pub(crate) fn observe_live_pod_if_epoch(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        facts: Option<&MemberFacts>,
+        expected_epoch: u64,
+    ) {
+        self.observe_live_pod_at_epoch(
+            namespace,
+            pod_name,
+            facts,
+            Instant::now(),
+            Some(expected_epoch),
+        );
+    }
+
+    #[cfg(test)]
     pub(crate) fn observe_live_pod_at(
         &self,
         namespace: &str,
@@ -253,10 +426,24 @@ impl PodAttestationCache {
         facts: Option<&MemberFacts>,
         now: Instant,
     ) {
+        self.observe_live_pod_at_epoch(namespace, pod_name, facts, now, None);
+    }
+
+    fn observe_live_pod_at_epoch(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        facts: Option<&MemberFacts>,
+        now: Instant,
+        expected_epoch: Option<u64>,
+    ) {
         let key = (namespace.to_owned(), pod_name.to_owned());
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match facts {
             Some(facts) if is_cacheable_pod(facts) => {
+                if expected_epoch.is_some_and(|epoch| inner.invalidation_epoch != epoch) {
+                    return;
+                }
                 let old_uid = inner
                     .pods
                     .get(&key)
@@ -348,6 +535,7 @@ impl PodAttestationCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
         evict_token_reviews_for_uid(&mut inner.token_reviews, pod_uid);
         inner
             .pods
@@ -367,6 +555,7 @@ impl PodAttestationCache {
         }
         let key = (namespace.to_owned(), pod_name.to_owned());
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
         let removed_uid = inner.pods.remove(&key).and_then(|entry| entry.facts.uid);
         evict_token_reviews_for_pod(
             &mut inner.token_reviews,
@@ -389,6 +578,7 @@ impl PodAttestationCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
         let mut targets: Vec<PodCoord> = Vec::new();
         if let Some(coords) = inner.env_pods.get_mut(environment_id) {
             let matching: Vec<PodCoord> = coords
@@ -440,6 +630,62 @@ impl PodAttestationCache {
             );
         }
     }
+}
+
+fn check_required_namespace(
+    identity: VerifiedPodIdentity,
+    required_namespace: Option<&str>,
+) -> Result<VerifiedPodIdentity, PodIdentityError> {
+    if let Some(namespace) = required_namespace
+        && (namespace.is_empty() || identity.namespace() != namespace)
+    {
+        return Err(PodIdentityError::PermissionDenied);
+    }
+    Ok(identity)
+}
+
+fn matches_patched_direct_pod(
+    expected: &DirectPodAttestationExpectation<'_>,
+    facts: &MemberFacts,
+) -> bool {
+    if expected.namespace.trim().is_empty()
+        || expected.pod_name.trim().is_empty()
+        || expected.pod_uid.trim().is_empty()
+        || expected.environment_id.trim().is_empty()
+        || expected.organization_id.trim().is_empty()
+        || expected.operation_generation <= 0
+    {
+        return false;
+    }
+    if !facts.has_spec || !is_cacheable_pod(facts) {
+        return false;
+    }
+    if facts.namespace.as_deref() != Some(expected.namespace)
+        || facts.name.as_deref() != Some(expected.pod_name)
+        || facts.uid.as_deref() != Some(expected.pod_uid)
+    {
+        return false;
+    }
+    if !expected.pod_ip.trim().is_empty() && facts.ip != expected.pod_ip {
+        return false;
+    }
+    let expected_gen = expected.operation_generation.to_string();
+    facts.labels.get("codewire.sh/type").map(String::as_str) == Some("workspace")
+        && facts
+            .labels
+            .get(crate::sandbox::LABEL_ENV_ID)
+            .map(String::as_str)
+            == Some(expected.environment_id)
+        && facts
+            .labels
+            .get(crate::sandbox::LABEL_ORG_ID)
+            .map(String::as_str)
+            == Some(expected.organization_id)
+        && facts
+            .labels
+            .get(crate::sandbox::LABEL_OPERATION_GENERATION)
+            .map(String::as_str)
+            == Some(expected_gen.as_str())
 }
 
 fn is_cacheable_pod(facts: &MemberFacts) -> bool {

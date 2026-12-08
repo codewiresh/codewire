@@ -2154,6 +2154,27 @@ fn missing_direct_udp_endpoints_warning_targets_expected_direct_udp_profiles() {
         true,
         &standard_member,
     ));
+
+    // When DirectUdpDeferred is still pending, downgrade WARN to DEBUG.
+    use super::service::{MissingDirectUdpLogLevel, missing_direct_udp_log_level};
+    assert_eq!(
+        missing_direct_udp_log_level(&[], Some(&zone_with_direct), true, &standard_member, true),
+        MissingDirectUdpLogLevel::Debug,
+    );
+    assert_eq!(
+        missing_direct_udp_log_level(&[], Some(&zone_with_direct), true, &standard_member, false),
+        MissingDirectUdpLogLevel::Warn,
+    );
+    assert_eq!(
+        missing_direct_udp_log_level(
+            &["203.0.113.7:41700".into()],
+            Some(&zone_with_direct),
+            true,
+            &standard_member,
+            true,
+        ),
+        MissingDirectUdpLogLevel::None,
+    );
 }
 
 #[tokio::test]

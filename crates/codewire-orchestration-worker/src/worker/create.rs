@@ -1924,6 +1924,7 @@ async fn run_environment_create(
                     defaults_generation,
                     daemon_ready,
                     setup_completed: false,
+                    inline_claim_marked_done: false,
                     pod_marks: deferred_pod_marks,
                 }));
             }
@@ -2054,6 +2055,9 @@ pub struct CreateHandover {
     /// create's final transition transaction (TX3) so callers skip the
     /// redundant post-create setup round-trip.
     setup_completed: bool,
+    /// Whether an active inline warm-create generation claim was already
+    /// marked `inline-create-done:*` atomically inside TX3.
+    inline_claim_marked_done: bool,
     /// A warm member's start marks, not yet written.
     pod_marks: Option<DeferredPodMarks>,
 }
@@ -2122,6 +2126,12 @@ impl CreateHandover {
     /// `setup_complete = true`) atomically inside create's final transaction.
     pub fn setup_completed(&self) -> bool {
         self.setup_completed
+    }
+
+    /// Whether an active inline warm-create claim was already transitioned to
+    /// `inline-create-done:*` atomically inside create's final transaction.
+    pub fn inline_claim_marked_done(&self) -> bool {
+        self.inline_claim_marked_done
     }
 }
 
@@ -4078,6 +4088,7 @@ mod tests {
             defaults_generation: None,
             daemon_ready: false,
             setup_completed: false,
+            inline_claim_marked_done: false,
             pod_marks: None,
         };
         assert!(handover(Some(BOUND_POD)).proved_its_runtime());
@@ -4101,6 +4112,7 @@ mod tests {
             defaults_generation: written,
             daemon_ready: true,
             setup_completed: false,
+            inline_claim_marked_done: false,
             pod_marks: None,
         };
         let live = Some((BOUND_POD, 7));

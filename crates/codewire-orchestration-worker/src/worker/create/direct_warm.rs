@@ -31,16 +31,16 @@ use super::super::workspace_binding::{
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, DaemonRead,
-    ReconciledRuntime, SandboxWorkerCfg, duration_meta, elapsed_meta, front_door_hosts,
-    observe_create_stage, pool_route, readiness_wait, ready_timeout_for_environment, record_error,
+    SandboxWorkerCfg, duration_meta, elapsed_meta, front_door_hosts, observe_create_stage,
+    pool_route, readiness_wait, ready_timeout_for_environment, record_error,
     validate_template_metadata,
 };
 use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools;
 use crate::runtime::{
-    BoundPodHint, DeferredDaemonServiceOp, Placement, PostBindAccess, PreBindAccess,
-    RenderingIntent, RuntimeAccess, RuntimeDriver, RuntimeProbe,
+    BoundPodHint, DeferredDaemonServiceOp, DirectPodAttestationExpectation, Placement,
+    PostBindAccess, PreBindAccess, RenderingIntent, RuntimeAccess, RuntimeDriver, RuntimeProbe,
 };
 use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
@@ -56,6 +56,19 @@ use crate::sandbox::warm_pool::{pool_revision, shape_label};
 use crate::start_metrics::StartProfile;
 use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
 use crate::worker::WorkerContext;
+
+mod atomic_lease;
+mod tx3;
+
+#[cfg(test)]
+pub(super) use atomic_lease::claim_and_lease_direct_slot_for_target_in_tx;
+pub use atomic_lease::{
+    DirectWarmInsertLease, PreLeasedDirectSlot, record_preleased_direct_slot_committed,
+    try_claim_and_lease_direct_slot_in_tx,
+};
+pub(super) use tx3::{DirectCreateTx3Input, commit_direct_create_tx3};
+
+use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
 
 /// Resolved direct warm-pool key for one create candidate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,6 +156,55 @@ pub async fn try_direct_warm_create(
     else {
         return Ok(None);
     };
+    execute_leased_direct_warm_create(ctx, kube, runtime, authority, env, intent, leased, None)
+        .await
+}
+
+/// Continues an inline direct warm-Pod create whose slot and generation-1
+/// authority were already leased atomically inside `insert_environment`'s
+/// transaction.
+///
+/// When `org_mutation_lease` is provided and TX3 commits empty no-op setup
+/// inline, TX3 folds the organization mutation lease release directly into
+/// that commit and marks the handle released only after `tx.commit()`
+/// succeeds.
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %preleased.row.id))]
+pub async fn try_direct_warm_create_preleased(
+    ctx: &WorkerContext,
+    preleased: PreLeasedDirectSlot,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+) -> anyhow::Result<Option<CreateHandover>> {
+    let Some(kube) = ctx.kube.as_ref() else {
+        return Ok(None);
+    };
+    let runtime = ctx.require_runtime()?;
+    let (authority, env, intent, leased) = preleased.into_leased();
+    execute_leased_direct_warm_create(
+        ctx,
+        kube,
+        runtime,
+        &authority,
+        &env,
+        &intent,
+        leased,
+        org_mutation_lease,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_leased_direct_warm_create(
+    ctx: &WorkerContext,
+    kube: &kube::Client,
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    env: &EnvironmentRow,
+    intent: &RenderingIntent,
+    leased: LeasedDirectSlot,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+) -> anyhow::Result<Option<CreateHandover>> {
+    let env_id = env.id.as_str();
+    let profile = start_profile(&ctx.sandbox_cfg, env);
 
     // TX1 already verified authority, template metadata, and recorded backend
     // anchors for this leased slot. Run the two K8s calls without holding an
@@ -158,14 +220,35 @@ pub async fn try_direct_warm_create(
     );
     let slot_ns = leased.slot.namespace.clone();
     let slot_pod_name = leased.slot.pod_name.clone();
+    let slot_pod_uid = leased.slot.pod_uid.clone();
+    let slot_pod_ip = leased.slot.pod_ip.clone();
+    let slot_org_id = leased.org_id.clone();
+    let op_generation = authority.operation_generation();
     let already_stamped = leased.already_stamped;
     let pre_bind_access = await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {
                 Ok(())
             } else {
-                patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await?;
-                runtime.invalidate_pod_name_attestation(&slot_ns, &slot_pod_name);
+                let patched_pod =
+                    patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await?;
+                match crate::runtime::kubernetes::observation::member_facts(&patched_pod) {
+                    Ok(facts) => {
+                        let expected = DirectPodAttestationExpectation {
+                            namespace: &slot_ns,
+                            pod_name: &slot_pod_name,
+                            pod_uid: &slot_pod_uid,
+                            pod_ip: &slot_pod_ip,
+                            environment_id: env_id,
+                            organization_id: &slot_org_id,
+                            operation_generation: op_generation,
+                        };
+                        runtime.observe_patched_direct_pod_attestation(&expected, &facts);
+                    }
+                    Err(_) => {
+                        runtime.invalidate_pod_name_attestation(&slot_ns, &slot_pod_name);
+                    }
+                }
                 Ok(())
             }
         };
@@ -186,6 +269,7 @@ pub async fn try_direct_warm_create(
         daemon_read,
         env_id,
         profile,
+        org_mutation_lease,
     )
     .await?;
 
@@ -708,192 +792,7 @@ impl DirectCreateCommitEntries {
     }
 }
 
-pub(super) struct DirectCreateTx3Input {
-    pub slot: WarmPoolSlotRow,
-    pub proven_pod_uid: String,
-    pub gateway_meta: Option<serde_json::Value>,
-    pub daemon_ready: bool,
-    pub defaults_generation: Option<i64>,
-    pub daemon_msg_meta: Option<(String, serde_json::Value)>,
-    pub accepted: Option<Duration>,
-}
-
-pub(super) async fn commit_direct_create_tx3(
-    authority: &ActivityAuthority,
-    input: DirectCreateTx3Input,
-) -> anyhow::Result<CreateHandover> {
-    let env_id = authority.environment_id();
-    let claim_name = direct_claim_name(env_id);
-    let claim_uid = input.slot.pod_uid.clone();
-
-    let mut tx = authority.pool().begin().await?;
-    let mut final_env = authority
-        .lock_transaction_for_states_with_env(&mut tx, &["creating"])
-        .await?;
-    let eligible_noop_setup = can_fast_path_noop_setup(
-        &final_env,
-        &input.slot.pod_uid,
-        &input.proven_pod_uid,
-        input.daemon_ready,
-        input.defaults_generation,
-    );
-    let setup_completed_inline: Option<bool> = sqlx::query_scalar(
-        r#"WITH eligible AS (
-               SELECT b.environment_id,
-                      (
-                          $7
-                          AND b.setup_phase = 0
-                          AND NOT b.setup_complete
-                          AND b.setup_owner_generation IS NULL
-                          AND b.setup_owner_activity_id IS NULL
-                          AND b.setup_owner_attempt IS NULL
-                          AND b.setup_owner_phase IS NULL
-                          AND b.setup_owner_status IS NULL
-                          AND b.setup_owner_pod_uid IS NULL
-                          AND b.setup_owner_workflow_run_id IS NULL
-                          AND $8::bigint IS NOT NULL
-                          AND EXISTS(
-                              SELECT 1
-                                FROM sandbox_workspace_bindings sb
-                               WHERE sb.environment_id = b.environment_id
-                                 AND sb.pod_uid = b.pod_uid
-                                 AND sb.released_at IS NULL
-                                 AND sb.operation_generation = $8
-                          )
-                      ) AS complete_noop_setup
-                 FROM sandbox_environment_backend b
-                WHERE b.environment_id = $3
-                  AND b.namespace = $4
-                  AND b.sandbox_claim_uid = $5
-                  AND b.pod_uid = $6
-                  FOR UPDATE OF b
-           ),
-           backend_upd AS (
-               UPDATE sandbox_environment_backend b
-                  SET pod_ip = $1,
-                      pod_name = $2,
-                      setup_phase = CASE WHEN e.complete_noop_setup THEN 2 ELSE b.setup_phase END,
-                      setup_complete = CASE WHEN e.complete_noop_setup THEN true ELSE b.setup_complete END,
-                      setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
-                 FROM eligible e
-                WHERE b.environment_id = e.environment_id
-               RETURNING e.complete_noop_setup
-           )
-           SELECT complete_noop_setup FROM backend_upd"#,
-    )
-    .bind(&input.slot.pod_ip)
-    .bind(&input.slot.pod_name)
-    .bind(env_id)
-    .bind(&input.slot.namespace)
-    .bind(&claim_uid)
-    .bind(&input.slot.pod_uid)
-    .bind(eligible_noop_setup)
-    .bind(input.defaults_generation)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(setup_completed_inline) = setup_completed_inline else {
-        anyhow::bail!("direct warm backend changed before transition to running");
-    };
-
-    let positive_ttl = setup_completed_inline
-        .then_some(final_env.ttl_seconds)
-        .flatten()
-        .filter(|ttl| *ttl > 0);
-    let entries = DirectCreateCommitEntries::build(
-        input.gateway_meta,
-        input.daemon_msg_meta,
-        input.accepted,
-        setup_completed_inline,
-        positive_ttl,
-    );
-
-    sqlx::query(
-        r#"WITH env_upd AS (
-               UPDATE environments
-                  SET state = 'running',
-                      state_changed_at = NOW(),
-                      started_at = NOW(),
-                      stopped_at = NULL,
-                      last_activity_at = NOW(),
-                      error_reason = NULL,
-                      error_code = NULL,
-                      restart_pending_cause = NULL,
-                      shutdown_at = CASE
-                          WHEN $17::double precision IS NOT NULL
-                          THEN NOW() + make_interval(secs => $17)
-                          ELSE shutdown_at
-                      END
-                WHERE id = $1 AND state = 'creating'
-               RETURNING id
-           ),
-           log_ins AS (
-               INSERT INTO environment_logs
-                   (id, environment_id, phase, status, message, metadata)
-               SELECT l.id, e.id, l.phase, l.status, l.message, l.metadata
-                 FROM env_upd e
-                 CROSS JOIN UNNEST($2::text[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
-                   AS l(id, phase, status, message, metadata)
-           ),
-           journal_ins AS (
-               INSERT INTO environment_lifecycle_journal
-                   (id, environment_id, kind, actor, phase, status,
-                    from_state, to_state, checkpoint, reason, metadata)
-               SELECT j.id, e.id, j.kind, j.actor, j.phase, j.status,
-                      j.from_state, j.to_state, j.checkpoint, j.reason, j.metadata
-                 FROM env_upd e
-                 CROSS JOIN UNNEST(
-                     $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
-                     $12::text[], $13::text[], $14::text[], $15::text[], $16::jsonb[]
-                 ) AS j(
-                     id, kind, actor, phase, status,
-                     from_state, to_state, checkpoint, reason, metadata
-                 )
-           )
-           SELECT pg_notify('environment_logs', id) FROM env_upd"#,
-    )
-    .bind(env_id)
-    .bind(&entries.log_ids)
-    .bind(&entries.log_phases)
-    .bind(&entries.log_statuses)
-    .bind(&entries.log_messages)
-    .bind(&entries.log_metadatas)
-    .bind(&entries.journal_ids)
-    .bind(&entries.journal_kinds)
-    .bind(&entries.journal_actors)
-    .bind(&entries.journal_phases)
-    .bind(&entries.journal_statuses)
-    .bind(&entries.journal_from_states)
-    .bind(&entries.journal_to_states)
-    .bind(&entries.journal_checkpoints)
-    .bind(&entries.journal_reasons)
-    .bind(&entries.journal_metadatas)
-    .bind(positive_ttl.map(f64::from))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    final_env.state = "running".to_owned();
-    final_env.never_ran = false;
-    let reconciled = ReconciledRuntime {
-        environment: final_env,
-        namespace: input.slot.namespace,
-        claim_name,
-        claim_uid,
-        pod_name: input.slot.pod_name,
-        pod_uid: input.slot.pod_uid,
-        pod_ip: input.slot.pod_ip,
-    };
-
-    Ok(CreateHandover {
-        runtime: reconciled,
-        proven_pod_uid: Some(input.proven_pod_uid),
-        defaults_generation: input.defaults_generation,
-        daemon_ready: input.daemon_ready,
-        setup_completed: setup_completed_inline,
-        pod_marks: None,
-    })
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn finalize_direct_create(
     authority: &ActivityAuthority,
     slot: WarmPoolSlotRow,
@@ -902,11 +801,13 @@ async fn finalize_direct_create(
     daemon_read: DaemonRead,
     env_id: &str,
     profile: StartProfile,
+    org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> anyhow::Result<Option<CreateHandover>> {
     // Overlap daemon readiness RPC with accepted-time read, then commit
     // access_ready + store_backend + creating -> running + mark_started +
-    // daemon_ready + publish_setup (plus no-op setup completion when eligible)
-    // in one fenced transaction (TX3).
+    // daemon_ready + publish_setup (plus no-op setup completion, inline claim
+    // completion, and org mutation lease release when eligible) in one fenced
+    // transaction (TX3).
     let (daemon, accepted) = tokio::join!(
         daemon_read.finish(),
         since_accepted(authority.pool(), env_id),
@@ -942,7 +843,7 @@ async fn finalize_direct_create(
         daemon_msg_meta = Some(super::super::setup::daemon_ready_log(&daemon));
     }
 
-    let handover = commit_direct_create_tx3(
+    let committed = commit_direct_create_tx3(
         authority,
         DirectCreateTx3Input {
             slot,
@@ -952,9 +853,16 @@ async fn finalize_direct_create(
             defaults_generation,
             daemon_msg_meta,
             accepted,
+            org_mutation_lease_id: org_mutation_lease.map(|handle| handle.lease_id().to_owned()),
         },
     )
     .await?;
+    if committed.org_mutation_lease_released
+        && let Some(lease_handle) = org_mutation_lease
+    {
+        lease_handle.mark_released_atomically();
+    }
+    let handover = committed.handover;
 
     if handover.setup_completed() {
         if let Some(since) = accepted {
@@ -980,7 +888,7 @@ async fn patch_direct_pod_identity(
     namespace: &str,
     pod_name: &str,
     patch: &serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Pod> {
     let pods: Api<Pod> = Api::namespaced(kube.clone(), namespace);
     let patch_params = PatchParams::default();
     let patch = Patch::Json::<()>(
@@ -991,8 +899,7 @@ async fn patch_direct_pod_identity(
         pods.patch(pod_name, &patch_params, &patch)
     })
     .await
-    .map_err(|error| anyhow::anyhow!("patch direct warm-Pod {pod_name} identity: {error}"))?;
-    Ok(())
+    .map_err(|error| anyhow::anyhow!("patch direct warm-Pod {pod_name} identity: {error}"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::http::StatusCode;
 use codewire_server_core::auth::AuthUser;
 use codewire_server_core::org_deletion::{
-    OrganizationRuntimeMutationError, run_organization_runtime_mutation,
+    OrganizationRuntimeMutationError, run_organization_runtime_mutation_with_lease,
 };
 use codewire_server_core::{AppError, AppResult};
 use sqlx::{PgPool, Row};
@@ -858,7 +858,7 @@ pub(crate) fn insert_refused(error: sqlx::Error) -> AppError {
 enum InsertEnvironmentAttempt {
     Inserted {
         environment: Box<Environment>,
-        inline_row: Option<Box<crate::worker::env_data::EnvironmentRow>>,
+        prefetch: Option<Box<inline_warm::InlineWarmPrefetch>>,
     },
     RetryWithExclusiveOrgLock,
 }
@@ -868,17 +868,15 @@ async fn insert_environment(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
 ) -> AppResult<Environment> {
-    Ok(insert_environment_with_inline_row(pool, p).await?.0)
+    Ok(insert_environment_with_inline_row(pool, p, None).await?.0)
 }
 
 #[tracing::instrument(level = "debug", skip_all)]
 async fn insert_environment_with_inline_row(
     pool: &PgPool,
     p: InsertEnvironmentParams<'_>,
-) -> AppResult<(
-    Environment,
-    Option<Box<crate::worker::env_data::EnvironmentRow>>,
-)> {
+    direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
+) -> AppResult<(Environment, Option<Box<inline_warm::InlineWarmPrefetch>>)> {
     let backend = p.backend();
     let project_spec = serde_json::to_value(&p.body.project_spec).map_err(|error| {
         tracing::error!(%error, "serialize environment project spec");
@@ -901,39 +899,46 @@ async fn insert_environment_with_inline_row(
             crate::quota::OrgLockMode::Share
         };
 
-    let (environment, inline_row) =
-        match insert_environment_attempt(pool, &p, &project_spec, p.quota, initial_lock_mode)
+    let (environment, prefetch) = match insert_environment_attempt(
+        pool,
+        &p,
+        &project_spec,
+        p.quota,
+        initial_lock_mode,
+        direct_warm,
+    )
+    .await?
+    {
+        InsertEnvironmentAttempt::Inserted {
+            environment,
+            prefetch,
+        } => (*environment, prefetch),
+        InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+            let fresh_quota = admission_quota(pool, p.org_id).await?;
+            match insert_environment_attempt(
+                pool,
+                &p,
+                &project_spec,
+                fresh_quota,
+                crate::quota::OrgLockMode::Update,
+                direct_warm,
+            )
             .await?
-        {
-            InsertEnvironmentAttempt::Inserted {
-                environment,
-                inline_row,
-            } => (*environment, inline_row),
-            InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-                let fresh_quota = admission_quota(pool, p.org_id).await?;
-                match insert_environment_attempt(
-                    pool,
-                    &p,
-                    &project_spec,
-                    fresh_quota,
-                    crate::quota::OrgLockMode::Update,
-                )
-                .await?
-                {
-                    InsertEnvironmentAttempt::Inserted {
-                        environment,
-                        inline_row,
-                    } => (*environment, inline_row),
-                    InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
-                        unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
-                    }
+            {
+                InsertEnvironmentAttempt::Inserted {
+                    environment,
+                    prefetch,
+                } => (*environment, prefetch),
+                InsertEnvironmentAttempt::RetryWithExclusiveOrgLock => {
+                    unreachable!("OrgLockMode::Update never requests a lock upgrade retry")
                 }
             }
-        };
+        }
+    };
     if let Some(snapshot_id) = p.body.source_snapshot_id.as_deref() {
         touch_source_snapshot_last_used(pool, p.org_id, snapshot_id).await;
     }
-    Ok((environment, inline_row))
+    Ok((environment, prefetch))
 }
 
 async fn insert_environment_attempt(
@@ -942,6 +947,7 @@ async fn insert_environment_attempt(
     project_spec: &serde_json::Value,
     quota: OrgQuota,
     lock_mode: crate::quota::OrgLockMode,
+    direct_warm: Option<&inline_warm::DirectWarmInsertPlan<'_>>,
 ) -> AppResult<InsertEnvironmentAttempt> {
     let backend = p.backend();
     let preset_id = p.preset_id.filter(|id| !id.is_empty());
@@ -1022,7 +1028,7 @@ async fn insert_environment_attempt(
         && p.body.network.is_none()
         && p.body.network_policy.is_none()
         && p.body.tailscale.is_none();
-    let (environment, inline_row) = if plain_create {
+    let (environment, prefetch) = if plain_create {
         super::environment_sources::admit_plain_create_sources_before_insert_in(
             &mut transaction,
             p.user,
@@ -1077,14 +1083,21 @@ async fn insert_environment_attempt(
             .fetch_one(&mut *transaction)
             .await
             .map_err(insert_refused)?;
-        let environment = scan_environment(&row)?;
+        let mut environment = scan_environment(&row)?;
         let inline_row = inline_warm::build_plain_inline_row(
             &environment,
             &org_state,
             &p.runtime,
             &p.body.project_spec,
         );
-        (environment, inline_row)
+        let prefetch = inline_warm::try_prelease_in_insert_tx(
+            &mut transaction,
+            &mut environment,
+            inline_row,
+            direct_warm,
+        )
+        .await?;
+        (environment, prefetch)
     } else {
         let row = sqlx::query(SQL)
             .bind(p.org_id)
@@ -1175,9 +1188,10 @@ async fn insert_environment_attempt(
         (scan_environment(&row)?, None)
     };
     transaction.commit().await?;
+    inline_warm::record_insert_commit_side_effects(direct_warm, prefetch.as_deref());
     Ok(InsertEnvironmentAttempt::Inserted {
         environment: Box::new(environment),
-        inline_row,
+        prefetch,
     })
 }
 
@@ -1189,38 +1203,6 @@ pub(crate) async fn load_api_environment(
         format!("SELECT {ENV_SELECT_COLS} FROM environments e {ENV_SELECT_JOINS} WHERE e.id=$1");
     let row = sqlx::query(&sql)
         .bind(environment_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.as_ref().map(scan_environment).transpose()?)
-}
-
-/// Marks an active inline warm-create claim done and reloads the published API
-/// environment row in one round trip on one connection.
-pub(crate) async fn finish_inline_create_and_load_api_environment(
-    pool: &PgPool,
-    authority: &crate::worker::activity_authority::ActivityAuthority,
-) -> AppResult<Option<Environment>> {
-    let Some((generation, active, done)) = authority.inline_create_done_transition() else {
-        return load_api_environment(pool, authority.environment_id()).await;
-    };
-    let sql = format!(
-        r#"WITH claim_done AS (
-               UPDATE environment_operation_generation_claims
-                  SET workflow_run_id = $4
-                WHERE environment_id = $1
-                  AND generation = $2
-                  AND workflow_run_id = $3
-           )
-           SELECT {ENV_SELECT_COLS}
-             FROM environments e
-             {ENV_SELECT_JOINS}
-            WHERE e.id = $1"#
-    );
-    let row = sqlx::query(&sql)
-        .bind(authority.environment_id())
-        .bind(generation)
-        .bind(active)
-        .bind(&done)
         .fetch_optional(pool)
         .await?;
     Ok(row.as_ref().map(scan_environment).transpose()?)
@@ -1548,9 +1530,7 @@ pub(crate) async fn create_environment_core(
     let owned_state = state.clone();
     let owned_user = user.clone();
     let owned_org_id = org_id.to_owned();
-    run_organization_runtime_mutation(
-        pool,
-        org_id,
+    run_organization_runtime_mutation_with_lease(pool, org_id, move |org_mutation_lease| {
         Box::pin(async move {
             let (state, user, org_id) = (&owned_state, &owned_user, owned_org_id.as_str());
             let pool = &state.pool;
@@ -1601,11 +1581,18 @@ pub(crate) async fn create_environment_core(
                 let cpu = resource_i32(u64::from(cpu), "cpu_millicores")?;
                 let memory_mib = resource_i32(memory_mib, "memory_mib")?;
                 let disk_gib = resource_i32(disk_gib, "disk_gib")?;
-                // Limits only; usage is counted under the organization row lock
-                // in insert_environment's transaction.
                 let quota = admission_quota(pool, org_id).await?;
+                let preset_template_config = preset
+                    .as_ref()
+                    .and_then(|p| p.sandbox_template_config.clone());
+                let direct_warm = inline_warm::prepare_direct_warm_insert(
+                    state,
+                    &body,
+                    preset_template_config.as_ref(),
+                )
+                .await;
 
-                let (env, inline_row) = insert_environment_with_inline_row(
+                let (env, prefetch) = insert_environment_with_inline_row(
                     pool,
                     InsertEnvironmentParams {
                         credit_enforcement: state.credit_enforcement,
@@ -1624,18 +1611,22 @@ pub(crate) async fn create_environment_core(
                         quota,
                         standard_runtime: state.sandbox_cfg.standard_runtime.as_ref(),
                     },
+                    direct_warm.as_ref(),
                 )
                 .await?;
                 tracing::Span::current().record("environment_id", env.id.as_str());
 
-                let prefetch = inline_warm::InlineWarmPrefetch::boxed(
-                    inline_row,
-                    preset.and_then(|preset| preset.sandbox_template_config),
+                let prefetch = inline_warm::InlineWarmPrefetch::with_preset_template_config(
+                    prefetch,
+                    preset_template_config,
                 );
-                // #6790: a create a cached warm member can take is claimed and
-                // made ready here; anything else, or anything left, goes to the
-                // environment's workflow.
-                let inline = inline_warm::try_inline_warm_create(state, &env, prefetch).await;
+                let inline = inline_warm::try_inline_warm_create(
+                    state,
+                    &env,
+                    prefetch,
+                    Some(org_mutation_lease.as_ref()),
+                )
+                .await;
                 if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
                     return Ok(updated.map(|updated| *updated).unwrap_or(env));
                 }
@@ -1658,8 +1649,8 @@ pub(crate) async fn create_environment_core(
                 }
                 Err(error) => Err(error.into()),
             }
-        }),
-    )
+        })
+    })
     .await
 }
 
@@ -1685,6 +1676,7 @@ mod limit_database_tests;
 mod snapshot_disk_database_tests;
 #[cfg(test)]
 mod tests {
+    use super::inline_warm::finish_inline_create_and_load_api_environment;
     use super::*;
     use crate::api::environments::get_org_quota;
 
@@ -4421,7 +4413,7 @@ credentials: {profile: user/work}
         let quota = admission_quota(&fixture.pool, &fixture.org_id)
             .await
             .unwrap();
-        let (env, inline_row) = insert_environment_with_inline_row(
+        let (env, prefetch) = insert_environment_with_inline_row(
             &fixture.pool,
             InsertEnvironmentParams {
                 credit_enforcement: CreditEnforcement::Off,
@@ -4443,10 +4435,14 @@ credentials: {profile: user/work}
                 quota,
                 standard_runtime: None,
             },
+            None,
         )
         .await
         .unwrap();
-        let in_memory = *inline_row.expect("plain create must build inline EnvironmentRow");
+        let in_memory = match prefetch.map(|b| *b) {
+            Some(inline_warm::InlineWarmPrefetch::Standard { row: Some(row), .. }) => *row,
+            _ => panic!("plain create must build inline EnvironmentRow"),
+        };
         let from_db = crate::worker::env_data::load_environment_for_candidate_generation(
             &fixture.pool,
             &env.id,

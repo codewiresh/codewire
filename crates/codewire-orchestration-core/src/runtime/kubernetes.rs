@@ -509,17 +509,11 @@ impl RuntimeAttestation for KubernetesDriver {
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
         let purpose = PodIdentityPurpose::WorkspaceBinding;
         let digest = bearer_token_digest(headers, purpose).ok();
-        if let Some(digest) = digest
-            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
-        {
-            return Ok(identity);
-        }
-        let identity = self.binding_reviewer.authenticate(headers).await?;
-        if let Some(digest) = digest {
-            self.attestation_cache
-                .put_token_review(purpose, digest, identity.clone());
-        }
-        Ok(identity)
+        self.attestation_cache
+            .coalesce_token_review(purpose, digest, None, || {
+                self.binding_reviewer.authenticate(headers)
+            })
+            .await
     }
 
     async fn review_member_credential_live(
@@ -533,10 +527,11 @@ impl RuntimeAttestation for KubernetesDriver {
         &self,
         identity: &VerifiedPodIdentity,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        if let Some(cached) = self.attestation_cache.get_member_for_identity(identity) {
-            return Ok(Some(cached));
-        }
-        self.attested_member_live(identity).await
+        self.attestation_cache
+            .coalesce_member_lookup(identity, || {
+                attestation::member(&self.client, identity.namespace(), identity.pod_name())
+            })
+            .await
     }
 
     async fn attested_member_live(
@@ -560,23 +555,12 @@ impl RuntimeAttestation for KubernetesDriver {
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
         let purpose = PodIdentityPurpose::EgressNode;
         let digest = bearer_token_digest(headers, purpose).ok();
-        if let Some(digest) = digest
-            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
-        {
-            if namespace.is_empty() || identity.namespace() != namespace {
-                return Err(PodIdentityError::PermissionDenied);
-            }
-            return Ok(identity);
-        }
-        let identity = self
-            .egress_node_reviewer
-            .authenticate_in(headers, namespace)
-            .await?;
-        if let Some(digest) = digest {
-            self.attestation_cache
-                .put_token_review(purpose, digest, identity.clone());
-        }
-        Ok(identity)
+        self.attestation_cache
+            .coalesce_token_review(purpose, digest, Some(namespace), || {
+                self.egress_node_reviewer
+                    .authenticate_in(headers, namespace)
+            })
+            .await
     }
 
     async fn review_credential_service(
@@ -606,23 +590,12 @@ impl RuntimeAttestation for KubernetesDriver {
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
         let purpose = PodIdentityPurpose::Egress;
         let digest = exact_token_digest(token, purpose).ok();
-        if let Some(digest) = digest
-            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
-        {
-            if namespace.is_empty() || identity.namespace() != namespace {
-                return Err(PodIdentityError::PermissionDenied);
-            }
-            return Ok(identity);
-        }
-        let identity = self
-            .egress_guest_reviewer
-            .authenticate_token_in(token, namespace)
-            .await?;
-        if let Some(digest) = digest {
-            self.attestation_cache
-                .put_token_review(purpose, digest, identity.clone());
-        }
-        Ok(identity)
+        self.attestation_cache
+            .coalesce_token_review(purpose, digest, Some(namespace), || {
+                self.egress_guest_reviewer
+                    .authenticate_token_in(token, namespace)
+            })
+            .await
     }
 
     async fn attested_pod(
@@ -630,10 +603,11 @@ impl RuntimeAttestation for KubernetesDriver {
         namespace: &str,
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        if let Some(cached) = self.attestation_cache.get_pod(namespace, name) {
-            return Ok(Some(cached));
-        }
-        self.attested_pod_live(namespace, name).await
+        self.attestation_cache
+            .coalesce_pod_lookup(namespace, name, || {
+                attestation::member(&self.client, namespace, name)
+            })
+            .await
     }
 
     async fn attested_pod_live(
@@ -653,6 +627,15 @@ impl RuntimeAttestation for KubernetesDriver {
 
     fn invalidate_pod_name_attestation(&self, namespace: &str, pod_name: &str) {
         self.attestation_cache.invalidate_pod(namespace, pod_name);
+    }
+
+    fn observe_patched_direct_pod_attestation(
+        &self,
+        expected: &super::DirectPodAttestationExpectation<'_>,
+        facts: &MemberFacts,
+    ) {
+        self.attestation_cache
+            .observe_patched_direct_pod(expected, facts);
     }
 
     fn invalidate_environment_attestation(&self, namespace: Option<&str>, environment_id: &str) {
