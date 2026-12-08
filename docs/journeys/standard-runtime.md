@@ -22,7 +22,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-create` | not yet observed | observed 2026-11-26 through `cw` (paused and unpaused warm-pool creates, cold create, and side-by-side `commodity` baseline, `#5602`); dashboard, SDK, uncached image disk and no-KVM pending not yet | not yet observed |
 | `standard-exec` | not yet observed | observed 2026-11-26 for `cw exec`, `cw run`, `cw shell --durable` persistence, `cw setup ssh` + OpenSSH login and `codewire.yaml` setup (`#5602`); dashboard terminal not yet | not yet observed |
 | `standard-application-secrets` | not yet observed | observed 2026-11-26 for setup and `cw exec` (`#5602`); unset check on a no-secrets sandbox not yet | not yet observed |
-| `standard-docker` | not yet observed | steps 1 to 3 observed 2026-11-26 (`#5602`); Docker-published preview port and step 4 (shared `/tmp` bind mount, `#7117`) not yet | not yet observed |
+| `standard-docker` | not yet observed | steps 1 to 3 observed 2026-11-26 (`#5602`); step 4 (shared `/tmp` bind mount, `#7117`) and unified `110G` ext4 capacity (`#7265`) observed 2026-12-08 on `ec5523bd55`; Docker-published preview port not yet | not yet observed |
 | `standard-network` | not yet observed | observed 2026-11-26 for allowed HTTPS, RFC1918 refusal, live `locked`/`open` policy switch, applied NetworkPolicy read, pre-bind self-check, credential interception and 11 min silent TCP hold (`#5602`, `#6399`); `cw --cloud policy log` no command yet (`#4000`) | not yet observed |
 | `standard-closed-egress` | not yet observed | not yet observed | not yet observed |
 | `standard-stop-start` | not yet observed | steps 1 to 3 observed 2026-11-24 and 2026-11-26 (`#5602`); step 4 not yet | not yet observed |
@@ -35,7 +35,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-hibernate-fallback` | not yet observed | observed 2026-11-28 through `cw` (`generation-mismatch` host fallback and 30-day `runtime-image-expired` orchestration fallback, files kept, pre-hibernate process gone, artifacts cleared, notices in `cw start`/`cw info`, `#6647`); live disk-corruption/build-mismatch/VMM-digest-mismatch mutations covered by unit tests | not yet observed |
 | `standard-hibernate-maintenance` | not yet observed | not yet observed | not yet observed |
 | `standard-direct-udp` | not yet observed | observed 2026-12-06 (`cw v0.4.51`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and cold creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`, `#7147`); post-suspend `cw ssh` and external unauthenticated UDP probe not yet | observed 2026-12-06 (`cw v0.4.51`, `v0.4.59`, 4/4 consecutive `direct_udp` with `endpoints=1` across warm inline and async creates, forced DERP fallback, `cw exec`, and guest outbound UDP timeout negative check, `#6925`); operator Service/NetworkPolicy read, post-suspend `cw ssh` and external unauthenticated UDP probe not yet |
-| `standard-root-disk` | not yet observed | not yet observed (orchestration half passed 2026-12-05 on `8061dce63a` stamping `CODEWIRE_VM_ROOT_DISK_MIB=17120` on 60 GiB; guest `df -m /` awaits signed `pod-runtime` pin `>= 82fd77bf53`, `#7118`) | not yet observed |
+| `standard-root-disk` | not yet observed | unified writable ext4 disk layout (`codewire.disk_layout=unified:<gen>`, single `111.3G` `vda`, `110G` shared across `/`, `/workspace`, `/tmp`, `/home/codewire`, and Docker) and `2,304 MiB` host PVC block reclamation via guest PID 1 pre-freeze `FITRIM` observed 2026-12-08 on `ec5523bd55` (`#7265`, `#7359`, `#7363`); `8 GiB` minimum-size and resize legs not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -194,8 +194,15 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
   `vda` (`/workspace` + `/home/codewire`) and `35.1G` `vdb` disks,
   `docker info` reported `DockerRootDir=/var/lib/docker`, and
   `docker run --rm busybox df -h /` showed a `34.2G` overlay (~half the
-  sandbox volume). Reaching a Docker-published port through a preview and step
-  4 (shared `/tmp` bidirectional bind mount, `#7117`) are not yet observed.
+  sandbox volume). Reaching a Docker-published port through a preview is not yet
+  observed. Step 4 (shared `/tmp` bidirectional bind mount, `#7117`) and unified
+  writable ext4 capacity (`#7265`) observed on Dev, 2026-12-08 (`cw 0.1.0` built
+  from `ec5523bd55`,
+  `pod-runtime@sha256:12ff2a8abe6987845096ff71fd782896104ad46ad5d84ec4fe77e3e8a40a4ab3`):
+  `docker run --rm -v /tmp:/shared busybox` read `/tmp/ws-to-docker.txt` from
+  the workspace container, wrote `/tmp/docker-to-ws.txt` readable back from the
+  workspace container, and reported `109.0G` unified overlay capacity matching
+  the guest's `110G` `/workspace` and `/tmp`.
 
 ## `standard-closed-egress`: the first version refuses every workload connection
 
@@ -705,4 +712,21 @@ Contract: `crates/codewire-orchestration-core/src/sandbox/template/standard.rs` 
   3. `cw --cloud create --name std-root-8 --isolation standard --disk 8`, then run `cw exec --in std-root-8 -- df -m / /workspace` and confirm clean boot with `CODEWIRE_VM_ROOT_DISK_MIB=4096`.
   4. Remove both scratch sandboxes with `cw rm --yes`.
 - **Proof:** `df -m /` reports `>= 16,000 MiB` available on `std-root-60` (matching `vdc` ~`16.7G`), `std-root-8` boots cleanly with `4,096 MiB` root and non-overlapping sparse disk budgets, and both scratch sandboxes are deleted afterwards.
-- **Observed:** not yet observed end-to-end on Dev (#7118). Partial Dev check on 2026-12-05 (orchestration `8061dce63a`, pinned `pod-runtime` `sha256:1fbc96a8279f2ec6cc34c5a222c46bbd061b8813940ca9d64952e539ce4270db` built at `364623533c`, predating `#7125`): orchestration stamped `CODEWIRE_VM_ROOT_DISK_MIB=17120` onto a fresh `60 GiB` `standard` Pod, while inside the guest `df -m /` remained `3,920 MiB` available (`vdc = 4G`) until a signed `pod-runtime` image built at `>= 82fd77bf53` is pinned and re-walked on Dev.
+- **Observed:**
+  - **Dev (`ec5523bd55`, `cw 0.1.0` built from `ec5523bd55`, `pod-runtime@sha256:12ff2a8abe6987845096ff71fd782896104ad46ad5d84ec4fe77e3e8a40a4ab3`, 2026-12-08, Dev smoke identity, `#7265`, `#7359`, `#7363`):**
+    on a fresh `120 GiB` `standard` sandbox (`2 vCPU / 8 GiB RAM`):
+    - `/proc/cmdline` carried `codewire.disk_layout=unified:669f9c09b79174a14c423d7b807f70bf29e6f546d280969d658885cd554d06fb`.
+    - `lsblk` showed a single writable ext4 disk `vda` (`111.3G`) with no
+      separate `root.raw` or `docker.raw`; `df -h` showed `110G` (`109G`
+      available) shared across `/`, `/workspace`, `/tmp`, `/home/codewire`, and
+      `docker run --rm busybox df -h /` (`109.0G`).
+    - Host PVC `usedBytes` (read-only kubelet `/stats/summary`) rose from
+      `683 MiB` (`716,419,072` bytes) to `2,999 MiB` (`3,144,777,728` bytes,
+      `+2,315 MiB`) after writing `256 MiB` to `/workspace` + `2,048 MiB` to
+      `/tmp`, stayed `2,999 MiB` after `rm + sync`, and dropped back to
+      `695 MiB` (`728,854,528` bytes, **`2,304 MiB` reclaimed**) after live
+      snapshot capture triggered guest PID 1 pre-freeze `FITRIM` over Cloud
+      Hypervisor `sparse=on` (zero `FITRIM` errors/timeouts in `pod-runtime`
+      logs). Scratch sandbox and snapshot removed by exact name afterwards (0
+      leftovers). `8 GiB` minimum-size and resize legs not yet observed.
+  - Earlier partial Dev check on 2026-12-05 (orchestration `8061dce63a`, pinned `pod-runtime` `sha256:1fbc96a8279f2ec6cc34c5a222c46bbd061b8813940ca9d64952e539ce4270db` built at `364623533c`, predating `#7125` and `#7363`): orchestration stamped `CODEWIRE_VM_ROOT_DISK_MIB=17120` onto a fresh `60 GiB` `standard` Pod, while inside the guest `df -m /` remained `3,920 MiB` available (`vdc = 4G`).

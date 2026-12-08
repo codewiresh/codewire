@@ -30,12 +30,12 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | ID | What | Dev | Production |
 | --- | --- | --- | --- |
 | `snap-capture` | a snapshot of a stopped cloud sandbox, and its refusals | observed 2026-11-13 with `v0.4.17` (#4370); the zero-credit refusal observed 2026-11-13 (#4379) | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); the refusals not yet observed |
-| `snap-capture-live` | a live snapshot (with Cloud Hypervisor memory checkpoint on intercepted running or suspended `standard` sandboxes) of a `standard` cloud sandbox (#7116, #7242, #6819) | not yet observed | not yet observed |
+| `snap-capture-live` | a live snapshot (with Cloud Hypervisor memory checkpoint on intercepted running or suspended `standard` sandboxes) of a `standard` cloud sandbox (#7116, #7242, #7264, #6819) | active 8 GiB `standard` live capture with sparse `vm.snapshot` (`470 ms`, `seal 5,193 ms`, `1,058 MiB` allocated / `8 GiB` logical), raw `VolumeSnapshot` `4.99 s`, `--standard-vm-live-checkpoint` clearing `39 ms`, total `27.03 s`, and live source continuity observed 2026-12-08 on `ec5523bd55` (#7264); already-paused source and refusals not yet observed | not yet observed |
 | `ckpt-cloud-save` | `cw --cloud checkpoint save`, `list`, `inspect` and `rm` of a running or suspended `standard` cloud sandbox, plus automatic cleanup on destroy (#6819) | running `standard` capture, `ls`, `inspect`, explicit `rm`, duplicate/`create --checkpoint` refusals, `snapshot ls` isolation, and cascade cleanup on `rm` observed 2026-12-07/2026-12-08 on `7a8a7e1d55`, `de8d946d1e`, and `84ef5cfbac` (#6819); suspended capture, 10-checkpoint cap, and dashboard panel not yet observed | not yet observed |
 | `ckpt-cloud-restore` | `cw --cloud checkpoint restore`: rewind a `standard` cloud sandbox in place to one of its checkpoints, with zero-data-loss rollback on failure (#6819) | running `standard` live in-place restore (`restored_live: true`, canary file & detached process rollback, enforced egress HTTPS 204, `ACTION_RESTORED` audit, post-restore `exec`/`checkpoint rm`/`rm`), plus non-interactive `--yes` and active-restore `rm` refusals observed 2026-12-08 on `84ef5cfbac` (#6819); stopped-source restore, mismatch/`--allow-cold-fallback`, mid-restore rollback, and dashboard menu not yet observed | not yet observed |
 | `fork-cloud-live` | `cw --cloud fork`: direct ephemeral live clone of a running or suspended `standard` cloud sandbox without saving a named snapshot (#6819) | live `EnvironmentService.ForkEnvironment` RPC (running memory + process + disk clone, independence, `ACTION_CREATED` audit, zero snapshot/checkpoint leftovers) observed 2026-12-08 on `de8d946d1e` (#6819); CLI `cw --cloud fork`, suspended source, refusals, and dashboard menu not yet observed | not yet observed |
 | `snap-manage` | `cw --cloud snapshot ls`, `inspect` and `rm` | observed 2026-11-13 with `v0.4.17` (#4370); a second `rm` refused (#4717) not yet observed | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
-| `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` (including live Cloud Hypervisor `--restore` and cold-boot fallback on `standard`, #7242) | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked; live CH `--restore` and fallback (#7242) not yet observed | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); live CH `--restore` (#7242) not yet observed |
+| `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` (including live Cloud Hypervisor `--restore` and cold-boot fallback on `standard`, #7242) | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked; live CH `--restore` fork of an 8 GiB sparse live snapshot (`5,414 ms` serving, `PID 71` alive & ticking, `/dev/shm` tmpfs + disk canaries + isolation) observed 2026-12-08 on `ec5523bd55` (#7242, #7264); cold-boot mismatch fallback not yet observed | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); live CH `--restore` (#7242) not yet observed |
 | `snap-fork-node-down` | a fork while the snapshot's node is unavailable | not yet observed (#4371) | not yet observed |
 | `snap-local` | `cw snapshot create`, `ls`, `inspect` and `rm` on a local VM (Linux or a Mac) | does not apply; a local VM observed on a pre-merge build (#3525) and on a Mac with the v0.4.22 candidate; `create` and `rm` with v0.4.22 on Linux and on a Mac | does not apply |
 | `snap-local-fork` | `cw create --local --snapshot`, one fork and `--count N` | does not apply; a local VM observed on a pre-merge build (#3525); one fork on a Mac with the v0.4.22 candidate; with v0.4.22, one fork on Linux and `--count 2` on Linux and on a Mac | does not apply |
@@ -221,7 +221,17 @@ Issues: #7116, #7242.
   `/workspace/live-marker` intact and delivered sign-ins stripped. For an
   already VM-paused source, `cw --cloud info` still shows `suspended` after
   `snapshot create`.
-- **Observed:** not yet observed.
+- **Observed:**
+  - **Dev (`ec5523bd55`, `cw 0.1.0` built from `ec5523bd55`, `pod-runtime@sha256:12ff2a8abe6987845096ff71fd782896104ad46ad5d84ec4fe77e3e8a40a4ab3`, 2026-12-08, Dev smoke identity, #7242, #7264):**
+    on an active 8 GiB `standard` sandbox (`2 vCPU / 8 GiB RAM / 120 GiB disk`,
+    `Mem: 7961 MiB total / 319 MiB used / 557 MiB buff/cache`) running a
+    detached counter process (`PID 71` writing to `/dev/shm/ticker`),
+    `cw --cloud snapshot create` completed in `27.03 s` total:
+    - `pod-runtime` logged `captured vm.snapshot in 470 ms (seal 5193 ms, logical 8589934592 bytes, allocated 1109553152 bytes)` (~87% sparse savings on `memory-ranges`, #7361) and emitted host-observed `vm-snapshot-record {"event":"captured","restore_generation":1,...}`.
+    - Raw `VolumeSnapshot` paused window (`vm-pause-record paused -> resumed`) took `4,986 ms` (`4.99 s`, under `< 10 s`).
+    - `SnapshotClearActivity` (`StandardVmLiveCheckpoint`) verified the live checkpoint in `39 ms`.
+    - Source sandbox stayed `running` with `PID 71` alive (`TICKER=19`).
+    - Already-suspended source capture and non-`standard`/confidential refusals not yet observed on Dev. All scratch sandboxes and snapshots removed by exact name afterwards (0 leftovers).
 
 ## `snap-manage`: list, inspect and remove cloud snapshots
 
@@ -362,6 +372,20 @@ Issues: #7116, #7242.
     15 s; a fork of it with no `--disk` started running with a 100 GiB
     disk; `--disk 80GB` was refused with "the disk must be at least as
     large as the snapshot, 100 GiB". Everything was removed afterwards.
+  - Dev, 2026-12-08, source `ec5523bd55`, `cw 0.1.0` built from `ec5523bd55`,
+    `pod-runtime@sha256:12ff2a8abe6987845096ff71fd782896104ad46ad5d84ec4fe77e3e8a40a4ab3`,
+    as the Dev smoke identity (#7242, #7264): `cw --cloud create --snapshot`
+    from the 8 GiB live snapshot above restored live via Cloud Hypervisor
+    `--restore` (`restoring snapshot-checkpoint VM (generation 1)`,
+    `vm-snapshot-record {"event":"restored","restore_generation":1}`,
+    `restored VM is serving after 5414 ms (total_ms=5727)`, CLI end-to-end
+    `49.96 s` including `40 s` CSI disk provisioning). Inside the fork,
+    `/workspace/canary-7264.txt`, `/tmp/canary-tmp-7264.txt`, and tmpfs
+    `/dev/shm/ram-canary-7264.txt` matched, pre-snapshot `PID 71` was alive and
+    actively ticking (`11 -> 13`), environment ID was distinct, and a write in
+    the fork was absent in the source. Cold-boot mismatch fallback not yet
+    observed on Dev. All scratch resources removed by exact name afterwards (0
+    leftovers).
   - The launch walk's own step 10, by a new account on Production: not yet
     observed. deploy#242, which turns snapshots on, reached Production with
     the `v0.4.18` promotion (#4370).
