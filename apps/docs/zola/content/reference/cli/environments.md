@@ -1,7 +1,7 @@
 ---
 title: Environments
-description: CLI reference for create, ls, info, report, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
-updated: 2026-12-07
+description: CLI reference for create, fork, ls, info, report, start, stop, restart, rm, update, resize, ports, local-https, cp, checkpoint, snapshots, presets, and setup.
+updated: 2026-12-08
 weight: 2
 aliases: ["/cli/environments"]
 ---
@@ -37,6 +37,30 @@ Creates a cloud sandbox (default) or local VM (`--local`) from the nearest [`cod
 | `--network NAME`, `--no-network` | Attach to a Mesh network or none |
 | `--no-wait`, `--write-preset`, `--save-preset NAME` | Cloud: return immediately, write `./codewire.yaml`, or save as preset |
 | `-y, --yes`, `--output json` | Skip interactive review prompts / JSON output |
+
+## cw fork (cloud)
+
+```sh
+cw --cloud fork ENV [--name NEW] [--no-wait] [-o json]
+cw --cloud fork ENV --count N [--name-prefix PREFIX]
+```
+
+Creates a direct ephemeral live fork of a running or suspended `standard` cloud Sandbox, cloning its live VM memory, running processes, and disk into a new Sandbox without saving a named snapshot. Each fork receives a fresh ID, name, preview URL, SSH host key, tailnet IP, and per-Pod interception CA. Only the source Sandbox's creator may fork it; secrets and credential profiles are never inherited silently.
+
+| Flag | Meaning |
+| --- | --- |
+| `--name NAME` | Name for a single fork (default `ENV-fork-XXXX`) |
+| `--count N` | Create `N` forks (`1` to `16`, named `ENV-fork-1` … `ENV-fork-N` unless `--name-prefix`) |
+| `--name-prefix PREFIX` | With `--count`, name the forks `PREFIX-1`, `PREFIX-2`, … |
+| `--ttl DURATION` | Auto-delete lifetime (e.g. `1h`, `30m`) |
+| `--idle-stop`, `--idle-suspend`, `--idle-hibernate` | Inactivity timeouts (`5m` to `7d`, `on`, or `off`; inherit from source by default) |
+| `--label KEY=VALUE` | Label the fork (repeatable) |
+| `--profile NAME` | Explicit platform credential profile (never inherited from source) |
+| `--secrets NAME`, `--user-secrets platform`, `--org-secrets` | Explicit application secret sources (never inherited from source) |
+| `--network NAME`, `--no-network`, `--policy POLICY` | Mesh network and outbound network policy |
+| `--no-wait`, `-y, --yes`, `-o, --output json` | Return immediately without waiting / skip prompts / JSON output |
+
+Stopped cloud Sandboxes fork from a disk snapshot (`cw --cloud snapshot create ENV` + `cw --cloud create --snapshot NAME`). Local VMs fork from a local checkpoint or snapshot (`cw create --local --checkpoint NAME` or `--snapshot NAME`).
 
 ## cw ls, info, report
 

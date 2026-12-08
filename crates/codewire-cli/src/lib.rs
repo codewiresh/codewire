@@ -280,6 +280,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             "ls",
             "info",
             "create",
+            "fork",
             "start",
             "stop",
             "suspend",
@@ -793,6 +794,11 @@ enum Command {
     )]
     Create(Box<EnvCreateArgs>),
     #[command(
+        about = "Live-fork a running or suspended standard cloud Sandbox",
+        long_about = "Create a direct ephemeral live fork of a running or suspended standard cloud Sandbox, cloning its live VM memory, running processes, and disk into a new Sandbox without saving a named snapshot:\n  cw --cloud fork ENV [--name NEW]\n  cw --cloud fork ENV --count 3 [--name-prefix worker]\n\nEach fork gets its own environment ID, name, preview URLs, SSH host key, tailnet IP, and fresh per-Pod interception CA. Only the source Sandbox's creator may fork it; secrets and credential profiles are never silently inherited (pass --profile, --secrets, --user-secrets, or --org-secrets to attach them explicitly).\n\nFor a stopped cloud Sandbox, take a disk snapshot (`cw --cloud snapshot create ENV`) and start from it with `cw --cloud create --snapshot NAME`. For a local VM, take a VM checkpoint or disk snapshot and run `cw create --local --checkpoint NAME` or `cw create --local --snapshot NAME`."
+    )]
+    Fork(ForkArgs),
+    #[command(
         about = "Start an environment",
         long_about = "Start a stopped or hibernated environment, or recover one in error:\n  cw start ENV\n\nIn error, a local VM's failed VM is stopped first, as `cw stop` would, and a cloud environment retries its create, which replaces a failed Pod. A cloud start returns once the environment is usable: its Git identity is set and its startup script has finished, as after `cw create`. A long startup script makes the start as long; start servers in a session instead. Ctrl-C ends only the wait."
     )]
@@ -1241,6 +1247,7 @@ where
         Command::Identity(args) => handle_identity_command(&globals, args).await,
         Command::Policy(args) => handle_policy_command(&globals, args).await,
         Command::Audit(args) => commands::audit::handle(&globals, args).await,
+        Command::Fork(args) => handle_fork_command(&globals, args).await,
         Command::Snapshot(args) => handle_snapshot_command(&globals, args).await,
         Command::Checkpoint(args) => handle_checkpoint_command(&globals, args).await,
         Command::Network { command } => handle_network_command(&globals, command).await,

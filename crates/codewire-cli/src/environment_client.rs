@@ -15,11 +15,15 @@ use crate::presentation::*;
 mod checkpoints;
 mod create_request;
 mod environment_wire;
+mod forks;
 mod idle;
 mod labels;
 mod network_status;
 use create_request::{create_environment_request_from_proto, proto_create_environment_request};
 use environment_wire::environment_from_proto;
+pub(crate) use forks::ForkEnvironmentInput;
+#[cfg(test)]
+pub(crate) use forks::proto_fork_environment_request;
 pub(crate) use network_status::environment_network_policy_from_proto;
 use network_status::{egress_enforcement, network_failure, network_state};
 

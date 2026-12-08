@@ -9,7 +9,7 @@ mod create_org;
 mod create_request;
 mod host_placement;
 pub(crate) mod idle_hibernate;
-mod idle_stop;
+pub(crate) mod idle_stop;
 pub(crate) mod idle_suspend;
 pub(crate) mod info;
 pub(crate) mod lifecycle;
@@ -49,7 +49,7 @@ pub(crate) use policy_notice::{
 };
 pub(crate) use server_errors::map_env_delete_error;
 use shown::display_name_for;
-pub(crate) use sources::cloud_default_resources;
+pub(crate) use sources::{cloud_default_resources, cloud_user_secrets, resolve_fork_sources};
 pub(crate) use stop_start::wake_hibernated_if_needed;
 
 use progress::{FollowPolicy, StartProgress, format_environment_logs_plain};
@@ -194,7 +194,7 @@ pub(crate) fn env_create_mesh_prompt(
 /// network for the signed-in user, so it exists in the organization and they
 /// are a member of it. Mesh enforces this again when the environment joins;
 /// this check only names the mistake before an environment is created.
-async fn require_cloud_network_membership(
+pub(crate) async fn require_cloud_network_membership(
     globals: &Globals,
     paths: &ResolvePaths,
     env: &impl config::Env,

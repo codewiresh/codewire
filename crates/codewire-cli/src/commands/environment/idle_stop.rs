@@ -58,7 +58,7 @@ pub(super) async fn note_after_update(
 }
 
 /// After a cloud create: the note, for text output.
-pub(super) fn note_after_create(environment: &Environment, output: OutputFormat) {
+pub(crate) fn note_after_create(environment: &Environment, output: OutputFormat) {
     if let (OutputFormat::Text, Some(note)) = (output, unenforced_note(environment)) {
         println!("{note}");
     }

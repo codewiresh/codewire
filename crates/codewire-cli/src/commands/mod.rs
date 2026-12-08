@@ -1993,6 +1993,7 @@ mod environment;
 mod export;
 mod feedback;
 pub(crate) mod flat;
+pub(crate) mod fork;
 mod hosts;
 pub(crate) mod inventory;
 mod launch_setup;
@@ -2024,6 +2025,7 @@ pub(crate) use feedback::{FEEDBACK_LONG_ABOUT, FeedbackArgs, handle_feedback_com
 #[cfg(test)]
 pub(crate) use flat::env_operation;
 pub(crate) use flat::{HelpArgs, RetiredEnvArgs};
+pub(crate) use fork::{ForkArgs, handle_fork_command};
 pub(crate) use hosts::{
     HOST_LONG_ABOUT, HostCommand, HostsArgs, handle_host_command, handle_hosts_command,
 };

@@ -16,7 +16,7 @@ use crate::presentation::EnvironmentSourceSelection;
 /// revision, in the profile's entry order. Best effort and bounded: a
 /// Sandbox that was created or updated is never failed by this notice, so a
 /// read that fails or runs out says nothing.
-pub(in crate::commands::environment) async fn withheld_credentials(
+pub(crate) async fn withheld_credentials(
     platform: &ResolvedPlatformConfig,
     selection: Option<&EnvironmentSourceSelection>,
 ) -> Vec<String> {
@@ -29,10 +29,7 @@ pub(in crate::commands::environment) async fn withheld_credentials(
 }
 
 /// Prints `lines` on stderr, before the result's next step.
-pub(in crate::commands::environment) fn print_withheld(
-    lines: &[String],
-    caps: &crate::output::Capabilities,
-) {
+pub(crate) fn print_withheld(lines: &[String], caps: &crate::output::Capabilities) {
     print_withheld_lines(lines, caps);
 }
 

@@ -63,6 +63,7 @@ pub(crate) fn validate_placement_scope(
             | Command::Info(_)
             | Command::Export(_)
             | Command::Create(_)
+            | Command::Fork(_)
             | Command::Start(_)
             | Command::Suspend(_)
             | Command::Resume(_)

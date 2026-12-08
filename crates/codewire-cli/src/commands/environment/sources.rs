@@ -14,9 +14,9 @@ pub(super) fn placement(value: StoragePlacementArg) -> codewire_project::Storage
     }
 }
 
-/// `--user-secrets` for a cloud create (#4702): a cloud environment reads
-/// personal secrets from the platform, never from this computer.
-pub(super) fn cloud_user_secrets(
+/// `--user-secrets` for a cloud create or fork (#4702): a cloud environment
+/// reads personal secrets from the platform, never from this computer.
+pub(crate) fn cloud_user_secrets(
     value: StoragePlacementArg,
 ) -> anyhow::Result<codewire_project::StoragePlacement> {
     anyhow::ensure!(
@@ -457,6 +457,43 @@ fn apply_create_selection(
     request.project_spec.secrets = selection.secrets;
     request.project_spec.credentials = selection.credentials;
     names
+}
+
+/// Resolves explicit credential profile and application secret overrides for
+/// `cw --cloud fork` (#6819). Unlike `cw create`, a fork NEVER silently
+/// inherits sources from the source Sandbox or attaches a default profile when
+/// no source flags were passed.
+pub(crate) async fn resolve_fork_sources(
+    platform: &config::ResolvedPlatformConfig,
+    client: &EnvironmentClient,
+    org_id: &str,
+    mut selection: EnvironmentSourceSelection,
+) -> anyhow::Result<(
+    Option<codewire_project::ProjectSpec>,
+    Option<u64>,
+    bool,
+    bool,
+)> {
+    if selection.secrets.is_empty() && selection.credentials.is_none() {
+        return Ok((None, None, false, false));
+    }
+    refuse_org_key_personal_secrets(client, &selection).await?;
+    let _names =
+        resolve_platform_sources(platform, client, org_id, &mut selection, true, true).await?;
+    let confirm_personal_secrets = selection.secrets.user.is_some();
+    let confirm_personal_credentials = selection.credentials.is_some();
+    let expected_profile_revision = selection.profile_revision;
+    let spec = codewire_project::ProjectSpec {
+        secrets: selection.secrets,
+        credentials: selection.credentials,
+        ..Default::default()
+    };
+    Ok((
+        Some(spec),
+        expected_profile_revision,
+        confirm_personal_credentials,
+        confirm_personal_secrets,
+    ))
 }
 
 pub(super) async fn update_platform_sources(

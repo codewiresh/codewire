@@ -104,8 +104,9 @@ pub use codewire_proto::codewire::v1::{
     EnvironmentState, EnvironmentTrustReport, EnvironmentVisibility, ExecRequest, ExecResponse,
     ExecServiceClient as GeneratedExecServiceClient, ExtendEnvironmentTtlRequest,
     ExtendEnvironmentTtlResponse, FileEntry, FileServiceClient as GeneratedFileServiceClient,
-    GetEnvironmentDaemonStatusRequest, GetEnvironmentDaemonStatusResponse,
-    GetEnvironmentHostKeyRequest, GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest,
+    ForkEnvironmentRequest, ForkEnvironmentResponse, GetEnvironmentDaemonStatusRequest,
+    GetEnvironmentDaemonStatusResponse, GetEnvironmentHostKeyRequest,
+    GetEnvironmentHostKeyResponse, GetEnvironmentProjectSpecRequest,
     GetEnvironmentProjectSpecResponse, GetEnvironmentRequest, GetEnvironmentResizeOperationRequest,
     GetEnvironmentResizeOperationResponse, GetEnvironmentResponse,
     GetEnvironmentTrustReportRequest, GetEnvironmentTrustReportResponse, GetOrganizationRequest,
@@ -716,6 +717,17 @@ impl CodewireClient {
     ) -> Result<CreateEnvironmentResponse, ClientError> {
         self.environments
             .create_environment_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn fork_environment(
+        &self,
+        request: ForkEnvironmentRequest,
+    ) -> Result<ForkEnvironmentResponse, ClientError> {
+        self.environments
+            .fork_environment_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)
