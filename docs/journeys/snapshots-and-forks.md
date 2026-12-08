@@ -31,9 +31,9 @@ finish in under 10 seconds on both (2026-11-24, #6124).
 | --- | --- | --- | --- |
 | `snap-capture` | a snapshot of a stopped cloud sandbox, and its refusals | observed 2026-11-13 with `v0.4.17` (#4370); the zero-credit refusal observed 2026-11-13 (#4379) | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); the refusals not yet observed |
 | `snap-capture-live` | a live snapshot (with Cloud Hypervisor memory checkpoint on intercepted running or suspended `standard` sandboxes) of a `standard` cloud sandbox (#7116, #7242, #6819) | not yet observed | not yet observed |
-| `ckpt-cloud-save` | `cw --cloud checkpoint save`, `list`, `inspect` and `rm` of a running or suspended `standard` cloud sandbox, plus automatic cleanup on destroy (#6819) | not yet observed | not yet observed |
-| `ckpt-cloud-restore` | `cw --cloud checkpoint restore`: rewind a `standard` cloud sandbox in place to one of its checkpoints, with zero-data-loss rollback on failure (#6819) | not yet observed | not yet observed |
-| `fork-cloud-live` | `cw --cloud fork`: direct ephemeral live clone of a running or suspended `standard` cloud sandbox without saving a named snapshot (#6819) | not yet observed | not yet observed |
+| `ckpt-cloud-save` | `cw --cloud checkpoint save`, `list`, `inspect` and `rm` of a running or suspended `standard` cloud sandbox, plus automatic cleanup on destroy (#6819) | running `standard` capture, `ls`, `inspect`, duplicate/`create --checkpoint` refusals, `snapshot ls` isolation, and cascade cleanup on `rm` observed 2026-12-07 on `7a8a7e1d55` and `de8d946d1e` (#6819); suspended capture, 10-checkpoint cap, and dashboard panel not yet observed | not yet observed |
+| `ckpt-cloud-restore` | `cw --cloud checkpoint restore`: rewind a `standard` cloud sandbox in place to one of its checkpoints, with zero-data-loss rollback on failure (#6819) | not yet observed completing (non-interactive `--yes` and active-restore `rm` refusals observed; base-commit `pending` hang diagnosed on `de8d946d1e`, re-walk pending fix delivery) | not yet observed |
+| `fork-cloud-live` | `cw --cloud fork`: direct ephemeral live clone of a running or suspended `standard` cloud sandbox without saving a named snapshot (#6819) | live `EnvironmentService.ForkEnvironment` RPC (running memory + process + disk clone, independence, `ACTION_CREATED` audit, zero snapshot/checkpoint leftovers) observed 2026-12-08 on `de8d946d1e` (#6819); CLI `cw --cloud fork`, suspended source, refusals, and dashboard menu not yet observed | not yet observed |
 | `snap-manage` | `cw --cloud snapshot ls`, `inspect` and `rm` | observed 2026-11-13 with `v0.4.17` (#4370); a second `rm` refused (#4717) not yet observed | observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370) |
 | `snap-fork` | `cw --cloud create --snapshot`, one fork and `--count N` (including live Cloud Hypervisor `--restore` and cold-boot fallback on `standard`, #7242) | `--count 3` observed 2026-11-13 with `v0.4.17` (#4370); a fork with no `--disk` of a 100 GiB snapshot observed 2026-11-24 (#6276), its marker not checked; live CH `--restore` and fallback (#7242) not yet observed | `--count 3` observed 2026-11-13 with `v0.4.18`, as the smoke identity (#4370); live CH `--restore` (#7242) not yet observed |
 | `snap-fork-node-down` | a fork while the snapshot's node is unavailable | not yet observed (#4371) | not yet observed |
@@ -837,7 +837,8 @@ Issue: #6819.
     --snapshot NAME`);
   - Sandbox destroyed (`cw --cloud rm ENV`): all of its checkpoints and their
     backing `cw-ckpt-*` VolumeSnapshots are removed automatically.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07, source `7a8a7e1d55` and `de8d946d1e` (`cw` built from `2176b94711` and `1f1ffc004e`, as the personal-walk identity, #6819): `cw --cloud checkpoint create` on a running `standard` Sandbox (2 vCPU / 8 GiB / 120 GiB) completed in 47.6–177.4 s with `state: ready` and `restorable_live: true` while the Sandbox stayed `running` and its detached background Python ticker kept counting (`PID 80`: `102..104` -> `240..242`). `checkpoint ls` and `checkpoint inspect` (text + JSON) reported accurate metadata; checkpoints stayed absent from `cw --cloud snapshot ls`; duplicate name and `cw --cloud create --checkpoint` were each refused with exit 1; `cw --cloud rm` cascade-cleaned the checkpoint leaving zero leftovers. Suspended capture, the 10-checkpoint limit, explicit `rm` outside an active restore, and the dashboard panel are not yet observed.
 
 ## `ckpt-cloud-restore`: rewind a hosted `standard` Sandbox in place to a checkpoint
 
@@ -862,7 +863,8 @@ Issue: #6819.
     objects are deleted and the untouched original PVC is preserved with zero
     data loss;
   - `DeleteCheckpoint` while restore is active: refused until restore settles.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-07/2026-12-08, source `de8d946d1e` (`cw` built from `1f1ffc004e`, as the personal-walk identity, #6819): non-interactive restore without `--yes` and `cw --cloud checkpoint rm` while a restore is active were each refused cleanly (exit 1). Base-commit symptom observed: `RestoreCheckpoint` stayed in `CHECKPOINT_RESTORE_STATE_PENDING` (`environments.state = 'restoring'`, `operation_generation: 1 -> 2`) because `admit_checkpoint_restore` bumped `environments.environment_operation_generation` outside `ActivityAuthority`, fencing `EnvironmentWorkflow` with `AuthorityLost`. End-to-end restore completion and rollback are not yet observed pending Dev delivery of the fix.
 
 ## `fork-cloud-live`: direct ephemeral live fork of a hosted `standard` Sandbox
 
@@ -879,4 +881,5 @@ Issue: #6819.
     `cw-fork-*` capture once bound;
   - cross-user or cross-org fork attempt: refused;
   - confidential or non-`standard` Sandbox: refused.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-08, source `de8d946d1e` (`cw` built from `1f1ffc004e`, as the personal-walk identity, #6819): `EnvironmentService.ForkEnvironment` Connect RPC on running `standard` Sandbox `cw6819-fork-src` (`2 vCPU / 8 GiB / 120 GiB`) created live fork `cw6819-fork-dst` (`state: running` in 172.9 s, boot+restore ~11 s) with `/workspace/fork-canary.txt` SHA-256 identical, the parent's detached Python ticker (`PID 75`) still alive and ticking independently (`206 -> 209` in the fork vs `227..228` in the parent), outbound HTTPS returning `204` under enforced egress, mutual filesystem write independence (`fork-only.txt` absent in parent; `parent-only.txt` absent in fork), audit recording `Created ... · forked from cw6819-fork-src`, and zero entries in `cw --cloud snapshot ls` or `cw --cloud checkpoint ls`; both Sandboxes were removed afterwards (`cw --cloud ls` returned `[]`). Base-commit symptom also observed under concurrent node snapshot I/O: `stuck_environment_ids` swept a pending fork target into `creating` after 5 minutes while `environment_fork_captures` was still `'capturing'`. CLI `cw --cloud fork`, suspended source, refusal cases, and the dashboard menu are not yet observed.

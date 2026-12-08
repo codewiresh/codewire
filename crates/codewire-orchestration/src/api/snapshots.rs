@@ -1807,8 +1807,25 @@ mod tests {
             .await
             .unwrap();
 
-        // 3. Matching runtime admits restore, snapshots previous_backend, bumps
-        //    operation_generation 3 -> 4, and sets state = 'restoring'.
+        // Seed an active generation claim at generation 3 so we prove
+        // `admit_checkpoint_restore` preserves `ActivityAuthority` rather than
+        // stranding the running `EnvironmentWorkflow` with `AuthorityLost`.
+        let claim_run = format!("inline-create-done:{env_id}");
+        sqlx::query(
+            "INSERT INTO environment_operation_generation_claims
+                 (environment_id, generation, workflow_run_id, scheduled_at_unix_nanos)
+             VALUES ($1, 3, $2, 100)",
+        )
+        .bind(&env_id)
+        .bind(&claim_run)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // 3. Matching runtime admits restore, snapshots previous_backend, keeps
+        //    environments.environment_operation_generation at 3 (owned by
+        //    ActivityAuthority), assigns monotonic restore incarnation 1, and
+        //    sets state = 'restoring'.
         let op = admit_checkpoint_restore(
             &pool,
             CreditEnforcement::Off,
@@ -1824,6 +1841,14 @@ mod tests {
         .unwrap();
         assert_eq!(op.state, "pending");
         assert_eq!(op.previous_state, "running");
+        let op_incarnation: i64 = sqlx::query_scalar(
+            "SELECT operation_generation FROM environment_restore_operations WHERE id = $1",
+        )
+        .bind(&op.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(op_incarnation, 1);
         let (env_state, op_gen): (String, i64) = sqlx::query_as(
             "SELECT state, environment_operation_generation FROM environments WHERE id = $1",
         )
@@ -1831,7 +1856,31 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!((env_state.as_str(), op_gen), ("restoring", 4));
+        assert_eq!((env_state.as_str(), op_gen), ("restoring", 3));
+
+        // Prove a Temporal `EnvironmentWorkflow` taking over from an inline
+        // warm create can claim generation 3 and capture `"started"` authority
+        // immediately after restore admission (regression for #6819 Dev walk).
+        let taken_gen = crate::worker::activity_authority::ActivityAuthority::claim_after_holder(
+            &pool,
+            &env_id,
+            "wf-run-restore-1",
+            200,
+            |_holder| async {
+                Ok(Some(
+                    temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus::Completed,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(taken_gen, 3);
+        let auth = crate::worker::activity_authority::ActivityAuthority::capture_required(
+            &pool, &env_id, "started", taken_gen,
+        )
+        .await
+        .unwrap();
+        auth.ensure_for_states(&["restoring"]).await.unwrap();
 
         // Creator-scoped restore operation read.
         assert_eq!(
@@ -1865,6 +1914,49 @@ mod tests {
             .unwrap_err(),
             "invalid_state"
         ));
+
+        // 5. After the first restore settles, a second restore gets monotonic
+        //    incarnation 2 (`sandbox-<env_id>-r2`) while keeping
+        //    `environments.environment_operation_generation` at 3.
+        sqlx::query("UPDATE environment_restore_operations SET state = 'succeeded', completed_at = now() WHERE id = $1")
+            .bind(&op.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE environments SET state = 'running' WHERE id = $1")
+            .bind(&env_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let op2 = admit_checkpoint_restore(
+            &pool,
+            CreditEnforcement::Off,
+            Some(&std_rt_a),
+            &creator,
+            &org,
+            &env_id,
+            &ckpt.id,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let op2_incarnation: i64 = sqlx::query_scalar(
+            "SELECT operation_generation FROM environment_restore_operations WHERE id = $1",
+        )
+        .bind(&op2.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(op2_incarnation, 2);
+        let env_gen_after_second: i64 = sqlx::query_scalar(
+            "SELECT environment_operation_generation FROM environments WHERE id = $1",
+        )
+        .bind(&env_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(env_gen_after_second, 3);
 
         // Clean up in FK order.
         sqlx::query("DELETE FROM environment_checkpoints WHERE org_id = $1")

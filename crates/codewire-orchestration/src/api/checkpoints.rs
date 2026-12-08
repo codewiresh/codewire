@@ -67,7 +67,6 @@ struct RestoreTargetEnv {
     cpu_millicores: i32,
     memory_mb: i32,
     disk_gb: i32,
-    operation_generation: i64,
     image: String,
 }
 
@@ -581,7 +580,6 @@ async fn load_and_check_restore_target_in(
                 e.cpu_millicores,
                 e.memory_mb,
                 e.disk_gb,
-                e.environment_operation_generation AS operation_generation,
                 COALESCE(
                     NULLIF(btrim(stc.image_ref), ''),
                     NULLIF(btrim(e.project_spec->>'image'), ''),
@@ -818,17 +816,28 @@ pub(crate) async fn admit_checkpoint_restore(
             AppError::Internal(anyhow::anyhow!("serialize previous_backend: {error}"))
         })?;
 
-    let next_generation = env.operation_generation + 1;
+    // Keep `environments.environment_operation_generation` owned strictly by
+    // `ActivityAuthority` (`environment_operation_generation_claims`) so the
+    // running `EnvironmentWorkflow` (or inline-create takeover) retains
+    // authority to execute the restore. Use a monotonic per-environment
+    // incarnation counter for `environment_restore_operations.operation_generation`
+    // so each staged claim (`sandbox-<env_id>-r<n>`) is unique and positive.
+    let restore_incarnation: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(operation_generation), 0) + 1
+           FROM environment_restore_operations
+          WHERE environment_id = $1",
+    )
+    .bind(environment_id)
+    .fetch_one(&mut *tx)
+    .await?;
     sqlx::query(
         "UPDATE environments
             SET state = 'restoring',
                 desired_state = 'started',
-                state_changed_at = NOW(),
-                environment_operation_generation = $2
+                state_changed_at = NOW()
           WHERE id = $1",
     )
     .bind(environment_id)
-    .bind(next_generation)
     .execute(&mut *tx)
     .await?;
 
@@ -845,7 +854,7 @@ pub(crate) async fn admit_checkpoint_restore(
     .bind(user_id)
     .bind(&env.state)
     .bind(allow_cold_fallback)
-    .bind(next_generation)
+    .bind(restore_incarnation)
     .bind(previous_backend)
     .fetch_one(&mut *tx)
     .await?;

@@ -862,6 +862,7 @@ async fn commit_restore(
         "UPDATE environments
             SET state = 'running',
                 desired_state = 'started',
+                state_changed_at = now(),
                 started_at = now(),
                 suspended_at = NULL,
                 hibernated_at = NULL,
@@ -1111,7 +1112,8 @@ pub(super) async fn rollback_environment_restore_with(
     sqlx::query(
         "UPDATE environments
             SET state = $2,
-                desired_state = $3
+                desired_state = $3,
+                state_changed_at = now()
           WHERE id = $1 AND state = 'restoring'",
     )
     .bind(environment_id)

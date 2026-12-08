@@ -1726,3 +1726,86 @@ async fn ensure_access_stack_overlaps_direct_udp_lookup_with_daemon_service_and_
         "must create all 3 access objects: {names:?}"
     );
 }
+
+#[tokio::test]
+async fn current_workspace_pod_resolves_staged_restore_claim_when_canonical_pod_is_scaled_down() {
+    let canonical_name = claim_name("env-test");
+    let staged_name = crate::sandbox::restore_claim_name("env-test", 1);
+
+    let canonical_claim = claim(7);
+    let mut staged_claim = claim(7);
+    staged_claim["metadata"]["name"] = json!(staged_name);
+    staged_claim["metadata"]["uid"] = json!("staged-claim-uid");
+    staged_claim["status"]["sandbox"]["name"] = json!(staged_name);
+
+    let mut staged_sb = sandbox(7);
+    staged_sb["metadata"]["name"] = json!(staged_name);
+    staged_sb["metadata"]["uid"] = json!("staged-sb-uid");
+    staged_sb["metadata"]["annotations"] = json!({"agents.x-k8s.io/pod-name": staged_name});
+
+    let mut staged_pod = pod(7);
+    staged_pod["metadata"]["name"] = json!(staged_name);
+    staged_pod["metadata"]["uid"] = json!("staged-pod-uid");
+    staged_pod["metadata"]["ownerReferences"][0]["name"] = json!(staged_name);
+    staged_pod["metadata"]["ownerReferences"][0]["uid"] = json!("staged-sb-uid");
+
+    let canonical_path = format!(
+        "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/{NS}/sandboxclaims/{canonical_name}"
+    );
+    let list_path =
+        format!("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/{NS}/sandboxclaims");
+    let staged_sb_path =
+        format!("/apis/agents.x-k8s.io/v1beta1/namespaces/{NS}/sandboxes/{staged_name}");
+    let staged_pod_path = format!("/api/v1/namespaces/{NS}/pods/{staged_name}");
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let canonical = canonical_claim.clone();
+        let staged = staged_claim.clone();
+        let staged_sb = staged_sb.clone();
+        let staged_pod = staged_pod.clone();
+        let canonical_path = canonical_path.clone();
+        let list_path = list_path.clone();
+        let staged_sb_path = staged_sb_path.clone();
+        let staged_pod_path = staged_pod_path.clone();
+        async move {
+            let path = request.uri().path().to_owned();
+            let (status, body) = if path == canonical_path {
+                (StatusCode::OK, canonical)
+            } else if path == list_path {
+                (
+                    StatusCode::OK,
+                    json!({
+                        "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+                        "kind": "SandboxClaimList",
+                        "items": [canonical, staged],
+                    }),
+                )
+            } else if path == staged_sb_path {
+                (StatusCode::OK, staged_sb)
+            } else if path == staged_pod_path {
+                (StatusCode::OK, staged_pod)
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404}),
+                )
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let sandboxes = SandboxClient::new(Client::new(service, "default"), NS);
+    let resolved = sandboxes
+        .current_workspace_pod_object("env-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.metadata.name.as_deref(),
+        Some(staged_name.as_str())
+    );
+    assert_eq!(resolved.metadata.uid.as_deref(), Some("staged-pod-uid"));
+}

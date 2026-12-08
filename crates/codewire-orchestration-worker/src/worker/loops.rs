@@ -649,7 +649,12 @@ pub(super) async fn stuck_environment_ids(
               AND e.state NOT IN ('destroyed', 'build_failed')
               AND (e.state != 'error' OR e.retry_count < 3)
               AND NOT (e.state = 'running' AND e.desired_state = 'started'
-                       AND e.suspended_at IS NOT NULL)"#,
+                       AND e.suspended_at IS NOT NULL)
+              AND NOT EXISTS (
+                  SELECT 1 FROM environment_fork_captures f
+                   WHERE f.target_environment_id = e.id
+                     AND f.state = 'capturing'
+              )"#,
     )
     .bind(&kinds)
     .bind(RECOVERY_ACTIVITY_WINDOW_SECS)

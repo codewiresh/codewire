@@ -156,3 +156,64 @@ async fn db_a_suspended_running_sandbox_is_not_swept_for_its_bootstrap_check() -
     .await;
     db.finish(result).await
 }
+
+/// A pending target Sandbox whose ephemeral live fork capture (`cw-fork-*`) is
+/// still `'capturing'` must not be swept into premature `Action::Create` after
+/// the 5-minute stuck-state window (#6819).
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_an_ephemeral_fork_waiting_on_capture_is_not_swept() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db).await?;
+        let source_id = CASES[0].0;
+        let target_id = "1b7e0c52-6a1d-4f0e-9d3a-000000000099";
+        let project = to_value(codewire_project::ProjectSpec::default())?;
+        sqlx::query(
+            "INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state,\
+             project_spec,state_changed_at) \
+             VALUES ($1,$2,$3,'sandbox',$4,'pending','started',$5,NOW() - interval '10 minutes')",
+        )
+        .bind(target_id)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .bind(PRESET)
+        .bind(&project)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_fork_captures(org_id,source_environment_id,\
+             target_environment_id,created_by,state) \
+             VALUES ($1,$2,$3,$4,'capturing')",
+        )
+        .bind(ORGANIZATION)
+        .bind(source_id)
+        .bind(target_id)
+        .bind(CREATOR)
+        .execute(&db.pool)
+        .await?;
+
+        let swept = stuck_environment_ids(&db.pool).await?;
+        ensure!(
+            !swept.iter().any(|(id, _)| id == target_id),
+            "pending target waiting on capturing fork must not be swept: {swept:?}"
+        );
+
+        // Once the fork capture turns ready, the target becomes eligible for
+        // stuck-state recovery if its create signal was lost.
+        sqlx::query(
+            "UPDATE environment_fork_captures SET state = 'ready' WHERE target_environment_id = $1",
+        )
+        .bind(target_id)
+        .execute(&db.pool)
+        .await?;
+        let swept = stuck_environment_ids(&db.pool).await?;
+        ensure!(
+            swept.iter().any(|(id, _)| id == target_id),
+            "pending target with ready fork capture should be swept: {swept:?}"
+        );
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

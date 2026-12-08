@@ -225,6 +225,21 @@ pub(crate) fn pick_preferred_sandbox_claim(
     claims.pop()
 }
 
+enum ClaimPodLookup {
+    Found(Box<Pod>),
+    Absent(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+impl ClaimPodLookup {
+    fn into_result(self) -> anyhow::Result<Pod> {
+        match self {
+            Self::Found(pod) => Ok(*pod),
+            Self::Absent(err) | Self::Failed(err) => Err(err),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePodIdentity {
     pub name: String,
@@ -1725,30 +1740,69 @@ impl SandboxClient {
             }
             anyhow::bail!("resolve sandbox name: SandboxClaim not found for env {env_id}");
         };
-        let sandbox_name = claim_bound_sandbox_name(&claim)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow::anyhow!("resolve sandbox name: SandboxClaim is not bound"))?;
-        let sandbox = self
-            .sandboxes()
-            .get(&sandbox_name)
-            .await
-            .map_err(|_| anyhow::anyhow!("workspace Sandbox is unavailable"))?;
-        let sandbox_uid = runtime_object_uid(&sandbox.metadata, &self.namespace, &sandbox_name)?;
+        match self.workspace_pod_for_claim(&claim).await {
+            ClaimPodLookup::Found(pod) => Ok(*pod),
+            ClaimPodLookup::Absent(primary_err)
+                if claim.metadata.name.as_deref() == Some(claim_name(env_id).as_str()) =>
+            {
+                // During a staged in-place restore (#6819), the scaled-down
+                // prior `sandbox-<env_id>` claim remains until post-commit
+                // cleanup while `sandbox-<env_id>-r<gen>` holds the live Pod.
+                if let Ok(claims) = self.list_environment_sandbox_claims(env_id).await
+                    && let Some(preferred) = pick_preferred_sandbox_claim(claims)
+                    && preferred.metadata.name != claim.metadata.name
+                {
+                    return self.workspace_pod_for_claim(&preferred).await.into_result();
+                }
+                Err(primary_err)
+            }
+            ClaimPodLookup::Absent(err) | ClaimPodLookup::Failed(err) => Err(err),
+        }
+    }
+
+    async fn workspace_pod_for_claim(&self, claim: &DynamicObject) -> ClaimPodLookup {
+        let Some(sandbox_name) = claim_bound_sandbox_name(claim).map(str::to_owned) else {
+            return ClaimPodLookup::Failed(anyhow::anyhow!(
+                "resolve sandbox name: SandboxClaim is not bound"
+            ));
+        };
+        let sandbox = match self.sandboxes().get(&sandbox_name).await {
+            Ok(sandbox) => sandbox,
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                return ClaimPodLookup::Absent(anyhow::anyhow!("workspace Sandbox is unavailable"));
+            }
+            Err(_) => {
+                return ClaimPodLookup::Failed(anyhow::anyhow!("workspace Sandbox is unavailable"));
+            }
+        };
+        let sandbox_uid =
+            match runtime_object_uid(&sandbox.metadata, &self.namespace, &sandbox_name) {
+                Ok(uid) => uid,
+                Err(err) => return ClaimPodLookup::Failed(err),
+            };
         let pod_name = sandbox_pod_name(&sandbox, &sandbox_name);
-        let pod = self
-            .pods()
-            .get(pod_name)
-            .await
-            .map_err(|_| anyhow::anyhow!("workspace Pod is unavailable"))?;
-        runtime_object_uid(&pod.metadata, &self.namespace, pod_name)?;
-        require_runtime_controller(
+        let pod = match self.pods().get(pod_name).await {
+            Ok(pod) => pod,
+            Err(kube::Error::Api(e)) if e.code == 404 => {
+                return ClaimPodLookup::Absent(anyhow::anyhow!("workspace Pod is unavailable"));
+            }
+            Err(_) => {
+                return ClaimPodLookup::Failed(anyhow::anyhow!("workspace Pod is unavailable"));
+            }
+        };
+        if let Err(err) = runtime_object_uid(&pod.metadata, &self.namespace, pod_name) {
+            return ClaimPodLookup::Failed(err);
+        }
+        if let Err(err) = require_runtime_controller(
             &pod.metadata,
             "agents.x-k8s.io/v1beta1",
             "Sandbox",
             &sandbox_name,
             sandbox_uid,
-        )?;
-        Ok(pod)
+        ) {
+            return ClaimPodLookup::Failed(err);
+        }
+        ClaimPodLookup::Found(Box::new(pod))
     }
 
     pub async fn get_workspace_pod_identity_by_name(
