@@ -1325,3 +1325,75 @@ test("late Create choices hydrate organization Tailscale connections and re-wire
   await form.locator('input[name="network_policy"][value="locked"]').check({ force: true });
   await expect(form.locator("[data-ts-locked-warning]")).toBeVisible();
 });
+
+test("draft restore dispatches codewire:drawer-replaced so sandbox-settings mounts the replacement card", async ({ page }) => {
+  const url = fixtureUrl();
+  const withSandboxSettings = (html: string) => html
+    .replace(
+      '<script src="../../environments.js" defer></script>',
+      '<script src="../../environments.js" defer></script><script src="../../bash-editor.js" defer></script><script src="../../sandbox-settings.js" defer></script>',
+    )
+    .replace(
+      'class="cw-drawer cw-environment-create"',
+      'class="cw-drawer cw-environment-create cw-sandbox-settings"',
+    )
+    .replace(
+      '<h2 id="environment-create-title">Create Sandbox</h2>',
+      '<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"></button><h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>',
+    )
+    .replace(
+      'data-form-type="other">',
+      'data-form-type="other"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"></button>',
+    )
+    .replace(
+      '<section class="cw-create-panel" data-create-resources',
+      '<div data-sandbox-overview><button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="resources"><span class="cw-sandbox-section-name">Resources</span> <span data-sandbox-summary></span></button></div><section class="cw-create-panel" data-sandbox-detail="resources" data-create-resources',
+    )
+    .replace(
+      '<datalist id="workspace-image-options"',
+      '<ul data-sandbox-image-choices hidden></ul><datalist id="workspace-image-options"',
+    )
+    .replace(
+      '<button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository>',
+      '<button class="cw-button cw-button--ghost cw-button--small" type="button" hidden data-sandbox-repository-open>Add repository</button><button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>',
+    )
+    .replace(
+      '<section class="cw-github-browser"',
+      '<div data-sandbox-repository-picker><section class="cw-github-browser"',
+    )
+    .replace(
+      '<div class="cw-manual-repositories"',
+      '</div><div class="cw-manual-repositories"',
+    )
+    .replace(
+      'name="startup_script"',
+      'name="startup_script" data-sandbox-bash',
+    );
+  const draft = selectionsDraft();
+  await page.addInitScript(([key, value]) => {
+    window.sessionStorage.setItem(key, value);
+  }, [keyForDraft(draft), JSON.stringify(draft)]);
+  let fixtureHtml = "";
+  await page.route(url, async (route) => {
+    const original = await route.fetch();
+    fixtureHtml = withSandboxSettings(await original.text());
+    await route.fulfill({ response: original, body: fixtureHtml });
+  });
+  await page.route("**/fixture/_fragments/create-draft", async (route) => {
+    const card = hydratedCreateCard(fixtureHtml)
+      .replace('data-create-draft-fresh="true"', 'data-create-draft-fresh="false"')
+      .replace('data-create-draft-restored="false"', 'data-create-draft-restored="true"')
+      .replace('name="name"', 'name="name" value="restored-after-detour"');
+    await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: card });
+  });
+  await page.goto(url);
+  const form = page.locator("[data-environment-form]");
+  await expect(form).toHaveAttribute("data-create-draft-restored", "true");
+  await expect(page.getByLabel("Name", { exact: true })).toHaveValue("restored-after-detour");
+  const resourcesButton = page.locator('#environment-create-card [data-sandbox-open="resources"]');
+  await expect(resourcesButton).toBeVisible();
+  await resourcesButton.click();
+  await expect(page.locator("#environment-create-card").getByRole("heading", { name: "Resources", exact: true, level: 2 })).toBeVisible();
+  await page.locator("#environment-create-card").getByRole("button", { name: "Back to Sandbox settings", exact: true }).click();
+  await expect(resourcesButton).toBeFocused();
+});

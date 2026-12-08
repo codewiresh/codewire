@@ -300,6 +300,7 @@
       wireDraftForms();
       wireGithubBrowsers();
       enhanceComboboxes();
+      replacement.dispatchEvent(new CustomEvent("codewire:drawer-replaced", { bubbles: true }));
       restored.querySelector('[name="name"]')?.focus();
     } catch {
       if (!state.edited && state.sequence === sequence && draftIsOpen(form)) draftStatus(form, "The draft could not be restored. Reload and review current options; no Sandbox was created.", true);
