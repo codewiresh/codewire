@@ -12,7 +12,7 @@ journey was written before the code. The format is in [README.md](README.md).
 
 ## Where it stands
 
-Updated 2026-12-03. Walked on Dev on 2026-11-23 against a Headscale tailnet,
+Updated 2026-12-08. Walked on Dev on 2026-11-23 against a Headscale tailnet,
 with hosted egress on (#5741 comment 135387). The walk corrected the join: a
 cloud sandbox has no `$XDG_RUNTIME_DIR`, `tailscaled` needs its own session,
 and a tagged key carries its tag. A second walk the same day (#6167 comment
@@ -21,8 +21,15 @@ published its DNS records without a type, and walked an expired key and
 Codewire's own networking while joined. A third walk on 2026-12-03 on Dev
 (source `48711b1068`, `promote-dev` run 92002) walked the hosted refusal log
 (`cw audit --kind refused`, `cw --cloud policy log`, and `cw --cloud info`)
-while joined. Not yet observed: `cw network connect` while joined,
-tailscale.com, and Production.
+while joined. A fourth walk on 2026-12-08 on Dev (source `77066b9dfb`,
+`cw` v0.4.51) walked `cw network connect` while joined, proxy port `1055`/`1056`
+publish refusal, and the managed org Tailscale/Headscale OIDC WIF flow
+(`own-tailnet-org-opt-in`, `own-tailnet-org-connection`,
+`own-tailnet-wif-create`, `own-tailnet-workspace-status`,
+`own-tailnet-disconnect`) end-to-end against Headscale 0.30+WIF, uncovering
+four Dev bugs to fix before Production rollout (noted below). Not yet observed:
+tailscale.com live OIDC WIF sign-in, interactive `needs_login` UI after fixing
+the `TailscaleIPs: null` parser bug, and Production.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -32,12 +39,12 @@ tailscale.com, and Production.
 | `own-tailnet-relay` | observed 2026-11-23, under hosted egress | not yet observed |
 | `own-tailnet-bad-key` | observed 2026-11-23 | not yet observed |
 | `own-tailnet-leave` | observed 2026-11-23 | not yet observed |
-| `own-tailnet-sandbox-unchanged` | observed 2026-11-23 and 2026-12-03, but `cw network connect` | not yet observed |
-| `own-tailnet-org-opt-in` | not yet observed | not yet observed |
-| `own-tailnet-org-connection` | not yet observed | not yet observed |
-| `own-tailnet-wif-create` | not yet observed | not yet observed |
-| `own-tailnet-workspace-status` | not yet observed | not yet observed |
-| `own-tailnet-disconnect` | not yet observed | not yet observed |
+| `own-tailnet-sandbox-unchanged` | observed 2026-11-23, 2026-12-03, and 2026-12-08 (`cw network connect` + port 1055/1056 refusal) | not yet observed |
+| `own-tailnet-org-opt-in` | observed 2026-12-08 (partial: Admin overview checkbox readback bug) | not yet observed |
+| `own-tailnet-org-connection` | observed 2026-12-08 | not yet observed |
+| `own-tailnet-wif-create` | observed 2026-12-08 (partial: Create Sandbox async options hydration bug & warm-pool boot DNS retry bug) | not yet observed |
+| `own-tailnet-workspace-status` | observed 2026-12-08 (partial: `needs_login` `TailscaleIPs: null` parser bug) | not yet observed |
+| `own-tailnet-disconnect` | observed 2026-12-08 | not yet observed |
 
 ## Before the walk
 
@@ -297,9 +304,18 @@ tailscale.com, and Production.
     - After `tailscale logout`, stopping `tailscaled`, removing the Sandbox by
       exact ID, and deleting `TS_AUTHKEY` and its secret project, Headscale
       listed no sandbox-tag node (same node count as before).
-- **Not yet observed:**
-  - `cw network connect`: Dev's Mesh refused the smoke identity
-    ("forbidden"), so the sandbox had no Mesh member.
+  - 2026-12-08 on Dev, services from source `77066b9dfb`, `cw` v0.4.51,
+    `tailscale` 1.104.7 (`go1.27.4`), on a synthetic Dev org with two Sandboxes
+    on a dedicated Cloud Mesh network (`cw network create`):
+    - Before and while joined in userspace mode (`UDP: false`, embedded DERP,
+      `ip link`, `ip route`, and `/etc/resolv.conf` hashes byte-for-byte
+      unchanged; target reachable via both `127.0.0.1:1056` and
+      `127.0.0.1:1055`, failing without proxy), `cw network connect` to the
+      peer Sandbox's published port 8000 returned `HTTP/1.0 200 OK`.
+    - `cw ports <ENV> --publish 1055` and `--publish 1056` were both refused
+      with the reserved Tailscale SOCKS5/HTTP proxy port errors.
+    - Clean logout, Sandbox removal, and Mesh deletion left zero nodes in the
+      control server.
 
 ## `own-tailnet-org-opt-in`: gate managed Tailscale per organization (default off)
 
@@ -322,7 +338,32 @@ tailscale.com, and Production.
     surfaces and RPCs for that organization.
   - Disabling `Tailscale` leaves existing connected Sandboxes untouched and
     still allows disconnecting them cleanly, while refusing new attachments.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`, using a
+  synthetic Dev org and synthetic global-admin/owner/member accounts (all
+  cleaned up afterwards):
+  - While `tailscale_enabled` was `false`, `Organization → Tailscale` was
+    hidden from Settings nav, direct `/{slug}/tailscale/` returned HTTP 404,
+    the `Tailscale` drill-in was hidden in Create Sandbox, and
+    `ListTailscaleConnections`, `CreateTailscaleConnection`, and
+    `CreateEnvironment` (with `tailscale`) all returned `failed_precondition`
+    (`TAILSCALE_NOT_ENABLED`).
+  - Enabling `Tailscale` via `/admin/organizations/<id>/` and
+    `AdminService.SetOrganizationTailscale` updated `organizations.tailscale_enabled`
+    to `true`, recorded `admin.organization.tailscale_set` in `audit_logs`, and
+    revealed the Settings nav link, `/{slug}/tailscale/` (with vertical
+    `01`/`02`/`03` steps and copyable OIDC Issuer URL and Subject pattern), and
+    Create Sandbox `Tailscale` secondary screen (with vertically centered Back
+    button + title and `locked`-policy warning).
+  - Disabling `Tailscale` while a Sandbox was already connected left the
+    connected Sandbox untouched, refused a new `UpdateEnvironmentTailscale`
+    connect with `failed_precondition` (`TAILSCALE_NOT_ENABLED`), and still
+    allowed `Disconnect` cleanly over SSE.
+  - **Bug found on `77066b9dfb`:** `GetOrganizationOverviewResponse` in
+    `crates/codewire-orchestration/src/connect/admin.rs` omits
+    `tailscale: value.tailscale`, so `/admin/organizations/<id>/` renders the
+    `Tailscale` checkbox unchecked (`tailscale_was="false"`) even after
+    enabling, preventing global admins from disabling it via the Admin UI
+    (RPC `SetOrganizationTailscale(false)` works).
 
 ## `own-tailnet-org-connection`: add an organization Tailscale or Headscale WIF connection
 
@@ -345,7 +386,21 @@ tailscale.com, and Production.
   - Non-admin members cannot create or delete organization connections.
   - Deleting the connection removes it from the list and unregisters its
     audience.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`, against a
+  Headscale 0.30+WIF control server:
+  - As org owner, added a Headscale OIDC WIF connection via `Organization →
+    Tailscale → Add connection`, reloaded, and confirmed it rendered under
+    `Connections` with `Headscale`, `OIDC WIF`, `tag:cw-vm`, control URL,
+    canonical audience (`<control_url>/<client_id>`), and zero stored secrets.
+  - Confirmed the canonical audience was registered in `identity_audiences`
+    with `file_name IS NULL`.
+  - Confirmed a plain org member saw no `Add connection` button and received
+    HTTP 403 `permission_denied` (`NOT_ORG_ADMIN`) on
+    `CreateTailscaleConnection`.
+  - Confirmed clicking `Remove` deleted the connection from the list and
+    unregistered its `identity_audiences` row (0 remaining).
+  - Note: `.cw-ts-tile--headscale` currently uses `border-color: var(--border)`
+    (neutral border) rather than a blue border.
 
 ## `own-tailnet-wif-create`: select Tailscale on Create Sandbox and auto-join via OIDC WIF
 
@@ -369,7 +424,34 @@ tailscale.com, and Production.
     in Codewire, reaches the tailnet target through `127.0.0.1:1056`, and
     leaves `cwegress0`, routes, and `/etc/resolv.conf` unchanged.
   - Preview port creation refuses ports `1055` and `1056`.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`, against a
+  Headscale 0.30+WIF control server:
+  - Create Sandbox `Tailscale` secondary screen opened with `←` Back button and
+    title vertically centered (`0.00px` delta) and displayed the compatibility
+    warning when switching `Network policy` to `locked`.
+  - Creating a Sandbox with the org Headscale OIDC WIF connection via
+    `CreateEnvironment` RPC and joining via `UpdateEnvironmentTailscale`
+    started unprivileged `tailscaled` as `codewire`, minted an ES256 Sandbox
+    Identity JWT from the org's OIDC issuer, exchanged it at Headscale's
+    `/api/v2/oauth/token-exchange`, deleted `/dev/shm/cw-tailscale/id.jwt`
+    immediately after `up`, joined as an ephemeral `tag:cw-vm` node
+    (`ShieldsUp: true`, `RunSSH: false`, `AdvertiseRoutes: null`, no
+    `tailscale0`), reached the tailnet target through both `127.0.0.1:1056` and
+    `127.0.0.1:1055` (failing without proxy), and reported live `connected`
+    status (`tailnetName`, `tailscaleIp`, `magicDns`, `DERP (hs)`) via
+    `ReportTailscaleStatus` (#7329).
+  - Preview port creation refused `1055` and `1056`.
+  - **Two bugs found on `77066b9dfb`:**
+    1. `packages/codewire-design/environments.js` omits
+       `[data-sandbox-tailscale-options]` from `loadCreateOptions` `regions`
+       (and `tailscale.js` does not re-wire on `codewire:sandbox-choices-loaded`),
+       so org connections hydrated by `/_fragments/create-options` never appear
+       in the `Create Sandbox → Tailscale` UI.
+    2. On warm-pool Sandbox boot, `codewire-daemon` ran `tailscale up` ~412 ms
+       after attach before hosted egress DNS (`192.0.2.1:53`) finished opening
+       from warm-pool locked policy, failing with `no such host` and staying in
+       `error` with no transient boot retry (a manual reconnect succeeded in
+       ~6 s).
 
 ## `own-tailnet-workspace-status`: compact Workspace icon, hover card, details, and SSE panel
 
@@ -394,7 +476,30 @@ tailscale.com, and Production.
     with zero polling, showing `starting`, `connected`, `needs_login` (with
     copyable sign-in URL), `needs_approval`, `disconnected`, and `error`
     states cleanly.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`, in
+  headless Chromium against the live OIDC WIF Sandbox Workspace page:
+  - Workspace header rendered the compact bare 3×3 mark (`.cw-ts-mark`, 24×24,
+    transparent background, no border, no text pill) with a green status dot.
+  - Hovering opened the popover; diagonal pointer sweep into the card kept it
+    open (safe triangle); click-after-hover pinned it open after pointer leave,
+    and a second trigger click closed it.
+  - All six rows (`Tailnet`, `IP`, `MagicDNS`, `SOCKS5`, `HTTP`, `Path`)
+    rendered with zero horizontal overflow (`334 <= 334`), value text
+    left-aligned within `0.00px`, single-line MagicDNS ellipsis clamp
+    (`nowrap`/`ellipsis`/`hidden`), and inline click-to-copy + `#icon-check`
+    confirmation on IP, MagicDNS, SOCKS5, and HTTP.
+  - Top-right `•••` menu Sandbox details showed `Tailscale` and `Proxy`
+    (`127.0.0.1:1055 · :1056`), and `Manage in Edit Sandbox →` opened Edit
+    Sandbox directly to the live `Tailscale` screen.
+  - Live `codewire:live:sandbox` SSE updated the Workspace header icon on
+    `Disconnect` (icon removed) and OIDC WIF reconnect (green dot + new IP)
+    with zero page reload.
+  - **Bug found on `77066b9dfb`:** `RawTailscaleStatus` in
+    `crates/codewire-daemon/src/tailscale.rs` deserializes `TailscaleIPs` as
+    `Vec<String>` instead of `Option<Vec<String>>`. Live
+    `tailscale status --json` emits `"TailscaleIPs": null` during `NeedsLogin`,
+    so `parse_tailscale_status_json` returns `None` silently and interactive
+    `needs_login` (with live `AuthURL`) stays stuck in `Starting…` in the UI.
 
 ## `own-tailnet-disconnect`: clean logout on Disconnect and Sandbox stop
 
@@ -407,4 +512,11 @@ tailscale.com, and Production.
     runtime directory, and removes the ephemeral node from the control server.
   - Stopping or deleting the Sandbox runs `tailscale logout` so the ephemeral
     node disappears promptly.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-08 on Dev, services from source `77066b9dfb`:
+  - Clicking `Disconnect` in `Edit Sandbox → Tailscale` (while org Tailscale
+    was disabled) removed the Workspace header icon over SSE without reloading,
+    stopped `tailscaled`, removed `/dev/shm/cw-tailscale`, and removed the
+    ephemeral node from Headscale.
+  - Re-connecting via OIDC WIF over SSE and then deleting the Sandbox ran
+    `tailscale logout` on shutdown and removed the ephemeral node from
+    Headscale promptly (zero remaining nodes).
