@@ -38,6 +38,10 @@ pub(crate) const POD_METADATA_CACHE_TTL: Duration = Duration::from_secs(12);
 pub(crate) const MAX_TOKEN_REVIEW_ENTRIES: usize = 2048;
 /// Strict upper bound on cached Pod metadata entries (`O(1)` memory).
 pub(crate) const MAX_POD_METADATA_ENTRIES: usize = 2048;
+/// Strict upper bound on per-Pod / per-environment invalidation watermarks
+/// (`O(1)` memory). If older watermarks are ever evicted under extreme churn,
+/// `evicted_floor` forces any older in-flight fetch to fail closed.
+pub(crate) const MAX_INVALIDATION_WATERMARKS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TokenReviewKey {
@@ -64,6 +68,141 @@ struct PodCoord {
     pod_uid: String,
 }
 
+/// Bounded per-Pod and per-environment invalidation sequence watermarks.
+///
+/// Each invalidation increments `next_seq` and stamps only the affected
+/// Pod name, Pod UID, and/or environment ID. An in-flight cold fetch that
+/// started at `start_seq` is rejected only when its own Pod or environment was
+/// invalidated at a sequence number `> start_seq` (or when `start_seq <
+/// evicted_floor` after bounded capacity eviction), so concurrent deletes of
+/// unrelated Pods never defeat caching (#7140).
+#[derive(Default)]
+struct InvalidationWatermarks {
+    next_seq: u64,
+    evicted_floor: u64,
+    by_pod_name: HashMap<(String, String), u64>,
+    by_pod_uid: HashMap<String, u64>,
+    by_env_id: HashMap<String, u64>,
+}
+
+impl InvalidationWatermarks {
+    fn current_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn advance_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn record_pod_name(&mut self, namespace: &str, pod_name: &str, seq: u64) {
+        if namespace.trim().is_empty() || pod_name.trim().is_empty() {
+            return;
+        }
+        let key = (namespace.to_owned(), pod_name.to_owned());
+        Self::insert_bounded(&mut self.by_pod_name, &mut self.evicted_floor, key, seq);
+    }
+
+    fn record_pod_uid(&mut self, pod_uid: &str, seq: u64) {
+        if pod_uid.trim().is_empty() {
+            return;
+        }
+        Self::insert_bounded(
+            &mut self.by_pod_uid,
+            &mut self.evicted_floor,
+            pod_uid.to_owned(),
+            seq,
+        );
+    }
+
+    fn record_env_id(&mut self, env_id: &str, seq: u64) {
+        if env_id.trim().is_empty() {
+            return;
+        }
+        Self::insert_bounded(
+            &mut self.by_env_id,
+            &mut self.evicted_floor,
+            env_id.to_owned(),
+            seq,
+        );
+    }
+
+    fn insert_bounded<K: Eq + std::hash::Hash + Clone>(
+        map: &mut HashMap<K, u64>,
+        evicted_floor: &mut u64,
+        key: K,
+        seq: u64,
+    ) {
+        if !map.contains_key(&key)
+            && map.len() >= MAX_INVALIDATION_WATERMARKS
+            && let Some((oldest_key, oldest_seq)) = map
+                .iter()
+                .min_by_key(|(_, recorded)| **recorded)
+                .map(|(k, recorded)| (k.clone(), *recorded))
+        {
+            map.remove(&oldest_key);
+            *evicted_floor = (*evicted_floor).max(oldest_seq);
+        }
+        map.insert(key, seq);
+    }
+
+    fn is_token_review_invalidated_since(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        pod_uid: &str,
+        start_seq: u64,
+    ) -> bool {
+        if start_seq < self.evicted_floor {
+            return true;
+        }
+        if self
+            .by_pod_uid
+            .get(pod_uid)
+            .is_some_and(|&seq| seq > start_seq)
+        {
+            return true;
+        }
+        if !self.by_pod_name.is_empty()
+            && self
+                .by_pod_name
+                .get(&(namespace.to_owned(), pod_name.to_owned()))
+                .is_some_and(|&seq| seq > start_seq)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_pod_invalidated_since(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        pod_uid: Option<&str>,
+        env_id: Option<&str>,
+        start_seq: u64,
+    ) -> bool {
+        if start_seq < self.evicted_floor {
+            return true;
+        }
+        if pod_uid.is_some_and(|uid| self.by_pod_uid.get(uid).is_some_and(|&seq| seq > start_seq)) {
+            return true;
+        }
+        if env_id.is_some_and(|env| self.by_env_id.get(env).is_some_and(|&seq| seq > start_seq)) {
+            return true;
+        }
+        if !self.by_pod_name.is_empty()
+            && self
+                .by_pod_name
+                .get(&(namespace.to_owned(), pod_name.to_owned()))
+                .is_some_and(|&seq| seq > start_seq)
+        {
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 struct CacheInner {
     token_reviews: HashMap<TokenReviewKey, CachedTokenReview>,
@@ -72,9 +211,11 @@ struct CacheInner {
     /// so `invalidate_environment` evicts `TokenReview` entries even if the
     /// corresponding Pod metadata entry was already evicted.
     env_pods: HashMap<String, HashSet<PodCoord>>,
-    /// Monotonically incremented on every invalidation so an in-flight cold
-    /// lookup that raced with an invalidation never re-inserts stale state.
-    invalidation_epoch: u64,
+    /// Per-Pod and per-environment invalidation watermarks so an in-flight
+    /// cold lookup that raced with an invalidation for its own Pod/env never
+    /// re-inserts stale state, while unrelated concurrent deletes never block
+    /// caching.
+    invalidations: InvalidationWatermarks,
 }
 
 /// Shared bounded positive-only attestation cache owned by `KubernetesDriver`.
@@ -124,7 +265,8 @@ impl PodAttestationCache {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .invalidation_epoch
+            .invalidations
+            .current_seq()
     }
 
     /// Coalesces cold `TokenReview` lookups for the same `(purpose, digest)`
@@ -300,7 +442,14 @@ impl PodAttestationCache {
         };
         let key = TokenReviewKey { purpose, digest };
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if expected_epoch.is_some_and(|epoch| inner.invalidation_epoch != epoch) {
+        if expected_epoch.is_some_and(|start_seq| {
+            inner.invalidations.is_token_review_invalidated_since(
+                identity.namespace(),
+                identity.pod_name(),
+                identity.pod_uid(),
+                start_seq,
+            )
+        }) {
             return;
         }
         if !inner.token_reviews.contains_key(&key)
@@ -441,7 +590,20 @@ impl PodAttestationCache {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match facts {
             Some(facts) if is_cacheable_pod(facts) => {
-                if expected_epoch.is_some_and(|epoch| inner.invalidation_epoch != epoch) {
+                let env_id = facts
+                    .labels
+                    .get(crate::sandbox::LABEL_ENV_ID)
+                    .map(String::as_str)
+                    .filter(|v| !v.trim().is_empty());
+                if expected_epoch.is_some_and(|start_seq| {
+                    inner.invalidations.is_pod_invalidated_since(
+                        namespace,
+                        pod_name,
+                        facts.uid.as_deref(),
+                        env_id,
+                        start_seq,
+                    )
+                }) {
                     return;
                 }
                 let old_uid = inner
@@ -502,12 +664,20 @@ impl PodAttestationCache {
                 );
             }
             Some(facts) if facts.terminating || facts.phase.as_deref() != Some("Running") => {
+                let seq = inner.invalidations.advance_seq();
+                inner
+                    .invalidations
+                    .record_pod_name(namespace, pod_name, seq);
                 let removed_uid = inner.pods.remove(&key).and_then(|e| e.facts.uid);
+                let target_uid = facts.uid.as_deref().or(removed_uid.as_deref());
+                if let Some(uid) = target_uid {
+                    inner.invalidations.record_pod_uid(uid, seq);
+                }
                 evict_token_reviews_for_pod(
                     &mut inner.token_reviews,
                     namespace,
                     pod_name,
-                    facts.uid.as_deref().or(removed_uid.as_deref()),
+                    target_uid,
                 );
             }
             Some(_) => {
@@ -517,7 +687,14 @@ impl PodAttestationCache {
                 inner.pods.remove(&key);
             }
             None => {
+                let seq = inner.invalidations.advance_seq();
+                inner
+                    .invalidations
+                    .record_pod_name(namespace, pod_name, seq);
                 let removed_uid = inner.pods.remove(&key).and_then(|e| e.facts.uid);
+                if let Some(uid) = removed_uid.as_deref() {
+                    inner.invalidations.record_pod_uid(uid, seq);
+                }
                 evict_token_reviews_for_pod(
                     &mut inner.token_reviews,
                     namespace,
@@ -535,7 +712,8 @@ impl PodAttestationCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
+        let seq = inner.invalidations.advance_seq();
+        inner.invalidations.record_pod_uid(pod_uid, seq);
         evict_token_reviews_for_uid(&mut inner.token_reviews, pod_uid);
         inner
             .pods
@@ -555,18 +733,34 @@ impl PodAttestationCache {
         }
         let key = (namespace.to_owned(), pod_name.to_owned());
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
+        let seq = inner.invalidations.advance_seq();
+        inner
+            .invalidations
+            .record_pod_name(namespace, pod_name, seq);
         let removed_uid = inner.pods.remove(&key).and_then(|entry| entry.facts.uid);
+        if let Some(uid) = removed_uid.as_deref() {
+            inner.invalidations.record_pod_uid(uid, seq);
+        }
         evict_token_reviews_for_pod(
             &mut inner.token_reviews,
             namespace,
             pod_name,
             removed_uid.as_deref(),
         );
+        let mut evicted_uids = Vec::new();
         inner.env_pods.retain(|_, coords| {
-            coords.retain(|coord| !(coord.namespace == namespace && coord.pod_name == pod_name));
+            coords.retain(|coord| {
+                let matched = coord.namespace == namespace && coord.pod_name == pod_name;
+                if matched {
+                    evicted_uids.push(coord.pod_uid.clone());
+                }
+                !matched
+            });
             !coords.is_empty()
         });
+        for uid in evicted_uids {
+            inner.invalidations.record_pod_uid(&uid, seq);
+        }
     }
 
     /// Immediately evicts cached Pod metadata and `TokenReview` entries for
@@ -578,7 +772,8 @@ impl PodAttestationCache {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.invalidation_epoch = inner.invalidation_epoch.wrapping_add(1);
+        let seq = inner.invalidations.advance_seq();
+        inner.invalidations.record_env_id(environment_id, seq);
         let mut targets: Vec<PodCoord> = Vec::new();
         if let Some(coords) = inner.env_pods.get_mut(environment_id) {
             let matching: Vec<PodCoord> = coords
@@ -618,6 +813,12 @@ impl PodAttestationCache {
             }
         }
         for target in targets {
+            inner
+                .invalidations
+                .record_pod_name(&target.namespace, &target.pod_name, seq);
+            if !target.pod_uid.is_empty() {
+                inner.invalidations.record_pod_uid(&target.pod_uid, seq);
+            }
             inner
                 .pods
                 .remove(&(target.namespace.clone(), target.pod_name.clone()));

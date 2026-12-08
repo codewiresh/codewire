@@ -1089,3 +1089,288 @@ async fn singleflight_coalesces_cold_token_review_and_pod_get_without_caching_fa
         "invalidation during in-flight cold lookup must prevent resurrecting stale token"
     );
 }
+
+#[tokio::test]
+async fn unrelated_pod_and_env_invalidations_do_not_drop_inflight_cold_cache_inserts() {
+    use tokio::sync::Notify;
+
+    const OTHER_ENV_ID: &str = "22222222-2222-4222-8222-222222222222";
+    const OTHER_POD_NAME: &str = "cw-dpool-1000m-1024mi-120gi-other-2222";
+    const OTHER_POD_UID: &str = "b2b2b2b2-0000-4000-8000-000000000002";
+
+    let cache = Arc::new(PodAttestationCache::default());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token_a = jwt_with_exp(now_unix + 600, "pod-a");
+    let id_a = make_verified_identity(
+        PodIdentityPurpose::WorkspaceBinding,
+        NS,
+        POD_NAME,
+        POD_UID,
+        &token_a,
+    )
+    .await;
+    let digest_a = [21_u8; 32];
+
+    // Pre-populate unrelated Pod B so invalidate_environment exercises the
+    // full env_pods + pods + token_reviews invalidation path for Pod B.
+    let mut facts_b = bound_workspace_facts(OTHER_ENV_ID, OTHER_POD_UID);
+    facts_b.name = Some(OTHER_POD_NAME.to_owned());
+    cache.observe_live_pod(NS, OTHER_POD_NAME, Some(&facts_b));
+
+    let token_entered = Arc::new(Notify::new());
+    let token_release = Arc::new(Notify::new());
+    let pod_entered = Arc::new(Notify::new());
+    let pod_release = Arc::new(Notify::new());
+
+    let token_task = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&token_entered);
+        let release = Arc::clone(&token_release);
+        let id_a = id_a.clone();
+        tokio::spawn(async move {
+            cache
+                .coalesce_token_review(
+                    PodIdentityPurpose::WorkspaceBinding,
+                    Some(digest_a),
+                    None,
+                    || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(id_a)
+                    },
+                )
+                .await
+        })
+    };
+    let pod_task = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&pod_entered);
+        let release = Arc::clone(&pod_release);
+        tokio::spawn(async move {
+            cache
+                .coalesce_pod_lookup(NS, POD_NAME, || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(Some(bound_workspace_facts(ENV_ID, POD_UID)))
+                })
+                .await
+        })
+    };
+
+    token_entered.notified().await;
+    pod_entered.notified().await;
+
+    // Concurrent deletes of unrelated Pod B / Env B hit all three invalidation
+    // entry points while Pod A's cold TokenReview and GET Pod are in flight.
+    cache.invalidate_environment(Some(NS), OTHER_ENV_ID);
+    cache.invalidate_pod(NS, OTHER_POD_NAME);
+    cache.invalidate_pod_uid(OTHER_POD_UID);
+
+    token_release.notify_one();
+    pod_release.notify_one();
+
+    assert_eq!(token_task.await.unwrap().unwrap().pod_uid(), POD_UID);
+    assert_eq!(
+        pod_task.await.unwrap().unwrap().and_then(|f| f.uid),
+        Some(POD_UID.to_owned())
+    );
+
+    // Unrelated invalidations must NOT drop Pod A's fresh cache inserts.
+    assert_eq!(
+        cache.get_token_review(PodIdentityPurpose::WorkspaceBinding, digest_a),
+        Some(id_a),
+        "unrelated Pod/env invalidations must not drop Pod A's TokenReview insert"
+    );
+    assert_eq!(
+        cache.get_pod(NS, POD_NAME).and_then(|f| f.uid),
+        Some(POD_UID.to_owned()),
+        "unrelated Pod/env invalidations must not drop Pod A's Pod metadata insert"
+    );
+    // And Pod B itself remains evicted.
+    assert!(cache.get_pod(NS, OTHER_POD_NAME).is_none());
+}
+
+#[tokio::test]
+async fn matching_pod_and_env_invalidations_still_reject_inflight_cold_inserts() {
+    use tokio::sync::Notify;
+
+    let cache = Arc::new(PodAttestationCache::default());
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token_a = jwt_with_exp(now_unix + 600, "pod-a-race");
+    let id_a = make_verified_identity(
+        PodIdentityPurpose::WorkspaceBinding,
+        NS,
+        POD_NAME,
+        POD_UID,
+        &token_a,
+    )
+    .await;
+
+    // 1. invalidate_pod(NS, POD_NAME) rejects both in-flight TokenReview and GET Pod.
+    let digest_1 = [31_u8; 32];
+    let entered_1 = Arc::new(Notify::new());
+    let release_1 = Arc::new(Notify::new());
+    let t1 = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&entered_1);
+        let release = Arc::clone(&release_1);
+        let id_a = id_a.clone();
+        tokio::spawn(async move {
+            cache
+                .coalesce_token_review(
+                    PodIdentityPurpose::WorkspaceBinding,
+                    Some(digest_1),
+                    None,
+                    || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(id_a)
+                    },
+                )
+                .await
+        })
+    };
+    entered_1.notified().await;
+    cache.invalidate_pod(NS, POD_NAME);
+    release_1.notify_one();
+    assert!(t1.await.unwrap().is_ok());
+    assert!(
+        cache
+            .get_token_review(PodIdentityPurpose::WorkspaceBinding, digest_1)
+            .is_none(),
+        "invalidate_pod for the same Pod must reject in-flight TokenReview insert"
+    );
+
+    // 2. invalidate_environment(Some(NS), ENV_ID) rejects in-flight GET Pod for ENV_ID
+    // even before ENV_ID has ever been cached, AND rejects in-flight TokenReview once
+    // ENV_ID -> PodCoord is known.
+    let entered_2 = Arc::new(Notify::new());
+    let release_2 = Arc::new(Notify::new());
+    let t2 = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&entered_2);
+        let release = Arc::clone(&release_2);
+        tokio::spawn(async move {
+            cache
+                .coalesce_pod_lookup(NS, POD_NAME, || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(Some(bound_workspace_facts(ENV_ID, POD_UID)))
+                })
+                .await
+        })
+    };
+    entered_2.notified().await;
+    cache.invalidate_environment(Some(NS), ENV_ID);
+    release_2.notify_one();
+    assert!(t2.await.unwrap().unwrap().is_some());
+    assert!(
+        cache.get_pod(NS, POD_NAME).is_none(),
+        "invalidate_environment for ENV_ID must reject in-flight GET Pod insert"
+    );
+
+    // Seed ENV_ID -> PodCoord, then race invalidate_environment with TokenReview.
+    cache.observe_live_pod(NS, POD_NAME, Some(&bound_workspace_facts(ENV_ID, POD_UID)));
+    let digest_3 = [32_u8; 32];
+    let entered_3 = Arc::new(Notify::new());
+    let release_3 = Arc::new(Notify::new());
+    let t3 = {
+        let cache = Arc::clone(&cache);
+        let entered = Arc::clone(&entered_3);
+        let release = Arc::clone(&release_3);
+        let id_a = id_a.clone();
+        tokio::spawn(async move {
+            cache
+                .coalesce_token_review(
+                    PodIdentityPurpose::WorkspaceBinding,
+                    Some(digest_3),
+                    None,
+                    || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(id_a)
+                    },
+                )
+                .await
+        })
+    };
+    entered_3.notified().await;
+    cache.invalidate_environment(Some(NS), ENV_ID);
+    release_3.notify_one();
+    assert!(t3.await.unwrap().is_ok());
+    assert!(
+        cache
+            .get_token_review(PodIdentityPurpose::WorkspaceBinding, digest_3)
+            .is_none(),
+        "invalidate_environment for known bound Pod must reject in-flight TokenReview insert"
+    );
+}
+
+#[tokio::test]
+async fn invalidation_watermark_eviction_stays_bounded_and_fails_closed() {
+    let cache = PodAttestationCache::default();
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let token = jwt_with_exp(now_unix + 600, "overflow");
+    let id = make_verified_identity(
+        PodIdentityPurpose::WorkspaceBinding,
+        NS,
+        POD_NAME,
+        POD_UID,
+        &token,
+    )
+    .await;
+
+    // Capture a start_seq before overflowing MAX_INVALIDATION_WATERMARKS.
+    let stale_start_seq = cache.invalidation_epoch();
+    for i in 0..(MAX_INVALIDATION_WATERMARKS + 32) {
+        cache.invalidate_pod_uid(&format!("00000000-0000-4000-8000-{i:012}"));
+    }
+
+    let (uid_len, evicted_floor) = {
+        let inner = cache.inner.lock().unwrap();
+        (
+            inner.invalidations.by_pod_uid.len(),
+            inner.invalidations.evicted_floor,
+        )
+    };
+    assert!(uid_len <= MAX_INVALIDATION_WATERMARKS);
+    assert!(evicted_floor > stale_start_seq);
+
+    // An ancient in-flight fetch predating evicted_floor fails closed.
+    let old_digest = [41_u8; 32];
+    cache.put_token_review_if_epoch(
+        PodIdentityPurpose::WorkspaceBinding,
+        old_digest,
+        id.clone(),
+        stale_start_seq,
+    );
+    assert!(
+        cache
+            .get_token_review(PodIdentityPurpose::WorkspaceBinding, old_digest)
+            .is_none(),
+        "in-flight fetch older than evicted_floor must fail closed"
+    );
+
+    // A fresh fetch started after the evictions caches normally.
+    let fresh_start_seq = cache.invalidation_epoch();
+    let fresh_digest = [42_u8; 32];
+    cache.put_token_review_if_epoch(
+        PodIdentityPurpose::WorkspaceBinding,
+        fresh_digest,
+        id.clone(),
+        fresh_start_seq,
+    );
+    assert_eq!(
+        cache.get_token_review(PodIdentityPurpose::WorkspaceBinding, fresh_digest),
+        Some(id)
+    );
+}

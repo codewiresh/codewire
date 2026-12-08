@@ -25,6 +25,10 @@ pub(crate) async fn admitted_name(
     requested: Option<&str>,
 ) -> AppResult<String> {
     if let Some(name) = requested.filter(|name| !name.is_empty()) {
+        // Acquire the advisory lock and check `in_use` in separate SQL
+        // statements: in PostgreSQL READ COMMITTED, each statement takes its
+        // MVCC snapshot before `pg_advisory_xact_lock` blocks, so combining
+        // them would evaluate EXISTS against a stale pre-lock snapshot.
         lock_name(transaction, org_id, name).await?;
         if in_use(transaction, org_id, name).await? {
             return Err(name_taken(name));

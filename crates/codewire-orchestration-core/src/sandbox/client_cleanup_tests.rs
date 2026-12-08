@@ -425,13 +425,16 @@ async fn warm_member_bridge_applies_the_daemon_half_for_a_canonical_uid_only() {
 /// #7140: While waiting for Terminating Pods to exit across retry ticks,
 /// `delete_environment_resources_with_recorded_storage` checks each already-
 /// absent (404) Service and NetworkPolicy once instead of re-polling it on
-/// every 250ms tick. An object still present on tick 1 is re-checked until it
-/// returns 404, and standalone `environment_residue` still performs live GETs.
+/// every 250ms tick, and switches from full `LIST pods` to targeted `GET` on
+/// the terminating Pod once upstream controllers are proven absent. An object
+/// still present on tick 1 is re-checked until it returns 404, and standalone
+/// `environment_residue` still performs live GETs.
 #[tokio::test]
 async fn delete_environment_resources_skips_repolling_access_objects_already_proven_absent() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ENV_ID: &str = "env-teardown-poll";
+    const POD_NAME: &str = "cw-dpool-terminating-1";
     let daemon_svc = workspace_daemon_service_name(ENV_ID);
     let direct_udp_svc = direct_udp_service_name(ENV_ID);
     let daemon_np = workspace_daemon_network_policy_name(ENV_ID);
@@ -461,15 +464,16 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
             } else if is_list {
                 let plural = *path.last().unwrap();
                 if plural == "pods" {
-                    // Initial delete sweep = tick 0, then residue loop polls 3 times:
-                    // ticks 1 and 2 still observe the Terminating Pod; tick 3 sees it gone.
+                    // Phase 1 delete sweep = list 0, Tick 1 full residue scan = list 1.
+                    // Subsequent ticks poll `GET pods/<POD_NAME>` directly; standalone
+                    // `environment_residue` at the end sees list >= 2 -> empty.
                     let tick = pod_list_ticks.fetch_add(1, Ordering::SeqCst);
-                    let items = if tick <= 2 {
+                    let items = if tick <= 1 {
                         vec![json!({
                             "apiVersion": "v1",
                             "kind": "Pod",
                             "metadata": {
-                                "name": "cw-dpool-terminating-1",
+                                "name": POD_NAME,
                                 "namespace": "dev-sandboxes",
                                 "uid": "pod-uid-1",
                                 "labels": {LABEL_ENV_ID: ENV_ID}
@@ -499,10 +503,17 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
                 };
                 // Simulate direct-UDP Service still terminating on its first GET
                 // (tick 1), then returning 404 on tick 2 so tick 3 skips it.
+                // Simulate Pod still terminating on targeted GET #1 (tick 2),
+                // then returning 404 on targeted GET #2 (tick 3).
                 if resource == "services" && name == direct_udp_svc && count == 1 {
                     (
                         StatusCode::OK,
                         json!({"apiVersion":"v1","kind":"Service","metadata":{"name":name,"namespace":"dev-sandboxes"}}),
+                    )
+                } else if resource == "pods" && name == POD_NAME && count == 1 {
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":"dev-sandboxes","uid":"pod-uid-1"}}),
                     )
                 } else {
                     (
@@ -532,10 +543,13 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
         .await
         .unwrap();
 
-    // 1 initial pod list + 3 residue poll ticks = 4 total pod lists.
-    assert_eq!(pod_list_ticks.load(Ordering::SeqCst), 4);
+    // 1 initial delete-sweep LIST + 1 tick-1 LIST = 2 total LIST pods
+    // (ticks 2 and 3 use targeted GET pods/<POD_NAME> instead of LIST).
+    assert_eq!(pod_list_ticks.load(Ordering::SeqCst), 2);
     {
         let counts = get_counts.lock().unwrap();
+        // Targeted Pod GET ran on tick 2 (200) and tick 3 (404).
+        assert_eq!(counts.get(&("pods".into(), POD_NAME.into())), Some(&2));
         // Absent on tick 1 -> proven absent and NEVER re-polled on ticks 2 or 3.
         assert_eq!(
             counts.get(&("services".into(), daemon_svc.clone())),
@@ -567,4 +581,297 @@ async fn delete_environment_resources_skips_repolling_access_objects_already_pro
     assert_eq!(counts.get(&("services".into(), direct_udp_svc)), Some(&3));
     assert_eq!(counts.get(&("networkpolicies".into(), daemon_np)), Some(&2));
     assert_eq!(counts.get(&("networkpolicies".into(), warm_np)), Some(&2));
+}
+
+/// #7140: Direct warm-Pod teardown has no `Sandbox` CRD or `SandboxClaim` and
+/// waits several seconds for its Terminating Pod + PVC (`pvc-protection`) to
+/// exit. Prove that absent CRDs and full namespace LISTs (`sandboxes`,
+/// `sandboxclaims`, `pods`, `persistentvolumeclaims`, `sandboxtemplates`,
+/// `sandboxwarmpools`) are NEVER re-polled after tick 1; ticks 2..N poll only
+/// the terminating Pod via point GET, then the terminating PVC via point GET
+/// once the Pod exits.
+#[tokio::test]
+async fn delete_environment_resources_eliminates_redundant_sandbox_and_list_polling_for_direct_warm_pods()
+ {
+    const ENV_ID: &str = "env-direct-teardown";
+    const SLOT_NAME: &str = "cw-dpool-1000m-1024mi-120gi-abcd";
+    const PVC_NAME: &str = "cw-dpool-1000m-1024mi-120gi-abcd-workspace";
+
+    let list_counts: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let get_counts: Arc<Mutex<BTreeMap<(String, String), usize>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let list_counts_srv = Arc::clone(&list_counts);
+    let get_counts_srv = Arc::clone(&get_counts);
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let list_counts = Arc::clone(&list_counts_srv);
+        let get_counts = Arc::clone(&get_counts_srv);
+        async move {
+            let uri = request.uri().clone();
+            let method = request.method().clone();
+            let path: Vec<_> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
+            let is_list = method == Method::GET && uri.query().is_some();
+            let (status, body) = if method == Method::DELETE {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                )
+            } else if is_list {
+                let plural = (*path.last().unwrap()).to_owned();
+                let count = {
+                    let mut map = list_counts.lock().unwrap();
+                    let entry = map.entry(plural.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let items = match plural.as_str() {
+                    // Present on Phase 1 (count=1) and Tick 1 (count=2); absent if queried later.
+                    "pods" if count <= 2 => vec![json!({
+                        "apiVersion": "v1",
+                        "kind": "Pod",
+                        "metadata": {
+                            "name": SLOT_NAME,
+                            "namespace": "dev-sandboxes",
+                            "uid": "direct-pod-uid",
+                            "labels": {LABEL_ENV_ID: ENV_ID}
+                        }
+                    })],
+                    "persistentvolumeclaims" if count <= 2 => vec![json!({
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {
+                            "name": PVC_NAME,
+                            "namespace": "dev-sandboxes",
+                            "uid": "direct-pvc-uid"
+                        }
+                    })],
+                    _ => vec![],
+                };
+                (
+                    StatusCode::OK,
+                    json!({"apiVersion":"v1","kind":"List","metadata":{},"items":items}),
+                )
+            } else {
+                let resource = path[path.len() - 2].to_owned();
+                let name = path[path.len() - 1].to_owned();
+                let count = {
+                    let mut map = get_counts.lock().unwrap();
+                    let entry = map.entry((resource.clone(), name.clone())).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if resource == "pods" && name == SLOT_NAME && count <= 2 {
+                    // Terminating across ticks 2 and 3; gone on tick 4 (count=3).
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":"dev-sandboxes","uid":"direct-pod-uid"}}),
+                    )
+                } else if resource == "persistentvolumeclaims" && name == PVC_NAME && count == 1 {
+                    // Still finalizing on tick 4 after Pod exits; gone on tick 5 (count=2).
+                    (
+                        StatusCode::OK,
+                        json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name,"namespace":"dev-sandboxes","uid":"direct-pvc-uid"}}),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                    )
+                }
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+    client
+        .delete_environment_resources_with_recorded_storage(
+            ENV_ID,
+            SLOT_NAME,
+            None,
+            false,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    let lists = list_counts.lock().unwrap();
+    let gets = get_counts.lock().unwrap();
+    // Every LIST runs exactly twice (Phase 1 delete sweep + Tick 1 residue scan),
+    // never re-polled on ticks 2, 3, 4, or 5.
+    for resource in [
+        "sandboxclaims",
+        "sandboxes",
+        "pods",
+        "persistentvolumeclaims",
+        "sandboxtemplates",
+        "sandboxwarmpools",
+    ] {
+        assert_eq!(
+            lists.get(resource),
+            Some(&2),
+            "expected exactly 2 LIST calls for {resource}, got {:?}",
+            lists.get(resource)
+        );
+    }
+    // Direct warm-Pod has no Sandbox CRD or SandboxClaim: checked once in Phase 1
+    // and once on Tick 1, never re-polled on ticks 2..5.
+    assert_eq!(
+        gets.get(&("sandboxes".into(), SLOT_NAME.into())),
+        Some(&2),
+        "absent Sandbox CRD must not be re-polled after tick 1"
+    );
+    assert_eq!(
+        gets.get(&("sandboxclaims".into(), claim_name(ENV_ID))),
+        Some(&2),
+        "absent SandboxClaim must not be re-polled after tick 1"
+    );
+    // Terminating Pod polled directly via GET on ticks 2 (200), 3 (200), 4 (404).
+    assert_eq!(gets.get(&("pods".into(), SLOT_NAME.into())), Some(&3));
+    // Terminating PVC deferred while Pod was terminating (ticks 2..3), then polled
+    // directly via GET on tick 4 (200) and tick 5 (404).
+    assert_eq!(
+        gets.get(&("persistentvolumeclaims".into(), PVC_NAME.into())),
+        Some(&2)
+    );
+}
+
+/// #7140: Teardown must NEVER switch Pods/PVCs to targeted polling while an
+/// upstream `Sandbox` CRD still exists, and confidential storage teardown must
+/// still run a live `LIST persistentvolumes` after PVCs exit and wait until
+/// the backing PV is gone.
+#[tokio::test]
+async fn delete_environment_resources_keeps_full_scanning_until_controllers_exit_and_proves_confidential_pvs()
+ {
+    const ENV_ID: &str = "env-conf-teardown";
+    let sb_name = claim_name(ENV_ID);
+    let pvc_name = format!("workspace-{sb_name}");
+
+    let list_counts: Arc<Mutex<BTreeMap<String, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let get_counts: Arc<Mutex<BTreeMap<(String, String), usize>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let list_counts_srv = Arc::clone(&list_counts);
+    let get_counts_srv = Arc::clone(&get_counts);
+    let sb_name_srv = sb_name.clone();
+    let pvc_name_srv = pvc_name.clone();
+
+    let service = Router::new().fallback(move |request: Request<Body>| {
+        let list_counts = Arc::clone(&list_counts_srv);
+        let get_counts = Arc::clone(&get_counts_srv);
+        let sb_name = sb_name_srv.clone();
+        let pvc_name = pvc_name_srv.clone();
+        async move {
+            let uri = request.uri().clone();
+            let method = request.method().clone();
+            let path: Vec<_> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
+            let is_list = method == Method::GET && uri.query().is_some();
+            let (status, body) = if method == Method::DELETE {
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                )
+            } else if is_list {
+                let plural = (*path.last().unwrap()).to_owned();
+                let count = {
+                    let mut map = list_counts.lock().unwrap();
+                    let entry = map.entry(plural.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let items = match plural.as_str() {
+                    // Sandbox still present on Phase 1 (1) and Tick 1 (2); gone on Tick 2 (3).
+                    "sandboxes" if count <= 2 => vec![json!({
+                        "apiVersion": "agents.x-k8s.io/v1beta1",
+                        "kind": "Sandbox",
+                        "metadata": {
+                            "name": sb_name,
+                            "namespace": "dev-sandboxes",
+                            "labels": {LABEL_ENV_ID: ENV_ID}
+                        }
+                    })],
+                    // PVC present on Phase 1 (1), Tick 1 (2), and Tick 2 (3, when Sandbox exits).
+                    "persistentvolumeclaims" if count <= 3 => vec![json!({
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolumeClaim",
+                        "metadata": {
+                            "name": pvc_name,
+                            "namespace": "dev-sandboxes",
+                            "labels": {LABEL_ENV_ID: ENV_ID}
+                        }
+                    })],
+                    // Confidential PV still bound on first post-PVC check (1), gone on check (2).
+                    "persistentvolumes" if count == 1 => vec![json!({
+                        "apiVersion": "v1",
+                        "kind": "PersistentVolume",
+                        "metadata": {"name": "pv-conf-1"},
+                        "spec": {
+                            "claimRef": {
+                                "namespace": "dev-sandboxes",
+                                "name": pvc_name
+                            }
+                        }
+                    })],
+                    _ => vec![],
+                };
+                (
+                    StatusCode::OK,
+                    json!({"apiVersion":"v1","kind":"List","metadata":{},"items":items}),
+                )
+            } else {
+                let resource = path[path.len() - 2].to_owned();
+                let name = path[path.len() - 1].to_owned();
+                let count = {
+                    let mut map = get_counts.lock().unwrap();
+                    let entry = map.entry((resource.clone(), name.clone())).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                // Targeted PVC GET on tick 3 returns 404 immediately.
+                let _ = count;
+                (
+                    StatusCode::NOT_FOUND,
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}),
+                )
+            };
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }
+    });
+
+    let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+    client
+        .delete_environment_resources_with_recorded_storage(
+            ENV_ID,
+            &sb_name,
+            None,
+            true,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+    let lists = list_counts.lock().unwrap();
+    let gets = get_counts.lock().unwrap();
+    // Phase 1 (1) + Tick 1 (2, Sandbox still present) + Tick 2 (3, Sandbox gone).
+    assert_eq!(lists.get("sandboxes"), Some(&3));
+    // Pods and PVCs stayed in full-scan mode across Tick 1 and Tick 2 until Sandbox exited.
+    assert_eq!(lists.get("pods"), Some(&3));
+    assert_eq!(lists.get("persistentvolumeclaims"), Some(&3));
+    // Tick 3 verified the tracked PVC gone via point GET (no 4th LIST pvc).
+    assert_eq!(
+        gets.get(&("persistentvolumeclaims".into(), pvc_name)),
+        Some(&1)
+    );
+    // Confidential PVs were skipped while PVC was still present, then checked twice
+    // after PVC exited (tick 3 found PV, tick 4 proved PV gone).
+    assert_eq!(lists.get("persistentvolumes"), Some(&2));
 }

@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use super::super::super::activity_authority::ActivityAuthority;
-use super::super::{CreateHandover, ReconciledRuntime};
+use super::super::{CreateHandover, DirectCreateApiSnapshot, ReconciledRuntime};
 use super::{DirectCreateCommitEntries, can_fast_path_noop_setup};
+use crate::network_policies::RawEgressEnforcement;
 use crate::sandbox::direct_pool::{direct_claim_name, store::WarmPoolSlotRow};
 
 pub(in super::super) struct DirectCreateTx3Input {
@@ -17,9 +18,28 @@ pub(in super::super) struct DirectCreateTx3Input {
 }
 
 #[derive(sqlx::FromRow)]
-struct Tx3CommitFlags {
+struct Tx3BackendUpdateRow {
+    complete_noop_setup: bool,
+    setup_phase: i32,
+    setup_complete: bool,
+    egress_bind_pending: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct Tx3CommitRow {
     claim_done: bool,
     lease_released: bool,
+    state_changed_at: chrono::NaiveDateTime,
+    started_at: Option<chrono::NaiveDateTime>,
+    shutdown_at: Option<chrono::NaiveDateTime>,
+    environment_operation_generation: i64,
+    egress_state: Option<String>,
+    egress_revision: Option<i32>,
+    egress_digest: Option<Vec<u8>>,
+    egress_reported_at: Option<chrono::DateTime<chrono::Utc>>,
+    egress_detail: Option<String>,
+    egress_lockdown_refused: Option<bool>,
+    egress_report_fresh: Option<bool>,
 }
 
 pub(in super::super) struct DirectCreateTx3Outcome {
@@ -46,7 +66,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         input.daemon_ready,
         input.defaults_generation,
     );
-    let setup_completed_inline: Option<bool> = sqlx::query_scalar(
+    let backend_update: Option<Tx3BackendUpdateRow> = sqlx::query_as(
         r#"WITH eligible AS (
                SELECT b.environment_id,
                       (
@@ -86,9 +106,13 @@ pub(in super::super) async fn commit_direct_create_tx3(
                       setup_error = CASE WHEN e.complete_noop_setup THEN NULL ELSE b.setup_error END
                  FROM eligible e
                 WHERE b.environment_id = e.environment_id
-               RETURNING e.complete_noop_setup
+               RETURNING e.complete_noop_setup,
+                         b.setup_phase,
+                         b.setup_complete,
+                         COALESCE(b.bound_at > now() - interval '30 seconds', false) AS egress_bind_pending
            )
-           SELECT complete_noop_setup FROM backend_upd"#,
+           SELECT complete_noop_setup, setup_phase, setup_complete, egress_bind_pending
+             FROM backend_upd"#,
     )
     .bind(&input.slot.pod_ip)
     .bind(&input.slot.pod_name)
@@ -100,9 +124,10 @@ pub(in super::super) async fn commit_direct_create_tx3(
     .bind(input.defaults_generation)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(setup_completed_inline) = setup_completed_inline else {
+    let Some(backend_update) = backend_update else {
         anyhow::bail!("direct warm backend changed before transition to running");
     };
+    let setup_completed_inline = backend_update.complete_noop_setup;
 
     let positive_ttl = setup_completed_inline
         .then_some(final_env.ttl_seconds)
@@ -129,7 +154,7 @@ pub(in super::super) async fn commit_direct_create_tx3(
         None
     };
 
-    let commit_flags: Tx3CommitFlags = sqlx::query_as(
+    let commit_row: Tx3CommitRow = sqlx::query_as(
         r#"WITH env_upd AS (
                UPDATE environments
                   SET state = 'running',
@@ -146,7 +171,11 @@ pub(in super::super) async fn commit_direct_create_tx3(
                           ELSE shutdown_at
                       END
                 WHERE id = $1 AND state = 'creating'
-               RETURNING id
+               RETURNING id,
+                         state_changed_at,
+                         started_at,
+                         shutdown_at,
+                         environment_operation_generation
            ),
            log_ins AS (
                INSERT INTO environment_logs
@@ -193,11 +222,25 @@ pub(in super::super) async fn commit_direct_create_tx3(
                RETURNING id
            ),
            notified AS (
-               SELECT pg_notify('environment_logs', id) FROM env_upd
+               SELECT pg_notify('environment_logs', id), id FROM env_upd
            )
            SELECT EXISTS(SELECT 1 FROM claim_done) AS claim_done,
-                  EXISTS(SELECT 1 FROM lease_rel) AS lease_released
-             FROM notified"#,
+                  EXISTS(SELECT 1 FROM lease_rel) AS lease_released,
+                  u.state_changed_at,
+                  u.started_at,
+                  u.shutdown_at,
+                  u.environment_operation_generation,
+                  se.state AS egress_state,
+                  se.revision AS egress_revision,
+                  se.digest AS egress_digest,
+                  se.reported_at AS egress_reported_at,
+                  se.detail AS egress_detail,
+                  se.lockdown_refusal IS NOT NULL AS egress_lockdown_refused,
+                  se.reported_at > now() - interval '15 minutes' AS egress_report_fresh
+             FROM notified
+             JOIN env_upd u ON u.id = notified.id
+             LEFT JOIN sandbox_egress_enforcement se
+                    ON se.pod_uid = $22 AND se.environment_id = u.id"#,
     )
     .bind(env_id)
     .bind(&entries.log_ids)
@@ -228,9 +271,29 @@ pub(in super::super) async fn commit_direct_create_tx3(
     )
     .bind(inline_claim_done.as_ref().map(|(_, _, done)| done.as_str()))
     .bind(fold_org_lease_id)
+    .bind(&input.slot.pod_uid)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+
+    let api_snapshot = DirectCreateApiSnapshot {
+        state_changed_at: commit_row.state_changed_at,
+        started_at: commit_row.started_at,
+        shutdown_at: commit_row.shutdown_at,
+        operation_generation: commit_row.environment_operation_generation,
+        setup_phase: backend_update.setup_phase,
+        setup_complete: backend_update.setup_complete,
+        egress_enforcement: RawEgressEnforcement {
+            lockdown_refused: commit_row.egress_lockdown_refused,
+            state: commit_row.egress_state,
+            fresh: commit_row.egress_report_fresh,
+            bind_pending: backend_update.egress_bind_pending,
+            detail: commit_row.egress_detail,
+            revision: commit_row.egress_revision,
+            digest: commit_row.egress_digest,
+            reported_at: commit_row.egress_reported_at,
+        },
+    };
 
     final_env.state = "running".to_owned();
     final_env.never_ran = false;
@@ -251,9 +314,10 @@ pub(in super::super) async fn commit_direct_create_tx3(
             defaults_generation: input.defaults_generation,
             daemon_ready: input.daemon_ready,
             setup_completed: setup_completed_inline,
-            inline_claim_marked_done: commit_flags.claim_done,
+            inline_claim_marked_done: commit_row.claim_done,
+            api_snapshot: Some(api_snapshot),
             pod_marks: None,
         },
-        org_mutation_lease_released: commit_flags.lease_released,
+        org_mutation_lease_released: commit_row.lease_released,
     })
 }

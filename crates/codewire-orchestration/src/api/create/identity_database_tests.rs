@@ -67,6 +67,7 @@ async fn fork(db: &TestDatabase, actor: &str, snapshot_id: &str, name: &str) -> 
             org_id: "fork-org",
             user: &user,
             preset_id: Some("fork-preset"),
+            preset_name: None,
             env_type: "sandbox",
             name: body.name.clone(),
             cpu_millicores: 1_000,

@@ -422,7 +422,7 @@ mod bind_readiness;
 mod cleanup_absent;
 mod rate_pace;
 pub(crate) use bind_readiness::runtime_bind_ready;
-use cleanup_absent::ProvenAbsentAccessResources;
+use cleanup_absent::{ProvenAbsentAccessResources, TeardownResidueState};
 pub use rate_pace::{is_k8s_too_many_requests, retry_paced_k8s_mutation};
 #[path = "client/resize.rs"]
 mod resize;
@@ -3531,7 +3531,8 @@ impl SandboxClient {
         // A pool-born Sandbox (Program #2238 C3) is named for its pool and
         // carries no environment label. When the backend never recorded its
         // Pod, find it through the Claim before the Claim is deleted.
-        let mut claim_names = BTreeSet::from([claim_name(env_id)]);
+        let default_claim_name = claim_name(env_id);
+        let mut claim_names = BTreeSet::new();
         let mut claimed_sandboxes = BTreeSet::new();
         for claim in self.list_environment_sandbox_claims(env_id).await? {
             if let Some(name) = claim.metadata.name.as_deref() {
@@ -3541,11 +3542,19 @@ impl SandboxClient {
                 claimed_sandboxes.insert(sb.to_owned());
             }
         }
-        if claimed_sandboxes.is_empty()
-            && let Some(claim) = self.get_sandbox_claim(env_id).await?
-            && let Some(sb) = claim_bound_sandbox_name(&claim)
+        if !claim_names.contains(&default_claim_name)
+            && let Some(claim) = self.get_sandbox_claim_named(&default_claim_name).await?
         {
-            claimed_sandboxes.insert(sb.to_owned());
+            claim_names.insert(
+                claim
+                    .metadata
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| default_claim_name.clone()),
+            );
+            if let Some(sb) = claim_bound_sandbox_name(&claim) {
+                claimed_sandboxes.insert(sb.to_owned());
+            }
         }
         let claimed_sandbox = claimed_sandboxes.iter().next().cloned();
         let known_sandbox_name = if known_sandbox_name.trim().is_empty() {
@@ -3567,6 +3576,7 @@ impl SandboxClient {
             .await
             .map_err(|error| anyhow::anyhow!("list Sandboxes for {env_id}: {error}"))?
             .items;
+        let mut known_sandbox_missing = false;
         if !known_sandbox_name.trim().is_empty()
             && !sandboxes
                 .iter()
@@ -3574,7 +3584,9 @@ impl SandboxClient {
         {
             match self.sandboxes().get(known_sandbox_name).await {
                 Ok(sandbox) => sandboxes.push(sandbox),
-                Err(kube::Error::Api(error)) if error.code == 404 => {}
+                Err(kube::Error::Api(error)) if error.code == 404 => {
+                    known_sandbox_missing = true;
+                }
                 Err(error) => {
                     return Err(anyhow::anyhow!(
                         "get known Sandbox {known_sandbox_name}: {error}"
@@ -3586,12 +3598,16 @@ impl SandboxClient {
             .into_iter()
             .filter_map(|sandbox| sandbox.metadata.name)
             .collect();
+        sandbox_names.insert(default_claim_name);
         sandbox_names.extend(claim_names.iter().cloned());
         sandbox_names.extend(claimed_sandboxes.iter().cloned());
         if !known_sandbox_name.trim().is_empty() {
             sandbox_names.insert(known_sandbox_name.to_string());
         }
         for name in &sandbox_names {
+            if known_sandbox_missing && name == known_sandbox_name {
+                continue;
+            }
             delete_dynamic(&self.sandboxes(), name).await?;
         }
 
@@ -3663,8 +3679,9 @@ impl SandboxClient {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut proven_absent_access = ProvenAbsentAccessResources::default();
+        let mut residue_state = TeardownResidueState::default();
         loop {
+            let final_tick = tokio::time::Instant::now() + Duration::from_millis(250) >= deadline;
             let residue = self
                 .environment_residue_with_recorded_storage_inner(
                     env_id,
@@ -3672,13 +3689,14 @@ impl SandboxClient {
                     per_environment_template,
                     prove_confidential_storage_absent,
                     recorded_pvc_uid,
-                    Some(&mut proven_absent_access),
+                    Some(&mut residue_state),
+                    final_tick,
                 )
                 .await?;
             if residue.is_empty() {
                 return Ok(());
             }
-            if tokio::time::Instant::now() + Duration::from_millis(250) >= deadline {
+            if final_tick || tokio::time::Instant::now() + Duration::from_millis(250) >= deadline {
                 anyhow::bail!(
                     "timeout waiting for environment {env_id} resources to be deleted: {}",
                     residue.resources.join(", ")
@@ -3720,10 +3738,12 @@ impl SandboxClient {
             prove_confidential_storage_absent,
             recorded_pvc_uid,
             None,
+            true,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn environment_residue_with_recorded_storage_inner(
         &self,
         env_id: &str,
@@ -3731,105 +3751,246 @@ impl SandboxClient {
         per_environment_template: Option<&str>,
         prove_confidential_storage_absent: bool,
         recorded_pvc_uid: Option<&str>,
-        proven_absent_access: Option<&mut ProvenAbsentAccessResources>,
+        mut teardown_state: Option<&mut TeardownResidueState>,
+        final_tick: bool,
     ) -> anyhow::Result<EnvironmentResidue> {
         let mut resources = Vec::new();
         let mut claim_names = BTreeSet::new();
-        for claim in self.list_environment_sandbox_claims(env_id).await? {
-            if let Some(name) = claim.metadata.name {
-                claim_names.insert(name);
-            }
-        }
-        if claim_names.is_empty() && self.get_sandbox_claim(env_id).await?.is_some() {
-            claim_names.insert(claim_name(env_id));
-        }
-        for name in &claim_names {
-            resources.push(format!("SandboxClaim/{name}"));
-        }
-
-        let selector = format!("{LABEL_ENV_ID}={env_id}");
-        let mut sandbox_names = BTreeSet::from([claim_name(env_id)]);
-        sandbox_names.extend(claim_names);
-        for sandbox in self
-            .sandboxes()
-            .list(&ListParams::default().labels(&selector))
-            .await
-            .map_err(|error| anyhow::anyhow!("list Sandboxes for {env_id}: {error}"))?
-            .items
-        {
-            if let Some(name) = sandbox.metadata.name {
-                sandbox_names.insert(name.clone());
-                resources.push(format!("Sandbox/{name}"));
-            }
-        }
-        if !known_sandbox_name.trim().is_empty()
-            && !resources
-                .iter()
-                .any(|resource| resource == &format!("Sandbox/{known_sandbox_name}"))
-        {
-            match self.sandboxes().get(known_sandbox_name).await {
-                Ok(_) => {
-                    sandbox_names.insert(known_sandbox_name.to_string());
-                    resources.push(format!("Sandbox/{known_sandbox_name}"));
-                }
-                Err(kube::Error::Api(error)) if error.code == 404 => {}
-                Err(error) => {
-                    return Err(anyhow::anyhow!("get Sandbox {known_sandbox_name}: {error}"));
+        if !teardown_state.as_deref().is_some_and(|s| s.claims_absent) {
+            for claim in self.list_environment_sandbox_claims(env_id).await? {
+                if let Some(name) = claim.metadata.name {
+                    claim_names.insert(name);
                 }
             }
-        }
-        if !known_sandbox_name.trim().is_empty() {
-            sandbox_names.insert(known_sandbox_name.to_string());
-        }
-
-        let mut pod_names: BTreeSet<String> = self
-            .list_workspace_pod_identities(env_id)
-            .await?
-            .into_iter()
-            .map(|pod| pod.name)
-            .collect();
-        for name in &sandbox_names {
-            if self
-                .get_workspace_pod_identity_by_name(name)
-                .await?
-                .is_some()
+            if claim_names.is_empty()
+                && self
+                    .get_sandbox_claim_named(&claim_name(env_id))
+                    .await?
+                    .is_some()
             {
-                pod_names.insert(name.clone());
+                claim_names.insert(claim_name(env_id));
+            }
+            for name in &claim_names {
+                resources.push(format!("SandboxClaim/{name}"));
+            }
+            if claim_names.is_empty()
+                && let Some(state) = teardown_state.as_deref_mut()
+            {
+                state.claims_absent = true;
             }
         }
-        for name in pod_names {
-            resources.push(format!("Pod/{name}"));
+
+        let sandbox_names = if let Some(frozen) = teardown_state
+            .as_deref()
+            .filter(|s| s.sandboxes_absent)
+            .and_then(|s| s.frozen_sandbox_names.as_ref())
+        {
+            frozen.clone()
+        } else {
+            let selector = format!("{LABEL_ENV_ID}={env_id}");
+            let mut sandbox_names = BTreeSet::from([claim_name(env_id)]);
+            sandbox_names.extend(claim_names);
+            let mut any_sandbox_found = false;
+            for sandbox in self
+                .sandboxes()
+                .list(&ListParams::default().labels(&selector))
+                .await
+                .map_err(|error| anyhow::anyhow!("list Sandboxes for {env_id}: {error}"))?
+                .items
+            {
+                if let Some(name) = sandbox.metadata.name {
+                    any_sandbox_found = true;
+                    sandbox_names.insert(name.clone());
+                    resources.push(format!("Sandbox/{name}"));
+                }
+            }
+            if !known_sandbox_name.trim().is_empty()
+                && !resources
+                    .iter()
+                    .any(|resource| resource == &format!("Sandbox/{known_sandbox_name}"))
+            {
+                match self.sandboxes().get(known_sandbox_name).await {
+                    Ok(_) => {
+                        any_sandbox_found = true;
+                        sandbox_names.insert(known_sandbox_name.to_string());
+                        resources.push(format!("Sandbox/{known_sandbox_name}"));
+                    }
+                    Err(kube::Error::Api(error)) if error.code == 404 => {}
+                    Err(error) => {
+                        return Err(anyhow::anyhow!("get Sandbox {known_sandbox_name}: {error}"));
+                    }
+                }
+            }
+            if !known_sandbox_name.trim().is_empty() {
+                sandbox_names.insert(known_sandbox_name.to_string());
+            }
+            if !any_sandbox_found
+                && let Some(state) = teardown_state.as_deref_mut()
+                && state.claims_absent
+            {
+                state.sandboxes_absent = true;
+                state.frozen_sandbox_names = Some(sandbox_names.clone());
+            }
+            sandbox_names
+        };
+
+        let controllers_absent = teardown_state
+            .as_deref()
+            .is_some_and(TeardownResidueState::controllers_absent);
+        let mut pods_remaining = false;
+        if let Some(remaining_pods) = teardown_state
+            .as_deref_mut()
+            .and_then(|s| s.remaining_pods.as_mut())
+        {
+            let tracked: Vec<String> = remaining_pods.iter().cloned().collect();
+            for name in tracked {
+                if self
+                    .get_workspace_pod_identity_by_name(&name)
+                    .await?
+                    .is_some()
+                {
+                    pods_remaining = true;
+                    resources.push(format!("Pod/{name}"));
+                } else {
+                    remaining_pods.remove(&name);
+                }
+            }
+        } else {
+            let mut pod_names: BTreeSet<String> = self
+                .list_workspace_pod_identities(env_id)
+                .await?
+                .into_iter()
+                .map(|pod| pod.name)
+                .collect();
+            for name in &sandbox_names {
+                if !pod_names.contains(name)
+                    && self
+                        .get_workspace_pod_identity_by_name(name)
+                        .await?
+                        .is_some()
+                {
+                    pod_names.insert(name.clone());
+                }
+            }
+            pods_remaining = !pod_names.is_empty();
+            for name in &pod_names {
+                resources.push(format!("Pod/{name}"));
+            }
+            if controllers_absent && let Some(state) = teardown_state.as_deref_mut() {
+                state.remaining_pods = Some(pod_names);
+            }
         }
 
-        for pvc in self
-            .environment_persistent_volume_claims(env_id, &sandbox_names, recorded_pvc_uid)
-            .await?
+        if let Some(remaining_pvcs) = teardown_state
+            .as_deref_mut()
+            .and_then(|s| s.remaining_pvcs.as_mut())
         {
-            resources.push(format!("PersistentVolumeClaim/{pvc}"));
+            if !remaining_pvcs.is_empty() {
+                if pods_remaining && !final_tick {
+                    // A terminating Pod still holds pvc-protection and guarantees
+                    // another tick; wait until Pods exit (or the final timeout
+                    // tick) before point-GETting the PVC.
+                    for pvc in remaining_pvcs.iter() {
+                        resources.push(format!("PersistentVolumeClaim/{pvc}"));
+                    }
+                } else {
+                    let tracked: Vec<String> = remaining_pvcs.iter().cloned().collect();
+                    let pvcs_api = self.persistent_volume_claims();
+                    for pvc in tracked {
+                        match pvcs_api.get(&pvc).await {
+                            Ok(_) => resources.push(format!("PersistentVolumeClaim/{pvc}")),
+                            Err(kube::Error::Api(error)) if error.code == 404 => {
+                                remaining_pvcs.remove(&pvc);
+                            }
+                            Err(error) => {
+                                return Err(anyhow::anyhow!(
+                                    "get PersistentVolumeClaim {pvc}: {error}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let pvc_names: BTreeSet<String> = self
+                .environment_persistent_volume_claims(env_id, &sandbox_names, recorded_pvc_uid)
+                .await?
+                .into_iter()
+                .collect();
+            for pvc in &pvc_names {
+                resources.push(format!("PersistentVolumeClaim/{pvc}"));
+            }
+            if controllers_absent && let Some(state) = teardown_state.as_deref_mut() {
+                state.remaining_pvcs = Some(pvc_names);
+            }
         }
+
         if prove_confidential_storage_absent {
-            resources.extend(self.confidential_storage_residue(&sandbox_names).await?);
+            let pvcs_proven_absent = teardown_state
+                .as_deref()
+                .is_some_and(TeardownResidueState::pvcs_proven_absent);
+            let skip_pvs = teardown_state
+                .as_deref()
+                .is_some_and(|s| s.confidential_pvs_absent || (!pvcs_proven_absent && !final_tick));
+            if !skip_pvs {
+                let pvs = self.confidential_storage_residue(&sandbox_names).await?;
+                if pvs.is_empty()
+                    && pvcs_proven_absent
+                    && let Some(state) = teardown_state.as_deref_mut()
+                {
+                    state.confidential_pvs_absent = true;
+                }
+                resources.extend(pvs);
+            }
         }
 
         ProvenAbsentAccessResources::collect_access_residue(
             self,
             env_id,
-            proven_absent_access,
+            teardown_state.as_deref_mut().map(|s| &mut s.access),
             &mut resources,
         )
         .await?;
 
         let shadow_hint = per_environment_template.map(super::shadow_warm_pool_name);
-        for (kind, api, hint) in [
-            (
+        if !teardown_state
+            .as_deref()
+            .is_some_and(|s| s.templates_absent)
+        {
+            let templates = environment_owned_objects(
+                &self.templates(),
+                env_id,
                 "SandboxTemplate",
-                self.templates(),
                 per_environment_template,
-            ),
-            ("SandboxWarmPool", self.warm_pools(), shadow_hint.as_deref()),
-        ] {
-            for (name, _) in environment_owned_objects(&api, env_id, kind, hint).await? {
-                resources.push(format!("{kind}/{name}"));
+            )
+            .await?;
+            if templates.is_empty()
+                && let Some(state) = teardown_state.as_deref_mut()
+            {
+                state.templates_absent = true;
+            }
+            for (name, _) in templates {
+                resources.push(format!("SandboxTemplate/{name}"));
+            }
+        }
+        if !teardown_state
+            .as_deref()
+            .is_some_and(|s| s.warm_pools_absent)
+        {
+            let warm_pools = environment_owned_objects(
+                &self.warm_pools(),
+                env_id,
+                "SandboxWarmPool",
+                shadow_hint.as_deref(),
+            )
+            .await?;
+            if warm_pools.is_empty()
+                && let Some(state) = teardown_state
+            {
+                state.warm_pools_absent = true;
+            }
+            for (name, _) in warm_pools {
+                resources.push(format!("SandboxWarmPool/{name}"));
             }
         }
 

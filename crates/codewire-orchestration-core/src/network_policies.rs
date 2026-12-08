@@ -213,6 +213,21 @@ pub struct EnforcedRevision {
     pub at: DateTime<Utc>,
 }
 
+/// Raw columns from `sandbox_egress_enforcement` plus the fresh-bind grace flag
+/// needed to classify [`EnforcementView`] without re-running the full 11-table
+/// environment read query.
+#[derive(Debug, Clone, Default)]
+pub struct RawEgressEnforcement {
+    pub lockdown_refused: Option<bool>,
+    pub state: Option<String>,
+    pub fresh: Option<bool>,
+    pub bind_pending: bool,
+    pub detail: Option<String>,
+    pub revision: Option<i32>,
+    pub digest: Option<Vec<u8>>,
+    pub reported_at: Option<DateTime<Utc>>,
+}
+
 impl EnforcementView {
     /// From the current Pod's enforcement row, against the selected digest.
     /// Orchestration's own lockdown refusal decides first, at any age: it
@@ -226,28 +241,43 @@ impl EnforcementView {
     /// row reads as `Enforcing(None)` while the first post-bind report is in
     /// flight.
     fn from_row(row: &PgRow, selected_digest: &str) -> Result<Self, sqlx::Error> {
-        let lockdown_refused: Option<bool> = row.try_get("egress_lockdown_refused")?;
-        let state: Option<String> = row.try_get("egress_state")?;
-        let fresh: Option<bool> = row.try_get("egress_report_fresh")?;
-        let bind_pending: bool = row.try_get("egress_bind_pending")?;
-        let detail: Option<String> = row.try_get("egress_detail")?;
-        let enforced = if fresh == Some(true) && state.as_deref() == Some("enforced") {
-            let revision: i32 = row.try_get("egress_revision")?;
-            let digest: Vec<u8> = row.try_get("egress_digest")?;
+        let raw = RawEgressEnforcement {
+            lockdown_refused: row.try_get("egress_lockdown_refused")?,
+            state: row.try_get("egress_state")?,
+            fresh: row.try_get("egress_report_fresh")?,
+            bind_pending: row.try_get("egress_bind_pending")?,
+            detail: row.try_get("egress_detail")?,
+            revision: row.try_get("egress_revision")?,
+            digest: row.try_get("egress_digest")?,
+            reported_at: row.try_get("egress_reported_at")?,
+        };
+        Self::from_raw(&raw, selected_digest)
+    }
+
+    /// Classifies [`EnforcementView`] from a [`RawEgressEnforcement`] snapshot
+    /// fetched alongside an environment update (for example TX3).
+    pub fn from_raw(
+        raw: &RawEgressEnforcement,
+        selected_digest: &str,
+    ) -> Result<Self, sqlx::Error> {
+        let enforced = if raw.fresh == Some(true) && raw.state.as_deref() == Some("enforced") {
+            let revision = raw.revision.ok_or_else(corrupt_selection)?;
+            let digest = raw.digest.as_deref().ok_or_else(corrupt_selection)?;
+            let at = raw.reported_at.ok_or_else(corrupt_selection)?;
             Some(EnforcedRevision {
                 revision: stored_revision(revision)?,
-                digest: hex_digest(&digest)?,
-                at: row.try_get("egress_reported_at")?,
+                digest: hex_digest(digest)?,
+                at,
             })
         } else {
             None
         };
         Self::classify(
-            lockdown_refused == Some(true),
-            state.as_deref(),
-            fresh == Some(true),
-            bind_pending,
-            detail.as_deref(),
+            raw.lockdown_refused == Some(true),
+            raw.state.as_deref(),
+            raw.fresh == Some(true),
+            raw.bind_pending,
+            raw.detail.as_deref(),
             enforced,
             selected_digest,
         )
@@ -311,7 +341,7 @@ impl EnvironmentPolicyView {
     }
 
     /// No selection: `open`, by default.
-    fn unselected() -> Self {
+    pub fn unselected() -> Self {
         Self {
             reference: String::new(),
             ..Self::builtin(BuiltinPolicy::Open)

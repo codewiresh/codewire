@@ -1925,6 +1925,7 @@ async fn run_environment_create(
                     daemon_ready,
                     setup_completed: false,
                     inline_claim_marked_done: false,
+                    api_snapshot: None,
                     pod_marks: deferred_pod_marks,
                 }));
             }
@@ -2039,6 +2040,21 @@ impl ReconciledRuntime {
     }
 }
 
+/// Committed row timestamps, generation, setup status, and egress enforcement
+/// snapshot returned directly by direct-warm TX3 so inline `CreateEnvironment`
+/// can construct its API response without a redundant post-TX3 11-table
+/// `LEFT JOIN` reload (#7140).
+#[derive(Debug, Clone)]
+pub struct DirectCreateApiSnapshot {
+    pub state_changed_at: chrono::NaiveDateTime,
+    pub started_at: Option<chrono::NaiveDateTime>,
+    pub shutdown_at: Option<chrono::NaiveDateTime>,
+    pub operation_generation: i64,
+    pub setup_phase: i32,
+    pub setup_complete: bool,
+    pub egress_enforcement: crate::network_policies::RawEgressEnforcement,
+}
+
 /// What a create that handed over at `publish_setup` tells a setup in the
 /// same activity (#3684): the runtime it reconciled for that last ready
 /// action, and the Pod its `access_ready` fully proved, if any.
@@ -2058,6 +2074,9 @@ pub struct CreateHandover {
     /// Whether an active inline warm-create generation claim was already
     /// marked `inline-create-done:*` atomically inside TX3.
     inline_claim_marked_done: bool,
+    /// Committed API-facing fields from TX3 so inline create avoids a
+    /// redundant post-TX3 `load_api_environment` 11-table `LEFT JOIN`.
+    api_snapshot: Option<DirectCreateApiSnapshot>,
     /// A warm member's start marks, not yet written.
     pod_marks: Option<DeferredPodMarks>,
 }
@@ -2132,6 +2151,13 @@ impl CreateHandover {
     /// `inline-create-done:*` atomically inside create's final transaction.
     pub fn inline_claim_marked_done(&self) -> bool {
         self.inline_claim_marked_done
+    }
+
+    /// Committed TX3 API-facing fields when TX3 finalized the environment
+    /// inline, allowing callers to update their in-memory `Environment`
+    /// without an extra 11-table `LEFT JOIN` round-trip.
+    pub fn api_snapshot(&self) -> Option<&DirectCreateApiSnapshot> {
+        self.api_snapshot.as_ref()
     }
 }
 
@@ -4089,6 +4115,7 @@ mod tests {
             daemon_ready: false,
             setup_completed: false,
             inline_claim_marked_done: false,
+            api_snapshot: None,
             pod_marks: None,
         };
         assert!(handover(Some(BOUND_POD)).proved_its_runtime());
@@ -4113,6 +4140,7 @@ mod tests {
             daemon_ready: true,
             setup_completed: false,
             inline_claim_marked_done: false,
+            api_snapshot: None,
             pod_marks: None,
         };
         let live = Some((BOUND_POD, 7));

@@ -17,7 +17,11 @@ use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
 
 use crate::api::ApiState;
 use crate::api::create::{CreateEnvironmentBody, RecordedRuntime};
-use crate::api::environments::{ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, scan_environment};
+use crate::api::environments::{
+    ENV_SELECT_COLS, ENV_SELECT_JOINS, Environment, format_time, scan_environment,
+    shutdown_deadline_string,
+};
+use crate::api::network_policies::EnforcementView;
 use crate::quota::OrgQuotaState;
 use crate::runtime::{Placement, RenderingIntent};
 use crate::worker::activity_authority::{
@@ -31,9 +35,9 @@ use crate::worker::create::direct_warm::{
 };
 use crate::worker::create::inline_warm::InlineWarmSeed;
 use crate::worker::create::{
-    CreateHandover, environment_rendering_intent, handle_environment_create_before_setup_inline,
-    load_environment_template_config_for_runtime, pool_route,
-    resolve_environment_template_config_in_memory,
+    CreateHandover, DirectCreateApiSnapshot, environment_rendering_intent,
+    handle_environment_create_before_setup_inline, load_environment_template_config_for_runtime,
+    pool_route, resolve_environment_template_config_in_memory,
 };
 use crate::worker::env_data::{
     EnvironmentRow, PlainInlineEnvironmentInput, load_environment_for_candidate_generation,
@@ -524,9 +528,11 @@ async fn finalize_inline_create_outcome(
     create_payload: JobPayload,
 ) -> InlineWarmOutcome {
     let mut inline_claim_done_in_tx3 = false;
+    let mut tx3_api_snapshot: Option<DirectCreateApiSnapshot> = None;
     let outcome = match result {
         Ok(Ok(Some(handover))) if handover.setup_completed() => {
             inline_claim_done_in_tx3 = handover.inline_claim_marked_done();
+            tx3_api_snapshot = handover.api_snapshot().cloned();
             InlineWarmOutcome::Completed(None)
         }
         Ok(Ok(Some(handover))) => {
@@ -567,6 +573,13 @@ async fn finalize_inline_create_outcome(
 
     if matches!(outcome, InlineWarmOutcome::Completed(_)) {
         if inline_claim_done_in_tx3 {
+            if let Some(updated) = tx3_api_snapshot
+                .as_ref()
+                .filter(|_| env.network.is_none() && env.tailscale.is_none())
+                .and_then(|snapshot| apply_tx3_completion_snapshot(env, snapshot))
+            {
+                return InlineWarmOutcome::Completed(Some(Box::new(updated)));
+            }
             return match crate::api::create::load_api_environment(&wctx.pool, &env.id).await {
                 Ok(updated) => InlineWarmOutcome::Completed(updated.map(Box::new)),
                 Err(error) => {
@@ -602,6 +615,39 @@ async fn finalize_inline_create_outcome(
         tracing::warn!(env = %env.id, error = %format!("{error:#}"), "failed to mark inline warm create done");
     }
     outcome
+}
+
+/// Applies the committed TX3 snapshot onto the freshly inserted `Environment`
+/// so inline direct-warm creates avoid a redundant post-TX3 11-table
+/// `LEFT JOIN` reload (`load_api_environment`) while maintaining exact response
+/// field parity (#7140).
+pub(super) fn apply_tx3_completion_snapshot(
+    env: &Environment,
+    snapshot: &DirectCreateApiSnapshot,
+) -> Option<Environment> {
+    let operation_generation = u64::try_from(snapshot.operation_generation).ok()?;
+    let mut updated = env.clone();
+    updated.state = "running".to_owned();
+    updated.error_reason = None;
+    updated.error_code = None;
+    updated.state_changed_at = format_time(snapshot.state_changed_at);
+    updated.started_at = snapshot.started_at.map(format_time);
+    updated.stopped_at = None;
+    updated.shutdown_at = shutdown_deadline_string(snapshot.shutdown_at);
+    updated.operation_generation = operation_generation;
+    updated.setup_phase = snapshot.setup_phase;
+    updated.setup_complete = snapshot.setup_complete;
+    updated.setup_error = None;
+    if let Some(policy) = updated.network_policy.as_mut() {
+        match EnforcementView::from_raw(&snapshot.egress_enforcement, &policy.digest) {
+            Ok(enforcement) => policy.enforcement = enforcement,
+            Err(error) => {
+                tracing::error!(%error, "environment network policy selection does not decode");
+                updated.network_policy = None;
+            }
+        }
+    }
+    Some(updated)
 }
 
 /// Marks an active inline warm-create claim done and reloads the published API
@@ -660,5 +706,167 @@ mod tests {
             inline_bytes < 1024,
             "try_inline_warm_create future grew to {inline_bytes} bytes"
         );
+    }
+
+    fn sample_plain_environment() -> Environment {
+        Environment {
+            id: "env-tx3-1".to_owned(),
+            org_id: "org-1".to_owned(),
+            created_by: "user-1".to_owned(),
+            visibility: crate::api::environments::EnvironmentVisibility::Private,
+            preset_id: None,
+            env_type: "sandbox".to_owned(),
+            name: Some("env-abcd".to_owned()),
+            state: "creating".to_owned(),
+            desired_state: "started".to_owned(),
+            error_reason: Some("stale-reason".to_owned()),
+            error_code: Some("stale-code".to_owned()),
+            stop_reason: None,
+            idle_stop_seconds: 1800,
+            idle_suspend_seconds: 0,
+            suspended_at: None,
+            idle_hibernate_seconds: 0,
+            hibernated_at: None,
+            hibernate_reason: None,
+            hibernate_fallback_reason: None,
+            restarted_at: None,
+            restart_cause: None,
+            host: None,
+            recoverable: false,
+            state_changed_at: "2026-12-08T08:00:00Z".to_owned(),
+            retry_count: 0,
+            setup_phase: 0,
+            setup_complete: false,
+            operation_generation: 0,
+            source_selection: None,
+            setup_error: Some("stale-setup-error".to_owned()),
+            ttl_seconds: Some(3600),
+            shutdown_at: Some("2026-12-08T09:00:00Z".to_owned()),
+            cpu_millicores: 1000,
+            memory_mb: 1024,
+            disk_gb: 120,
+            isolation_tier: "standard".to_owned(),
+            total_running_seconds: 0,
+            created_at: "2026-12-08T08:00:00Z".to_owned(),
+            started_at: None,
+            stopped_at: Some("2026-12-08T07:59:00Z".to_owned()),
+            destroyed_at: None,
+            protected: false,
+            deletion_requested_at: None,
+            deletion_grace_until: None,
+            preset_name: None,
+            network: None,
+            network_state: None,
+            network_failure: None,
+            ports: Vec::new(),
+            network_policy: Some(crate::api::network_policies::EnvironmentPolicyView::unselected()),
+            tailscale: None,
+            labels: Default::default(),
+        }
+    }
+
+    #[test]
+    fn apply_tx3_completion_snapshot_updates_all_committed_fields_and_enforcement() {
+        use crate::api::network_policies::{
+            EnforcedRevision, FailedClosedReason, RawEgressEnforcement,
+        };
+        use chrono::{DateTime, NaiveDate, Utc};
+        use codewire_egress_policy::BuiltinPolicy;
+
+        let env = sample_plain_environment();
+        let state_changed_at = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(8, 1, 2)
+            .unwrap();
+        let started_at = state_changed_at;
+        let shutdown_at = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_micro_opt(9, 1, 2, 123456)
+            .unwrap();
+
+        // 1. Fresh bind grace with no enforcement row yet -> Enforcing(None).
+        let snap_pending = DirectCreateApiSnapshot {
+            state_changed_at,
+            started_at: Some(started_at),
+            shutdown_at: Some(shutdown_at),
+            operation_generation: 1,
+            setup_phase: 2,
+            setup_complete: true,
+            egress_enforcement: RawEgressEnforcement {
+                lockdown_refused: Some(false),
+                state: None,
+                fresh: None,
+                bind_pending: true,
+                detail: None,
+                revision: None,
+                digest: None,
+                reported_at: None,
+            },
+        };
+        let updated = apply_tx3_completion_snapshot(&env, &snap_pending).unwrap();
+        assert_eq!(updated.state, "running");
+        assert_eq!(updated.error_reason, None);
+        assert_eq!(updated.error_code, None);
+        assert_eq!(updated.setup_error, None);
+        assert_eq!(updated.stopped_at, None);
+        assert_eq!(updated.state_changed_at, "2026-12-08T08:01:02Z");
+        assert_eq!(updated.started_at.as_deref(), Some("2026-12-08T08:01:02Z"));
+        assert_eq!(
+            updated.shutdown_at.as_deref(),
+            Some("2026-12-08T09:01:02.123456Z")
+        );
+        assert_eq!(updated.operation_generation, 1);
+        assert_eq!(updated.setup_phase, 2);
+        assert!(updated.setup_complete);
+        assert_eq!(
+            updated.network_policy.as_ref().unwrap().enforcement,
+            EnforcementView::Enforcing(None)
+        );
+
+        // 2. Fresh matching enforcement report -> Enforced(EnforcedRevision).
+        let open_digest = BuiltinPolicy::Open.compile().digest().as_bytes().to_vec();
+        let reported_at = DateTime::<Utc>::from_naive_utc_and_offset(started_at, Utc);
+        let snap_enforced = DirectCreateApiSnapshot {
+            egress_enforcement: RawEgressEnforcement {
+                lockdown_refused: Some(false),
+                state: Some("enforced".to_owned()),
+                fresh: Some(true),
+                bind_pending: true,
+                detail: None,
+                revision: Some(0),
+                digest: Some(open_digest),
+                reported_at: Some(reported_at),
+            },
+            ..snap_pending.clone()
+        };
+        let enforced = apply_tx3_completion_snapshot(&env, &snap_enforced).unwrap();
+        assert_eq!(
+            enforced.network_policy.as_ref().unwrap().enforcement,
+            EnforcementView::Enforced(EnforcedRevision {
+                revision: 0,
+                digest: BuiltinPolicy::Open.digest_hex().to_owned(),
+                at: reported_at,
+            })
+        );
+
+        // 3. Lockdown refusal always takes precedence over bind_pending.
+        let snap_refused = DirectCreateApiSnapshot {
+            egress_enforcement: RawEgressEnforcement {
+                lockdown_refused: Some(true),
+                bind_pending: true,
+                ..Default::default()
+            },
+            ..snap_pending.clone()
+        };
+        let refused = apply_tx3_completion_snapshot(&env, &snap_refused).unwrap();
+        assert_eq!(
+            refused.network_policy.as_ref().unwrap().enforcement,
+            EnforcementView::FailedClosed(FailedClosedReason::LockdownNotApplied)
+        );
+
+        // 4. Negative generation fails closed (caller falls back to load_api_environment).
+        let mut bad_gen = snap_pending;
+        bad_gen.operation_generation = -1;
+        assert!(apply_tx3_completion_snapshot(&env, &bad_gen).is_none());
     }
 }

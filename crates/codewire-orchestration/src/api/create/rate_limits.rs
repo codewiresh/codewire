@@ -79,12 +79,23 @@ async fn resolve_create_rate_limit_tier(pool: &PgPool, org_id: &str) -> AppResul
 /// selecting the fallback default from `org_id`'s billing state in Postgres
 /// while preserving `rate_limit_overrides` and `rate_limit_settings`
 /// precedence and leader/follower batch coalescing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn take_create_limits(
     pool: &PgPool,
     user_id: &str,
     org_id: &str,
 ) -> AppResult<()> {
     let tier = resolve_create_rate_limit_tier(pool, org_id).await?;
+    take_create_limits_for_tier(pool, user_id, tier).await
+}
+
+/// Counts one Sandbox create against both rate limits using an already-loaded
+/// organization billing tier from the pre-insert admission query (#7140).
+pub(crate) async fn take_create_limits_for_tier(
+    pool: &PgPool,
+    user_id: &str,
+    tier: DefaultTier,
+) -> AppResult<()> {
     for limit in [
         &rate_limit::SANDBOX_CREATE,
         &rate_limit::SANDBOX_CREATE_HOURLY,

@@ -120,42 +120,23 @@ pub const NO_QUOTA: OrgQuota = OrgQuota {
 };
 
 #[derive(Debug, sqlx::FromRow)]
-struct OrgQuotaRow {
-    rate_card: String,
-    max_concurrent_environments: Option<i32>,
-    max_concurrent_sandbox: Option<i32>,
-    max_cpu_millicores: Option<i32>,
-    max_memory_mb: Option<i32>,
-    plan_key: Option<String>,
-    plan_max_concurrent_sandboxes: Option<i32>,
+pub struct OrgQuotaRow {
+    pub rate_card: String,
+    pub max_concurrent_environments: Option<i32>,
+    pub max_concurrent_sandbox: Option<i32>,
+    pub max_cpu_millicores: Option<i32>,
+    pub max_memory_mb: Option<i32>,
+    pub plan_key: Option<String>,
+    pub plan_max_concurrent_sandboxes: Option<i32>,
 }
 
-/// An organization's limits (#3381): none on the Unlimited rate card;
-/// otherwise its own quota (#3597), else the administrator defaults (#3583).
-/// A failed read of the card, the organization's quota or the defaults is an
-/// error, never looser limits: admission turns it into the retryable
-/// `quota_unavailable` refusal (#3256).
-pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx::Error> {
-    match sqlx::query_as::<_, OrgQuotaRow>(
-        r#"SELECT o.rate_card,
-                  q.max_concurrent_environments,
-                  q.max_concurrent_sandbox,
-                  q.max_cpu_millicores,
-                  q.max_memory_mb,
-                  d.plan_key,
-                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes
-           FROM organizations o
-           LEFT JOIN environment_quotas q ON q.org_id = o.id
-           LEFT JOIN org_subscriptions os
-             ON os.org_id = o.id
-            AND os.status IN ('active', 'trialing', 'past_due')
-           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
-           WHERE o.id = $1"#,
-    )
-    .bind(org_id)
-    .fetch_optional(pool)
-    .await?
-    {
+/// Resolves an organization's effective [`OrgQuota`] from an already-fetched
+/// [`OrgQuotaRow`], consulting `environment_quota_defaults` only when needed.
+pub async fn resolve_org_quota_row(
+    pool: &PgPool,
+    row: Option<OrgQuotaRow>,
+) -> Result<OrgQuota, sqlx::Error> {
+    match row {
         Some(row) if row.rate_card == UNLIMITED_RATE_CARD => Ok(NO_QUOTA),
         Some(OrgQuotaRow {
             max_concurrent_environments: Some(envs),
@@ -174,11 +155,11 @@ pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx
             plan_max_concurrent_sandboxes,
             ..
         }) => {
-            let defaults = quota_defaults(pool).await?;
-            let concurrent = plan_max_concurrent_sandboxes.unwrap_or(-1);
             if plan_key == "max" {
                 Ok(NO_QUOTA)
             } else {
+                let defaults = quota_defaults(pool).await?;
+                let concurrent = plan_max_concurrent_sandboxes.unwrap_or(-1);
                 Ok(OrgQuota {
                     max_concurrent_environments: concurrent,
                     max_concurrent_sandbox: concurrent,
@@ -188,6 +169,51 @@ pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx
         }
         _ => quota_defaults(pool).await,
     }
+}
+
+/// An organization's limits (#3381): none on the Unlimited rate card;
+/// otherwise its own quota (#3597), else the administrator defaults (#3583).
+/// A failed read of the card, the organization's quota or the defaults is an
+/// error, never looser limits: admission turns it into the retryable
+/// `quota_unavailable` refusal (#3256).
+pub async fn get_org_quota(pool: &PgPool, org_id: &str) -> Result<OrgQuota, sqlx::Error> {
+    let row = sqlx::query_as::<_, OrgQuotaRow>(
+        r#"SELECT o.rate_card,
+                  q.max_concurrent_environments,
+                  q.max_concurrent_sandbox,
+                  q.max_cpu_millicores,
+                  q.max_memory_mb,
+                  d.plan_key,
+                  d.max_concurrent_sandboxes AS plan_max_concurrent_sandboxes
+           FROM organizations o
+           LEFT JOIN environment_quotas q ON q.org_id = o.id
+           LEFT JOIN org_subscriptions os
+             ON os.org_id = o.id
+            AND os.status IN ('active', 'trialing', 'past_due')
+           LEFT JOIN billing_plan_definitions d ON d.plan_key = os.plan
+           WHERE o.id = $1"#,
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?;
+    resolve_org_quota_row(pool, row).await
+}
+
+/// Resolves an already-fetched [`OrgQuotaRow`] into admission limits, mapping
+/// any defaults read failure to the retryable `quota_unavailable` refusal.
+pub async fn admission_quota_from_row(
+    pool: &PgPool,
+    org_id: &str,
+    row: Option<OrgQuotaRow>,
+) -> Result<OrgQuota, AppError> {
+    resolve_org_quota_row(pool, row).await.map_err(|error| {
+        tracing::warn!(org_id, %error, "quota check: failed to read the organization's limits");
+        coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quota_unavailable",
+            "the environment quota could not be checked; retry in a moment",
+        )
+    })
 }
 
 /// The limits a create, start or resize is admitted against, or the
