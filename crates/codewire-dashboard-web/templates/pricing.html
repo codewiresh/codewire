@@ -142,7 +142,7 @@
           <h3 id="plan-payg-title">Pay as you go</h3>
           <p class="pricing-plan-price">$0 / month</p>
         </header>
-        <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of compute when you sign up. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run. Card required.</p>
+        <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up — no card required to start. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run{% if signup_credit.is_none() %}. Card required{% endif %}.</p>
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>Up to 10 concurrent sandboxes</li>
@@ -481,7 +481,7 @@
         </div>
 
         <p class="pricing-calc-note">Billed per second on the sandbox’s size while it runs. A month is 730 hours.</p>
-        <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-calculator">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of compute{% else %}Start building{% endif %}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-calculator">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of free compute{% else %}Start building{% endif %}<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
       </div>
     </form>
     {%- else -%}
@@ -505,7 +505,7 @@
       <div><dt>Are Credentials + Secrets Proxy and Network Egress Controls on every plan?</dt><dd>Yes. Both are included on every level — Local, Pay as you go, Pro, Max, Ultra, and Custom. Security controls are never gated behind an enterprise tier.</dd></div>
       <div><dt>Where do the sandboxes run?</dt><dd>On a private network of bare-metal machines in Amsterdam, Netherlands, and Frankfurt, Germany. Locations in the US are coming soon.</dd></div>
       <div><dt>How does billing work?</dt><dd>Your organization keeps a balance. Running sandboxes draw it down per second at the rates above. Paid plans include a monthly compute allowance.</dd></div>
-      <div><dt>What do I get for free?</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of compute when you sign up, and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
+      <div><dt>What do I get for free?</dt><dd>{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up (no card required to start), and local sandboxes are always free.{% else %}Local sandboxes are always free. In the cloud you pay only while your sandboxes run.{% endif %} Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
       <div><dt>What happens if my balance runs out?</dt><dd>Without a card, or if a top-up fails, new sandboxes and starts are refused at once, and running sandboxes stop after 24 hours. Their storage is kept.</dd></div>
       <div><dt>Do credits expire?</dt><dd>No.</dd></div>
       <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and teammates are included within your plan’s limit (unlimited on Max, Ultra, and Custom).</dd></div>
@@ -516,7 +516,7 @@
   <div class="home-finale" data-st="5" data-st-key="end">
     <section class="tile tile--light cta-strip" aria-labelledby="access-title">
       <div class="cta-left">
-        <h2 id="access-title">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of compute.{% else %}Start building.{% endif %}</h2>
+        <h2 id="access-title">{% if let Some(credit) = signup_credit %}Start with {{ credit }} of free compute.{% else %}Start building.{% endif %}</h2>
         <p>Sign up to set up your organization and billing now. Local sandboxes stay free forever.</p>
       </div>
       <div class="cta-right">

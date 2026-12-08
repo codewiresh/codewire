@@ -1249,7 +1249,7 @@ pub(crate) struct OnboardingBillingFacts {
     pub(crate) billing_enabled: bool,
     pub(crate) has_active_plan: bool,
     pub(crate) has_payment_method: bool,
-    pub(crate) has_credit: bool,
+    pub(crate) credit_balance: Option<String>,
     pub(crate) pending_plan: String,
     pub(crate) cloud_activation_pending: bool,
     pub(crate) stripe_publishable_key: String,
@@ -1277,13 +1277,13 @@ pub(crate) async fn onboarding_billing_facts(
         })?
         .into_owned();
     let has_active_plan = overview_has_active_plan(&overview);
-    let has_credit = overview.credit_balance_nano_eur > 0;
+    let credit_balance = signup_credit_text(overview.credit_balance_nano_eur);
     if !overview.billing_enabled {
         return Ok(OnboardingBillingFacts {
             billing_enabled: false,
             has_active_plan,
             has_payment_method: false,
-            has_credit,
+            credit_balance,
             pending_plan: overview.pending_plan,
             cloud_activation_pending: overview.cloud_activation_pending,
             stripe_publishable_key: String::new(),
@@ -1308,7 +1308,7 @@ pub(crate) async fn onboarding_billing_facts(
         billing_enabled: overview.billing_enabled,
         has_active_plan,
         has_payment_method: overview.has_payment_method,
-        has_credit,
+        credit_balance,
         pending_plan: overview.pending_plan,
         cloud_activation_pending: overview.cloud_activation_pending,
         stripe_publishable_key: publishable_key,
@@ -2100,15 +2100,16 @@ mod tests {
         assert!(off.contains("<h2 id=\"access-title\">Start building.</h2>"));
         assert!(off.contains("Local sandboxes are always free."));
 
-        let on = render(Some("$10"));
+        let on = render(Some("$20"));
         assert!(on.contains(
-            "$10 of compute when you sign up. Then pay per second, only while your sandboxes run. Card required."
+            "$20 of free compute when you sign up — no card required to start. Then pay per second, only while your sandboxes run."
         ));
-        assert!(on.contains("Start with $10 of compute<svg"));
-        assert!(on.contains("<h2 id=\"access-title\">Start with $10 of compute.</h2>"));
-        assert!(
-            on.contains("$10 of compute when you sign up, and local sandboxes are always free.")
-        );
+        assert!(!on.contains("Card required."));
+        assert!(on.contains("Start with $20 of free compute<svg"));
+        assert!(on.contains("<h2 id=\"access-title\">Start with $20 of free compute.</h2>"));
+        assert!(on.contains(
+            "$20 of free compute when you sign up (no card required to start), and local sandboxes are always free."
+        ));
     }
 
     #[test]

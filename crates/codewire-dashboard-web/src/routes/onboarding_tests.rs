@@ -439,7 +439,7 @@ fn all_five_onboarding_templates_render_close_button_and_clickable_step_dots() {
                 chrome: &c2,
                 billing_enabled: true,
                 has_payment_method: false,
-                has_credit: false,
+                credit_balance: None,
                 waiting_activation: false,
                 selected_plan: "",
                 stripe_publishable_key: "",
@@ -1656,7 +1656,7 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
         chrome: &c2,
         billing_enabled: true,
         has_payment_method: false,
-        has_credit: false,
+        credit_balance: Some("$20"),
         waiting_activation: true,
         selected_plan: "pro",
         stripe_publishable_key: "pk_test_synthetic",
@@ -1665,6 +1665,8 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     .render()
     .unwrap();
     assert!(plan.contains("$0 charged today"));
+    assert!(plan.contains("You have $20 of free compute ready when activated"));
+    assert!(plan.contains("$20 free credit ready"));
     assert!(plan.contains("Skip for now — don’t add a card today"));
     assert!(plan.contains("Skip adding a card"));
     assert!(plan.contains("cw-onboarding-plan--selected"));
@@ -1677,6 +1679,32 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(plan.contains(r#"data-card-plan="payg""#));
     assert!(!plan.contains("SetupIntent"));
     assert!(!plan.contains("setup intent"));
+
+    // Active account with $20 sign-up credit and no saved card (#7411):
+    // Step 2 shows the $20 free compute credit, PAYG still opens the card
+    // modal to ask for a card ($0 charged today), and both skip actions stay
+    // available so the user can skip adding a card.
+    let active_with_credit = OnboardingPlanTemplate {
+        chrome: &c2,
+        billing_enabled: true,
+        has_payment_method: false,
+        credit_balance: Some("$20"),
+        waiting_activation: false,
+        selected_plan: "",
+        stripe_publishable_key: "pk_test_synthetic",
+        error: "",
+    }
+    .render()
+    .unwrap();
+    assert!(active_with_credit.contains("You have $20 of free cloud compute ready to use."));
+    assert!(active_with_credit.contains("$20 free credit ready"));
+    assert!(active_with_credit.contains(r#"data-dialog-open="payg-card-dialog""#));
+    assert!(active_with_credit.contains(r#"data-card-plan="payg""#));
+    assert!(
+        active_with_credit.contains("You already have $20 of free compute ($0 charged today).")
+    );
+    assert!(active_with_credit.contains("Skip for now — don’t add a card today"));
+    assert!(active_with_credit.contains("Skip adding a card"));
 
     let c6 = make_chrome(6);
     let cli_waiting = OnboardingCliTemplate {

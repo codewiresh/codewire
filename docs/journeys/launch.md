@@ -169,9 +169,13 @@ to give. The email and password steps, from sign-up through verification, are
      walk can sign up with it again.
 - **Gotchas:**
   - The sign-up credit is a platform setting, `signup_credit_cents`, that
-    starts at 0. A new organization gets it once, when it is created, and
-    sees it as the balance on its Billing page. While it is 0, a balance of
-    0 is the correct result and proves nothing about the grant.
+    defaults to `2000` ($20; #7411). Each user account gets it once on their
+    first organization created while the setting is above `0` (recorded durably
+    on `users.signup_credit_granted_at`), and sees it as the balance on its
+    Billing page; skipping adding a card in onboarding lets it create and run
+    cloud Sandboxes on that credit immediately. If an admin sets
+    `signup_credit_cents` to `0`, a balance of 0 is the correct result and
+    proves nothing about the grant.
   - Only a real GitHub or Google account proves the provider states.
 - **Observed:**
   - Dev, 2026-11-11, at `91d8c52e2` (#4062): the login page showed both

@@ -326,10 +326,12 @@ Billing is disabled unless `STRIPE_SECRET_KEY` is set.
 
 The sign-up credit is not a deployment setting. A platform admin sets it on
 the admin Billing page, under Billing Settings, as `signup_credit_cents`: the
-euro cents a new organization is granted once when it is created, from 0 (off,
-the default) to 100000 (EUR 1,000). Each change is audited. Existing
-organizations keep what they have, and the pricing page mentions a sign-up
-credit only while it is above 0.
+USD cents a user account is granted once when creating their first organization
+while the setting is above 0, from 0 (off) to 100000 ($1,000), defaulting to
+2000 ($20; #7411). Eligibility is recorded durably on the user account so
+additional or recreated organizations do not receive a second grant. Each
+change is audited. Existing organizations keep what they have, and the pricing
+page mentions a sign-up credit only while it is above 0.
 
 With Stripe configured, every billing replica checks its webhook endpoint at
 startup and then hourly, using its own key. It lists the account's webhook

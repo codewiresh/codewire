@@ -133,6 +133,7 @@ mod tests {
     mod secret_project_environments;
     mod session_mutation;
     mod setup_owner_workflow_run;
+    mod signup_credit_default_20_usd;
     mod signup_credit_setting;
     mod ssh;
     mod ssh_host_keys;
@@ -151,9 +152,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0105.
+    // (which equals the 41-migration history it replaced), 0002 to 0106.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "73a2e37e6e7b629fb74add46109e6e855a62308cd40b6e57bb31888425994714";
+        "23121f688c365922b1903f467ab66c2646659187c4f8311c8ba34863f38dd64b";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -385,6 +386,8 @@ mod tests {
     const APPLIED_SENDBLUE_CONFIRMATION_CHECKSUM: &str = "2fb748f1ad3f0d52565f8890d2abb37ded43a15f42b386c039e0db6aa90400cc55f9729a3264b3ebb8dc17d65f3358fe";
     // SHA-384 of 0105_billing_plan_ultra_and_concurrency.sql (#7412).
     const APPLIED_BILLING_PLAN_ULTRA_CHECKSUM: &str = "35467d356843a04504a7420e0ca7f458c7d4fc26c2e926beee236d8badc1c8b3bade19660f65a0420bb29822298b074a";
+    // SHA-384 of 0106_signup_credit_default_20_usd.sql (#7411).
+    const APPLIED_SIGNUP_CREDIT_DEFAULT_20_USD_CHECKSUM: &str = "9aa4c96db7b0f0e6f3ac0f1da36f4645a39927dc9607f613504a05353c0411bf489b975b09acbfa2f49595d732419434";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1573,6 +1576,7 @@ mod tests {
             (103, APPLIED_ORGANIZATION_HAS_PAYMENT_METHOD_CHECKSUM),
             (104, APPLIED_SENDBLUE_CONFIRMATION_CHECKSUM),
             (105, APPLIED_BILLING_PLAN_ULTRA_CHECKSUM),
+            (106, APPLIED_SIGNUP_CREDIT_DEFAULT_20_USD_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1742,8 +1746,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 105
-                    && first.iter().map(|migration| migration.0).eq(1..=105)
+                first.len() == 106
+                    && first.iter().map(|migration| migration.0).eq(1..=106)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

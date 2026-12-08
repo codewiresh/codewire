@@ -57,6 +57,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-switch-and-cancel` | observed 2026-12-08 (`77066b9dfb`, #6659; `past_due` failed renewal not induced live) | not yet observed |
 | `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
+| `billing-signup-credit` | not yet observed (#7411) | not yet observed (#7411) |
 
 ## Before the walk
 
@@ -860,3 +861,30 @@ Issue: #7338. The configuration and precedence rules are in
       1,000 cap exhaustion, 100-way concurrent burst, and explicit
       `rate_limit_overrides` precedence.
   - Production: not yet observed.
+
+## 18. `billing-signup-credit`: $20 free compute on signup without adding a card
+
+- **Entry points:** creating a new organization during first-run onboarding
+  (`/onboarding/workspace` → `/{slug}/onboarding/plan`), then skipping adding
+  a card (**Skip for now — don’t add a card today** or **Skip adding a card**
+  inside the PAYG card modal), and visiting `/{slug}/billing/` and `/{slug}/`
+  (#7411).
+- **States to exercise:**
+  - default platform setting `signup_credit_cents = 2000` ($20): the user's
+    first organization immediately receives a single idempotent `grant` row of
+    `20_000_000_000` nano-units (`idempotency_key = 'signup_credit'`) in
+    `billing_credit_ledger` and claims `users.signup_credit_granted_at` so
+    additional or recreated organizations by the same user receive `$0`;
+  - onboarding Step 2 shows the `$20` free compute credit, still opens the card
+    modal when choosing **Pay as you go** without a card on file, and allows
+    skipping adding a card;
+  - after skipping the card, the Billing page shows `$20.00` compute credit and
+    no saved payment method, and creating a cloud Sandbox succeeds immediately
+    without a card, drawing usage from the `$20` balance.
+- **Proof:** `billing_credit_ledger` holds exactly one `signup_credit` row for
+  the organization (`amount_nano_eur = 20000000000`), `GetBillingOverview`
+  reports `$20.00` with `has_payment_method = false`, and `CreateEnvironment`
+  admits a cloud Sandbox.
+- **Observed:**
+  - Dev: not yet observed (#7411).
+  - Production: not yet observed (#7411).

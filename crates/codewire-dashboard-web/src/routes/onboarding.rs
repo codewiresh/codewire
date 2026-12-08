@@ -789,7 +789,7 @@ pub(super) async fn plan_page(
             chrome: &chrome,
             billing_enabled: facts.billing_enabled,
             has_payment_method: facts.has_payment_method,
-            has_credit: facts.has_credit,
+            credit_balance: facts.credit_balance.as_deref(),
             waiting_activation,
             selected_plan,
             stripe_publishable_key: &facts.stripe_publishable_key,

@@ -19,9 +19,9 @@
         <header class="cw-onboarding-header">
           <h1 id="onboarding-plan-title">{% if waiting_activation %}Choose your plan{% else %}Choose a plan to unlock Cloud{% endif %}</h1>
           {% if waiting_activation %}
-          <p class="cw-onboarding-subtitle">$0 charged today — your card won’t be billed until your account is activated. Local VMs stay free forever.</p>
+          <p class="cw-onboarding-subtitle">{% if let Some(credit) = credit_balance %}$0 charged today — your card won’t be billed until your account is activated. You have {{ credit }} of free compute ready when activated, and local VMs stay free forever.{% else %}$0 charged today — your card won’t be billed until your account is activated. Local VMs stay free forever.{% endif %}</p>
           {% else %}
-          <p class="cw-onboarding-subtitle">Every plan includes monthly cloud compute. Local VMs stay free forever.</p>
+          <p class="cw-onboarding-subtitle">{% if let Some(credit) = credit_balance %}You have {{ credit }} of free cloud compute ready to use. Add a card or choose a plan now, or skip for now. Local VMs stay free forever.{% else %}Every plan includes monthly cloud compute. Local VMs stay free forever.{% endif %}</p>
           {% endif %}
         </header>
         {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
@@ -121,10 +121,10 @@
                 <li><strong>Pay per second</strong></li>
                 <li>Up to 10 sandboxes</li>
                 <li>No monthly fee</li>
-                <li>{% if has_credit %}Credits on file{% else %}Card optional today{% endif %}</li>
+                <li>{% if let Some(credit) = credit_balance %}{{ credit }} free credit ready{% else %}Card optional today{% endif %}</li>
               </ul>
             </div>
-            {% if !billing_enabled || has_payment_method || has_credit || stripe_publishable_key.is_empty() %}
+            {% if !billing_enabled || has_payment_method || stripe_publishable_key.is_empty() %}
             <form class="cw-onboarding-plan-action" method="post" action="/{{ chrome.org_slug }}/onboarding/plan/_actions/choose">
               <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
               <input type="hidden" name="plan" value="payg">
@@ -133,7 +133,7 @@
             </form>
             {% else %}
             <div class="cw-onboarding-plan-action">
-              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="payg" data-card-title="{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}" data-card-subtitle="{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated and you run cloud sandboxes.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second, or skip adding a card for now.{% endif %}" data-card-show-top-up="true" data-umami-event="onboarding-plan-select" data-umami-event-plan="payg" data-umami-event-waiting="{{ waiting_activation }}">Choose PAYG</button>
+              <button class="cw-button cw-button--outline cw-button--pill" type="button" data-dialog-open="payg-card-dialog" data-card-plan="payg" data-card-title="{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}" data-card-subtitle="{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated and you run cloud sandboxes.{% else if let Some(credit) = credit_balance %}You already have {{ credit }} of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out, or skip adding a card for now.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second, or skip adding a card for now.{% endif %}" data-card-show-top-up="true" data-umami-event="onboarding-plan-select" data-umami-event-plan="payg" data-umami-event-waiting="{{ waiting_activation }}">Choose PAYG</button>
             </div>
             {% endif %}
           </article>
@@ -158,7 +158,7 @@
         <input type="hidden" name="plan" value="payg" data-card-plan-input>
         <header class="cw-dialog-header">
           <h2 id="payg-card-title" data-card-dialog-title>{% if waiting_activation %}Save a card for Pay as you go{% else %}Add a card for Pay as you go{% endif %}</h2>
-          <p class="cw-muted" data-card-dialog-subtitle>{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
+          <p class="cw-muted" data-card-dialog-subtitle>{% if waiting_activation %}$0 charged today. Your card is saved securely with Stripe and won’t be billed until your account is activated.{% else if let Some(credit) = credit_balance %}You already have {{ credit }} of free compute ($0 charged today). Add a card with $20 automatic top-up for when your credit runs out, or skip adding a card for now.{% else %}No monthly fee. Add a card with $20 automatic top-up so cloud sandboxes can run per second.{% endif %}</p>
         </header>
         <div class="cw-dialog-body">
           <p class="cw-alert cw-alert--warning" role="alert" data-card-declined hidden></p>

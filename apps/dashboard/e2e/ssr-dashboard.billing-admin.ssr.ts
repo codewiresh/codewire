@@ -54,14 +54,18 @@ async function followAdminNavigation(page: Page, isMobile: boolean | undefined, 
 }
 
 test.describe.serial("server-rendered billing and administration", () => {
+  let initialSignupCreditCents = 2000;
+
   test.beforeAll(async ({}, testInfo) => {
     const ownerId = await ensureWorkerIdentity(testInfo.workerIndex);
     await ensureTestOrg("SSR Billing", slug, ownerId);
     await seedSyntheticUser(adminEmail, "E2E Admin", true);
+    const [row] = await sql`SELECT int_value FROM billing_catalog_settings WHERE setting_key = 'signup_credit_cents'`;
+    if (row) initialSignupCreditCents = Number(row.int_value);
   });
 
   test.afterAll(async () => {
-    await sql`UPDATE billing_catalog_settings SET int_value = 0 WHERE setting_key = 'signup_credit_cents'`;
+    await sql`UPDATE billing_catalog_settings SET int_value = ${initialSignupCreditCents} WHERE setting_key = 'signup_credit_cents'`;
     await cleanupTestOrg(`${slug}-credit-on`);
     await cleanupTestOrg(`${slug}-credit-off`);
     await cleanupTestOrg(slug);

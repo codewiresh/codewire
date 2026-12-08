@@ -54,6 +54,19 @@ organization and counts toward its plan. A `cw_` **API key** is bound to
 exactly one organization and never inherits its owner's account-wide
 authority ([docs/dev/AUTH-POLICY.md](docs/dev/AUTH-POLICY.md)).
 
+Each new user account receives the platform's sign-up compute credit once on
+their first organization created while the setting is enabled (default `$20`,
+controlled by `signup_credit_cents = 2000` in `billing_catalog_settings`,
+claimed atomically on `users.signup_credit_granted_at` inside organization
+creation and recorded in `billing_credit_ledger` with
+`idempotency_key = 'signup_credit'` as defense-in-depth; #3381, #7411).
+Deleting or creating additional organizations never resets eligibility.
+First-run onboarding still asks the user to add a payment card or choose a
+monthly plan, and clearly allows skipping adding a card so the organization can
+immediately create and run cloud Sandboxes on its sign-up credit
+([onboarding.md](docs/journeys/onboarding.md),
+[billing-and-credits.md](docs/journeys/billing-and-credits.md)).
+
 ### Automations
 
 Target, not shipped (#6750): an **automation** runs a command or agent

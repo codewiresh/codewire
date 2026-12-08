@@ -114,25 +114,34 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
   16 vCPU / 32 GB RAM, unlimited teammates; **Ultra** $500/mo with $1,250
   compute, unlimited sandboxes, 16 vCPU / 32 GB RAM, unlimited teammates
   (#7412, not yet observed); **Pay as you go** $0/mo with up to 10 sandboxes,
-  card required) with hover/selection feedback across each plan
-  card; when arriving from `/pricing` via `/signup?plan=pro|max|ultra|payg`,
-  the chosen plan is preserved in a short-lived cookie through email
-  verification and OAuth and highlighted with a `Selected` badge on Step 2
-  until chosen or skipped; while waiting for cloud activation, the subtitle
-  states *"$0 charged today — your card won't be billed until your account is
-  activated. Local VMs stay free forever."* and choosing Pro, Max, Ultra, or
-  PAYG opens the in-page Stripe card modal saving the card securely with Stripe
-  (`$0` charged today) and recording `organizations.pending_plan` without
-  starting a Stripe charge (neither card finish, `credit_changes` notifications
-  from `pending_plan`, nor the settlement sweep ever charges automatic top-up
-  or marks the organization out of credit while `organizations.cloud_activated_at
-  IS NULL`; Pro/Max/Ultra retain automatic top-up for spillover only after
-  activation and monthly allowance exhaustion, #6983); when already activated,
-  Pro/Max/Ultra use Stripe Hosted Checkout and PAYG uses the in-page card modal; during Stripe 3DS bank confirmation, the card dialog stays
+  showing the organization's `$20` free compute credit when present and still
+  opening the in-page Stripe card modal when no card is saved so the user is
+  asked for a card and can either save one with `$0` charged today or skip
+  adding one, #7411) with hover/selection feedback across each plan card; when
+  arriving from `/pricing` via `/signup?plan=pro|max|ultra|payg`, the chosen
+  plan is preserved in a short-lived cookie through email verification and
+  OAuth and highlighted with a `Selected` badge on Step 2 until chosen or
+  skipped; while waiting for cloud activation, the subtitle states *"$0 charged
+  today — your card won't be billed until your account is activated. Local VMs
+  stay free forever."* (and notes the `$20` free compute credit when granted)
+  and choosing Pro, Max, Ultra, or PAYG opens the in-page Stripe card modal
+  saving the card securely with Stripe (`$0` charged today) and recording
+  `organizations.pending_plan` without starting a Stripe charge (neither card
+  finish, `credit_changes` notifications from `pending_plan`, nor the
+  settlement sweep ever charges automatic top-up or marks the organization out
+  of credit while `organizations.cloud_activated_at IS NULL`; Pro/Max/Ultra
+  retain automatic top-up for spillover only after activation and monthly
+  allowance exhaustion, #6983); when already activated, the subtitle notes the
+  organization's `$20` of free cloud compute ready to use (#7411),
+  Pro/Max/Ultra use Stripe Hosted Checkout and PAYG uses the in-page card modal
+  (even when sign-up credit is on file, so the user is asked for a card and can
+  choose **Save card & continue** with `$0` charged today or **Skip adding a
+  card**); during Stripe 3DS bank confirmation, the card dialog stays
   centered in its mid-layer (`Plans` bottom → `Save a card` middle → 3DS bank
   confirmation top) with no panel jump or reorder; **Skip for now — don't add a card today** (below the
   plans) and **Skip adding a card** (inside the PAYG card modal) advance
-  without requiring a card; cancelling Checkout returns to Step 2 without
+  without requiring a card and let an activated organization immediately create
+  and run cloud Sandboxes on its `$20` free compute credit (#7411); cancelling Checkout returns to Step 2 without
   activating a plan; `Delete organization` from the bottom-left escape bar.
 - **Driving it:**
   1. On Step 2, confirm all 3 plan cards stack vertically with aligned 2×2
@@ -170,6 +179,9 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
       card. Stripe 3DS bank confirmation stacking order was verified in
       Playwright fixture tests (`ssr-dashboard.onboarding.ssr.ts`), not
       triggered live with a 3DS test card on Dev.
+    - `#7411` (`$20` default sign-up credit shown on Step 2, PAYG opening the
+      card modal with credit on file, skipping the card and creating a Sandbox
+      immediately on the `$20` balance): not yet observed on Dev or Production.
   - Production: not yet observed.
 
 ## 3. `onboarding-2fa`: secure your account

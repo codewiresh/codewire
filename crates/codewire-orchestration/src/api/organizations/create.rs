@@ -150,10 +150,12 @@ pub(crate) async fn create_organization(
         AppError::InternalMsg("failed to add owner membership".into())
     })?;
     // It commits with the organization, so neither exists without the other.
-    let signup_credit_nano_eur = grant_signup_credit(&mut tx, &org_id).await.map_err(|e| {
-        tracing::error!(error = %e, "organizations: sign-up credit failed");
-        AppError::InternalMsg("failed to grant the sign-up credit".into())
-    })?;
+    let signup_credit_nano_eur = grant_signup_credit(&mut tx, &org_id, user_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "organizations: sign-up credit failed");
+            AppError::InternalMsg("failed to grant the sign-up credit".into())
+        })?;
     tx.commit().await.map_err(|e| {
         tracing::error!(error = %e, "organizations: create commit failed");
         AppError::InternalMsg("failed to commit transaction".into())
@@ -174,22 +176,42 @@ pub(crate) async fn create_organization(
     ))
 }
 
-/// Grants a new organization the sign-up credit current now, once (#3381,
-/// owner, 2026-11-10), and returns it in nano-euros. A platform admin sets it
-/// on the admin Billing page; 0 is off and grants nothing.
+/// Grants a user account the sign-up credit current now, at most once across
+/// all organizations they ever create (#3381, #7411), and returns it in
+/// nano-units. Claims `users.signup_credit_granted_at` atomically in one
+/// statement (row-locking `users` against concurrent multi-org races and
+/// surviving organization deletion) while leaving eligibility untouched when
+/// `signup_credit_cents` is 0. `UNIQUE (organization_id, idempotency_key)` on
+/// `billing_credit_ledger` stays as defense-in-depth.
 pub(super) async fn grant_signup_credit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     organization_id: &str,
+    user_id: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
-        r#"INSERT INTO billing_credit_ledger
+        r#"WITH setting AS (
+               SELECT int_value::int8 * 10000000 AS amount_nano_eur
+                 FROM billing_catalog_settings
+                WHERE setting_key = 'signup_credit_cents'
+                  AND int_value > 0
+           ),
+           claimed AS (
+               UPDATE users
+                  SET signup_credit_granted_at = NOW()
+                WHERE id = $2
+                  AND signup_credit_granted_at IS NULL
+                  AND EXISTS (SELECT 1 FROM setting)
+               RETURNING id
+           )
+           INSERT INTO billing_credit_ledger
                (organization_id, entry_kind, amount_nano_eur, idempotency_key, reason)
-           SELECT $1, 'grant', int_value::int8 * 10000000, 'signup_credit', 'Sign-up credit'
-             FROM billing_catalog_settings
-            WHERE setting_key = 'signup_credit_cents' AND int_value > 0
+           SELECT $1, 'grant', s.amount_nano_eur, 'signup_credit', 'Sign-up credit'
+             FROM setting s
+             JOIN claimed ON TRUE
            RETURNING amount_nano_eur"#,
     )
     .bind(organization_id)
+    .bind(user_id)
     .fetch_optional(&mut **tx)
     .await
 }
