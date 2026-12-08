@@ -215,6 +215,10 @@ pub struct CreateVmRequest {
     pub docker_disk_bytes: Option<u64>,
     pub root_generation: String,
     pub root_disk_bytes: u64,
+    /// True when this hosted `standard` VM uses the unified single writable
+    /// ext4 disk (`state.raw` only; no separate `root.raw` or `docker.raw`)
+    /// (#7265). Must be `false` for all local VMs and legacy 3-disk Pods.
+    pub unified_disk: bool,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub setup: Option<SetupBinding>,
@@ -370,6 +374,9 @@ impl CloudHypervisorRunner {
         let lock = paths.lock()?;
         let persisted = read_stopped_persisted_state(&paths, request.vm_id)?;
         let is_hosted = hosted.is_some();
+        if request.unified_disk && !is_hosted {
+            return Err(RunnerError::InvalidRequest);
+        }
         let baked_cw_runtime_root = self.cw_runtime_root.is_some()
             && self.cw_runtime_root().path() != self.state_root.path();
         revalidate_persisted_cw_runtime_disk(
@@ -388,8 +395,11 @@ impl CloudHypervisorRunner {
         );
         let state_disk = admit_state_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
         let docker_disk = admit_docker_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
-        let (root_disk_path, root_disk) =
-            admit_root_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
+        let admitted_root = admit_root_disk(&paths, &request, persisted.as_ref(), is_hosted)?;
+        let (root_disk_path, root_disk) = match admitted_root {
+            Some((path, identity)) => (Some(path), Some(identity)),
+            None => (None, None),
+        };
         // Darwin writes its VMM configuration at launch, from the same paths,
         // and does not boot hosted `standard` Pods.
         #[cfg(not(target_os = "linux"))]
@@ -417,7 +427,7 @@ impl CloudHypervisorRunner {
             &request,
             &token,
             direct_shares_sha256,
-            docker_disk.is_some(),
+            request.docker_disk_bytes.is_some(),
             cw_runtime_disk.as_ref(),
             hosted.is_some(),
             // The front door's spawn supplies the placeholders beside its CA
@@ -428,13 +438,13 @@ impl CloudHypervisorRunner {
         paths.prepare_diagnostics()?;
 
         #[cfg(target_os = "linux")]
-        let config = match &setup_disk {
-            Some(setup) => CloudHypervisorConfig::new_with_setup(
+        let config = if request.unified_disk {
+            CloudHypervisorConfig::new_unified(
                 &self.artifacts,
                 paths.state_disk.clone(),
-                root_disk_path,
+                request.root_generation.clone(),
                 paths.seed_disk.clone(),
-                setup.path.clone(),
+                setup_disk.as_ref().map(|setup| setup.path.clone()),
                 paths.api_socket.clone(),
                 paths.event_monitor.clone(),
                 paths.vsock_socket.clone(),
@@ -443,21 +453,40 @@ impl CloudHypervisorRunner {
                 request.vsock_cid,
                 request.vcpus,
                 request.memory_mib,
-            )?,
-            None => CloudHypervisorConfig::new(
-                &self.artifacts,
-                paths.state_disk.clone(),
-                root_disk_path,
-                paths.seed_disk.clone(),
-                paths.api_socket.clone(),
-                paths.event_monitor.clone(),
-                paths.vsock_socket.clone(),
-                paths.serial_log.clone(),
-                paths.vmm_log.clone(),
-                request.vsock_cid,
-                request.vcpus,
-                request.memory_mib,
-            )?,
+            )?
+        } else {
+            let root_disk_path = root_disk_path.ok_or(RunnerError::MissingPreformattedRootDisk)?;
+            match &setup_disk {
+                Some(setup) => CloudHypervisorConfig::new_with_setup(
+                    &self.artifacts,
+                    paths.state_disk.clone(),
+                    root_disk_path,
+                    paths.seed_disk.clone(),
+                    setup.path.clone(),
+                    paths.api_socket.clone(),
+                    paths.event_monitor.clone(),
+                    paths.vsock_socket.clone(),
+                    paths.serial_log.clone(),
+                    paths.vmm_log.clone(),
+                    request.vsock_cid,
+                    request.vcpus,
+                    request.memory_mib,
+                )?,
+                None => CloudHypervisorConfig::new(
+                    &self.artifacts,
+                    paths.state_disk.clone(),
+                    root_disk_path,
+                    paths.seed_disk.clone(),
+                    paths.api_socket.clone(),
+                    paths.event_monitor.clone(),
+                    paths.vsock_socket.clone(),
+                    paths.serial_log.clone(),
+                    paths.vmm_log.clone(),
+                    request.vsock_cid,
+                    request.vcpus,
+                    request.memory_mib,
+                )?,
+            }
         }
         .with_docker_disk(docker_disk.as_ref().map(|_| paths.docker_disk.clone()))?
         .with_cw_runtime_disk(cw_runtime_disk.as_ref().map(|disk| disk.path.clone()))?
@@ -613,10 +642,12 @@ impl CloudHypervisorRunner {
         if let Some(docker_disk) = &prepared.docker_disk {
             docker_disk.revalidate(&prepared.paths.docker_disk)?;
         }
-        prepared.root_disk.revalidate(&root_disk_path(
-            &prepared.paths,
-            &prepared.request.root_generation,
-        )?)?;
+        if let Some(root_disk) = &prepared.root_disk {
+            root_disk.revalidate(&root_disk_path(
+                &prepared.paths,
+                &prepared.request.root_generation,
+            )?)?;
+        }
         if let Some(setup) = &prepared.setup_disk {
             revalidate_setup_disk(setup, prepared.request.setup)?;
         }
@@ -697,7 +728,8 @@ impl CloudHypervisorRunner {
             state_disk: prepared.state_disk.clone(),
             docker_disk: prepared.docker_disk.clone(),
             root_generation: Some(prepared.request.root_generation.clone()),
-            root_disk: Some(prepared.root_disk.clone()),
+            root_disk: prepared.root_disk.clone(),
+            unified_disk: prepared.request.unified_disk,
             cw_runtime_disk: prepared.cw_runtime_disk.clone(),
             cw_runtime_moved_from_generation: prepared
                 .request
@@ -825,7 +857,8 @@ impl CloudHypervisorRunner {
                 state_disk: prepared.state_disk.clone(),
                 docker_disk: prepared.docker_disk.clone(),
                 root_generation: Some(prepared.request.root_generation.clone()),
-                root_disk: Some(prepared.root_disk.clone()),
+                root_disk: prepared.root_disk.clone(),
+                unified_disk: prepared.request.unified_disk,
                 cw_runtime_disk: prepared.cw_runtime_disk.clone(),
                 cw_runtime_moved_from_generation: prepared
                     .request
@@ -1151,7 +1184,7 @@ pub struct PreparedVm {
     paths: VmPaths,
     state_disk: StateDiskIdentity,
     docker_disk: Option<StateDiskIdentity>,
-    root_disk: StateDiskIdentity,
+    root_disk: Option<StateDiskIdentity>,
     setup_disk: Option<SetupDiskIdentity>,
     cw_runtime_disk: Option<AdmittedCwRuntimeDisk>,
     image_disk: Option<AdmittedImageDisk>,
@@ -1210,8 +1243,8 @@ impl PreparedVm {
         self.docker_disk.as_ref()
     }
 
-    pub fn root_disk_identity(&self) -> &StateDiskIdentity {
-        &self.root_disk
+    pub fn root_disk_identity(&self) -> Option<&StateDiskIdentity> {
+        self.root_disk.as_ref()
     }
 
     pub fn cw_runtime_disk(&self) -> Option<&AdmittedCwRuntimeDisk> {
@@ -1234,7 +1267,7 @@ pub struct RunningVm {
     paths: VmPaths,
     state_disk: StateDiskIdentity,
     docker_disk: Option<StateDiskIdentity>,
-    root_disk: StateDiskIdentity,
+    root_disk: Option<StateDiskIdentity>,
     setup_disk: Option<SetupDiskIdentity>,
     cw_runtime_disk: Option<AdmittedCwRuntimeDisk>,
     #[cfg(target_os = "linux")]
@@ -1387,8 +1420,8 @@ impl RunningVm {
         self.docker_disk.as_ref()
     }
 
-    pub fn root_disk_identity(&self) -> &StateDiskIdentity {
-        &self.root_disk
+    pub fn root_disk_identity(&self) -> Option<&StateDiskIdentity> {
+        self.root_disk.as_ref()
     }
 
     pub fn cw_runtime_disk(&self) -> Option<&AdmittedCwRuntimeDisk> {
@@ -3746,8 +3779,10 @@ fn validate_request(request: &CreateVmRequest) -> Result<(), RunnerError> {
             .cw_runtime_catalog_generation
             .as_deref()
             .is_some_and(|generation| !valid_root_generation(generation))
-        || request.root_disk_bytes < MINIMUM_ROOT_DISK_BYTES
-        || !request.root_disk_bytes.is_multiple_of(1024 * 1024)
+        || (!request.unified_disk
+            && (request.root_disk_bytes < MINIMUM_ROOT_DISK_BYTES
+                || !request.root_disk_bytes.is_multiple_of(1024 * 1024)))
+        || (request.unified_disk && request.root_disk_bytes != 0)
         || request.vcpus == 0
         || request.vcpus > 32
         || !(128..=65_536).contains(&request.memory_mib)
@@ -4808,6 +4843,7 @@ mod tests {
             docker_disk: None,
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -4851,6 +4887,7 @@ mod tests {
             docker_disk_bytes: None,
             root_generation: "a".repeat(64),
             root_disk_bytes: MINIMUM_ROOT_DISK_BYTES,
+            unified_disk: false,
             vcpus,
             memory_mib,
             setup: None,
@@ -5952,6 +5989,7 @@ mod tests {
             docker_disk: None,
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -6041,6 +6079,7 @@ mod tests {
             docker_disk: Some(admitted),
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -6085,6 +6124,7 @@ mod tests {
             docker_disk: None,
             root_generation: Some(generation.clone()),
             root_disk: Some(admitted.clone()),
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -6095,7 +6135,7 @@ mod tests {
         next.generation = 2;
         assert_eq!(
             admit_root_disk(&paths, &next, Some(&persisted), false).unwrap(),
-            (root.root_disk.clone(), admitted.clone())
+            Some((root.root_disk.clone(), admitted.clone()))
         );
 
         let replacement = root.generation_dir.join("replacement.raw");
@@ -6221,6 +6261,7 @@ mod tests {
             docker_disk: None,
             root_generation: Some(previous_generation),
             root_disk: Some(previous_identity),
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -6237,7 +6278,7 @@ mod tests {
         next.root_generation = next_generation;
         assert_eq!(
             admit_root_disk(&paths, &next, Some(&persisted), false).unwrap(),
-            (next_root.root_disk, next_identity)
+            Some((next_root.root_disk, next_identity))
         );
 
         next.root_disk_bytes += 1024 * 1024;

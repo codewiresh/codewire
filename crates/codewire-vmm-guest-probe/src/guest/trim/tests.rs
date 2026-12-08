@@ -22,7 +22,7 @@ fn fstrim_range_abi_matches_linux_kernel_layout() {
 #[test]
 fn trim_mounts_match_writable_guest_disks() {
     assert_eq!(
-        TRIM_MOUNTS,
+        trim_mounts_for_layout(false),
         [
             TrimMount {
                 path: "/state",
@@ -38,6 +38,22 @@ fn trim_mounts_match_writable_guest_disks() {
             },
         ]
     );
+    assert_eq!(
+        trim_mounts_for_layout(true),
+        [TrimMount {
+            path: "/state",
+            required: true,
+        }]
+    );
+    let legacy_backend = production_backend(false);
+    assert_eq!(legacy_backend.mount_count(), 3);
+    assert_eq!(legacy_backend.mount_label(0), "/state");
+    assert_eq!(legacy_backend.mount_label(1), "/generation");
+    assert_eq!(legacy_backend.mount_label(2), "/var/lib/docker");
+
+    let unified_backend = production_backend(true);
+    assert_eq!(unified_backend.mount_count(), 1);
+    assert_eq!(unified_backend.mount_label(0), "/state");
 }
 
 #[test]

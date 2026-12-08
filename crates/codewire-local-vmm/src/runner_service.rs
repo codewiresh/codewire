@@ -948,6 +948,7 @@ impl EnvironmentRunnerService for RunnerRpc {
                     .then_some(request.docker_disk_bytes),
                 root_generation: request.root_generation,
                 root_disk_bytes: request.root_disk_bytes,
+                unified_disk: false,
                 vcpus,
                 memory_mib: request.memory_mib,
                 setup,

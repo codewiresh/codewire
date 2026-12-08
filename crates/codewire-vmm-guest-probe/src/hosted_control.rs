@@ -413,6 +413,83 @@ fn names(command_line: &str, parameter: &str) -> bool {
         .split_ascii_whitespace()
         .any(|named| named == parameter)
 }
+
+/// Kernel command-line prefix for the unified single-disk layout on `standard`
+/// Pods (`docs/dev/STANDARD-VM-DISK-LAYOUT.md`, #7265).
+///
+/// Format: `codewire.disk_layout=unified:<64-lowercase-hex-root-generation>`.
+/// Only the host's fixed VMM configuration writes the kernel command line.
+pub const DISK_LAYOUT_PARAMETER_PREFIX: &str = "codewire.disk_layout=";
+pub const UNIFIED_DISK_LAYOUT_PARAMETER_PREFIX: &str = "codewire.disk_layout=unified:";
+
+/// How a `standard` Pod's guest lays out its writable ext4 disk(s) (#7265).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostedDiskLayout {
+    /// Legacy 3-disk layout: `CWSTATE1` (`/state`), `CWROOT1` (`/generation`),
+    /// and optional `CWDOCKER1` (`/var/lib/docker`). Used by all local VMs and
+    /// pre-existing 3-disk `standard` PVCs/snapshots/checkpoints.
+    Legacy,
+    /// Unified 1-disk layout: a single sparse ext4 `CWSTATE1` mounted at
+    /// `/state`, with `/state/generations/<root_generation>` bind-mounted at
+    /// `/generation` and `/state/docker` bind-mounted at `/var/lib/docker`
+    /// when Docker is enabled.
+    Unified { root_generation: String },
+}
+
+impl HostedDiskLayout {
+    /// Constructs a validated unified disk layout for `root_generation`
+    /// (64 lowercase hexadecimal characters).
+    pub fn unified(root_generation: impl Into<String>) -> Result<Self, HostedControlError> {
+        let root_generation = root_generation.into();
+        if !is_valid_root_generation(&root_generation) {
+            return Err(HostedControlError::InvalidContent);
+        }
+        Ok(Self::Unified { root_generation })
+    }
+
+    pub fn is_unified(&self) -> bool {
+        matches!(self, Self::Unified { .. })
+    }
+
+    /// The kernel command-line parameter for this layout, or `None` for legacy.
+    pub fn parameter(&self) -> Option<String> {
+        match self {
+            Self::Legacy => None,
+            Self::Unified { root_generation } => Some(format!(
+                "{UNIFIED_DISK_LAYOUT_PARAMETER_PREFIX}{root_generation}"
+            )),
+        }
+    }
+
+    /// Parses the disk layout from a kernel command line. Absent parameter
+    /// selects [`Self::Legacy`]; duplicate or malformed `codewire.disk_layout=`
+    /// tokens fail closed.
+    pub fn from_command_line(command_line: &str) -> Result<Self, HostedControlError> {
+        let mut found: Option<&str> = None;
+        for token in command_line.split_ascii_whitespace() {
+            if token.starts_with(DISK_LAYOUT_PARAMETER_PREFIX) {
+                if found.is_some() {
+                    return Err(HostedControlError::InvalidContent);
+                }
+                found = Some(token);
+            }
+        }
+        let Some(token) = found else {
+            return Ok(Self::Legacy);
+        };
+        let Some(generation) = token.strip_prefix(UNIFIED_DISK_LAYOUT_PARAMETER_PREFIX) else {
+            return Err(HostedControlError::InvalidContent);
+        };
+        Self::unified(generation)
+    }
+}
+
+fn is_valid_root_generation(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 pub const HOSTED_CHALLENGE_LEN: usize = 32;
 pub const HOSTED_HELLO_LEN: usize = 40;
 pub const HOSTED_REPLY_LEN: usize = 48;
@@ -1234,5 +1311,42 @@ mod tests {
             drop(guest);
             join.await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn hosted_disk_layout_round_trips_and_fails_closed_on_malformed_or_duplicate_tokens() {
+        let gen_a = "a".repeat(64);
+        assert_eq!(
+            HostedDiskLayout::from_command_line("console=ttyS0 rdinit=/init panic=-1").unwrap(),
+            HostedDiskLayout::Legacy
+        );
+        assert_eq!(HostedDiskLayout::Legacy.parameter(), None);
+        assert!(!HostedDiskLayout::Legacy.is_unified());
+
+        let unified = HostedDiskLayout::unified(gen_a.clone()).unwrap();
+        assert!(unified.is_unified());
+        let param = unified.parameter().unwrap();
+        assert_eq!(param, format!("codewire.disk_layout=unified:{gen_a}"));
+        let cmdline = format!("console=ttyS0 codewire.hosted_broker=1 {param} panic=-1");
+        assert_eq!(
+            HostedDiskLayout::from_command_line(&cmdline).unwrap(),
+            unified
+        );
+
+        // Duplicate, unknown, uppercase, short, or path-like values fail closed.
+        for bad in [
+            format!("{param} {param}"),
+            "codewire.disk_layout=legacy".to_owned(),
+            "codewire.disk_layout=unified:".to_owned(),
+            format!("codewire.disk_layout=unified:{}", "A".repeat(64)),
+            format!("codewire.disk_layout=unified:{}", "a".repeat(63)),
+            format!("codewire.disk_layout=unified:../{}", "a".repeat(61)),
+        ] {
+            assert_eq!(
+                HostedDiskLayout::from_command_line(&bad),
+                Err(HostedControlError::InvalidContent),
+                "expected refusal for {bad}"
+            );
+        }
     }
 }

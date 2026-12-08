@@ -212,13 +212,13 @@ impl RunningVm {
         disks: &Path,
         generation_dir: &Path,
     ) -> Result<Vec<(PathBuf, PathBuf)>, RunnerError> {
-        let mut clones = vec![
-            (self.paths.state_disk.clone(), disks.join("state.raw")),
-            (
+        let mut clones = vec![(self.paths.state_disk.clone(), disks.join("state.raw"))];
+        if self.root_disk.is_some() {
+            clones.push((
                 RootGenerationPaths::create(&self.paths, &self.request.root_generation)?.root_disk,
                 generation_dir.join("root.raw"),
-            ),
-        ];
+            ));
+        }
         if self.docker_disk.is_some() {
             clones.push((self.paths.docker_disk.clone(), disks.join("docker.raw")));
         }
@@ -579,6 +579,7 @@ mod tests {
             docker_disk_bytes: None,
             root_generation: "a".repeat(64),
             root_disk_bytes: crate::runner::MINIMUM_ROOT_DISK_BYTES,
+            unified_disk: false,
             vcpus: 2,
             memory_mib: 512,
             setup: None,
@@ -609,6 +610,7 @@ mod tests {
                 environment_projection_sha256: None,
                 managed_credential_clients: Default::default(),
                 docker: false,
+                unified_disk: false,
                 cw_runtime_catalog_generation: None,
                 daemon_vsock_port: 7777,
                 intercept: false,
@@ -644,6 +646,10 @@ pub struct RestoreBoot {
     pub environment_projection_sha256: Option<Sha256Value>,
     pub managed_credential_clients: codewire_access::ManagedCredentialClients,
     pub docker: bool,
+    /// True when the checkpointed VM ran with the unified single writable
+    /// ext4 disk (`state.raw` only; no separate `cw-root` or `cw-docker`)
+    /// (#7265).
+    pub unified_disk: bool,
     pub cw_runtime_catalog_generation: Option<String>,
     pub daemon_vsock_port: u32,
     /// The captured boot intercepted agent hosts (#3999).
@@ -758,6 +764,7 @@ impl CloudHypervisorRunner {
             || request.environment_projection_sha256 != restore.environment_projection_sha256
             || request.managed_credential_clients != restore.managed_credential_clients
             || request.docker_disk_bytes.is_some() != restore.docker
+            || request.unified_disk != restore.unified_disk
             || request.cw_runtime_catalog_generation != restore.cw_runtime_catalog_generation
             || request.daemon_vsock_port != restore.daemon_vsock_port
             || request.bound_secrets != restore.bound_secrets
@@ -842,8 +849,10 @@ impl CloudHypervisorRunner {
                 .collect(),
         }
         .with_disk(RestoreDisk::State, config.state_disk.clone())
-        .with_disk(RestoreDisk::Root, config.root_disk.clone())
         .with_disk(RestoreDisk::Seed, config.seed_disk.clone());
+        if let Some(root) = &config.root_disk {
+            target = target.with_disk(RestoreDisk::Root, root.clone());
+        }
         if let Some(docker) = &config.docker_disk {
             target = target.with_disk(RestoreDisk::Docker, docker.clone());
         }

@@ -46,6 +46,67 @@ pub fn ensure_empty_root_generation(
     )
 }
 
+/// Ensures the host-side generation directory exists for a unified single-disk
+/// `standard` Pod VM (#7265) without creating a separate `root.raw` disk.
+///
+/// Returns `true` when this generation still needs its one-boot `setup.raw`
+/// pack: either the generation directory was just created, or a prior first
+/// boot crashed before readiness discarded `setup.raw`. Fails closed if a
+/// legacy `root.raw` is unexpectedly present inside the generation directory.
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_unified_root_generation(
+    engine_state_root: &Path,
+    vm_id: Uuid,
+    generation: &str,
+) -> Result<bool, GenerationError> {
+    if !crate::state::valid_root_generation(generation) {
+        return Err(GenerationError::State(
+            crate::state::StateError::InvalidRootGeneration,
+        ));
+    }
+    let engine = PrivateRoot::open(engine_state_root)?;
+    let paths = VmPaths::create(&engine, vm_id)?;
+    let generations = PrivateRoot::open(&paths.generations_dir)?;
+    let admitted = admitted_generation_names(&generations)?;
+    let existed = admitted.iter().any(|existing| existing == generation);
+    if !existed && admitted.len() == MAXIMUM_ROOT_GENERATIONS {
+        return Err(GenerationError::GenerationLimit);
+    }
+    let generation_paths = RootGenerationPaths::create(&paths, generation)?;
+    match fs::symlink_metadata(&generation_paths.root_disk) {
+        Ok(_) => {
+            return Err(GenerationError::State(
+                crate::state::StateError::UnexpectedOwnedObject(generation_paths.root_disk),
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(GenerationError::Io {
+                path: generation_paths.root_disk,
+                source,
+            });
+        }
+    }
+    if !existed {
+        File::open(&generation_paths.generation_dir)
+            .and_then(|dir| dir.sync_all())
+            .and_then(|()| File::open(&paths.generations_dir)?.sync_all())
+            .map_err(|source| GenerationError::Io {
+                path: generation_paths.generation_dir.clone(),
+                source,
+            })?;
+        return Ok(true);
+    }
+    match fs::symlink_metadata(&generation_paths.setup_disk) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(GenerationError::Io {
+            path: generation_paths.setup_disk,
+            source,
+        }),
+    }
+}
+
 pub(crate) fn ensure_root_generation(
     engine_state_root: &Path,
     vm_id: Uuid,

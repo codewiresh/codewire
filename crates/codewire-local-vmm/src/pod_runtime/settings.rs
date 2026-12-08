@@ -246,6 +246,21 @@ impl PodSettings {
         };
         Ok(settings)
     }
+
+    /// Total writable disk budget in bytes across workspace/state, root
+    /// generation overlay, and optional Docker data (#7265).
+    ///
+    /// - In unified 1-disk layout (new `standard` Sandboxes), the single
+    ///   sparse ext4 `state.raw` image receives this entire budget so all
+    ///   mounts share PVC headroom without premature per-sub-image ENOSPC.
+    /// - In legacy 3-disk layout, `state.raw`, `root.raw`, and optional
+    ///   `docker.raw` retain their separate per-disk budgets whose sum equals
+    ///   this value.
+    pub fn unified_disk_bytes(&self) -> u64 {
+        self.state_disk_bytes
+            .saturating_add(self.docker_disk_bytes.unwrap_or(0))
+            .saturating_add(self.root_disk_bytes)
+    }
 }
 
 fn parse_root_disk_bytes(value: Option<String>) -> Result<u64, PodRuntimeError> {
@@ -262,12 +277,10 @@ fn parse_root_disk_bytes(value: Option<String>) -> Result<u64, PodRuntimeError> 
     }
 }
 
-/// The state, Docker and root disks together fit within `volume` bytes.
+/// The writable disk budget (whether split across 3 legacy disks or unified in
+/// one sparse `state.raw`) fits within `volume` bytes.
 pub(super) fn disks_fit(settings: &PodSettings, volume: u64) -> Result<(), PodRuntimeError> {
-    let needed = settings
-        .state_disk_bytes
-        .saturating_add(settings.docker_disk_bytes.unwrap_or(0))
-        .saturating_add(settings.root_disk_bytes);
+    let needed = settings.unified_disk_bytes();
     if needed > volume {
         return Err(PodRuntimeError::DisksExceedVolume { needed, volume });
     }

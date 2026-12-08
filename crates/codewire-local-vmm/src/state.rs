@@ -379,6 +379,11 @@ pub struct PersistedVmState {
     pub root_generation: Option<String>,
     #[serde(default)]
     pub root_disk: Option<StateDiskIdentity>,
+    /// True when this hosted `standard` VM uses the unified single writable
+    /// ext4 disk (`state.raw` backing `/state`, `/generation`, and optional
+    /// `/var/lib/docker`) rather than the legacy 3-disk layout (#7265).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unified_disk: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cw_runtime_disk: Option<AdmittedCwRuntimeDisk>,
     /// Prior `cw-runtime` catalog generation a hosted boot is moving away from,
@@ -444,12 +449,21 @@ impl PersistedVmState {
             (self.phase, &self.api_socket, &self.vsock_socket),
             (VmPhase::Starting, None, None) | (VmPhase::Running, None, Some(_))
         );
-        let valid_root = match (&self.root_generation, &self.root_disk) {
-            (None, None) => true,
-            (Some(generation), Some(disk)) => {
-                valid_root_generation(generation) && !disk.filesystem_uuid.is_nil()
+        let valid_root = if self.unified_disk {
+            self.docker_disk.is_none()
+                && self.root_disk.is_none()
+                && self
+                    .root_generation
+                    .as_deref()
+                    .is_some_and(valid_root_generation)
+        } else {
+            match (&self.root_generation, &self.root_disk) {
+                (None, None) => true,
+                (Some(generation), Some(disk)) => {
+                    valid_root_generation(generation) && !disk.filesystem_uuid.is_nil()
+                }
+                _ => false,
             }
-            _ => false,
         };
         if self.schema_version != PERSISTED_STATE_SCHEMA_VERSION
             || self.vm_id.is_nil()
@@ -1429,6 +1443,7 @@ mod tests {
             docker_disk: None,
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -1880,5 +1895,43 @@ mod tests {
             deletion_tree_location(root.path(), vm_id, operation_id),
             Err(StateError::TrashConflict(_))
         ));
+    }
+
+    #[test]
+    fn persisted_state_accepts_unified_disk_layout_and_rejects_hybrid_combinations() {
+        let (_parent, root) = private_root();
+        let path = root.path().join("state.json");
+
+        // Unified state: unified_disk=true, root_generation=Some, root_disk=None, docker_disk=None.
+        let mut unified = persisted(VmPhase::Starting);
+        unified.unified_disk = true;
+        unified.root_generation = Some("a".repeat(64));
+        unified.root_disk = None;
+        unified.docker_disk = None;
+        unified.write_atomic(&path).unwrap();
+        let reloaded = PersistedVmState::read(&path).unwrap();
+        assert!(reloaded.unified_disk);
+        assert_eq!(reloaded.root_disk, None);
+        assert_eq!(reloaded.docker_disk, None);
+
+        // Legacy JSON without `unified_disk` key deserializes with unified_disk=false.
+        let legacy = persisted(VmPhase::Starting);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("unified_disk"));
+        let parsed: PersistedVmState = serde_json::from_str(&legacy_json).unwrap();
+        assert!(!parsed.unified_disk);
+
+        // Hybrid states with unified_disk=true fail closed.
+        let mut missing_gen = unified.clone();
+        missing_gen.root_generation = None;
+        assert!(missing_gen.write_atomic(&path).is_err());
+
+        let mut with_root = unified.clone();
+        with_root.root_disk = Some(unified.state_disk.clone());
+        assert!(with_root.write_atomic(&path).is_err());
+
+        let mut with_docker = unified;
+        with_docker.docker_disk = Some(with_docker.state_disk.clone());
+        assert!(with_docker.write_atomic(&path).is_err());
     }
 }

@@ -417,6 +417,7 @@ mod tests {
             docker_disk: Some(prior_docker),
             root_generation: Some(root_generation.clone()),
             root_disk: Some(prior_root),
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -508,6 +509,102 @@ mod tests {
         .await;
         assert!(matches!(
             shrink,
+            Err(RunnerError::DiskShrinkUnsupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn grow_hosted_disks_expands_unified_state_disk_only_across_csi_remount() {
+        if crate::host::e2fsprogs("mkfs.ext4").is_none()
+            || crate::host::e2fsprogs("e2fsck").is_none()
+            || crate::host::e2fsprogs("resize2fs").is_none()
+        {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&temp.path().join("engine")).unwrap();
+        let vm_id = Uuid::new_v4();
+
+        let initial_unified = MINIMUM_STATE_DISK_BYTES + 64 * 1024 * 1024;
+        let root_generation = "b".repeat(64);
+        ensure_empty_state_disk(engine.path(), vm_id, initial_unified).unwrap();
+
+        let paths = VmPaths::create(&engine, vm_id).unwrap();
+        let mut prior_state = StateDiskIdentity::capture(&paths.state_disk).unwrap();
+        // Simulate CSI remount changing st_dev on the replacement Pod.
+        prior_state.file.device = prior_state.file.device.wrapping_add(1);
+
+        let mut dead_process = ProcessIdentity::capture(std::process::id()).unwrap();
+        dead_process.start_time_ticks = dead_process.start_time_ticks.wrapping_add(1);
+        let persisted = PersistedVmState {
+            intercept: false,
+            schema_version: PERSISTED_STATE_SCHEMA_VERSION,
+            vm_id,
+            generation: 1,
+            vsock_cid: 7,
+            daemon_vsock_port: 7_777,
+            phase: VmPhase::Starting,
+            process: dead_process,
+            state_disk: prior_state,
+            docker_disk: None,
+            root_generation: Some(root_generation),
+            root_disk: None,
+            unified_disk: true,
+            cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
+            api_socket: None,
+            vsock_socket: None,
+        };
+        persisted.write_atomic(&paths.state_file).unwrap();
+
+        let grown_unified = initial_unified + 128 * 1024 * 1024;
+        let mut loaded = read_stopped_persisted_state(&paths, vm_id)
+            .unwrap()
+            .unwrap();
+        let updated_state = grow_one_hosted_disk(
+            &paths.disks_dir,
+            Path::new("state.raw"),
+            &paths.state_disk,
+            Some(&loaded.state_disk),
+            grown_unified,
+        )
+        .await
+        .unwrap()
+        .expect("unified state disk must grow");
+        loaded.state_disk = updated_state;
+        loaded.write_atomic(&paths.state_file).unwrap();
+
+        ensure_empty_state_disk(engine.path(), vm_id, grown_unified).unwrap();
+        assert!(!paths.docker_disk.exists());
+        let reloaded = PersistedVmState::read(&paths.state_file).unwrap();
+        assert!(reloaded.unified_disk);
+        assert_eq!(reloaded.state_disk.file.size, grown_unified);
+        assert_eq!(reloaded.docker_disk, None);
+        assert_eq!(reloaded.root_disk, None);
+
+        // Second pass at the same size is a no-op; shrinking fails closed.
+        assert!(
+            grow_one_hosted_disk(
+                &paths.disks_dir,
+                Path::new("state.raw"),
+                &paths.state_disk,
+                Some(&reloaded.state_disk),
+                grown_unified,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(matches!(
+            grow_one_hosted_disk(
+                &paths.disks_dir,
+                Path::new("state.raw"),
+                &paths.state_disk,
+                Some(&reloaded.state_disk),
+                initial_unified,
+            )
+            .await,
             Err(RunnerError::DiskShrinkUnsupported { .. })
         ));
     }

@@ -83,7 +83,8 @@ pub(super) struct TrimMount {
     pub required: bool,
 }
 
-/// Persistent writable VM filesystems backed by sparse raw disk images:
+/// Persistent writable VM filesystems backed by sparse raw disk images in
+/// legacy 3-disk layout:
 /// - `/state` (`state.raw`): workspace, home, agent homes, control state
 /// - `/generation` (`root.raw`): overlayfs upper, work, `/tmp` backing
 /// - `/var/lib/docker` (`docker.raw`): optional Docker data disk
@@ -101,6 +102,23 @@ pub(super) const TRIM_MOUNTS: [TrimMount; 3] = [
         required: false,
     },
 ];
+
+/// Persistent writable VM filesystem in unified 1-disk layout (#7265):
+/// `/state` backs `/generation` and optional `/var/lib/docker` via bind mounts
+/// on the same ext4 superblock, so one `FITRIM` pass on `/state` covers the
+/// entire disk without scanning it three times.
+pub(super) const UNIFIED_TRIM_MOUNTS: [TrimMount; 1] = [TrimMount {
+    path: super::STATE_MOUNT_PATH,
+    required: true,
+}];
+
+pub(super) const fn trim_mounts_for_layout(unified: bool) -> &'static [TrimMount] {
+    if unified {
+        &UNIFIED_TRIM_MOUNTS
+    } else {
+        &TRIM_MOUNTS
+    }
+}
 
 /// Result of attempting `FITRIM` on a single mount point.
 #[derive(Debug)]
@@ -350,7 +368,7 @@ static WORKER: OnceLock<TrimHandle> = OnceLock::new();
 
 /// Starts the single serialized guest `FITRIM` worker thread (`codewire-trim`).
 /// Safe to call once during PID 1 boot after writable mounts and cgroups exist.
-pub(super) fn start() -> Result<()> {
+pub(super) fn start(unified_disk: bool) -> Result<()> {
     let shared = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
     let preempt_idle = Arc::new(AtomicBool::new(false));
     let worker_shared = Arc::clone(&shared);
@@ -364,7 +382,7 @@ pub(super) fn start() -> Result<()> {
                 IDLE_POLL_INTERVAL,
                 IDLE_TRIM_BUDGET,
                 IdleScheduler::default_production(),
-                production_backend(),
+                production_backend(unified_disk),
             );
         })
         .context("spawn the guest FITRIM worker")?;
@@ -412,15 +430,19 @@ trait WorkerBackend {
     fn mount_label(&self, index: usize) -> &str;
 }
 
-struct ProductionBackend;
+struct ProductionBackend {
+    mounts: &'static [TrimMount],
+}
 
-fn production_backend() -> ProductionBackend {
-    ProductionBackend
+fn production_backend(unified_disk: bool) -> ProductionBackend {
+    ProductionBackend {
+        mounts: trim_mounts_for_layout(unified_disk),
+    }
 }
 
 impl WorkerBackend for ProductionBackend {
     fn mount_count(&self) -> usize {
-        TRIM_MOUNTS.len()
+        self.mounts.len()
     }
 
     fn workload_thawed(&self) -> bool {
@@ -435,7 +457,7 @@ impl WorkerBackend for ProductionBackend {
     }
 
     fn read_free_bytes(&self, index: usize) -> Option<u64> {
-        let mount = TRIM_MOUNTS.get(index)?;
+        let mount = self.mounts.get(index)?;
         let file = open_mount_dir(Path::new(mount.path)).ok()?;
         filesystem_free_bytes(&file)
     }
@@ -447,7 +469,7 @@ impl WorkerBackend for ProductionBackend {
         sync_first: bool,
         cancel: Option<&AtomicBool>,
     ) -> TrimMountOutcome {
-        let mount = TRIM_MOUNTS[index];
+        let mount = self.mounts[index];
         trim_mount_path_inner(
             Path::new(mount.path),
             mount.required,
@@ -458,7 +480,7 @@ impl WorkerBackend for ProductionBackend {
     }
 
     fn mount_label(&self, index: usize) -> &str {
-        TRIM_MOUNTS[index].path
+        self.mounts[index].path
     }
 }
 

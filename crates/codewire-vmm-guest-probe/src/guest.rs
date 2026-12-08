@@ -96,7 +96,7 @@ use workspace_failure::{WORKSPACE_FAILURE_FRAMES, fail_workspace_init};
 use bootstrap::{BootstrapChild, BootstrapParent};
 use codewire_daemon::execution::BootstrapPhase;
 pub use disks::find_disk_by_serial;
-use disks::{validate_block_device, wait_for_disk_by_serial};
+use disks::{ensure_disk_serial_absent, validate_block_device, wait_for_disk_by_serial};
 use docker_root::{DOCKER_ROOT_PATH, docker_tooling_present, prepare_docker_root};
 use gh_projection::prepare_gh_projection;
 #[cfg(test)]
@@ -235,6 +235,9 @@ const PERSISTENT_HOME_PATH: &str = "/state/home";
 const PERSISTENT_HOME_WORK_PATH: &str = "/state/home-work";
 const PERSISTENT_AGENT_HOMES_PATH: &str = "/state/agent-homes";
 const PERSISTENT_CODEX_HOME_PATH: &str = "/state/agent-homes/codex";
+/// Backing directories on `/state` in unified single-disk layout (#7265).
+const UNIFIED_GENERATIONS_PATH: &str = "/state/generations";
+const UNIFIED_DOCKER_DATA_PATH: &str = "/state/docker";
 
 static POWEROFF_REQUESTED: AtomicBool = AtomicBool::new(false);
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -267,40 +270,76 @@ struct LinuxCapabilityData {
 #[path = "checkpoint.rs"]
 mod checkpoint;
 
-/// The root disk, and the Docker, cw runtime and image disks the seed asks
-/// for: each found by its serial, validated, and distinct from every other
-/// guest disk. The cw runtime and image disks are mounted here.
+/// The optional root and Docker block disks (present only in legacy 3-disk
+/// layout), and the cw runtime and image disks the seed asks for: each found
+/// by its serial, validated, and distinct from every other guest disk. The cw
+/// runtime and image disks are mounted here.
 fn admit_disks(
     seed: &Seed,
     seed_device: &Path,
     state_device: &Path,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    let root_device = wait_for_disk_by_serial(
-        Path::new(SYS_BLOCK_PATH),
-        Path::new(DEV_PATH),
-        ROOT_DISK_SERIAL,
-        DISK_DISCOVERY_TIMEOUT,
-    )?;
-    ensure!(
-        state_device != seed_device && state_device != root_device && seed_device != root_device,
-        "state, root, and seed disks must resolve to distinct devices"
-    );
-    validate_block_device(&root_device)?;
-    let docker_device = if seed.docker_data_disk() {
-        let device = wait_for_disk_by_serial(
-            Path::new(SYS_BLOCK_PATH),
-            Path::new(DEV_PATH),
-            DOCKER_DISK_SERIAL,
-            DISK_DISCOVERY_TIMEOUT,
-        )?;
-        ensure!(
-            device != state_device && device != root_device && device != seed_device,
-            "Docker data disk must be distinct from every existing guest disk"
-        );
-        validate_block_device(&device)?;
-        Some(device)
-    } else {
-        None
+    disk_layout: &crate::hosted_control::HostedDiskLayout,
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let (root_device, docker_device) = match disk_layout {
+        crate::hosted_control::HostedDiskLayout::Legacy => {
+            let root_device = wait_for_disk_by_serial(
+                Path::new(SYS_BLOCK_PATH),
+                Path::new(DEV_PATH),
+                ROOT_DISK_SERIAL,
+                DISK_DISCOVERY_TIMEOUT,
+            )?;
+            ensure!(
+                state_device != seed_device
+                    && state_device != root_device
+                    && seed_device != root_device,
+                "state, root, and seed disks must resolve to distinct devices"
+            );
+            validate_block_device(&root_device)?;
+            let docker_device = if seed.docker_data_disk() {
+                let device = wait_for_disk_by_serial(
+                    Path::new(SYS_BLOCK_PATH),
+                    Path::new(DEV_PATH),
+                    DOCKER_DISK_SERIAL,
+                    DISK_DISCOVERY_TIMEOUT,
+                )?;
+                ensure!(
+                    device != state_device && device != root_device && device != seed_device,
+                    "Docker data disk must be distinct from every existing guest disk"
+                );
+                validate_block_device(&device)?;
+                Some(device)
+            } else {
+                None
+            };
+            (Some(root_device), docker_device)
+        }
+        crate::hosted_control::HostedDiskLayout::Unified { root_generation } => {
+            ensure!(
+                seed.hosted(),
+                "unified disk layout is admitted only for hosted standard Pods"
+            );
+            ensure!(
+                state_device != seed_device,
+                "state and seed disks must resolve to distinct devices"
+            );
+            if let Some(binding) = seed.setup() {
+                ensure!(
+                    binding.root_generation().to_string() == *root_generation,
+                    "unified disk root generation disagrees with setup binding"
+                );
+            }
+            ensure_disk_serial_absent(
+                Path::new(SYS_BLOCK_PATH),
+                Path::new(DEV_PATH),
+                ROOT_DISK_SERIAL,
+            )?;
+            ensure_disk_serial_absent(
+                Path::new(SYS_BLOCK_PATH),
+                Path::new(DEV_PATH),
+                DOCKER_DISK_SERIAL,
+            )?;
+            (None, None)
+        }
     };
     if let Some(expected) = seed.cw_runtime_catalog_sha256() {
         let device = wait_for_disk_by_serial(
@@ -311,7 +350,7 @@ fn admit_disks(
         )?;
         ensure!(
             device != state_device
-                && device != root_device
+                && root_device.as_ref() != Some(&device)
                 && device != seed_device
                 && docker_device.as_ref() != Some(&device),
             "cw runtime disk must be distinct from every existing guest disk"
@@ -325,7 +364,8 @@ fn admit_disks(
         );
     }
     if seed.image_disk() {
-        let mut others = vec![state_device, root_device.as_path(), seed_device];
+        let mut others = vec![state_device, seed_device];
+        others.extend(root_device.as_deref());
         others.extend(docker_device.as_deref());
         image_attach::mount(&others)?;
     }
@@ -378,11 +418,28 @@ pub fn run_init() -> Result<()> {
     mount_workspace_cgroups()?;
     record_boot_stage("cgroups-ready")?;
 
-    let (root_device, docker_device) = admit_disks(&seed, &seed_device, &state_device)?;
+    let cmdline = fs::read_to_string("/proc/cmdline").context("read guest kernel command line")?;
+    let disk_layout = crate::hosted_control::HostedDiskLayout::from_command_line(&cmdline)
+        .context("parse guest disk layout from kernel command line")?;
+    let (root_device, docker_device) =
+        admit_disks(&seed, &seed_device, &state_device, &disk_layout)?;
     record_boot_stage("disks-admitted")?;
-    mount_root_generation(&root_device)?;
-    if let Some(device) = docker_device.as_deref() {
-        mount_docker_data(device)?;
+    match &disk_layout {
+        crate::hosted_control::HostedDiskLayout::Legacy => {
+            let root_device = root_device
+                .as_deref()
+                .context("legacy disk layout requires a root generation block device")?;
+            mount_root_generation(root_device)?;
+            if let Some(device) = docker_device.as_deref() {
+                mount_docker_data(device)?;
+            }
+        }
+        crate::hosted_control::HostedDiskLayout::Unified { root_generation } => {
+            mount_unified_root_generation(root_generation)?;
+            if seed.docker_data_disk() {
+                mount_unified_docker_data()?;
+            }
+        }
     }
     record_boot_stage("root-mounted")?;
     create_state_layout()?;
@@ -396,15 +453,12 @@ pub fn run_init() -> Result<()> {
     // control traffic. The child deliberately rereads it from the immutable
     // disk rather than inheriting the token through argv or environment.
     start_boot_progress(&seed, GuestBootStage::RootMounted)?;
-    trim::start()?;
-    checkpoint::start()?;
+    trim::start(disk_layout.is_unified())?;
+    checkpoint::start(disk_layout.is_unified())?;
     let hosted = seed.hosted().then(|| hosted::start(&seed)).transpose()?;
     let plan = if let Some(binding) = seed.setup() {
-        let mut persistent = vec![
-            state_device.as_path(),
-            root_device.as_path(),
-            seed_device.as_path(),
-        ];
+        let mut persistent = vec![state_device.as_path(), seed_device.as_path()];
+        persistent.extend(root_device.as_deref());
         persistent.extend(docker_device.as_deref());
         plan_from_setup(binding, &persistent)?
     } else {
@@ -3092,6 +3146,87 @@ fn mount_root_generation(device: &Path) -> Result<()> {
         "errors=remount-ro",
     )
     .context("mount root generation disk")
+}
+
+/// Unified 1-disk layout (#7265): bind-mounts `/state/generations/<gen>` onto
+/// `/generation` with `nosuid,nodev` so the root overlay upper/work, `/tmp`
+/// backing, and generation metadata share the unified ext4 disk headroom.
+fn mount_unified_root_generation(root_generation: &str) -> Result<()> {
+    mount_unified_root_generation_at(
+        Path::new(UNIFIED_GENERATIONS_PATH),
+        root_generation,
+        Path::new(ROOT_MOUNT_PATH),
+        mount_fs,
+    )
+}
+
+fn mount_unified_root_generation_at<F>(
+    generations_root: &Path,
+    root_generation: &str,
+    target_mount: &Path,
+    mut mount: F,
+) -> Result<()>
+where
+    F: FnMut(&str, &str, &str, libc::c_ulong, &str) -> Result<()>,
+{
+    ensure!(
+        root_generation.len() == 64
+            && root_generation
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "unified root generation identifier is invalid"
+    );
+    create_dir(generations_root, 0o700)?;
+    let backing = generations_root.join(root_generation);
+    create_dir(&backing, 0o700)?;
+    create_dir(target_mount, 0o700)?;
+    let source = backing
+        .to_str()
+        .context("unified root generation path is not UTF-8")?;
+    let target = target_mount
+        .to_str()
+        .context("root generation mount path is not UTF-8")?;
+    mount(source, target, "none", libc::MS_BIND, "")
+        .context("bind unified root generation directory")?;
+    mount(
+        source,
+        target,
+        "none",
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV,
+        "",
+    )
+    .context("confine unified root generation bind mount")
+}
+
+/// Unified 1-disk layout (#7265): bind-mounts `/state/docker` onto
+/// `/var/lib/docker`, clearing `nosuid,nodev` on that mountpoint to match
+/// legacy `mount_docker_data` while sharing the unified ext4 disk headroom.
+fn mount_unified_docker_data() -> Result<()> {
+    create_dir(Path::new("/var"), 0o755)?;
+    create_dir(Path::new("/var/lib"), 0o755)?;
+    mount_unified_docker_data_at(
+        Path::new(UNIFIED_DOCKER_DATA_PATH),
+        Path::new(DOCKER_DATA_PATH),
+        mount_fs,
+    )
+}
+
+fn mount_unified_docker_data_at<F>(backing: &Path, target_mount: &Path, mut mount: F) -> Result<()>
+where
+    F: FnMut(&str, &str, &str, libc::c_ulong, &str) -> Result<()>,
+{
+    create_dir(backing, 0o700)?;
+    create_dir(target_mount, 0o700)?;
+    let source = backing
+        .to_str()
+        .context("unified Docker data path is not UTF-8")?;
+    let target = target_mount
+        .to_str()
+        .context("Docker data mount path is not UTF-8")?;
+    mount(source, target, "none", libc::MS_BIND, "")
+        .context("bind unified Docker data directory")?;
+    mount(source, target, "none", libc::MS_BIND | libc::MS_REMOUNT, "")
+        .context("configure unified Docker data bind mount flags")
 }
 
 fn start_boot_progress(seed: &Seed, initial_stage: GuestBootStage) -> Result<()> {
@@ -7705,5 +7840,111 @@ mod tests {
         ));
         assert_eq!(rejected, HOST_ONLY_REJECTION_BUDGET);
         assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn unified_root_generation_and_docker_bind_mounts_match_legacy_flags_and_fail_closed_on_symlinks()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let generations = root.path().join("state-generations");
+        let gen_mount = root.path().join("generation");
+        let generation = "b".repeat(64);
+        let mut recorded = Vec::new();
+
+        mount_unified_root_generation_at(
+            &generations,
+            &generation,
+            &gen_mount,
+            |source, target, kind, flags, data| {
+                recorded.push((
+                    source.to_owned(),
+                    target.to_owned(),
+                    kind.to_owned(),
+                    flags,
+                    data.to_owned(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let expected_backing = generations.join(&generation);
+        assert_eq!(
+            fs::symlink_metadata(&expected_backing)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, expected_backing.to_str().unwrap());
+        assert_eq!(recorded[0].1, gen_mount.to_str().unwrap());
+        assert_eq!(recorded[0].2, "none");
+        assert_eq!(recorded[0].3, libc::MS_BIND);
+        assert_eq!(
+            recorded[1].3,
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV
+        );
+
+        // Invalid generation identifiers fail closed before touching the filesystem.
+        for bad in ["", "../escape", &"B".repeat(64), &"a".repeat(63)] {
+            assert!(
+                mount_unified_root_generation_at(&generations, bad, &gen_mount, |_, _, _, _, _| {
+                    panic!("mount must not be called for invalid generation")
+                })
+                .is_err()
+            );
+        }
+
+        // Symlinked generation directory or target mount fails closed.
+        let outside = root.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let symlink_gen = "c".repeat(64);
+        std::os::unix::fs::symlink(&outside, generations.join(&symlink_gen)).unwrap();
+        assert!(
+            mount_unified_root_generation_at(
+                &generations,
+                &symlink_gen,
+                &gen_mount,
+                |_, _, _, _, _| panic!("mount must not follow symlinked backing dir")
+            )
+            .is_err()
+        );
+
+        // Unified Docker bind mount clears nosuid/nodev to match legacy mount_docker_data.
+        let docker_backing = root.path().join("state-docker");
+        let docker_mount = root.path().join("var-lib-docker");
+        let mut docker_recorded = Vec::new();
+        mount_unified_docker_data_at(
+            &docker_backing,
+            &docker_mount,
+            |source, target, kind, flags, data| {
+                docker_recorded.push((
+                    source.to_owned(),
+                    target.to_owned(),
+                    kind.to_owned(),
+                    flags,
+                    data.to_owned(),
+                ));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(docker_recorded.len(), 2);
+        assert_eq!(docker_recorded[0].0, docker_backing.to_str().unwrap());
+        assert_eq!(docker_recorded[0].1, docker_mount.to_str().unwrap());
+        assert_eq!(docker_recorded[0].3, libc::MS_BIND);
+        assert_eq!(docker_recorded[1].3, libc::MS_BIND | libc::MS_REMOUNT);
+        assert_eq!(docker_recorded[1].3 & (libc::MS_NOSUID | libc::MS_NODEV), 0);
+
+        let symlink_docker = root.path().join("docker-link");
+        std::os::unix::fs::symlink(&outside, &symlink_docker).unwrap();
+        assert!(
+            mount_unified_docker_data_at(&symlink_docker, &docker_mount, |_, _, _, _, _| {
+                panic!("mount must not follow symlinked docker dir")
+            })
+            .is_err()
+        );
     }
 }

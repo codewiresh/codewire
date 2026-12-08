@@ -94,6 +94,10 @@ pub(super) struct HibernateRecord {
     pub memory_mib: u32,
     pub egress_mode: String,
     pub docker: bool,
+    /// True when captured from a unified single-disk `standard` VM (#7265).
+    /// Absent in legacy records, defaulting to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unified_disk: bool,
     pub memory_bytes: u64,
 }
 
@@ -112,6 +116,7 @@ impl HibernateRecord {
             environment_projection_sha256: None,
             managed_credential_clients: Default::default(),
             docker: self.docker,
+            unified_disk: self.unified_disk,
             cw_runtime_catalog_generation: self.cw_runtime_catalog_generation.clone(),
             daemon_vsock_port: self.daemon_vsock_port,
             intercept: false,
@@ -559,27 +564,48 @@ pub(super) fn admit_record_in(
         return Err(FallbackReason::VmConfigMismatch);
     }
     let state_disk = crate::state::state_disk_path(engine_root, super::POD_VM_ID);
-    if let Ok(meta) = fs::symlink_metadata(&state_disk)
-        && meta.len() != settings.state_disk_bytes
-    {
-        return Err(FallbackReason::VmConfigMismatch);
-    }
-    if let Some(docker_bytes) = settings.docker_disk_bytes
-        && let Ok(meta) = fs::symlink_metadata(state_disk.with_file_name("docker.raw"))
-        && meta.len() != docker_bytes
-    {
-        return Err(FallbackReason::VmConfigMismatch);
-    }
+    let docker_disk = state_disk.with_file_name("docker.raw");
     let root_disk = engine_root
         .join("vms")
         .join(super::POD_VM_ID.to_string())
         .join("generations")
         .join(root_generation)
         .join("root.raw");
-    if let Ok(meta) = fs::symlink_metadata(&root_disk)
-        && meta.len() != settings.root_disk_bytes
-    {
-        return Err(FallbackReason::VmConfigMismatch);
+    let state_meta = fs::symlink_metadata(&state_disk).ok();
+    if state_meta.is_some() {
+        let Ok(layout) = super::detect_hosted_disk_layout(engine_root, super::POD_VM_ID) else {
+            return Err(FallbackReason::VmConfigMismatch);
+        };
+        if layout.is_unified() != record.unified_disk {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
+    }
+    if record.unified_disk {
+        if let Some(meta) = state_meta
+            && meta.len() != settings.unified_disk_bytes()
+        {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
+        if fs::symlink_metadata(&docker_disk).is_ok() || fs::symlink_metadata(&root_disk).is_ok() {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
+    } else {
+        if let Some(meta) = state_meta
+            && meta.len() != settings.state_disk_bytes
+        {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
+        if let Some(docker_bytes) = settings.docker_disk_bytes
+            && let Ok(meta) = fs::symlink_metadata(&docker_disk)
+            && meta.len() != docker_bytes
+        {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&root_disk)
+            && meta.len() != settings.root_disk_bytes
+        {
+            return Err(FallbackReason::VmConfigMismatch);
+        }
     }
 
     // Verify the VMM checkpoint files under checkpoints/<subdir> exist as regular
@@ -667,6 +693,7 @@ pub(super) fn build_record(
         memory_mib: settings.memory_mib,
         egress_mode: egress_mode_str(settings.egress_mode).to_owned(),
         docker: settings.docker_disk_bytes.is_some(),
+        unified_disk: restore.unified_disk,
         memory_bytes: restore.memory_bytes,
     }
 }
@@ -882,6 +909,7 @@ mod tests {
             environment_projection_sha256: None,
             managed_credential_clients: Default::default(),
             docker: settings.docker_disk_bytes.is_some(),
+            unified_disk: false,
             cw_runtime_catalog_generation: Some("3".repeat(64)),
             daemon_vsock_port: 7777,
             intercept: false,
@@ -1291,5 +1319,177 @@ mod tests {
                 "hibernate_timeout({memory_mib}) must exceed snapshot_timeout"
             );
         }
+    }
+
+    #[test]
+    fn unified_and_legacy_hibernate_restore_enforce_layout_and_disk_sizes() {
+        let runtime_digest = format!("sha256:{}", "c".repeat(64));
+        let vmm_sha = "d".repeat(64);
+        let mut settings = sample_settings(Some(&runtime_digest));
+        settings.docker_disk_bytes = Some(2 * 1024 * 1024 * 1024);
+        let (disk_id, build_id) = disk_ids(&settings);
+        let root_gen = "e".repeat(64);
+
+        let setup_with_layout = |unified_disk: bool| {
+            let temp = tempfile::tempdir().unwrap();
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let ckpt_in = checkpoints_in_dir(temp.path());
+            fs::create_dir_all(&ckpt_in).unwrap();
+            fs::set_permissions(&ckpt_in, fs::Permissions::from_mode(0o700)).unwrap();
+            let config_bytes = b"{\"vmm\":\"config\"}";
+            let state_bytes = b"{\"vmm\":\"state\"}";
+            let memory_bytes = vec![0xab_u8; 4096];
+            fs::write(ckpt_in.join("config.json"), config_bytes).unwrap();
+            fs::write(ckpt_in.join("state.json"), state_bytes).unwrap();
+            fs::write(ckpt_in.join("memory-ranges"), &memory_bytes).unwrap();
+            for name in CHECKPOINT_VMM_FILES {
+                fs::set_permissions(ckpt_in.join(name), fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            let restore = RestoreBoot {
+                checkpoint_id: uuid::Uuid::new_v4(),
+                source_environment_id: POD_VM_ID,
+                config_sha256: format!("{:x}", Sha256::digest(config_bytes)),
+                state_sha256: format!("{:x}", Sha256::digest(state_bytes)),
+                memory_bytes: memory_bytes.len() as u64,
+                setup_disk_bytes: None,
+                vmm_sha256: vmm_sha.clone(),
+                source_generation: 5,
+                skill_snapshot_sha256: None,
+                environment_projection_sha256: None,
+                managed_credential_clients: Default::default(),
+                docker: settings.docker_disk_bytes.is_some(),
+                unified_disk,
+                cw_runtime_catalog_generation: Some("3".repeat(64)),
+                daemon_vsock_port: 7777,
+                intercept: false,
+                image_disk: Some(CheckpointImageDisk {
+                    image_disk_id: disk_id.to_owned(),
+                    build_id: build_id.to_owned(),
+                }),
+                bound_secrets: Default::default(),
+                state_identity: None,
+            };
+            let record = build_record(
+                &settings,
+                disk_id,
+                build_id,
+                5,
+                vmm_sha.clone(),
+                runtime_digest.clone(),
+                restore,
+            );
+            write_hibernate_record(temp.path(), &record).unwrap();
+            temp
+        };
+
+        // 1. Unified checkpoint + unified state.raw at unified_disk_bytes admits cleanly.
+        let engine_ok = setup_with_layout(true);
+        let state_disk = crate::state::state_disk_path(engine_ok.path(), POD_VM_ID);
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::File::create(&state_disk)
+            .unwrap()
+            .set_len(settings.unified_disk_bytes())
+            .unwrap();
+        let admitted = admit_hibernate_restore(
+            engine_ok.path(),
+            &settings,
+            disk_id,
+            build_id,
+            &root_gen,
+            5,
+            &vmm_sha,
+        )
+        .unwrap();
+        assert!(admitted.unified_disk);
+        assert!(admitted.to_restore_boot().unified_disk);
+
+        // 2. Unified checkpoint after resize (state.raw != unified_disk_bytes) falls back.
+        let engine_resized = setup_with_layout(true);
+        let state_disk = crate::state::state_disk_path(engine_resized.path(), POD_VM_ID);
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::File::create(&state_disk)
+            .unwrap()
+            .set_len(settings.unified_disk_bytes() - 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            admit_hibernate_restore(
+                engine_resized.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
+            FallbackReason::VmConfigMismatch
+        );
+
+        // 3. Cross-layout mismatch: legacy record against unified PVC (no root/docker) falls back.
+        let engine_cross = setup_with_layout(false);
+        let state_disk = crate::state::state_disk_path(engine_cross.path(), POD_VM_ID);
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::File::create(&state_disk)
+            .unwrap()
+            .set_len(settings.state_disk_bytes)
+            .unwrap();
+        assert_eq!(
+            admit_hibernate_restore(
+                engine_cross.path(),
+                &settings,
+                disk_id,
+                build_id,
+                &root_gen,
+                5,
+                &vmm_sha
+            )
+            .unwrap_err(),
+            FallbackReason::VmConfigMismatch
+        );
+
+        // 4. Legacy record (even without `unified_disk` key in JSON) + legacy 3-disk PVC admits.
+        let engine_legacy = setup_with_layout(false);
+        let rec_path = engine_legacy
+            .path()
+            .join(HIBERNATE_DIR_NAME)
+            .join(RECORD_FILE_NAME);
+        assert!(
+            !fs::read_to_string(&rec_path)
+                .unwrap()
+                .contains("unified_disk")
+        );
+        let state_disk = crate::state::state_disk_path(engine_legacy.path(), POD_VM_ID);
+        fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+        fs::File::create(&state_disk)
+            .unwrap()
+            .set_len(settings.state_disk_bytes)
+            .unwrap();
+        fs::File::create(state_disk.with_file_name("docker.raw"))
+            .unwrap()
+            .set_len(settings.docker_disk_bytes.unwrap())
+            .unwrap();
+        let root_disk = engine_legacy
+            .path()
+            .join("vms")
+            .join(POD_VM_ID.to_string())
+            .join("generations")
+            .join(&root_gen)
+            .join("root.raw");
+        fs::create_dir_all(root_disk.parent().unwrap()).unwrap();
+        fs::File::create(&root_disk)
+            .unwrap()
+            .set_len(settings.root_disk_bytes)
+            .unwrap();
+        let admitted_legacy = admit_hibernate_restore(
+            engine_legacy.path(),
+            &settings,
+            disk_id,
+            build_id,
+            &root_gen,
+            5,
+            &vmm_sha,
+        )
+        .unwrap();
+        assert!(!admitted_legacy.unified_disk);
     }
 }

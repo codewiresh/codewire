@@ -139,6 +139,9 @@ pub(super) fn admit_state_disk(
         return Err(RunnerError::MissingPreformattedStateDisk);
     }
     let state_disk = if let Some(state) = persisted {
+        if state.unified_disk != request.unified_disk {
+            return Err(RunnerError::PersistedRootGenerationMismatch);
+        }
         if request.generation <= state.generation {
             return Err(RunnerError::GenerationNotAdvanced {
                 previous: state.generation,
@@ -164,6 +167,16 @@ pub(super) fn admit_docker_disk(
     persisted: Option<&PersistedVmState>,
     hosted: bool,
 ) -> Result<Option<StateDiskIdentity>, RunnerError> {
+    if request.unified_disk {
+        if persisted
+            .and_then(|state| state.docker_disk.as_ref())
+            .is_some()
+            || paths.docker_disk.exists()
+        {
+            return Err(RunnerError::UnexpectedDockerDisk);
+        }
+        return Ok(None);
+    }
     let Some(requested_bytes) = request.docker_disk_bytes else {
         if persisted
             .and_then(|state| state.docker_disk.as_ref())
@@ -195,8 +208,18 @@ pub(super) fn admit_root_disk(
     request: &CreateVmRequest,
     persisted: Option<&PersistedVmState>,
     hosted: bool,
-) -> Result<(PathBuf, StateDiskIdentity), RunnerError> {
+) -> Result<Option<(PathBuf, StateDiskIdentity)>, RunnerError> {
     let path = root_disk_path(paths, &request.root_generation)?;
+    if request.unified_disk {
+        if persisted
+            .and_then(|state| state.root_disk.as_ref())
+            .is_some()
+            || path.exists()
+        {
+            return Err(RunnerError::PersistedRootGenerationMismatch);
+        }
+        return Ok(None);
+    }
     if !path.exists() {
         return Err(RunnerError::MissingPreformattedRootDisk);
     }
@@ -216,7 +239,7 @@ pub(super) fn admit_root_disk(
             requested: request.root_disk_bytes,
         });
     }
-    Ok((path, root_disk))
+    Ok(Some((path, root_disk)))
 }
 
 fn revalidate_state_disk(
@@ -448,6 +471,7 @@ mod tests {
             docker_disk: None,
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: Some(prior_catalog),
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -526,6 +550,7 @@ mod tests {
             docker_disk: Some(old_docker),
             root_generation: Some(root_generation.clone()),
             root_disk: Some(old_root),
+            unified_disk: false,
             cw_runtime_disk: None,
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -554,7 +579,9 @@ mod tests {
         let admitted_docker = admit_docker_disk(&paths, &request, Some(&persisted), true)
             .unwrap()
             .unwrap();
-        let (_, admitted_root) = admit_root_disk(&paths, &request, Some(&persisted), true).unwrap();
+        let (_, admitted_root) = admit_root_disk(&paths, &request, Some(&persisted), true)
+            .unwrap()
+            .unwrap();
 
         assert_eq!(admitted_state, actual_state);
         assert_eq!(admitted_docker, actual_docker);
@@ -652,6 +679,7 @@ mod tests {
             docker_disk: None,
             root_generation: None,
             root_disk: None,
+            unified_disk: false,
             cw_runtime_disk: Some(prior_catalog.clone()),
             cw_runtime_moved_from_generation: None,
             api_socket: None,
@@ -721,5 +749,94 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn unified_disk_admission_binds_state_disk_and_rejects_legacy_root_or_docker_disks() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = PrivateRoot::create(&temp.path().join("engine")).unwrap();
+        let vm_id = Uuid::new_v4();
+        let paths = VmPaths::create(&engine, vm_id).unwrap();
+        let root_generation = "b".repeat(64);
+        let unified_bytes = MINIMUM_STATE_DISK_BYTES + MINIMUM_ROOT_DISK_BYTES;
+
+        write_test_ext4(&paths.state_disk, Uuid::new_v4(), unified_bytes);
+        let actual_state = StateDiskIdentity::capture(&paths.state_disk).unwrap();
+
+        let mut req = test_request(
+            vm_id,
+            root_generation.clone(),
+            Some(MINIMUM_DOCKER_DISK_BYTES),
+        );
+        req.unified_disk = true;
+        req.state_disk_bytes = unified_bytes;
+        req.root_disk_bytes = 0;
+
+        let mut persisted_unified = PersistedVmState {
+            intercept: false,
+            schema_version: PERSISTED_STATE_SCHEMA_VERSION,
+            vm_id,
+            generation: 1,
+            vsock_cid: 7,
+            daemon_vsock_port: 7_777,
+            phase: VmPhase::Running,
+            process: ProcessIdentity::capture(std::process::id()).unwrap(),
+            state_disk: actual_state.clone(),
+            docker_disk: None,
+            root_generation: Some(root_generation.clone()),
+            root_disk: None,
+            unified_disk: true,
+            cw_runtime_disk: None,
+            cw_runtime_moved_from_generation: None,
+            api_socket: None,
+            vsock_socket: None,
+        };
+        persisted_unified.state_disk.file.device =
+            persisted_unified.state_disk.file.device.wrapping_add(1);
+
+        // Hosted unified admission refreshes st_dev and admits no separate root/docker disks.
+        let admitted_state =
+            admit_state_disk(&paths, &req, Some(&persisted_unified), true).unwrap();
+        assert_eq!(admitted_state, actual_state);
+        assert_eq!(
+            admit_docker_disk(&paths, &req, Some(&persisted_unified), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            admit_root_disk(&paths, &req, Some(&persisted_unified), true).unwrap(),
+            None
+        );
+
+        // A persisted legacy state.json cannot be booted under a unified request.
+        let mut persisted_legacy = persisted_unified.clone();
+        persisted_legacy.unified_disk = false;
+        assert!(matches!(
+            admit_state_disk(&paths, &req, Some(&persisted_legacy), true),
+            Err(RunnerError::PersistedRootGenerationMismatch)
+        ));
+
+        // Stray docker.raw or root.raw on a unified volume fails closed.
+        write_test_ext4(
+            &paths.docker_disk,
+            Uuid::new_v4(),
+            MINIMUM_DOCKER_DISK_BYTES,
+        );
+        assert!(matches!(
+            admit_docker_disk(&paths, &req, Some(&persisted_unified), true),
+            Err(RunnerError::UnexpectedDockerDisk)
+        ));
+        fs::remove_file(&paths.docker_disk).unwrap();
+
+        let root_paths = RootGenerationPaths::create(&paths, &root_generation).unwrap();
+        write_test_ext4(
+            &root_paths.root_disk,
+            Uuid::new_v4(),
+            MINIMUM_ROOT_DISK_BYTES,
+        );
+        assert!(matches!(
+            admit_root_disk(&paths, &req, Some(&persisted_unified), true),
+            Err(RunnerError::PersistedRootGenerationMismatch)
+        ));
     }
 }

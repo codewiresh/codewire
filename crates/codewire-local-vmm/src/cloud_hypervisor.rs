@@ -10,7 +10,9 @@ use codewire_vmm_guest_probe::{
 
 use crate::artifact::{AdmittedArtifacts, ArtifactError, validate_parameter_path};
 use codewire_vmm_guest_probe::cw_runtime::CW_RUNTIME_DISK_SERIAL;
-use codewire_vmm_guest_probe::hosted_control::{HostedEgressMode, HostedWorkspaceInit};
+use codewire_vmm_guest_probe::hosted_control::{
+    HostedDiskLayout, HostedEgressMode, HostedWorkspaceInit,
+};
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
 mod image_build;
@@ -65,7 +67,10 @@ pub struct CloudHypervisorConfig {
     pub initramfs: PathBuf,
     pub state_disk: PathBuf,
     pub docker_disk: Option<PathBuf>,
-    pub root_disk: PathBuf,
+    /// Separate root generation disk (`CWROOT1` / `root.raw`). Always `Some`
+    /// for legacy 3-disk and local VMs; always `None` for unified 1-disk
+    /// hosted `standard` VMs (#7265).
+    pub root_disk: Option<PathBuf>,
     pub seed_disk: PathBuf,
     pub setup_disk: Option<PathBuf>,
     pub cw_runtime_disk: Option<PathBuf>,
@@ -79,6 +84,8 @@ pub struct CloudHypervisorConfig {
     /// A standard Pod's workspace container init mode
     /// ([`codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit`]).
     pub hosted_workspace_init: Option<HostedWorkspaceInit>,
+    /// Legacy 3-disk vs unified 1-disk layout for a `standard` Pod's VM (#7265).
+    pub hosted_disk_layout: HostedDiskLayout,
     pub api_socket: PathBuf,
     pub event_monitor: PathBuf,
     pub vsock_socket: PathBuf,
@@ -115,6 +122,7 @@ impl fmt::Debug for CloudHypervisorConfig {
             .field("image_disk", &self.image_disk)
             .field("hosted_egress", &self.hosted_egress)
             .field("hosted_workspace_init", &self.hosted_workspace_init)
+            .field("hosted_disk_layout", &self.hosted_disk_layout)
             .field("api_socket", &self.api_socket)
             .field("event_monitor", &self.event_monitor)
             .field("vsock_socket", &self.vsock_socket)
@@ -148,9 +156,10 @@ impl CloudHypervisorConfig {
         Self::new_inner(
             artifacts,
             state_disk,
-            root_disk,
+            Some(root_disk),
             seed_disk,
             None,
+            HostedDiskLayout::Legacy,
             api_socket,
             event_monitor,
             vsock_socket,
@@ -181,9 +190,50 @@ impl CloudHypervisorConfig {
         Self::new_inner(
             artifacts,
             state_disk,
-            root_disk,
+            Some(root_disk),
             seed_disk,
             Some(setup_disk),
+            HostedDiskLayout::Legacy,
+            api_socket,
+            event_monitor,
+            vsock_socket,
+            serial_log,
+            vmm_log,
+            vsock_cid,
+            vcpus,
+            memory_mib,
+        )
+    }
+
+    /// Unified single writable ext4 disk configuration for a `standard` Pod VM
+    /// (#7265): attaches only `CWSTATE1` (`state.raw`) as writable, with no
+    /// separate `cw-root` or `cw-docker` devices, and carries
+    /// `codewire.disk_layout=unified:<root_generation>` on the kernel command line.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_unified(
+        artifacts: &AdmittedArtifacts,
+        state_disk: PathBuf,
+        root_generation: String,
+        seed_disk: PathBuf,
+        setup_disk: Option<PathBuf>,
+        api_socket: PathBuf,
+        event_monitor: PathBuf,
+        vsock_socket: PathBuf,
+        serial_log: PathBuf,
+        vmm_log: PathBuf,
+        vsock_cid: u32,
+        vcpus: u8,
+        memory_mib: u32,
+    ) -> Result<Self, CloudHypervisorConfigError> {
+        let layout = HostedDiskLayout::unified(root_generation)
+            .map_err(|_| CloudHypervisorConfigError::InvalidDiskLayout)?;
+        Self::new_inner(
+            artifacts,
+            state_disk,
+            None,
+            seed_disk,
+            setup_disk,
+            layout,
             api_socket,
             event_monitor,
             vsock_socket,
@@ -199,9 +249,10 @@ impl CloudHypervisorConfig {
     fn new_inner(
         artifacts: &AdmittedArtifacts,
         state_disk: PathBuf,
-        root_disk: PathBuf,
+        root_disk: Option<PathBuf>,
         seed_disk: PathBuf,
         setup_disk: Option<PathBuf>,
+        hosted_disk_layout: HostedDiskLayout,
         api_socket: PathBuf,
         event_monitor: PathBuf,
         vsock_socket: PathBuf,
@@ -224,6 +275,7 @@ impl CloudHypervisorConfig {
             image_disk: None,
             hosted_egress: None,
             hosted_workspace_init: None,
+            hosted_disk_layout,
             api_socket,
             event_monitor,
             vsock_socket,
@@ -335,7 +387,25 @@ impl CloudHypervisorConfig {
             }
             validate_parameter_path(path).map_err(CloudHypervisorConfigError::UnsafePath)?;
         }
-        let mut disks = vec![&self.state_disk, &self.root_disk, &self.seed_disk];
+        match &self.hosted_disk_layout {
+            HostedDiskLayout::Legacy => {
+                if self.root_disk.is_none() {
+                    return Err(CloudHypervisorConfigError::InvalidDiskLayout);
+                }
+            }
+            HostedDiskLayout::Unified { root_generation } => {
+                if self.root_disk.is_some()
+                    || self.docker_disk.is_some()
+                    || HostedDiskLayout::unified(root_generation.clone()).is_err()
+                {
+                    return Err(CloudHypervisorConfigError::InvalidDiskLayout);
+                }
+            }
+        }
+        let mut disks = vec![&self.state_disk, &self.seed_disk];
+        if let Some(root) = &self.root_disk {
+            disks.push(root);
+        }
         if let Some(docker) = &self.docker_disk {
             disks.push(docker);
         }
@@ -385,6 +455,13 @@ impl CloudHypervisorConfig {
             cmdline.push(' ');
             cmdline.push_str(init.parameter());
         }
+        if let Some(layout) = self.hosted_disk_layout.parameter() {
+            if self.hosted_egress.is_none() {
+                return Err(CloudHypervisorConfigError::InvalidDiskLayout);
+            }
+            cmdline.push(' ');
+            cmdline.push_str(&layout);
+        }
         push_option(&mut arguments, "--cmdline", cmdline);
         push_option(
             &mut arguments,
@@ -424,15 +501,17 @@ impl CloudHypervisorConfig {
                 ),
             );
         }
-        push_option(
-            &mut arguments,
-            "--disk",
-            format!(
-                "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
-                display(&self.root_disk)?,
-                ROOT_DISK_SERIAL,
-            ),
-        );
+        if let Some(root_disk) = &self.root_disk {
+            push_option(
+                &mut arguments,
+                "--disk",
+                format!(
+                    "path={},readonly=off,direct=off,id=cw-root,serial={},image_type=raw,backing_files=off,sparse=on,lock_granularity=full",
+                    display(root_disk)?,
+                    ROOT_DISK_SERIAL,
+                ),
+            );
+        }
         push_option(
             &mut arguments,
             "--disk",
@@ -492,7 +571,8 @@ impl CloudHypervisorConfig {
         let command = CommandSpec {
             program: self.executable.clone(),
             arguments,
-            expected_disk_count: 3
+            expected_disk_count: 2
+                + usize::from(self.root_disk.is_some())
                 + usize::from(self.docker_disk.is_some())
                 + usize::from(self.setup_disk.is_some())
                 + usize::from(self.cw_runtime_disk.is_some())
@@ -535,7 +615,6 @@ impl CloudHypervisorConfig {
             self.kernel.as_path(),
             self.initramfs.as_path(),
             self.state_disk.as_path(),
-            self.root_disk.as_path(),
             self.seed_disk.as_path(),
             self.api_socket.as_path(),
             self.event_monitor.as_path(),
@@ -543,6 +622,9 @@ impl CloudHypervisorConfig {
             self.serial_log.as_path(),
             self.vmm_log.as_path(),
         ];
+        if let Some(root) = &self.root_disk {
+            paths.push(root.as_path());
+        }
         if let Some(docker) = &self.docker_disk {
             paths.push(docker.as_path());
         }
@@ -722,6 +804,8 @@ pub enum CloudHypervisorConfigError {
     },
     #[error("Cloud Hypervisor path is not valid UTF-8: {0}")]
     NonUtf8Path(PathBuf),
+    #[error("Cloud Hypervisor disk layout configuration is invalid")]
+    InvalidDiskLayout,
 }
 
 /// The API and hybrid-vsock sockets are distinct, in distinct directories
@@ -1017,7 +1101,10 @@ mod tests {
             "path=/engine/image-disks/disks/a/image.raw,readonly=on,direct=off,id=cw-image,serial=CWIMAGE1,image_type=raw,backing_files=off,sparse=off,lock_granularity=full"
         );
         let original = config();
-        for aliased in [original.root_disk.clone(), original.state_disk.clone()] {
+        for aliased in [
+            original.root_disk.clone().unwrap(),
+            original.state_disk.clone(),
+        ] {
             assert!(matches!(
                 original.clone().with_image_disk(Some(aliased)),
                 Err(CloudHypervisorConfigError::AliasedDiskPaths)
@@ -1091,7 +1178,7 @@ mod tests {
     #[test]
     fn setup_pack_must_not_alias_another_disk() {
         let mut setup_alias = config();
-        setup_alias.setup_disk = Some(setup_alias.root_disk.clone());
+        setup_alias.setup_disk = setup_alias.root_disk.clone();
         assert!(matches!(
             setup_alias.validate(),
             Err(CloudHypervisorConfigError::AliasedDiskPaths)
@@ -1247,5 +1334,85 @@ mod tests {
         let rendered = format!("{:?}", config().command().unwrap());
         assert!(!rendered.to_ascii_lowercase().contains("token"));
         assert!(!rendered.to_ascii_lowercase().contains("credential"));
+    }
+
+    #[test]
+    fn unified_disk_config_attaches_only_sparse_state_disk_and_cmdline_layout() {
+        let artifacts = AdmittedArtifacts {
+            cloud_hypervisor: artifact("/artifacts/cloud-hypervisor"),
+            virtiofsd: None,
+            kernel: artifact("/artifacts/kernel"),
+            initramfs: artifact("/artifacts/initramfs"),
+        };
+        let generation = "b".repeat(64);
+        let unified = CloudHypervisorConfig::new_unified(
+            &artifacts,
+            "/state/disks/state.raw".into(),
+            generation.clone(),
+            "/state/seed/seed.raw".into(),
+            None,
+            "/state/api/api.sock".into(),
+            "/state/diagnostics/events.json".into(),
+            "/state/vsock/hybrid.sock".into(),
+            "/state/diagnostics/serial.log".into(),
+            "/state/diagnostics/vmm.log".into(),
+            7,
+            DEFAULT_VCPUS,
+            DEFAULT_MEMORY_MIB,
+        )
+        .unwrap()
+        .with_hosted_egress(Some(HostedEgressMode::Broker))
+        .with_hosted_workspace_init(Some(HostedWorkspaceInit::Systemd));
+
+        assert!(unified.uses_shared_memory());
+        let command = unified.command().unwrap();
+        command.validate_allowlist().unwrap();
+        let memory = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--memory")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            memory,
+            format!("size={DEFAULT_MEMORY_MIB}M,shared=on,mergeable=off")
+        );
+        let disks = command
+            .arguments()
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk")
+            .map(|pair| pair[1].to_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            disks.len(),
+            2,
+            "unified config attaches only cw-state and cw-seed"
+        );
+        assert!(
+            disks[0].contains("id=cw-state,serial=CWSTATE1,") && disks[0].contains("sparse=on")
+        );
+        assert!(disks[1].contains("id=cw-seed,serial=CWSEED1,"));
+        assert!(!disks.iter().any(|disk| disk.contains("id=cw-root,")));
+        assert!(!disks.iter().any(|disk| disk.contains("id=cw-docker,")));
+
+        let cmdline = command
+            .arguments()
+            .windows(2)
+            .find(|pair| pair[0] == "--cmdline")
+            .map(|pair| pair[1].to_str().unwrap())
+            .unwrap();
+        assert!(cmdline.contains(&format!("codewire.disk_layout=unified:{generation}")));
+
+        // Unified layout requires hosted egress and refuses a separate Docker disk.
+        let mut unhosted = unified.clone();
+        unhosted.hosted_egress = None;
+        assert!(matches!(
+            unhosted.command(),
+            Err(CloudHypervisorConfigError::InvalidDiskLayout)
+        ));
+        assert!(matches!(
+            unified.with_docker_disk(Some("/state/disks/docker.raw".into())),
+            Err(CloudHypervisorConfigError::InvalidDiskLayout)
+        ));
     }
 }

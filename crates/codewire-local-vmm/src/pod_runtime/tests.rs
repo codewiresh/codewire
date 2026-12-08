@@ -414,3 +414,268 @@ fn custom_image_disk_admits_only_sealed_readonly_disk_and_matching_record() {
             .is_err()
     );
 }
+
+#[test]
+fn detect_hosted_disk_layout_distinguishes_new_unified_existing_unified_legacy_and_hybrid() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let write_fake_ext4 = |path: &Path| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        f.set_len(crate::state::MINIMUM_STATE_DISK_BYTES).unwrap();
+        let mut sb = [0_u8; 1024];
+        sb[0x38..0x3a].copy_from_slice(&0xEF53_u16.to_le_bytes());
+        sb[0x68..0x78].copy_from_slice(Uuid::new_v4().as_bytes());
+        f.seek(SeekFrom::Start(1024)).unwrap();
+        f.write_all(&sb).unwrap();
+        f.sync_all().unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    // 1. Brand-new volume -> Unified.
+    let fresh = tempfile::tempdir().unwrap();
+    fs::set_permissions(fresh.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        detect_hosted_disk_layout(fresh.path(), POD_VM_ID).unwrap(),
+        HostedVolumeLayout::Unified
+    );
+
+    // 2. Existing unified volume (state.raw + empty generation dir + unified state.json) -> Unified.
+    let unified = tempfile::tempdir().unwrap();
+    fs::set_permissions(unified.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = PrivateRoot::create(&unified.path().join("runtime")).unwrap();
+    let paths = crate::state::VmPaths::create(&engine, POD_VM_ID).unwrap();
+    write_fake_ext4(&paths.state_disk);
+    let gen_a = "a".repeat(64);
+    crate::state::RootGenerationPaths::create(&paths, &gen_a).unwrap();
+    let state_id = crate::state::StateDiskIdentity::capture(&paths.state_disk).unwrap();
+    let persisted_unified = crate::state::PersistedVmState {
+        schema_version: crate::state::PERSISTED_STATE_SCHEMA_VERSION,
+        vm_id: POD_VM_ID,
+        generation: 1,
+        vsock_cid: 7,
+        daemon_vsock_port: 7_777,
+        phase: crate::state::VmPhase::Starting,
+        process: crate::host::process::ProcessIdentity::capture(std::process::id()).unwrap(),
+        state_disk: state_id.clone(),
+        docker_disk: None,
+        root_generation: Some(gen_a.clone()),
+        root_disk: None,
+        unified_disk: true,
+        cw_runtime_disk: None,
+        cw_runtime_moved_from_generation: None,
+        intercept: false,
+        api_socket: None,
+        vsock_socket: None,
+    };
+    persisted_unified.write_atomic(&paths.state_file).unwrap();
+    assert_eq!(
+        detect_hosted_disk_layout(engine.path(), POD_VM_ID).unwrap(),
+        HostedVolumeLayout::Unified
+    );
+
+    // 3. Hybrid volume (unified state.json + stray docker.raw or root.raw) fails closed.
+    write_fake_ext4(&paths.docker_disk);
+    assert!(matches!(
+        detect_hosted_disk_layout(engine.path(), POD_VM_ID),
+        Err(PodRuntimeError::ConflictingDiskLayout)
+    ));
+    fs::remove_file(&paths.docker_disk).unwrap();
+
+    let gen_root_raw = paths.generations_dir.join(&gen_a).join("root.raw");
+    write_fake_ext4(&gen_root_raw);
+    assert!(matches!(
+        detect_hosted_disk_layout(engine.path(), POD_VM_ID),
+        Err(PodRuntimeError::ConflictingDiskLayout)
+    ));
+    fs::remove_file(&gen_root_raw).unwrap();
+
+    // 4. Legacy volume with root.raw only (no docker.raw, no state.json) -> Legacy.
+    let legacy_no_docker = tempfile::tempdir().unwrap();
+    fs::set_permissions(legacy_no_docker.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine_l1 = PrivateRoot::create(&legacy_no_docker.path().join("runtime")).unwrap();
+    let paths_l1 = crate::state::VmPaths::create(&engine_l1, POD_VM_ID).unwrap();
+    write_fake_ext4(&paths_l1.state_disk);
+    let old_gen = "1".repeat(64);
+    let old_root = crate::state::RootGenerationPaths::create(&paths_l1, &old_gen).unwrap();
+    write_fake_ext4(&old_root.root_disk);
+    assert_eq!(
+        detect_hosted_disk_layout(engine_l1.path(), POD_VM_ID).unwrap(),
+        HostedVolumeLayout::Legacy
+    );
+
+    // 5. Legacy volume with legacy state.json (no `unified_disk` key) -> Legacy.
+    let mut persisted_legacy = persisted_unified;
+    persisted_legacy.unified_disk = false;
+    persisted_legacy.root_disk = Some(state_id);
+    persisted_legacy.write_atomic(&paths_l1.state_file).unwrap();
+    assert_eq!(
+        detect_hosted_disk_layout(engine_l1.path(), POD_VM_ID).unwrap(),
+        HostedVolumeLayout::Legacy
+    );
+
+    // 6. Symlinked docker.raw fails closed.
+    let linked = tempfile::tempdir().unwrap();
+    fs::set_permissions(linked.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine_sym = PrivateRoot::create(&linked.path().join("runtime")).unwrap();
+    let paths_sym = crate::state::VmPaths::create(&engine_sym, POD_VM_ID).unwrap();
+    let outside = linked.path().join("outside.raw");
+    fs::write(&outside, b"x").unwrap();
+    symlink(&outside, &paths_sym.docker_disk).unwrap();
+    assert!(matches!(
+        detect_hosted_disk_layout(engine_sym.path(), POD_VM_ID),
+        Err(PodRuntimeError::ConflictingDiskLayout)
+    ));
+}
+
+#[test]
+fn boot_request_provisions_unified_single_disk_for_new_pvc_and_preserves_legacy_three_disk_pvc() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if crate::host::e2fsprogs("mkfs.ext4").is_none() {
+        return;
+    }
+    let mib = 1024 * 1024_u64;
+    let settings = PodSettings {
+        vcpus: 2,
+        memory_mib: 512,
+        state_disk_bytes: 256 * mib,
+        root_disk_bytes: 256 * mib,
+        docker_disk_bytes: Some(1024 * mib),
+        workspace_image: format!("registry.example/workspace@sha256:{}", "a".repeat(64)),
+        image_source: PodImageSource::ImageDisk {
+            image_disk_id: "1".repeat(64),
+            build_id: "2".repeat(32),
+        },
+        platform_peers: vec!["10.96.0.10:8089".parse().unwrap()],
+        udp_peers: Vec::new(),
+        vm_state: VmState::New,
+        egress_mode: EgressMode::Broker,
+        workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
+        restore_generation: None,
+        runtime_image_digest: None,
+    };
+    assert_eq!(settings.unified_disk_bytes(), 1536 * mib);
+
+    let make_image = |build_byte: u8| {
+        AdmittedImage::Published {
+        architecture: SetupArchitecture::Amd64,
+        manifest_sha256: Sha256Value::parse_hex(&"a".repeat(64)).unwrap(),
+        image_disk_id: "1".repeat(64),
+        build_id_hex: format!("{build_byte:02x}").repeat(16),
+        build_id: [build_byte; 16],
+        config_json: br#"{"architecture":"amd64","os":"linux","config":{"User":"1000:1000","WorkingDir":"/workspace","Cmd":["/bin/sh"]}}"#.to_vec(),
+        project_json: br#"{"image":"registry.example/workspace"}"#.to_vec(),
+    }
+    };
+    let image_v1 = make_image(0x22);
+    let gen_v1 = storage_generation_for_image(&image_v1).unwrap();
+    let paths = PodPaths::default();
+
+    // Brand-new PVC -> provisions ONLY unified state.raw of size unified_disk_bytes.
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let engine = ensure_private_dir(&temp.path().join("runtime")).unwrap();
+    let req1 = boot_request(
+        &settings,
+        &paths,
+        &engine,
+        &image_v1,
+        "c".repeat(64),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(req1.unified_disk);
+    assert_eq!(req1.state_disk_bytes, settings.unified_disk_bytes());
+    assert_eq!(req1.root_disk_bytes, 0);
+    assert_eq!(req1.docker_disk_bytes, settings.docker_disk_bytes);
+    assert!(
+        req1.setup.is_some(),
+        "first unified boot must carry setup.raw"
+    );
+
+    let state_raw = crate::state::state_disk_path(&engine, POD_VM_ID);
+    assert_eq!(
+        fs::metadata(&state_raw).unwrap().len(),
+        settings.unified_disk_bytes()
+    );
+    assert!(!state_raw.with_file_name("docker.raw").exists());
+    let gen_v1_dir = engine
+        .join("vms")
+        .join(POD_VM_ID.to_string())
+        .join("generations")
+        .join(&gen_v1);
+    assert!(!gen_v1_dir.join("root.raw").exists());
+    assert!(gen_v1_dir.join("setup.raw").exists());
+
+    // Simulate readiness discarding setup.raw -> second boot replays without setup.raw.
+    fs::remove_file(gen_v1_dir.join("setup.raw")).unwrap();
+    let req2 = boot_request(
+        &settings,
+        &paths,
+        &engine,
+        &image_v1,
+        "c".repeat(64),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(req2.unified_disk);
+    assert!(req2.setup.is_none());
+
+    // Image build upgrade -> new generation gets setup.raw while staying unified.
+    let image_v2 = make_image(0x33);
+    let req3 = boot_request(
+        &settings,
+        &paths,
+        &engine,
+        &image_v2,
+        "c".repeat(64),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(req3.unified_disk);
+    assert!(
+        req3.setup.is_some(),
+        "new image build must supply setup.raw"
+    );
+
+    // Pre-existing legacy 3-disk PVC -> stays Legacy and preserves all 3 disks.
+    let legacy_temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(legacy_temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let legacy_engine = ensure_private_dir(&legacy_temp.path().join("runtime")).unwrap();
+    ensure_empty_state_disk(&legacy_engine, POD_VM_ID, settings.state_disk_bytes).unwrap();
+    crate::workspace::ensure_docker_data_disk(
+        &legacy_engine,
+        POD_VM_ID,
+        settings.docker_disk_bytes.unwrap(),
+    )
+    .unwrap();
+    ensure_empty_root_generation(&legacy_engine, POD_VM_ID, &gen_v1, settings.root_disk_bytes)
+        .unwrap();
+
+    let legacy_req = boot_request(
+        &settings,
+        &paths,
+        &legacy_engine,
+        &image_v1,
+        "c".repeat(64),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!legacy_req.unified_disk);
+    assert_eq!(legacy_req.state_disk_bytes, settings.state_disk_bytes);
+    assert_eq!(legacy_req.root_disk_bytes, settings.root_disk_bytes);
+    assert_eq!(legacy_req.docker_disk_bytes, settings.docker_disk_bytes);
+    assert!(legacy_req.setup.is_none());
+}

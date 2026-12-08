@@ -210,6 +210,7 @@ pub(super) fn parse_checkpoint_boot(
         )
         .map_err(|_| invalid())?,
         docker: bindings.docker,
+        unified_disk: false,
         cw_runtime_catalog_generation: (!bindings.cw_runtime_catalog_generation.is_empty())
             .then(|| digest(&bindings.cw_runtime_catalog_generation))
             .transpose()?,

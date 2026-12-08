@@ -454,3 +454,143 @@ async fn live_checkpoint_verification_accepts_sparse_memory_ranges_and_rejects_t
         Err(BlockClearingError::Undecided(_))
     ));
 }
+
+#[tokio::test]
+async fn clears_unified_standard_state_raw_while_preserving_generations_and_docker_trees() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pvc = scratch.path().join("pvc");
+    fs::create_dir(&pvc).unwrap();
+    let disk = make_standard_pvc_with_state_disk(&pvc);
+
+    let generation = "a".repeat(64);
+    let gen_dir = format!("generations/{generation}");
+    let gen_upper = format!("{gen_dir}/upper");
+    for dir in [
+        "workspace",
+        "home",
+        "home/.claude",
+        "agent-homes",
+        "agent-homes/codex",
+        "codewire",
+        "codewire/cw-runtime",
+        "generations",
+        gen_dir.as_str(),
+        gen_upper.as_str(),
+        "docker",
+        "docker/overlay2",
+    ] {
+        debugfs_setup(&disk, &format!("mkdir {dir}"));
+    }
+
+    plant(
+        &disk,
+        scratch.path(),
+        "agent-homes/codex/auth.json",
+        &codex_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "home/.claude/.credentials.json",
+        &claude_login(),
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "codewire/cw-runtime/selected",
+        "env-1",
+    );
+    plant(&disk, scratch.path(), "workspace/main.rs", "fn main() {}");
+    plant(
+        &disk,
+        scratch.path(),
+        &format!("{gen_upper}/installed-pkg"),
+        "pkg-bytes",
+    );
+    plant(
+        &disk,
+        scratch.path(),
+        "docker/overlay2/layer",
+        "docker-layer",
+    );
+
+    assert!(holds_token(&disk));
+    let before = fs::metadata(&disk).unwrap();
+
+    let report = clear_standard_vm_volume(&pvc).await.unwrap();
+    assert_eq!(report.logins_removed, 2);
+    assert_eq!(report.trees_removed, 1);
+    assert!(!holds_token(&disk));
+
+    // Unified disk contents outside login/environment-bound trees survive intact.
+    assert_eq!(
+        files::read_file(&SystemTools, &disk, &["workspace"], "main.rs")
+            .await
+            .unwrap(),
+        b"fn main() {}"
+    );
+    assert_eq!(
+        files::read_file(
+            &SystemTools,
+            &disk,
+            &["generations", generation.as_str(), "upper"],
+            "installed-pkg",
+        )
+        .await
+        .unwrap(),
+        b"pkg-bytes"
+    );
+    assert_eq!(
+        files::read_file(&SystemTools, &disk, &["docker", "overlay2"], "layer")
+            .await
+            .unwrap(),
+        b"docker-layer"
+    );
+
+    let after = fs::metadata(&disk).unwrap();
+    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.mode(), after.mode());
+}
+
+#[tokio::test]
+async fn verifies_unified_live_checkpoint_without_mutating_state_raw() {
+    let scratch = tempfile::tempdir().unwrap();
+    let pvc = scratch.path().join("pvc");
+    fs::create_dir(&pvc).unwrap();
+    let disk = make_standard_pvc_with_state_disk(&pvc);
+
+    let ckpt_snap =
+        pvc.join("runtime/vms/5ead0001-0000-4000-8000-000000000001/checkpoints/snapshot");
+    fs::create_dir_all(&ckpt_snap).unwrap();
+    let config = br#"{"cpus":2,"disks":[{"id":"cw-state"},{"id":"cw-seed"}]}"#;
+    let state = b"{\"vcpus\":2}";
+    let memory = vec![0x5a_u8; 4096];
+    fs::write(ckpt_snap.join("config.json"), config).unwrap();
+    fs::write(ckpt_snap.join("state.json"), state).unwrap();
+    fs::write(ckpt_snap.join("memory-ranges"), &memory).unwrap();
+
+    let rec_dir = pvc.join("runtime/snapshot-checkpoint");
+    fs::create_dir_all(&rec_dir).unwrap();
+    let record = serde_json::json!({
+        "schema_version": 1,
+        "restore_generation": 4,
+        "unified_disk": true,
+        "config_sha256": format!("{:x}", Sha256::digest(config)),
+        "state_sha256": format!("{:x}", Sha256::digest(state)),
+        "memory_bytes": memory.len(),
+    });
+    fs::write(
+        rec_dir.join("record.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::write(rec_dir.join("generation"), b"4\n").unwrap();
+
+    let disk_sha_before = format!("{:x}", Sha256::digest(fs::read(&disk).unwrap()));
+    verify_live_checkpoint_standard_vm_volume(&pvc)
+        .await
+        .unwrap();
+    let disk_sha_after = format!("{:x}", Sha256::digest(fs::read(&disk).unwrap()));
+    assert_eq!(disk_sha_before, disk_sha_after);
+}

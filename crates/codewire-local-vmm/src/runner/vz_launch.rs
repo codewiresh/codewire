@@ -63,7 +63,8 @@ impl CloudHypervisorRunner {
             state_disk: prepared.state_disk.clone(),
             docker_disk: prepared.docker_disk.clone(),
             root_generation: Some(prepared.request.root_generation.clone()),
-            root_disk: Some(prepared.root_disk.clone()),
+            root_disk: prepared.root_disk.clone(),
+            unified_disk: prepared.request.unified_disk,
             cw_runtime_disk: prepared.cw_runtime_disk.clone(),
             cw_runtime_moved_from_generation: prepared
                 .request

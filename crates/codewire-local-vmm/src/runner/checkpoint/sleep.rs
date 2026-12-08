@@ -184,7 +184,7 @@ impl CloudHypervisorRunner {
             operation_id,
             memory_bytes,
             setup_disk_bytes,
-            running.docker_disk.is_some(),
+            running.request.docker_disk_bytes.is_some(),
             self.vmm_identity().1,
         )?;
         Ok(Hibernation { restore, timings })
@@ -218,6 +218,7 @@ pub(in crate::runner) fn build_hibernate_restore(
         environment_projection_sha256: request.environment_projection_sha256,
         managed_credential_clients: request.managed_credential_clients,
         docker,
+        unified_disk: request.unified_disk,
         cw_runtime_catalog_generation: request.cw_runtime_catalog_generation.clone(),
         daemon_vsock_port: request.daemon_vsock_port,
         intercept: !request.intercepts.is_empty(),
@@ -292,6 +293,7 @@ mod tests {
             docker_disk_bytes: Some(crate::state::MINIMUM_DOCKER_DISK_BYTES),
             root_generation: "c".repeat(64),
             root_disk_bytes: crate::runner::MINIMUM_ROOT_DISK_BYTES,
+            unified_disk: false,
             vcpus: 2,
             memory_mib: 1024,
             setup: None,

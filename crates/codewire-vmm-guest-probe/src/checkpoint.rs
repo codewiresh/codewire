@@ -19,6 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -62,6 +63,20 @@ const VMGENID_DRIVERS: [&str; 2] = [
 /// present in a booted guest; optional mounts are synced when present.
 const REQUIRED_FREEZE_SYNC_PATHS: [&str; 2] = [super::STATE_MOUNT_PATH, super::ROOT_MOUNT_PATH];
 const OPTIONAL_FREEZE_SYNC_PATHS: [&str; 1] = [super::DOCKER_DATA_PATH];
+/// Unified 1-disk layout (#7265): `/state` backs `/generation` and optional
+/// `/var/lib/docker` on one ext4 superblock, so syncing `/state` flushes all
+/// three.
+const UNIFIED_FREEZE_SYNC_PATHS: [&str; 1] = [super::STATE_MOUNT_PATH];
+
+fn freeze_sync_paths(unified_disk: bool) -> (&'static [&'static str], &'static [&'static str]) {
+    if unified_disk {
+        (&UNIFIED_FREEZE_SYNC_PATHS, &[])
+    } else {
+        (&REQUIRED_FREEZE_SYNC_PATHS, &OPTIONAL_FREEZE_SYNC_PATHS)
+    }
+}
+
+static UNIFIED_DISK: AtomicBool = AtomicBool::new(false);
 /// Maximum wall-clock time spent on best-effort `FITRIM` during `Freeze`.
 const PRE_FREEZE_TRIM_BUDGET: Duration = Duration::from_secs(3);
 /// Total `Freeze` hook elapsed budget within which pre-freeze `FITRIM` may
@@ -109,7 +124,8 @@ pub(super) fn set_rekey_targets(daemon: u32, network: u32) -> Result<()> {
 }
 
 /// Starts the hook server on its own thread and waits until it listens.
-pub(super) fn start() -> Result<()> {
+pub(super) fn start(unified_disk: bool) -> Result<()> {
+    UNIFIED_DISK.store(unified_disk, Ordering::Release);
     // PID 1 starts the hook before it lays out the rest of /run/codewire.
     super::create_dir(Path::new("/run/codewire"), 0o700)?;
     super::create_dir(Path::new(ACK_DIRECTORY), 0o700)?;
@@ -240,7 +256,8 @@ fn act(request: CheckpointRequest) -> CheckpointReply {
     };
     let workload = WorkloadCgroup::at(Path::new(super::CGROUP_HIERARCHY_PATH));
     let result = match request.action {
-        CheckpointAction::Freeze => freeze_and_sync_with(
+        CheckpointAction::Freeze => freeze_and_sync_for_layout_with(
+            UNIFIED_DISK.load(Ordering::Acquire),
             || workload.freeze(FREEZE_TIMEOUT).map(drop),
             || workload.thaw(THAW_TIMEOUT),
             sync_filesystem_for_freeze,
@@ -300,7 +317,19 @@ fn pre_freeze_trim_budget(elapsed: Duration) -> Duration {
 /// best-effort `FITRIM` pass while the workload is frozen so newly freed
 /// sparse blocks are reclaimed before the VMM pauses. Thaws the workload if
 /// any sync fails so a failed freeze never leaves it stopped.
+#[cfg(test)]
 fn freeze_and_sync_with(
+    freeze: impl FnOnce() -> Result<()>,
+    thaw: impl FnOnce() -> Result<()>,
+    sync_path: impl FnMut(&Path, bool) -> Result<()>,
+    trim_budget: impl FnOnce() -> Duration,
+    trim: impl FnOnce(Duration),
+) -> Result<()> {
+    freeze_and_sync_for_layout_with(false, freeze, thaw, sync_path, trim_budget, trim)
+}
+
+fn freeze_and_sync_for_layout_with(
+    unified_disk: bool,
     freeze: impl FnOnce() -> Result<()>,
     thaw: impl FnOnce() -> Result<()>,
     mut sync_path: impl FnMut(&Path, bool) -> Result<()>,
@@ -308,11 +337,12 @@ fn freeze_and_sync_with(
     trim: impl FnOnce(Duration),
 ) -> Result<()> {
     freeze()?;
-    let synced = REQUIRED_FREEZE_SYNC_PATHS
+    let (required_paths, optional_paths) = freeze_sync_paths(unified_disk);
+    let synced = required_paths
         .iter()
         .try_for_each(|path| sync_path(Path::new(path), true))
         .and_then(|()| {
-            OPTIONAL_FREEZE_SYNC_PATHS
+            optional_paths
                 .iter()
                 .try_for_each(|path| sync_path(Path::new(path), false))
         });
@@ -886,6 +916,61 @@ mod tests {
             events.take(),
             ["freeze", "sync:/state", "sync:/generation", "thaw"]
         );
+
+        // Unified 1-disk layout syncs only `/state` (covering `/generation` and
+        // optional `/var/lib/docker` on the same ext4 superblock) before FITRIM.
+        freeze_and_sync_for_layout_with(
+            true,
+            || {
+                events.borrow_mut().push("freeze".to_owned());
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("thaw".to_owned());
+                Ok(())
+            },
+            |path, required| {
+                events
+                    .borrow_mut()
+                    .push(format!("sync:{}:{required}", path.display()));
+                Ok(())
+            },
+            || Duration::from_secs(2),
+            |budget| {
+                events
+                    .borrow_mut()
+                    .push(format!("trim:{}ms", budget.as_millis()));
+            },
+        )
+        .unwrap();
+        assert_eq!(events.take(), ["freeze", "sync:/state:true", "trim:2000ms"]);
+
+        let unified_err = freeze_and_sync_for_layout_with(
+            true,
+            || {
+                events.borrow_mut().push("freeze".to_owned());
+                Ok(())
+            },
+            || {
+                events.borrow_mut().push("thaw".to_owned());
+                Ok(())
+            },
+            |path, _required| {
+                events.borrow_mut().push(format!("sync:{}", path.display()));
+                bail!("injected unified syncfs failure")
+            },
+            || Duration::from_secs(2),
+            |_| {
+                events.borrow_mut().push("trim".to_owned());
+            },
+        )
+        .unwrap_err();
+        assert!(
+            unified_err
+                .to_string()
+                .contains("injected unified syncfs failure")
+        );
+        assert_eq!(events.take(), ["freeze", "sync:/state", "thaw"]);
     }
 
     #[test]

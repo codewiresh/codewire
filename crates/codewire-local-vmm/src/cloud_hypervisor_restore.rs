@@ -654,4 +654,77 @@ mod tests {
         assert!(restore_arguments(Path::new("/a,b"), Path::new("/in")).is_err());
         assert!(restore_arguments(Path::new("relative"), Path::new("/in")).is_err());
     }
+
+    #[test]
+    fn unified_checkpoint_restores_without_root_or_docker_and_refuses_cross_layout_mismatch() {
+        let unified_target = RestoreTarget {
+            vcpus: 2,
+            memory_mib: 512,
+            shared_memory: true,
+            vsock_cid: 9,
+            disks: BTreeMap::new(),
+            vsock_socket: "/sock/new/vsock/vsock.sock".into(),
+            checkpoint_dir: "/state/vms/new/checkpoints".into(),
+            kernel: "/artifacts/kernel".into(),
+            initramfs: "/artifacts/initramfs".into(),
+            virtiofs: Vec::new(),
+        }
+        .with_disk(RestoreDisk::State, "/state/vms/new/disks/state.raw".into())
+        .with_disk(RestoreDisk::Seed, "/state/vms/new/seed/seed.raw".into())
+        .with_disk(
+            RestoreDisk::Image,
+            "/engine/image-disks/disks/i/image.raw".into(),
+        );
+
+        let mut unified_config = captured();
+        unified_config["memory"]["shared"] = true.into();
+        unified_config["disks"] = serde_json::json!([
+            disk(
+                "cw-state",
+                "CWSTATE1",
+                false,
+                "/state/vms/old/disks/state.raw"
+            ),
+            disk("cw-seed", "CWSEED1", true, "/state/vms/old/seed/seed.raw"),
+            disk(
+                "cw-image",
+                "CWIMAGE1",
+                true,
+                "/engine/image-disks/disks/i/image.raw"
+            ),
+        ]);
+
+        let rewritten: Value = serde_json::from_slice(
+            &admit_and_rewrite(
+                &serde_json::to_vec(&unified_config).unwrap(),
+                &unified_target,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rewritten["disks"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            rewritten["disks"][0]["path"],
+            "/state/vms/new/disks/state.raw"
+        );
+        assert_eq!(
+            rewritten["disks"][1]["path"],
+            "/state/vms/new/seed/seed.raw"
+        );
+
+        // Cross-layout restore (unified config vs legacy target, or legacy config
+        // vs unified target) must always be refused, even with matching shared memory.
+        let mut legacy_hosted_target = target();
+        legacy_hosted_target.shared_memory = true;
+        assert!(
+            admit_and_rewrite(
+                &serde_json::to_vec(&unified_config).unwrap(),
+                &legacy_hosted_target,
+            )
+            .is_err()
+        );
+        assert!(
+            admit_and_rewrite(&serde_json::to_vec(&captured()).unwrap(), &unified_target).is_err()
+        );
+    }
 }

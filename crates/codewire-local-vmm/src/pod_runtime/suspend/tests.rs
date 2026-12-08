@@ -56,6 +56,7 @@ impl PausableVm for FakeVm {
             environment_projection_sha256: None,
             managed_credential_clients: Default::default(),
             docker: false,
+            unified_disk: false,
             cw_runtime_catalog_generation: None,
             daemon_vsock_port: 7777,
             intercept: false,

@@ -26,7 +26,7 @@ use codewire_vmm_guest_probe::{
 };
 use uuid::Uuid;
 
-use crate::generation::ensure_empty_root_generation;
+use crate::generation::{ensure_empty_root_generation, ensure_unified_root_generation};
 use crate::host::path::PrivateRoot;
 use crate::image_disk::{
     CUSTOM_IMAGE_DISK_ID_SENTINEL, ImageDiskAttachment, admit_published, build_id_bytes,
@@ -134,6 +134,12 @@ pub enum PodRuntimeError {
         "the sandbox's sealed custom image disk is missing from its volume under CODEWIRE_VM_STATE=existing; refusing to re-pull"
     )]
     CustomImageDiskMissing,
+    #[error(
+        "the sandbox's volume mixes unified and legacy 3-disk VM files; refusing to boot an inconsistent disk layout"
+    )]
+    ConflictingDiskLayout,
+    #[error("the sandbox's persisted VM state is unreadable: {0}")]
+    State(#[from] crate::state::StateError),
     #[error("the isolated OCI image pull VM failed: {0}")]
     OciPull(#[from] crate::runner::OciPullError),
     #[error("the guest did not finish booting: {0}")]
@@ -308,14 +314,24 @@ pub async fn run_with_tailnet(
     admit_vm_state(&engine_root, settings.vm_state)?;
     let volume = rustix::fs::statvfs(&engine_root).map_err(io::Error::from)?;
     disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
-    runner
-        .grow_hosted_disks(
-            POD_VM_ID,
-            settings.state_disk_bytes,
-            settings.docker_disk_bytes,
-            Some((&storage_generation, settings.root_disk_bytes)),
-        )
-        .await?;
+    let disk_layout = detect_hosted_disk_layout(&engine_root, POD_VM_ID)?;
+    match disk_layout {
+        HostedVolumeLayout::Unified => {
+            runner
+                .grow_hosted_disks(POD_VM_ID, settings.unified_disk_bytes(), None, None)
+                .await?;
+        }
+        HostedVolumeLayout::Legacy => {
+            runner
+                .grow_hosted_disks(
+                    POD_VM_ID,
+                    settings.state_disk_bytes,
+                    settings.docker_disk_bytes,
+                    Some((&storage_generation, settings.root_disk_bytes)),
+                )
+                .await?;
+        }
+    }
     let request = boot_request(
         settings,
         paths,
@@ -527,6 +543,102 @@ fn storage_generation_for_image(image: &AdmittedImage) -> Result<String, PodRunt
     }
 }
 
+/// Host-side disk layout detected on a `standard` Sandbox's PVC (#7265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostedVolumeLayout {
+    /// New or existing unified 1-disk volume (`state.raw` only; no `root.raw`
+    /// and no `docker.raw`).
+    Unified,
+    /// Pre-existing legacy 3-disk volume (`state.raw` + `root.raw` + optional
+    /// `docker.raw`).
+    Legacy,
+}
+
+impl HostedVolumeLayout {
+    pub(super) const fn is_unified(self) -> bool {
+        matches!(self, Self::Unified)
+    }
+}
+
+/// Detects whether `engine_root` holds a legacy 3-disk `standard` VM volume or
+/// a new/existing unified 1-disk volume (#7265).
+///
+/// Detection is strictly deterministic and fail-closed:
+/// - Any presence of `disks/docker.raw` or any `generations/<gen>/root.raw`
+///   marks legacy disk files on the volume.
+/// - If `state.json` exists and records `unified_disk = true` while legacy disk
+///   files are also present, fails closed with [`PodRuntimeError::ConflictingDiskLayout`].
+/// - Otherwise `state.json` (`unified_disk`) or the presence of legacy disk
+///   files decides; a brand-new volume (no `state.json`, no legacy disk files)
+///   selects [`HostedVolumeLayout::Unified`].
+pub(super) fn detect_hosted_disk_layout(
+    engine_root: &Path,
+    vm_id: Uuid,
+) -> Result<HostedVolumeLayout, PodRuntimeError> {
+    let vm_dir = engine_root.join("vms").join(vm_id.to_string());
+    let has_docker_disk = match fs::symlink_metadata(vm_dir.join("disks").join("docker.raw")) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PodRuntimeError::ConflictingDiskLayout);
+            }
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    let has_root_disk = any_legacy_root_disk_present(&vm_dir.join("generations"))?;
+    let has_legacy_disks = has_docker_disk || has_root_disk;
+
+    let state_file = vm_dir.join("state.json");
+    let persisted = match fs::symlink_metadata(&state_file) {
+        Ok(_) => Some(crate::state::PersistedVmState::read(&state_file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+
+    match (persisted, has_legacy_disks) {
+        (Some(state), true) if state.unified_disk => Err(PodRuntimeError::ConflictingDiskLayout),
+        (Some(state), false) if state.unified_disk => Ok(HostedVolumeLayout::Unified),
+        (Some(_), _) => Ok(HostedVolumeLayout::Legacy),
+        (None, true) => Ok(HostedVolumeLayout::Legacy),
+        (None, false) => Ok(HostedVolumeLayout::Unified),
+    }
+}
+
+fn any_legacy_root_disk_present(generations_dir: &Path) -> Result<bool, PodRuntimeError> {
+    let entries = match fs::symlink_metadata(generations_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PodRuntimeError::ConflictingDiskLayout);
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(PodRuntimeError::ConflictingDiskLayout);
+        }
+        Ok(_) => fs::read_dir(generations_dir)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(PodRuntimeError::ConflictingDiskLayout);
+        }
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        match fs::symlink_metadata(path.join("root.raw")) {
+            Ok(root_meta) if root_meta.file_type().is_symlink() => {
+                return Err(PodRuntimeError::ConflictingDiskLayout);
+            }
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
 /// The VM's disks on the sandbox's volume, its one-boot setup pack on a new
 /// root, and the runner's request for this boot. When `checkpoint` is `Some`,
 /// builds a hibernate-restore request (no setup pack; existing disks).
@@ -544,20 +656,37 @@ fn boot_request(
     // fit it, or the guest could fill the volume under them.
     let volume = rustix::fs::statvfs(engine_root).map_err(io::Error::from)?;
     disks_fit(settings, volume.f_blocks.saturating_mul(volume.f_frsize))?;
-    ensure_empty_state_disk(engine_root, POD_VM_ID, settings.state_disk_bytes)?;
-    if let Some(bytes) = settings.docker_disk_bytes {
-        crate::workspace::ensure_docker_data_disk(engine_root, POD_VM_ID, bytes)?;
-    }
-    // The root disk is named by the build it sits on, so a new image build
-    // starts a new root over it.
+    let disk_layout = detect_hosted_disk_layout(engine_root, POD_VM_ID)?;
     let storage_generation = storage_generation_for_image(image)?;
-    let root = ensure_empty_root_generation(
-        engine_root,
-        POD_VM_ID,
-        &storage_generation,
-        settings.root_disk_bytes,
-    )?;
-    let setup = if root.created && checkpoint.is_none() {
+    let (state_disk_bytes, root_disk_bytes, root_created) = match disk_layout {
+        HostedVolumeLayout::Unified => {
+            let unified_bytes = settings.unified_disk_bytes();
+            ensure_empty_state_disk(engine_root, POD_VM_ID, unified_bytes)?;
+            let created =
+                ensure_unified_root_generation(engine_root, POD_VM_ID, &storage_generation)?;
+            (unified_bytes, 0, created)
+        }
+        HostedVolumeLayout::Legacy => {
+            ensure_empty_state_disk(engine_root, POD_VM_ID, settings.state_disk_bytes)?;
+            if let Some(bytes) = settings.docker_disk_bytes {
+                crate::workspace::ensure_docker_data_disk(engine_root, POD_VM_ID, bytes)?;
+            }
+            // The root disk is named by the build it sits on, so a new image build
+            // starts a new root over it.
+            let root = ensure_empty_root_generation(
+                engine_root,
+                POD_VM_ID,
+                &storage_generation,
+                settings.root_disk_bytes,
+            )?;
+            (
+                settings.state_disk_bytes,
+                settings.root_disk_bytes,
+                root.created,
+            )
+        }
+    };
+    let setup = if root_created && checkpoint.is_none() {
         let pack = match image {
             AdmittedImage::Published {
                 project_json,
@@ -611,10 +740,11 @@ fn boot_request(
         generation: next_generation(engine_root)?,
         vsock_cid: vsock_cid(POD_VM_ID),
         daemon_vsock_port: DAEMON_VSOCK_PORT,
-        state_disk_bytes: settings.state_disk_bytes,
+        state_disk_bytes,
         docker_disk_bytes: settings.docker_disk_bytes,
         root_generation: storage_generation,
-        root_disk_bytes: settings.root_disk_bytes,
+        root_disk_bytes,
+        unified_disk: disk_layout.is_unified(),
         vcpus: settings.vcpus,
         memory_mib: settings.memory_mib,
         setup,

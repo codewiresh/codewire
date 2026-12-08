@@ -81,7 +81,7 @@ impl RunningVm {
             checkpoints_dir: self.paths().checkpoints_dir.clone(),
             request: Box::new(self.request.clone()),
             setup_disk_bytes,
-            docker: self.docker_disk.is_some(),
+            docker: self.request.docker_disk_bytes.is_some(),
             vmm_sha256,
         }
     }

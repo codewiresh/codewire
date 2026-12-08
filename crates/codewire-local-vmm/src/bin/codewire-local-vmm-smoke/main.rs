@@ -1091,6 +1091,7 @@ mod linux {
             docker_disk_bytes: None,
             root_generation: ROOT_GENERATION.to_owned(),
             root_disk_bytes: ROOT_DISK_BYTES,
+            unified_disk: false,
             vcpus: resources.vcpus,
             memory_mib: resources.memory_mib,
             setup: None,

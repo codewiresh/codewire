@@ -145,6 +145,39 @@ pub(super) fn validate_block_device(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verifies that no virtio/kwblk device carries `forbidden_serial`. Used in
+/// unified single-disk mode so a misconfigured hybrid attachment of `CWROOT1`
+/// or `CWDOCKER1` fails closed rather than being silently ignored.
+pub(super) fn ensure_disk_serial_absent(
+    sys_block_path: &Path,
+    dev_path: &Path,
+    forbidden_serial: &str,
+) -> Result<()> {
+    let cmdline = fs::read_to_string("/proc/cmdline").ok();
+    ensure_disk_serial_absent_with_cmdline(
+        sys_block_path,
+        dev_path,
+        forbidden_serial,
+        cmdline.as_deref(),
+    )
+}
+
+pub(crate) fn ensure_disk_serial_absent_with_cmdline(
+    sys_block_path: &Path,
+    dev_path: &Path,
+    forbidden_serial: &str,
+    cmdline: Option<&str>,
+) -> Result<()> {
+    match find_disk_by_serial_with_cmdline(sys_block_path, dev_path, forbidden_serial, cmdline) {
+        Ok(path) => bail!(
+            "unexpected {forbidden_serial} disk {} attached under unified disk layout",
+            path.display()
+        ),
+        Err(error) if error.to_string().contains("is absent") => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +250,33 @@ mod tests {
                 .to_string()
                 .contains("invalid device or serial")
         );
+    }
+
+    #[test]
+    fn ensure_disk_serial_absent_rejects_unexpected_root_or_docker_disks() {
+        let temporary = TempDir::new().unwrap();
+        let sys = temporary.path().join("sys");
+        let dev = temporary.path().join("dev");
+        fs::create_dir_all(sys.join("vda")).unwrap();
+        fs::create_dir_all(sys.join("vdb")).unwrap();
+        fs::create_dir_all(&dev).unwrap();
+        fs::write(sys.join("vda/serial"), STATE_DISK_SERIAL).unwrap();
+        fs::write(sys.join("vdb/serial"), SEED_DISK_SERIAL).unwrap();
+
+        ensure_disk_serial_absent_with_cmdline(&sys, &dev, ROOT_DISK_SERIAL, None).unwrap();
+        ensure_disk_serial_absent_with_cmdline(&sys, &dev, DOCKER_DISK_SERIAL, None).unwrap();
+
+        fs::create_dir_all(sys.join("vdc")).unwrap();
+        fs::write(sys.join("vdc/serial"), ROOT_DISK_SERIAL).unwrap();
+        let err =
+            ensure_disk_serial_absent_with_cmdline(&sys, &dev, ROOT_DISK_SERIAL, None).unwrap_err();
+        assert!(err.to_string().contains("unexpected CWROOT1 disk"));
+        ensure_disk_serial_absent_with_cmdline(&sys, &dev, DOCKER_DISK_SERIAL, None).unwrap();
+
+        fs::create_dir_all(sys.join("vdd")).unwrap();
+        fs::write(sys.join("vdd/serial"), DOCKER_DISK_SERIAL).unwrap();
+        let err = ensure_disk_serial_absent_with_cmdline(&sys, &dev, DOCKER_DISK_SERIAL, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected CWDOCKER1 disk"));
     }
 }
