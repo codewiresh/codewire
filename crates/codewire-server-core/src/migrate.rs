@@ -150,9 +150,9 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0103.
+    // (which equals the 41-migration history it replaced), 0002 to 0104.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
-        "060f0416978c1ba6a76f8f0fc23ce436dd5f58dc223589ce1c6cee75283cd79f";
+        "c90cad00200c396830ec95395039ca141e98c4f6062995e78c26286d14a0c0df";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
     // every database that already applied it; later schema changes are new
     // migrations.
@@ -380,6 +380,8 @@ mod tests {
     const APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM: &str = "2416ed0050fe8a8d436adebd7537f94cbe775e54668d3135d05587a2d373e5b60dda0c8ce8cabb2836de0b30a4ecf3a3";
     // SHA-384 of 0103_organization_has_payment_method.sql (#7338).
     const APPLIED_ORGANIZATION_HAS_PAYMENT_METHOD_CHECKSUM: &str = "909762760f3fa560139223b1da0b96d1d761917c7be8a6a90f31f9c23ad786a19dd1acc5b0cf64dfb303441c8718ddf9";
+    // SHA-384 of 0104_sendblue_confirmation_and_default_routing.sql (#6875).
+    const APPLIED_SENDBLUE_CONFIRMATION_CHECKSUM: &str = "2fb748f1ad3f0d52565f8890d2abb37ded43a15f42b386c039e0db6aa90400cc55f9729a3264b3ebb8dc17d65f3358fe";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1566,6 +1568,7 @@ mod tests {
             (101, APPLIED_CHECKPOINT_RESTORE_INTERCEPTION_CA_CHECKSUM),
             (102, APPLIED_FIX_SENDBLUE_LOCK_OWNER_ORG_ID_CHECKSUM),
             (103, APPLIED_ORGANIZATION_HAS_PAYMENT_METHOD_CHECKSUM),
+            (104, APPLIED_SENDBLUE_CONFIRMATION_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1684,6 +1687,35 @@ mod tests {
             .await?;
             anyhow::ensure!(!verified_disabled_org, "disabled-org verified phone must return false");
 
+            // Confirmation claim refuses pending pairings, succeeds once for
+            // verified pairings, and returns false on replay (at-most-once).
+            let claim_pending: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('sendblue:claim_confirmation', 'sbp-1|+15551234567')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!claim_pending, "pending pairing must not claim confirmation");
+
+            sqlx::query(
+                "UPDATE sendblue_phone_pairings SET status = 'verified', verified_at = NOW() WHERE id = 'sbp-1'",
+            )
+            .execute(&pool)
+            .await?;
+
+            let claim_first: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('sendblue:claim_confirmation', 'sbp-1|+15551234567')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(claim_first, "verified pairing must claim confirmation once");
+
+            let claim_second: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('sendblue:claim_confirmation', 'sbp-1|+15551234567')",
+            )
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(!claim_second, "second confirmation claim must return false");
+
             Ok(())
         }
         .await;
@@ -1706,8 +1738,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 103
-                    && first.iter().map(|migration| migration.0).eq(1..=103)
+                first.len() == 104
+                    && first.iter().map(|migration| migration.0).eq(1..=104)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

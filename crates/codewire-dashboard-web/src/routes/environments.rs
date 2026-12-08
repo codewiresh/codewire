@@ -283,6 +283,7 @@ impl EnvironmentSubmission {
                 messaging_webhook_path: String::new(),
                 messaging_webhook_secret_configured: false,
                 messaging_verified_sender: String::new(),
+                messaging_default: false,
             };
             Some((
                 view,

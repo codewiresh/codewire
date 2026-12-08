@@ -381,8 +381,8 @@ async fn resolve_verified_sendblue_inbound_targets_matches_same_org_verified_san
         .await?;
         sqlx::query(
             "INSERT INTO environment_inbound_channels \
-                (environment_id, organization_id, enabled, agent, wake_on_event, messaging_enabled) \
-             VALUES ('env-sb-1', 'org-sb-1', TRUE, 'claude', TRUE, TRUE)",
+                (environment_id, organization_id, enabled, agent, wake_on_event, messaging_enabled, messaging_default) \
+             VALUES ('env-sb-1', 'org-sb-1', TRUE, 'claude', TRUE, TRUE, TRUE)",
         )
         .execute(&h.db)
         .await?;
@@ -394,8 +394,10 @@ async fn resolve_verified_sendblue_inbound_targets_matches_same_org_verified_san
         .await?;
         ensure!(targets.len() == 1);
         ensure!(targets[0].environment_id == "env-sb-1");
+        ensure!(targets[0].environment_name == "sb-box");
         ensure!(targets[0].organization_id == "org-sb-1");
         ensure!(targets[0].creator_user_id == "u-sb-1");
+        ensure!(targets[0].messaging_default);
 
         let unverified = codewire_orchestration::api::assistant_channels::webhooks::resolve_verified_sendblue_inbound_targets(
             &h.db,

@@ -43,6 +43,7 @@ pub(crate) struct InboundChannelsView {
     pub(crate) messaging_webhook_path: String,
     pub(crate) messaging_webhook_secret_configured: bool,
     pub(crate) messaging_verified_sender: String,
+    pub(crate) messaging_default: bool,
 }
 
 impl InboundChannelsView {
@@ -61,6 +62,7 @@ impl InboundChannelsView {
             messaging_webhook_path: String::new(),
             messaging_webhook_secret_configured: false,
             messaging_verified_sender: String::new(),
+            messaging_default: false,
         }
     }
 
@@ -88,6 +90,7 @@ fn from_proto(proto: EnvironmentInboundChannels) -> InboundChannelsView {
         messaging_webhook_path: proto.messaging_webhook_path,
         messaging_webhook_secret_configured: proto.messaging_webhook_secret_configured,
         messaging_verified_sender: proto.messaging_verified_sender,
+        messaging_default: proto.messaging_default,
     }
 }
 
@@ -144,6 +147,7 @@ pub(crate) async fn set_environment_inbound_channels(
                 slack_channel_ids: split_list(&view.slack_channel_ids),
                 messaging_enabled: view.messaging_enabled,
                 messaging_allowed_senders: split_list(&view.messaging_allowed_senders),
+                messaging_default: view.messaging_default,
                 ..Default::default()
             })
             .into(),

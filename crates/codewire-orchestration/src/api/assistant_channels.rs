@@ -47,6 +47,7 @@ pub struct InboundChannelsConfig {
     pub messaging_webhook_path: String,
     pub messaging_webhook_secret_configured: bool,
     pub messaging_verified_sender: String,
+    pub messaging_default: bool,
 }
 
 impl InboundChannelsConfig {
@@ -65,6 +66,7 @@ impl InboundChannelsConfig {
             messaging_webhook_path: String::new(),
             messaging_webhook_secret_configured: false,
             messaging_verified_sender: String::new(),
+            messaging_default: false,
         }
     }
 }
@@ -428,7 +430,7 @@ async fn require_org_access_and_feature(
     require_org_feature(state, user, org_id).await?;
 
     let env_exists: Option<String> =
-        sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND organization_id = $2")
+        sqlx::query_scalar("SELECT id FROM environments WHERE id = $1 AND org_id = $2")
             .bind(env_id)
             .bind(org_id)
             .fetch_optional(&state.pool)
@@ -491,7 +493,8 @@ pub async fn get_environment_inbound_channels_core(
     let row = sqlx::query(
         "SELECT environment_id, enabled, agent, wake_on_event, gmail_enabled, gmail_filter, \
                 slack_enabled, slack_channel_ids, messaging_enabled, messaging_allowed_senders, \
-                messaging_webhook_id, messaging_webhook_secret_ciphertext IS NOT NULL AS has_webhook_secret \
+                messaging_webhook_id, messaging_webhook_secret_ciphertext IS NOT NULL AS has_webhook_secret, \
+                messaging_default \
          FROM environment_inbound_channels \
          WHERE environment_id = $1 AND organization_id = $2",
     )
@@ -521,6 +524,7 @@ pub async fn get_environment_inbound_channels_core(
         messaging_webhook_path: messaging_webhook_path(webhook_id.as_deref()),
         messaging_webhook_secret_configured: row.get("has_webhook_secret"),
         messaging_verified_sender: verified_sender,
+        messaging_default: row.get("messaging_default"),
     })
 }
 
@@ -568,13 +572,40 @@ pub async fn set_environment_inbound_channels_core(
         _ => existing_secret_ciphertext,
     };
 
+    if !config.messaging_enabled {
+        config.messaging_default = false;
+    }
+
+    let mut tx = state.pool.begin().await?;
+    if config.messaging_default {
+        // Keep at most one default Sendblue inbound Sandbox per user/org so
+        // plain texts never fan out across multiple enabled Sandboxes.
+        sqlx::query(
+            "UPDATE environment_inbound_channels ic \
+             SET messaging_default = FALSE, updated_at = NOW() \
+             FROM environments e \
+             WHERE ic.environment_id = e.id \
+               AND ic.organization_id = $1 \
+               AND ic.environment_id <> $2 \
+               AND e.org_id = $1 \
+               AND e.created_by = $3 \
+               AND ic.messaging_default = TRUE",
+        )
+        .bind(org_id)
+        .bind(&config.environment_id)
+        .bind(&user.user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     sqlx::query(
         "INSERT INTO environment_inbound_channels ( \
             environment_id, organization_id, enabled, agent, wake_on_event, \
             gmail_enabled, gmail_filter, slack_enabled, slack_channel_ids, \
             messaging_enabled, messaging_allowed_senders, \
-            messaging_webhook_id, messaging_webhook_secret_ciphertext, updated_at \
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW()) \
+            messaging_webhook_id, messaging_webhook_secret_ciphertext, \
+            messaging_default, updated_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW()) \
          ON CONFLICT (environment_id) DO UPDATE SET \
             enabled = EXCLUDED.enabled, \
             agent = EXCLUDED.agent, \
@@ -587,6 +618,7 @@ pub async fn set_environment_inbound_channels_core(
             messaging_allowed_senders = EXCLUDED.messaging_allowed_senders, \
             messaging_webhook_id = EXCLUDED.messaging_webhook_id, \
             messaging_webhook_secret_ciphertext = EXCLUDED.messaging_webhook_secret_ciphertext, \
+            messaging_default = EXCLUDED.messaging_default, \
             updated_at = NOW()",
     )
     .bind(&config.environment_id)
@@ -602,8 +634,10 @@ pub async fn set_environment_inbound_channels_core(
     .bind(&config.messaging_allowed_senders)
     .bind(&webhook_id)
     .bind(&secret_ciphertext)
-    .execute(&state.pool)
+    .bind(config.messaging_default)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     config.messaging_webhook_path = messaging_webhook_path(webhook_id.as_deref());
     config.messaging_webhook_secret_configured = secret_ciphertext.is_some();

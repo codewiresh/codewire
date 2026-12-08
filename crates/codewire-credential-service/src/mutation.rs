@@ -7,7 +7,7 @@
 //! never enters response DTOs.
 
 mod antigravity;
-mod assistant_channels;
+pub(crate) mod assistant_channels;
 mod bound;
 mod claude;
 mod enrollment;
@@ -215,6 +215,11 @@ impl CredentialMutationOwner {
             workers,
             stop: CancellationToken::new(),
         }
+    }
+
+    /// Child cancellation token triggered when this mutation owner begins shutdown.
+    pub(crate) fn stop_token(&self) -> CancellationToken {
+        self.stop.child_token()
     }
 
     /// The same owner, revoking each credential's token at its provider too

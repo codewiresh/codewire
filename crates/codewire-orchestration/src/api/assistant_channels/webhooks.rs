@@ -43,12 +43,15 @@ const WAKE_POLL_TIMEOUT: Duration = Duration::from_secs(90);
 type HmacSha256 = Hmac<Sha256>;
 
 /// Target Sandbox matched for an inbound channel event.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InboundTarget {
     pub environment_id: String,
+    pub environment_name: String,
     pub organization_id: String,
     pub creator_user_id: String,
     pub agent: String,
     pub wake_on_event: bool,
+    pub messaging_default: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -165,10 +168,12 @@ pub async fn messaging_webhook(
 
     let target = InboundTarget {
         environment_id,
+        environment_name: String::new(),
         organization_id,
         creator_user_id: row.get("created_by"),
         agent: row.get("agent"),
         wake_on_event: row.get("wake_on_event"),
+        messaging_default: false,
     };
     tokio::spawn(async move {
         dispatch_inbound_event(state, target, inbound).await;
@@ -248,14 +253,14 @@ pub async fn sendblue_webhook(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         };
-        let matched: Option<(String, String)> = match sqlx::query_as(
+        let matched: Option<(String, String, String)> = match sqlx::query_as(
             "UPDATE sendblue_phone_pairings \
              SET status = 'verified', verified_at = NOW() \
              WHERE phone_number = $1 \
                AND code_hash = $2 \
                AND status = 'pending' \
                AND expires_at > NOW() \
-             RETURNING user_id, organization_id",
+             RETURNING id, user_id, organization_id",
         )
         .bind(&sender)
         .bind(&code_hash)
@@ -269,7 +274,7 @@ pub async fn sendblue_webhook(
             }
         };
 
-        if let Some((user_id, organization_id)) = matched {
+        if let Some((pairing_id, user_id, organization_id)) = matched {
             if let Err(error) = sqlx::query(
                 "INSERT INTO verified_messaging_phones \
                     (organization_id, user_id, phone_number, verified_at) \
@@ -285,6 +290,17 @@ pub async fn sendblue_webhook(
             {
                 tracing::warn!(%error, "failed to record verified messaging phone");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            // Notify `codewire-credential-service` on commit so one replica
+            // immediately replies to confirm phone verification without
+            // exposing Sendblue API keys to orchestration.
+            if let Err(error) =
+                sqlx::query("SELECT pg_notify('codewire_sendblue_pairing_verified', $1)")
+                    .bind(format!("{pairing_id}|{sender}"))
+                    .execute(&mut *tx)
+                    .await
+            {
+                tracing::warn!(%error, "failed to emit Sendblue pairing verification notification");
             }
             if let Err(error) = tx.commit().await {
                 tracing::warn!(%error, "failed to commit Sendblue phone verification transaction");
@@ -333,9 +349,11 @@ pub async fn sendblue_webhook(
         return StatusCode::OK.into_response();
     }
 
-    // Step 3: Route strictly to Sandboxes in the same organization whose
+    // Step 3: Route strictly to ONE Sandbox in the same organization whose
     // attached active personal `sendblue` credential matches `sender` AND whose
-    // phone ownership is verified in `verified_messaging_phones`.
+    // phone ownership is verified in `verified_messaging_phones`:
+    // - `@<sandbox-name> <message>` routes to that specific enabled Sandbox.
+    // - Plain texts route to the single default enabled Sandbox (no fan-out).
     let targets = match resolve_verified_sendblue_inbound_targets(&state.pool, &sender).await {
         Ok(targets) => targets,
         Err(error) => {
@@ -344,14 +362,14 @@ pub async fn sendblue_webhook(
         }
     };
 
-    let thread_key = format!("sendblue:{sender}");
-    let prompt = format!("[Inbound iMessage/SMS from {sender}]\n{text}");
-    for target in targets {
+    if let Some((target, body_text)) = select_sendblue_target(targets, text) {
+        let thread_key = format!("sendblue:{sender}");
+        let prompt = format!("[Inbound iMessage/SMS from {sender}]\n{body_text}");
         let inbound = InboundEvent {
             channel: "messaging",
-            thread_key: thread_key.clone(),
-            sender: sender.clone(),
-            prompt: prompt.clone(),
+            thread_key,
+            sender,
+            prompt,
         };
         let state_clone = state.clone();
         tokio::spawn(async move {
@@ -361,14 +379,56 @@ pub async fn sendblue_webhook(
     StatusCode::OK.into_response()
 }
 
+/// Select the single target Sandbox for an inbound Sendblue text (#6875).
+///
+/// If `text` begins with `@<sandbox-name>` matching one of `targets`
+/// (case-insensitive), routes to that Sandbox and strips the `@<sandbox-name>`
+/// prefix (plus optional `:` / `,` and whitespace). Otherwise routes to the
+/// first target in `targets` (ordered by `messaging_default DESC, updated_at DESC`).
+pub fn select_sendblue_target(
+    targets: Vec<InboundTarget>,
+    text: &str,
+) -> Option<(InboundTarget, String)> {
+    if targets.is_empty() {
+        return None;
+    }
+    let trimmed = text.trim();
+    if let Some(after_at) = trimmed.strip_prefix('@') {
+        let token_end = after_at
+            .find(|c: char| c.is_whitespace() || c == ':' || c == ',')
+            .unwrap_or(after_at.len());
+        let token = &after_at[..token_end];
+        if !token.is_empty()
+            && let Some(pos) = targets.iter().position(|t| {
+                !t.environment_name.is_empty() && t.environment_name.eq_ignore_ascii_case(token)
+            })
+        {
+            let rest = after_at[token_end..]
+                .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == ',');
+            let body = if rest.is_empty() {
+                trimmed.to_owned()
+            } else {
+                rest.to_owned()
+            };
+            let target = targets.into_iter().nth(pos)?;
+            return Some((target, body));
+        }
+    }
+    targets
+        .into_iter()
+        .next()
+        .map(|target| (target, trimmed.to_owned()))
+}
+
 pub async fn resolve_verified_sendblue_inbound_targets(
     pool: &sqlx::PgPool,
     sender: &str,
 ) -> Result<Vec<InboundTarget>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT DISTINCT \
-                ic.environment_id, ic.organization_id, e.created_by, \
-                ic.agent, ic.wake_on_event \
+                ic.environment_id, COALESCE(e.name, '') AS environment_name, \
+                ic.organization_id, e.created_by, \
+                ic.agent, ic.wake_on_event, ic.messaging_default, ic.updated_at \
          FROM environment_inbound_channels ic \
          JOIN environments e \
            ON e.id = ic.environment_id \
@@ -394,7 +454,8 @@ pub async fn resolve_verified_sendblue_inbound_targets(
          WHERE o.assistant_channels_enabled = TRUE \
            AND ic.enabled = TRUE \
            AND ic.messaging_enabled = TRUE \
-           AND e.created_by IS NOT NULL",
+           AND e.created_by IS NOT NULL \
+         ORDER BY ic.messaging_default DESC, ic.updated_at DESC, ic.environment_id ASC",
     )
     .bind(sender)
     .fetch_all(pool)
@@ -404,10 +465,12 @@ pub async fn resolve_verified_sendblue_inbound_targets(
         .into_iter()
         .map(|row| InboundTarget {
             environment_id: row.get("environment_id"),
+            environment_name: row.get("environment_name"),
             organization_id: row.get("organization_id"),
             creator_user_id: row.get("created_by"),
             agent: row.get("agent"),
             wake_on_event: row.get("wake_on_event"),
+            messaging_default: row.get("messaging_default"),
         })
         .collect())
 }
@@ -726,5 +789,38 @@ mod tests {
         // Duplicate `sb-signing-secret` headers must fail closed.
         headers.append("sb-signing-secret", HeaderValue::from_static("sb-secret"));
         assert!(!verify_sendblue_secret(&headers, "sb-secret"));
+    }
+
+    #[test]
+    fn select_sendblue_target_routes_default_and_at_box_without_fanout() {
+        let make = |id: &str, name: &str, is_default: bool| InboundTarget {
+            environment_id: id.into(),
+            environment_name: name.into(),
+            organization_id: "org-1".into(),
+            creator_user_id: "u-1".into(),
+            agent: "claude".into(),
+            wake_on_event: true,
+            messaging_default: is_default,
+        };
+        let targets = vec![
+            make("env-default", "assistant", true),
+            make("env-work", "work-box", false),
+        ];
+
+        // Plain text routes only to the default Sandbox.
+        let (chosen, body) = select_sendblue_target(targets.clone(), "check my calendar").unwrap();
+        assert_eq!(chosen.environment_id, "env-default");
+        assert_eq!(body, "check my calendar");
+
+        // `@<sandbox-name>` routes to that named Sandbox (case-insensitive) and strips the prefix.
+        let (chosen, body) =
+            select_sendblue_target(targets.clone(), "@Work-Box: run the tests").unwrap();
+        assert_eq!(chosen.environment_id, "env-work");
+        assert_eq!(body, "run the tests");
+
+        // Unknown `@mention` falls back to the default Sandbox without dropping the message.
+        let (chosen, body) = select_sendblue_target(targets, "@everyone status update").unwrap();
+        assert_eq!(chosen.environment_id, "env-default");
+        assert_eq!(body, "@everyone status update");
     }
 }

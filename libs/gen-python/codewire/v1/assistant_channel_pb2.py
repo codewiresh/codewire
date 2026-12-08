@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#codewire/v1/assistant_channel.proto\x12\x0b\x63odewire.v1\"\xda\x04\n\x1a\x45nvironmentInboundChannels\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x18\n\x07\x65nabled\x18\x02 \x01(\x08R\x07\x65nabled\x12\x14\n\x05\x61gent\x18\x03 \x01(\tR\x05\x61gent\x12\"\n\rwake_on_event\x18\x04 \x01(\x08R\x0bwakeOnEvent\x12#\n\rgmail_enabled\x18\x05 \x01(\x08R\x0cgmailEnabled\x12!\n\x0cgmail_filter\x18\x06 \x01(\tR\x0bgmailFilter\x12#\n\rslack_enabled\x18\x07 \x01(\x08R\x0cslackEnabled\x12*\n\x11slack_channel_ids\x18\x08 \x03(\tR\x0fslackChannelIds\x12+\n\x11messaging_enabled\x18\t \x01(\x08R\x10messagingEnabled\x12:\n\x19messaging_allowed_senders\x18\n \x03(\tR\x17messagingAllowedSenders\x12\x34\n\x16messaging_webhook_path\x18\x0b \x01(\tR\x14messagingWebhookPath\x12M\n#messaging_webhook_secret_configured\x18\x0c \x01(\x08R messagingWebhookSecretConfigured\x12:\n\x19messaging_verified_sender\x18\r \x01(\tR\x17messagingVerifiedSender\"d\n$GetEnvironmentInboundChannelsRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\"{\n%GetEnvironmentInboundChannelsResponse\x12R\n\x10inbound_channels\x18\x01 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\"\xcb\x01\n$SetEnvironmentInboundChannelsRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12R\n\x10inbound_channels\x18\x02 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\x12\x38\n\x18messaging_webhook_secret\x18\x03 \x01(\tR\x16messagingWebhookSecret\"{\n%SetEnvironmentInboundChannelsResponse\x12R\n\x10inbound_channels\x18\x01 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\"W\n\x1bStartSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12!\n\x0cphone_number\x18\x02 \x01(\tR\x0bphoneNumber\"\xc5\x01\n\x1cStartSendbluePairingResponse\x12\x1d\n\npairing_id\x18\x01 \x01(\tR\tpairingId\x12\x12\n\x04\x63ode\x18\x02 \x01(\tR\x04\x63ode\x12\'\n\x0fsendblue_number\x18\x03 \x01(\tR\x0esendblueNumber\x12!\n\x0cphone_number\x18\x04 \x01(\tR\x0bphoneNumber\x12&\n\x0f\x65xpires_at_unix\x18\x05 \x01(\x04R\rexpiresAtUnix\"S\n\x1b\x43heckSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n\npairing_id\x18\x02 \x01(\tR\tpairingId\"\xaa\x01\n\x1c\x43heckSendbluePairingResponse\x12\x16\n\x06status\x18\x01 \x01(\tR\x06status\x12!\n\x0cphone_number\x18\x02 \x01(\tR\x0bphoneNumber\x12\'\n\x0fsendblue_number\x18\x03 \x01(\tR\x0esendblueNumber\x12&\n\x0f\x65xpires_at_unix\x18\x04 \x01(\x04R\rexpiresAtUnix\"V\n\x1e\x43ompleteSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n\npairing_id\x18\x02 \x01(\tR\tpairingId\"D\n\x1f\x43ompleteSendbluePairingResponse\x12!\n\x0cphone_number\x18\x01 \x01(\tR\x0bphoneNumber2\x85\x05\n\x17\x41ssistantChannelService\x12\x8b\x01\n\x1dGetEnvironmentInboundChannels\x12\x31.codewire.v1.GetEnvironmentInboundChannelsRequest\x1a\x32.codewire.v1.GetEnvironmentInboundChannelsResponse\"\x03\x90\x02\x01\x12\x86\x01\n\x1dSetEnvironmentInboundChannels\x12\x31.codewire.v1.SetEnvironmentInboundChannelsRequest\x1a\x32.codewire.v1.SetEnvironmentInboundChannelsResponse\x12k\n\x14StartSendbluePairing\x12(.codewire.v1.StartSendbluePairingRequest\x1a).codewire.v1.StartSendbluePairingResponse\x12p\n\x14\x43heckSendbluePairing\x12(.codewire.v1.CheckSendbluePairingRequest\x1a).codewire.v1.CheckSendbluePairingResponse\"\x03\x90\x02\x01\x12t\n\x17\x43ompleteSendbluePairing\x12+.codewire.v1.CompleteSendbluePairingRequest\x1a,.codewire.v1.CompleteSendbluePairingResponseB\xb8\x01\n\x0f\x63om.codewire.v1B\x15\x41ssistantChannelProtoP\x01ZAgithub.com/codewiresh/codewire/libs/gen-go/codewire/v1;codewirev1\xa2\x02\x03\x43XX\xaa\x02\x0b\x43odewire.V1\xca\x02\x0b\x43odewire\\V1\xe2\x02\x17\x43odewire\\V1\\GPBMetadata\xea\x02\x0c\x43odewire::V1b\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n#codewire/v1/assistant_channel.proto\x12\x0b\x63odewire.v1\"\x87\x05\n\x1a\x45nvironmentInboundChannels\x12%\n\x0e\x65nvironment_id\x18\x01 \x01(\tR\renvironmentId\x12\x18\n\x07\x65nabled\x18\x02 \x01(\x08R\x07\x65nabled\x12\x14\n\x05\x61gent\x18\x03 \x01(\tR\x05\x61gent\x12\"\n\rwake_on_event\x18\x04 \x01(\x08R\x0bwakeOnEvent\x12#\n\rgmail_enabled\x18\x05 \x01(\x08R\x0cgmailEnabled\x12!\n\x0cgmail_filter\x18\x06 \x01(\tR\x0bgmailFilter\x12#\n\rslack_enabled\x18\x07 \x01(\x08R\x0cslackEnabled\x12*\n\x11slack_channel_ids\x18\x08 \x03(\tR\x0fslackChannelIds\x12+\n\x11messaging_enabled\x18\t \x01(\x08R\x10messagingEnabled\x12:\n\x19messaging_allowed_senders\x18\n \x03(\tR\x17messagingAllowedSenders\x12\x34\n\x16messaging_webhook_path\x18\x0b \x01(\tR\x14messagingWebhookPath\x12M\n#messaging_webhook_secret_configured\x18\x0c \x01(\x08R messagingWebhookSecretConfigured\x12:\n\x19messaging_verified_sender\x18\r \x01(\tR\x17messagingVerifiedSender\x12+\n\x11messaging_default\x18\x0e \x01(\x08R\x10messagingDefault\"d\n$GetEnvironmentInboundChannelsRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12%\n\x0e\x65nvironment_id\x18\x02 \x01(\tR\renvironmentId\"{\n%GetEnvironmentInboundChannelsResponse\x12R\n\x10inbound_channels\x18\x01 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\"\xcb\x01\n$SetEnvironmentInboundChannelsRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12R\n\x10inbound_channels\x18\x02 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\x12\x38\n\x18messaging_webhook_secret\x18\x03 \x01(\tR\x16messagingWebhookSecret\"{\n%SetEnvironmentInboundChannelsResponse\x12R\n\x10inbound_channels\x18\x01 \x01(\x0b\x32\'.codewire.v1.EnvironmentInboundChannelsR\x0finboundChannels\"W\n\x1bStartSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12!\n\x0cphone_number\x18\x02 \x01(\tR\x0bphoneNumber\"\xc5\x01\n\x1cStartSendbluePairingResponse\x12\x1d\n\npairing_id\x18\x01 \x01(\tR\tpairingId\x12\x12\n\x04\x63ode\x18\x02 \x01(\tR\x04\x63ode\x12\'\n\x0fsendblue_number\x18\x03 \x01(\tR\x0esendblueNumber\x12!\n\x0cphone_number\x18\x04 \x01(\tR\x0bphoneNumber\x12&\n\x0f\x65xpires_at_unix\x18\x05 \x01(\x04R\rexpiresAtUnix\"S\n\x1b\x43heckSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n\npairing_id\x18\x02 \x01(\tR\tpairingId\"\xaa\x01\n\x1c\x43heckSendbluePairingResponse\x12\x16\n\x06status\x18\x01 \x01(\tR\x06status\x12!\n\x0cphone_number\x18\x02 \x01(\tR\x0bphoneNumber\x12\'\n\x0fsendblue_number\x18\x03 \x01(\tR\x0esendblueNumber\x12&\n\x0f\x65xpires_at_unix\x18\x04 \x01(\x04R\rexpiresAtUnix\"V\n\x1e\x43ompleteSendbluePairingRequest\x12\x15\n\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n\npairing_id\x18\x02 \x01(\tR\tpairingId\"D\n\x1f\x43ompleteSendbluePairingResponse\x12!\n\x0cphone_number\x18\x01 \x01(\tR\x0bphoneNumber2\x85\x05\n\x17\x41ssistantChannelService\x12\x8b\x01\n\x1dGetEnvironmentInboundChannels\x12\x31.codewire.v1.GetEnvironmentInboundChannelsRequest\x1a\x32.codewire.v1.GetEnvironmentInboundChannelsResponse\"\x03\x90\x02\x01\x12\x86\x01\n\x1dSetEnvironmentInboundChannels\x12\x31.codewire.v1.SetEnvironmentInboundChannelsRequest\x1a\x32.codewire.v1.SetEnvironmentInboundChannelsResponse\x12k\n\x14StartSendbluePairing\x12(.codewire.v1.StartSendbluePairingRequest\x1a).codewire.v1.StartSendbluePairingResponse\x12p\n\x14\x43heckSendbluePairing\x12(.codewire.v1.CheckSendbluePairingRequest\x1a).codewire.v1.CheckSendbluePairingResponse\"\x03\x90\x02\x01\x12t\n\x17\x43ompleteSendbluePairing\x12+.codewire.v1.CompleteSendbluePairingRequest\x1a,.codewire.v1.CompleteSendbluePairingResponseB\xb8\x01\n\x0f\x63om.codewire.v1B\x15\x41ssistantChannelProtoP\x01ZAgithub.com/codewiresh/codewire/libs/gen-go/codewire/v1;codewirev1\xa2\x02\x03\x43XX\xaa\x02\x0b\x43odewire.V1\xca\x02\x0b\x43odewire\\V1\xe2\x02\x17\x43odewire\\V1\\GPBMetadata\xea\x02\x0c\x43odewire::V1b\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -37,27 +37,27 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_ASSISTANTCHANNELSERVICE'].methods_by_name['CheckSendbluePairing']._loaded_options = None
   _globals['_ASSISTANTCHANNELSERVICE'].methods_by_name['CheckSendbluePairing']._serialized_options = b'\220\002\001'
   _globals['_ENVIRONMENTINBOUNDCHANNELS']._serialized_start=53
-  _globals['_ENVIRONMENTINBOUNDCHANNELS']._serialized_end=655
-  _globals['_GETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_start=657
-  _globals['_GETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_end=757
-  _globals['_GETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_start=759
-  _globals['_GETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_end=882
-  _globals['_SETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_start=885
-  _globals['_SETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_end=1088
-  _globals['_SETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_start=1090
-  _globals['_SETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_end=1213
-  _globals['_STARTSENDBLUEPAIRINGREQUEST']._serialized_start=1215
-  _globals['_STARTSENDBLUEPAIRINGREQUEST']._serialized_end=1302
-  _globals['_STARTSENDBLUEPAIRINGRESPONSE']._serialized_start=1305
-  _globals['_STARTSENDBLUEPAIRINGRESPONSE']._serialized_end=1502
-  _globals['_CHECKSENDBLUEPAIRINGREQUEST']._serialized_start=1504
-  _globals['_CHECKSENDBLUEPAIRINGREQUEST']._serialized_end=1587
-  _globals['_CHECKSENDBLUEPAIRINGRESPONSE']._serialized_start=1590
-  _globals['_CHECKSENDBLUEPAIRINGRESPONSE']._serialized_end=1760
-  _globals['_COMPLETESENDBLUEPAIRINGREQUEST']._serialized_start=1762
-  _globals['_COMPLETESENDBLUEPAIRINGREQUEST']._serialized_end=1848
-  _globals['_COMPLETESENDBLUEPAIRINGRESPONSE']._serialized_start=1850
-  _globals['_COMPLETESENDBLUEPAIRINGRESPONSE']._serialized_end=1918
-  _globals['_ASSISTANTCHANNELSERVICE']._serialized_start=1921
-  _globals['_ASSISTANTCHANNELSERVICE']._serialized_end=2566
+  _globals['_ENVIRONMENTINBOUNDCHANNELS']._serialized_end=700
+  _globals['_GETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_start=702
+  _globals['_GETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_end=802
+  _globals['_GETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_start=804
+  _globals['_GETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_end=927
+  _globals['_SETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_start=930
+  _globals['_SETENVIRONMENTINBOUNDCHANNELSREQUEST']._serialized_end=1133
+  _globals['_SETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_start=1135
+  _globals['_SETENVIRONMENTINBOUNDCHANNELSRESPONSE']._serialized_end=1258
+  _globals['_STARTSENDBLUEPAIRINGREQUEST']._serialized_start=1260
+  _globals['_STARTSENDBLUEPAIRINGREQUEST']._serialized_end=1347
+  _globals['_STARTSENDBLUEPAIRINGRESPONSE']._serialized_start=1350
+  _globals['_STARTSENDBLUEPAIRINGRESPONSE']._serialized_end=1547
+  _globals['_CHECKSENDBLUEPAIRINGREQUEST']._serialized_start=1549
+  _globals['_CHECKSENDBLUEPAIRINGREQUEST']._serialized_end=1632
+  _globals['_CHECKSENDBLUEPAIRINGRESPONSE']._serialized_start=1635
+  _globals['_CHECKSENDBLUEPAIRINGRESPONSE']._serialized_end=1805
+  _globals['_COMPLETESENDBLUEPAIRINGREQUEST']._serialized_start=1807
+  _globals['_COMPLETESENDBLUEPAIRINGREQUEST']._serialized_end=1893
+  _globals['_COMPLETESENDBLUEPAIRINGRESPONSE']._serialized_start=1895
+  _globals['_COMPLETESENDBLUEPAIRINGRESPONSE']._serialized_end=1963
+  _globals['_ASSISTANTCHANNELSERVICE']._serialized_start=1966
+  _globals['_ASSISTANTCHANNELSERVICE']._serialized_end=2611
 # @@protoc_insertion_point(module_scope)

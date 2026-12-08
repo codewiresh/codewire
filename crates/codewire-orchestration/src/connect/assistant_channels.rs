@@ -151,6 +151,7 @@ fn to_proto(config: InboundChannelsConfig) -> EnvironmentInboundChannels {
         messaging_webhook_path: config.messaging_webhook_path,
         messaging_webhook_secret_configured: config.messaging_webhook_secret_configured,
         messaging_verified_sender: config.messaging_verified_sender,
+        messaging_default: config.messaging_default,
         ..Default::default()
     }
 }
@@ -170,5 +171,6 @@ fn from_proto(proto: EnvironmentInboundChannels) -> InboundChannelsConfig {
         messaging_webhook_path: proto.messaging_webhook_path,
         messaging_webhook_secret_configured: proto.messaging_webhook_secret_configured,
         messaging_verified_sender: proto.messaging_verified_sender,
+        messaging_default: proto.messaging_default,
     }
 }

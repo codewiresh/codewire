@@ -213,6 +213,8 @@ pub(super) struct InboundChannelsSubmission {
     #[serde(default)]
     messaging_enabled: Option<String>,
     #[serde(default)]
+    messaging_default: Option<String>,
+    #[serde(default)]
     messaging_allowed_senders: String,
     #[serde(default)]
     messaging_webhook_secret: String,
@@ -256,6 +258,7 @@ pub(super) async fn update_inbound_channels(
         messaging_webhook_path: String::new(),
         messaging_webhook_secret_configured: false,
         messaging_verified_sender: String::new(),
+        messaging_default: form.messaging_default.is_some(),
     };
     match assistant_channels_connect::set_environment_inbound_channels(
         &state,

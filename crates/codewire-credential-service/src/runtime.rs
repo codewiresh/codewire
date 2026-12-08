@@ -607,6 +607,10 @@ async fn run_connected(
         .with_notion_sign_in(notion_sign_in)
         .with_reserved_hosts(config.reserved_hosts),
     );
+    crate::mutation::assistant_channels::spawn_sendblue_pairing_confirmation_listener(
+        pool.clone(),
+        mutation.stop_token(),
+    );
     serve_owned(
         Listeners {
             public: config.public_listen,

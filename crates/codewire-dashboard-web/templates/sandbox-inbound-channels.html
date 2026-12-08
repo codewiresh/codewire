@@ -25,10 +25,11 @@
   </div>
   <div class="cw-field">
     <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="messaging_enabled" value="1"{% if channels.messaging_enabled %} checked{% endif %}> iMessage / SMS (Sendblue)</label>
+    <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="messaging_default" value="1"{% if channels.messaging_default %} checked{% endif %}> Default Sandbox for plain texts</label>
     {% if !channels.messaging_verified_sender.is_empty() %}
-    <p class="cw-field-help">Allowed sender: <code>{{ channels.display_messaging_verified_sender() }}</code> (from this Sandbox's attached verified iMessage credential).</p>
+    <p class="cw-field-help">Allowed sender: <code>{{ channels.display_messaging_verified_sender() }}</code> (from this Sandbox's attached verified iMessage credential). Plain texts route to your default Sandbox; start a text with <code>@sandbox-name</code> to target another enabled Sandbox.</p>
     {% else %}
-    <p class="cw-field-help">Attach your verified iMessage credential to this Sandbox's credential profile to allow inbound texts from your phone number.</p>
+    <p class="cw-field-help">Attach your verified iMessage credential to this Sandbox's credential profile to allow inbound texts from your phone number. Plain texts route to your default Sandbox; start a text with <code>@sandbox-name</code> to target another enabled Sandbox.</p>
     {% endif %}
   </div>
   <button class="cw-button cw-button--accent cw-button--pill" type="submit">Save inbound channels</button>

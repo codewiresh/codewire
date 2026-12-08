@@ -563,6 +563,126 @@ impl CredentialMutationOwner {
     }
 }
 
+const SENDBLUE_PAIRING_VERIFIED_CHANNEL: &str = "codewire_sendblue_pairing_verified";
+const SENDBLUE_PAIRING_CONFIRMATION_TEXT: &str = "Codewire: phone verified. Return to Codewire and click \"I've sent the text\" to finish connecting iMessage.";
+
+/// Spawns a background Postgres `LISTEN` task that replies immediately via
+/// Sendblue when `codewire-orchestration` verifies a text-first pairing code.
+///
+/// Sendblue API keys remain isolated inside `codewire-credential-service`. Each
+/// notification is claimed atomically via
+/// `public.codewire_platform_lock_owner('sendblue:claim_confirmation', ...)` so
+/// at most one replica sends the confirmation text.
+pub(crate) fn spawn_sendblue_pairing_confirmation_listener(
+    pool: sqlx::PgPool,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let platform_key = std::env::var("CODEWIRE_SENDBLUE_API_KEY_ID")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let platform_secret = std::env::var("CODEWIRE_SENDBLUE_API_SECRET_KEY")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let (Some(api_key_id), Some(api_secret_key)) = (platform_key, platform_secret) else {
+        return;
+    };
+    let from_number = std::env::var("CODEWIRE_SENDBLUE_FROM_NUMBER")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| is_valid_e164(v));
+
+    tokio::spawn(async move {
+        loop {
+            if stop.is_cancelled() {
+                return;
+            }
+            let mut listener = match sqlx::postgres::PgListener::connect_with(&pool).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    tracing::warn!(%error, "Sendblue confirmation listener failed to connect to Postgres");
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                    }
+                }
+            };
+            if let Err(error) = listener.listen(SENDBLUE_PAIRING_VERIFIED_CHANNEL).await {
+                tracing::warn!(%error, "Sendblue confirmation listener failed to LISTEN");
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                }
+            }
+            loop {
+                let notification = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    received = listener.recv() => match received {
+                        Ok(n) => n,
+                        Err(error) => {
+                            tracing::warn!(%error, "Sendblue confirmation listener disconnected");
+                            break;
+                        }
+                    }
+                };
+                let payload = notification.payload().trim().to_owned();
+                let Some((pairing_id, phone)) = payload.split_once('|') else {
+                    continue;
+                };
+                if pairing_id.is_empty() || !is_valid_e164(phone) {
+                    continue;
+                }
+                let claimed = match sqlx::query_scalar::<_, bool>(
+                    "SELECT public.codewire_platform_lock_owner('sendblue:claim_confirmation', $1)",
+                )
+                .bind(&payload)
+                .fetch_one(&pool)
+                .await
+                {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        tracing::warn!(%error, "Sendblue confirmation claim query failed");
+                        continue;
+                    }
+                };
+                if !claimed {
+                    continue;
+                }
+                let api_key_id = api_key_id.clone();
+                let api_secret_key = api_secret_key.clone();
+                let from_number = from_number.clone();
+                let to_phone = phone.to_owned();
+                tokio::spawn(async move {
+                    match codewire_credential_broker::messaging::send_sendblue_message(
+                        &api_key_id,
+                        &api_secret_key,
+                        &to_phone,
+                        from_number.as_deref(),
+                        SENDBLUE_PAIRING_CONFIRMATION_TEXT,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            tracing::info!("sent Sendblue pairing verification confirmation reply");
+                        }
+                        Ok(false) => {
+                            tracing::warn!(
+                                "Sendblue pairing confirmation reply was not accepted by upstream"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Sendblue pairing confirmation reply failed");
+                        }
+                    }
+                });
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    });
+}
+
 async fn run_gmail_complete(
     shared: Arc<Shared>,
     scope: &Scope,

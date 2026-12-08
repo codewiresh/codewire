@@ -45,6 +45,10 @@ message EnvironmentInboundChannels {
   // iMessage credential (read-only). Empty when no verified iMessage
   // credential is attached to the Sandbox's profile.
   string messaging_verified_sender = 13;
+  // When true, plain inbound Sendblue texts (without an `@<sandbox-name>`
+  // prefix) route to this Sandbox instead of fanning out across multiple
+  // enabled Sandboxes.
+  bool messaging_default = 14;
 }
 
 message GetEnvironmentInboundChannelsRequest {

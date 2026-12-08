@@ -533,6 +533,72 @@ pub async fn verify_sendblue_contact(
     }
 }
 
+/// Send a single platform-initiated Sendblue iMessage/SMS (`POST /api/send-message`)
+/// over the broker's allowlisted HTTPS transport (used for immediate pairing
+/// verification confirmation replies without exposing Sendblue API keys to
+/// orchestration).
+pub async fn send_sendblue_message(
+    api_key_id: &str,
+    api_secret_key: &str,
+    to_number: &str,
+    from_number: Option<&str>,
+    content: &str,
+) -> Result<bool, CredentialBrokerError> {
+    let trimmed_to = to_number.trim();
+    let trimmed_content = content.trim();
+    if !is_valid_e164(trimmed_to)
+        || trimmed_content.is_empty()
+        || api_key_id.is_empty()
+        || api_secret_key.is_empty()
+    {
+        return Err(CredentialBrokerError::InvalidCredentialMaterial);
+    }
+    let transport: Arc<dyn BrokerUpstreamTransport> = Arc::new(
+        ProviderHttpsTransport::resolve(&BTreeSet::from([HttpProvider::SendblueApiKey]))
+            .await
+            .map_err(|_| CredentialBrokerError::RequestDenied)?,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(
+        HeaderName::from_static("sb-api-key-id"),
+        HeaderValue::from_str(api_key_id)
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    headers.insert(
+        HeaderName::from_static("sb-api-secret-key"),
+        HeaderValue::from_str(api_secret_key)
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    let mut payload = serde_json::Map::new();
+    payload.insert("number".to_owned(), Value::String(trimmed_to.to_owned()));
+    payload.insert(
+        "content".to_owned(),
+        Value::String(trimmed_content.to_owned()),
+    );
+    if let Some(from) = from_number.map(str::trim).filter(|v| is_valid_e164(v)) {
+        payload.insert("from_number".to_owned(), Value::String(from.to_owned()));
+    }
+    let body = Zeroizing::new(
+        serde_json::to_vec(&Value::Object(payload))
+            .map_err(|_| CredentialBrokerError::InvalidCredentialMaterial)?,
+    );
+    let target = format!("{SENDBLUE_BASE_URL}/api/send-message");
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::provider_oauth::call(&transport, Method::POST, &target, headers, body),
+    )
+    .await
+    {
+        Ok(Ok((status, _))) => Ok(status.is_success()),
+        _ => Ok(false),
+    }
+}
+
 /// Enforce `"from_number"` on every mutating Sendblue JSON object payload when
 /// the credential carries a configured platform line number. Refuses non-object
 /// JSON and unconditionally overwrites any Sandbox-supplied `from_number` so a
