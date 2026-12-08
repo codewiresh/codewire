@@ -614,6 +614,29 @@ pub(crate) struct SandboxSnapshotsTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "sandbox-checkpoints.html")]
+pub(crate) struct SandboxCheckpointsTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) environment_id: &'a str,
+    pub(crate) environment_name: &'a str,
+    pub(crate) can_save_checkpoint: bool,
+    pub(crate) can_restore_checkpoint: bool,
+    pub(crate) suggested_checkpoint_name: &'a str,
+    pub(crate) return_to: &'a str,
+    pub(crate) list_context: &'a crate::view::SandboxListContext,
+    pub(crate) csrf_token: &'a str,
+    pub(crate) target_id: &'a str,
+    pub(crate) refresh_url: &'a str,
+    pub(crate) checkpoints: &'a [crate::checkpoint_connect::CheckpointRow],
+    pub(crate) checkpoint_count: usize,
+    pub(crate) max_checkpoints: usize,
+    pub(crate) at_checkpoint_limit: bool,
+    pub(crate) has_capturing_checkpoints: bool,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
 #[template(path = "environment-ports.html")]
 pub(crate) struct EnvironmentPortsTemplate<'a> {
     pub(crate) organization: &'a OrganizationContext,

@@ -2,12 +2,47 @@
 
 use axum::http::HeaderValue;
 use codewire_proto::codewire::v1::{
-    HibernateEnvironmentRequest, ResumeEnvironmentRequest, SuspendEnvironmentRequest,
+    ForkEnvironmentRequest, HibernateEnvironmentRequest, ResumeEnvironmentRequest,
+    SuspendEnvironmentRequest,
 };
 use connectrpc::ConnectError;
 
 use super::environment_client;
 use crate::state::AppState;
+
+/// Creates a live forked `standard` Sandbox cloned directly from a running or
+/// suspended `standard` Sandbox without leaving behind a named snapshot (#6819).
+pub(crate) async fn fork_environment(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: String,
+    source_environment_id: String,
+    name: Option<String>,
+) -> Result<String, ConnectError> {
+    let expected_org = org_id.clone();
+    let response = environment_client(state, cookie)
+        .fork_environment(ForkEnvironmentRequest {
+            org_id,
+            source_environment_id,
+            name: name.filter(|value| !value.is_empty()),
+            request_id: uuid::Uuid::new_v4().simple().to_string(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let environment = response
+        .environment
+        .into_option()
+        .ok_or_else(|| ConnectError::internal("environment fork omitted its environment"))?;
+    if crate::environment_source_forms::exact_id(&environment.id).is_err()
+        || environment.org_id != expected_org
+    {
+        return Err(ConnectError::internal(
+            "environment fork returned an invalid environment identity",
+        ));
+    }
+    Ok(environment.id)
+}
 
 pub(crate) async fn suspend_environment(
     state: &AppState,

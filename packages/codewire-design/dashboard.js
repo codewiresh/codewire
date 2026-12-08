@@ -412,10 +412,11 @@ const app = document.querySelector("[data-dashboard-app]");
   const openDialog = (dialog, opener = document.activeElement) => {
     if (!(dialog instanceof HTMLDialogElement) || dialog.open) return;
     const previous = opener instanceof Element ? opener.closest("dialog[data-dialog]") : null;
-    const originalOpener = previous ? dialogOpeners.get(previous) : opener;
+    const nestedInPrevious = Boolean(previous?.open && previous.contains(dialog));
+    const originalOpener = previous && !nestedInPrevious ? dialogOpeners.get(previous) : opener;
     const show = () => {
       const returnFocus = dialogReturnFocus.get(dialog);
-      if (previous?.open) {
+      if (previous?.open && !nestedInPrevious) {
         dialogReturnFocus.set(previous, opener);
         clearPrivate(previous);
         previous.close();
@@ -427,9 +428,9 @@ const app = document.querySelector("[data-dashboard-app]");
         && returnFocus instanceof HTMLElement && dialog.contains(returnFocus)) {
         returnFocus.focus({ preventScroll: true });
       }
-      dialog.dispatchEvent(new Event("codewire:dialog-open", { bubbles: true }));
+      dialog.dispatchEvent(new Event("codewire:dialog-open", { bubbles: !nestedInPrevious }));
     };
-    if (previous?.open) guardClose(previous, show);
+    if (previous?.open && !nestedInPrevious) guardClose(previous, show);
     else show();
   };
 
@@ -460,8 +461,11 @@ const app = document.querySelector("[data-dashboard-app]");
         const opener = dialogOpeners.get(dialog);
         dialogOpeners.delete(dialog);
         // A chooser may have switched directly to another dialog. Do not steal
-        // focus from that dialog when the queued close event is delivered.
-        if (!document.querySelector("dialog:modal") && opener instanceof HTMLElement && opener.isConnected) {
+        // focus from that dialog when the queued close event is delivered,
+        // unless this was a nested confirmation closing back to its parent.
+        const remainingModal = document.querySelector("dialog:modal");
+        if (opener instanceof HTMLElement && opener.isConnected
+          && (!remainingModal || remainingModal.contains(opener))) {
           opener.focus({ preventScroll: true });
         }
       });

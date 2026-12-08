@@ -1540,7 +1540,9 @@ fn past_time(seconds: i64) -> String {
 
 pub(crate) mod lifecycle;
 mod notice;
-pub(crate) use lifecycle::{hibernate_environment, resume_environment, suspend_environment};
+pub(crate) use lifecycle::{
+    fork_environment, hibernate_environment, resume_environment, suspend_environment,
+};
 
 #[cfg(test)]
 use notice::{NO_ROOM, PENDING, STARTING};

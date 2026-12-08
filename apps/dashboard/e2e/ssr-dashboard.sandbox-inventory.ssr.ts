@@ -553,6 +553,106 @@ test("row overflow menus offer Suspend, Hibernate, Snapshot, and Fork with nativ
   await expect(stoppedFork).toBeHidden();
 });
 
+test("row overflow menus offer Save checkpoint, Restore checkpoint with confirmation guards, and live Fork (#6819)", { tag: "@mobile" }, async ({ page }) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  await openInventory(page);
+  const viewportWidth = page.viewportSize()!.width;
+  const assertFitsViewport = async (locator: import("@playwright/test").Locator) => {
+    const box = await locator.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(-1);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(viewportWidth + 1);
+  };
+
+  // Running standard Sandbox: Save checkpoint…, Restore checkpoint…, and Fork.
+  const runningRow = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  const runningMenu = runningRow.locator("details.cw-row-menu");
+  const ensureRunningMenuOpen = async () => {
+    if (!(await runningMenu.evaluate((node) => (node as HTMLDetailsElement).open))) {
+      await runningRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+    }
+  };
+
+  await ensureRunningMenuOpen();
+  await runningRow.getByRole("button", { name: "Save checkpoint…", exact: true }).click();
+  const saveDialog = page.getByRole("dialog", { name: "Save checkpoint of quiet-mesa", exact: true });
+  await expect(saveDialog).toBeVisible();
+  await assertFitsViewport(saveDialog);
+  const nameInput = saveDialog.getByLabel("Checkpoint name", { exact: true });
+  await expect(nameInput).toHaveValue("quiet-mesa-checkpoint");
+  expect(await nameInput.evaluate((input) => (input as HTMLInputElement).checkValidity())).toBe(true);
+  await saveDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(saveDialog).toBeHidden();
+
+  await ensureRunningMenuOpen();
+  await runningRow.getByRole("button", { name: "Restore checkpoint…", exact: true }).click();
+  const runningCheckpoints = page.getByRole("dialog", { name: "Checkpoints of quiet-mesa", exact: true });
+  await expect(runningCheckpoints).toBeVisible();
+  await assertFitsViewport(runningCheckpoints);
+  await expect(runningCheckpoints).toContainText("No checkpoints of quiet-mesa yet.");
+  const inlineName = runningCheckpoints.getByLabel("Save checkpoint", { exact: true });
+  await expect(inlineName).toHaveValue("quiet-mesa-checkpoint");
+  expect(await inlineName.evaluate((input) => (input as HTMLInputElement).checkValidity())).toBe(true);
+  await runningCheckpoints.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(runningCheckpoints).toBeHidden();
+
+  await ensureRunningMenuOpen();
+  await runningRow.getByRole("button", { name: "Fork", exact: true }).click();
+  const forkDialog = page.getByRole("dialog", { name: "Fork quiet-mesa", exact: true });
+  await expect(forkDialog).toBeVisible();
+  await assertFitsViewport(forkDialog);
+  await expect(forkDialog.getByLabel("Fork name (optional)", { exact: true })).toHaveValue("quiet-mesa-fork");
+  await forkDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(forkDialog).toBeHidden();
+  if (await runningMenu.evaluate((node) => (node as HTMLDetailsElement).open)) {
+    await runningRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  }
+  await expect(runningMenu).toHaveJSProperty("open", false);
+
+  // Stopped Sandbox: Restore checkpoint… is offered with saved checkpoint + confirmation guards, while Save checkpoint… and Fork are hidden.
+  const stoppedRow = page.locator(`tr[data-environment-id="${dryHarbor}"]`);
+  await stoppedRow.getByLabel("Actions for dry-harbor", { exact: true }).click();
+  await expect(stoppedRow.getByRole("button", { name: "Save checkpoint…", exact: true })).toHaveCount(0);
+  await expect(stoppedRow.getByRole("button", { name: "Fork", exact: true })).toHaveCount(0);
+  await stoppedRow.getByRole("button", { name: "Restore checkpoint…", exact: true }).click();
+  const stoppedCheckpoints = page.getByRole("dialog", { name: "Checkpoints of dry-harbor", exact: true });
+  await expect(stoppedCheckpoints).toBeVisible();
+  await assertFitsViewport(stoppedCheckpoints);
+  await expect(stoppedCheckpoints).toContainText("before-migration");
+  await expect(stoppedCheckpoints).toContainText("2 GiB RAM · 3 GiB disk");
+
+  // Nested Restore confirmation dialog stays visible above parent Checkpoints dialog and enforces discard checkbox.
+  await stoppedCheckpoints.getByRole("button", { name: "Restore checkpoint before-migration", exact: true }).click();
+  const restoreConfirm = page.getByRole("dialog", { name: "Restore before-migration?", exact: true });
+  await expect(restoreConfirm).toBeVisible();
+  await assertFitsViewport(restoreConfirm);
+  await expect(restoreConfirm).toContainText("permanently discards its current running processes");
+  const confirmCheckbox = restoreConfirm.getByRole("checkbox", { name: /I understand current memory and disk changes/ });
+  expect(await confirmCheckbox.evaluate((input) => (input as HTMLInputElement).checkValidity())).toBe(false);
+  await confirmCheckbox.check();
+  expect(await confirmCheckbox.evaluate((input) => (input as HTMLInputElement).checkValidity())).toBe(true);
+  await restoreConfirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(restoreConfirm).toBeHidden();
+  await expect(stoppedCheckpoints).toBeVisible();
+
+  // Nested Delete confirmation dialog also stacks cleanly above parent Checkpoints dialog.
+  await stoppedCheckpoints.getByRole("button", { name: "Delete checkpoint before-migration", exact: true }).click();
+  const deleteConfirm = page.getByRole("dialog", { name: "Delete before-migration?", exact: true });
+  await expect(deleteConfirm).toBeVisible();
+  await assertFitsViewport(deleteConfirm);
+  await expect(deleteConfirm).toContainText("permanently deletes checkpoint before-migration");
+  await deleteConfirm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(deleteConfirm).toBeHidden();
+  await expect(stoppedCheckpoints).toBeVisible();
+  await stoppedCheckpoints.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(stoppedCheckpoints).toBeHidden();
+
+  expect(consoleErrors).toEqual([]);
+});
+
 test("sandbox list shows compact TTL column without Name automatic-deletion sub-line and stacks Last event on two lines (#7016)", { tag: "@mobile" }, async ({ page }) => {
   const { rows } = await openLiveInventory(page);
   const table = page.locator("table.cw-sandbox-table");

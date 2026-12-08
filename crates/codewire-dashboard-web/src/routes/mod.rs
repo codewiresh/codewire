@@ -36,6 +36,7 @@ mod personal_secrets;
 mod presets;
 mod public;
 pub(crate) mod sandbox_audit;
+mod sandbox_checkpoints;
 mod sandbox_lifecycle;
 mod sandbox_metrics;
 mod sandbox_resize;
@@ -948,6 +949,22 @@ fn sandbox_list_routes() -> Router<AppState> {
             post(sandbox_lifecycle::fork),
         )
         .route(
+            "/{slug}/_actions/sandboxes/live-fork",
+            post(sandbox_checkpoints::live_fork).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/checkpoint",
+            post(sandbox_checkpoints::create_checkpoint).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/checkpoint/restore",
+            post(sandbox_checkpoints::restore_checkpoint).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/{slug}/_actions/sandboxes/checkpoint/delete",
+            post(sandbox_checkpoints::delete_checkpoint).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/{slug}/_actions/sandboxes/retry-setup",
             post(setup_retry::retry_setup),
         )
@@ -1011,6 +1028,10 @@ fn sandbox_routes() -> Router<AppState> {
         .route(
             "/{slug}/{environment_id}/_fragments/sandbox-snapshots",
             get(sandbox_lifecycle::snapshots_fragment),
+        )
+        .route(
+            "/{slug}/{environment_id}/_fragments/sandbox-checkpoints",
+            get(sandbox_checkpoints::checkpoints_fragment),
         )
         .route(
             "/{slug}/{environment_id}/_fragments/terminal-readiness",

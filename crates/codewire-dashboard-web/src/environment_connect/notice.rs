@@ -276,6 +276,11 @@ pub(crate) fn sandbox_notice(row: &EnvironmentRow) -> SandboxNotice {
             "This Sandbox is being resized. Terminals open when it is ready.".to_owned(),
             "info",
         ),
+        ("restoring", _) => SandboxNotice::banner(
+            "This Sandbox is restoring from a checkpoint. Terminals open when it is ready."
+                .to_owned(),
+            "info",
+        ),
         (_, _) if actions.pending && row.desired_state == "started" => {
             SandboxNotice::banner(STARTING.to_owned(), "neutral").kind("setup")
         }

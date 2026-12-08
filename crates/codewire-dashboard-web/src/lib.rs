@@ -22,6 +22,7 @@ mod auth;
 mod automations_connect;
 mod billing_banner;
 mod billing_connect;
+mod checkpoint_connect;
 mod config;
 mod connect;
 mod credentials_connect;

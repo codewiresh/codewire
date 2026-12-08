@@ -63,6 +63,9 @@
                 <button class="cw-menu-item" type="submit" form="sandbox-resume-form" data-sandbox-action="resume"{% if !page.environment.can_resume() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Resume</button>
                 <button class="cw-menu-item" type="submit" form="sandbox-suspend-form" data-sandbox-action="suspend"{% if !page.environment.can_suspend() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Suspend</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-hibernate" data-sandbox-action="hibernate"{% if !page.environment.can_hibernate() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Hibernate</button>
+                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-checkpoint" data-sandbox-action="checkpoint"{% if !page.environment.can_checkpoint() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Save checkpoint…</button>
+                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-checkpoints" data-sandbox-action="checkpoints"{% if !page.environment.can_restore_checkpoint() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Restore checkpoint…</button>
+                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-live-fork" data-sandbox-action="live-fork"{% if !page.environment.can_live_fork() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Fork</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-snapshot" data-sandbox-action="snapshot"{% if !page.environment.can_snapshot() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Create snapshot</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-fork" data-sandbox-action="fork"{% if !page.environment.can_fork() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Snapshots</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-resize" data-resize-open{% if page.environment.setup_running %} aria-describedby="sandbox-resize-setup-note"{% endif %} hidden>Resize</button>
@@ -97,6 +100,50 @@
               <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
               <button class="cw-button" type="submit" data-sandbox-action="hibernate" data-sandbox-confirm{% if !page.environment.can_hibernate() %} disabled{% endif %}>Hibernate Sandbox</button>
             </form>
+          </dialog>
+          <dialog class="cw-dialog" data-dialog id="sandbox-checkpoint" aria-labelledby="sandbox-checkpoint-title" aria-describedby="sandbox-checkpoint-description">
+            <header class="cw-dialog-header"><h2 id="sandbox-checkpoint-title">Save checkpoint of {{ page.environment.name }}</h2></header>
+            <div class="cw-dialog-body">
+              <p id="sandbox-checkpoint-description">Captures a live VM checkpoint (memory, running processes, and disk) attached to this Sandbox for in-place undo. Checkpoints stay private to this Sandbox and are removed automatically if the Sandbox is deleted.</p>
+              <form data-dirty-guard id="sandbox-checkpoint-form" class="cw-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/checkpoint">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ page.environment.id }}"><input type="hidden" name="return_to" value="detail">
+                <input type="hidden" name="list_search" value="{{ page.list_context.list_search }}"><input type="hidden" name="list_state" value="{{ page.list_context.list_state }}">
+                <div class="cw-field">
+                  <label class="cw-label" for="sandbox-checkpoint-name">Checkpoint name</label>
+                  <input class="cw-input" id="sandbox-checkpoint-name" name="name" value="{{ page.environment.suggested_checkpoint_name() }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+                  <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
+                </div>
+              </form>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+              <button class="cw-button" type="submit" form="sandbox-checkpoint-form" data-sandbox-action="checkpoint" data-sandbox-confirm{% if !page.environment.can_checkpoint() %} disabled{% endif %}>Save checkpoint</button>
+            </footer>
+          </dialog>
+          <dialog class="cw-dialog cw-port-dialog" data-dialog id="sandbox-checkpoints" aria-labelledby="sandbox-checkpoints-title" hx-get="{{ page.list_context.checkpoints_fragment_url(organization.slug, page.environment.id, "detail") }}" hx-trigger="codewire:dialog-open" hx-request='{"timeout":30000}' hx-target="#sandbox-checkpoints-content">
+            <header class="cw-dialog-header"><h2 id="sandbox-checkpoints-title">Checkpoints of {{ page.environment.name }}</h2></header>
+            <p class="cw-dialog-body cw-alert cw-alert--error" data-dialog-load-error role="alert" hidden>Checkpoints could not be loaded. Reopen this dialog to try again.</p>
+            <div class="cw-dialog-body" id="sandbox-checkpoints-content"><p>Loading checkpoints…</p></div>
+            <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Close</button></footer>
+          </dialog>
+          <dialog class="cw-dialog" data-dialog id="sandbox-live-fork" aria-labelledby="sandbox-live-fork-title" aria-describedby="sandbox-live-fork-description">
+            <header class="cw-dialog-header"><h2 id="sandbox-live-fork-title">Fork {{ page.environment.name }}</h2></header>
+            <div class="cw-dialog-body">
+              <p id="sandbox-live-fork-description">Launches a new live Sandbox cloned directly from this Sandbox's memory, running processes, and disk without saving a named snapshot. The fork receives its own identity, network keys, and preview URL; secrets and credential profiles are not inherited.</p>
+              <form data-dirty-guard id="sandbox-live-fork-form" class="cw-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/live-fork">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ page.environment.id }}"><input type="hidden" name="return_to" value="detail">
+                <input type="hidden" name="list_search" value="{{ page.list_context.list_search }}"><input type="hidden" name="list_state" value="{{ page.list_context.list_state }}">
+                <div class="cw-field">
+                  <label class="cw-label" for="sandbox-live-fork-name">Fork name (optional)</label>
+                  <input class="cw-input" id="sandbox-live-fork-name" name="name" value="{{ page.environment.suggested_fork_name() }}" maxlength="128" autocomplete="off" spellcheck="false">
+                  <p class="cw-field-help">Leave blank to generate a name automatically. Compute size and disk match the source Sandbox.</p>
+                </div>
+              </form>
+            </div>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+              <button class="cw-button" type="submit" form="sandbox-live-fork-form" data-sandbox-action="live-fork" data-sandbox-confirm{% if !page.environment.can_live_fork() %} disabled{% endif %}>Fork Sandbox</button>
+            </footer>
           </dialog>
           <dialog class="cw-dialog" data-dialog id="sandbox-snapshot" aria-labelledby="sandbox-snapshot-title" aria-describedby="sandbox-snapshot-description">
             <header class="cw-dialog-header"><h2 id="sandbox-snapshot-title">Snapshot {{ page.environment.name }}</h2></header>
@@ -159,7 +206,7 @@
             <div class="cw-dialog-body cw-sandbox-inline" id="sandbox-settings-content"><p>Loading Sandbox settings…</p></div>
             <footer class="cw-dialog-actions"><button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Done</button></footer>
           </dialog>
-          <section class="cw-sandbox-terminal cw-durable-terminal" aria-label="Sandbox terminal" data-durable-terminal data-terminal-readiness data-metrics-stream="true" data-terminal-org-id="{{ page.organization_id }}" data-terminal-environment-id="{{ page.environment.id }}" data-terminal-org-slug="{{ organization.slug }}" data-agent-chat-enabled="{{ organization.agent_chat }}" data-terminal-suspended="{{ page.environment.suspended }}" data-terminal-running="{{ page.environment.can_stop }}"{% if page.environment.deletion_started() || page.environment.lifecycle_only %} hidden{% endif %}>
+          <section class="cw-sandbox-terminal cw-durable-terminal" aria-label="Sandbox terminal" data-durable-terminal data-terminal-readiness data-metrics-stream="true" data-terminal-org-id="{{ page.organization_id }}" data-terminal-environment-id="{{ page.environment.id }}" data-terminal-org-slug="{{ organization.slug }}" data-agent-chat-enabled="{{ organization.agent_chat }}" data-terminal-standard="{{ page.environment.is_standard_tier() }}" data-terminal-suspended="{{ page.environment.suspended }}" data-terminal-running="{{ page.environment.can_stop }}"{% if page.environment.deletion_started() || page.environment.lifecycle_only %} hidden{% endif %}>
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <header class="cw-terminal-tabs-bar">
               <nav aria-label="Sandbox tabs"><ul role="tablist" aria-label="Sandbox tabs" data-terminal-tabs></ul></nav>

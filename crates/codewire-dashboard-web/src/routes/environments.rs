@@ -1950,11 +1950,15 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
             | "environment-forked"
             | "snapshot-capturing"
             | "snapshot-deleting"
+            | "checkpoint-capturing"
+            | "checkpoint-restoring"
+            | "checkpoint-deleting"
     ) {
         target.query_pairs_mut().append_pair("message", message);
     } else if matches!(
         error,
         "credit"
+            | "activation-pending"
             | "invalid"
             | "not-authorized"
             | "not-found"
@@ -1975,6 +1979,20 @@ pub(super) fn lifecycle_feedback_path(path: &str, message: &str, error: &str) ->
             | "snapshot-not-found"
             | "snapshot-not-ready"
             | "snapshot-busy"
+            | "checkpoint-name-invalid"
+            | "checkpoint-name-taken"
+            | "checkpoint-limit"
+            | "checkpoint-unavailable"
+            | "checkpoint-not-authorized"
+            | "checkpoint-not-found"
+            | "checkpoint-not-ready"
+            | "checkpoint-busy"
+            | "checkpoint-in-use"
+            | "checkpoint-confirmation-required"
+            | "checkpoint-not-live-restorable"
+            | "checkpoint-disk-too-small"
+            | "fork-unavailable"
+            | "fork-not-authorized"
     ) {
         target.query_pairs_mut().append_pair("error", error);
     }
@@ -2640,6 +2658,13 @@ pub(super) fn page_message(value: &str) -> &'static str {
         }
         "snapshot-renamed" => "Snapshot renamed.",
         "snapshot-deleting" => "Snapshot deletion requested.",
+        "checkpoint-capturing" => {
+            "Checkpoint capture started. Open Restore checkpoint to check progress or restore once it is ready."
+        }
+        "checkpoint-restoring" => {
+            "Checkpoint restore started. This Sandbox is rewinding to the selected checkpoint."
+        }
+        "checkpoint-deleting" => "Checkpoint deletion requested.",
         "environment-sources-unchanged" => "Sandbox sources are unchanged.",
         "environment-sources-stored" => "Sandbox sources saved. The Sandbox remains stopped.",
         "environment-sources-restarting" => "Sandbox sources saved; managed restart requested.",
@@ -2777,6 +2802,38 @@ pub(super) fn page_error(value: &str) -> &'static str {
         "snapshot-busy" => {
             "That snapshot is currently capturing or being used to create a Sandbox. Try again shortly."
         }
+        "checkpoint-name-invalid" => {
+            "Enter a checkpoint name starting with a letter or digit (up to 128 letters, digits, dots, underscores, or hyphens)."
+        }
+        "checkpoint-name-taken" => {
+            "This Sandbox already has a checkpoint with that name. Choose a different name."
+        }
+        "checkpoint-limit" => {
+            "This Sandbox has reached its 10-checkpoint limit. Delete an existing checkpoint first."
+        }
+        "checkpoint-unavailable" => "Hosted VM checkpoints are not available for this Sandbox.",
+        "checkpoint-not-authorized" => "Only the Sandbox's creator can manage its checkpoints.",
+        "checkpoint-not-found" => "That checkpoint no longer exists.",
+        "checkpoint-not-ready" => {
+            "That checkpoint is not ready yet. Wait for capture to finish, then try again."
+        }
+        "checkpoint-busy" => {
+            "A checkpoint capture or restore is already in progress for this Sandbox. Try again shortly."
+        }
+        "checkpoint-in-use" => "A restore is using this checkpoint. Try again when it finishes.",
+        "checkpoint-confirmation-required" => {
+            "Confirm that you want to discard this Sandbox's current state before restoring."
+        }
+        "checkpoint-not-live-restorable" => {
+            "Live memory restore is unavailable for this checkpoint (for example after a runtime upgrade). Enable cold disk boot fallback to restore its disk."
+        }
+        "checkpoint-disk-too-small" => {
+            "This Sandbox's disk is smaller than the checkpoint's disk and cannot be restored."
+        }
+        "fork-unavailable" => {
+            "Live forks are only available for running or suspended standard Sandboxes."
+        }
+        "fork-not-authorized" => "Only the Sandbox's creator can fork it.",
         _ => "",
     }
 }

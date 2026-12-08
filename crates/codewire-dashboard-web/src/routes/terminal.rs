@@ -371,7 +371,16 @@ mod tests {
     #[test]
     fn disruptive_controls_use_native_dialogs_and_keep_the_detail_context() {
         let template = include_str!("../../templates/terminal.html");
-        for name in ["stop", "delete", "hibernate", "snapshot", "fork"] {
+        for name in [
+            "stop",
+            "delete",
+            "hibernate",
+            "checkpoint",
+            "checkpoints",
+            "live-fork",
+            "snapshot",
+            "fork",
+        ] {
             assert!(template.contains(&format!("data-dialog-open=\"sandbox-{name}\"")));
             assert!(template.contains(&format!("data-dialog id=\"sandbox-{name}\"")));
         }
@@ -382,18 +391,19 @@ mod tests {
             template
                 .matches("data-dialog-close autofocus>Cancel")
                 .count(),
-            5
+            7
         );
         assert_eq!(
             template
                 .matches("name=\"return_to\" value=\"detail\"")
                 .count(),
-            8
+            10
         );
         // Start, the status panel's Start, Stop, Delete, Suspend, Resume,
-        // Hibernate, Snapshot, Retry setup, and its reclone confirmation.
+        // Hibernate, Checkpoint, Live Fork, Snapshot, Retry setup, and its
+        // reclone confirmation.
         for name in ["list_search", "list_state"] {
-            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 10);
+            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 12);
         }
         assert!(
             template

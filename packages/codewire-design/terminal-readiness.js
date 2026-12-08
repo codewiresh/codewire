@@ -113,6 +113,9 @@
     if (code === "environment-resumed") {
       return detail.state !== "running" || life?.suspended === true;
     }
+    if (code === "checkpoint-restoring") {
+      return !detail.pending && detail.state !== "restoring";
+    }
     return previousState !== null && detail.state !== previousState;
   }
 
@@ -450,18 +453,24 @@
         : "";
       status.hidden = status.textContent.length === 0;
       if (reload) reload.hidden = !returnedAfterSubmission;
+      const isStandard = root.dataset.terminalStandard !== "false";
       for (const control of document.querySelectorAll("[data-sandbox-action]")) {
         const action = control.dataset.sandboxAction;
         const life = value?.lifecycle;
         const busyInPlace = lifecycleFlow !== "idle" || restartPendingStart;
         const sleepMode = available ? deriveSleepMode(deletionStates.includes(detail.state), value) : "";
-        const eligible = available && !submissionPending && !busyInPlace && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate"].includes(action))
+        const checkpointRestoreEligible = available && isStandard && detail.actionsAllowed && !detail.pending
+          && (detail.state === "running" || detail.state === "stopped");
+        const eligible = available && !submissionPending && !busyInPlace && !(resizeLocked && ["start", "stop", "delete", "resize", "suspend", "resume", "hibernate", "checkpoint", "checkpoints", "live-fork"].includes(action))
           && ({ start: detail.startEligible, stop: detail.stopEligible,
           delete: detail.deleteEligible, resize: detail.actionsAllowed && !detail.pending && value.setupRunning !== true,
           ports: detail.actionsAllowed, connect: value.running && sleepMode === "" && (value.setupComplete || value.setupFailed === true),
           suspend: life?.suspendEligible === true, resume: life?.resumeEligible === true,
           hibernate: life?.hibernateEligible === true, snapshot: life?.snapshotEligible === true,
-          fork: life?.forkEligible === true })[action] === true;
+          fork: life?.forkEligible === true,
+          checkpoint: life?.hibernateEligible === true,
+          checkpoints: checkpointRestoreEligible,
+          "live-fork": life?.hibernateEligible === true })[action] === true;
         if (control === suspendResumeBtn) {
           // Keep keyboard focus on Resume Sandbox while its request runs (#4533, #6945).
           const waiting = lifecycleFlow === "resuming";

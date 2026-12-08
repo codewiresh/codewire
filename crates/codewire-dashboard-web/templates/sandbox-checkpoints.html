@@ -1,0 +1,101 @@
+{% if !message.is_empty() %}<p class="cw-alert" role="status">{{ message }}</p>{% endif %}
+{% if !error.is_empty() %}<p class="cw-alert cw-alert--error" role="alert">{{ error }}</p>{% endif %}
+{% if !checkpoints.is_empty() %}
+<section aria-label="Checkpoints of {{ environment_name }}">
+  <div class="cw-section-header">
+    <h3 class="cw-section-title">Checkpoints of {{ environment_name }} ({{ checkpoint_count }}/{{ max_checkpoints }})</h3>
+    <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="{{ refresh_url }}" hx-target="#{{ target_id }}">Refresh</button>
+  </div>
+  <ul class="cw-snapshot-list">
+    {% for checkpoint in checkpoints %}
+    <li class="cw-snapshot-row cw-snapshot-dialog-row">
+      <div class="cw-snapshot-row-copy">
+        <strong>{{ checkpoint.name }}</strong>
+        <small>{% if !checkpoint.memory_label.is_empty() %}{{ checkpoint.memory_label }} RAM{% if !checkpoint.size_label.is_empty() %} · {% endif %}{% endif %}{% if !checkpoint.size_label.is_empty() %}{{ checkpoint.size_label }} disk{% endif %}{% if !checkpoint.memory_label.is_empty() || !checkpoint.size_label.is_empty() %} · {% endif %}{% if !checkpoint.created_iso.is_empty() %}<time datetime="{{ checkpoint.created_iso }}">{{ checkpoint.created }}</time>{% else %}{{ checkpoint.created }}{% endif %}{% if checkpoint.is_ready && !checkpoint.restorable_live && !checkpoint.live_restore_unavailable_copy.is_empty() %} · {{ checkpoint.live_restore_unavailable_copy }}{% endif %}{% if !checkpoint.failure_reason.is_empty() %} · {{ checkpoint.failure_reason }}{% endif %}</small>
+      </div>
+      <span class="cw-status cw-status--quiet" data-tone="{{ checkpoint.state_tone }}">{{ checkpoint.state }}</span>
+      <div class="cw-snapshot-dialog-actions">
+        {% if checkpoint.can_restore && can_restore_checkpoint %}
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-dialog-open="{{ target_id }}-restore-{{ checkpoint.id }}" aria-haspopup="dialog" aria-controls="{{ target_id }}-restore-{{ checkpoint.id }}"><span>Restore</span><span class="cw-sr-only"> checkpoint {{ checkpoint.name }}</span></button>
+        {% endif %}
+        {% if checkpoint.can_delete %}
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small cw-danger-button" type="button" data-dialog-open="{{ target_id }}-delete-{{ checkpoint.id }}" aria-haspopup="dialog" aria-controls="{{ target_id }}-delete-{{ checkpoint.id }}"><span>Delete</span><span class="cw-sr-only"> checkpoint {{ checkpoint.name }}</span></button>
+        {% endif %}
+      </div>
+      {% if checkpoint.can_restore && can_restore_checkpoint %}
+      <dialog class="cw-dialog" data-dialog id="{{ target_id }}-restore-{{ checkpoint.id }}" aria-labelledby="{{ target_id }}-restore-{{ checkpoint.id }}-title" aria-describedby="{{ target_id }}-restore-{{ checkpoint.id }}-warning">
+        <header class="cw-dialog-header"><h2 id="{{ target_id }}-restore-{{ checkpoint.id }}-title">Restore {{ checkpoint.name }}?</h2></header>
+        <div class="cw-dialog-body">
+          <p class="cw-alert cw-alert--warning" id="{{ target_id }}-restore-{{ checkpoint.id }}-warning" role="alert">Restoring rewinds {{ environment_name }} in place and permanently discards its current running processes and every disk change made since {{ checkpoint.name }} was saved. Active terminal sessions will disconnect. This cannot be undone.</p>
+          <form class="cw-form" id="{{ target_id }}-restore-{{ checkpoint.id }}-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/checkpoint/restore" hx-post="/{{ organization.slug }}/_actions/sandboxes/checkpoint/restore" hx-target="#{{ target_id }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="environment_id" value="{{ environment_id }}">
+            <input type="hidden" name="checkpoint_id" value="{{ checkpoint.id }}">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+            <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="confirm_discard_state" value="true" required><span>I understand current memory and disk changes in {{ environment_name }} will be discarded.</span></label>
+            {% if !checkpoint.restorable_live %}
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_cold_fallback" value="true"><span>Allow cold disk boot fallback (live memory restore is unavailable)</span></label>
+            {% endif %}
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="{{ target_id }}-restore-{{ checkpoint.id }}-form">Restore checkpoint</button>
+        </footer>
+      </dialog>
+      {% endif %}
+      {% if checkpoint.can_delete %}
+      <dialog class="cw-dialog" data-dialog id="{{ target_id }}-delete-{{ checkpoint.id }}" aria-labelledby="{{ target_id }}-delete-{{ checkpoint.id }}-title">
+        <header class="cw-dialog-header"><h2 id="{{ target_id }}-delete-{{ checkpoint.id }}-title">Delete {{ checkpoint.name }}?</h2></header>
+        <div class="cw-dialog-body">
+          <p>This permanently deletes checkpoint {{ checkpoint.name }} from {{ environment_name }}. This cannot be undone.</p>
+          <form id="{{ target_id }}-delete-{{ checkpoint.id }}-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/checkpoint/delete" hx-post="/{{ organization.slug }}/_actions/sandboxes/checkpoint/delete" hx-target="#{{ target_id }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="environment_id" value="{{ environment_id }}">
+            <input type="hidden" name="checkpoint_id" value="{{ checkpoint.id }}">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+            <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="{{ target_id }}-delete-{{ checkpoint.id }}-form">Delete checkpoint</button>
+        </footer>
+      </dialog>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</section>
+{% else if has_capturing_checkpoints %}
+<p class="cw-field-help" role="status">A checkpoint of {{ environment_name }} is still capturing. Refresh once it is ready to restore it.</p>
+{% else %}
+<p class="cw-empty-inline">{% if can_save_checkpoint %}No checkpoints of {{ environment_name }} yet. Save one below to create an in-place undo point.{% else %}No checkpoints of {{ environment_name }} yet. Start {{ environment_name }} to save a live VM checkpoint.{% endif %}</p>
+{% endif %}
+{% if can_save_checkpoint %}
+<form class="cw-form cw-snapshot-inline-create" method="post" action="/{{ organization.slug }}/_actions/sandboxes/checkpoint" hx-post="/{{ organization.slug }}/_actions/sandboxes/checkpoint" hx-target="#{{ target_id }}" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+  <input type="hidden" name="environment_id" value="{{ environment_id }}">
+  <input type="hidden" name="dialog" value="true">
+  <input type="hidden" name="return_to" value="{{ return_to }}">
+  <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
+  <input type="hidden" name="list_state" value="{{ list_context.list_state }}">
+  <div class="cw-field-row cw-snapshot-quick-row">
+    <div class="cw-field">
+      <label class="cw-label" for="{{ target_id }}-create-name">Save checkpoint</label>
+      <input class="cw-input" id="{{ target_id }}-create-name" name="name" value="{{ suggested_checkpoint_name }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false"{% if at_checkpoint_limit %} disabled{% endif %}>
+    </div>
+    <button class="cw-button cw-button--outline cw-button--pill" type="submit"{% if at_checkpoint_limit %} disabled{% endif %}>Save checkpoint</button>
+  </div>
+  {% if at_checkpoint_limit %}
+  <p class="cw-field-help">This Sandbox already holds {{ max_checkpoints }} of {{ max_checkpoints }} checkpoints. Delete one before saving another.</p>
+  {% else %}
+  <p class="cw-field-help">Captures VM memory, running processes, and disk for in-place undo without stopping {{ environment_name }}. Checkpoints are removed automatically if this Sandbox is deleted.</p>
+  {% endif %}
+</form>
+{% endif %}

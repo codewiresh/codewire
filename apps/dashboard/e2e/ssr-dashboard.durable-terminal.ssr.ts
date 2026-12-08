@@ -435,7 +435,18 @@ test("More actions lists Open in VS Code, marked as opening outside the page, wi
   // The Sandbox's Audit log is a page of its own (#6189).
   await expect(menu.getByRole("link", { name: "Audit log", exact: true })).toHaveAttribute("href", "sandbox-audit.html");
   const items = menu.locator(":scope > .cw-menu-panel > .cw-menu-item:visible");
-  await expect(items).toHaveText(["Open in VS Code", "Audit log", "Suspend", "Hibernate", "Snapshots", "Resize", "Delete"]);
+  await expect(items).toHaveText([
+    "Open in VS Code",
+    "Audit log",
+    "Suspend",
+    "Hibernate",
+    "Save checkpoint…",
+    "Restore checkpoint…",
+    "Fork",
+    "Snapshots",
+    "Resize",
+    "Delete",
+  ]);
 });
 
 test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork according to Sandbox state", { tag: "@mobile" }, async ({ page }) => {
@@ -529,6 +540,144 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await expect(snapshotDialog.getByRole("button", { name: "Create snapshot", exact: true })).toBeEnabled();
   await snapshotDialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(snapshotDialog).toBeHidden();
+});
+
+test("More actions exposes Save checkpoint, Restore checkpoint dialog with confirmation guards, and live Fork across states (#6819)", async ({ page }) => {
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const state = await transport(page);
+  state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+  await page.route("**/_fragments/desktop", async (route) => {
+    await route.fulfill({ status: 200, json: { accountId: state.accountId, state: "stopped" } });
+  });
+  let deleteCalls = 0;
+  let restoreCalls = 0;
+  let saveCalls = 0;
+  await page.route("**/fixture-org/_actions/sandboxes/checkpoint/delete", async (route) => {
+    deleteCalls += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: '<p class="cw-alert" role="status">Checkpoint deletion requested.</p><p class="cw-empty-inline">No checkpoints of Fixture Sandbox yet.</p>',
+    });
+  });
+  await page.route("**/fixture-org/_actions/sandboxes/checkpoint/restore", async (route) => {
+    restoreCalls += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: '<p class="cw-alert cw-alert--error" role="alert">Live memory restore is unavailable for this checkpoint.</p>',
+    });
+  });
+  await page.route("**/fixture-org/_actions/sandboxes/checkpoint", async (route) => {
+    saveCalls += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: '<p class="cw-alert" role="status">Checkpoint capture started.</p>',
+    });
+  });
+
+  await openFixture(page);
+
+  // Running standard Sandbox: Save checkpoint…, Restore checkpoint…, and Fork are all visible.
+  let menu = await openMenu(page, "More actions");
+  await expect(menu.getByRole("button", { name: "Save checkpoint…", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Restore checkpoint…", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Fork", exact: true })).toBeVisible();
+
+  // Save checkpoint dialog validates pattern cleanly.
+  await menu.getByRole("button", { name: "Save checkpoint…", exact: true }).click();
+  const saveDialog = page.getByRole("dialog", { name: "Save checkpoint of Fixture Sandbox", exact: true });
+  await expect(saveDialog).toBeVisible();
+  const ckptName = saveDialog.getByLabel("Checkpoint name", { exact: true });
+  await expect(ckptName).toHaveValue("fixture-sandbox-checkpoint");
+  expect(await ckptName.evaluate((el) => (el as HTMLInputElement).checkValidity())).toBe(true);
+  await saveDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(saveDialog).toBeHidden();
+
+  // Fork dialog launches live fork with optional name.
+  menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Fork", exact: true }).click();
+  const forkDialog = page.getByRole("dialog", { name: "Fork Fixture Sandbox", exact: true });
+  await expect(forkDialog).toBeVisible();
+  await expect(forkDialog.getByLabel("Fork name (optional)", { exact: true })).toHaveValue("fixture-sandbox-fork");
+  await forkDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(forkDialog).toBeHidden();
+
+  // Restore checkpoint dialog loads sandbox-checkpoints.html via HTMX.
+  menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Restore checkpoint…", exact: true }).click();
+  const checkpointsDialog = page.getByRole("dialog", { name: "Checkpoints of Fixture Sandbox", exact: true });
+  await expect(checkpointsDialog).toBeVisible();
+  await expect(checkpointsDialog).toContainText("Checkpoints of Fixture Sandbox (2/10)");
+  await expect(checkpointsDialog).toContainText("before-refactor");
+  await expect(checkpointsDialog).toContainText("older-runtime");
+  await expect(checkpointsDialog).toContainText("Runtime upgraded since capture");
+
+  // Cold-fallback checkpoint restore dialog enforces required discard checkbox and offers fallback checkbox.
+  await checkpointsDialog.getByRole("button", { name: "Restore checkpoint older-runtime", exact: true }).click();
+  const restoreDialog = page.getByRole("dialog", { name: "Restore older-runtime?", exact: true });
+  await expect(restoreDialog).toBeVisible();
+  await expect(restoreDialog).toContainText("permanently discards its current running processes");
+  await expect(restoreDialog.getByRole("checkbox", { name: /Allow cold disk boot fallback/ })).toBeVisible();
+  // Clicking submit without checking confirm_discard_state is blocked by native form validation.
+  await restoreDialog.getByRole("button", { name: "Restore checkpoint", exact: true }).click();
+  expect(restoreCalls).toBe(0);
+  await restoreDialog.getByRole("checkbox", { name: /I understand current memory and disk changes/ }).check();
+  await restoreDialog.getByRole("button", { name: "Restore checkpoint", exact: true }).click();
+  await expect.poll(() => restoreCalls).toBe(1);
+  // Error response renders inline inside the Checkpoints dialog.
+  await expect(checkpointsDialog.getByRole("alert")).toContainText("Live memory restore is unavailable");
+
+  // Reopen to test HTMX inline Save and Delete confirmation.
+  await checkpointsDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(checkpointsDialog).toBeHidden();
+  menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Restore checkpoint…", exact: true }).click();
+  await expect(checkpointsDialog).toContainText("before-refactor");
+
+  // Inline Save checkpoint submits over HTMX inside the Checkpoints dialog.
+  await checkpointsDialog.getByRole("button", { name: "Save checkpoint", exact: true }).click();
+  await expect.poll(() => saveCalls).toBe(1);
+  await expect(checkpointsDialog).toContainText("Checkpoint capture started.");
+
+  // Reload fragment and exercise Delete confirmation.
+  await checkpointsDialog.getByRole("button", { name: "Close", exact: true }).click();
+  menu = await openMenu(page, "More actions");
+  await menu.getByRole("button", { name: "Restore checkpoint…", exact: true }).click();
+  await expect(checkpointsDialog).toContainText("before-refactor");
+  await checkpointsDialog.getByRole("button", { name: "Delete checkpoint before-refactor", exact: true }).click();
+  const deleteDialog = page.getByRole("dialog", { name: "Delete before-refactor?", exact: true });
+  await expect(deleteDialog).toBeVisible();
+  await deleteDialog.getByRole("button", { name: "Delete checkpoint", exact: true }).click();
+  await expect.poll(() => deleteCalls).toBe(1);
+  await expect(checkpointsDialog).toContainText("Checkpoint deletion requested.");
+  await checkpointsDialog.getByRole("button", { name: "Close", exact: true }).click();
+
+  // When the Sandbox transitions to stopped/hibernated, Save checkpoint… and Fork hide while Restore checkpoint… stays available.
+  state.running = false;
+  state.detail = {
+    state: "stopped", desiredState: "stopped", tone: "neutral", lastEvent: "5 min ago",
+    resources: "1 vCPU · 2 GiB · 10 GiB", cpuMillicores: 1000, memoryMib: 2048, diskGib: 10,
+    startEligible: true, stopEligible: false, deleteEligible: true, deletionState: "unscheduled",
+    shutdownAt: null, actionsAllowed: true, pending: false,
+  };
+  state.lifecycle = {
+    stateLabel: "stopped", suspended: false, hibernated: false, hibernating: false, stopping: false,
+    sleepMode: "", hibernatedMeta: "", waking: false,
+    suspendEligible: false, resumeEligible: false, hibernateEligible: false,
+    snapshotEligible: true, forkEligible: true,
+  };
+  await page.evaluate(() => document.body.dispatchEvent(new CustomEvent("codewire:live:resync")));
+  menu = await openMenu(page, "More actions");
+  await expect(menu.getByRole("button", { name: "Save checkpoint…", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Fork", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Restore checkpoint…", exact: true })).toBeVisible();
+
+  expect(consoleErrors.filter((text) => !text.includes("status of 404"))).toEqual([]);
 });
 
 test("Suspend freezes the viewport without auto-resuming, and Resume keeps keyboard focus through failure and recovery", { tag: "@mobile" }, async ({ page }) => {

@@ -1553,8 +1553,25 @@ impl EnvironmentRow {
         !self.deletion_started() && self.isolation_tier != "confidential"
     }
 
-    /// Suggests a valid default snapshot name derived from this Sandbox's name.
-    pub(crate) fn suggested_snapshot_name(&self) -> String {
+    pub(crate) fn can_checkpoint(&self) -> bool {
+        self.state == "running" && self.isolation_tier == "standard"
+    }
+
+    pub(crate) fn can_restore_checkpoint(&self) -> bool {
+        !self.deletion_started()
+            && self.isolation_tier == "standard"
+            && matches!(self.state, "running" | "stopped")
+    }
+
+    pub(crate) fn can_live_fork(&self) -> bool {
+        self.state == "running" && self.isolation_tier == "standard"
+    }
+
+    pub(crate) fn is_standard_tier(&self) -> bool {
+        self.isolation_tier == "standard"
+    }
+
+    fn slug_prefix(&self) -> String {
         let mut slug = String::new();
         for ch in self.name.chars() {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
@@ -1569,11 +1586,36 @@ impl EnvironmentRow {
                 break;
             }
         }
-        let base = slug.trim_end_matches('-');
+        slug.trim_end_matches('-').to_owned()
+    }
+
+    /// Suggests a valid default snapshot name derived from this Sandbox's name.
+    pub(crate) fn suggested_snapshot_name(&self) -> String {
+        let base = self.slug_prefix();
         if base.is_empty() {
             "sandbox-snapshot".to_owned()
         } else {
             format!("{base}-snapshot")
+        }
+    }
+
+    /// Suggests a valid default checkpoint name derived from this Sandbox's name.
+    pub(crate) fn suggested_checkpoint_name(&self) -> String {
+        let base = self.slug_prefix();
+        if base.is_empty() {
+            "sandbox-checkpoint".to_owned()
+        } else {
+            format!("{base}-checkpoint")
+        }
+    }
+
+    /// Suggests a default name for a live fork of this Sandbox.
+    pub(crate) fn suggested_fork_name(&self) -> String {
+        let base = self.slug_prefix();
+        if base.is_empty() {
+            "sandbox-fork".to_owned()
+        } else {
+            format!("{base}-fork")
         }
     }
 
@@ -1805,6 +1847,25 @@ impl SandboxListContext {
         environment_id: &str,
         return_to: &str,
     ) -> String {
+        self.sandbox_fragment_url(slug, environment_id, "sandbox-snapshots", return_to)
+    }
+
+    pub(crate) fn checkpoints_fragment_url(
+        &self,
+        slug: &str,
+        environment_id: &str,
+        return_to: &str,
+    ) -> String {
+        self.sandbox_fragment_url(slug, environment_id, "sandbox-checkpoints", return_to)
+    }
+
+    fn sandbox_fragment_url(
+        &self,
+        slug: &str,
+        environment_id: &str,
+        fragment: &str,
+        return_to: &str,
+    ) -> String {
         if !codewire_server_core::organization_slug::valid_organization_slug(slug)
             || !uuid::Uuid::parse_str(environment_id)
                 .is_ok_and(|id| id.to_string() == environment_id)
@@ -1828,7 +1889,7 @@ impl SandboxListContext {
             query.append_pair("list_state", &context.list_state);
         }
         format!(
-            "/{slug}/{environment_id}/_fragments/sandbox-snapshots?{}",
+            "/{slug}/{environment_id}/_fragments/{fragment}?{}",
             query.finish()
         )
     }
@@ -2544,6 +2605,14 @@ impl EnvironmentsPageView {
 
     pub(crate) fn snapshots_fragment_url(&self, slug: &str, environment_id: &str) -> String {
         SandboxListContext::new(&self.search, &self.state).snapshots_fragment_url(
+            slug,
+            environment_id,
+            "list",
+        )
+    }
+
+    pub(crate) fn checkpoints_fragment_url(&self, slug: &str, environment_id: &str) -> String {
+        SandboxListContext::new(&self.search, &self.state).checkpoints_fragment_url(
             slug,
             environment_id,
             "list",

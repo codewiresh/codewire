@@ -1,0 +1,114 @@
+<section aria-label="Checkpoints of Fixture Sandbox">
+  <div class="cw-section-header">
+    <h3 class="cw-section-title">Checkpoints of Fixture Sandbox (2/10)</h3>
+    <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" hx-get="sandbox-checkpoints.html" hx-target="#sandbox-checkpoints-content">Refresh</button>
+  </div>
+  <ul class="cw-snapshot-list">
+    <li class="cw-snapshot-row cw-snapshot-dialog-row">
+      <div class="cw-snapshot-row-copy">
+        <strong>before-refactor</strong>
+        <small>4 GiB RAM · 20 GiB disk · <time datetime="2026-12-08T01:20:00+00:00">5 min ago</time></small>
+      </div>
+      <span class="cw-status cw-status--quiet" data-tone="success">ready</span>
+      <div class="cw-snapshot-dialog-actions">
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-dialog-open="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd" aria-haspopup="dialog" aria-controls="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd"><span>Restore</span><span class="cw-sr-only"> checkpoint before-refactor</span></button>
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small cw-danger-button" type="button" data-dialog-open="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd" aria-haspopup="dialog" aria-controls="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd"><span>Delete</span><span class="cw-sr-only"> checkpoint before-refactor</span></button>
+      </div>
+      <dialog class="cw-dialog" data-dialog id="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd" aria-labelledby="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-title" aria-describedby="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-warning">
+        <header class="cw-dialog-header"><h2 id="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-title">Restore before-refactor?</h2></header>
+        <div class="cw-dialog-body">
+          <p class="cw-alert cw-alert--warning" id="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-warning" role="alert">Restoring rewinds Fixture Sandbox in place and permanently discards its current running processes and every disk change made since before-refactor was saved. Active terminal sessions will disconnect. This cannot be undone.</p>
+          <form class="cw-form" id="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-form" method="post" action="/fixture-org/_actions/sandboxes/checkpoint/restore" hx-post="/fixture-org/_actions/sandboxes/checkpoint/restore" hx-target="#sandbox-checkpoints-content">
+            <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+            <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+            <input type="hidden" name="checkpoint_id" value="dddddddd-dddd-4ddd-8ddd-dddddddddddd">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="detail">
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="confirm_discard_state" value="true" required><span>I understand current memory and disk changes in Fixture Sandbox will be discarded.</span></label>
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="sandbox-checkpoints-content-restore-dddddddd-dddd-4ddd-8ddd-dddddddddddd-form">Restore checkpoint</button>
+        </footer>
+      </dialog>
+      <dialog class="cw-dialog" data-dialog id="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd" aria-labelledby="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd-title">
+        <header class="cw-dialog-header"><h2 id="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd-title">Delete before-refactor?</h2></header>
+        <div class="cw-dialog-body">
+          <p>This permanently deletes checkpoint before-refactor from Fixture Sandbox. This cannot be undone.</p>
+          <form id="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd-form" method="post" action="/fixture-org/_actions/sandboxes/checkpoint/delete" hx-post="/fixture-org/_actions/sandboxes/checkpoint/delete" hx-target="#sandbox-checkpoints-content">
+            <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+            <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+            <input type="hidden" name="checkpoint_id" value="dddddddd-dddd-4ddd-8ddd-dddddddddddd">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="detail">
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="sandbox-checkpoints-content-delete-dddddddd-dddd-4ddd-8ddd-dddddddddddd-form">Delete checkpoint</button>
+        </footer>
+      </dialog>
+    </li>
+    <li class="cw-snapshot-row cw-snapshot-dialog-row">
+      <div class="cw-snapshot-row-copy">
+        <strong>older-runtime</strong>
+        <small>4 GiB RAM · 20 GiB disk · <time datetime="2026-12-07T22:00:00+00:00">3h ago</time> · Runtime upgraded since capture; requires cold disk boot fallback.</small>
+      </div>
+      <span class="cw-status cw-status--quiet" data-tone="success">ready</span>
+      <div class="cw-snapshot-dialog-actions">
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small" type="button" data-dialog-open="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" aria-haspopup="dialog" aria-controls="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"><span>Restore</span><span class="cw-sr-only"> checkpoint older-runtime</span></button>
+        <button class="cw-button cw-button--outline cw-button--pill cw-button--small cw-danger-button" type="button" data-dialog-open="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" aria-haspopup="dialog" aria-controls="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"><span>Delete</span><span class="cw-sr-only"> checkpoint older-runtime</span></button>
+      </div>
+      <dialog class="cw-dialog" data-dialog id="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" aria-labelledby="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-title" aria-describedby="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-warning">
+        <header class="cw-dialog-header"><h2 id="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-title">Restore older-runtime?</h2></header>
+        <div class="cw-dialog-body">
+          <p class="cw-alert cw-alert--warning" id="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-warning" role="alert">Restoring rewinds Fixture Sandbox in place and permanently discards its current running processes and every disk change made since older-runtime was saved. Active terminal sessions will disconnect. This cannot be undone.</p>
+          <form class="cw-form" id="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-form" method="post" action="/fixture-org/_actions/sandboxes/checkpoint/restore" hx-post="/fixture-org/_actions/sandboxes/checkpoint/restore" hx-target="#sandbox-checkpoints-content">
+            <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+            <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+            <input type="hidden" name="checkpoint_id" value="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="detail">
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="confirm_discard_state" value="true" required><span>I understand current memory and disk changes in Fixture Sandbox will be discarded.</span></label>
+            <label class="cw-choice"><input class="cw-checkbox" type="checkbox" name="allow_cold_fallback" value="true"><span>Allow cold disk boot fallback (live memory restore is unavailable)</span></label>
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="sandbox-checkpoints-content-restore-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-form">Restore checkpoint</button>
+        </footer>
+      </dialog>
+      <dialog class="cw-dialog" data-dialog id="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" aria-labelledby="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-title">
+        <header class="cw-dialog-header"><h2 id="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-title">Delete older-runtime?</h2></header>
+        <div class="cw-dialog-body">
+          <p>This permanently deletes checkpoint older-runtime from Fixture Sandbox. This cannot be undone.</p>
+          <form id="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-form" method="post" action="/fixture-org/_actions/sandboxes/checkpoint/delete" hx-post="/fixture-org/_actions/sandboxes/checkpoint/delete" hx-target="#sandbox-checkpoints-content">
+            <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+            <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+            <input type="hidden" name="checkpoint_id" value="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee">
+            <input type="hidden" name="dialog" value="true">
+            <input type="hidden" name="return_to" value="detail">
+          </form>
+        </div>
+        <footer class="cw-dialog-actions">
+          <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
+          <button class="cw-button cw-danger-button" type="submit" form="sandbox-checkpoints-content-delete-eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee-form">Delete checkpoint</button>
+        </footer>
+      </dialog>
+    </li>
+  </ul>
+</section>
+<form class="cw-form cw-snapshot-inline-create" method="post" action="/fixture-org/_actions/sandboxes/checkpoint" hx-post="/fixture-org/_actions/sandboxes/checkpoint" hx-target="#sandbox-checkpoints-content" data-dirty-guard>
+  <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
+  <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+  <input type="hidden" name="dialog" value="true">
+  <div class="cw-field-row cw-snapshot-quick-row">
+    <div class="cw-field">
+      <label class="cw-label" for="sandbox-checkpoints-content-create-name">Save checkpoint</label>
+      <input class="cw-input" id="sandbox-checkpoints-content-create-name" name="name" value="fixture-sandbox-checkpoint" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
+    </div>
+    <button class="cw-button cw-button--outline cw-button--pill" type="submit">Save checkpoint</button>
+  </div>
+  <p class="cw-field-help">Captures VM memory, running processes, and disk for in-place undo without stopping Fixture Sandbox. Checkpoints are removed automatically if this Sandbox is deleted.</p>
+</form>
