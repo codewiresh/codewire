@@ -244,7 +244,8 @@ void main() {
     syncNav();
   }
   const menu = $('#menu'), menuBtn = $('#menuBtn');
-  if (menu && menuBtn) {
+  if (menu && menuBtn && !menuBtn.dataset.cwBound) {
+    menuBtn.dataset.cwBound = '1';
     menuBtn.addEventListener('click', () => {
       const open = !menu.classList.contains('open');
       menu.classList.toggle('open', open);
@@ -300,32 +301,41 @@ void main() {
     finally { field.remove(); focus?.focus({ preventScroll: true }); }
     if (!copied) throw new Error('Copy failed');
   }
-  $$('.cw-site-copy').forEach((button) => button.addEventListener('click', async () => {
-    const payload = button.dataset.copyTarget ? document.getElementById(button.dataset.copyTarget) : button.previousElementSibling;
-    const label = button.querySelector('[data-copy-label]');
-    const idle = button.dataset.copyIdle || (label ? label.textContent : button.getAttribute('aria-label'));
-    const idleAria = button.dataset.copyAria || button.getAttribute('aria-label') || idle;
-    button.dataset.copyIdle = idle;
-    button.dataset.copyAria = idleAria;
-    clearTimeout(button.t);
-    try {
-      await copyText(payload.textContent.trim());
-      button.classList.add('done');
-      button.setAttribute('aria-label', 'Copied');
-      if (label) label.textContent = 'Copied';
-      say('Copied to clipboard');
-    } catch (_) {
-      button.classList.remove('done');
-      button.setAttribute('aria-label', 'Copy failed. Try again');
-      if (label) label.textContent = 'Try copying again';
-      say('Could not copy. Please try again.');
-    }
-    button.t = setTimeout(() => {
-      button.classList.remove('done');
-      button.setAttribute('aria-label', idleAria);
-      if (label) label.textContent = idle;
-    }, 1600);
-  }));
+  $$('.cw-site-copy, [data-copy-text]').forEach((button) => {
+    if (button.dataset.cwBound) return;
+    button.dataset.cwBound = '1';
+    button.addEventListener('click', async () => {
+      const isPrompt = button.hasAttribute('data-copy-text');
+      const payload = button.dataset.copyTarget ? document.getElementById(button.dataset.copyTarget) : button.previousElementSibling;
+      const text = isPrompt ? button.dataset.copyText : payload.textContent;
+      const label = button.querySelector('[data-copy-label]');
+      const idle = button.dataset.copyIdle || (label ? label.textContent : isPrompt ? button.textContent : button.getAttribute('aria-label'));
+      const idleAria = button.dataset.copyAria || button.getAttribute('aria-label') || idle;
+      button.dataset.copyIdle = idle;
+      button.dataset.copyAria = idleAria;
+      clearTimeout(button.t);
+      try {
+        await copyText(text.trim());
+        button.classList.add('done');
+        button.setAttribute('aria-label', 'Copied');
+        if (label) label.textContent = 'Copied';
+        else if (isPrompt) button.textContent = 'Copied';
+        say('Copied to clipboard');
+      } catch (_) {
+        button.classList.remove('done');
+        button.setAttribute('aria-label', 'Copy failed. Try again');
+        if (label) label.textContent = 'Try copying again';
+        else if (isPrompt) button.textContent = 'Try copying again';
+        say('Could not copy. Please try again.');
+      }
+      button.t = setTimeout(() => {
+        button.classList.remove('done');
+        button.setAttribute('aria-label', idleAria);
+        if (label) label.textContent = idle;
+        else if (isPrompt) button.textContent = idle;
+      }, 1600);
+    });
+  });
 
   /* ---------- hero live-typing terminal session ---------- */
   {
@@ -1152,6 +1162,7 @@ void main() {
   }
 
   /* ---------- geodesic mesh (#netc) ---------- */
+  if ($('#netc')) {
   const COL = { ink: '#0C0D0E', paper: '#F5F5F3', signal: '#0048BD', grey: '#5C6066' };
   const hexRgb = (h) => { const n = parseInt(h.slice(1, 7), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; };
   const mixHex = (a, b, t) => { const A = hexRgb(a), B = hexRgb(b); return 'rgb(' + A.map((v, k) => Math.round(v + (B[k] - v) * t)).join(',') + ')'; };
@@ -1333,15 +1344,18 @@ void main() {
   fitNet();
   syncNet();
   onLook.push(() => { drawNet(performance.now()); netDrawn = true; });
+  }
 
   /* ---------- exploded isolation diagram (#isoc) ---------- */
-  let confOn = false;
-  const isoCv = $('#isoc'), isoBox = isoCv.parentNode, ig = isoCv.getContext('2d');
   const IT = {}; const isoTok = () => { const cs = getComputedStyle(document.body); ['paper', 'ink', 'grey', 'signal'].forEach((k) => (IT[k] = cs.getPropertyValue('--' + k).trim())); IT.paper = cs.getPropertyValue('--bento-card-solid').trim() || IT.paper; IT.sans = cs.getPropertyValue('--f-sans'); IT.mono = cs.getPropertyValue('--f-mono'); };
-  isoTok(); onLook.push(() => requestAnimationFrame((now) => { isoTok(); isoDraw(now); }));
+  isoTok();
   const rgbT = (c) => { c = String(c).trim(); if (c[0] === '#') { const n = parseInt(c.slice(1, 7), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; } const m = c.match(/[\d.]+/g); return m ? m.slice(0, 3).map(Number) : [0, 0, 0]; };
   const mixT = (a, b, t) => { const A = rgbT(a), B = rgbT(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',')})`; };
   const easeT = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+  if ($('#isoc')) {
+  let confOn = false;
+  const isoCv = $('#isoc'), isoBox = isoCv.parentNode, ig = isoCv.getContext('2d');
+  onLook.push(() => requestAnimationFrame((now) => { isoTok(); isoDraw(now); }));
   const ISOC = { w: 0, h: 0, k: 1, conf: 0, t0: null, oy: null, hover: -1, hoverKey: null, rects: [], keys: [], vis: false };
   let isoW = 0; const isoFit = (force) => { const w = isoBox.clientWidth; if (!w || (force !== true && Math.abs(w - isoW) < 0.5)) return; isoW = w; const h = Math.round(Math.min(480, w * (w < 560 ? 1.08 : 0.76))), d = Math.min(devicePixelRatio || 1, 2); isoCv.style.height = h + 'px'; isoCv.width = Math.round(w * d); isoCv.height = Math.round(h * d); ISOC.w = w; ISOC.h = h; ig.setTransform(d, 0, 0, d, 0, 0); ISOC.oy = null; };
   new ResizeObserver(() => isoFit()).observe(isoBox); isoFit(true); window.cwRelayout = () => isoFit();
@@ -1511,9 +1525,10 @@ void main() {
   };
   $('#iA').addEventListener('click', () => setConf(false)); $('#iB').addEventListener('click', () => setConf(true));
   setConf(false);
+  }
 
   /* ---------- six VM memory columns (#szc) ---------- */
-  {
+  if ($('#szc')) {
     const SESS = [['1.1', 'auth', 'codex', 8], ['1.2', 'api', 'claude', 32], ['1.3', 'billing', 'claude', 16], ['1.4', 'docs', 'codex', 2], ['1.5', 'web', 'codex', 8], ['1.6', 'infra', 'claude', 16]];
     const POS = { auth: -11, docs: -7, api: -1.5, billing: 2.5, web: 6.5, infra: 10.5 }, ORDER = ['auth', 'docs', 'api', 'billing', 'web', 'infra'];
     const PER = 0.16; // column height = BASE + GB x PER, in grid units; BASE is taller on phones so the shortest face still holds its label
@@ -1599,7 +1614,9 @@ void main() {
   }
 
   /* ---------- the wire behind the page ---------- */
-  const canvas = $('#wire'), gl = webgl(canvas, { antialias: false, alpha: false, powerPreference: 'high-performance' });
+  const canvas = $('#wire');
+  if (!canvas) return;
+  const gl = webgl(canvas, { antialias: false, alpha: false, powerPreference: 'high-performance' });
   if (!gl) { canvas.remove(); return; }
   const ST = {
     top:       { cam: [-0.8, 0.0, 7.2],  tgt: [0.2, 0.0, 0],    roll: -0.14,  spread: 1.0, twist: 1.0,  fade: 0.0,  fov: 40, ws: 1.0 },
@@ -1670,7 +1687,7 @@ void main() {
   canvas.addEventListener('webglcontextrestored', () => { wireLost = false; syncWire(); });
   addEventListener('resize', resize); resize();
 
-  const secs = $$('[data-st]'), keys = secs.map((s) => s.id);
+  const secs = $$('[data-st]'), keys = secs.map((s) => s.dataset.stKey || s.id);
   const lerp = (a, b, k) => a + (b - a) * k, ss = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
   const P = JSON.parse(JSON.stringify(ST.top));
   const TR = [], trU = gl.getUniformLocation(prog, 'uTrail'), trV = new Float32Array(96); let trLast = null;

@@ -1,30 +1,32 @@
 // The pricing page: the phone menu, copy buttons and the sandbox price calculator. theme.js runs the theme switch.
 (() => {
   const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const root = document.documentElement;
   root.classList.add('js');   // the buttons that need this script show only with it: see html:not(.js) in public.css
 
-  /* ---------- big type sits on the grid: each display line moves left by its first letter's side bearing ---------- */
-  // The same correction public.js makes on the homepage: at display sizes a glyph's ink starts a few pixels right of its
-  // box, so a headline whose box starts on a column line would read as off the line.
-  {
-    const cv = document.createElement('canvas').getContext('2d');
-    const optical = () => $$('.ptitle h1, .sec h2, .end h2, .plan-title h3, .plan-price, .total output').forEach((h) => {
-      const cs = getComputedStyle(h), ch = h.textContent.trim().charAt(0); if (!ch) return;
-      cv.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
-      const lsb = -cv.measureText(ch).actualBoundingBoxLeft;   // how far the ink starts right of the glyph's origin
-      h.style.marginLeft = (Math.abs(lsb) < 0.3 ? 0 : -lsb).toFixed(2) + 'px';
-    });
-    optical();
-    let timer = 0; addEventListener('resize', () => { clearTimeout(timer); timer = setTimeout(optical, 120); });
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(optical);
+  /* ---------- monumental footer wordmark ---------- */
+  const footMark = $('.footer-wordmark');
+  if (footMark) {
+    if (reduce) {
+      footMark.classList.add('in');
+    } else {
+      new IntersectionObserver((es) => {
+        const entry = es[0];
+        if (entry.isIntersecting) footMark.classList.add('in');
+        else if (entry.boundingClientRect.top > innerHeight) footMark.classList.remove('in');
+      }, { threshold: 0.1 }).observe(footMark);
+    }
   }
 
   /* ---------- menu (phones) ---------- */
   const menu = $('#menu'), menuBtn = $('#menuBtn');
-  const closeMenu = () => { menu.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); };
-  menuBtn.addEventListener('click', () => { const open = !menu.classList.contains('open'); menu.classList.toggle('open', open); menuBtn.setAttribute('aria-expanded', String(open)); });
-  $$('#menu a').forEach((a) => a.addEventListener('click', closeMenu));
+  if (menu && menuBtn && !menuBtn.dataset.cwBound) {
+    menuBtn.dataset.cwBound = '1';
+    const closeMenu = () => { menu.classList.remove('open'); menuBtn.setAttribute('aria-expanded', 'false'); };
+    menuBtn.addEventListener('click', () => { const open = !menu.classList.contains('open'); menu.classList.toggle('open', open); menuBtn.setAttribute('aria-expanded', String(open)); });
+    $$('#menu a').forEach((a) => a.addEventListener('click', closeMenu));
+  }
 
   /* ---------- copy: the install command, and the prompt for an agent ---------- */
   const toast = $('#toast'), say = (t) => { toast.textContent = t; toast.classList.add('on'); clearTimeout(say.t); say.t = setTimeout(() => toast.classList.remove('on'), 1400); };
@@ -43,29 +45,41 @@
     finally { field.remove(); focus?.focus({ preventScroll: true }); }
     if (!copied) throw new Error('Copy failed');
   }
-  $$('.cw-site-copy, [data-copy-text]').forEach((button) => button.addEventListener('click', async () => {
+  $$('.cw-site-copy, [data-copy-text]').forEach((button) => {
+    if (button.dataset.cwBound) return;
+    button.dataset.cwBound = '1';
+    button.addEventListener('click', async () => {
     const isPrompt = button.hasAttribute('data-copy-text');
-    const text = isPrompt ? button.dataset.copyText : button.previousElementSibling.textContent;
-    const idle = button.dataset.copyIdle || (isPrompt ? button.textContent : button.getAttribute('aria-label'));
+    const payload = button.dataset.copyTarget ? document.getElementById(button.dataset.copyTarget) : button.previousElementSibling;
+    const text = isPrompt ? button.dataset.copyText : payload.textContent;
+    const label = button.querySelector('[data-copy-label]');
+    const idle = button.dataset.copyIdle || (label ? label.textContent : isPrompt ? button.textContent : button.getAttribute('aria-label'));
+    const idleAria = button.dataset.copyAria || button.getAttribute('aria-label') || idle;
     button.dataset.copyIdle = idle;
+    button.dataset.copyAria = idleAria;
     clearTimeout(button.t);
     try {
       await copyText(text.trim());
       button.classList.add('done');
       button.setAttribute('aria-label', 'Copied');
-      if (isPrompt) button.textContent = 'Copied';
+      if (label) label.textContent = 'Copied';
+      else if (isPrompt) button.textContent = 'Copied';
+      say('Copied to clipboard');
     } catch (_) {
       button.classList.remove('done');
       button.setAttribute('aria-label', 'Copy failed. Try again');
-      if (isPrompt) button.textContent = 'Try copying again';
+      if (label) label.textContent = 'Try copying again';
+      else if (isPrompt) button.textContent = 'Try copying again';
       say('Could not copy. Please try again.');
     }
     button.t = setTimeout(() => {
       button.classList.remove('done');
-      button.setAttribute('aria-label', idle);
-      if (isPrompt) button.textContent = idle;
+      button.setAttribute('aria-label', idleAria);
+      if (label) label.textContent = idle;
+      else if (isPrompt) button.textContent = idle;
     }, 1600);
-  }));
+    });
+  });
 
   /* ---------- the calculator: price a sandbox per second, hour, day, week or month ---------- */
   const form = $('[data-pricing-estimator]');

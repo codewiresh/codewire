@@ -364,7 +364,7 @@ mod tests {
         assert!(!html.contains("Prices can’t be shown right now."));
 
         let html = pricing_page(None).await;
-        assert!(html.contains("<p class=\"copy\">Prices can’t be shown right now.</p>"));
+        assert!(html.contains("<p class=\"statement-sub\">Prices can’t be shown right now.</p>"));
         for price in ["data-pricing-estimator", "per vCPU-hour", "$0."] {
             assert!(!html.contains(price), "{price}");
         }

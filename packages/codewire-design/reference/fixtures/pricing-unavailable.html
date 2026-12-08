@@ -7,11 +7,11 @@
 <link rel="icon" href="../../assets/brand-icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" sizes="180x180" href="../../assets/apple-touch-icon.png">
 <title>Pricing — Codewire</title>
-<meta name="description" content="Local VMs are free forever. Cloud plans include monthly compute allowances and per-second billing in USD.">
+<meta name="description" content="Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Codewire">
 <meta property="og:title" content="Pricing — Codewire">
-<meta property="og:description" content="Local VMs are free forever. Cloud plans include monthly compute allowances and per-second billing in USD.">
+<meta property="og:description" content="Local VMs are free forever. Cloud plans include monthly compute allowances, Credentials + Secrets Proxy, and Network Egress Controls on every level.">
 <meta property="og:url" content="https://codewire.sh/pricing">
 <meta property="og:image" content="https://codewire.sh/assets/codewire/share-1200x630-v2.png">
 <meta property="og:image:type" content="image/png">
@@ -22,178 +22,419 @@
 <meta name="twitter:image" content="https://codewire.sh/assets/codewire/share-1200x630-v2.png">
 <meta name="twitter:image:alt" content="Codewire">
 <link rel="stylesheet" href="../../routes/public.css">
+<script src="../../public.js" defer></script>
 <script src="../../pricing.js" defer></script>
 <script src="../../demo-modal.js" defer></script>
 </head>
 <body data-route="pricing">
 <a class="skip" href="#main-content">Skip to content</a>
-<div class="cols" aria-hidden="true"><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
-<div class="page">
-  <header class="bar">
-    <div class="barin">
-      <a class="brand" href="/" aria-label="Codewire home"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89" aria-hidden="true"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg></a>
-      <nav class="nav" aria-label="Main">
-        <ul>
-          <li><a href="/docs">Docs</a></li>
-          <li><a href="/pricing" aria-current="page">Pricing</a></li>
-          <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">Book a demo</a></li>
-        </ul>
-      </nav>
-      <div class="acct">
-        <a class="login" href="/login">Log in</a>
-        <a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-header">Sign up</a>
-        <button type="button" class="cw-site-icon" id="themeBtn" data-theme-switch data-theme-current="system" aria-label="Theme: System. Switch theme"><svg class="cw-site-theme-icon cw-site-theme-icon--system" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9"/><path d="M5.5 14h5M8 11.5V14"/></svg><svg class="cw-site-theme-icon cw-site-theme-icon--light" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3"/></svg><svg class="cw-site-theme-icon cw-site-theme-icon--dark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M13.5 9.5A6 6 0 1 1 6.5 2.5a4.8 4.8 0 0 0 7 7z"/></svg></button>
-        <button type="button" class="cw-site-icon menuBtn" id="menuBtn" aria-label="Menu" aria-expanded="false" aria-controls="menu"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M2 5h12M2 11h12"/></svg></button>
-      </div>
-    </div>
-  </header>
+<canvas id="wire" aria-hidden="true"></canvas>
 
-  <main id="main-content">
-  <section class="hero" aria-labelledby="pricing-title">
-    <div class="grid meta">
-      <p class="label">(Pricing)</p>
-      <p class="label grey">Local VMs · Free</p>
-      <p class="label grey">Cloud VMs · Per second</p>
-      <p class="label grey">Private beta</p>
-    </div>
-    <div class="grid ptitle">
-      <h1 id="pricing-title">Pricing</h1>
-      <p class="lede">Local VMs are free forever. <span>Cloud plans include monthly compute allowances, with transparent per-second billing in USD.</span></p>
-    </div>
-  </section>
+<header class="float-nav scrolled" id="floatNav">
+  <a class="nav-brand" href="/" aria-label="Codewire home">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89" aria-hidden="true"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg>
+  </a>
+  <nav class="nav-links" aria-label="Main">
+    <a href="/docs">Docs</a>
+    <a href="/pricing" aria-current="page">Pricing</a>
+    <a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-header">Book a demo</a>
+    <a href="/login">Log in</a>
+  </nav>
+  <a class="nav-cta" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-header">Get started</a>
+  <a class="nav-icon-link" href="https://github.com/codewiresh/codewire" target="_blank" rel="noopener noreferrer" aria-label="Codewire on GitHub" title="Codewire on GitHub">
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+  </a>
+  <button type="button" class="cw-site-icon icon-btn" id="rainBtn" aria-label="Matrix rain: on" aria-pressed="true" title="Toggle matrix rain">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="square" aria-hidden="true">
+      <path d="M3 1.5v2M3 6v2M3 10.5v1"/><path d="M8 3.5v2M8 8v2"/><path class="hd" d="M8 12.5v2"/><path d="M13 1.5v1M13 5v2M13 9.5v2"/>
+    </svg>
+  </button>
+  <button type="button" class="cw-site-icon icon-btn" id="themeBtn" data-theme-switch data-theme-current="system" aria-label="Theme: System. Switch theme" title="Switch theme">
+    <svg class="cw-site-theme-icon cw-site-theme-icon--system" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9" rx="1"/><path d="M5.5 14h5M8 11.5V14"/></svg>
+    <svg class="cw-site-theme-icon cw-site-theme-icon--light" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3 3l1.4 1.4M11.6 11.6L13 13M3 13l1.4-1.4M11.6 4.4L13 3"/></svg>
+    <svg class="cw-site-theme-icon cw-site-theme-icon--dark" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><path d="M13.5 9.5A6 6 0 1 1 6.5 2.5a4.8 4.8 0 0 0 7 7z"/></svg>
+  </button>
+  <button type="button" class="cw-site-icon icon-btn menuBtn" id="menuBtn" aria-label="Menu" aria-expanded="false" aria-controls="menu">
+    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><path d="M2 5h12M2 11h12"/></svg>
+  </button>
+</header>
 
-  <section class="sec plans" aria-labelledby="plans-title">
-    <h2 class="vh" id="plans-title">Local, cloud and custom</h2>
-    <ul class="grid body">
-      <li class="plan plan--local panel">
-        <article aria-labelledby="plan-local-title">
-          <div class="plan-intro">
-          <header class="plan-title"><h3 id="plan-local-title">Local sandboxes</h3><p class="plan-price">Free forever</p></header>
-          <p class="copy">Run sandboxes as VMs on your own machine. No account needed.</p>
-          <div class="getbox">
-            <p class="label grey boxlabel">Install · Linux and macOS</p>
-            <div class="install"><code>curl -fsSL https://get.codewire.sh | sh</code><button type="button" class="cw-site-copy" data-umami-event="cta-copy-install-command" data-umami-event-location="pricing-local" aria-label="Copy install command"><svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8"/><path d="M10.5 5.5v-3h-8v8h3"/></svg><svg class="ok" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg></button></div>
-          </div>
-          <p class="agent">Or hand it to your agent: <button type="button" class="cw-site-link" data-umami-event="cta-copy-install-prompt" data-umami-event-location="pricing-local" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then run `cw setup --local` to install the local VM runtime. Create a local VM for this project with `cw create --local --name app --path .`. If a host requirement is missing, cw names it and its fix. Docs for agents: https://codewire.sh/docs/llms.txt">copy the prompt</button></p>
-          </div>
-          <ul class="feats">
-            <li>Open source</li>
-            <li>Unlimited VMs, as many as your machine can run</li>
-            <li>Linux x86_64 with KVM, or an Apple Silicon Mac</li>
-            <li>Your project folder mounted live</li>
-            <li>Credentials stay in your Keychain or Secret Service</li>
-            <li>Docker inside every VM</li>
-            <li>Claude Code and Codex integrated by default</li>
-          </ul>
-        </article>
-      </li>
-      <li class="plan panel">
-        <article aria-labelledby="plan-payg-title">
-          <header class="plan-title"><h3 id="plan-payg-title">Pay as you go</h3><p class="plan-price">$0 / month</p></header>
-          <p class="copy">Pay per second, only while your sandboxes run. Card required.</p>
-          <a class="btn" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG <span aria-hidden="true">→</span></a>
-          <ul class="feats">
-            <li>Up to 3 concurrent sandboxes</li>
-            <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
-            <li>Credential proxy and preview URLs</li>
-            <li>No monthly fee</li>
-          </ul>
-        </article>
-      </li>
-      <li class="plan panel">
-        <article aria-labelledby="plan-pro-title">
-          <header class="plan-title"><h3 id="plan-pro-title">Pro</h3><p class="plan-price">$40 / month</p></header>
-          <p class="copy">$100/mo of included cloud compute every billing cycle, then pay per second.</p>
-          <a class="btn" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro <span aria-hidden="true">→</span></a>
-          <ul class="feats">
-            <li>$100/mo included compute allowance</li>
-            <li>Up to 10 concurrent sandboxes</li>
-            <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
-            <li>Up to 5 teammates</li>
-          </ul>
-        </article>
-      </li>
-      <li class="plan panel">
-        <article aria-labelledby="plan-max-title">
-          <header class="plan-title"><h3 id="plan-max-title">Max · Recommended</h3><p class="plan-price">$100 / month</p></header>
-          <p class="copy">$250/mo of included cloud compute every billing cycle, with unlimited sandboxes and teammates.</p>
-          <a class="btn" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max <span aria-hidden="true">→</span></a>
-          <ul class="feats">
-            <li>$250/mo included compute allowance</li>
-            <li>Unlimited concurrent sandboxes</li>
-            <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
-            <li>Unlimited teammates</li>
-          </ul>
-        </article>
-      </li>
-      <li class="plan plan--wide panel">
-        <article aria-labelledby="plan-custom-title">
-          <header class="plan-title"><h3 id="plan-custom-title">Custom</h3><p class="plan-price">Talk to us</p></header>
-          <p class="copy">Install Codewire on your own infrastructure, or run lots of instances.</p>
-          <div class="plan-actions">
-            <a class="btn" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">Book a demo <span aria-hidden="true">→</span></a>
-            <a class="btn btn--outline" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">Email us <span aria-hidden="true">→</span></a>
-          </div>
-          <ul class="feats">
-            <li>Cluster setup on your own infrastructure</li>
-            <li>Self-hosted install</li>
-            <li>Bigger machines</li>
-            <li>Volume pricing for companies small and large</li>
-            <li>EU and US data residency</li>
-            <li>SSO and audit logs</li>
-          </ul>
-        </article>
-      </li>
-    </ul>
-  </section>
-
-  <section class="sec" id="estimate" aria-labelledby="estimate-title">
-    <div class="grid head"><p class="label n">(2.0)</p><p class="label k grey">Calculator</p><h2 id="estimate-title">Price a sandbox.</h2></div>
-    <div class="grid body"><div class="calc-controls"><p class="copy">Prices can’t be shown right now.</p></div></div>
-  </section>
-
-  <section class="sec" id="questions" aria-labelledby="faq-title">
-    <div class="grid head"><p class="label n">(3.0)</p><p class="label k grey">Questions</p><h2 id="faq-title">Questions.</h2></div>
-    <div class="grid body">
-      <dl class="faq">
-        <div><dt>Do local VMs cost anything?</dt><dd>No. A local VM runs on your own machine and is never billed. <a href="/docs/install">Download the Codewire CLI</a> to run sandboxes as local VMs.</dd></div>
-        <div><dt>Where do the sandboxes run?</dt><dd>On a private network of bare-metal machines in Amsterdam, Netherlands, and Frankfurt, Germany. Locations in the US are coming soon.</dd></div>
-        <div><dt>How does billing work?</dt><dd>Your organization keeps a balance. Running sandboxes draw it down per second at the rates above. There are no plans, seats or minimums.</dd></div>
-        <div><dt>What do I get for free?</dt><dd>Local sandboxes are always free. In the cloud you pay only while your sandboxes run. Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
-        <div><dt>What happens if my balance runs out?</dt><dd>Without a card, or if a top-up fails, new sandboxes and starts are refused at once, and running sandboxes stop after 24 hours. Their storage is kept.</dd></div>
-        <div><dt>Do credits expire?</dt><dd>No.</dd></div>
-        <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and members are free. You pay only for running sandboxes.</dd></div>
-        <div><dt>How many sandboxes can I run?</dt><dd>Several at once, up to your organization’s limit. Larger limits are available on request, and so are bigger sandboxes and SSO: email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
-        <div><dt>What if I want to run Codewire myself?</dt><dd>Codewire is <a href="https://github.com/codewiresh/codewire">open source</a>. You can run it on a Kubernetes cluster. If you’d like our help, email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
-      </dl>
-    </div>
-  </section>
-
-  <section class="end" aria-labelledby="access-title">
-    <div class="grid ask">
-      <h2 id="access-title">Start building.</h2>
-      <div class="go">
-        <p class="copy">Sign up to set up your organization and billing now. Local sandboxes stay free forever.</p>
-        <div class="end-actions">
-          <a class="btn" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-footer">Get started <span aria-hidden="true">→</span></a>
-          <a class="btn btn--outline" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-footer">Book a demo <span aria-hidden="true">→</span></a>
-        </div>
-      </div>
-    </div>
-    <div class="logo" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89" aria-hidden="true"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg></div>
-    <footer class="legal label grey"><span>© 2026 Codewire</span><span>Open source · AGPL-3.0 / MIT</span><nav aria-label="Legal"><ul><li><a href="/privacy">Privacy</a></li><li><a href="/terms">Terms</a></li></ul></nav><span>codewire.sh</span></footer>
-  </section>
-  </main>
-</div>
 <nav class="menu" id="menu" aria-label="Menu">
   <ul>
     <li><a href="/docs">Docs</a></li>
     <li><a href="/pricing" aria-current="page">Pricing</a></li>
     <li><a href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-menu">Book a demo</a></li>
     <li><a href="/login">Log in</a></li>
-    <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">Sign up</a></li>
+    <li><a class="signup" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-menu">Get started</a></li>
   </ul>
 </nav>
+
+<main class="shell" id="main-content">
+
+  <section class="pricing-hero-row" data-st="0" data-st-key="top" aria-labelledby="pricing-title">
+    <div class="tile tile--light pricing-hero-tile">
+      <p class="kicker"><i aria-hidden="true"></i>Local VMs free forever · Cloud billed per second</p>
+      <h1 class="pricing-hero-title" id="pricing-title">Pricing</h1>
+      <p class="pricing-hero-lead"><strong>Security isn’t an enterprise upsell.</strong> Local VMs are free forever, and every plan — from Local to Max — includes our Credentials + Secrets Proxy and Network Egress Controls.</p>
+      <div class="pill-row">
+        <a class="pill pill--primary" href="#plans">View plans</a>
+        <a class="pill pill--secondary" href="#compare">Compare plans</a>
+        <a class="pill pill--secondary" href="#estimate">Calculator</a>
+      </div>
+    </div>
+
+    <div class="tile tile--light pricing-byok-tile">
+      <ul class="cw-handoff-marks" aria-label="Claude, Codex, Cursor, Kimi, Pi, Gemini CLI and Amp">
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Claude</title><path d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z" /></svg></li>
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>OpenAI</title><path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z" /></svg></li>
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Cursor</title><path d="M11.503.131 1.891 5.678a.84.84 0 0 0-.42.726v11.188c0 .3.162.575.42.724l9.609 5.55a1 1 0 0 0 .998 0l9.61-5.55a.84.84 0 0 0 .42-.724V6.404a.84.84 0 0 0-.42-.726L12.497.131a1.01 1.01 0 0 0-.996 0M2.657 6.338h18.55c.263 0 .43.287.297.515L12.23 22.918c-.062.107-.229.064-.229-.06V12.335a.59.59 0 0 0-.295-.51l-9.11-5.257c-.109-.063-.064-.23.061-.23" /></svg></li>
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Kimi</title><path d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z" /><path d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z" /></svg></li>
+        <li><svg class="cw-tools-pi" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4" shape-rendering="crispEdges"><rect x="0" y="0" width="3" height="1" fill="currentColor"/><rect x="2" y="1" width="1" height="1" fill="currentColor"/><rect x="0" y="1" width="1" height="3" fill="currentColor"/><rect x="1" y="2" width="1" height="1" fill="currentColor"/><rect x="3" y="2" width="1" height="2" fill="currentColor"/></svg></li>
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Gemini</title><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" /></svg></li>
+        <li><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd" aria-hidden="true"><title>Amp</title><path d="M15.087 23.18L12.03 24l-2.097-7.823-5.738 5.738-2.251-2.251 5.718-5.719-7.769-2.082.82-3.057 11.294 3.08 3.08 11.295z" /><path d="M19.505 18.762l-3.057.82-2.564-9.573-9.572-2.564.819-3.057 11.295 3.079 3.08 11.295z" /><path d="M23.893 14.374l-3.057.82-2.565-9.572L8.7 3.057 9.52 0l11.295 3.08 3.079 11.294z" /></svg></li>
+      </ul>
+      <div class="pricing-byok-head">
+        <h2 class="pricing-byok-title">Bring your own subscription or API keys.</h2>
+        <p class="pricing-byok-copy">Use your existing Claude, Codex, Cursor, or provider API keys. Pay Codewire only for sandbox compute — keys stay outside the VM in our proxy.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="pricing-plans" id="plans" data-st="1" data-st-key="speed" aria-labelledby="plans-title">
+    <h2 class="vh" id="plans-title">Local, cloud and custom</h2>
+
+    <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-local-title">
+      <div class="pricing-plan-intro">
+        <header class="pricing-plan-head">
+          <h3 id="plan-local-title">Local sandboxes</h3>
+          <p class="pricing-plan-price">Free forever</p>
+        </header>
+        <p class="pricing-plan-copy">Run isolated Linux VMs on your own machine with full credential proxy and network egress controls. No account needed.</p>
+        <div class="pricing-local-controls">
+          <div class="hero-install-bar">
+            <code id="pricing-install-command">curl -fsSL https://get.codewire.sh | sh</code>
+            <button type="button" class="mini-copy cw-site-copy" data-copy-target="pricing-install-command" data-umami-event="cta-copy-install-command" data-umami-event-location="pricing-local" aria-label="Copy install command">
+              <svg class="cp" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2.5a1 1 0 0 0-1-1H3.5a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>
+              <svg class="ok" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 8.5l3.2 3.2L13 4.8"/></svg>
+              <span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <p class="pricing-agent-row">
+            <span>Or hand it to your agent:</span>
+            <button type="button" class="pill pill--secondary cw-site-copy" data-umami-event="cta-copy-install-prompt" data-umami-event-location="pricing-local" data-copy-text="Install the Codewire CLI with `curl -fsSL https://get.codewire.sh | sh`, then run `cw setup --local` to install the local VM runtime. Create a local VM for this project with `cw create --local --name app --path .`. If a host requirement is missing, cw names it and its fix. Docs for agents: https://codewire.sh/docs/llms.txt">Copy install prompt</button>
+          </p>
+        </div>
+      </div>
+      <ul class="pricing-feats">
+        <li>Open source · Linux, macOS, and Windows</li>
+        <li>Unlimited VMs, as many as your machine can run</li>
+        <li>Credentials + Secrets Proxy (Keychain / Secret Service)</li>
+        <li>Network Egress Controls on every VM</li>
+        <li>Your project folder mounted live</li>
+        <li>Docker and systemd inside every VM</li>
+        <li>Claude Code, Codex, and every CLI agent supported</li>
+      </ul>
+    </article>
+
+    <ul class="pricing-cloud-grid">
+      <li class="tile tile--light pricing-plan-card">
+        <header class="pricing-plan-head">
+          <h3 id="plan-payg-title">Pay as you go</h3>
+          <p class="pricing-plan-price">$0 / month</p>
+        </header>
+        <p class="pricing-plan-copy">Pay per second, only while your sandboxes run. Card required.</p>
+        <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <ul class="pricing-feats">
+          <li>Up to 3 concurrent sandboxes</li>
+          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
+          <li>Credentials + Secrets Proxy included</li>
+          <li>Network Egress Controls included</li>
+          <li>Instant HTTPS preview URLs</li>
+          <li>No monthly fee</li>
+        </ul>
+      </li>
+
+      <li class="tile tile--light pricing-plan-card">
+        <header class="pricing-plan-head">
+          <h3 id="plan-pro-title">Pro</h3>
+          <p class="pricing-plan-price">$40 / month</p>
+        </header>
+        <div class="pricing-multiplier">
+          <div class="pricing-multiplier-head">
+            <span>$40 paid</span>
+            <strong>$100 compute · 2.5×</strong>
+          </div>
+          <div class="pricing-multiplier-bar" aria-hidden="true">
+            <span class="pricing-multiplier-paid"></span>
+            <span class="pricing-multiplier-bonus"></span>
+          </div>
+        </div>
+        <p class="pricing-plan-copy">$100/mo of included cloud compute every billing cycle, then pay per second.</p>
+        <a class="pill pill--primary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <ul class="pricing-feats">
+          <li>$100/mo included compute allowance</li>
+          <li>Up to 10 concurrent sandboxes</li>
+          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
+          <li>Up to 5 teammates</li>
+          <li>Credentials + Secrets Proxy included</li>
+          <li>Network Egress Controls included</li>
+        </ul>
+      </li>
+
+      <li class="tile tile--dark pricing-plan-card">
+        <header class="pricing-plan-head">
+          <div class="pricing-plan-head-row">
+            <h3 id="plan-max-title">Max</h3>
+            <span class="pricing-plan-badge">Recommended</span>
+          </div>
+          <p class="pricing-plan-price">$100 / month</p>
+        </header>
+        <div class="pricing-multiplier">
+          <div class="pricing-multiplier-head">
+            <span>$100 paid</span>
+            <strong>$250 compute · 2.5×</strong>
+          </div>
+          <div class="pricing-multiplier-bar" aria-hidden="true">
+            <span class="pricing-multiplier-paid"></span>
+            <span class="pricing-multiplier-bonus"></span>
+          </div>
+        </div>
+        <p class="pricing-plan-copy">$250/mo of included cloud compute every billing cycle, with unlimited sandboxes and teammates.</p>
+        <a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+        <ul class="pricing-feats">
+          <li>$250/mo included compute allowance</li>
+          <li>Unlimited concurrent sandboxes</li>
+          <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
+          <li>Unlimited teammates</li>
+          <li>Credentials + Secrets Proxy included</li>
+          <li>Network Egress Controls included</li>
+        </ul>
+      </li>
+    </ul>
+
+    <article class="tile tile--light pricing-plan-wide" aria-labelledby="plan-custom-title">
+      <div class="pricing-plan-intro">
+        <header class="pricing-plan-head">
+          <h3 id="plan-custom-title">Custom</h3>
+          <p class="pricing-plan-price">Talk to us</p>
+        </header>
+        <p class="pricing-plan-copy">Install Codewire on your own infrastructure, or run high-volume fleets with dedicated support.</p>
+        <div class="pill-row">
+          <a class="pill pill--primary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-custom">Book a demo<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
+          <a class="pill pill--secondary" href="mailto:hello@codewire.sh" data-umami-event="cta-plan-select" data-umami-event-plan="custom">Email us</a>
+        </div>
+      </div>
+      <ul class="pricing-feats">
+        <li>Cluster setup on your own infrastructure</li>
+        <li>Self-hosted control plane</li>
+        <li>Bigger machines (up to 32 vCPU · 128 GB RAM)</li>
+        <li>Volume pricing for companies small and large</li>
+        <li>EU and US data residency</li>
+        <li>SSO and audit logs</li>
+      </ul>
+    </article>
+  </section>
+
+  <section class="tile tile--light pricing-compare-tile" id="compare" data-st="2" data-st-key="safety" aria-labelledby="compare-title">
+    <div class="pricing-compare-head">
+      <div class="statement-block">
+        <h2 class="statement statement--lg" id="compare-title">Compare plans.</h2>
+        <p class="statement-sub">Every level gets full VM isolation, Credentials + Secrets Proxy, and Network Egress Controls — never locked behind an enterprise tier.</p>
+      </div>
+    </div>
+
+    <div class="pricing-compare-wrap">
+      <table class="pricing-compare-table">
+        <thead>
+          <tr>
+            <th scope="col">Feature</th>
+            <th scope="col">Local<span>Free forever</span></th>
+            <th scope="col">Pay as you go<span>$0 / mo</span></th>
+            <th scope="col">Pro<span>$40 / mo</span></th>
+            <th scope="col" class="is-featured">Max<span>$100 / mo</span></th>
+            <th scope="col">Custom<span>Talk to us</span></th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="6">Security &amp; isolation <span class="pricing-compare-group-badge">Every plan</span></th>
+          </tr>
+          <tr>
+            <th scope="row">Credentials + Secrets Proxy<small>API keys and tokens stay outside the VM</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Network Egress Controls<small>Per-sandbox domain and port allowlists</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Dedicated Linux VM &amp; kernel<small>Full KVM / Apple Virtualization with Docker and systemd</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">SSO &amp; audit logs</th>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td class="is-featured"><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="6">Compute &amp; limits</th>
+          </tr>
+          <tr>
+            <th scope="row">Included monthly compute</th>
+            <td>Your machine</td>
+            <td>Per-second billing</td>
+            <td>$100 / mo</td>
+            <td class="is-featured">$250 / mo</td>
+            <td>Volume pricing</td>
+          </tr>
+          <tr>
+            <th scope="row">Concurrent sandboxes</th>
+            <td>Unlimited</td>
+            <td>Up to 3</td>
+            <td>Up to 10</td>
+            <td class="is-featured">Unlimited</td>
+            <td>Unlimited</td>
+          </tr>
+          <tr>
+            <th scope="row">Max machine size</th>
+            <td>Host hardware</td>
+            <td>8 vCPU · 16 GB · 100 GB</td>
+            <td>8 vCPU · 16 GB · 100 GB</td>
+            <td class="is-featured">16 vCPU · 32 GB · 200 GB</td>
+            <td>32 vCPU · 128 GB+</td>
+          </tr>
+          <tr>
+            <th scope="row">Teammates</th>
+            <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not applicable</span></td>
+            <td>1</td>
+            <td>Up to 5</td>
+            <td class="is-featured">Unlimited</td>
+            <td>Unlimited</td>
+          </tr>
+
+          <tr class="pricing-compare-group">
+            <th scope="colgroup" colspan="6">Platform &amp; deployment</th>
+          </tr>
+          <tr>
+            <th scope="row">CLI, SDKs &amp; agent integrations<small>Python, TypeScript, Go, Rust, Claude, Codex, Cursor, and more</small></th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Live forks, suspend &amp; hibernate</th>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Instant HTTPS preview URLs</th>
+            <td>Local ports</td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td class="is-featured"><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+            <td><span class="pricing-compare-check" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 12.8 4.6"/></svg></span><span class="vh">Included</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Deployment &amp; residency</th>
+            <td>Your machine</td>
+            <td>EU cloud (AMS / FRA)</td>
+            <td>EU cloud (AMS / FRA)</td>
+            <td class="is-featured">EU cloud (AMS / FRA)</td>
+            <td>EU &amp; US or self-hosted</td>
+          </tr>
+        </tbody>
+        <tfoot>
+          <tr>
+            <td></td>
+            <td><a class="pill pill--secondary" href="#plans">Install CLI</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start PAYG</a></td>
+            <td><a class="pill pill--secondary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro</a></td>
+            <td class="is-featured"><a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max</a></td>
+            <td><a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-compare">Book a demo</a></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </section>
+
+  <section id="estimate" data-st="3" data-st-key="mesh" aria-labelledby="estimate-title">
+    <div class="tile tile--light pricing-calc-card">
+      <div class="statement-block">
+        <p class="kicker"><i aria-hidden="true"></i>Calculator</p>
+        <h2 class="statement statement--lg" id="estimate-title">Price a sandbox.</h2>
+        <p class="statement-sub">Prices can’t be shown right now.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="tile tile--light pricing-faq-tile" id="questions" data-st="4" data-st-key="open" aria-labelledby="faq-title">
+    <div class="statement-block">
+      <p class="kicker"><i aria-hidden="true"></i>FAQ</p>
+      <h2 class="statement statement--lg" id="faq-title">Questions.</h2>
+    </div>
+    <dl class="pricing-faq-grid">
+      <div><dt>Do local VMs cost anything?</dt><dd>No. A local VM runs on your own machine and is never billed. <a href="/docs/install">Download the Codewire CLI</a> to run sandboxes as local VMs.</dd></div>
+      <div><dt>Are Credentials + Secrets Proxy and Network Egress Controls on every plan?</dt><dd>Yes. Both are included on every level — Local, Pay as you go, Pro, Max, and Custom. Security controls are never gated behind an enterprise tier.</dd></div>
+      <div><dt>Where do the sandboxes run?</dt><dd>On a private network of bare-metal machines in Amsterdam, Netherlands, and Frankfurt, Germany. Locations in the US are coming soon.</dd></div>
+      <div><dt>How does billing work?</dt><dd>Your organization keeps a balance. Running sandboxes draw it down per second at the rates above. Paid plans include a monthly compute allowance.</dd></div>
+      <div><dt>What do I get for free?</dt><dd>Local sandboxes are always free. In the cloud you pay only while your sandboxes run. Adding a card tops up $20 of credit when your balance is empty; automatic top-ups add $20 at a time. Change the amount or switch them off on the Billing page.</dd></div>
+      <div><dt>What happens if my balance runs out?</dt><dd>Without a card, or if a top-up fails, new sandboxes and starts are refused at once, and running sandboxes stop after 24 hours. Their storage is kept.</dd></div>
+      <div><dt>Do credits expire?</dt><dd>No.</dd></div>
+      <div><dt>Do agents or teammates cost extra?</dt><dd>No. Agents are processes in your sandboxes, and teammates are included within your plan’s limit (unlimited on Max and Custom).</dd></div>
+      <div><dt>What if I want to run Codewire myself?</dt><dd>Codewire is <a href="https://github.com/codewiresh/codewire">open source</a>. You can run it on a Kubernetes cluster. If you’d like our help, email <a href="mailto:hello@codewire.sh">hello@codewire.sh</a>.</dd></div>
+    </dl>
+  </section>
+
+  <div class="home-finale" data-st="5" data-st-key="end">
+    <section class="tile tile--light cta-strip" aria-labelledby="access-title">
+      <div class="cta-left">
+        <h2 id="access-title">Start building.</h2>
+        <p>Sign up to set up your organization and billing now. Local sandboxes stay free forever.</p>
+      </div>
+      <div class="cta-right">
+        <a class="pill pill--primary" href="/signup" data-umami-event="cta-signup" data-umami-event-location="pricing-footer">Get started</a>
+        <a class="pill pill--secondary" href="https://cal.com/noel-jackson-m0boi4/codewire-demo" target="_blank" rel="noopener noreferrer" data-demo-trigger data-umami-event="cta-book-demo" data-umami-event-location="pricing-footer">Book a demo</a>
+      </div>
+    </section>
+
+    <section class="footer-finale" aria-label="Codewire">
+      <div class="footer-wordmark" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 495 89"><path fill="currentColor" d="M22.9844 40C31.9375 40.25 30.1563 53.4375 41.5469 53.8281C44.4844 53.9531 47.6875 53.0625 49.7344 51.3906C60.6094 43.4531 59.8438 25.6563 47.4375 25.6563C41.0313 25.6563 37.8281 29.125 38.8594 35.9063C38.9844 37.0625 38.9844 38.4688 38.2188 38.5938C37.0625 38.8438 36.5469 37.8281 36.2969 36.6719C34.8906 30.9063 30.6563 25.9219 22.7344 25.9219C10.9531 25.9219 0.9688 35.3906 0.9688 54.8438C0.9688 75.0781 18.5 88 35.1406 88C44.75 88 57.1563 82.375 57.1563 71.4844C57.1563 65.4688 51.7813 59.5781 44.6094 59.5781C36.4219 59.5781 34.7656 71.6094 24.6406 71.6094C17.2188 71.6094 11.8438 64.0625 11.7188 55.875C11.5938 47.2969 16.4531 39.875 22.9844 40ZM22.9844 40 M62.9688 55.3594C62.9688 72.25 76.2813 88 93.9375 88C110.0781 88 121.8438 74.5625 121.8438 58.6875C121.8438 41.9219 108.4063 25.9219 90.875 25.9219C74.75 25.9219 62.9688 39.6094 62.9688 55.3594ZM78.0781 64.8281C78.0781 53.7031 85.375 38.9688 96.25 37.5625C96.625 37.5625 97.1406 37.4375 97.5313 37.4375C102.1406 37.4375 105.2031 40.8906 105.8438 46.9063C107 58.9375 99.4531 73.0313 88.7031 75.5781C87.7969 75.8438 87.0313 75.8438 86.2656 75.8438C81.0156 75.8438 78.0781 71.2344 78.0781 64.8281ZM78.0781 64.8281 M181.8594 55.875C166.625 55.875 167.7813 73.0313 154.7188 73.1563C146.0156 73.4063 142.4375 65.4688 142.4375 59.7188C142.4375 52.0313 146.9063 45.5 154.5938 45.125C154.8438 45.125 155.1094 45.125 155.3594 45.125C163.4219 45.125 171.4844 52.5469 179.0469 52.5469C179.6875 52.5469 180.4531 52.4219 181.0938 52.2813C191.5781 50.2344 192.3594 40.25 192.3594 32.1875C192.3594 19.9063 186.2031 5.7031 171.3594 5.7031C164.7031 5.7031 158.1719 8.6406 158.1719 16.1875C158.1719 29.8906 175.2031 26.5625 180.0625 35.5156C181.5938 38.0781 180.9531 40.6406 178.6563 40.6406C178.0156 40.6406 177.25 40.3906 176.3594 40C172.6406 37.9531 164.8281 31.8125 155.75 31.8125C140.125 31.8125 127.9688 43.9688 127.9688 59.9688C127.9688 76.6094 140.3906 88 156 88C166.75 88 175.5781 80.0625 178.5313 70.0781C178.9063 68.5469 179.2969 65.7344 181.2188 66.5C182.625 67.1406 181.7344 69.5625 181.2188 71.3594C179.9375 74.5625 178.4063 77.125 178.5313 81.0938C178.6563 85.7031 182.75 88 186.8438 88C194.1406 88 197.5938 82.1094 197.5938 75.3281C197.5938 66.75 191.4531 55.875 181.8594 55.875ZM181.8594 55.875 M222.0156 56.7656C218.6875 56.7656 216.3906 53.9531 219.8438 48.8281C223.9375 42.6875 230.7188 38.9688 237.375 38.9688C240.4531 38.9688 241.5938 41.7969 240.0625 45.125C238.4063 49.3438 226.75 56.7656 222.0156 56.7656ZM203.9688 61.7656C203.4531 73.5313 208.7031 82.75 218.4375 86.3438C221.375 87.3594 225.0938 87.875 229.0625 87.875C236.6094 87.875 244.9219 85.9531 249.9219 82.875C260.7969 76.2188 253.375 61.7656 243.5156 62.9063C233.1563 64.0625 232.8906 74.2969 225.4688 75.5781C222.7813 76.2188 219.9688 74.4375 218.8125 72.25C216.6406 68.0313 220.4844 64.4531 225.4688 63.5469C235.7188 61.375 256.1875 56.7656 256.1875 41.6563C256.1875 33.0938 248.25 25.5313 237.7656 25.5313C236.9844 25.5313 236.3594 25.6563 235.7188 25.6563C216.7656 27.3281 204.8594 43.9688 203.9688 61.7656ZM203.9688 61.7656 M286.5469 71.3594C285.3906 72 284.1094 72.3906 283.0938 72.3906C280.4063 72.3906 278.6094 70.3438 279.8906 66.375C283.2188 55.75 300.5 47.4219 300.375 36.7969C300.2344 26.4375 289.6094 25.6563 282.4531 25.6563C274.6406 25.6563 265.0469 28.8594 265.0469 38.0781C265.0469 42.8125 269.3906 47.9375 274.25 47.9375C280.9063 47.9375 285.6406 40.25 288.5938 40.25C289.2344 40.25 289.6094 40.8906 289.6094 41.5313C289.6094 43.9688 261.9688 59.9688 261.9688 73.0313C261.9688 83.0156 269.6406 88 278.7344 88C300.625 88 299.8594 52.7969 309.0781 52.7969C315.7344 52.7969 312.6563 65.4688 312.6563 69.0625C312.6563 78.2656 315.7344 88.25 326.8594 88.25C337.75 88.25 341.0781 79.0469 342.7344 69.7031C344.0156 62.9063 344.7813 55.875 344.7813 48.8281C344.7813 39.2344 342.0938 25.5313 329.8125 25.5313C321.6094 25.6563 319.4375 31.8125 320.3438 36.6719C321.3594 44.0938 332.2344 46.0156 332.2344 62.0156C332.2344 64.8281 331.7344 73.1563 327.25 73.1563C320.3438 73.1563 322.25 58.6875 322.6406 54.3438C323.0313 46.9063 319.1875 38.8438 311.5 38.8438C296.2656 38.8438 296.2656 65.4688 286.5469 71.3594ZM286.5469 71.3594 M351.2188 10.9375C351.2188 16.7031 356.2188 21.0625 361.8438 21.0625C367.3594 21.0625 371.7031 17.0938 371.7031 11.3281C371.7031 5.7031 367.2188 0.9531 361.4688 0.9531C355.9531 0.9531 351.2188 5.5625 351.2188 10.9375ZM373.625 36.4219C373.625 29.375 368.25 25.9219 361.9688 25.9219C356.3438 25.9219 350.9688 29.375 351.2188 36.6719C351.4844 42.8125 358.5156 45.7656 358.5156 53.4375C358.5156 62.4063 351.2188 68.6719 350.9688 78.1406C350.9688 84.4219 356.2188 88 361.8438 88C370.4219 88 376.7031 83.2656 375.2813 74.8125C374.3906 68.6719 365.8125 66.5 365.8125 57.4063C365.8125 51.3906 373.625 45.125 373.625 36.4219ZM373.625 36.4219 M403.5938 43.4531C414.4844 43.4531 415.8906 57.4063 424.4688 58.8125C432.2656 60.0938 437.5156 56 439.1875 43.9688C440.4688 35.7813 441.1094 25.4063 430.2188 25.5313C426.5156 25.5313 421.6406 27.9688 421.3906 32.3125C421.0156 37.4375 423.1875 41.4063 425.3594 45.625C425.6094 46.1406 426.5156 47.6875 425.6094 48.1875C424.8438 48.7031 424.0781 47.6875 423.7031 47.1719C420.375 42.5625 411.0313 25.6563 398.8594 25.6563C391.0625 25.6563 383.7656 29.125 383.8906 40.125C384.0156 48.4531 390.4219 53.5625 390.7969 59.3281C391.4375 67.2656 381.9688 67.7813 381.9688 77.125C382.0938 84.1563 387.8594 88 395.5313 88C401.2969 88 407.9531 84.2813 408.0781 77.25C408.2031 65.4688 400.5313 62.4063 398.8594 53.4375C398.3594 49.7344 398.2188 43.4531 403.5938 43.4531ZM403.5938 43.4531 M460.0156 56.7656C456.6875 56.7656 454.3906 53.9531 457.8438 48.8281C461.9375 42.6875 468.7188 38.9688 475.375 38.9688C478.4531 38.9688 479.5938 41.7969 478.0625 45.125C476.4063 49.3438 464.75 56.7656 460.0156 56.7656ZM441.9688 61.7656C441.4531 73.5313 446.7031 82.75 456.4375 86.3438C459.375 87.3594 463.0938 87.875 467.0625 87.875C474.6094 87.875 482.9219 85.9531 487.9219 82.875C498.7969 76.2188 491.375 61.7656 481.5156 62.9063C471.1563 64.0625 470.8906 74.2969 463.4688 75.5781C460.7813 76.2188 457.9688 74.4375 456.8125 72.25C454.6406 68.0313 458.4844 64.4531 463.4688 63.5469C473.7188 61.375 494.1875 56.7656 494.1875 41.6563C494.1875 33.0938 486.25 25.5313 475.7656 25.5313C474.9844 25.5313 474.3594 25.6563 473.7188 25.6563C454.7656 27.3281 442.8594 43.9688 441.9688 61.7656ZM441.9688 61.7656"/></svg>
+      </div>
+      <footer class="site-footer">
+        <span>© 2026 Codewire</span>
+        <span>Open source · AGPL-3.0 / MIT</span>
+        <div class="footer-navs">
+          <nav aria-label="Legal"><ul><li><a href="/privacy">Privacy</a></li><li><a href="/terms">Terms</a></li></ul></nav>
+        </div>
+        <span>codewire.sh</span>
+      </footer>
+    </section>
+  </div>
+
+</main>
+
 <dialog class="cw-demo-dialog" id="demo-dialog" aria-labelledby="demo-dialog-title">
   <div class="cw-demo-shell">
     <div class="cw-demo-bar">
