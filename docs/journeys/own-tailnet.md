@@ -27,9 +27,13 @@ publish refusal, and the managed org Tailscale/Headscale OIDC WIF flow
 (`own-tailnet-org-opt-in`, `own-tailnet-org-connection`,
 `own-tailnet-wif-create`, `own-tailnet-workspace-status`,
 `own-tailnet-disconnect`) end-to-end against Headscale 0.30+WIF, uncovering
-four Dev bugs to fix before Production rollout (noted below). Not yet observed:
-tailscale.com live OIDC WIF sign-in, interactive `needs_login` UI after fixing
-the `TailscaleIPs: null` parser bug, and Production.
+four Dev bugs fixed in #7398. A fifth walk on 2026-12-08 on Dev (source
+`1a22604baf`, `promote-dev` #103187, `pod-runtime@sha256:16fcdd3c0432...`,
+`cw v0.0.0-main.77b8abdc7455`, `tailscale 1.104.7`) verified all four #7398
+fixes (`own-tailnet-org-opt-in`, `own-tailnet-wif-create`,
+`own-tailnet-workspace-status` interactive `needs_login` `Complete sign-in`
+link) and `own-tailnet-transparent` (#7403, #7405) end-to-end. Not yet
+observed: tailscale.com live OIDC WIF sign-in and Production.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -42,10 +46,10 @@ the `TailscaleIPs: null` parser bug, and Production.
 | `own-tailnet-sandbox-unchanged` | observed 2026-11-23, 2026-12-03, and 2026-12-08 (`cw network connect` + port 1055/1056 refusal) | not yet observed |
 | `own-tailnet-org-opt-in` | observed 2026-12-08 (source `254bd9f764`) | not yet observed |
 | `own-tailnet-org-connection` | observed 2026-12-08 | not yet observed |
-| `own-tailnet-wif-create` | observed 2026-12-08 (UI hydration observed on `254bd9f764`; warm-pool boot retry pending `pod-runtime` refresh) | not yet observed |
-| `own-tailnet-workspace-status` | observed 2026-12-08 (partial: `needs_login` `TailscaleIPs: null` fix pending `pod-runtime` refresh) | not yet observed |
+| `own-tailnet-wif-create` | observed 2026-12-08 (source `1a22604baf`, `pod-runtime@sha256:16fcdd3c0432...`) | not yet observed |
+| `own-tailnet-workspace-status` | observed 2026-12-08 (source `1a22604baf`, including interactive `needs_login` `Complete sign-in`) | not yet observed |
 | `own-tailnet-disconnect` | observed 2026-12-08 | not yet observed |
-| `own-tailnet-transparent` | not yet observed (pending `pod-runtime` refresh + `ClassINET`/`TypeA` DNS parser fix) | not yet observed |
+| `own-tailnet-transparent` | observed 2026-12-08 (source `1a22604baf`, `pod-runtime@sha256:16fcdd3c0432...`) | not yet observed |
 
 ## Before the walk
 
@@ -454,9 +458,12 @@ the `TailscaleIPs: null` parser bug, and Production.
        connection attached.
     2. On warm-pool Sandbox boot, `codewire-daemon` previously ran
        `tailscale up` ~412 ms after attach before hosted egress DNS opened.
-       Fix landed in #7398; not yet observed on Dev `standard` VMs because Dev
-       `pod-runtime` is still pinned to `cw v0.0.0-main.243f3b33dc03` (before
-       #7398 and #7403).
+       **Observed fixed 2026-12-08 on Dev source `1a22604baf`** (`promote-dev`
+       #103187, `pod-runtime@sha256:16fcdd3c0432...`,
+       `cw v0.0.0-main.77b8abdc7455`): a warm-pool Sandbox launched from `/new/`
+       with the org Headscale OIDC WIF connection attached automatically reached
+       `TAILSCALE_RUNTIME_STATUS_CONNECTED` (`100.64.0.31`) on boot with zero
+       manual reconnect.
 
 ## `own-tailnet-workspace-status`: compact Workspace icon, hover card, details, and SSE panel
 
@@ -499,12 +506,14 @@ the `TailscaleIPs: null` parser bug, and Production.
   - Live `codewire:live:sandbox` SSE updated the Workspace header icon on
     `Disconnect` (icon removed) and OIDC WIF reconnect (green dot + new IP)
     with zero page reload.
-  - **Bug found on `77066b9dfb`:** `RawTailscaleStatus` in
-    `crates/codewire-daemon/src/tailscale.rs` deserializes `TailscaleIPs` as
-    `Vec<String>` instead of `Option<Vec<String>>`. Live
-    `tailscale status --json` emits `"TailscaleIPs": null` during `NeedsLogin`,
-    so `parse_tailscale_status_json` returns `None` silently and interactive
-    `needs_login` (with live `AuthURL`) stays stuck in `Starting…` in the UI.
+  - **Bug found on `77066b9dfb` (fixed in #7398, observed fixed 2026-12-08 on
+    Dev source `1a22604baf`, `pod-runtime@sha256:16fcdd3c0432...`):**
+    `RawTailscaleStatus` previously deserialized `TailscaleIPs` as
+    `Vec<String>` instead of `Option<Vec<String>>`. Re-walked on `1a22604baf`
+    in interactive mode (`tailscale.com`): `GetEnvironment` reported
+    `TAILSCALE_RUNTIME_STATUS_NEEDS_LOGIN` with a live `https://login.tailscale.com/...`
+    `authUrl`, and the Workspace header Tailscale popover rendered the
+    `Complete sign-in` link matching `authUrl`.
 
 ## `own-tailnet-disconnect`: clean logout on Disconnect and Sandbox stop
 
@@ -544,11 +553,24 @@ the `TailscaleIPs: null` parser bug, and Production.
     shows no `tailscale0`, and `ip route` and `/etc/resolv.conf` are unchanged.
   - After `Disconnect`, step 1 immediately fails to resolve or reach
     `TARGET_NAME`.
-- **Observed:** not yet observed. On 2026-12-08 against Dev source
-  `254bd9f764`, `standard` VM Sandboxes were still serving
-  `cw v0.0.0-main.243f3b33dc03` from the pinned `pod-runtime` image (pre-#7398
-  and pre-#7403), so the transparent bridge is not active in Dev `standard` VMs
-  until `pod-runtime` is refreshed. Inspecting live `tailscale 1.104.7` inside
-  the Dev Sandbox confirmed `tailscale debug netmap` emits top-level `"DNS"`
-  (matching `route_table.rs`) and `tailscale dns query <name> A` emits
-  `ClassINET TypeA <ip>` (fixed in `parse_tailscale_dns_query_a`).
+- **Observed:** 2026-12-08 on Dev, services from source `1a22604baf`
+  (`promote-dev` #103187, `pod-runtime@sha256:16fcdd3c0432...`,
+  `cw v0.0.0-main.77b8abdc7455`, `tailscale 1.104.7`), against a Headscale
+  0.30+WIF tailnet with a synthetic Dev org and Sandbox (all cleaned up
+  afterwards with 0 leftovers):
+  - With `HTTP_PROXY`/`ALL_PROXY` unset (`PROXY_ENV=NONE`) and no `--proxy` or
+    `--socks5-hostname` flags, `getent ahostsv4` transparently resolved the
+    tailnet target extra record (`10.47.0.10`), self MagicDNS (`100.64.0.31`),
+    and a peer MagicDNS name (`100.64.0.74`).
+  - `curl -sS https://TARGET_NAME/v2/` and direct-IP HTTPS (`--resolve
+    TARGET_NAME:443:10.47.0.10`) both succeeded transparently (HTTP `401`
+    registry challenge) over `cwegress0` → local `codewire-netstack` →
+    `127.0.0.1:1055`.
+  - Direct `curl http://169.254.169.254/` was still refused (`curl (7) Couldn't
+    connect to server`); `ip link` showed only `lo,eth0,docker0,cwegress0` (no
+    `tailscale0`), and `ip route` (`default via 192.0.2.1 dev cwegress0`) and
+    `/etc/resolv.conf` (`nameserver 192.0.2.1`) were unchanged.
+  - Clicking `Disconnect` in `Edit Sandbox → Tailscale` transitioned status to
+    `TAILSCALE_RUNTIME_STATUS_DISCONNECTED` and immediately cleared the local
+    route table (`getent ahostsv4 TARGET_NAME` failed and `curl` returned
+    `curl: (6) Could not resolve host`).
