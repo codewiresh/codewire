@@ -640,8 +640,17 @@ async function createForm(page: Page, slug: string, userId: string, orgId: strin
     await returnToSandboxOverview(page, "Credentials & secrets");
   });
   // The main screen's order, and the Name field kept from password managers.
+  // returnToSandboxOverview triggers a 160ms height animation on the centered
+  // modal, shifting viewport-relative tops upward while Playwright reads each
+  // element; wait for animations and measure inside the drawer body so order
+  // checks never straddle an upward modal shift.
   await stage(`create-layout-${width}`, async () => {
-    const top = (locator: Locator) => locator.evaluate((node) => node.getBoundingClientRect().top);
+    await card.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished.catch(() => {}))));
+    const top = (locator: Locator) => locator.evaluate((node) => {
+      const body = node.closest(".cw-drawer-body");
+      const origin = body ? body.getBoundingClientRect().top - body.scrollTop : 0;
+      return node.getBoundingClientRect().top - origin;
+    });
     const sections = await createSectionsInOrder(page);
     const order = [
       await top(page.getByLabel("Name", { exact: true })),
@@ -1488,14 +1497,20 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(editDialog.locator("footer.cw-dialog-actions")).toHaveCount(0);
     await expect(editRow("ports")).toContainText("No preview ports");
     await expect(editRow("resources")).toContainText("1 vCPU · 2 GiB · 10 GiB");
+    await editDialog.evaluate((node) => Promise.all(node.getAnimations().map((animation) => animation.finished.catch(() => {}))));
+    const editTop = (locator: Locator) => locator.evaluate((node) => {
+      const body = node.closest(".cw-drawer-body");
+      const origin = body ? body.getBoundingClientRect().top - body.scrollTop : 0;
+      return node.getBoundingClientRect().top - origin;
+    });
     const editOrder: number[] = [];
     for (const key of ["resources", "sources", "privacy", "network", "ports"]) {
       await expect(editRow(key)).toBeVisible();
-      editOrder.push(await editRow(key).evaluate((node) => node.getBoundingClientRect().top));
+      editOrder.push(await editTop(editRow(key)));
     }
     if (await editRow("tailscale").count()) {
       await expect(editRow("tailscale")).toBeVisible();
-      editOrder.push(await editRow("tailscale").evaluate((node) => node.getBoundingClientRect().top));
+      editOrder.push(await editTop(editRow("tailscale")));
     }
     expect(editOrder.every((y, i) => (i === 0 ? y > 0 : y > editOrder[i - 1]))).toBe(true);
     // Drill into Credentials & secrets: fixed header updates, inline subheader
