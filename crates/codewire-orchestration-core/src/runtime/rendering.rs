@@ -81,6 +81,18 @@ pub struct RenderingIntent {
     pub identity: RenderingIdentity,
 }
 
+/// Outcome of the synchronous pre-bind access check on a fresh direct warm
+/// create before committing the workspace binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreBindAccess {
+    /// No deferred direct-UDP Service creation is needed post-`running`.
+    Complete,
+    /// Broker-mode `standard` direct-UDP LoadBalancer (`cw-tailnet-udp-<env>`)
+    /// creation is deferred asynchronously post-`running`; `HostTailnetGuard`
+    /// refreshes empty endpoints automatically on its bounded backoff.
+    DirectUdpDeferred,
+}
+
 /// Outcome of the synchronous post-bind access check on a fresh direct warm
 /// create before transitioning to `running`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +105,8 @@ pub enum PostBindAccess {
     DaemonServiceDeferred,
 }
 
-/// Action for a deferred `cw-daemon-<env>` ClusterIP Service task.
+/// Action for a deferred post-`running` Service task (`cw-daemon-<env>` or
+/// `cw-tailnet-udp-<env>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredDaemonServiceOp {
     Ensure,

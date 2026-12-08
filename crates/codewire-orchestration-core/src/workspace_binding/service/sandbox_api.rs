@@ -25,7 +25,7 @@ impl WorkspaceBindingState {
         if !self.sandbox_api_auth_enabled {
             return Err(BindError::FailedPrecondition);
         }
-        let bound = self.bound(headers, peer).await?;
+        let bound = self.bound_live(headers, peer).await?;
         super::still_valid(&bound.caller.identity)?;
 
         let subject = self

@@ -278,6 +278,39 @@ impl SandboxClient {
         }
         super::delete_dynamic(&self.services(), &workspace_daemon_service_name(env_id)).await
     }
+
+    /// Creates only `cw-tailnet-udp-<env>` LoadBalancer Service on the
+    /// low-concurrency background lane after a broker-mode `standard` direct
+    /// warm create has already transitioned to `running`.
+    pub async fn ensure_direct_udp_service_background(
+        &self,
+        opts: &TemplateOpts,
+    ) -> anyhow::Result<()> {
+        if opts.environment_id.trim().is_empty() {
+            anyhow::bail!("ensure background direct-UDP service: environment_id is required");
+        }
+        let opts = self.resolve_direct_udp_service_opts(opts).await?;
+        if let Some(service) = render_direct_udp_service(&self.namespace, &opts) {
+            self.ensure_dynamic_create_first_on(
+                k8s_background_mutation_semaphore(),
+                self.services(),
+                &direct_udp_service_name(&opts.environment_id),
+                service,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes only `cw-tailnet-udp-<env>` LoadBalancer Service (404 is
+    /// success), used when a deferred post-running create raced with
+    /// environment teardown.
+    pub async fn delete_direct_udp_service(&self, env_id: &str) -> anyhow::Result<()> {
+        if env_id.trim().is_empty() {
+            anyhow::bail!("delete direct-UDP service: environment_id is required");
+        }
+        super::delete_dynamic(&self.services(), &direct_udp_service_name(env_id)).await
+    }
 }
 
 #[cfg(test)]

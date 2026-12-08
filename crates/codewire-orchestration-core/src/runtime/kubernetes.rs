@@ -4,6 +4,7 @@
 
 mod access;
 mod attestation;
+mod attestation_cache;
 mod confidential_hosts;
 mod evidence;
 pub mod members;
@@ -23,6 +24,7 @@ use anyhow::Context as _;
 use async_trait::async_trait;
 use codewire_server_core::pod_identity::{
     KubernetesPodIdentityVerifier, PodIdentityError, PodIdentityPurpose, VerifiedPodIdentity,
+    bearer_token_digest, exact_token_digest,
 };
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
@@ -68,6 +70,9 @@ pub struct KubernetesDriver {
     pool_memory: Mutex<BTreeMap<String, warm_pools::LoopState>>,
     /// Pre-attested warm-pool member cache and short-TTL cluster metadata cache.
     warm_pool_cache: Arc<warm_pool_cache::WarmPoolCache>,
+    /// Short-TTL positive-only cache for verified Pod SA TokenReview identities
+    /// and settled Pod metadata shared across BindWorkspace and EgressService.
+    attestation_cache: Arc<attestation_cache::PodAttestationCache>,
     /// TokenReview at the workspace-binding audience, and nothing else.
     binding_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of cw-egress calling `EgressService` (#4000).
@@ -115,6 +120,7 @@ impl KubernetesDriver {
             client,
             pool_memory: Mutex::default(),
             warm_pool_cache: Arc::default(),
+            attestation_cache: Arc::default(),
         }
     }
 
@@ -480,19 +486,43 @@ impl RuntimeClaims for KubernetesDriver {
         timeout: Duration,
     ) -> anyhow::Result<()> {
         let client = self.sandbox_client(placement);
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
         // A never-bound member never had a warm-member bridge (#2434);
         // removing any name-addressed residue keeps a cold re-claim from
         // inheriting one.
         client.delete_warm_member_bridge(environment_id).await?;
-        client
+        let res = client
             .delete_pool_born_claim(environment_id, observed, timeout)
-            .await
+            .await;
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
+        res
     }
 }
 
 #[async_trait]
 impl RuntimeAttestation for KubernetesDriver {
     async fn review_member_credential(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<VerifiedPodIdentity, PodIdentityError> {
+        let purpose = PodIdentityPurpose::WorkspaceBinding;
+        let digest = bearer_token_digest(headers, purpose).ok();
+        if let Some(digest) = digest
+            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
+        {
+            return Ok(identity);
+        }
+        let identity = self.binding_reviewer.authenticate(headers).await?;
+        if let Some(digest) = digest {
+            self.attestation_cache
+                .put_token_review(purpose, digest, identity.clone());
+        }
+        Ok(identity)
+    }
+
+    async fn review_member_credential_live(
         &self,
         headers: &axum::http::HeaderMap,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
@@ -503,7 +533,24 @@ impl RuntimeAttestation for KubernetesDriver {
         &self,
         identity: &VerifiedPodIdentity,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        attestation::member(&self.client, identity.namespace(), identity.pod_name()).await
+        if let Some(cached) = self.attestation_cache.get_member_for_identity(identity) {
+            return Ok(Some(cached));
+        }
+        self.attested_member_live(identity).await
+    }
+
+    async fn attested_member_live(
+        &self,
+        identity: &VerifiedPodIdentity,
+    ) -> anyhow::Result<Option<MemberFacts>> {
+        let live =
+            attestation::member(&self.client, identity.namespace(), identity.pod_name()).await?;
+        self.attestation_cache.observe_live_pod(
+            identity.namespace(),
+            identity.pod_name(),
+            live.as_ref(),
+        );
+        Ok(live)
     }
 
     async fn review_egress_node(
@@ -511,9 +558,25 @@ impl RuntimeAttestation for KubernetesDriver {
         headers: &axum::http::HeaderMap,
         namespace: &str,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
-        self.egress_node_reviewer
+        let purpose = PodIdentityPurpose::EgressNode;
+        let digest = bearer_token_digest(headers, purpose).ok();
+        if let Some(digest) = digest
+            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
+        {
+            if namespace.is_empty() || identity.namespace() != namespace {
+                return Err(PodIdentityError::PermissionDenied);
+            }
+            return Ok(identity);
+        }
+        let identity = self
+            .egress_node_reviewer
             .authenticate_in(headers, namespace)
-            .await
+            .await?;
+        if let Some(digest) = digest {
+            self.attestation_cache
+                .put_token_review(purpose, digest, identity.clone());
+        }
+        Ok(identity)
     }
 
     async fn review_credential_service(
@@ -541,9 +604,25 @@ impl RuntimeAttestation for KubernetesDriver {
         token: &str,
         namespace: &str,
     ) -> Result<VerifiedPodIdentity, PodIdentityError> {
-        self.egress_guest_reviewer
+        let purpose = PodIdentityPurpose::Egress;
+        let digest = exact_token_digest(token, purpose).ok();
+        if let Some(digest) = digest
+            && let Some(identity) = self.attestation_cache.get_token_review(purpose, digest)
+        {
+            if namespace.is_empty() || identity.namespace() != namespace {
+                return Err(PodIdentityError::PermissionDenied);
+            }
+            return Ok(identity);
+        }
+        let identity = self
+            .egress_guest_reviewer
             .authenticate_token_in(token, namespace)
-            .await
+            .await?;
+        if let Some(digest) = digest {
+            self.attestation_cache
+                .put_token_review(purpose, digest, identity.clone());
+        }
+        Ok(identity)
     }
 
     async fn attested_pod(
@@ -551,7 +630,34 @@ impl RuntimeAttestation for KubernetesDriver {
         namespace: &str,
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>> {
-        attestation::member(&self.client, namespace, name).await
+        if let Some(cached) = self.attestation_cache.get_pod(namespace, name) {
+            return Ok(Some(cached));
+        }
+        self.attested_pod_live(namespace, name).await
+    }
+
+    async fn attested_pod_live(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<MemberFacts>> {
+        let live = attestation::member(&self.client, namespace, name).await?;
+        self.attestation_cache
+            .observe_live_pod(namespace, name, live.as_ref());
+        Ok(live)
+    }
+
+    fn invalidate_pod_attestation(&self, pod_uid: &str) {
+        self.attestation_cache.invalidate_pod_uid(pod_uid);
+    }
+
+    fn invalidate_pod_name_attestation(&self, namespace: &str, pod_name: &str) {
+        self.attestation_cache.invalidate_pod(namespace, pod_name);
+    }
+
+    fn invalidate_environment_attestation(&self, namespace: Option<&str>, environment_id: &str) {
+        self.attestation_cache
+            .invalidate_environment(namespace, environment_id);
     }
 
     async fn workspace_network_policies(
@@ -654,6 +760,11 @@ impl RuntimeAttestation for KubernetesDriver {
 
     async fn direct_udp_endpoints(&self, placement: &Placement, env_id: &str) -> Vec<String> {
         warm_pool_cache::direct_udp(&self.warm_pool_cache, &self.client, placement, env_id).await
+    }
+
+    fn direct_udp_endpoint_deferred(&self, placement: &Placement, env_id: &str) -> bool {
+        self.warm_pool_cache
+            .is_direct_udp_endpoint_deferred(&placement.namespace, env_id)
     }
 }
 
@@ -973,9 +1084,15 @@ impl RuntimeLifecycle for KubernetesDriver {
     }
 
     async fn scale_down(&self, claim: &ClaimRef) -> anyhow::Result<()> {
-        self.sandbox_client(&claim.placement)
+        self.attestation_cache
+            .invalidate_environment(Some(&claim.placement.namespace), &claim.environment_id);
+        let res = self
+            .sandbox_client(&claim.placement)
             .suspend_workspace(&suspension::claim_opts(claim), &claim.name, &claim.uid)
-            .await
+            .await;
+        self.attestation_cache
+            .invalidate_environment(Some(&claim.placement.namespace), &claim.environment_id);
+        res
     }
 
     async fn wait_scaled_down(
@@ -1056,9 +1173,15 @@ impl RuntimeLifecycle for KubernetesDriver {
         recorded_pvc_name: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<()> {
-        self.sandbox_client(placement)
+        self.attestation_cache
+            .invalidate_pod(&placement.namespace, known_member);
+        let res = self
+            .sandbox_client(placement)
             .delete_incarnation_resources(claim_name, known_member, recorded_pvc_name, timeout)
-            .await
+            .await;
+        self.attestation_cache
+            .invalidate_pod(&placement.namespace, known_member);
+        res
     }
 
     async fn placement_exists(&self, placement: &Placement) -> anyhow::Result<bool> {
@@ -1070,7 +1193,14 @@ impl RuntimeLifecycle for KubernetesDriver {
         placement: &Placement,
         teardown: &RuntimeTeardown<'_>,
     ) -> anyhow::Result<()> {
-        self.sandbox_client(placement)
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), teardown.environment_id);
+        if !teardown.known_member.trim().is_empty() {
+            self.attestation_cache
+                .invalidate_pod(&placement.namespace, teardown.known_member);
+        }
+        let res = self
+            .sandbox_client(placement)
             .delete_environment_resources_with_recorded_storage(
                 teardown.environment_id,
                 teardown.known_member,
@@ -1079,7 +1209,14 @@ impl RuntimeLifecycle for KubernetesDriver {
                 teardown.recorded_volume_uid,
                 teardown.timeout,
             )
-            .await
+            .await;
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), teardown.environment_id);
+        if !teardown.known_member.trim().is_empty() {
+            self.attestation_cache
+                .invalidate_pod(&placement.namespace, teardown.known_member);
+        }
+        res
     }
 
     async fn current_member(
@@ -1117,10 +1254,16 @@ impl RuntimeLifecycle for KubernetesDriver {
         placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<()> {
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
         // A suspend re-pins nothing, so it names no image.
-        self.sandbox_client(placement)
+        let res = self
+            .sandbox_client(placement)
             .set_replicas(environment_id, 0, "")
-            .await
+            .await;
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
+        res
     }
 
     async fn scale_up_current(

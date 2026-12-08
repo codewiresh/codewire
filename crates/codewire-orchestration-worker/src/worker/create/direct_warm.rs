@@ -39,8 +39,8 @@ use crate::lifecycle::{PgLifecycleStore, Service};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::runtime::kubernetes::warm_pools;
 use crate::runtime::{
-    BoundPodHint, DeferredDaemonServiceOp, Placement, PostBindAccess, RenderingIntent,
-    RuntimeAccess, RuntimeDriver, RuntimeProbe,
+    BoundPodHint, DeferredDaemonServiceOp, Placement, PostBindAccess, PreBindAccess,
+    RenderingIntent, RuntimeAccess, RuntimeDriver, RuntimeProbe,
 };
 use crate::sandbox::client::retry_paced_k8s_mutation;
 use crate::sandbox::direct_pool::{
@@ -159,17 +159,19 @@ pub async fn try_direct_warm_create(
     let slot_ns = leased.slot.namespace.clone();
     let slot_pod_name = leased.slot.pod_name.clone();
     let already_stamped = leased.already_stamped;
-    await_external_mutation(async {
+    let pre_bind_access = await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {
                 Ok(())
             } else {
-                patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await
+                patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await?;
+                runtime.invalidate_pod_name_attestation(&slot_ns, &slot_pod_name);
+                Ok(())
             }
         };
         let access_fut = ensure_direct_slot_access(runtime, &placement, intent, leased.resumed);
-        tokio::try_join!(patch_fut, access_fut)?;
-        Ok(())
+        let ((), pre_bind_access) = tokio::try_join!(patch_fut, access_fut)?;
+        Ok(pre_bind_access)
     })
     .await?;
 
@@ -187,10 +189,20 @@ pub async fn try_direct_warm_create(
     )
     .await?;
 
-    if post_bind_access == PostBindAccess::DaemonServiceDeferred
+    let deferred = DeferredCreateServices {
+        daemon_service: post_bind_access == PostBindAccess::DaemonServiceDeferred,
+        direct_udp_service: pre_bind_access == PreBindAccess::DirectUdpDeferred,
+    };
+    if deferred.any()
         && let Some(runtime_arc) = ctx.runtime.as_ref().map(Arc::clone)
     {
-        spawn_deferred_daemon_service(ctx.pool.clone(), runtime_arc, placement, intent.clone());
+        spawn_deferred_create_services(
+            ctx.pool.clone(),
+            runtime_arc,
+            placement,
+            intent.clone(),
+            deferred,
+        );
     }
 
     Ok(handover)
@@ -983,14 +995,26 @@ async fn patch_direct_pod_identity(
     Ok(())
 }
 
-const DEFERRED_DAEMON_SERVICE_MAX_IN_FLIGHT: usize = 8;
-
-fn deferred_daemon_service_semaphore() -> &'static Arc<Semaphore> {
-    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(DEFERRED_DAEMON_SERVICE_MAX_IN_FLIGHT)))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeferredCreateServices {
+    daemon_service: bool,
+    direct_udp_service: bool,
 }
 
-async fn environment_needs_daemon_service(
+impl DeferredCreateServices {
+    const fn any(self) -> bool {
+        self.daemon_service || self.direct_udp_service
+    }
+}
+
+const DEFERRED_CREATE_SERVICES_MAX_IN_FLIGHT: usize = 8;
+
+fn deferred_create_services_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(DEFERRED_CREATE_SERVICES_MAX_IN_FLIGHT)))
+}
+
+async fn environment_needs_deferred_services(
     pool: &sqlx::PgPool,
     environment_id: &str,
 ) -> Result<bool, sqlx::Error> {
@@ -1007,15 +1031,19 @@ async fn environment_needs_daemon_service(
     Ok(live.unwrap_or(false))
 }
 
-async fn reconcile_deferred_daemon_service_with<F, Fut>(
+async fn reconcile_deferred_create_services_with<F, Fut>(
     runtime: &dyn RuntimeAccess,
     placement: &Placement,
     intent: &RenderingIntent,
+    deferred: DeferredCreateServices,
     mut needs_service: F,
 ) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, sqlx::Error>>,
 {
+    if !deferred.any() {
+        return;
+    }
     let env_id = intent.identity.environment_id.as_str();
     match needs_service().await {
         Ok(true) => {}
@@ -1024,81 +1052,143 @@ async fn reconcile_deferred_daemon_service_with<F, Fut>(
             tracing::warn!(
                 env = env_id,
                 %error,
-                "deferred daemon service pre-check failed; skipping creation"
+                "deferred create services pre-check failed; skipping creation"
             );
             return;
         }
     }
-    if let Err(error) = runtime
-        .apply_deferred_daemon_service(placement, intent, DeferredDaemonServiceOp::Ensure)
-        .await
-    {
-        tracing::warn!(
-            env = env_id,
-            %error,
-            "deferred cw-daemon Service creation failed"
-        );
+    let daemon_fut = async {
+        if !deferred.daemon_service {
+            return false;
+        }
+        match runtime
+            .apply_deferred_daemon_service(placement, intent, DeferredDaemonServiceOp::Ensure)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    env = env_id,
+                    %error,
+                    "deferred cw-daemon Service creation failed"
+                );
+                false
+            }
+        }
+    };
+    let direct_udp_fut = async {
+        if !deferred.direct_udp_service {
+            return false;
+        }
+        match runtime
+            .apply_deferred_direct_udp_service(placement, intent, DeferredDaemonServiceOp::Ensure)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    env = env_id,
+                    %error,
+                    "deferred cw-tailnet-udp Service creation failed"
+                );
+                false
+            }
+        }
+    };
+    let (daemon_created, direct_udp_created) = tokio::join!(daemon_fut, direct_udp_fut);
+    if !daemon_created && !direct_udp_created {
         return;
     }
     match needs_service().await {
         Ok(true) => {}
         Ok(false) => {
-            if let Err(error) = runtime
-                .apply_deferred_daemon_service(placement, intent, DeferredDaemonServiceOp::Delete)
-                .await
-            {
-                tracing::warn!(
-                    env = env_id,
-                    %error,
-                    "cleanup of raced deferred cw-daemon Service failed"
-                );
-            }
+            let cleanup_daemon = async {
+                if daemon_created
+                    && let Err(error) = runtime
+                        .apply_deferred_daemon_service(
+                            placement,
+                            intent,
+                            DeferredDaemonServiceOp::Delete,
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        env = env_id,
+                        %error,
+                        "cleanup of raced deferred cw-daemon Service failed"
+                    );
+                }
+            };
+            let cleanup_direct_udp = async {
+                if direct_udp_created
+                    && let Err(error) = runtime
+                        .apply_deferred_direct_udp_service(
+                            placement,
+                            intent,
+                            DeferredDaemonServiceOp::Delete,
+                        )
+                        .await
+                {
+                    tracing::warn!(
+                        env = env_id,
+                        %error,
+                        "cleanup of raced deferred cw-tailnet-udp Service failed"
+                    );
+                }
+            };
+            tokio::join!(cleanup_daemon, cleanup_direct_udp);
         }
         Err(error) => {
             tracing::warn!(
                 env = env_id,
                 %error,
-                "deferred daemon service post-check failed"
+                "deferred create services post-check failed"
             );
         }
     }
 }
 
-fn spawn_deferred_daemon_service(
+fn spawn_deferred_create_services(
     pool: sqlx::PgPool,
     runtime: Arc<dyn RuntimeDriver>,
     placement: Placement,
     intent: RenderingIntent,
+    deferred: DeferredCreateServices,
 ) {
     tokio::spawn(async move {
-        let Ok(_permit) = Arc::clone(deferred_daemon_service_semaphore())
+        let Ok(_permit) = Arc::clone(deferred_create_services_semaphore())
             .acquire_owned()
             .await
         else {
             return;
         };
         let env_id = intent.identity.environment_id.clone();
-        reconcile_deferred_daemon_service_with(runtime.as_ref(), &placement, &intent, || {
-            environment_needs_daemon_service(&pool, &env_id)
-        })
+        reconcile_deferred_create_services_with(
+            runtime.as_ref(),
+            &placement,
+            &intent,
+            deferred,
+            || environment_needs_deferred_services(&pool, &env_id),
+        )
         .await;
     });
 }
 
 /// Ensures the pre-bind access stack for a direct warm-Pod slot: freshly leased
-/// slots create only the bind-required direct-UDP Service and broker
-/// NetworkPolicy before TX2 (overlapping `cw-daemon-<env>` ClusterIP Service
-/// with `bound -> access_ready`), while resumed slots use full `ensure_access`
-/// so an already-created `cw-udp-<env>` Service keeps its allocated UDP port
-/// (#6925).
+/// broker-mode `standard` slots defer `cw-tailnet-udp-<env>` post-`running`
+/// (zero synchronous K8s writes before TX2), while non-broker creates ensure
+/// `cw-tailnet-udp-<env>` pre-bind and resumed slots use full `ensure_access`
+/// so an already-created `cw-tailnet-udp-<env>` Service keeps its allocated
+/// UDP port (#6925).
 async fn ensure_direct_slot_access(
     runtime: &dyn crate::runtime::RuntimeAccess,
     placement: &Placement,
     intent: &RenderingIntent,
     resumed: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PreBindAccess> {
     if resumed {
-        runtime.ensure_access(placement, intent).await
+        runtime.ensure_access(placement, intent).await?;
+        Ok(PreBindAccess::Complete)
     } else {
         runtime
             .ensure_pre_bind_access_for_create(placement, intent)
@@ -1360,24 +1450,40 @@ mod tests {
             },
         };
 
-        // 1. Live environment -> Ensure only.
+        // 1. Live environment -> Ensure both deferred services.
         let live_runtime = FakeRuntimeDriver::default();
         *live_runtime.ensure_access_ok.lock().unwrap() = true;
-        reconcile_deferred_daemon_service_with(&live_runtime, &placement, &intent, || async {
-            Ok(true)
-        })
+        let both = DeferredCreateServices {
+            daemon_service: true,
+            direct_udp_service: true,
+        };
+        reconcile_deferred_create_services_with(
+            &live_runtime,
+            &placement,
+            &intent,
+            both,
+            || async { Ok(true) },
+        )
         .await;
         assert_eq!(
             *live_runtime.deferred_daemon_service_ops.lock().unwrap(),
             vec![(env_id.to_owned(), DeferredDaemonServiceOp::Ensure)]
         );
+        assert_eq!(
+            *live_runtime.deferred_direct_udp_service_ops.lock().unwrap(),
+            vec![(env_id.to_owned(), DeferredDaemonServiceOp::Ensure)]
+        );
 
-        // 2. Already destroying before permit -> zero K8s writes.
+        // 2. Already destroying before permit -> zero K8s writes for both services.
         let destroyed_runtime = FakeRuntimeDriver::default();
         *destroyed_runtime.ensure_access_ok.lock().unwrap() = true;
-        reconcile_deferred_daemon_service_with(&destroyed_runtime, &placement, &intent, || async {
-            Ok(false)
-        })
+        reconcile_deferred_create_services_with(
+            &destroyed_runtime,
+            &placement,
+            &intent,
+            both,
+            || async { Ok(false) },
+        )
         .await;
         assert!(
             destroyed_runtime
@@ -1386,18 +1492,73 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(
+            destroyed_runtime
+                .deferred_direct_udp_service_ops
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
 
-        // 3. Teardown raced during POST Service -> Ensure followed immediately by Delete.
+        // 3. Teardown raced during POST Service -> Ensure followed immediately by Delete for both.
         let raced_runtime = FakeRuntimeDriver::default();
         *raced_runtime.ensure_access_ok.lock().unwrap() = true;
         let checks = AtomicUsize::new(0);
-        reconcile_deferred_daemon_service_with(&raced_runtime, &placement, &intent, || {
+        reconcile_deferred_create_services_with(&raced_runtime, &placement, &intent, both, || {
             let n = checks.fetch_add(1, Ordering::SeqCst);
             async move { Ok(n == 0) }
         })
         .await;
         assert_eq!(
             *raced_runtime.deferred_daemon_service_ops.lock().unwrap(),
+            vec![
+                (env_id.to_owned(), DeferredDaemonServiceOp::Ensure),
+                (env_id.to_owned(), DeferredDaemonServiceOp::Delete),
+            ]
+        );
+        assert_eq!(
+            *raced_runtime
+                .deferred_direct_udp_service_ops
+                .lock()
+                .unwrap(),
+            vec![
+                (env_id.to_owned(), DeferredDaemonServiceOp::Ensure),
+                (env_id.to_owned(), DeferredDaemonServiceOp::Delete),
+            ]
+        );
+
+        // 4. Only direct-UDP deferred (when cw-daemon was already created synchronously)
+        // ensures and cleans up only cw-tailnet-udp.
+        let udp_only_runtime = FakeRuntimeDriver::default();
+        *udp_only_runtime.ensure_access_ok.lock().unwrap() = true;
+        let udp_only = DeferredCreateServices {
+            daemon_service: false,
+            direct_udp_service: true,
+        };
+        let udp_checks = AtomicUsize::new(0);
+        reconcile_deferred_create_services_with(
+            &udp_only_runtime,
+            &placement,
+            &intent,
+            udp_only,
+            || {
+                let n = udp_checks.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(n == 0) }
+            },
+        )
+        .await;
+        assert!(
+            udp_only_runtime
+                .deferred_daemon_service_ops
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            *udp_only_runtime
+                .deferred_direct_udp_service_ops
+                .lock()
+                .unwrap(),
             vec![
                 (env_id.to_owned(), DeferredDaemonServiceOp::Ensure),
                 (env_id.to_owned(), DeferredDaemonServiceOp::Delete),

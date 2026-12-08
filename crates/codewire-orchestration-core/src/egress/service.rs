@@ -277,7 +277,7 @@ impl EgressServiceState {
             expires_at: tokio::time::Instant::now()
                 + Duration::from_secs(identity.expires_at_unix().saturating_sub(unix_now())),
         };
-        let node = self.caller_still_serving(&caller, used).await?;
+        let node = self.caller_still_serving(&caller, used, false).await?;
         Ok(Caller { node, ..caller })
     }
 
@@ -289,21 +289,30 @@ impl EgressServiceState {
         Ok(self.caller(ctx, used).await?.node)
     }
 
-    /// The caller's node, read again from its live Pod: it must still be the
-    /// reviewed cw-egress, in orchestration's own namespace.
+    /// The caller's node, checked from its Pod: it must still be the reviewed
+    /// cw-egress, in orchestration's own namespace. When `live` is true (open
+    /// watch rechecks), always bypasses the short-TTL Pod metadata cache.
     async fn caller_still_serving(
         &self,
         caller: &Caller,
         used: CallerUse,
+        live: bool,
     ) -> Result<String, ConnectError> {
-        let facts = self
-            .attestation
-            .attested_pod(&caller.namespace, &caller.name)
-            .await
-            .map_err(|error| unavailable("read the caller Pod", error))?
-            .ok_or_else(denied)?;
+        let facts = if live {
+            self.attestation
+                .attested_pod_live(&caller.namespace, &caller.name)
+                .await
+        } else {
+            self.attestation
+                .attested_pod(&caller.namespace, &caller.name)
+                .await
+        }
+        .map_err(|error| unavailable("read the caller Pod", error))?
+        .ok_or_else(denied)?;
         admission::caller_node(caller.reviewed(), &facts, &self.server_namespace, used).map_err(
             |refusal| {
+                self.attestation
+                    .invalidate_pod_name_attestation(&caller.namespace, &caller.name);
                 tracing::warn!(?refusal, "egress caller refused");
                 denied()
             },
@@ -330,14 +339,35 @@ impl EgressServiceState {
 
     /// The named guest Pod, if it is a broker-mode workspace on `node`.
     async fn guest_on_node(&self, guest: &GuestPod, node: &str) -> Result<(), ConnectError> {
-        let facts = self
-            .attestation
-            .attested_pod(&guest.namespace, &guest.name)
-            .await
-            .map_err(|error| unavailable("read the guest Pod", error))?
-            .ok_or_else(denied)?;
+        self.guest_on_node_checked(guest, node, false).await
+    }
+
+    /// Live-read variant of [`Self::guest_on_node`] for open-watch rechecks.
+    async fn guest_on_node_live(&self, guest: &GuestPod, node: &str) -> Result<(), ConnectError> {
+        self.guest_on_node_checked(guest, node, true).await
+    }
+
+    async fn guest_on_node_checked(
+        &self,
+        guest: &GuestPod,
+        node: &str,
+        live: bool,
+    ) -> Result<(), ConnectError> {
+        let facts = if live {
+            self.attestation
+                .attested_pod_live(&guest.namespace, &guest.name)
+                .await
+        } else {
+            self.attestation
+                .attested_pod(&guest.namespace, &guest.name)
+                .await
+        }
+        .map_err(|error| unavailable("read the guest Pod", error))?
+        .ok_or_else(denied)?;
         admission::guest_on_node(guest.reviewed(), &facts, node, &self.sandbox_namespace).map_err(
             |refusal| {
+                self.attestation
+                    .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
                 tracing::info!(?refusal, pod = %guest.name, "egress guest refused");
                 denied()
             },
@@ -960,14 +990,14 @@ impl Watch {
         let reads = async {
             if self
                 .state
-                .caller_still_serving(&self.caller, CallerUse::HeldStream)
+                .caller_still_serving(&self.caller, CallerUse::HeldStream, true)
                 .await?
                 != self.caller.node
             {
                 return Err(denied());
             }
             self.state
-                .guest_on_node(&self.guest, &self.caller.node)
+                .guest_on_node_live(&self.guest, &self.caller.node)
                 .await
         };
         let result = match tokio::time::timeout(deadline, reads).await {
@@ -1044,6 +1074,9 @@ impl EgressService for EgressConnectService {
                 &self.state.sandbox_namespace,
             )
             .map_err(|refusal| {
+                self.state
+                    .attestation
+                    .invalidate_pod_name_attestation(&guest.namespace, &guest.name);
                 tracing::info!(?refusal, pod = %guest.name, "egress stream refused");
                 denied()
             })?;

@@ -49,8 +49,8 @@ pub use observation::{
     RuntimeFacts, RuntimeObservation, VerifiedChain, VolumeFact,
 };
 pub use rendering::{
-    DeferredDaemonServiceOp, Isolation, PostBindAccess, RenderingIdentity, RenderingIntent,
-    WorkspaceShape,
+    DeferredDaemonServiceOp, Isolation, PostBindAccess, PreBindAccess, RenderingIdentity,
+    RenderingIntent, WorkspaceShape,
 };
 
 /// Where a runtime object lives. A caller names this rather than holding a
@@ -838,6 +838,8 @@ pub trait RuntimeObservations: Send + Sync {
 pub trait RuntimeAttestation: Send + Sync {
     /// Authenticate an incarnation's credential for the binding audience: the
     /// only authentication. The identity it returns can be built nowhere else.
+    /// May reuse a short-TTL positive verified entry for burst binding calls;
+    /// credential-minting RPCs use [`Self::review_member_credential_live`].
     async fn review_member_credential(
         &self,
         headers: &axum::http::HeaderMap,
@@ -846,13 +848,37 @@ pub trait RuntimeAttestation: Send + Sync {
         codewire_server_core::pod_identity::PodIdentityError,
     >;
 
+    /// Always performs a live `TokenReview` bypassing the short-TTL cache
+    /// (used by credential-minting RPCs such as `IssueIdentityToken` and
+    /// `IssueSandboxApiToken`).
+    async fn review_member_credential_live(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<
+        codewire_server_core::pod_identity::VerifiedPodIdentity,
+        codewire_server_core::pod_identity::PodIdentityError,
+    > {
+        self.review_member_credential(headers).await
+    }
+
     /// The incarnation the reviewed identity names, read by its namespace and
     /// name; `None` when there is none. The caller compares its UID with the
-    /// reviewed one.
+    /// reviewed one. May be served from a short-TTL positive cache for settled
+    /// bound Pods; use [`Self::attested_member_live`] for post-wait re-reads.
     async fn attested_member(
         &self,
         identity: &codewire_server_core::pod_identity::VerifiedPodIdentity,
     ) -> anyhow::Result<Option<MemberFacts>>;
+
+    /// Always performs a live read of the incarnation named by `identity`
+    /// (bypassing any short-TTL metadata cache and reconciling the cache with
+    /// the live result). Used by `BindWorkspace` §4.6 post-wait re-reads.
+    async fn attested_member_live(
+        &self,
+        identity: &codewire_server_core::pod_identity::VerifiedPodIdentity,
+    ) -> anyhow::Result<Option<MemberFacts>> {
+        self.attested_member(identity).await
+    }
 
     /// Authenticate cw-egress calling `EgressService` (#4000): the egress-node
     /// audience, cw-egress's service account, and a Pod in `namespace`. The
@@ -908,12 +934,36 @@ pub trait RuntimeAttestation: Send + Sync {
     >;
 
     /// The Pod of this name in `namespace`, any role; `None` when there is
-    /// none. The caller compares its UID.
+    /// none. The caller compares its UID. May be served from a short-TTL
+    /// positive cache for settled Pods; use [`Self::attested_pod_live`] for
+    /// open-stream liveness rechecks.
     async fn attested_pod(
         &self,
         namespace: &str,
         name: &str,
     ) -> anyhow::Result<Option<MemberFacts>>;
+
+    /// Always performs a live read of `namespace/name` (bypassing any
+    /// short-TTL metadata cache and reconciling the cache with the live
+    /// result). Used by `WatchAssignment` rechecks.
+    async fn attested_pod_live(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> anyhow::Result<Option<MemberFacts>> {
+        self.attested_pod(namespace, name).await
+    }
+
+    /// Evicts any cached `TokenReview` and Pod metadata entries for `pod_uid`.
+    fn invalidate_pod_attestation(&self, _pod_uid: &str) {}
+
+    /// Evicts any cached `TokenReview` and Pod metadata entries for
+    /// `namespace/pod_name`.
+    fn invalidate_pod_name_attestation(&self, _namespace: &str, _pod_name: &str) {}
+
+    /// Evicts any cached `TokenReview` and Pod metadata entries associated
+    /// with `environment_id` (optionally scoped to `namespace`).
+    fn invalidate_environment_attestation(&self, _namespace: Option<&str>, _environment_id: &str) {}
 
     /// Every NetworkPolicy in `namespace`, with its name (#4000 P6 and #4964,
     /// the egress lockdown's out-of-band check, which compares each one that
@@ -998,6 +1048,13 @@ pub trait RuntimeAttestation: Send + Sync {
         placement: &Placement,
         environment_id: &str,
     ) -> Vec<String>;
+
+    /// Whether `environment_id`'s direct-UDP Service is currently deferred
+    /// post-`running` on this replica so an empty `direct_udp_endpoints` is
+    /// expected until the background task completes.
+    fn direct_udp_endpoint_deferred(&self, _placement: &Placement, _environment_id: &str) -> bool {
+        false
+    }
 }
 
 /// How a running environment changes size without losing its identity.
@@ -1339,13 +1396,17 @@ pub trait RuntimeAccess: Send + Sync {
         self.ensure_access(placement, intent).await
     }
 
-    /// Pre-bind direct warm access: only the direct-UDP Service before bind.
+    /// Pre-bind direct warm access: creates the direct-UDP Service before bind,
+    /// or returns [`PreBindAccess::DirectUdpDeferred`] when broker-mode
+    /// `standard` defers `cw-tailnet-udp-<env>` creation asynchronously
+    /// post-`running`.
     async fn ensure_pre_bind_access_for_create(
         &self,
         placement: &Placement,
         intent: &RenderingIntent,
-    ) -> anyhow::Result<()> {
-        self.ensure_access_for_create(placement, intent).await
+    ) -> anyhow::Result<PreBindAccess> {
+        self.ensure_access_for_create(placement, intent).await?;
+        Ok(PreBindAccess::Complete)
     }
 
     /// Post-bind access before `running`, or `DaemonServiceDeferred` when
@@ -1360,6 +1421,17 @@ pub trait RuntimeAccess: Send + Sync {
 
     /// Applies a deferred post-running `cw-daemon-<env>` Service operation.
     async fn apply_deferred_daemon_service(
+        &self,
+        _placement: &Placement,
+        _intent: &RenderingIntent,
+        _op: DeferredDaemonServiceOp,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Applies a deferred post-running `cw-tailnet-udp-<env>` Service
+    /// operation.
+    async fn apply_deferred_direct_udp_service(
         &self,
         _placement: &Placement,
         _intent: &RenderingIntent,

@@ -26,6 +26,7 @@ use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec, TokenRe
 use kube::api::PostParams;
 use kube::{Api, Client};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
@@ -35,7 +36,7 @@ const POD_UID_EXTRA: &str = "authentication.kubernetes.io/pod-uid";
 const SERVICE_ACCOUNT_USERNAME_PREFIX: &str = "system:serviceaccount:";
 
 /// Closed authentication purposes. A request cannot choose an arbitrary audience.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PodIdentityPurpose {
     /// Orchestration relaying a bound workspace's credential bridge to the
     /// broker. Only orchestration's own service account may present it.
@@ -297,6 +298,36 @@ fn in_namespace(
 /// [`KubernetesPodIdentityVerifier::authenticate`] repeats every check.
 pub fn pre_review_bearer_filter(headers: &HeaderMap) -> Result<(), PodIdentityError> {
     let token = bearer(headers)?;
+    validate_compact_jws_unexpired(&token)
+}
+
+/// Audience-bound SHA-256 digest of a canonical `Authorization: Bearer` token
+/// after checking compact-JWS shape and future `exp`. Used as an opaque cache
+/// key so plaintext tokens are never retained in memory.
+pub fn bearer_token_digest(
+    headers: &HeaderMap,
+    purpose: PodIdentityPurpose,
+) -> Result<[u8; 32], PodIdentityError> {
+    let token = bearer(headers)?;
+    validate_compact_jws_unexpired(&token)?;
+    Ok(audience_bound_token_sha256(purpose, &token))
+}
+
+/// Audience-bound SHA-256 digest of an exact forwarded token after checking
+/// compact-JWS shape and future `exp`. Used as an opaque cache key so
+/// plaintext tokens are never retained in memory.
+pub fn exact_token_digest(
+    token: &str,
+    purpose: PodIdentityPurpose,
+) -> Result<[u8; 32], PodIdentityError> {
+    if !valid_exact_value(token, MAX_TOKEN_BYTES) {
+        return Err(PodIdentityError::Unauthenticated);
+    }
+    validate_compact_jws_unexpired(token)?;
+    Ok(audience_bound_token_sha256(purpose, token))
+}
+
+fn validate_compact_jws_unexpired(token: &str) -> Result<(), PodIdentityError> {
     if token.split('.').count() != 3
         || !token
             .split('.')
@@ -304,7 +335,15 @@ pub fn pre_review_bearer_filter(headers: &HeaderMap) -> Result<(), PodIdentityEr
     {
         return Err(PodIdentityError::Unauthenticated);
     }
-    reviewed_expiry(&token, unix_now()?).map(|_| ())
+    reviewed_expiry(token, unix_now()?).map(|_| ())
+}
+
+fn audience_bound_token_sha256(purpose: PodIdentityPurpose, token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(purpose.audience().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(token.as_bytes());
+    hasher.finalize().into()
 }
 
 fn is_base64url_byte(byte: u8) -> bool {

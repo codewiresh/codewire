@@ -320,6 +320,18 @@ impl WorkspaceBindingState {
             .map_err(|_| BindError::Unavailable)
     }
 
+    /// Always performs a live Pod read bypassing the short-TTL metadata cache
+    /// (used for `BindWorkspace` §4.6 post-wait re-reads).
+    async fn attested_member_live(
+        &self,
+        identity: &VerifiedPodIdentity,
+    ) -> Result<Option<MemberFacts>, BindError> {
+        self.runtime()?
+            .attested_member_live(identity)
+            .await
+            .map_err(|_| BindError::Unavailable)
+    }
+
     /// §4.1–§4.4 and S1, shared by every method, in this order. Garbage and
     /// an over-budget peer are refused before any TokenReview (§4.1);
     /// TokenReview is the only authentication (§4.2); the namespace and
@@ -369,9 +381,22 @@ impl WorkspaceBindingState {
             .map_err(identity_error)
     }
 
+    /// Always runs a live TokenReview bypassing the short-TTL positive cache
+    /// (for credential-minting RPCs).
+    async fn review_live(&self, headers: &HeaderMap) -> Result<VerifiedPodIdentity, BindError> {
+        metrics::observe_token_review();
+        self.runtime()?
+            .review_member_credential_live(headers)
+            .await
+            .map_err(identity_error)
+    }
+
     /// §4.3: a reviewed Pod of the sandbox namespace with a canonical UID.
     fn in_sandbox_namespace(&self, identity: &VerifiedPodIdentity) -> Result<(), BindError> {
         if identity.namespace() != self.sandbox_namespace || !canonical_uid(identity.pod_uid()) {
+            if let Ok(runtime) = self.runtime() {
+                runtime.invalidate_pod_attestation(identity.pod_uid());
+            }
             return Err(BindError::PermissionDenied);
         }
         Ok(())
@@ -385,14 +410,45 @@ impl WorkspaceBindingState {
         peer: IpAddr,
         slot: Option<PodSlot>,
     ) -> Result<Caller, BindError> {
-        let member = self
-            .attested_member(&identity)
-            .await?
-            .ok_or(BindError::NotFound)?;
-        if !authorize::direct_bindable_pod(&member, &identity) {
-            authorize::bindable_pod(&member, &identity).ok_or(BindError::PermissionDenied)?;
+        self.attest_checked(identity, peer, slot, false).await
+    }
+
+    async fn attest_live(
+        &self,
+        identity: VerifiedPodIdentity,
+        peer: IpAddr,
+        slot: Option<PodSlot>,
+    ) -> Result<Caller, BindError> {
+        self.attest_checked(identity, peer, slot, true).await
+    }
+
+    async fn attest_checked(
+        &self,
+        identity: VerifiedPodIdentity,
+        peer: IpAddr,
+        slot: Option<PodSlot>,
+        live: bool,
+    ) -> Result<Caller, BindError> {
+        let member = if live {
+            self.attested_member_live(&identity).await?
+        } else {
+            self.attested_member(&identity).await?
+        };
+        let Some(member) = member else {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
+            return Err(BindError::NotFound);
+        };
+        if !authorize::direct_bindable_pod(&member, &identity)
+            && authorize::bindable_pod(&member, &identity).is_none()
+        {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
+            return Err(BindError::PermissionDenied);
         }
         if !authorize::peer_is_pod(&member, peer) {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
             return Err(BindError::PermissionDenied);
         }
         Ok(Caller {
@@ -449,9 +505,15 @@ impl WorkspaceBindingState {
                     identity.pod_name(),
                 )
                 .await
-                .map_err(|_| BindError::Unavailable)?
-                .ok_or(BindError::NotFound)?;
+                .map_err(|_| BindError::Unavailable)?;
+            let Some(current) = current else {
+                self.runtime()?
+                    .invalidate_pod_attestation(identity.pod_uid());
+                return Err(BindError::NotFound);
+            };
             if current != *binding {
+                self.runtime()?
+                    .invalidate_pod_attestation(identity.pod_uid());
                 return Err(BindError::PermissionDenied);
             }
             return Ok(RuntimeFacts {
@@ -503,9 +565,15 @@ impl WorkspaceBindingState {
                 identity.pod_name(),
             )
             .await
-            .map_err(|_| BindError::Unavailable)?
-            .ok_or(BindError::NotFound)?;
+            .map_err(|_| BindError::Unavailable)?;
+        let Some(current) = current else {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
+            return Err(BindError::NotFound);
+        };
         if current != *binding {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
             return Err(BindError::PermissionDenied);
         }
         Ok(sandbox)
@@ -521,6 +589,36 @@ impl WorkspaceBindingState {
         self.bound_caller(caller).await
     }
 
+    /// An already-bound caller authenticated via live TokenReview and live Pod
+    /// read (for credential-minting RPCs).
+    async fn bound_live(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+    ) -> Result<BoundCaller, BindError> {
+        let peer = peer.ok_or(BindError::Unavailable)?;
+        if !self.limits.allow_peer(peer) {
+            return Err(BindError::ResourceExhausted);
+        }
+        pre_review_bearer_filter(headers).map_err(identity_error)?;
+        let identity = {
+            let _slot = self
+                .limits
+                .review_slot()
+                .await
+                .ok_or(BindError::Unavailable)?;
+            self.review_live(headers).await?
+        };
+        self.in_sandbox_namespace(&identity)?;
+        let slot = self
+            .limits
+            .pod_slot(identity.pod_uid())
+            .await
+            .ok_or(BindError::ResourceExhausted)?;
+        let caller = self.attest_live(identity, peer, Some(slot)).await?;
+        self.bound_caller(caller).await
+    }
+
     /// The recorded binding of an authenticated caller, confirmed against
     /// the live chain.
     async fn bound_caller(&self, caller: Caller) -> Result<BoundCaller, BindError> {
@@ -533,8 +631,12 @@ impl WorkspaceBindingState {
                 identity.pod_name(),
             )
             .await
-            .map_err(|_| BindError::Unavailable)?
-            .ok_or(BindError::NotFound)?;
+            .map_err(|_| BindError::Unavailable)?;
+        let Some(binding) = binding else {
+            self.runtime()?
+                .invalidate_pod_attestation(identity.pod_uid());
+            return Err(BindError::NotFound);
+        };
         self.confirm(&caller, &caller.member, &binding).await?;
         Ok(BoundCaller { caller, binding })
     }
@@ -572,7 +674,7 @@ impl WorkspaceBindingState {
         let known_owner_name =
             authorize::bindable_pod(&caller.member, &caller.identity).map(|owner| owner.name);
         let (member, prefetched_sandbox) =
-            tokio::join!(self.attested_member(&caller.identity), async {
+            tokio::join!(self.attested_member_live(&caller.identity), async {
                 let Some(owner_name) = known_owner_name.as_deref() else {
                     return Ok(None);
                 };
@@ -1163,12 +1265,14 @@ impl WorkspaceBindingState {
         let identity_files = identity_files.map_err(|_| BindError::Unavailable)?;
         let tailscale = tailscale?;
         let zone = zone.ok().flatten();
-        if should_warn_missing_direct_udp_endpoints(
-            &direct_udp_endpoints,
-            zone.as_ref(),
-            self.hosted_egress,
-            member,
-        ) {
+        if !runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id)
+            && should_warn_missing_direct_udp_endpoints(
+                &direct_udp_endpoints,
+                zone.as_ref(),
+                self.hosted_egress,
+                member,
+            )
+        {
             tracing::warn!(
                 environment_id = %binding.environment_id,
                 pod_uid = %binding.pod_uid,

@@ -561,3 +561,294 @@ async fn ensure_placement_namespace_verification_coalesces_burst_and_retries_aft
     assert_eq!(err_calls.load(Ordering::SeqCst), 2);
     assert!(err_cache.namespace_verified(NS));
 }
+
+#[tokio::test]
+async fn ensure_pre_bind_access_for_create_defers_direct_udp_in_broker_standard_only() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, Response, StatusCode};
+    use std::sync::Mutex;
+
+    use crate::egress::own_mode::HostedEgress;
+    use crate::runtime::kubernetes::KubernetesDriver;
+    use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+    use crate::runtime::{
+        DeferredDaemonServiceOp, Isolation, Placement, PreBindAccess, RenderingIdentity,
+        RenderingIntent, RuntimeAccess as _, RuntimeAttestation as _, WorkspaceShape,
+    };
+    use crate::sandbox::template::{
+        GatewayPeer, HostedEgressTemplate, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_STANDARD,
+        StandardRuntime, direct_udp_service_name,
+    };
+
+    crate::egress::gateway_check::assume_verified();
+    let workspace_image = "registry.example.invalid/codewire/workspace@sha256:5555555555555555555555555555555555555555555555555555555555555555";
+    let standard_runtime = StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        &format!(
+            "registry.example.invalid/codewire/disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+             3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b {workspace_image}"
+        ),
+    )
+    .unwrap()
+    .unwrap();
+
+    let env_id = "2e314e0a-9808-49f9-9a69-9615faf820f8";
+    let intent = RenderingIntent {
+        image: workspace_image.into(),
+        template_base: String::new(),
+        isolation: Isolation::Standard,
+        dedicated_cpu: false,
+        systemd_workspace: false,
+        runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+        systemd_opted_in: false,
+        shape: WorkspaceShape {
+            cpu_millicores: 1000,
+            memory_mib: 1024,
+            disk_gib: 120,
+        },
+        identity: RenderingIdentity {
+            environment_id: env_id.into(),
+            organization_id: "org-1".into(),
+            operation_generation: 1,
+            projection_selection_sha256: None,
+            earlier_projection_selection_sha256: Vec::new(),
+            managed_credential_clients: codewire_access::ManagedCredentialClients::default(),
+            source_snapshot_id: None,
+            source_capture_kind: None,
+            vm_restore_generation: None,
+            confidential_storage_manifest_uri: String::new(),
+        },
+    };
+    let make_driver = |broker: bool, fail_post: bool| {
+        let profile = if broker {
+            RUNTIME_PROFILE_STANDARD
+        } else {
+            RUNTIME_PROFILE_COMMODITY
+        };
+        let mutations = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let service_gets = Arc::new(AtomicUsize::new(0));
+        let fail_post_flag = Arc::new(AtomicBool::new(fail_post));
+        let mutations_srv = Arc::clone(&mutations);
+        let gets_srv = Arc::clone(&service_gets);
+        let fail_srv = Arc::clone(&fail_post_flag);
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let mutations = Arc::clone(&mutations_srv);
+            let gets = Arc::clone(&gets_srv);
+            let fail = Arc::clone(&fail_srv);
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_owned();
+                if method == Method::GET && path.ends_with("/services") {
+                    let list = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "ServiceList",
+                        "items": []
+                    });
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(Body::from(list.to_string()))
+                        .unwrap();
+                }
+                if method == Method::GET && path.contains("/services/") {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "reason": "NotFound",
+                                "code": 404
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let doc: serde_json::Value =
+                    serde_json::from_slice(&body_bytes).unwrap_or_default();
+                let name = doc
+                    .pointer("/metadata/name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_owned());
+                if method == Method::POST && fail.load(Ordering::SeqCst) {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "Status",
+                                "status": "Failure",
+                                "reason": "InternalError",
+                                "code": 500
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                mutations.lock().unwrap().push((method.to_string(), name));
+                let resp_body = if method == Method::DELETE {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Status", "status": "Success"})
+                } else {
+                    serde_json::json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ok"}})
+                };
+                Response::builder()
+                    .status(if method == Method::POST {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    })
+                    .header("content-type", "application/json")
+                    .body(Body::from(resp_body.to_string()))
+                    .unwrap()
+            }
+        });
+        let render_cfg = KubernetesRenderConfig {
+            runtime_profile: profile.into(),
+            standard_runtime: broker.then(|| standard_runtime.clone()),
+            server_namespace: "dev".into(),
+            workspace_binding_url: "https://binding.dev.svc.cluster.local:8443".into(),
+            direct_udp_lb_enabled: true,
+            direct_udp_lb_ip: "203.0.113.10".into(),
+            direct_udp_lb_port_start: 41000,
+            direct_udp_lb_port_end: 41999,
+            hosted_egress: if broker {
+                HostedEgress::on(HostedEgressTemplate {
+                    stream_addr: "10.0.0.1:8089".into(),
+                    binding_addr: "10.0.0.4:8087".into(),
+                    fence_revision: "4".into(),
+                    gateway: GatewayPeer {
+                        namespace: "envoy-gateway-system".into(),
+                        gateway_name: "egress".into(),
+                        gateway_namespace: "dev".into(),
+                        port: 443,
+                    },
+                    derp_tls_port: 443,
+                    gateway_addr: "10.0.0.2:443".into(),
+                    derp_addr: "derp.example.invalid=10.0.0.3:443".into(),
+                    cluster_dns_ip: "10.96.0.10".into(),
+                    udp_relay_peers: Vec::new(),
+                })
+            } else {
+                HostedEgress::default()
+            },
+            ..Default::default()
+        };
+        let driver = KubernetesDriver::new(kube::Client::new(service, NS), render_cfg);
+        (driver, mutations, service_gets)
+    };
+
+    let placement = Placement::new(NS);
+    let expected_svc = direct_udp_service_name(env_id);
+
+    // 1. Broker-mode standard defers cw-tailnet-udp-<env> with zero synchronous K8s writes.
+    let (driver_broker, mutations_broker, gets_broker) = make_driver(true, false);
+    let outcome = driver_broker
+        .ensure_pre_bind_access_for_create(&placement, &intent)
+        .await
+        .unwrap();
+    assert_eq!(outcome, PreBindAccess::DirectUdpDeferred);
+    assert!(
+        mutations_broker.lock().unwrap().is_empty(),
+        "broker-mode standard must issue zero synchronous pre-bind K8s writes"
+    );
+    assert!(driver_broker.direct_udp_endpoint_deferred(&placement, env_id));
+
+    // Initial BindWorkspace skips wasted 404 GET Service while deferred-pending.
+    assert!(
+        driver_broker
+            .direct_udp_endpoints(&placement, env_id)
+            .await
+            .is_empty()
+    );
+    assert_eq!(gets_broker.load(Ordering::SeqCst), 0);
+
+    // Deferred background Ensure creates cw-tailnet-udp-<env> and populates Confirmed endpoint.
+    driver_broker
+        .apply_deferred_direct_udp_service(&placement, &intent, DeferredDaemonServiceOp::Ensure)
+        .await
+        .unwrap();
+    assert!(!driver_broker.direct_udp_endpoint_deferred(&placement, env_id));
+    let endpoints = driver_broker.direct_udp_endpoints(&placement, env_id).await;
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints[0].starts_with("203.0.113.10:41"));
+    assert_eq!(
+        gets_broker.load(Ordering::SeqCst),
+        0,
+        "confirmed endpoint must be served from WarmPoolCache without GET Service"
+    );
+
+    // Deferred Delete removes cw-tailnet-udp-<env> and clears the cached endpoint.
+    driver_broker
+        .apply_deferred_direct_udp_service(&placement, &intent, DeferredDaemonServiceOp::Delete)
+        .await
+        .unwrap();
+    assert_eq!(
+        *mutations_broker.lock().unwrap(),
+        vec![
+            ("POST".to_owned(), expected_svc.clone()),
+            ("DELETE".to_owned(), expected_svc.clone()),
+        ]
+    );
+    assert!(
+        driver_broker
+            .direct_udp_endpoints(&placement, env_id)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        gets_broker.load(Ordering::SeqCst),
+        1,
+        "after Delete, endpoint lookup must read live again"
+    );
+
+    // 2. Failed deferred Ensure clears deferred-pending so RefreshAccess reads live.
+    let (driver_fail, _, gets_fail) = make_driver(true, true);
+    assert_eq!(
+        driver_fail
+            .ensure_pre_bind_access_for_create(&placement, &intent)
+            .await
+            .unwrap(),
+        PreBindAccess::DirectUdpDeferred
+    );
+    assert!(
+        driver_fail
+            .apply_deferred_direct_udp_service(&placement, &intent, DeferredDaemonServiceOp::Ensure)
+            .await
+            .is_err()
+    );
+    assert!(!driver_fail.direct_udp_endpoint_deferred(&placement, env_id));
+    assert!(
+        driver_fail
+            .direct_udp_endpoints(&placement, env_id)
+            .await
+            .is_empty()
+    );
+    assert_eq!(gets_fail.load(Ordering::SeqCst), 1);
+
+    // 3. Non-broker mode keeps synchronous pre-bind cw-tailnet-udp-<env> creation.
+    let mut non_broker_intent = intent.clone();
+    non_broker_intent.runtime_profile = RUNTIME_PROFILE_COMMODITY.into();
+    let (driver_non_broker, mutations_non_broker, _) = make_driver(false, false);
+    assert_eq!(
+        driver_non_broker
+            .ensure_pre_bind_access_for_create(&placement, &non_broker_intent)
+            .await
+            .unwrap(),
+        PreBindAccess::Complete
+    );
+    assert_eq!(
+        *mutations_non_broker.lock().unwrap(),
+        vec![("POST".to_owned(), expected_svc)]
+    );
+}

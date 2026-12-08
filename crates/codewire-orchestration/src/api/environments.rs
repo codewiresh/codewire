@@ -1134,6 +1134,9 @@ pub(crate) async fn delete_environment_core(
                     "failed to destroy environment",
                 ));
             }
+            if let Some(runtime) = state.runtime.as_deref() {
+                runtime.invalidate_environment_attestation(None, &env.id);
+            }
             if trigger_environment(state, &env.id, "destroy")
                 .await
                 .is_err()
@@ -1215,6 +1218,9 @@ pub(crate) async fn stop_environment_core(
                     "internal_error",
                     "failed to stop environment",
                 ));
+            }
+            if let Some(runtime) = state.runtime.as_deref() {
+                runtime.invalidate_environment_attestation(None, &env.id);
             }
             if trigger_environment(state, &env.id, "stop").await.is_err() {
                 dispatch_ambiguous.store(true, Ordering::Release);

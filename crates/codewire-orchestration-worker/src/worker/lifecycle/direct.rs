@@ -87,6 +87,13 @@ pub(super) async fn stop_direct_environment(
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Kubernetes client is unavailable"))?;
     let placement = Placement::new(&backend.namespace);
+    runtime.invalidate_environment_attestation(Some(&backend.namespace), env_id);
+    if !backend.pod_name.trim().is_empty() {
+        runtime.invalidate_pod_name_attestation(&backend.namespace, &backend.pod_name);
+    }
+    if let Some(pod_uid) = backend.pod_uid.as_deref() {
+        runtime.invalidate_pod_attestation(pod_uid);
+    }
 
     if !backend.pod_name.trim().is_empty()
         && let Err(error) = delete_direct_pod_and_wait_absent(
@@ -726,6 +733,12 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| anyhow::anyhow!("direct start requires recorded workspace_pvc_uid"))?;
+
+    runtime.invalidate_environment_attestation(Some(ns), env_id);
+    runtime.invalidate_pod_name_attestation(ns, slot_name);
+    if let Some(pod_uid) = backend.pod_uid.as_deref() {
+        runtime.invalidate_pod_attestation(pod_uid);
+    }
 
     await_or_cancel(
         activity_ctx,

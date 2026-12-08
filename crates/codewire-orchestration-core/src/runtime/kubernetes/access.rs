@@ -10,7 +10,7 @@ use kube::api::{Api, LogParams};
 
 use super::super::{
     BoundPodHint, ClaimReadiness, DeferredDaemonServiceOp, ExecTarget, MemberEvidence, Placement,
-    PostBindAccess, RenderingIntent, RuntimeAccess, RuntimeExec, RuntimeStream,
+    PostBindAccess, PreBindAccess, RenderingIntent, RuntimeAccess, RuntimeExec, RuntimeStream,
 };
 use super::{KubernetesDriver, WORKSPACE_DAEMON_PORT, evidence, warm_pool_cache};
 use crate::sandbox::host_keys::HostKeyStore;
@@ -54,7 +54,12 @@ impl RuntimeAccess for KubernetesDriver {
         let rendering = self.render_existing(placement, intent).await?;
         self.sandbox_client(placement)
             .ensure_access_stack(&rendering)
-            .await
+            .await?;
+        self.warm_pool_cache.clear_deferred_direct_udp_endpoint(
+            &placement.namespace,
+            &intent.identity.environment_id,
+        );
+        Ok(())
     }
 
     async fn ensure_access_for_create(
@@ -76,7 +81,7 @@ impl RuntimeAccess for KubernetesDriver {
         &self,
         placement: &Placement,
         intent: &RenderingIntent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PreBindAccess> {
         let rendering = self.render(intent)?;
         warm_pool_cache::ensure_pre_bind_create_access(
             &self.warm_pool_cache,
@@ -130,6 +135,35 @@ impl RuntimeAccess for KubernetesDriver {
         }
     }
 
+    async fn apply_deferred_direct_udp_service(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        op: DeferredDaemonServiceOp,
+    ) -> anyhow::Result<()> {
+        match op {
+            DeferredDaemonServiceOp::Ensure => {
+                let rendering = self.render(intent)?;
+                warm_pool_cache::ensure_deferred_direct_udp_service(
+                    &self.warm_pool_cache,
+                    &self.client,
+                    &placement.namespace,
+                    rendering,
+                )
+                .await
+            }
+            DeferredDaemonServiceOp::Delete => {
+                let env_id = &intent.identity.environment_id;
+                self.sandbox_client(placement)
+                    .delete_direct_udp_service(env_id)
+                    .await?;
+                self.warm_pool_cache
+                    .release_direct_udp_port(&placement.namespace, env_id);
+                Ok(())
+            }
+        }
+    }
+
     async fn reapply_broker_policy(
         &self,
         placement: &Placement,
@@ -143,11 +177,15 @@ impl RuntimeAccess for KubernetesDriver {
         placement: &Placement,
         environment_id: &str,
     ) -> anyhow::Result<()> {
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
         self.sandbox_client(placement)
             .delete_access_stack(environment_id)
             .await?;
         self.warm_pool_cache
             .release_direct_udp_port(&placement.namespace, environment_id);
+        self.attestation_cache
+            .invalidate_environment(Some(&placement.namespace), environment_id);
         Ok(())
     }
 

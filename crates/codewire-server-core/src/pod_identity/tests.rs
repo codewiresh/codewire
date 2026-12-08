@@ -685,3 +685,33 @@ fn identity_errors_are_value_blind_and_have_no_source() {
         assert!(!format!("{error:?}").contains(CANARY));
     }
 }
+
+#[test]
+fn token_digests_are_audience_bound_and_reject_malformed_or_expired_tokens() {
+    let valid = future_token();
+    let hdrs = headers(&valid);
+    let bind_digest = bearer_token_digest(&hdrs, PodIdentityPurpose::WorkspaceBinding).unwrap();
+    let exact_bind_digest =
+        exact_token_digest(&valid, PodIdentityPurpose::WorkspaceBinding).unwrap();
+    assert_eq!(bind_digest, exact_bind_digest);
+
+    let egress_digest = exact_token_digest(&valid, PodIdentityPurpose::Egress).unwrap();
+    assert_ne!(
+        bind_digest, egress_digest,
+        "identical token under different audiences must produce distinct digests"
+    );
+
+    let expired = token(r#"{"exp":1}"#);
+    assert_eq!(
+        bearer_token_digest(&headers(&expired), PodIdentityPurpose::WorkspaceBinding),
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        exact_token_digest(&expired, PodIdentityPurpose::Egress),
+        Err(PodIdentityError::Unauthenticated)
+    );
+    assert_eq!(
+        exact_token_digest("not-a-jwt", PodIdentityPurpose::Egress),
+        Err(PodIdentityError::Unauthenticated)
+    );
+}

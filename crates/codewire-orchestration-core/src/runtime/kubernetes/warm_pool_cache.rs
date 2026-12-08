@@ -46,7 +46,26 @@ const DIRECT_CLAIMED_POLICY_TTL: Duration = Duration::from_secs(30);
 /// Age past which a locally confirmed direct-UDP Service endpoint (`ip:port`)
 /// is re-read live from Kubernetes.
 const DIRECT_UDP_ENDPOINT_TTL: Duration = Duration::from_secs(30);
+/// Age past which a deferred-pending direct-UDP Service marker expires so
+/// `BindWorkspace` / `RefreshAccess` falls back to live Service reads if a
+/// background create did not complete.
+const DIRECT_UDP_DEFERRED_TTL: Duration = Duration::from_secs(10);
 const MAX_CACHED_DIRECT_UDP_ENDPOINTS: usize = 4096;
+
+#[derive(Clone, Debug)]
+enum DirectUdpEndpointEntry {
+    Confirmed { endpoint: String, at: Instant },
+    DeferredPending { at: Instant },
+}
+
+impl DirectUdpEndpointEntry {
+    fn is_fresh(&self) -> bool {
+        match self {
+            Self::Confirmed { at, .. } => at.elapsed() < DIRECT_UDP_ENDPOINT_TTL,
+            Self::DeferredPending { at } => at.elapsed() < DIRECT_UDP_DEFERRED_TTL,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CachedDirectClaimedPolicy {
@@ -108,10 +127,11 @@ pub(crate) struct WarmPoolCache {
     /// Singleflight lock coalescing cold/expired `used_direct_udp_ports` LIST
     /// refreshes so a 100-way burst executes one Service LIST instead of 100.
     direct_udp_refresh: tokio::sync::Mutex<()>,
-    /// Public `ip:port` endpoints of direct-UDP LoadBalancer Services confirmed
-    /// created by this replica, keyed by `(namespace, environment_id)`, so
-    /// immediate `BindWorkspace` grants avoid redundant `GET Service` reads.
-    direct_udp_endpoints: Mutex<HashMap<PoolKey, (String, Instant)>>,
+    /// Public `ip:port` endpoints (or deferred-pending markers) of direct-UDP
+    /// LoadBalancer Services owned by this replica, keyed by
+    /// `(namespace, environment_id)`, so immediate `BindWorkspace` grants
+    /// avoid redundant `GET Service` reads.
+    direct_udp_endpoints: Mutex<HashMap<PoolKey, DirectUdpEndpointEntry>>,
     direct_claimed_policies: Mutex<HashMap<String, CachedDirectClaimedPolicy>>,
     /// Singleflight lock coalescing `cw-direct-warm-claimed` NetworkPolicy GETs
     /// across a burst so 100 creates share one lookup per TTL window.
@@ -344,14 +364,61 @@ impl WarmPoolCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= MAX_CACHED_DIRECT_UDP_ENDPOINTS {
-            guard.retain(|_, (_, at)| at.elapsed() < DIRECT_UDP_ENDPOINT_TTL);
+            guard.retain(|_, entry| entry.is_fresh());
         }
         if guard.len() < MAX_CACHED_DIRECT_UDP_ENDPOINTS {
             guard.insert(
                 key(namespace, &rendering.environment_id),
-                (endpoint, Instant::now()),
+                DirectUdpEndpointEntry::Confirmed {
+                    endpoint,
+                    at: Instant::now(),
+                },
             );
         }
+    }
+
+    pub(crate) fn mark_direct_udp_endpoint_deferred(&self, namespace: &str, environment_id: &str) {
+        let mut guard = self
+            .direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_CACHED_DIRECT_UDP_ENDPOINTS {
+            guard.retain(|_, entry| entry.is_fresh());
+        }
+        if guard.len() < MAX_CACHED_DIRECT_UDP_ENDPOINTS {
+            guard.insert(
+                key(namespace, environment_id),
+                DirectUdpEndpointEntry::DeferredPending { at: Instant::now() },
+            );
+        }
+    }
+
+    pub(crate) fn clear_deferred_direct_udp_endpoint(&self, namespace: &str, environment_id: &str) {
+        let mut guard = self
+            .direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cache_key = key(namespace, environment_id);
+        if matches!(
+            guard.get(&cache_key),
+            Some(DirectUdpEndpointEntry::DeferredPending { .. })
+        ) {
+            guard.remove(&cache_key);
+        }
+    }
+
+    pub(crate) fn is_direct_udp_endpoint_deferred(
+        &self,
+        namespace: &str,
+        environment_id: &str,
+    ) -> bool {
+        self.direct_udp_endpoints
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key(namespace, environment_id))
+            .is_some_and(|entry| {
+                matches!(entry, DirectUdpEndpointEntry::DeferredPending { .. }) && entry.is_fresh()
+            })
     }
 
     pub(crate) fn cached_direct_udp_endpoint(
@@ -363,8 +430,12 @@ impl WarmPoolCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&key(namespace, environment_id))
-            .filter(|(_, at)| at.elapsed() < DIRECT_UDP_ENDPOINT_TTL)
-            .map(|(endpoint, _)| endpoint.clone())
+            .and_then(|entry| match entry {
+                DirectUdpEndpointEntry::Confirmed { endpoint, .. } if entry.is_fresh() => {
+                    Some(endpoint.clone())
+                }
+                _ => None,
+            })
     }
 
     /// Acquires the singleflight guard around a cold/stale direct-UDP Service LIST.
@@ -605,25 +676,82 @@ pub(crate) async fn ensure_create_access(
     Ok(())
 }
 
+/// Whether a fresh direct warm-Pod create may defer `cw-tailnet-udp-<env>`
+/// Service creation asynchronously post-`running`.
+///
+/// Safe only in broker mode on `standard` where `pod-runtime`'s
+/// `HostTailnetGuard` runs `sync_direct_udp_endpoints` with
+/// `DIRECT_UDP_EMPTY_REFRESH_BACKOFF` (`[500ms, 1s, 2s, 4s, 8s]`), so empty
+/// endpoints on initial `BindWorkspace` self-heal as soon as the deferred
+/// Service lands without stalling DERP connectivity or falling back
+/// permanently. Non-broker creates keep synchronous pre-bind creation.
+pub(crate) fn can_defer_direct_udp_service(rendering: &TemplateOpts) -> bool {
+    rendering.hosted_egress.is_some()
+        && rendering.direct_udp_lb_enabled
+        && !rendering.direct_udp_lb_ip.trim().is_empty()
+        && rendering.runtime_profile_spec().profile
+            == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+}
+
 /// Ensures only the bind-required direct-UDP Service before `BindWorkspace` on
 /// a direct warm create (`cw-daemon-<env>` and `cw-daemon-net-<env>` run
 /// overlapped with `bound -> access_ready`, or `cw-daemon-<env>` is deferred
-/// post-`running` once `cw-direct-warm-claimed` is verified).
+/// post-`running` once `cw-direct-warm-claimed` is verified). When
+/// [`can_defer_direct_udp_service`] holds, marks the endpoint deferred-pending
+/// and returns [`crate::runtime::PreBindAccess::DirectUdpDeferred`] with zero
+/// synchronous K8s writes.
 pub(crate) async fn ensure_pre_bind_create_access(
+    cache: &Arc<WarmPoolCache>,
+    client: &kube::Client,
+    namespace: &str,
+    rendering: TemplateOpts,
+) -> anyhow::Result<crate::runtime::PreBindAccess> {
+    if can_defer_direct_udp_service(&rendering) {
+        cache.mark_direct_udp_endpoint_deferred(namespace, &rendering.environment_id);
+        return Ok(crate::runtime::PreBindAccess::DirectUdpDeferred);
+    }
+    let sandboxes = SandboxClient::new(client.clone(), namespace);
+    let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
+    sandboxes.ensure_pre_bind_access_stack(&rendering).await?;
+    cache.record_direct_udp_endpoint(namespace, &rendering);
+    Ok(crate::runtime::PreBindAccess::Complete)
+}
+
+/// Creates a deferred `cw-tailnet-udp-<env>` LoadBalancer Service on the
+/// low-concurrency background lane post-`running`, recording its confirmed
+/// `ip:port` in `cache` on success or clearing the deferred-pending marker on
+/// failure so subsequent `RefreshAccess` calls read live.
+pub(crate) async fn ensure_deferred_direct_udp_service(
     cache: &Arc<WarmPoolCache>,
     client: &kube::Client,
     namespace: &str,
     rendering: TemplateOpts,
 ) -> anyhow::Result<()> {
     let sandboxes = SandboxClient::new(client.clone(), namespace);
-    let rendering = resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await?;
-    sandboxes.ensure_pre_bind_access_stack(&rendering).await?;
+    let env_id = rendering.environment_id.clone();
+    let rendering = match resolve_create_access_opts(cache, &sandboxes, namespace, rendering).await
+    {
+        Ok(rendering) => rendering,
+        Err(error) => {
+            cache.clear_deferred_direct_udp_endpoint(namespace, &env_id);
+            return Err(error);
+        }
+    };
+    if let Err(error) = sandboxes
+        .ensure_direct_udp_service_background(&rendering)
+        .await
+    {
+        cache.clear_deferred_direct_udp_endpoint(namespace, &env_id);
+        return Err(error);
+    }
     cache.record_direct_udp_endpoint(namespace, &rendering);
     Ok(())
 }
 
 /// Returns the environment's direct-UDP endpoint from `cache` when freshly
-/// confirmed created by this replica, otherwise reads the live Service.
+/// confirmed created by this replica, returns empty immediately without a
+/// `GET Service` when freshly marked deferred-pending on this replica, and
+/// otherwise reads the live Service.
 pub(crate) async fn direct_udp(
     cache: &Arc<WarmPoolCache>,
     client: &kube::Client,
@@ -632,6 +760,9 @@ pub(crate) async fn direct_udp(
 ) -> Vec<String> {
     if let Some(endpoint) = cache.cached_direct_udp_endpoint(&placement.namespace, environment_id) {
         return vec![endpoint];
+    }
+    if cache.is_direct_udp_endpoint_deferred(&placement.namespace, environment_id) {
+        return Vec::new();
     }
     attestation::direct_udp_endpoints(client, &placement.namespace, environment_id).await
 }

@@ -1298,6 +1298,8 @@ pub(crate) async fn release_workspace_binding(
     let released =
         release_absent_binding(guard.transaction(), authority.environment_id(), &pod_uid).await?;
     guard.commit().await?;
+    runtime.invalidate_pod_attestation(&pod_uid);
+    runtime.invalidate_pod_name_attestation(&namespace, &pod_name);
     Ok(released)
 }
 
@@ -1334,6 +1336,8 @@ pub(crate) async fn release_binding_if_pod_absent(
         .await?;
     let released = release_absent_binding(&mut tx, &environment_id, pod_uid).await?;
     tx.commit().await?;
+    runtime.invalidate_pod_attestation(pod_uid);
+    runtime.invalidate_pod_name_attestation(&namespace, &pod_name);
     if !released {
         return Ok(RecordResult::Unchanged);
     }

@@ -99,10 +99,10 @@ impl WorkspaceBindingState {
                 .review_slot()
                 .await
                 .ok_or(MintRefusal::ResourceExhausted)?;
-            self.review(headers).await?
+            self.review_live(headers).await?
         };
         self.in_sandbox_namespace(&identity)?;
-        let caller = self.attest(identity, peer, None).await?;
+        let caller = self.attest_live(identity, peer, None).await?;
         let bound = self.bound_caller(caller).await?;
         still_valid(&bound.caller.identity)?;
 

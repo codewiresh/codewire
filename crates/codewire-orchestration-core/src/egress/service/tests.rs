@@ -1319,23 +1319,39 @@ async fn a_watch_rides_out_a_few_failed_kubernetes_reads_but_not_more() {
 async fn admits_from_one_peer_are_limited_before_any_guest_review_is_spent() {
     let cluster = Cluster::healthy();
     let app = app(&cluster);
-    let call = |app: axum::Router| async move {
+    let call_with_guest_token = |app: axum::Router, guest_token: String| async move {
+        let mut body = admit_body();
+        body["guestToken"] = json!(guest_token);
         let request = Request::post("/codewire.internal.v1.EgressService/Admit")
             .header("content-type", "application/json")
             .header(AUTHORIZATION, format!("Bearer {}", token()))
-            .body(Body::from(serde_json::to_vec(&admit_body()).unwrap()))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap();
         app.oneshot(request).await.unwrap().status()
     };
+    let guest_tok = token();
     let limit = codewire_egress_node::replacement::STARTS_PER_WINDOW;
     for _ in 0..limit {
-        assert_eq!(call(app.clone()).await, StatusCode::OK);
+        assert_eq!(
+            call_with_guest_token(app.clone(), guest_tok.clone()).await,
+            StatusCode::OK
+        );
     }
-    assert_eq!(cluster.guest_reviews.load(Ordering::SeqCst), limit);
-    assert_eq!(call(app.clone()).await, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         cluster.guest_reviews.load(Ordering::SeqCst),
-        limit,
+        1,
+        "repeated admits for the same valid guest token reuse the short-TTL positive review cache"
+    );
+    // An over-limit start carrying a brand-new uncached guest token must still
+    // be refused before touching TokenReview.
+    let uncached_token = format!("{guest_tok}extra");
+    assert_eq!(
+        call_with_guest_token(app.clone(), uncached_token).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        cluster.guest_reviews.load(Ordering::SeqCst),
+        1,
         "the limited start spent no guest review"
     );
 }

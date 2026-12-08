@@ -591,6 +591,13 @@ async fn stop_previous_pod_only(
     authority: &ActivityAuthority,
 ) -> anyhow::Result<()> {
     if crate::sandbox::direct_pool::is_direct_claim_name(&previous.claim_name) {
+        runtime.invalidate_environment_attestation(Some(&previous.namespace), &env.id);
+        if !previous.pod_name.trim().is_empty() {
+            runtime.invalidate_pod_name_attestation(&previous.namespace, &previous.pod_name);
+        }
+        if let Some(pod_uid) = previous.pod_uid.as_deref() {
+            runtime.invalidate_pod_attestation(pod_uid);
+        }
         if !previous.pod_name.trim().is_empty()
             && let Some(kube) = kube
         {

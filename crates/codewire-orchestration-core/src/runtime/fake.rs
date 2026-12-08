@@ -93,6 +93,9 @@ pub struct FakeRuntimeDriver {
     /// When true, `ensure_access` and `ensure_access_for_create` succeed and
     /// record their method name in `ensure_access_calls`.
     pub ensure_access_ok: Mutex<bool>,
+    /// When true, `ensure_pre_bind_access_for_create` returns
+    /// [`PreBindAccess::DirectUdpDeferred`].
+    pub defer_direct_udp_service: Mutex<bool>,
     /// When true, `ensure_daemon_service_for_create` returns
     /// [`PostBindAccess::DaemonServiceDeferred`].
     pub defer_daemon_service: Mutex<bool>,
@@ -100,6 +103,8 @@ pub struct FakeRuntimeDriver {
     pub ensure_access_calls: Mutex<Vec<&'static str>>,
     /// Recorded `apply_deferred_daemon_service` operations, in order.
     pub deferred_daemon_service_ops: Mutex<Vec<(String, DeferredDaemonServiceOp)>>,
+    /// Recorded `apply_deferred_direct_udp_service` operations, in order.
+    pub deferred_direct_udp_service_ops: Mutex<Vec<(String, DeferredDaemonServiceOp)>>,
     /// Environments whose re-apply never answers.
     pub reapply_hangs: Mutex<Vec<String>>,
     /// What a read of a `standard` member's runtime log returns.
@@ -1182,14 +1187,18 @@ impl RuntimeAccess for FakeRuntimeDriver {
         &self,
         placement: &Placement,
         _intent: &RenderingIntent,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<super::PreBindAccess> {
         self.placements.lock().unwrap().push(placement.clone());
         self.ensure_access_calls
             .lock()
             .unwrap()
             .push("ensure_pre_bind_access_for_create");
         if *self.ensure_access_ok.lock().unwrap() {
-            return Ok(());
+            return Ok(if *self.defer_direct_udp_service.lock().unwrap() {
+                super::PreBindAccess::DirectUdpDeferred
+            } else {
+                super::PreBindAccess::Complete
+            });
         }
         anyhow::bail!("not scripted")
     }
@@ -1222,6 +1231,23 @@ impl RuntimeAccess for FakeRuntimeDriver {
     ) -> anyhow::Result<()> {
         self.placements.lock().unwrap().push(placement.clone());
         self.deferred_daemon_service_ops
+            .lock()
+            .unwrap()
+            .push((intent.identity.environment_id.clone(), op));
+        if *self.ensure_access_ok.lock().unwrap() {
+            return Ok(());
+        }
+        anyhow::bail!("not scripted")
+    }
+
+    async fn apply_deferred_direct_udp_service(
+        &self,
+        placement: &Placement,
+        intent: &RenderingIntent,
+        op: DeferredDaemonServiceOp,
+    ) -> anyhow::Result<()> {
+        self.placements.lock().unwrap().push(placement.clone());
+        self.deferred_direct_udp_service_ops
             .lock()
             .unwrap()
             .push((intent.identity.environment_id.clone(), op));
