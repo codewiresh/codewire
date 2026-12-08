@@ -72,5 +72,6 @@ pub(super) fn create_body(
         visibility: crate::api::environments::EnvironmentVisibility::from_create_proto(
             request.visibility,
         )?,
+        inline_created_audit: None,
     })
 }

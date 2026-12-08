@@ -376,6 +376,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 daemon_msg_meta: None,
                 accepted: Some(std::time::Duration::from_millis(350)),
                 org_mutation_lease_id: None,
+                created_audit_event: None,
             },
         )
         .await?
@@ -430,6 +431,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 daemon_msg_meta: None,
                 accepted: Some(std::time::Duration::from_millis(350)),
                 org_mutation_lease_id: None,
+                created_audit_event: None,
             },
         )
         .await?
@@ -468,6 +470,7 @@ async fn db_commit_direct_create_tx3_fast_paths_noop_setup_and_defers_real_setup
                 daemon_msg_meta: None,
                 accepted: None,
                 org_mutation_lease_id: None,
+                created_audit_event: None,
             },
         )
         .await?
@@ -778,6 +781,7 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
     let result = async {
         db.user(CREATOR).await?;
         db.organization(ORGANIZATION).await?;
+        crate::audit::store::ensure_partitions(&db.pool).await?;
 
         let seed = |env_id: &str, pod_uid: &str, pvc_uid: &str, spec: codewire_project::ProjectSpec| {
             let pool = db.pool.clone();
@@ -874,6 +878,20 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
             OrganizationMutationClass::EnvironmentRuntimeDispatch,
         )
         .await?;
+        let noop_audit = crate::audit::Event::once(
+            ORGANIZATION,
+            env_noop,
+            crate::audit::Actor::ApiKey {
+                id: "key-1".into(),
+                name: "ci-runner".into(),
+            },
+            chrono::Utc::now(),
+            crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
+                preset: None,
+                from_snapshot: None,
+                forked_from_environment: None,
+            }),
+        );
         let out_noop = commit_direct_create_tx3(
             &auth_noop,
             DirectCreateTx3Input {
@@ -885,12 +903,23 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                 daemon_msg_meta: None,
                 accepted: None,
                 org_mutation_lease_id: Some(lease_noop.id.clone()),
+                created_audit_event: Some(noop_audit),
             },
         )
         .await?;
         ensure!(out_noop.handover.setup_completed());
         ensure!(out_noop.handover.inline_claim_marked_done());
         ensure!(out_noop.org_mutation_lease_released);
+        ensure!(out_noop.created_audit_recorded);
+
+        let audit_noop: (String, String, Option<String>) = sqlx::query_as(
+            "SELECT action, actor_type, actor_label FROM sandbox_audit_events \
+              WHERE environment_id = $1",
+        )
+        .bind(env_noop)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(audit_noop == ("created".into(), "api_key".into(), Some("ci-runner".into())));
 
         let claim_run: String = sqlx::query_scalar(
             "SELECT workflow_run_id FROM environment_operation_generation_claims \
@@ -927,6 +956,20 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
             OrganizationMutationClass::EnvironmentRuntimeDispatch,
         )
         .await?;
+        let real_audit = crate::audit::Event::once(
+            ORGANIZATION,
+            env_real,
+            crate::audit::Actor::ApiKey {
+                id: "key-1".into(),
+                name: "ci-runner".into(),
+            },
+            chrono::Utc::now(),
+            crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
+                preset: None,
+                from_snapshot: None,
+                forked_from_environment: None,
+            }),
+        );
         let out_real = commit_direct_create_tx3(
             &auth_real,
             DirectCreateTx3Input {
@@ -938,12 +981,21 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
                 daemon_msg_meta: None,
                 accepted: None,
                 org_mutation_lease_id: Some(lease_real.id.clone()),
+                created_audit_event: Some(real_audit),
             },
         )
         .await?;
         ensure!(!out_real.handover.setup_completed());
         ensure!(!out_real.handover.inline_claim_marked_done());
         ensure!(!out_real.org_mutation_lease_released);
+        ensure!(!out_real.created_audit_recorded);
+        let audit_real_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sandbox_audit_events WHERE environment_id = $1",
+        )
+        .bind(env_real)
+        .fetch_one(&db.pool)
+        .await?;
+        ensure!(audit_real_count == 0);
 
         let claim_run_real: String = sqlx::query_scalar(
             "SELECT workflow_run_id FROM environment_operation_generation_claims \
@@ -960,6 +1012,58 @@ async fn db_commit_direct_create_tx3_folds_inline_claim_and_org_lease_release() 
         .fetch_one(&db.pool)
         .await?;
         ensure!(lease_state_real == "active");
+
+        // 3. Audit failure inside TX3 savepoint fails soft without aborting TX3.
+        let env_soft = "77777777-7777-4777-8777-777777777777";
+        let pod_soft = "aaaa7777-7777-4777-8777-777777777777";
+        let (auth_soft, slot_soft) = seed(
+            env_soft,
+            pod_soft,
+            "bbbb7777-7777-4777-8777-777777777777",
+            codewire_project::ProjectSpec::default(),
+        )
+        .await?;
+        let unpartitioned_time = chrono::DateTime::parse_from_rfc3339("2099-01-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let bad_audit = crate::audit::Event::once(
+            ORGANIZATION,
+            env_soft,
+            crate::audit::Actor::ApiKey {
+                id: "key-1".into(),
+                name: "ci-runner".into(),
+            },
+            unpartitioned_time,
+            crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
+                preset: None,
+                from_snapshot: None,
+                forked_from_environment: None,
+            }),
+        );
+        let out_soft = commit_direct_create_tx3(
+            &auth_soft,
+            DirectCreateTx3Input {
+                slot: slot_soft,
+                proven_pod_uid: pod_soft.into(),
+                gateway_meta: None,
+                daemon_ready: true,
+                defaults_generation: Some(1),
+                daemon_msg_meta: None,
+                accepted: None,
+                org_mutation_lease_id: None,
+                created_audit_event: Some(bad_audit),
+            },
+        )
+        .await?;
+        ensure!(out_soft.handover.setup_completed());
+        ensure!(out_soft.handover.inline_claim_marked_done());
+        ensure!(!out_soft.created_audit_recorded);
+        let soft_state: String =
+            sqlx::query_scalar("SELECT state FROM environments WHERE id = $1")
+                .bind(env_soft)
+                .fetch_one(&db.pool)
+                .await?;
+        ensure!(soft_state == "running");
         Ok(())
     }
     .await;

@@ -10,6 +10,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, atomic::AtomicBool};
 use std::time::Duration;
 
 use codewire_server_core::error::{AppError, AppResult};
@@ -28,8 +29,8 @@ use crate::worker::activity_authority::{
     ActivityAuthority, inline_create_active_run_id, is_authority_lost,
 };
 use crate::worker::create::direct_warm::{
-    DirectWarmInsertLease, DirectWarmPoolTarget, PreLeasedDirectSlot, has_ready_direct_slot,
-    match_direct_warm_pool, record_preleased_direct_slot_committed,
+    DirectWarmInsertLease, DirectWarmPoolTarget, InlineCreatedAudit, PreLeasedDirectSlot,
+    has_ready_direct_slot, match_direct_warm_pool, record_preleased_direct_slot_committed,
     try_claim_and_lease_direct_slot_in_tx, try_direct_warm_create,
     try_direct_warm_create_preleased,
 };
@@ -212,7 +213,7 @@ impl InlineWarmPrefetch {
 
 /// Builds a candidate generation-1 [`EnvironmentRow`] in memory from the exact
 /// row inserted on the plain-create path and the locked organization flags.
-pub(crate) fn build_plain_inline_row(
+pub(super) fn build_plain_inline_row(
     env: &Environment,
     org_state: &OrgQuotaState,
     runtime: &RecordedRuntime,
@@ -240,6 +241,41 @@ pub(crate) fn build_plain_inline_row(
     .map(Box::new)
 }
 
+/// Caller-supplied `Created` audit actor that direct-create `TX3` can commit
+/// atomically alongside `creating -> running` (#7140).
+#[derive(Debug, Clone)]
+pub struct PendingCreatedAudit {
+    actor: crate::audit::Actor,
+    recorded: Arc<AtomicBool>,
+}
+
+impl PendingCreatedAudit {
+    pub(crate) fn new(actor: crate::audit::Actor) -> (Self, Arc<AtomicBool>) {
+        let recorded = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                actor,
+                recorded: Arc::clone(&recorded),
+            },
+            recorded,
+        )
+    }
+
+    fn into_inline(self, env: &Environment) -> Option<InlineCreatedAudit> {
+        if env.preset_id.is_some() && env.preset_name.is_none() {
+            return None;
+        }
+        let what = crate::audit::What::Lifecycle(crate::audit::Lifecycle::Created {
+            preset: env.preset_name.clone(),
+            from_snapshot: None,
+            forked_from_environment: None,
+        });
+        let event =
+            crate::audit::Event::once(&env.org_id, &env.id, self.actor, chrono::Utc::now(), what);
+        Some(InlineCreatedAudit::new(event, self.recorded))
+    }
+}
+
 /// Attempts the inline warm-pool create fast path for a freshly inserted
 /// environment. Safe to call on every sandbox create: returns `NotCandidate`
 /// in sub-millisecond time whenever no cached pre-attested warm member matches.
@@ -252,6 +288,7 @@ pub(crate) async fn try_inline_warm_create(
     env: &Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
     let Some(wctx) = state.inline_worker.as_ref() else {
         return InlineWarmOutcome::NotCandidate;
@@ -262,7 +299,7 @@ pub(crate) async fn try_inline_warm_create(
     {
         return InlineWarmOutcome::NotCandidate;
     }
-    try_inline_warm_create_boxed(wctx, env, prefetch, org_mutation_lease).await
+    try_inline_warm_create_boxed(wctx, env, prefetch, org_mutation_lease, pending_audit).await
 }
 
 #[inline(never)]
@@ -271,12 +308,14 @@ fn try_inline_warm_create_boxed<'a>(
     env: &'a Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&'a OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> Pin<Box<dyn Future<Output = InlineWarmOutcome> + Send + 'a>> {
     Box::pin(try_inline_warm_create_inner(
         wctx,
         env,
         prefetch,
         org_mutation_lease,
+        pending_audit,
     ))
 }
 
@@ -339,6 +378,7 @@ async fn try_inline_warm_create_inner(
     env: &Environment,
     prefetch: Option<Box<InlineWarmPrefetch>>,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
     let Some(runtime) = wctx.runtime.as_deref() else {
         return InlineWarmOutcome::NotCandidate;
@@ -350,6 +390,7 @@ async fn try_inline_warm_create_inner(
                 env,
                 *preleased,
                 org_mutation_lease,
+                pending_audit,
             )
             .await;
         }
@@ -500,9 +541,11 @@ async fn try_inline_warm_create_inner(
 async fn finish_preleased_direct_inline_create(
     wctx: &WorkerContext,
     env: &Environment,
-    preleased: PreLeasedDirectSlot,
+    mut preleased: PreLeasedDirectSlot,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
+    pending_audit: Option<PendingCreatedAudit>,
 ) -> InlineWarmOutcome {
+    preleased.created_audit = pending_audit.and_then(|pending| pending.into_inline(env));
     let authority = preleased.authority.clone();
     let create_payload = JobPayload {
         tenant_id: env.org_id.clone(),
@@ -690,6 +733,10 @@ mod tests {
         std::mem::size_of::<R>()
     }
 
+    fn size_of_return5<A, B, C, D, E, R>(_: fn(A, B, C, D, E) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+
     /// Regression guard: `create_environment_core` and `try_inline_warm_create`
     /// run inside unoptimized test-archive builds on Tokio's 2 MiB worker
     /// stacks, so the inline warm-create worker futures must stay boxed behind
@@ -697,7 +744,7 @@ mod tests {
     #[test]
     fn inline_warm_and_create_futures_stay_bounded_on_the_stack() {
         let create_core_bytes = size_of_return4(crate::api::create::create_environment_core);
-        let inline_bytes = size_of_return4(try_inline_warm_create);
+        let inline_bytes = size_of_return5(try_inline_warm_create);
         assert!(
             create_core_bytes < 16 * 1024,
             "create_environment_core future grew to {create_core_bytes} bytes"

@@ -157,21 +157,21 @@ impl proto::EnvironmentService for EnvironmentConnectService {
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
         let mut body = create_body(request).map_err(|error| environment_rpc_error(&error, &ctx))?;
         body.confirmed_with = confirmed_with(credential);
+        let (pending_audit, audit_done) =
+            super::audit::pending_created_audit(Some(credential)).unzip();
+        body.inline_created_audit = pending_audit;
         let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
             .map_err(|error| environment_rpc_error(&error, &ctx))?;
-        let created =
-            super::audit::created(&self.state.pool, environment.preset_id.as_deref()).await;
-        super::audit::record_action(
+        super::audit::record_created_if_needed(
             &self.state.pool,
-            auth_context(&ctx).ok(),
+            Some(credential),
             &user,
             &org_id,
-            &environment.id,
-            created,
+            &environment,
+            audit_done.as_deref(),
         )
         .await;
-
         connectrpc::Response::ok(proto::CreateEnvironmentResponse {
             environment: Some(
                 proto_environment(

@@ -124,10 +124,10 @@ pub async fn record(connection: &mut PgConnection, event: &Event) -> Result<(), 
     let columns = event.what.columns(&actor_key(event))?;
     if columns.folds {
         add_to_fold(connection, event, &columns).await?;
+        notify(connection, &event.org_id, &event.environment_id).await
     } else {
-        insert_event(connection, event, &columns).await?;
+        insert_event_and_notify(connection, event, &columns).await
     }
-    notify(connection, &event.org_id, &event.environment_id).await
 }
 
 /// Tells live watches the environment's log changed, as part of the write's
@@ -145,17 +145,24 @@ async fn notify(
     Ok(())
 }
 
-async fn insert_event(
+/// Inserts a non-folding audit event and emits `audit_changes` in one Postgres
+/// round-trip so callers outside an explicit transaction avoid an extra
+/// `pg_notify` commit (#7140).
+async fn insert_event_and_notify(
     connection: &mut PgConnection,
     event: &Event,
     columns: &Columns,
 ) -> Result<(), AuditError> {
     let actor = actor_columns(&event.actor);
     sqlx::query(
-        "INSERT INTO sandbox_audit_events (org_id, environment_id, kind, action, subject, \
-         first_at, last_at, count, actor_type, actor_id, actor_label, actor_role, client_ip, \
-         detail) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::inet, $14)",
+        "WITH ins AS ( \
+           INSERT INTO sandbox_audit_events (org_id, environment_id, kind, action, subject, \
+           first_at, last_at, count, actor_type, actor_id, actor_label, actor_role, client_ip, \
+           detail) \
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::inet, $14) \
+           RETURNING 1 \
+         ) \
+         SELECT pg_notify('audit_changes', $15) FROM ins",
     )
     .bind(&event.org_id)
     .bind(&event.environment_id)
@@ -171,6 +178,7 @@ async fn insert_event(
     .bind(actor.role)
     .bind(event.client_ip.map(|ip| ip.to_string()))
     .bind(&columns.detail)
+    .bind(format!("{}:{}", event.org_id, event.environment_id))
     .execute(connection)
     .await?;
     Ok(())

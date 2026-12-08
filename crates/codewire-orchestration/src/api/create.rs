@@ -101,12 +101,12 @@ pub struct CreateEnvironmentBody {
     pub tailscale: Option<super::tailscale_connections::CreateEnvironmentTailscaleInput>,
     /// Its labels. A create from a snapshot takes only these.
     pub labels: super::environment_labels::Labels,
-    /// Sandbox visibility (`private` by default, or `organization`).
+    /// Sandbox visibility (`private` or `organization`).
     pub visibility: super::environments::EnvironmentVisibility,
+    pub inline_created_audit: Option<inline_warm::PendingCreatedAudit>,
 }
 
-/// Mirrors `api.Preset` (the slice the create flow consumes; the full
-/// wire shape comes with the presets endpoints).
+/// Mirrors `api.Preset` (the slice the create flow consumes).
 #[derive(Debug, Clone, Default)]
 pub struct Preset {
     pub id: String,
@@ -115,9 +115,7 @@ pub struct Preset {
     pub official: bool,
     pub default_ttl_seconds: Option<i32>,
     pub project_spec: codewire_project::ProjectSpec,
-    /// `(image_ref, sandbox_template_name)` loaded alongside the preset row so
-    /// inline warm-create candidate checks do not re-query
-    /// `sandbox_template_config`.
+    /// `(image_ref, sandbox_template_name)` loaded with the preset row.
     pub sandbox_template_config: Option<(String, String)>,
 }
 
@@ -1880,6 +1878,7 @@ pub(crate) async fn create_environment_core(
                     &env,
                     prefetch,
                     Some(org_mutation_lease.as_ref()),
+                    body.inline_created_audit.take(),
                 )
                 .await;
                 if let inline_warm::InlineWarmOutcome::Completed(updated) = inline {
@@ -1910,7 +1909,7 @@ pub(crate) async fn create_environment_core(
 }
 
 mod create_defaults;
-mod inline_warm;
+pub(crate) mod inline_warm;
 pub(crate) mod source_snapshot;
 pub(crate) mod timeouts;
 

@@ -10,7 +10,7 @@ mod bound;
 mod event;
 pub mod store;
 
-pub use actor::actor;
+pub use actor::{actor, api_key_actor};
 pub use bound::SUBJECT_BOUND;
 pub use event::{
     Actor, Credentials, Kind, Lifecycle, PlatformReason, Policy, Protocol, Refusal,

@@ -921,6 +921,7 @@ mod tests {
     fn a_key_carries_its_permissions_and_a_sign_in_carries_none() {
         let key = |permissions| CredentialContext::ApiKey {
             key_id: "key".into(),
+            key_name: None,
             scopes: Vec::new(),
             permissions,
         };

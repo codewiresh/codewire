@@ -63,9 +63,11 @@ mod tx3;
 #[cfg(test)]
 pub(super) use atomic_lease::claim_and_lease_direct_slot_for_target_in_tx;
 pub use atomic_lease::{
-    DirectWarmInsertLease, PreLeasedDirectSlot, record_preleased_direct_slot_committed,
-    try_claim_and_lease_direct_slot_in_tx,
+    DirectWarmInsertLease, InlineCreatedAudit, PreLeasedDirectSlot,
+    record_preleased_direct_slot_committed, try_claim_and_lease_direct_slot_in_tx,
 };
+#[cfg(test)]
+use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};
 pub(super) use tx3::{DirectCreateTx3Input, commit_direct_create_tx3};
 
 use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
@@ -161,13 +163,7 @@ pub async fn try_direct_warm_create(
 }
 
 /// Continues an inline direct warm-Pod create whose slot and generation-1
-/// authority were already leased atomically inside `insert_environment`'s
-/// transaction.
-///
-/// When `org_mutation_lease` is provided and TX3 commits empty no-op setup
-/// inline, TX3 folds the organization mutation lease release directly into
-/// that commit and marks the handle released only after `tx.commit()`
-/// succeeds.
+/// authority were already leased atomically inside `insert_environment`.
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %preleased.row.id))]
 pub async fn try_direct_warm_create_preleased(
     ctx: &WorkerContext,
@@ -263,7 +259,7 @@ async fn execute_leased_direct_warm_create(
 
     let handover = finalize_direct_create(
         authority,
-        leased.slot,
+        leased,
         proven_pod_uid,
         gateway_elapsed,
         daemon_read,
@@ -298,6 +294,8 @@ struct LeasedDirectSlot {
     initial_bootstrap: CapturedBootstrap,
     already_stamped: bool,
     resumed: bool,
+    accepted_at: Option<std::time::Instant>,
+    created_audit: Option<InlineCreatedAudit>,
 }
 
 async fn lease_or_resume_direct_slot(
@@ -359,6 +357,8 @@ async fn lease_or_resume_direct_slot(
             initial_bootstrap,
             already_stamped,
             resumed: true,
+            accepted_at: None,
+            created_audit: None,
         }));
     }
 
@@ -451,6 +451,8 @@ async fn lease_or_resume_direct_slot(
         initial_bootstrap,
         already_stamped: false,
         resumed: false,
+        accepted_at: None,
+        created_audit: None,
     }))
 }
 
@@ -578,224 +580,10 @@ async fn commit_binding_and_prove(
     ))
 }
 
-fn can_fast_path_noop_setup(
-    env: &EnvironmentRow,
-    slot_pod_uid: &str,
-    proven_pod_uid: &str,
-    daemon_ready: bool,
-    defaults_generation: Option<i64>,
-) -> bool {
-    env.desired_state == "started"
-        && !super::super::setup::project_spec_has_setup(&env.project_spec)
-        && !proven_pod_uid.is_empty()
-        && proven_pod_uid == slot_pod_uid
-        && daemon_ready
-        && defaults_generation.is_some()
-}
-
-struct DirectCreateCommitEntries {
-    log_ids: Vec<String>,
-    log_phases: Vec<&'static str>,
-    log_statuses: Vec<&'static str>,
-    log_messages: Vec<String>,
-    log_metadatas: Vec<Option<serde_json::Value>>,
-    journal_ids: Vec<String>,
-    journal_kinds: Vec<&'static str>,
-    journal_actors: Vec<&'static str>,
-    journal_phases: Vec<&'static str>,
-    journal_statuses: Vec<&'static str>,
-    journal_from_states: Vec<Option<&'static str>>,
-    journal_to_states: Vec<Option<&'static str>>,
-    journal_checkpoints: Vec<Option<&'static str>>,
-    journal_reasons: Vec<String>,
-    journal_metadatas: Vec<Option<serde_json::Value>>,
-}
-
-impl DirectCreateCommitEntries {
-    fn build(
-        gateway_meta: Option<serde_json::Value>,
-        daemon_msg_meta: Option<(String, serde_json::Value)>,
-        accepted: Option<Duration>,
-        setup_completed_inline: bool,
-        positive_ttl: Option<i32>,
-    ) -> Self {
-        let transition_meta = serde_json::json!({
-            "kind": "state_transition",
-            "from": "creating",
-            "to": "running",
-        });
-        let started_meta = serde_json::json!({ "kind": "started_at" });
-
-        let mut entries = Self {
-            log_ids: vec![
-                uuid::Uuid::new_v4().simple().to_string(),
-                uuid::Uuid::new_v4().simple().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().simple().to_string(),
-            ],
-            log_phases: vec![
-                "access_ready",
-                "store_backend",
-                "lifecycle_transition",
-                "lifecycle_checkpoint",
-                "mark_running",
-            ],
-            log_statuses: vec![
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-            ],
-            log_messages: vec![
-                String::new(),
-                "Backend updated".to_owned(),
-                "state transition creating -> running".to_owned(),
-                "started timestamp recorded".to_owned(),
-                "Sandbox running".to_owned(),
-            ],
-            log_metadatas: vec![
-                gateway_meta,
-                None,
-                Some(transition_meta.clone()),
-                Some(started_meta.clone()),
-                None,
-            ],
-            journal_ids: vec![
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-                uuid::Uuid::new_v4().to_string(),
-            ],
-            journal_kinds: vec!["transition", "checkpoint", "checkpoint"],
-            journal_actors: vec!["lifecycle_service", "lifecycle_service", "worker"],
-            journal_phases: vec![
-                "lifecycle_transition",
-                "lifecycle_checkpoint",
-                "publish_setup",
-            ],
-            journal_statuses: vec!["completed", "completed", "completed"],
-            journal_from_states: vec![Some("creating"), None, None],
-            journal_to_states: vec![Some("running"), None, None],
-            journal_checkpoints: vec![None, Some("started_at"), Some("publish_setup")],
-            journal_reasons: vec![
-                "state transition creating -> running".to_owned(),
-                "started timestamp recorded".to_owned(),
-                "Starting setup".to_owned(),
-            ],
-            journal_metadatas: vec![Some(transition_meta), Some(started_meta), None],
-        };
-
-        if let Some((message, metadata)) = daemon_msg_meta {
-            let label = if message.is_empty() {
-                super::super::env_log::env_phase_label("daemon_ready").to_owned()
-            } else {
-                message
-            };
-            entries.push_log("daemon_ready", "completed", label, Some(metadata));
-        }
-        entries.push_log(
-            "publish_setup",
-            "completed",
-            super::super::env_log::env_phase_label("publish_setup").to_owned(),
-            None,
-        );
-
-        if setup_completed_inline {
-            let health_label = super::super::env_log::env_phase_label("health_check").to_owned();
-            let health_meta = Some(serde_json::json!({ "duration_ms": 0 }));
-            let config_label =
-                super::super::env_log::env_phase_label("configure_environment").to_owned();
-            let complete_meta = with_since_accepted(None, accepted);
-
-            entries.push_worker_checkpoint("health_check", "started", health_label.clone(), None);
-            entries.push_worker_checkpoint("health_check", "completed", health_label, health_meta);
-            entries.push_worker_checkpoint(
-                "configure_environment",
-                "started",
-                config_label.clone(),
-                None,
-            );
-            entries.push_worker_checkpoint(
-                "configure_environment",
-                "completed",
-                config_label,
-                None,
-            );
-            entries.push_worker_checkpoint(
-                "complete",
-                "completed",
-                "Setup complete".to_owned(),
-                complete_meta,
-            );
-
-            if let Some(ttl_seconds) = positive_ttl {
-                let ttl_message = format!("scheduled shutdown after ttl {ttl_seconds}s");
-                let ttl_meta = Some(serde_json::json!({
-                    "kind": "shutdown_at",
-                    "ttl_seconds": ttl_seconds,
-                }));
-                entries.push_log(
-                    "lifecycle_checkpoint",
-                    "completed",
-                    ttl_message.clone(),
-                    ttl_meta.clone(),
-                );
-                entries.journal_ids.push(uuid::Uuid::new_v4().to_string());
-                entries.journal_kinds.push("checkpoint");
-                entries.journal_actors.push("lifecycle_service");
-                entries.journal_phases.push("lifecycle_checkpoint");
-                entries.journal_statuses.push("completed");
-                entries.journal_from_states.push(None);
-                entries.journal_to_states.push(None);
-                entries.journal_checkpoints.push(Some("shutdown_at"));
-                entries.journal_reasons.push(ttl_message);
-                entries.journal_metadatas.push(ttl_meta);
-            }
-        }
-
-        entries
-    }
-
-    fn push_log(
-        &mut self,
-        phase: &'static str,
-        status: &'static str,
-        message: String,
-        metadata: Option<serde_json::Value>,
-    ) {
-        self.log_ids.push(uuid::Uuid::new_v4().simple().to_string());
-        self.log_phases.push(phase);
-        self.log_statuses.push(status);
-        self.log_messages.push(message);
-        self.log_metadatas.push(metadata);
-    }
-
-    fn push_worker_checkpoint(
-        &mut self,
-        phase: &'static str,
-        status: &'static str,
-        message: String,
-        metadata: Option<serde_json::Value>,
-    ) {
-        self.push_log(phase, status, message.clone(), metadata.clone());
-        self.journal_ids.push(uuid::Uuid::new_v4().to_string());
-        self.journal_kinds.push("checkpoint");
-        self.journal_actors.push("worker");
-        self.journal_phases.push(phase);
-        self.journal_statuses.push(status);
-        self.journal_from_states.push(None);
-        self.journal_to_states.push(None);
-        self.journal_checkpoints.push(Some(phase));
-        self.journal_reasons.push(message);
-        self.journal_metadatas.push(metadata);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn finalize_direct_create(
     authority: &ActivityAuthority,
-    slot: WarmPoolSlotRow,
+    leased: LeasedDirectSlot,
     proven_pod_uid: String,
     gateway_elapsed: Duration,
     daemon_read: DaemonRead,
@@ -803,15 +591,19 @@ async fn finalize_direct_create(
     profile: StartProfile,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,
 ) -> anyhow::Result<Option<CreateHandover>> {
-    // Overlap daemon readiness RPC with accepted-time read, then commit
-    // access_ready + store_backend + creating -> running + mark_started +
-    // daemon_ready + publish_setup (plus no-op setup completion, inline claim
-    // completion, and org mutation lease release when eligible) in one fenced
-    // transaction (TX3).
-    let (daemon, accepted) = tokio::join!(
-        daemon_read.finish(),
-        since_accepted(authority.pool(), env_id),
-    );
+    let LeasedDirectSlot {
+        slot,
+        accepted_at,
+        created_audit,
+        ..
+    } = leased;
+    let (daemon, accepted) = match accepted_at {
+        Some(started) => (daemon_read.finish().await, Some(started.elapsed())),
+        None => tokio::join!(
+            daemon_read.finish(),
+            since_accepted(authority.pool(), env_id)
+        ),
+    };
     observe_create_stage(
         StartStage::AccessReady,
         StartPath::Warm,
@@ -834,15 +626,16 @@ async fn finalize_direct_create(
         })),
         accepted,
     );
-    let mut defaults_generation = None;
-    let mut daemon_ready = false;
-    let mut daemon_msg_meta = None;
-    if let Some(daemon) = daemon {
-        daemon_ready = daemon.state == "ready";
-        defaults_generation = daemon.defaults_generation;
-        daemon_msg_meta = Some(super::super::setup::daemon_ready_log(&daemon));
-    }
-
+    let (daemon_ready, defaults_generation, daemon_msg_meta) = match daemon {
+        Some(d) => (
+            d.state == "ready",
+            d.defaults_generation,
+            Some(super::super::setup::daemon_ready_log(&d)),
+        ),
+        None => (false, None, None),
+    };
+    let (created_audit_event, created_audit_done) =
+        created_audit.map(InlineCreatedAudit::into_parts).unzip();
     let committed = commit_direct_create_tx3(
         authority,
         DirectCreateTx3Input {
@@ -854,6 +647,7 @@ async fn finalize_direct_create(
             daemon_msg_meta,
             accepted,
             org_mutation_lease_id: org_mutation_lease.map(|handle| handle.lease_id().to_owned()),
+            created_audit_event,
         },
     )
     .await?;
@@ -862,8 +656,12 @@ async fn finalize_direct_create(
     {
         lease_handle.mark_released_atomically();
     }
+    if committed.created_audit_recorded
+        && let Some(done) = created_audit_done
+    {
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
     let handover = committed.handover;
-
     if handover.setup_completed() {
         if let Some(since) = accepted {
             record_create_milestone(
@@ -879,7 +677,6 @@ async fn finalize_direct_create(
             "environment.setup completed inline in direct create"
         );
     }
-
     Ok(Some(handover))
 }
 

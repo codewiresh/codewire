@@ -177,6 +177,9 @@ pub enum CredentialContext {
     },
     ApiKey {
         key_id: String,
+        /// Display name loaded alongside authentication so audit recorders do
+        /// not repeat `SELECT name FROM api_keys` on every request (#7140).
+        key_name: Option<String>,
         /// Reserved API-key labels. They are intentionally not interpreted as
         /// OAuth scopes or as permissions.
         scopes: Vec<String>,
@@ -777,6 +780,7 @@ struct SessionAuthRow {
 #[derive(sqlx::FromRow)]
 struct ApiKeyAuthRow {
     id: String,
+    name: String,
     user_id: String,
     org_id: String,
     scopes: Vec<String>,
@@ -798,6 +802,7 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
     let row: Option<ApiKeyAuthRow> = sqlx::query_as(
         r#"
         SELECT a.id,
+               a.name,
                a.user_id,
                a.org_id,
                a.scopes,
@@ -837,6 +842,7 @@ async fn authenticate_api_key(pool: &PgPool, full_token: &str) -> Result<Authent
         },
         credential: CredentialContext::ApiKey {
             key_id: row.id,
+            key_name: Some(row.name),
             scopes: row.scopes,
             permissions,
         },
@@ -1140,6 +1146,7 @@ mod tests {
     fn org_scoped_api_key_cannot_become_account_or_global_admin_credential() {
         let mut user = auth_with(CredentialContext::ApiKey {
             key_id: "key-1".into(),
+            key_name: None,
             scopes: Vec::new(),
             permissions: ApiKeyPermissions::All,
         })
@@ -1175,6 +1182,7 @@ mod tests {
         for scopes in [vec![], vec!["future.label".into()]] {
             let auth = auth_with(CredentialContext::ApiKey {
                 key_id: "key-1".into(),
+                key_name: None,
                 scopes,
                 permissions: ApiKeyPermissions::All,
             });

@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::{Arc, atomic::AtomicBool};
+use std::time::{Duration, Instant};
 
 use super::super::super::activity_authority::{ActivityAuthority, inline_create_active_run_id};
 use super::super::super::env_data::EnvironmentRow;
@@ -18,6 +19,24 @@ use crate::sandbox::direct_pool::{
 };
 use crate::start_metrics::{StartPath, StartStage};
 
+/// Pending `Created` audit event folded into direct-create `TX3` (#7140).
+/// Marked recorded only after `tx.commit()` succeeds so callers fall back on
+/// timeout, setup handoff, or savepoint failure.
+pub struct InlineCreatedAudit {
+    pub event: crate::audit::Event,
+    recorded: Arc<AtomicBool>,
+}
+
+impl InlineCreatedAudit {
+    pub fn new(event: crate::audit::Event, recorded: Arc<AtomicBool>) -> Self {
+        Self { event, recorded }
+    }
+
+    pub(super) fn into_parts(self) -> (crate::audit::Event, Arc<AtomicBool>) {
+        (self.event, self.recorded)
+    }
+}
+
 /// Direct warm-Pod slot and generation-1 inline authority leased atomically
 /// inside `insert_environment`'s transaction.
 pub struct PreLeasedDirectSlot {
@@ -27,6 +46,8 @@ pub struct PreLeasedDirectSlot {
     pub slot: WarmPoolSlotRow,
     pub initial_bootstrap: CapturedBootstrap,
     pub claim_elapsed: Duration,
+    pub accepted_at: Instant,
+    pub created_audit: Option<InlineCreatedAudit>,
 }
 
 impl PreLeasedDirectSlot {
@@ -45,6 +66,8 @@ impl PreLeasedDirectSlot {
             initial_bootstrap: self.initial_bootstrap,
             already_stamped: false,
             resumed: false,
+            accepted_at: Some(self.accepted_at),
+            created_audit: self.created_audit,
         };
         (self.authority, self.row, self.intent, leased)
     }
@@ -249,6 +272,8 @@ pub(crate) async fn claim_and_lease_direct_slot_for_target_in_tx(
             slot,
             initial_bootstrap,
             claim_elapsed,
+            accepted_at: started,
+            created_audit: None,
         },
     )))
 }

@@ -1083,6 +1083,7 @@ mod tests {
         for credential in [
             CredentialContext::ApiKey {
                 key_id: "key".into(),
+                key_name: None,
                 scopes: Vec::new(),
                 permissions: codewire_server_core::auth::ApiKeyPermissions::All,
             },

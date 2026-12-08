@@ -483,6 +483,37 @@ pub(crate) async fn record_action(
     }
 }
 
+/// Prepares an inline `Created` audit handle when the caller's actor is
+/// already known without a database query (an authenticated API key).
+pub(crate) fn pending_created_audit(
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+) -> Option<(
+    crate::api::create::inline_warm::PendingCreatedAudit,
+    Arc<std::sync::atomic::AtomicBool>,
+)> {
+    let actor = crate::audit::api_key_actor(credential)?;
+    Some(crate::api::create::inline_warm::PendingCreatedAudit::new(
+        actor,
+    ))
+}
+
+/// Records `Created` after `create_environment_core` unless direct-create
+/// `TX3` already committed it atomically.
+pub(crate) async fn record_created_if_needed(
+    pool: &PgPool,
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+    user: &codewire_server_core::auth::AuthUser,
+    org_id: &str,
+    environment: &crate::api::environments::Environment,
+    already_recorded: Option<&std::sync::atomic::AtomicBool>,
+) {
+    if already_recorded.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return;
+    }
+    let created = created(pool, environment.preset_id.as_deref()).await;
+    record_action(pool, credential, user, org_id, &environment.id, created).await;
+}
+
 /// `Created`, with the preset's name when it had one.
 pub(crate) async fn created(pool: &PgPool, preset_id: Option<&str>) -> What {
     let preset = match preset_id {

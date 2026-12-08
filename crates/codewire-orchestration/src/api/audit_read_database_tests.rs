@@ -465,6 +465,7 @@ database_case!(
         );
         let key = CredentialContext::ApiKey {
             key_id: "key-1".into(),
+            key_name: None,
             scopes: Vec::new(),
             permissions: codewire_server_core::auth::ApiKeyPermissions::All,
         };
@@ -476,6 +477,21 @@ database_case!(
                     name: "ci-runner".into(),
                 },
             "{keyed:?}"
+        );
+        let named_key = CredentialContext::ApiKey {
+            key_id: "key-cached".into(),
+            key_name: Some("cached-ci-runner".into()),
+            scopes: Vec::new(),
+            permissions: codewire_server_core::auth::ApiKeyPermissions::All,
+        };
+        let cached_keyed = crate::audit::actor(pool, &user(MEMBER), Some(&named_key), ORG).await;
+        ensure!(
+            cached_keyed
+                == Actor::ApiKey {
+                    id: "key-cached".into(),
+                    name: "cached-ci-runner".into(),
+                },
+            "{cached_keyed:?}"
         );
         let staff = AuthUser {
             is_admin: true,

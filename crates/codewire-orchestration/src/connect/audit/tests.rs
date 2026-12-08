@@ -122,6 +122,7 @@ fn a_person_reads_with_their_own_sign_in_and_no_other_clients_token() {
         },
         CredentialContext::ApiKey {
             key_id: "k-1".into(),
+            key_name: None,
             scopes: Vec::new(),
             permissions: ApiKeyPermissions::All,
         },

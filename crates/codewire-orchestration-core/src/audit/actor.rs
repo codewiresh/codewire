@@ -8,6 +8,22 @@ use sqlx::PgPool;
 
 use super::event::{Actor, Role};
 
+/// Zero-query audit actor for an API key whose display name was loaded during
+/// authentication (#7140).
+pub fn api_key_actor(credential: Option<&CredentialContext>) -> Option<Actor> {
+    match credential {
+        Some(CredentialContext::ApiKey {
+            key_id,
+            key_name: Some(name),
+            ..
+        }) => Some(Actor::ApiKey {
+            id: key_id.clone(),
+            name: name.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// The actor of a request by `user` with `credential` in `org_id`. A read
 /// that fails leaves a field empty rather than losing the event; a person
 /// who isn't a member and is a Codewire admin is staff ("Staff access").
@@ -17,6 +33,9 @@ pub async fn actor(
     credential: Option<&CredentialContext>,
     org_id: &str,
 ) -> Actor {
+    if let Some(actor) = api_key_actor(credential) {
+        return actor;
+    }
     if let Some(CredentialContext::ApiKey { key_id, .. }) = credential {
         let name: Option<String> = sqlx::query_scalar("SELECT name FROM api_keys WHERE id = $1")
             .bind(key_id)
