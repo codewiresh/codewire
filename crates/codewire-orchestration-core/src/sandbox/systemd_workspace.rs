@@ -58,7 +58,8 @@ const NEEDS_VM_RUNTIME: Refusal = Refusal {
 /// The refusal that names the opt-in, for a member of the organization only.
 pub const NOT_ENABLED: Refusal = Refusal {
     status: StatusCode::FORBIDDEN,
-    code: "systemd_workspace_not_enabled",
+    code: codewire_server_core::connect_error::RefusalReason::SystemdWorkspaceNotEnabled
+        .as_coded_str(),
     detail: "systemd environments are not enabled for this organization",
 };
 /// Anyone else gets the same refusal as for an organization they are not in.

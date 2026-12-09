@@ -33,15 +33,15 @@ mod rate_limits;
 pub(crate) use rate_limits::take_create_limits;
 
 /// Confidential volumes keep their own, smaller limit: the guest-encrypted
-/// raw-block profile is sized at create and never expands (#3554 leaves it
-/// unchanged). A confidential create that names no disk gets exactly this.
-const CONFIDENTIAL_PERSISTENT_VOLUME_MAX_GIB: u64 = 50;
+/// raw-block profile is sized at create and never expands. A confidential
+/// create that names no disk gets exactly this.
+const CONFIDENTIAL_PERSISTENT_VOLUME_MAX_GIB: u64 =
+    codewire_project::compute_defaults::CONFIDENTIAL_MAX_DISK_GIB;
 
-/// The largest workspace disk a hosted create or resize accepts (owner,
-/// 2026-10-27: "lets do default disks at 80gib and allow users to bump to
-/// 200gib"; #3554). The canonical project format admits more, so a local VM
-/// or a saved document is not limited by it; only a hosted environment is.
-pub(crate) const HOSTED_DISK_MAX_GIB: u64 = 200;
+/// The largest workspace disk a hosted create or resize accepts. The canonical
+/// project format admits more, so a local VM or a saved document is not limited
+/// by it; only a hosted environment is.
+pub(crate) const HOSTED_DISK_MAX_GIB: u64 = codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB;
 
 /// The refusal of a hosted disk over [`HOSTED_DISK_MAX_GIB`], shared by
 /// create and resize so both name the same code and limit.
@@ -474,7 +474,8 @@ fn validate_confidential_storage_size(isolation_tier: &str, disk_gib: u64) -> Ap
     if isolation_tier == "confidential" && disk_gib > CONFIDENTIAL_PERSISTENT_VOLUME_MAX_GIB {
         return Err(coded(
             StatusCode::BAD_REQUEST,
-            "confidential_disk_limit_exceeded",
+            codewire_server_core::connect_error::RefusalReason::ConfidentialDiskLimitExceeded
+                .as_coded_str(),
             "confidential persistent volumes currently support at most 50 GiB",
         ));
     }
@@ -522,7 +523,8 @@ pub(crate) async fn require_gvisor_access<'e>(
     if sandbox_cfg.hosted_egress.create().is_none() {
         return Err(coded(
             StatusCode::PRECONDITION_FAILED,
-            "gvisor_requires_hosted_egress",
+            codewire_server_core::connect_error::RefusalReason::GvisorRequiresHostedEgress
+                .as_coded_str(),
             "gvisor environments require hosted egress on this deployment",
         ));
     }
@@ -544,7 +546,7 @@ pub(crate) async fn require_gvisor_access<'e>(
         Some(true) => Ok(()),
         _ => Err(coded(
             StatusCode::PRECONDITION_FAILED,
-            "gvisor_not_enabled",
+            codewire_server_core::connect_error::RefusalReason::GvisorNotEnabled.as_coded_str(),
             "gvisor environments are not enabled for this organization",
         )),
     }
@@ -1562,37 +1564,19 @@ async fn reserve_capacity(
     .await
 }
 
-// A create that names no resources gets 2 vCPU, 8 GiB and 120 GiB (owner,
-// 2026-10-04 for CPU and memory; 2026-11-27 for 120 GiB disk, raised from
-// 80 GiB in #3554). It matches the default warm-pool shape
-// 2000m/8192Mi/120Gi, so a default create can start warm. A create that sets
-// CPU or memory but no disk also gets 120 GiB.
-const DEFAULT_CPU_MILLICORES: u32 = 2_000;
-const DEFAULT_MEMORY_MIB: u64 = 8_192;
-const DEFAULT_DISK_GIB: u64 = 120;
-/// A confidential guest unpacks its images into RAM-backed storage, and the
-/// workspace image does not fit at [`DEFAULT_MEMORY_MIB`] (owner, 2026-10-30;
-/// #2497).
-const CONFIDENTIAL_DEFAULT_MEMORY_MIB: u64 = 16_384;
+const DEFAULT_CPU_MILLICORES: u32 =
+    codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES;
 
-/// The disk a create gets when nothing names one: [`DEFAULT_DISK_GIB`], or
-/// for a confidential create its own limit, so the default never exceeds
-/// what a confidential volume supports.
+/// The disk a create gets when nothing names one: the hosted default, or for a
+/// confidential create its own limit, so the default never exceeds what a
+/// confidential volume supports.
 fn default_disk_gib(isolation_tier: &str) -> u64 {
-    if isolation_tier == "confidential" {
-        CONFIDENTIAL_PERSISTENT_VOLUME_MAX_GIB.min(DEFAULT_DISK_GIB)
-    } else {
-        DEFAULT_DISK_GIB
-    }
+    codewire_project::compute_defaults::cloud_default_disk_gib(isolation_tier)
 }
 
 /// The memory a create gets when nothing names any.
 fn default_memory_mib(isolation_tier: &str) -> u64 {
-    if isolation_tier == "confidential" {
-        CONFIDENTIAL_DEFAULT_MEMORY_MIB
-    } else {
-        DEFAULT_MEMORY_MIB
-    }
+    codewire_project::compute_defaults::cloud_default_memory_mib(isolation_tier)
 }
 
 pub(crate) fn apply_environment_resource_defaults(

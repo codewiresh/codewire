@@ -12,6 +12,7 @@ use thiserror::Error;
 
 pub use codewire_access::AccessProfileReference;
 
+pub mod compute_defaults;
 pub mod create_input;
 mod environment_name;
 mod idle_hibernate;

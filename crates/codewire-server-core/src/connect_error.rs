@@ -213,6 +213,175 @@ impl ConnectError {
     }
 }
 
+/// Canonical platform refusal reasons for Sandbox admission, creation, and
+/// lifecycle actions.
+///
+/// Keeping these in one typed enum ensures `connect_code_for` and dashboard
+/// error mappers handle every refusal reason exhaustively at compile time
+/// instead of silently degrading new reasons into generic permission or
+/// availability copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalReason {
+    PlanVmSizeExceeded,
+    PlanSandboxLimitReached,
+    PlanRequired,
+    QuotaExceeded,
+    ResourceLimitExceeded,
+    OrganizationSuspended,
+    OrgNotActivated,
+    CreditExhausted,
+    ConfidentialNotEnabled,
+    ConfidentialStorageDisabled,
+    ConfidentialDiskLimitExceeded,
+    SystemdWorkspaceNotEnabled,
+    GvisorNotEnabled,
+    GvisorRequiresHostedEgress,
+    SnapshotNotFound,
+    SnapshotNotReady,
+    SnapshotsUnavailable,
+    SnapshotSourceConfidential,
+    SnapshotSourceRepository,
+    SnapshotDiskTooSmall,
+}
+
+impl RefusalReason {
+    /// Every canonical refusal reason, for round-trip and exhaustiveness tests.
+    pub const ALL: &'static [Self] = &[
+        Self::PlanVmSizeExceeded,
+        Self::PlanSandboxLimitReached,
+        Self::PlanRequired,
+        Self::QuotaExceeded,
+        Self::ResourceLimitExceeded,
+        Self::OrganizationSuspended,
+        Self::OrgNotActivated,
+        Self::CreditExhausted,
+        Self::ConfidentialNotEnabled,
+        Self::ConfidentialStorageDisabled,
+        Self::ConfidentialDiskLimitExceeded,
+        Self::SystemdWorkspaceNotEnabled,
+        Self::GvisorNotEnabled,
+        Self::GvisorRequiresHostedEgress,
+        Self::SnapshotNotFound,
+        Self::SnapshotNotReady,
+        Self::SnapshotsUnavailable,
+        Self::SnapshotSourceConfidential,
+        Self::SnapshotSourceRepository,
+        Self::SnapshotDiskTooSmall,
+    ];
+
+    /// Envelope `AppError::Coded::code` spelling emitted by backend handlers.
+    pub const fn as_coded_str(self) -> &'static str {
+        match self {
+            Self::PlanVmSizeExceeded => "plan_vm_size_exceeded",
+            Self::PlanSandboxLimitReached => "plan_sandbox_limit_reached",
+            Self::PlanRequired => "plan_required",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::ResourceLimitExceeded => "resource_limit_exceeded",
+            Self::OrganizationSuspended => "organization_suspended",
+            Self::OrgNotActivated => "org_not_activated",
+            Self::CreditExhausted => "credit_exhausted",
+            Self::ConfidentialNotEnabled => "CONFIDENTIAL_NOT_ENABLED",
+            Self::ConfidentialStorageDisabled => "CONFIDENTIAL_STORAGE_DISABLED",
+            Self::ConfidentialDiskLimitExceeded => "confidential_disk_limit_exceeded",
+            Self::SystemdWorkspaceNotEnabled => "systemd_workspace_not_enabled",
+            Self::GvisorNotEnabled => "gvisor_not_enabled",
+            Self::GvisorRequiresHostedEgress => "gvisor_requires_hosted_egress",
+            Self::SnapshotNotFound => "snapshot_not_found",
+            Self::SnapshotNotReady => "snapshot_not_ready",
+            Self::SnapshotsUnavailable => "snapshots_unavailable",
+            Self::SnapshotSourceConfidential => "snapshot_source_confidential",
+            Self::SnapshotSourceRepository => "snapshot_source_repository",
+            Self::SnapshotDiskTooSmall => "snapshot_disk_too_small",
+        }
+    }
+
+    /// Uppercase `google.rpc.ErrorInfo.reason` wire spelling.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::PlanVmSizeExceeded => "PLAN_VM_SIZE_EXCEEDED",
+            Self::PlanSandboxLimitReached => "PLAN_SANDBOX_LIMIT_REACHED",
+            Self::PlanRequired => "PLAN_REQUIRED",
+            Self::QuotaExceeded => "QUOTA_EXCEEDED",
+            Self::ResourceLimitExceeded => "RESOURCE_LIMIT_EXCEEDED",
+            Self::OrganizationSuspended => "ORGANIZATION_SUSPENDED",
+            Self::OrgNotActivated => "ORG_NOT_ACTIVATED",
+            Self::CreditExhausted => "CREDIT_EXHAUSTED",
+            Self::ConfidentialNotEnabled => "CONFIDENTIAL_NOT_ENABLED",
+            Self::ConfidentialStorageDisabled => "CONFIDENTIAL_STORAGE_DISABLED",
+            Self::ConfidentialDiskLimitExceeded => "CONFIDENTIAL_DISK_LIMIT_EXCEEDED",
+            Self::SystemdWorkspaceNotEnabled => "SYSTEMD_WORKSPACE_NOT_ENABLED",
+            Self::GvisorNotEnabled => "GVISOR_NOT_ENABLED",
+            Self::GvisorRequiresHostedEgress => "GVISOR_REQUIRES_HOSTED_EGRESS",
+            Self::SnapshotNotFound => "SNAPSHOT_NOT_FOUND",
+            Self::SnapshotNotReady => "SNAPSHOT_NOT_READY",
+            Self::SnapshotsUnavailable => "SNAPSHOTS_UNAVAILABLE",
+            Self::SnapshotSourceConfidential => "SNAPSHOT_SOURCE_CONFIDENTIAL",
+            Self::SnapshotSourceRepository => "SNAPSHOT_SOURCE_REPOSITORY",
+            Self::SnapshotDiskTooSmall => "SNAPSHOT_DISK_TOO_SMALL",
+        }
+    }
+
+    /// Parses an uppercase `google.rpc.ErrorInfo.reason` wire string.
+    pub fn from_wire_str(reason: &str) -> Option<Self> {
+        match reason {
+            "PLAN_VM_SIZE_EXCEEDED" => Some(Self::PlanVmSizeExceeded),
+            "PLAN_SANDBOX_LIMIT_REACHED" => Some(Self::PlanSandboxLimitReached),
+            "PLAN_REQUIRED" => Some(Self::PlanRequired),
+            "QUOTA_EXCEEDED" => Some(Self::QuotaExceeded),
+            "RESOURCE_LIMIT_EXCEEDED" => Some(Self::ResourceLimitExceeded),
+            "ORGANIZATION_SUSPENDED" => Some(Self::OrganizationSuspended),
+            "ORG_NOT_ACTIVATED" => Some(Self::OrgNotActivated),
+            "CREDIT_EXHAUSTED" => Some(Self::CreditExhausted),
+            "CONFIDENTIAL_NOT_ENABLED" => Some(Self::ConfidentialNotEnabled),
+            "CONFIDENTIAL_STORAGE_DISABLED" => Some(Self::ConfidentialStorageDisabled),
+            "CONFIDENTIAL_DISK_LIMIT_EXCEEDED" => Some(Self::ConfidentialDiskLimitExceeded),
+            "SYSTEMD_WORKSPACE_NOT_ENABLED" => Some(Self::SystemdWorkspaceNotEnabled),
+            "GVISOR_NOT_ENABLED" => Some(Self::GvisorNotEnabled),
+            "GVISOR_REQUIRES_HOSTED_EGRESS" => Some(Self::GvisorRequiresHostedEgress),
+            "SNAPSHOT_NOT_FOUND" => Some(Self::SnapshotNotFound),
+            "SNAPSHOT_NOT_READY" => Some(Self::SnapshotNotReady),
+            "SNAPSHOTS_UNAVAILABLE" => Some(Self::SnapshotsUnavailable),
+            "SNAPSHOT_SOURCE_CONFIDENTIAL" => Some(Self::SnapshotSourceConfidential),
+            "SNAPSHOT_SOURCE_REPOSITORY" => Some(Self::SnapshotSourceRepository),
+            "SNAPSHOT_DISK_TOO_SMALL" => Some(Self::SnapshotDiskTooSmall),
+            _ => None,
+        }
+    }
+
+    /// Parses an `AppError::Coded::code` string.
+    pub fn from_coded_str(code: &str) -> Option<Self> {
+        Self::from_wire_str(&code.to_ascii_uppercase())
+    }
+
+    /// Semantic Connect status override when a refusal reason takes precedence
+    /// over its legacy REST HTTP status; `None` defers to the HTTP status table.
+    pub const fn connect_code_override(self) -> Option<ConnectCode> {
+        match self {
+            Self::QuotaExceeded | Self::ResourceLimitExceeded => {
+                Some(ConnectCode::ResourceExhausted)
+            }
+            Self::CreditExhausted | Self::PlanRequired | Self::OrgNotActivated => {
+                Some(ConnectCode::FailedPrecondition)
+            }
+            Self::PlanVmSizeExceeded
+            | Self::PlanSandboxLimitReached
+            | Self::OrganizationSuspended
+            | Self::ConfidentialNotEnabled
+            | Self::ConfidentialStorageDisabled
+            | Self::ConfidentialDiskLimitExceeded
+            | Self::SystemdWorkspaceNotEnabled
+            | Self::GvisorNotEnabled
+            | Self::GvisorRequiresHostedEgress
+            | Self::SnapshotNotFound
+            | Self::SnapshotNotReady
+            | Self::SnapshotsUnavailable
+            | Self::SnapshotSourceConfidential
+            | Self::SnapshotSourceRepository
+            | Self::SnapshotDiskTooSmall => None,
+        }
+    }
+}
+
 /// D2: HTTP status → canonical Connect code. Total by fallback, not
 /// enumeration — anything unmapped renders as `internal`.
 ///
@@ -220,35 +389,34 @@ impl ConnectError {
 /// contract gives lifecycle-state and quota reasons semantic precedence over
 /// their legacy REST statuses; the remaining mapping follows the D2 table.
 fn connect_code_for(status: StatusCode, reason: Option<&str>) -> ConnectCode {
-    match reason {
+    if let Some(code) = reason
+        .and_then(RefusalReason::from_coded_str)
+        .and_then(RefusalReason::connect_code_override)
+    {
+        return code;
+    }
+
+    if matches!(
+        reason,
         Some(
             "invalid_state"
-            | "environment_protected"
-            | "no_organizations"
-            | "organization_not_available"
-            // Its deletion has started or failed (AUTH-POLICY.md, #3586).
-            | "organization_deleting"
-            | "organization_not_selected"
-            | "email_not_verified"
-            | "last_owner"
-            // A setup retry that would delete repository directories until
-            // the caller confirms it (#4767).
-            | "reclone_unconfirmed"
-            // An administrator adjustment that would leave a negative balance
-            // until the administrator confirms that balance (#4754).
-            | "negative_balance_unconfirmed",
-        ) => {
-            return ConnectCode::FailedPrecondition;
-        }
-        Some("quota_exceeded" | "resource_limit_exceeded") => {
-            return ConnectCode::ResourceExhausted;
-        }
-        // No compute credit left (#3381), inactive plan (#6659), or waiting for
-        // cloud capacity activation (docs/journeys/onboarding.md).
-        Some("credit_exhausted" | "plan_required" | "org_not_activated") => {
-            return ConnectCode::FailedPrecondition;
-        }
-        _ => {}
+                | "environment_protected"
+                | "no_organizations"
+                | "organization_not_available"
+                // Its deletion has started or failed (AUTH-POLICY.md, #3586).
+                | "organization_deleting"
+                | "organization_not_selected"
+                | "email_not_verified"
+                | "last_owner"
+                // A setup retry that would delete repository directories until
+                // the caller confirms it (#4767).
+                | "reclone_unconfirmed"
+                // An administrator adjustment that would leave a negative balance
+                // until the administrator confirms that balance (#4754).
+                | "negative_balance_unconfirmed",
+        )
+    ) {
+        return ConnectCode::FailedPrecondition;
     }
 
     match status {
@@ -846,5 +1014,27 @@ mod tests {
             .type_url(),
             "type.googleapis.com/google.rpc.RetryInfo"
         );
+    }
+
+    #[test]
+    fn refusal_reason_round_trips_coded_and_wire_forms() {
+        for &reason in RefusalReason::ALL {
+            assert_eq!(
+                reason.as_coded_str().to_ascii_uppercase(),
+                reason.as_wire_str(),
+                "{reason:?}"
+            );
+            assert_eq!(
+                RefusalReason::from_wire_str(reason.as_wire_str()),
+                Some(reason),
+                "{reason:?}"
+            );
+            assert_eq!(
+                RefusalReason::from_coded_str(reason.as_coded_str()),
+                Some(reason),
+                "{reason:?}"
+            );
+        }
+        assert_eq!(RefusalReason::from_wire_str("UNKNOWN_REASON"), None);
     }
 }

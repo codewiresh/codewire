@@ -94,7 +94,8 @@ pub async fn require_confidential_access<'e>(
     if !flags.enabled {
         return Err(AppError::Coded {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "CONFIDENTIAL_STORAGE_DISABLED",
+            code: codewire_server_core::connect_error::RefusalReason::ConfidentialStorageDisabled
+                .as_coded_str(),
             detail: "confidential persistent storage is disabled".into(),
         });
     }
@@ -117,7 +118,8 @@ pub async fn require_confidential_access<'e>(
         Some((true, true)) => Ok(()),
         Some((false, true)) => Err(AppError::Coded {
             status: StatusCode::FORBIDDEN,
-            code: "CONFIDENTIAL_NOT_ENABLED",
+            code: codewire_server_core::connect_error::RefusalReason::ConfidentialNotEnabled
+                .as_coded_str(),
             detail: "confidential environments are not enabled for this organization".into(),
         }),
         _ => Err(AppError::Coded {

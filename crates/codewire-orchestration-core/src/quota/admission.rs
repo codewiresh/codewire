@@ -2,6 +2,8 @@
 //! start or resize go ahead. A host environment (#3609) needs no credit and
 //! no CPU or memory headroom, but counts as an environment.
 
+use codewire_server_core::connect_error::RefusalReason;
+
 use super::*;
 
 /// Mirrors `evaluateQuota` — pure comparison, no DB.
@@ -19,7 +21,7 @@ pub fn evaluate_quota(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "quota_exceeded",
+            RefusalReason::QuotaExceeded.as_coded_str(),
             format!(
                 "sandbox environment limit reached ({}/{})",
                 usage.active_sandbox, quota.max_concurrent_sandbox
@@ -31,7 +33,7 @@ pub fn evaluate_quota(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "quota_exceeded",
+            RefusalReason::QuotaExceeded.as_coded_str(),
             format!(
                 "environment limit reached ({}/{})",
                 usage.active_total, quota.max_concurrent_environments
@@ -46,7 +48,7 @@ pub fn evaluate_quota(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "resource_limit_exceeded",
+            RefusalReason::ResourceLimitExceeded.as_coded_str(),
             format!(
                 "CPU limit would be exceeded ({}+{} > {} millicores)",
                 usage.total_cpu, cpu, quota.max_cpu_millicores
@@ -58,7 +60,7 @@ pub fn evaluate_quota(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "resource_limit_exceeded",
+            RefusalReason::ResourceLimitExceeded.as_coded_str(),
             format!(
                 "memory limit would be exceeded ({}+{} > {} MB)",
                 usage.total_memory_mb, mem, quota.max_memory_mb
@@ -90,7 +92,7 @@ pub fn evaluate_credit(rate_card: &str, balance_nano_eur: i64) -> Result<(), App
     }
     Err(coded(
         StatusCode::PAYMENT_REQUIRED,
-        "credit_exhausted",
+        RefusalReason::CreditExhausted.as_coded_str(),
         "this organization has no compute credit left; add a card or credit on its billing page",
     ))
 }
@@ -176,7 +178,7 @@ fn check_plan_shape_limits(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "plan_vm_size_exceeded",
+            RefusalReason::PlanVmSizeExceeded.as_coded_str(),
             format!(
                 "{display_name} allows up to {max_vcpu} vCPU, {max_memory_gib} GB RAM, and {max_disk_gib} GB disk per sandbox; upgrade your plan on Billing for larger sizes"
             ),
@@ -197,7 +199,7 @@ fn check_plan_status(
     {
         return Err(coded_owned(
             StatusCode::PAYMENT_REQUIRED,
-            "plan_required",
+            RefusalReason::PlanRequired.as_coded_str(),
             format!(
                 "this organization's plan is not active; choose a plan at https://codewire.sh/{}/onboarding/plan (local sandboxes with cw create --local are always free)",
                 row.slug
@@ -447,7 +449,7 @@ fn evaluate_plan_enforcement(
     {
         return Err(coded_owned(
             StatusCode::FORBIDDEN,
-            "plan_sandbox_limit_reached",
+            RefusalReason::PlanSandboxLimitReached.as_coded_str(),
             format!(
                 "{display_name} allows up to {limit} concurrent sandboxes; stop one or upgrade your plan on Billing"
             ),
@@ -490,7 +492,7 @@ pub async fn check_not_suspended_in(
     match suspended {
         Some(true) => Err(coded(
             StatusCode::FORBIDDEN,
-            "organization_suspended",
+            RefusalReason::OrganizationSuspended.as_coded_str(),
             "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
         )),
         _ => Ok(()),
@@ -518,7 +520,7 @@ pub async fn check_cloud_activated_in(
     match waiting {
         Some(true) => Err(coded(
             StatusCode::FORBIDDEN,
-            "org_not_activated",
+            RefusalReason::OrgNotActivated.as_coded_str(),
             "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
         )),
         _ => Ok(()),
@@ -555,14 +557,14 @@ pub async fn check_quota_with_org_state_in(
         if row.suspended {
             return Err(coded(
                 StatusCode::FORBIDDEN,
-                "organization_suspended",
+                RefusalReason::OrganizationSuspended.as_coded_str(),
                 "this organization is suspended; write to hello@codewire.sh if you think this is a mistake",
             ));
         }
         if request.backend.platform_compute() && row.cloud_waiting {
             return Err(coded(
                 StatusCode::FORBIDDEN,
-                "org_not_activated",
+                RefusalReason::OrgNotActivated.as_coded_str(),
                 "this organization is waiting for cloud activation while we scale up capacity; local sandboxes stay free: cw create --local",
             ));
         }

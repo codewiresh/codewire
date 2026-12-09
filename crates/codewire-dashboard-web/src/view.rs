@@ -2192,9 +2192,9 @@ pub(crate) const DISK_CHOICES: &[(u32, &str)] = &[
     (200, "200 GiB"),
 ];
 
-/// The largest disk a hosted create or resize accepts (orchestration's
-/// `HOSTED_DISK_MAX_GIB`, #3554). The resize form's number field stops here.
-pub(crate) const DISK_MAX_GIB: u32 = 200;
+/// The largest disk a hosted create or resize accepts. The resize form's number
+/// field stops here.
+pub(crate) const DISK_MAX_GIB: u32 = codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB as u32;
 
 /// One native `<option>` of a resource select.
 #[derive(Clone, Debug, Eq, PartialEq)]

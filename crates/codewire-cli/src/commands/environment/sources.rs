@@ -288,30 +288,7 @@ pub(super) fn preview_rows(
     )
 }
 
-// Matches orchestration's cloud create defaults
-// (`crates/codewire-orchestration/src/api/create.rs`): 2 vCPU, 8 GiB RAM,
-// 120 GiB disk (16 GiB RAM, 50 GiB disk for confidential environments).
-pub(crate) const CLOUD_DEFAULT_CPU_MILLICORES: u32 = 2_000;
-pub(crate) const CLOUD_DEFAULT_MEMORY_MIB: u64 = 8_192;
-pub(crate) const CLOUD_DEFAULT_DISK_GIB: u64 = 120;
-const CLOUD_CONFIDENTIAL_DEFAULT_MEMORY_MIB: u64 = 16_384;
-const CLOUD_CONFIDENTIAL_DEFAULT_DISK_GIB: u64 = 50;
-
-pub(crate) fn cloud_default_resources(isolation_tier: &str) -> (u32, u64, u64) {
-    if isolation_tier == "confidential" {
-        (
-            CLOUD_DEFAULT_CPU_MILLICORES,
-            CLOUD_CONFIDENTIAL_DEFAULT_MEMORY_MIB,
-            CLOUD_CONFIDENTIAL_DEFAULT_DISK_GIB,
-        )
-    } else {
-        (
-            CLOUD_DEFAULT_CPU_MILLICORES,
-            CLOUD_DEFAULT_MEMORY_MIB,
-            CLOUD_DEFAULT_DISK_GIB,
-        )
-    }
-}
+pub(crate) use codewire_project::compute_defaults::cloud_default_resources;
 
 fn request_allocation(request: &CreateEnvironmentRequest) -> crate::output::Allocation {
     let resources = &request.project_spec.resources;

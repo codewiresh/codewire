@@ -2421,12 +2421,11 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         }],
         install_command: String::new(),
         startup_script: String::new(),
-        // The platform default size (2 vCPU, 8 GiB, 120 GiB; owner,
-        // 2026-11-27), matching the default warm-pool shape so a dashboard
-        // create can start warm.
-        cpu: "2000".to_owned(),
-        memory: "8192".to_owned(),
-        disk: "120".to_owned(),
+        // The platform default size matching the default warm-pool shape so a
+        // dashboard create can start warm.
+        cpu: codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES.to_string(),
+        memory: codewire_project::compute_defaults::CLOUD_DEFAULT_MEMORY_MIB.to_string(),
+        disk: codewire_project::compute_defaults::CLOUD_DEFAULT_DISK_GIB.to_string(),
         ttl: String::new(),
         isolation_tier: "standard".to_owned(),
         confidential_available: false,
@@ -2505,13 +2504,21 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
             _ => {}
         }
     }
-    if connect_error_reason(error).as_deref() == Some("ORG_NOT_ACTIVATED") {
-        form.account_locked = true;
-        return;
-    }
-    if connect_error_reason(error).as_deref() == Some("SNAPSHOT_DISK_TOO_SMALL") {
-        form.disk_error = "The disk must be at least as large as the selected snapshot.".to_owned();
-        return;
+    if let Some(reason) = connect_error_reason(error)
+        .as_deref()
+        .and_then(codewire_server_core::connect_error::RefusalReason::from_wire_str)
+    {
+        match reason {
+            codewire_server_core::connect_error::RefusalReason::OrgNotActivated => {
+                form.account_locked = true;
+                return;
+            }
+            codewire_server_core::connect_error::RefusalReason::SnapshotDiskTooSmall => {
+                form.disk_error = page_error("snapshot-disk-too-small").to_owned();
+                return;
+            }
+            _ => {}
+        }
     }
     if !form.has_errors() {
         let message = create_error_message(error).into_owned();
@@ -2545,7 +2552,71 @@ fn safe_server_sentence(error: &ConnectError) -> Option<String> {
 }
 
 fn create_error_message(error: &ConnectError) -> Cow<'static, str> {
-    match connect_error_reason(error).as_deref() {
+    use codewire_server_core::connect_error::RefusalReason;
+
+    let raw_reason = connect_error_reason(error);
+    if let Some(reason) = raw_reason.as_deref().and_then(RefusalReason::from_wire_str) {
+        return match reason {
+            RefusalReason::CreditExhausted => Cow::Borrowed(page_error("credit")),
+            RefusalReason::OrgNotActivated => Cow::Borrowed(page_error("activation-pending")),
+            RefusalReason::PlanRequired => Cow::Borrowed(page_error("plan-required")),
+            RefusalReason::PlanVmSizeExceeded => match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(message),
+                None => Cow::Borrowed(page_error("plan-vm-size")),
+            },
+            RefusalReason::PlanSandboxLimitReached => match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(message),
+                None => Cow::Borrowed(page_error("plan-sandbox-limit")),
+            },
+            RefusalReason::QuotaExceeded => match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(format!(
+                    "{message} Stop or delete a Sandbox, or check your limits on Billing."
+                )),
+                None => Cow::Borrowed(page_error("quota")),
+            },
+            RefusalReason::ResourceLimitExceeded => match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(format!(
+                    "{message} Lower the requested CPU or memory, stop another Sandbox, or check your limits on Billing."
+                )),
+                None => Cow::Borrowed(page_error("resource-limit")),
+            },
+            RefusalReason::OrganizationSuspended => {
+                Cow::Borrowed(page_error("organization-suspended"))
+            }
+            RefusalReason::ConfidentialNotEnabled => {
+                Cow::Borrowed(page_error("confidential-not-enabled"))
+            }
+            RefusalReason::ConfidentialStorageDisabled => {
+                Cow::Borrowed(page_error("confidential-storage-disabled"))
+            }
+            RefusalReason::ConfidentialDiskLimitExceeded => {
+                Cow::Borrowed(page_error("confidential-disk-limit"))
+            }
+            RefusalReason::SystemdWorkspaceNotEnabled => {
+                Cow::Borrowed(page_error("systemd-not-enabled"))
+            }
+            RefusalReason::GvisorNotEnabled => Cow::Borrowed(page_error("gvisor-not-enabled")),
+            RefusalReason::GvisorRequiresHostedEgress => {
+                Cow::Borrowed(page_error("gvisor-hosted-egress"))
+            }
+            RefusalReason::SnapshotNotFound => Cow::Borrowed(page_error("snapshot-not-found")),
+            RefusalReason::SnapshotNotReady => Cow::Borrowed(page_error("snapshot-not-ready")),
+            RefusalReason::SnapshotsUnavailable => {
+                Cow::Borrowed(page_error("snapshot-unavailable"))
+            }
+            RefusalReason::SnapshotSourceConfidential => {
+                Cow::Borrowed(page_error("snapshot-source-confidential"))
+            }
+            RefusalReason::SnapshotSourceRepository => {
+                Cow::Borrowed(page_error("snapshot-source-repository"))
+            }
+            RefusalReason::SnapshotDiskTooSmall => {
+                Cow::Borrowed(page_error("snapshot-disk-too-small"))
+            }
+        };
+    }
+
+    match raw_reason.as_deref() {
         Some("PROJECT_FEATURE_PENDING") => {
             return Cow::Borrowed(
                 "This repository has no saved Sandbox configuration. Enter a workspace image or use a configured repository.",
@@ -2560,85 +2631,6 @@ fn create_error_message(error: &ConnectError) -> Cow<'static, str> {
         Some("REPO_NOT_ACCESSIBLE") => {
             return Cow::Borrowed(
                 "The repository could not be read. Check its URL and repository access.",
-            );
-        }
-        Some("CREDIT_EXHAUSTED") => return Cow::Borrowed(page_error("credit")),
-        Some("ORG_NOT_ACTIVATED") => return Cow::Borrowed(page_error("activation-pending")),
-        Some("PLAN_REQUIRED") => {
-            return Cow::Borrowed(
-                "This organization does not have an active plan. Choose a plan on Billing, or create a free local Sandbox with cw create --local.",
-            );
-        }
-        Some("PLAN_VM_SIZE_EXCEEDED") => {
-            return match safe_server_sentence(error) {
-                Some(message) => Cow::Owned(message),
-                None => Cow::Borrowed(
-                    "This Sandbox size exceeds your current plan's limits. Choose a smaller size or upgrade your plan on Billing.",
-                ),
-            };
-        }
-        Some("PLAN_SANDBOX_LIMIT_REACHED") => {
-            return match safe_server_sentence(error) {
-                Some(message) => Cow::Owned(message),
-                None => Cow::Borrowed(
-                    "Your organization has reached its plan's concurrent Sandbox limit. Stop a Sandbox or upgrade your plan on Billing.",
-                ),
-            };
-        }
-        Some("QUOTA_EXCEEDED") => {
-            return match safe_server_sentence(error) {
-                Some(message) => Cow::Owned(format!(
-                    "{message} Stop or delete a Sandbox, or check your limits on Billing."
-                )),
-                None => Cow::Borrowed(page_error("quota")),
-            };
-        }
-        Some("RESOURCE_LIMIT_EXCEEDED") => {
-            return match safe_server_sentence(error) {
-                Some(message) => Cow::Owned(format!(
-                    "{message} Lower the requested CPU or memory, stop another Sandbox, or check your limits on Billing."
-                )),
-                None => Cow::Borrowed(
-                    "This Sandbox exceeds your organization's CPU or memory limit. Lower the requested resources, stop another Sandbox, or check your limits on Billing.",
-                ),
-            };
-        }
-        Some("ORGANIZATION_SUSPENDED") => {
-            return Cow::Borrowed(
-                "This organization is suspended. Contact hello@codewire.sh if you think this is a mistake.",
-            );
-        }
-        Some("CONFIDENTIAL_NOT_ENABLED") => {
-            return Cow::Borrowed("Confidential Sandboxes are not enabled for this organization.");
-        }
-        Some("CONFIDENTIAL_STORAGE_DISABLED") => {
-            return Cow::Borrowed(
-                "Confidential persistent storage is not enabled on this deployment.",
-            );
-        }
-        Some("CONFIDENTIAL_DISK_LIMIT_EXCEEDED") => {
-            return Cow::Borrowed(
-                "Confidential Sandboxes support at most 50 GiB of persistent disk.",
-            );
-        }
-        Some("SYSTEMD_WORKSPACE_NOT_ENABLED") => {
-            return Cow::Borrowed("Systemd workspaces are not enabled for this organization.");
-        }
-        Some("GVISOR_NOT_ENABLED") => {
-            return Cow::Borrowed("gVisor Sandboxes are not enabled for this organization.");
-        }
-        Some("GVISOR_REQUIRES_HOSTED_EGRESS") => {
-            return Cow::Borrowed("gVisor Sandboxes require hosted egress on this deployment.");
-        }
-        Some("SNAPSHOT_NOT_FOUND") => return Cow::Borrowed(page_error("snapshot-not-found")),
-        Some("SNAPSHOT_NOT_READY") => return Cow::Borrowed(page_error("snapshot-not-ready")),
-        Some("SNAPSHOTS_UNAVAILABLE") => return Cow::Borrowed(page_error("snapshot-unavailable")),
-        Some("SNAPSHOT_SOURCE_CONFIDENTIAL") => {
-            return Cow::Borrowed("Confidential Sandboxes cannot start from a snapshot.");
-        }
-        Some("SNAPSHOT_SOURCE_REPOSITORY") => {
-            return Cow::Borrowed(
-                "Sandboxes started from a snapshot take their files from the snapshot, not a repository.",
             );
         }
         _ => {}
@@ -2711,26 +2703,39 @@ pub(super) fn allowlisted_state(value: &str) -> &'static str {
 }
 
 pub(super) fn mutation_error(error: &ConnectError) -> &'static str {
+    use codewire_server_core::connect_error::RefusalReason;
+
+    if let Some(reason) = connect_error_reason(error)
+        .as_deref()
+        .and_then(RefusalReason::from_wire_str)
+    {
+        return match reason {
+            RefusalReason::CreditExhausted => "credit",
+            RefusalReason::OrgNotActivated => "activation-pending",
+            RefusalReason::PlanRequired => "plan-required",
+            RefusalReason::PlanVmSizeExceeded => "plan-vm-size",
+            RefusalReason::PlanSandboxLimitReached => "plan-sandbox-limit",
+            RefusalReason::QuotaExceeded | RefusalReason::ResourceLimitExceeded => "quota",
+            RefusalReason::OrganizationSuspended => "organization-suspended",
+            RefusalReason::ConfidentialNotEnabled => "confidential-not-enabled",
+            RefusalReason::ConfidentialStorageDisabled => "confidential-storage-disabled",
+            RefusalReason::ConfidentialDiskLimitExceeded => "confidential-disk-limit",
+            RefusalReason::SystemdWorkspaceNotEnabled => "systemd-not-enabled",
+            RefusalReason::GvisorNotEnabled => "gvisor-not-enabled",
+            RefusalReason::GvisorRequiresHostedEgress => "gvisor-hosted-egress",
+            RefusalReason::SnapshotNotFound => "snapshot-not-found",
+            RefusalReason::SnapshotNotReady => "snapshot-not-ready",
+            RefusalReason::SnapshotsUnavailable => "snapshot-unavailable",
+            RefusalReason::SnapshotSourceConfidential => "snapshot-source-confidential",
+            RefusalReason::SnapshotSourceRepository => "snapshot-source-repository",
+            RefusalReason::SnapshotDiskTooSmall => "snapshot-disk-too-small",
+        };
+    }
     match error.code {
-        // No compute credit left (#3381) is a precondition with its reason.
-        ErrorCode::FailedPrecondition
-            if connect_error_reason(error).as_deref() == Some("CREDIT_EXHAUSTED") =>
-        {
-            "credit"
-        }
-        ErrorCode::FailedPrecondition
-            if connect_error_reason(error).as_deref() == Some("ORG_NOT_ACTIVATED") =>
-        {
-            "activation-pending"
-        }
         ErrorCode::InvalidArgument | ErrorCode::FailedPrecondition => "invalid",
         ErrorCode::PermissionDenied => "not-authorized",
         ErrorCode::NotFound => "not-found",
-        // Quota refusals carry a reason; a bare ResourceExhausted is a rate limit.
-        ErrorCode::ResourceExhausted => match connect_error_reason(error).as_deref() {
-            Some("QUOTA_EXCEEDED" | "RESOURCE_LIMIT_EXCEEDED") => "quota",
-            _ => "rate-limited",
-        },
+        ErrorCode::ResourceExhausted => "rate-limited",
         // The request may have been applied: never suggest a blind retry.
         ErrorCode::Internal | ErrorCode::Unknown | ErrorCode::DeadlineExceeded => "unconfirmed",
         _ => "unavailable",
@@ -2844,12 +2849,44 @@ pub(super) fn page_error(value: &str) -> &'static str {
         "quota" => {
             "This would exceed your organization's Sandbox quota. Stop or delete a Sandbox, then try again."
         }
+        "resource-limit" => {
+            "This Sandbox exceeds your organization's CPU or memory limit. Lower the requested resources, stop another Sandbox, or check your limits on Billing."
+        }
         "credit" => {
             "This organization has no compute credit left. Add a card or credit on the Billing page, then try again."
         }
         "activation-pending" => {
             "This organization is waiting for cloud activation while we scale up capacity. Local sandboxes stay free: cw create --local"
         }
+        "plan-required" => {
+            "This organization does not have an active plan. Choose a plan on Billing, or create a free local Sandbox with cw create --local."
+        }
+        "plan-vm-size" => {
+            "This Sandbox size exceeds your current plan's limits. Choose a smaller size or upgrade your plan on Billing."
+        }
+        "plan-sandbox-limit" => {
+            "Your organization has reached its plan's concurrent Sandbox limit. Stop a Sandbox or upgrade your plan on Billing."
+        }
+        "organization-suspended" => {
+            "This organization is suspended. Contact hello@codewire.sh if you think this is a mistake."
+        }
+        "confidential-not-enabled" => {
+            "Confidential Sandboxes are not enabled for this organization."
+        }
+        "confidential-storage-disabled" => {
+            "Confidential persistent storage is not enabled on this deployment."
+        }
+        "confidential-disk-limit" => {
+            "Confidential Sandboxes support at most 50 GiB of persistent disk."
+        }
+        "systemd-not-enabled" => "Systemd workspaces are not enabled for this organization.",
+        "gvisor-not-enabled" => "gVisor Sandboxes are not enabled for this organization.",
+        "gvisor-hosted-egress" => "gVisor Sandboxes require hosted egress on this deployment.",
+        "snapshot-source-confidential" => "Confidential Sandboxes cannot start from a snapshot.",
+        "snapshot-source-repository" => {
+            "Sandboxes started from a snapshot take their files from the snapshot, not a repository."
+        }
+        "snapshot-disk-too-small" => "The disk must be at least as large as the selected snapshot.",
         "rate-limited" => "Too many Sandbox changes at once. Wait a moment, then try again.",
         "unconfirmed" => {
             "The Sandbox change could not be confirmed. Check its current state before trying again."
@@ -5050,6 +5087,35 @@ mod tests {
             create_error_message(&unmapped_rate_limit),
             page_error("rate-limited")
         );
+    }
+
+    #[test]
+    fn every_refusal_reason_has_distinct_create_and_mutation_copy() {
+        for &reason in codewire_server_core::connect_error::RefusalReason::ALL {
+            let error = codewire_server_core::connect::app_error_to_wire(
+                &codewire_server_core::AppError::Coded {
+                    status: StatusCode::FORBIDDEN,
+                    code: reason.as_coded_str(),
+                    detail: String::new().into(),
+                },
+                None,
+            );
+            let create_msg = create_error_message(&error);
+            assert!(
+                !create_msg.is_empty()
+                    && create_msg != "You do not have permission to create this Sandbox.",
+                "{reason:?} create_error_message: {create_msg:?}"
+            );
+            let key = mutation_error(&error);
+            assert!(
+                key != "not-authorized" && key != "invalid" && key != "unavailable",
+                "{reason:?} mutation_error fell back to {key:?}"
+            );
+            assert!(
+                !page_error(key).is_empty(),
+                "{reason:?} page_error({key:?}) is empty"
+            );
+        }
     }
 
     #[test]
