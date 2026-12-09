@@ -108,7 +108,10 @@
                 </div>
                 <div class="cw-ts-how-body">
                   <h3>Trust this organization's OIDC issuer</h3>
-                  <p>Create a federated identity in Tailscale or Headscale trusting your organization's issuer and Sandbox subject pattern.</p>
+                  <p>In Tailscale Admin Console, open <strong>Settings → Trust credentials → Credential → OpenID Connect</strong> (Custom issuer), paste the Issuer URL and Subject pattern below, leave Audience blank, grant the <code>auth_keys</code> write scope, and select your Sandbox ACL tag. On Headscale 0.30+, create a federated key with the same issuer, subject, and tag.</p>
+                  {% if !page.list.sandbox_identity_enabled %}
+                  <p class="cw-muted">Sandbox OIDC identity is not enabled on this deployment yet; use interactive sign-in or contact your administrator to enable it.</p>
+                  {% endif %}
                   {% if !page.list.oidc_issuer_url.is_empty() || !page.list.oidc_subject_pattern.is_empty() %}
                   <dl class="cw-ts-how-values">
                     {% if !page.list.oidc_issuer_url.is_empty() %}
@@ -143,7 +146,7 @@
                 </div>
                 <div class="cw-ts-how-body">
                   <h3>Join in userspace on Sandbox boot</h3>
-                  <p>Selected Sandboxes mint a short-lived ES256 token and start userspace <code>tailscaled</code> with <code>--shields-up</code> and loopback proxies on <code>:1055</code> and <code>:1056</code>.</p>
+                  <p>Selected Sandboxes mint a short-lived ES256 token, start userspace <code>tailscaled</code> with <code>--shields-up</code>, and route tailnet DNS and IPv4 TCP transparently over <code>cwegress0</code> (with loopback proxies also available on <code>:1055</code> and <code>:1056</code>).</p>
                 </div>
               </li>
             </ol>
