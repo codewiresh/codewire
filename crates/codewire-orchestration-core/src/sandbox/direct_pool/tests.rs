@@ -599,3 +599,296 @@ fn start_from_stopped_rendered_from_sandbox_template_includes_pool_revision_env(
         Some(rev.as_str())
     );
 }
+
+#[test]
+fn cold_pool_name_validates_shape_and_revision() {
+    let rev = "a1b2c3d4".repeat(8);
+    let shape = crate::sandbox::warm_pool::WorkspaceShape {
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+        disk_gib: 20,
+    };
+    assert_eq!(
+        cold_pool_name(shape, &rev).unwrap(),
+        "cw-pool-2000m-4096mi-20gi-a1b2c3d4"
+    );
+    assert!(cold_pool_name(shape, "short").is_err());
+    assert!(
+        cold_pool_name(
+            crate::sandbox::warm_pool::WorkspaceShape {
+                cpu_millicores: 0,
+                memory_mib: 4096,
+                disk_gib: 20,
+            },
+            &rev,
+        )
+        .is_err()
+    );
+}
+
+fn standard_cold_opts(
+    image: &str,
+    snapshot: Option<&str>,
+    vm_restore_generation: Option<u64>,
+) -> TemplateOpts {
+    crate::egress::gateway_check::assume_verified();
+    let runtime = crate::sandbox::template::StandardRuntime::from_config(
+        "ghcr.io/codewiresh/pod-runtime@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+            workspace_image: "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+            disk_image: "ghcr.io/codewiresh/disk@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_owned(),
+            verity_root_hash: "a".repeat(64),
+            verity_salt: "b".repeat(32),
+        }],
+    )
+    .unwrap()
+    .with_arbitrary_images(true);
+    TemplateOpts {
+        image: image.to_owned(),
+        support_image: "ghcr.io/codewiresh/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_STANDARD.to_owned(),
+        docker_mode: DOCKER_MODE_NONE.to_owned(),
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+        disk_gib: 20,
+        workspace_storage_class: "standard".to_owned(),
+        server_namespace: "dev".to_owned(),
+        workspace_binding_url: "https://codewire-orchestration.dev.svc.cluster.local:8087".to_owned(),
+        network_policy_management: "application".to_owned(),
+        standard_runtime: Some(runtime),
+        workspace_source_snapshot: snapshot.map(str::to_owned),
+        vm_restore_generation,
+        hosted_egress: Some(HostedEgressTemplate {
+            stream_addr: "10.96.0.10:8089".to_owned(),
+            binding_addr: "10.96.0.11:8087".to_owned(),
+            gateway_addr: "10.96.0.12:443".to_owned(),
+            derp_addr: "derp.example.test=10.96.0.13:8443".to_owned(),
+            derp_tls_port: 8443,
+            cluster_dns_ip: "10.96.0.10".to_owned(),
+            fence_revision: "rev-1".to_owned(),
+            udp_relay_peers: Vec::new(),
+            gateway: GatewayPeer {
+                namespace: "envoy-gateway-system".to_owned(),
+                gateway_name: "codewire-public".to_owned(),
+                gateway_namespace: "dev".to_owned(),
+                port: 443,
+            },
+        }),
+        ..TemplateOpts::default()
+    }
+}
+
+fn pod_workspace_env(pod: &Pod) -> BTreeMap<String, String> {
+    pod.spec
+        .as_ref()
+        .unwrap()
+        .containers
+        .iter()
+        .find(|c| c.name == "workspace")
+        .unwrap()
+        .env
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| Some((e.name.clone(), e.value.clone()?)))
+        .collect()
+}
+
+fn mark_pod_running_with_image_ids(pod: &mut Pod) {
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
+
+    let spec = pod.spec.as_ref().unwrap();
+    let container_statuses = spec
+        .containers
+        .iter()
+        .map(|c| ContainerStatus {
+            name: c.name.clone(),
+            image: c.image.clone().unwrap_or_default(),
+            image_id: c.image.clone().unwrap_or_default(),
+            ready: true,
+            ..Default::default()
+        })
+        .collect();
+    pod.status = Some(PodStatus {
+        phase: Some("Running".to_owned()),
+        pod_ip: Some("10.42.0.99".to_owned()),
+        container_statuses: Some(container_statuses),
+        ..Default::default()
+    });
+}
+
+#[test]
+fn render_direct_cold_standard_canonical_custom_oci_pull_and_snapshot_restore() {
+    let shape = crate::sandbox::warm_pool::WorkspaceShape {
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+        disk_gib: 20,
+    };
+    let id = StartIdentity {
+        environment_id: "11111111-1111-4111-8111-111111111111",
+        organization_id: "org-1",
+        operation_generation: 1,
+    };
+
+    // 1. Canonical cold standard create: CODEWIRE_VM_STATE=new, identity labels stamped, no dataSource.
+    let canonical_opts = standard_cold_opts(
+        "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        None,
+        None,
+    );
+    let canonical_tpl =
+        crate::sandbox::template::render_sandbox_template("dev-sandboxes", &canonical_opts);
+    let canonical_rev = crate::sandbox::warm_pool::pool_revision(&canonical_tpl["spec"]);
+    let canonical_pool = cold_pool_name(shape, &canonical_rev).unwrap();
+    let canonical_slot = slot_name(&canonical_pool, "deadbeef").unwrap();
+    let mut canonical_objs = render_direct_cold_slot_objects(
+        "dev-sandboxes",
+        &canonical_pool,
+        &canonical_rev,
+        &canonical_slot,
+        &canonical_tpl,
+        id.clone(),
+    )
+    .unwrap();
+    mark_pod_running_with_image_ids(&mut canonical_objs.pod);
+    assert!(
+        canonical_objs
+            .pvc
+            .spec
+            .as_ref()
+            .unwrap()
+            .data_source
+            .is_none()
+    );
+    let canonical_env = pod_workspace_env(&canonical_objs.pod);
+    assert_eq!(
+        canonical_env.get("CODEWIRE_VM_STATE").map(String::as_str),
+        Some("new")
+    );
+    assert!(!canonical_env.contains_key("CODEWIRE_IMAGE_SOURCE"));
+    assert_eq!(
+        canonical_objs
+            .pod
+            .metadata
+            .labels
+            .as_ref()
+            .unwrap()
+            .get(LABEL_ENV_ID)
+            .map(String::as_str),
+        Some(id.environment_id)
+    );
+    let canonical_member =
+        crate::runtime::kubernetes::observation::member_facts(&canonical_objs.pod).unwrap();
+    let canonical_expected = attest::expected_runtime_facts_from_template(&canonical_tpl);
+    assert_eq!(
+        attest::attest_direct_member_security(
+            &canonical_member,
+            &canonical_expected,
+            &canonical_opts,
+            true,
+            true,
+        ),
+        Ok(())
+    );
+
+    // 2. Custom-image oci-pull create: CODEWIRE_IMAGE_SOURCE=oci-pull, CODEWIRE_WORKSPACE_INIT=auto,
+    // CODEWIRE_VM_STATE=new, no image-disk volume, passes security attestation.
+    let oci_opts = standard_cold_opts("ubuntu:24.04", None, None);
+    let oci_tpl = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &oci_opts);
+    let oci_rev = crate::sandbox::warm_pool::pool_revision(&oci_tpl["spec"]);
+    let oci_pool = cold_pool_name(shape, &oci_rev).unwrap();
+    let oci_slot = slot_name(&oci_pool, "cafebabe").unwrap();
+    let mut oci_objs = render_direct_cold_slot_objects(
+        "dev-sandboxes",
+        &oci_pool,
+        &oci_rev,
+        &oci_slot,
+        &oci_tpl,
+        id.clone(),
+    )
+    .unwrap();
+    mark_pod_running_with_image_ids(&mut oci_objs.pod);
+    let oci_env = pod_workspace_env(&oci_objs.pod);
+    assert_eq!(
+        oci_env.get("CODEWIRE_IMAGE_SOURCE").map(String::as_str),
+        Some("oci-pull")
+    );
+    assert_eq!(
+        oci_env.get("CODEWIRE_WORKSPACE_INIT").map(String::as_str),
+        Some("auto")
+    );
+    assert_eq!(
+        oci_env.get("CODEWIRE_VM_STATE").map(String::as_str),
+        Some("new")
+    );
+    assert!(
+        !oci_objs
+            .pod
+            .spec
+            .as_ref()
+            .unwrap()
+            .volumes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|v| v.name == "image-disk")
+    );
+    let oci_member = crate::runtime::kubernetes::observation::member_facts(&oci_objs.pod).unwrap();
+    let oci_expected = attest::expected_runtime_facts_from_template(&oci_tpl);
+    assert_eq!(
+        attest::attest_direct_member_security(&oci_member, &oci_expected, &oci_opts, true, true),
+        Ok(())
+    );
+
+    // 3. Snapshot-restore live fork: PVC dataSource points to VolumeSnapshot cw-snap-...,
+    // CODEWIRE_VM_STATE=existing, CODEWIRE_VM_RESTORE_GENERATION=7, passes security attestation.
+    let snap_name = "cw-snap-22222222-2222-4222-8222-222222222222";
+    let snap_opts = standard_cold_opts(
+        "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        Some(snap_name),
+        Some(7),
+    );
+    let snap_tpl = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &snap_opts);
+    let snap_rev = crate::sandbox::warm_pool::pool_revision(&snap_tpl["spec"]);
+    let snap_pool = cold_pool_name(shape, &snap_rev).unwrap();
+    let snap_slot = slot_name(&snap_pool, "01234567").unwrap();
+    let mut snap_objs = render_direct_cold_slot_objects(
+        "dev-sandboxes",
+        &snap_pool,
+        &snap_rev,
+        &snap_slot,
+        &snap_tpl,
+        id,
+    )
+    .unwrap();
+    mark_pod_running_with_image_ids(&mut snap_objs.pod);
+    let ds = snap_objs
+        .pvc
+        .spec
+        .as_ref()
+        .unwrap()
+        .data_source
+        .as_ref()
+        .expect("snapshot restore PVC must carry dataSource");
+    assert_eq!(ds.api_group.as_deref(), Some("snapshot.storage.k8s.io"));
+    assert_eq!(ds.kind, "VolumeSnapshot");
+    assert_eq!(ds.name, snap_name);
+    let snap_env = pod_workspace_env(&snap_objs.pod);
+    assert_eq!(
+        snap_env.get("CODEWIRE_VM_STATE").map(String::as_str),
+        Some("existing")
+    );
+    assert_eq!(
+        snap_env
+            .get("CODEWIRE_VM_RESTORE_GENERATION")
+            .map(String::as_str),
+        Some("7")
+    );
+    let snap_member =
+        crate::runtime::kubernetes::observation::member_facts(&snap_objs.pod).unwrap();
+    let snap_expected = attest::expected_runtime_facts_from_template(&snap_tpl);
+    assert_eq!(
+        attest::attest_direct_member_security(&snap_member, &snap_expected, &snap_opts, true, true),
+        Ok(())
+    );
+}

@@ -254,12 +254,13 @@ pub(super) async fn finalize_snapshot_restore(
             _ => {}
         }
     }
-    if let Err(error) = authority
-        .run_external_mutation(
-            &["running"],
-            runtime.set_vm_restore_generation(&placement, &env.id, None),
-        )
-        .await
+    if !crate::sandbox::direct_pool::is_direct_claim_name(&backend.claim_name)
+        && let Err(error) = authority
+            .run_external_mutation(
+                &["running"],
+                runtime.set_vm_restore_generation(&placement, &env.id, None),
+            )
+            .await
     {
         tracing::warn!(
             environment_id = %env.id,

@@ -1026,7 +1026,7 @@ impl RuntimeLifecycle for KubernetesDriver {
 
     async fn list_members(&self, placement: &Placement) -> anyhow::Result<Vec<RuntimeMember>> {
         let client = self.sandbox_client(placement);
-        if !crate::sandbox::direct_pool::direct_warm_pool_enabled() {
+        if !crate::sandbox::direct_pool::direct_pods_enabled() {
             let sandboxes = client.list_sandboxes().await?;
             return Ok(sandboxes.iter().map(members::runtime_member).collect());
         }

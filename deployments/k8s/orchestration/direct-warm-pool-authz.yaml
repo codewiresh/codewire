@@ -263,6 +263,11 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    - name: standardOciPull
+      expression: >-
+        variables.isStartMode && variables.standardPod &&
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && has(e.value) && e.value == 'oci-pull'))
   validations:
     # Exact slot naming, zero ownerReferences, required pool labels, revision
     # annotation, and forbidden labels apply to BOTH CREATE and UPDATE, so
@@ -340,7 +345,13 @@ spec:
         variables.gvisorPod && c.name == 'egress-tunnel' && e.name in ['CODEWIRE_EGRESS_STREAM_ADDR', 'CODEWIRE_CLUSTER_DNS_IP'] &&
         dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
         variables.standardPod && c.name == 'workspace' && e.name in variables.standardPoolEnvironment &&
-        dyn(e).all(k, k in ['name', 'value']) && has(e.value))))
+        dyn(e).all(k, k in ['name', 'value']) && has(e.value) ||
+        variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_IMAGE_SOURCE' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value == 'oci-pull' ||
+        variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_VM_RESTORE_GENERATION' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && e.value.matches('^[1-9][0-9]*$'))))
       message: a direct warm-pool Pod sets only the identity-free workspace and DinD variables (plus broker, gVisor sidecar, or standard VM literals when applicable), takes no envFrom and reads only its own Pod UID
     # Immutable pool-revision and binding listener URL on workspace container.
     - expression: >-
@@ -414,11 +425,20 @@ spec:
         (variables.standardPod || variables.gvisorPod ||
         (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses))
       message: direct warm-pool Pods run under commodity, standard, or gvisor (Kind adds diagnostic runtimes), never confidential
-    # Standard Pod shape (pool mode = new, Start-from-stopped = existing).
+    # Standard Pod shape (pool mode = new + image-disk; identity-labeled direct
+    # cold/restore/start = new or existing, with image-disk or oci-pull).
     - expression: >-
         !variables.isCreate || !variables.standardPod || (
         size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
         !has(variables.pod.initContainers) &&
+        (variables.standardOciPull ? (
+        size(variables.volumes.filter(v, has(v.image))) == 0 &&
+        variables.pod.containers.all(c, has(c.volumeMounts) &&
+        !c.volumeMounts.exists(m, m.name == 'image-disk') &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && has(e.value) && e.value == 'auto'))
+        ) : (
         size(variables.volumes.filter(v, has(v.image))) == 1 &&
         size(variables.standardDiskReference) > 0 &&
         variables.volumes.exists(v, v.name == 'image-disk' && has(v.image) &&
@@ -428,19 +448,26 @@ spec:
         c.volumeMounts.exists(m, m.name == 'image-disk') &&
         c.volumeMounts.all(m, m.name != 'image-disk' ||
         m.mountPath == '/image' && has(m.readOnly) && m.readOnly) &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
+        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && has(e.value) && e.value in ['systemd', 'image']))
+        )) &&
+        variables.pod.containers.all(c,
         has(c.resources) && has(c.resources.limits) &&
         'codewire.sh/kvm' in c.resources.limits && string(c.resources.limits['codewire.sh/kvm']) == '1' &&
         has(c.env) &&
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_STATE') &&
-        c.env.exists(e, e.name == 'CODEWIRE_VM_STATE' && has(e.value) && e.value == (variables.isStartMode ? 'existing' : 'new')) &&
-        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_INIT') &&
-        c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_INIT' && has(e.value) && e.value in ['systemd', 'image'])))
-      message: a direct standard warm-pool Pod runs one workspace container with the deployment's digest-pinned workspace disk at /image, codewire.sh/kvm=1, VM state matching pool/start mode, and first process systemd or image
-    # CODEWIRE_IMAGE_SOURCE is never set on direct warm-pool Pods.
+        c.env.exists(e, e.name == 'CODEWIRE_VM_STATE' && has(e.value) &&
+        (variables.isStartMode ? (e.value in ['new', 'existing']) : (e.value == 'new')))))
+      message: a direct standard Pod runs one workspace container with codewire.sh/kvm=1, valid VM state, and either the deployment's digest-pinned workspace disk at /image or identity-labeled oci-pull mode
+    # CODEWIRE_IMAGE_SOURCE is never set on unclaimed warm-pool Pods and may only
+    # be set to oci-pull on an identity-labeled standard direct Pod.
     - expression: >-
         !variables.isCreate ||
-        variables.containers.all(c, !has(c.env) || !c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE'))
-      message: CODEWIRE_IMAGE_SOURCE is never set on direct warm-pool Pods
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_IMAGE_SOURCE' ||
+        (variables.isStartMode && variables.standardPod && c.name == 'workspace' &&
+        !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')))
+      message: CODEWIRE_IMAGE_SOURCE may only be set to oci-pull on an identity-labeled standard direct Pod's workspace container
     # CODEWIRE_VM_EGRESS_MODE only on standard Pods.
     - expression: >-
         !variables.isCreate || (
@@ -476,7 +503,7 @@ spec:
         variables.pod.initContainers.all(c, c.name != 'mount-workspace' ||
         (has(c.command) && size(c.command) == 5 && c.command[0] == 'sh' && c.command[1] == '-c' &&
         c.command[2] == variables.mountWorkspaceScript && c.command[3] == 'mount-workspace' &&
-        c.command[4] in (variables.isStartMode ? ['existing', 'existing-subfolder'] : ['new', 'new-subfolder']) &&
+        c.command[4] in (variables.isStartMode ? ['new', 'new-subfolder', 'existing', 'existing-subfolder'] : ['new', 'new-subfolder']) &&
         !has(c.args) &&
         variables.volumes.exists(v, v.name == 'codewire-bin' && has(v.image) &&
         has(v.image.reference) && v.image.reference == c.image)))
@@ -717,7 +744,11 @@ spec:
         !['codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation', 'codewire.sh/isolation-tier', 'agents.x-k8s.io/warm-pool-sandbox', 'agents.x-k8s.io/sandbox-uid'].exists(k, k in object.metadata.labels)
       message: direct warm-pool PVCs keep exact cw-dpool-<slot>-workspace naming, zero ownerReferences, required pool labels, and no identity, confidential or agent-sandbox warm-pool labels
     - expression: >-
-        !has(object.spec.dataSource) &&
+        (!has(object.spec.dataSource) ||
+        (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
+        has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
+        has(object.spec.dataSource.name) &&
+        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))) &&
         !has(object.spec.dataSourceRef) &&
         !has(object.spec.volumeName) &&
         !has(object.spec.selector) &&
@@ -726,7 +757,7 @@ spec:
         object.spec.accessModes == ['ReadWriteOnce'] &&
         has(object.spec.resources) && has(object.spec.resources.requests) &&
         'storage' in object.spec.resources.requests
-      message: direct warm-pool PVCs must be fresh ReadWriteOnce claims with no dataSource, dataSourceRef, selector, empty storageClassName or pre-bound volumeName
+      message: direct workspace PVCs must be ReadWriteOnce claims with no dataSourceRef, selector, empty storageClassName or pre-bound volumeName, and may only restore from a Codewire cw-snap- or cw-fork- VolumeSnapshot
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

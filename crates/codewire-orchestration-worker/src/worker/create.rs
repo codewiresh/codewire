@@ -50,6 +50,7 @@ use crate::sandbox::{
 };
 use crate::start_metrics::{self, CreateMilestone, StartPath, StartProfile, StartStage};
 
+mod direct_cold;
 pub mod direct_warm;
 pub(super) mod front_door_hosts;
 pub mod inline_warm;
@@ -805,6 +806,9 @@ async fn run_environment_create(
     // One direct warm-Pod recreation per create attempt; prevents looping on a
     // persistently unhealthy replacement Pod.
     let mut direct_pod_recreated = false;
+    // #7414: preserve Cold start_path through MarkRunning when this attempt
+    // created or resumed a direct cold / custom-image / snapshot-restore Pod.
+    let mut direct_cold_created = false;
 
     loop {
         let mut active_inline_seed = inline_seed.take();
@@ -876,10 +880,14 @@ async fn run_environment_create(
         let profile = start_profile(cfg, &env);
 
         let setup_complete = backend.as_ref().is_some_and(|b| b.setup_complete);
-        let start_path = StartPath::for_state(
-            &env.state,
-            StartPath::from_launch_type(Some(probe.launch_type.as_str())),
-        );
+        let start_path = if direct_cold_created {
+            StartPath::for_state(&env.state, StartPath::Cold)
+        } else {
+            StartPath::for_state(
+                &env.state,
+                StartPath::from_launch_type(Some(probe.launch_type.as_str())),
+            )
+        };
         let mut action = next_create_action(&env.state, backend.as_ref(), setup_complete, &probe);
         match direct_warm::direct_create_recovery_action(&env, backend.as_ref(), &probe) {
             direct_warm::DirectCreateRecovery::RecreatePod
@@ -1374,6 +1382,7 @@ async fn run_environment_create(
                     None
                 };
                 let mut direct_pool_missed = false;
+                let mut resume_direct_cold = false;
                 if already_direct || direct_target.is_some() {
                     match direct_warm::try_direct_warm_create(
                         ctx,
@@ -1386,9 +1395,15 @@ async fn run_environment_create(
                     {
                         Ok(Some(handover)) => return Ok(Some(handover)),
                         Ok(None) if already_direct => {
-                            anyhow::bail!(
-                                "leased direct warm-Pod slot missing for environment {env_id}"
-                            );
+                            if direct_cold::has_resumable_direct_cold_slot(backend)
+                                && ctx.kube.is_some()
+                            {
+                                resume_direct_cold = true;
+                            } else {
+                                anyhow::bail!(
+                                    "leased direct warm-Pod slot missing for environment {env_id}"
+                                );
+                            }
                         }
                         Ok(None) => {
                             if routes == Routes::WarmOnly {
@@ -1464,6 +1479,63 @@ async fn run_environment_create(
                 if claim_path == StartPath::Cold && routes == Routes::WarmOnly {
                     emit_create_log(authority, "create_claim", "deferred", "", None).await?;
                     return Ok(None);
+                }
+                if (resume_direct_cold
+                    || (claim_path == StartPath::Cold
+                        && direct_cold::can_direct_cold_create(cfg, &env, &intent)))
+                    && let Some(kube) = ctx.kube.as_ref()
+                {
+                    match direct_cold::create_or_resume_direct_cold(
+                        ctx, kube, runtime, authority, &env, backend, &intent, started,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            direct_cold_created = true;
+                            proven_pod_uid = Some(outcome.proven_pod_uid);
+                            daemon_read = Some(outcome.daemon_read);
+                            continue;
+                        }
+                        Err(e) => {
+                            if direct_warm::direct_create_authority_lost(&e) {
+                                return Err(e);
+                            }
+                            if let Some(refusal) = no_capacity_refusal(&e) {
+                                refuse_for_no_capacity(
+                                    ctx,
+                                    &svc,
+                                    authority,
+                                    env_id,
+                                    scheduling_refusal_outcome(env.never_ran, refusal),
+                                    CREATE_MUTATION_STATES,
+                                    refusal,
+                                )
+                                .await?;
+                                return Ok(None);
+                            }
+                            emit_create_log(
+                                authority,
+                                "access_ready",
+                                "failed",
+                                &wait_failure_log(&e, env.never_ran),
+                                start_failure_text::log_meta(&e, None),
+                            )
+                            .await?;
+                            if env.never_ran
+                                && end_failed_create(ctx, &svc, authority, env_id, &e).await?
+                            {
+                                return Ok(None);
+                            }
+                            record_error(
+                                &svc,
+                                authority,
+                                env_id,
+                                &format!("direct cold create: {e:#}"),
+                            )
+                            .await?;
+                            return Err(e);
+                        }
+                    }
                 }
                 if claim_path == StartPath::Cold {
                     // Its error names the step: "template" or "shadow pool".

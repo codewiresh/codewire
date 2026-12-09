@@ -29,6 +29,11 @@ use crate::sandbox::{
 /// Opt-in feature flag enabling the direct warm-Pod pool (defaults to `false`).
 pub const DIRECT_WARM_POOL_ENV: &str = "CODEWIRE_DIRECT_WARM_POOL";
 
+/// Opt-in feature flag enabling direct Pod + PVC cold creates, custom-image
+/// creates, and snapshot-restore / ephemeral-fork creates without `SandboxClaim`
+/// (#7414, defaults to `false`).
+pub const DIRECT_COLD_CREATE_ENV: &str = "CODEWIRE_DIRECT_COLD_CREATE";
+
 /// Slot name prefix pinned by `codewire-orchestration-direct-warm-pool` VAP.
 pub const DIRECT_SLOT_PREFIX: &str = "cw-dpool-";
 
@@ -41,14 +46,26 @@ const MANAGED_BY_CODEWIRE: &str = "codewire";
 const WORKSPACE_VOLUME_NAME: &str = "workspace";
 const EGRESS_MODE_LABEL: &str = "codewire.sh/egress";
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|value| {
+        let trimmed = value.trim();
+        trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+    })
+}
+
 /// Returns `true` when `CODEWIRE_DIRECT_WARM_POOL` is explicitly set to `"true"` or `"1"`.
 pub fn direct_warm_pool_enabled() -> bool {
-    std::env::var(DIRECT_WARM_POOL_ENV)
-        .ok()
-        .is_some_and(|value| {
-            let trimmed = value.trim();
-            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
-        })
+    env_flag_enabled(DIRECT_WARM_POOL_ENV)
+}
+
+/// Returns `true` when `CODEWIRE_DIRECT_COLD_CREATE` is explicitly set to `"true"` or `"1"`.
+pub fn direct_cold_create_enabled() -> bool {
+    env_flag_enabled(DIRECT_COLD_CREATE_ENV)
+}
+
+/// Returns `true` when either direct warm pools or direct cold creates are enabled.
+pub fn direct_pods_enabled() -> bool {
+    direct_warm_pool_enabled() || direct_cold_create_enabled()
 }
 
 /// Active per-pool member cap (`256` with direct warm pools enabled, `16` otherwise).
@@ -68,6 +85,41 @@ pub fn direct_claim_name(env_id: &str) -> String {
 /// Whether `claim_name` identifies a direct warm-Pod environment.
 pub fn is_direct_claim_name(claim_name: &str) -> bool {
     claim_name.starts_with(DIRECT_CLAIM_PREFIX)
+}
+
+/// Synthetic pool label `cw-pool-<cpu>m-<mem>mi-<disk>gi-<h8>` for a direct
+/// cold, custom-image, or snapshot-restore Pod + PVC pair (#7414).
+///
+/// Matches the exact `is_warm_pool_name` / VAP pattern so direct cold Pods
+/// reuse the static `cw-direct-warm-pool` / `cw-direct-warm-claimed`
+/// NetworkPolicies and the unified `lifecycle/direct.rs` stop/start/delete path.
+pub fn cold_pool_name(
+    shape: crate::sandbox::warm_pool::WorkspaceShape,
+    revision: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        shape.cpu_millicores > 0 && shape.memory_mib > 0 && shape.disk_gib > 0,
+        "direct cold pool shape must have positive cpu/memory/disk dimensions"
+    );
+    anyhow::ensure!(
+        revision.len() == 64
+            && revision
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "direct cold pool revision must be 64 lowercase hex characters"
+    );
+    let name = format!(
+        "{WARM_POOL_NAME_PREFIX}{}m-{}mi-{}gi-{}",
+        shape.cpu_millicores,
+        shape.memory_mib,
+        shape.disk_gib,
+        &revision[..8]
+    );
+    anyhow::ensure!(
+        is_warm_pool_name(&name),
+        "rendered direct cold pool name {name:?} is invalid"
+    );
+    Ok(name)
 }
 
 /// Build the exact slot name `cw-dpool-<cpu>m-<mem>mi-<disk>gi-<h8>-<rand8>`
@@ -133,6 +185,55 @@ pub fn render_direct_slot_objects(
     template: &Value,
     start_identity: Option<StartIdentity<'_>>,
 ) -> anyhow::Result<DirectSlotObjects> {
+    let force_existing_volume = start_identity.is_some();
+    render_direct_slot_objects_inner(
+        namespace,
+        pool_name,
+        pool_revision,
+        slot,
+        template,
+        start_identity,
+        force_existing_volume,
+    )
+}
+
+/// Render the exact 1:1 PVC (`<slot>-workspace`) and Pod (`<slot>`) for a direct
+/// cold create, custom-image (`oci-pull`) create, or snapshot-restore / ephemeral-fork
+/// create (#7414).
+///
+/// Unlike [`render_direct_slot_objects`] in Start-from-stopped mode, this stamps
+/// all 3 environment identity labels at creation while preserving the template's
+/// own volume state (`new` for fresh cold/custom-image creates, `existing` +
+/// `VolumeSnapshot` `dataSource` + optional `CODEWIRE_VM_RESTORE_GENERATION` for
+/// snapshot restores and ephemeral forks).
+pub fn render_direct_cold_slot_objects(
+    namespace: &str,
+    pool_name: &str,
+    pool_revision: &str,
+    slot: &str,
+    template: &Value,
+    identity: StartIdentity<'_>,
+) -> anyhow::Result<DirectSlotObjects> {
+    render_direct_slot_objects_inner(
+        namespace,
+        pool_name,
+        pool_revision,
+        slot,
+        template,
+        Some(identity),
+        false,
+    )
+}
+
+fn render_direct_slot_objects_inner(
+    namespace: &str,
+    pool_name: &str,
+    pool_revision: &str,
+    slot: &str,
+    template: &Value,
+    start_identity: Option<StartIdentity<'_>>,
+    force_existing_volume: bool,
+) -> anyhow::Result<DirectSlotObjects> {
     anyhow::ensure!(
         is_warm_pool_name(pool_name),
         "direct slot pool_name {pool_name:?} is invalid"
@@ -183,7 +284,7 @@ pub fn render_direct_slot_objects(
 
     attach_workspace_pvc_volume(&mut pod_spec, &pvc_name)?;
     ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;
-    if start_identity.is_some() {
+    if force_existing_volume {
         switch_pod_spec_to_existing_volume(&mut pod_spec);
     }
 

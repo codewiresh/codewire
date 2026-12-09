@@ -1,0 +1,1027 @@
+//! Direct Pod + PVC cold-create, custom-image (`oci-pull`), and snapshot-restore /
+//! ephemeral-fork create path (#7414).
+//!
+//! When `CODEWIRE_DIRECT_COLD_CREATE=true`, non-confidential cold creates (warm
+//! pool miss, non-pooled shape, custom image, or snapshot/fork restore) create a
+//! 1:1 PVC (`<slot>-workspace`, optionally carrying `spec.dataSource` for a
+//! `VolumeSnapshot`) and Pod (`<slot>`) directly in the sandbox namespace without
+//! creating a `SandboxTemplate`, shadow `SandboxWarmPool`, or `SandboxClaim`.
+//!
+//! Direct cold Pods use the exact same `cw-dpool-...` slot naming,
+//! `codewire.sh/direct-warm-pool` label, `direct-<env_id>` synthetic claim name,
+//! static `cw-direct-warm-pool` / `cw-direct-warm-claimed` NetworkPolicies, and
+//! `lifecycle/direct.rs` stop/start/delete/running-reconcile path as direct
+//! warm-Pod slots.
+
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
+use kube::api::{Api, DeleteParams, PostParams, Preconditions};
+use tokio::sync::watch;
+
+use super::super::activity_authority::{
+    ActivityAuthority, await_external_mutation, is_authority_lost,
+};
+use super::super::env_data::{BackendRow, EnvironmentRow};
+use super::super::env_log::emit_authoritative_environment_log_for_states;
+use super::super::environment_auth::WorkspaceCredentialScope;
+use super::super::start_timing::{
+    duration_ms, record_create_milestone, since_accepted, start_profile, with_since_accepted,
+};
+use super::super::workspace_binding::{
+    BindingRecord, WriteOutcome, fast_bind::record_bind_log_in_tx, pod_scope_capture, write_binding,
+};
+use super::{
+    ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, DaemonRead, SandboxWorkerCfg,
+    duration_meta, elapsed_meta, emit_create_log, front_door_hosts, observe_create_stage,
+    readiness_wait, ready_timeout_for_environment, validate_template_metadata,
+};
+use crate::runtime::kubernetes::observation::member_facts;
+use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
+use crate::runtime::{
+    BoundPodHint, DirectPodAttestationExpectation, Isolation, Placement, RenderingIntent,
+    RuntimeDriver,
+};
+use crate::sandbox::client::{ContainerStartFailed, NoCapacity, SandboxClient, WorkspacePvc};
+use crate::sandbox::direct_pool::attest::{
+    attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
+    pod_is_ready, pod_terminally_failed, workspace_has_exact_pool_revision_env,
+};
+use crate::sandbox::direct_pool::{
+    DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name,
+    direct_cold_create_enabled, generate_slot_name, is_direct_claim_name, pod_live_identity,
+    render_direct_cold_slot_objects,
+};
+use crate::sandbox::host_keys::RecordedHostKeys;
+use crate::sandbox::template::{
+    RUNTIME_PROFILE_CONFIDENTIAL, RUNTIME_PROFILE_STANDARD, TemplateOpts, render_sandbox_template,
+};
+use crate::sandbox::warm_pool::{POOL_REVISION_ANNOTATION, pool_revision};
+use crate::sandbox::{
+    DIRECT_WARM_POOL_LABEL, DIRECT_WARM_POOL_NETWORK_POLICY, LABEL_ENV_ID,
+    LABEL_OPERATION_GENERATION, LABEL_ORG_ID,
+};
+use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
+use crate::worker::WorkerContext;
+use crate::worker::workspace_binding::checks::volume_matches;
+
+const POD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Outcome of a completed direct cold create (ready, attested, bound, and
+/// SSH-access proven). The outer `run_environment_create` loop follows with
+/// `MarkRunning` (including `finalize_snapshot_restore` and cold start marks)
+/// and `PublishSetup`.
+pub(super) struct DirectColdOutcome {
+    pub proven_pod_uid: String,
+    pub daemon_read: DaemonRead,
+}
+
+/// Whether this cold create is eligible for the direct Pod + PVC path (#7414).
+///
+/// Confidential environments keep the `SandboxClaim` path because the direct
+/// Pod admission policy forbids `runtimeClassName == 'confidential'`. On
+/// non-`standard` profiles, only digest-pinned images are admitted by the
+/// direct Pod policy; on `standard`, `pod-runtime` is always digest-pinned even
+/// when `CODEWIRE_IMAGE_SOURCE=oci-pull` boots a custom user image.
+pub(super) fn can_direct_cold_create(
+    cfg: &SandboxWorkerCfg,
+    env: &EnvironmentRow,
+    intent: &RenderingIntent,
+) -> bool {
+    if !direct_cold_create_enabled() {
+        return false;
+    }
+    if env.isolation_tier == "confidential" {
+        return false;
+    }
+    if intent.shape.cpu_millicores <= 0
+        || intent.shape.memory_mib <= 0
+        || intent.shape.disk_gib <= 0
+    {
+        return false;
+    }
+    let render_cfg = KubernetesRenderConfig::from(cfg);
+    let Ok(opts) = render_cfg.environment(intent) else {
+        return false;
+    };
+    let profile = opts.runtime_profile_spec().profile;
+    if profile == RUNTIME_PROFILE_CONFIDENTIAL {
+        return false;
+    }
+    if profile != RUNTIME_PROFILE_STANDARD && !opts.image.contains("@sha256:") {
+        return false;
+    }
+    true
+}
+
+/// Whether `backend` already records a direct cold slot (no `warm_pool_slots`
+/// row, synthetic `direct-<env_id>` claim, `cw-dpool-*` Pod + PVC anchor) that
+/// a retry should resume instead of falling back to `SandboxClaim`.
+pub(super) fn has_resumable_direct_cold_slot(backend: &BackendRow) -> bool {
+    is_direct_claim_name(&backend.claim_name)
+        && backend.pod_name.trim().starts_with(DIRECT_SLOT_PREFIX)
+        && backend
+            .workspace_pvc_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        && backend
+            .workspace_pvc_uid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+struct ActiveDirectColdSlot {
+    pool_name: String,
+    revision: String,
+    slot_name: String,
+    pod_uid: String,
+    pvc_name: String,
+    pvc_uid: String,
+    opts: TemplateOpts,
+    expected_runtime: crate::runtime::RuntimeFacts,
+}
+
+/// Create (or idempotently resume) a direct Pod + PVC for a cold create,
+/// custom-image create, or snapshot-restore / ephemeral-fork create.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %env.id))]
+pub(super) async fn create_or_resume_direct_cold(
+    ctx: &WorkerContext,
+    kube: &kube::Client,
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    env: &EnvironmentRow,
+    backend: &BackendRow,
+    intent: &RenderingIntent,
+    started: std::time::Instant,
+) -> anyhow::Result<DirectColdOutcome> {
+    let env_id = env.id.as_str();
+    let ns = backend.namespace.as_str();
+    let placement = Placement::new(ns);
+    let profile = start_profile(&ctx.sandbox_cfg, env);
+    let pods_api: Api<Pod> = Api::namespaced(kube.clone(), ns);
+    let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), ns);
+
+    let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
+    let mut opts = render_cfg.environment(intent)?;
+    if opts.workspace_source_snapshot.is_some() {
+        let mut sandbox_client = SandboxClient::new(kube.clone(), ns);
+        if let Some(standard) = ctx.sandbox_cfg.standard_runtime.as_ref() {
+            sandbox_client = sandbox_client.with_standard_runtime_image(standard.runtime_image());
+        }
+        sandbox_client
+            .resolve_source_snapshot_restore_floor(&mut opts)
+            .await?;
+    }
+    let template = render_sandbox_template(ns, &opts);
+    let revision = pool_revision(&template["spec"]);
+    let expected_runtime = expected_runtime_facts_from_template(&template);
+
+    let active = if has_resumable_direct_cold_slot(backend) {
+        resume_direct_cold_slot(
+            &pods_api,
+            runtime,
+            &placement,
+            env_id,
+            backend,
+            intent,
+            opts,
+            expected_runtime,
+        )
+        .await?
+    } else {
+        create_fresh_direct_cold_slot(
+            &pods_api,
+            &pvcs_api,
+            runtime,
+            authority,
+            &placement,
+            env,
+            intent,
+            opts,
+            &template,
+            revision,
+            expected_runtime,
+            profile,
+            started,
+        )
+        .await?
+    };
+
+    let ready_started = std::time::Instant::now();
+    let ready_timeout = ready_timeout_for_environment(&ctx.sandbox_cfg, env);
+    let live_pod = match authority
+        .run_while_authoritative_for_states(
+            CREATE_MUTATION_STATES,
+            wait_direct_cold_pod_ready(
+                &pods_api,
+                &active.slot_name,
+                &active.pod_uid,
+                ready_timeout,
+            ),
+        )
+        .await
+    {
+        Ok(pod) => pod,
+        Err(error) => {
+            if !is_authority_lost(&error) {
+                emit_authoritative_environment_log_for_states(
+                    authority,
+                    CREATE_MUTATION_STATES,
+                    "wait_for_ready",
+                    "failed",
+                    &format!("{error:#}"),
+                    duration_meta(ready_started),
+                )
+                .await?;
+            }
+            return Err(error);
+        }
+    };
+    let ready_elapsed = ready_started.elapsed();
+    emit_authoritative_environment_log_for_states(
+        authority,
+        CREATE_MUTATION_STATES,
+        "wait_for_ready",
+        "completed",
+        "",
+        elapsed_meta(ready_elapsed),
+    )
+    .await?;
+    observe_create_stage(
+        StartStage::WaitForReady,
+        StartPath::Cold,
+        profile,
+        ready_elapsed,
+    );
+
+    let (pod_uid, pod_ip) = attest_and_bind_direct_cold_pod(
+        ctx, &pvcs_api, runtime, authority, &placement, env, intent, &active, &live_pod, profile,
+    )
+    .await?;
+
+    emit_create_log(
+        authority,
+        "access_ready",
+        "started",
+        ACCESS_READY_STARTED_MESSAGE,
+        None,
+    )
+    .await?;
+
+    let (bound_pod_tx, bound_pod_rx) = watch::channel(Some(BoundPodHint {
+        pod_name: active.slot_name.clone(),
+        pod_uid: pod_uid.clone(),
+        pod_ip: pod_ip.clone(),
+    }));
+    let _ = &bound_pod_tx;
+    if let Some(notifications) = &ctx.binding_notifications {
+        notifications.notify(&pod_uid);
+    }
+
+    let gateway_started = std::time::Instant::now();
+    let host_keys = RecordedHostKeys(&ctx.pool);
+    let proven_pod_uid = authority
+        .run_while_authoritative_for_states_after_commit(
+            CREATE_MUTATION_STATES,
+            readiness_wait(front_door_hosts::prove_access_fast(
+                ctx,
+                &placement,
+                env_id,
+                ready_timeout,
+                &host_keys,
+                Some(bound_pod_rx),
+            )),
+        )
+        .await?;
+    let gateway_elapsed = gateway_started.elapsed();
+    let daemon_read = DaemonRead::spawn_at(ctx, ns, env_id, Some(&pod_ip));
+    let accepted = since_accepted(&ctx.pool, env_id).await;
+    let gateway_meta = Some(serde_json::json!({
+        "duration_ms": duration_ms(gateway_elapsed),
+        "namespace": ns,
+    }));
+    emit_create_log(
+        authority,
+        "access_ready",
+        "completed",
+        "",
+        with_since_accepted(gateway_meta, accepted),
+    )
+    .await?;
+    observe_create_stage(
+        StartStage::AccessReady,
+        StartPath::Cold,
+        profile,
+        gateway_elapsed,
+    );
+    if let Some(since) = accepted {
+        record_create_milestone(
+            env_id,
+            CreateMilestone::AccessReady,
+            StartPath::Cold,
+            profile,
+            since,
+        );
+    }
+
+    Ok(DirectColdOutcome {
+        proven_pod_uid,
+        daemon_read,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_direct_cold_slot(
+    pods_api: &Api<Pod>,
+    runtime: &dyn RuntimeDriver,
+    placement: &Placement,
+    env_id: &str,
+    backend: &BackendRow,
+    intent: &RenderingIntent,
+    opts: TemplateOpts,
+    expected_runtime: crate::runtime::RuntimeFacts,
+) -> anyhow::Result<ActiveDirectColdSlot> {
+    let slot_name = backend.pod_name.trim().to_owned();
+    let pvc_name = backend
+        .workspace_pvc_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("direct cold resume missing workspace_pvc_name"))?
+        .to_owned();
+    let pvc_uid = backend
+        .workspace_pvc_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("direct cold resume missing workspace_pvc_uid"))?
+        .to_owned();
+    let Some(live_pod) = pods_api.get_opt(&slot_name).await? else {
+        anyhow::bail!("previously created direct cold Pod {slot_name} is no longer present");
+    };
+    if live_pod.metadata.deletion_timestamp.is_some() {
+        anyhow::bail!("previously created direct cold Pod {slot_name} is terminating");
+    }
+    let pod_uid = live_pod
+        .metadata
+        .uid
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("direct cold Pod {slot_name} missing UID"))?
+        .to_owned();
+    if !backend.claim_uid.is_empty() && backend.claim_uid != pod_uid {
+        anyhow::bail!("direct cold Pod {slot_name} changed UID");
+    }
+    let labels = live_pod.metadata.labels.as_ref();
+    anyhow::ensure!(
+        labels.and_then(|l| l.get(LABEL_ENV_ID)).map(String::as_str) == Some(env_id),
+        "direct cold Pod {slot_name} does not belong to environment {env_id}"
+    );
+    let pool_name = labels
+        .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("direct cold Pod {slot_name} missing pool label"))?;
+    let revision = live_pod
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(POOL_REVISION_ANNOTATION))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow::anyhow!("direct cold Pod {slot_name} missing pool-revision annotation")
+        })?;
+    await_external_mutation(runtime.ensure_access(placement, intent)).await?;
+    Ok(ActiveDirectColdSlot {
+        pool_name,
+        revision,
+        slot_name,
+        pod_uid,
+        pvc_name,
+        pvc_uid,
+        opts,
+        expected_runtime,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_fresh_direct_cold_slot(
+    pods_api: &Api<Pod>,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    placement: &Placement,
+    env: &EnvironmentRow,
+    intent: &RenderingIntent,
+    opts: TemplateOpts,
+    template: &serde_json::Value,
+    revision: String,
+    expected_runtime: crate::runtime::RuntimeFacts,
+    profile: crate::start_metrics::StartProfile,
+    started: std::time::Instant,
+) -> anyhow::Result<ActiveDirectColdSlot> {
+    let env_id = env.id.as_str();
+    let pool_name = cold_pool_name(intent.shape, &revision)?;
+    let slot_name = generate_slot_name(&pool_name)?;
+    let objects = render_direct_cold_slot_objects(
+        &placement.namespace,
+        &pool_name,
+        &revision,
+        &slot_name,
+        template,
+        StartIdentity {
+            environment_id: env_id,
+            organization_id: &env.org_id,
+            operation_generation: authority.operation_generation(),
+        },
+    )?;
+
+    // Run access-stack setup in parallel with PVC + Pod creation without holding
+    // an open Postgres transaction across kube-apiserver latency.
+    let ((pvc_uid, pod_uid), ()) = await_external_mutation(async {
+        let pod_pvc_fut = async {
+            let created_pvc = pvcs_api
+                .create(&PostParams::default(), &objects.pvc)
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("create direct cold PVC {}: {err}", objects.pvc_name)
+                })?;
+            let pvc_uid = created_pvc
+                .metadata
+                .uid
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("created direct cold PVC {} missing UID", objects.pvc_name)
+                })?;
+            match pods_api.create(&PostParams::default(), &objects.pod).await {
+                Ok(created_pod) => {
+                    let pod_uid = created_pod
+                        .metadata
+                        .uid
+                        .filter(|u| !u.is_empty())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "created direct cold Pod {} missing UID",
+                                objects.slot_name
+                            )
+                        })?;
+                    Ok((pvc_uid, pod_uid))
+                }
+                Err(err) => {
+                    let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+                    Err(anyhow::anyhow!(
+                        "create direct cold Pod {}: {err}",
+                        objects.slot_name
+                    ))
+                }
+            }
+        };
+        let access_fut = async {
+            runtime.ensure_access(placement, intent).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(pod_pvc_fut, access_fut)
+    })
+    .await?;
+
+    let claim_name = direct_claim_name(env_id);
+    let claim_elapsed = started.elapsed();
+    let claim_meta = elapsed_meta(claim_elapsed);
+    let mut tx = authority.pool().begin().await?;
+    let lock_res = authority
+        .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
+        .await
+        .and_then(|current| {
+            validate_template_metadata(&current, intent)?;
+            Ok(current)
+        });
+    if let Err(error) = lock_res {
+        let _ = tx.rollback().await;
+        if is_authority_lost(&error) {
+            let _ = delete_with_uid(pods_api, &objects.slot_name, &pod_uid).await;
+            let _ = delete_with_uid(pvcs_api, &objects.pvc_name, &pvc_uid).await;
+            let _ = runtime.delete_access(placement, env_id).await;
+        }
+        return Err(error);
+    }
+
+    let updated: i64 = sqlx::query_scalar(
+        r#"WITH backend_upd AS (
+               UPDATE sandbox_environment_backend
+                  SET sandbox_claim_name = $1,
+                      sandbox_claim_uid = $2,
+                      pod_name = $3,
+                      workspace_pvc_name = $4,
+                      workspace_pvc_uid = $5
+                WHERE environment_id = $6
+               RETURNING environment_id
+           ),
+           log_ins AS (
+               INSERT INTO environment_logs
+                   (id, environment_id, phase, status, message, metadata)
+               SELECT l.id, b.environment_id, l.phase, l.status, l.message, l.metadata
+                 FROM backend_upd b
+                 CROSS JOIN (VALUES
+                     ($7, 'create_claim', 'completed', '', $8::jsonb),
+                     ($9, 'wait_for_ready', 'started', '', NULL::jsonb)
+                 ) AS l(id, phase, status, message, metadata)
+           ),
+           notified AS (
+               SELECT pg_notify('environment_logs', environment_id)
+                 FROM backend_upd
+           )
+           SELECT COUNT(*)::bigint FROM notified"#,
+    )
+    .bind(&claim_name)
+    .bind(&pod_uid)
+    .bind(&objects.slot_name)
+    .bind(&objects.pvc_name)
+    .bind(&pvc_uid)
+    .bind(env_id)
+    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(claim_meta)
+    .bind(uuid::Uuid::new_v4().simple().to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    anyhow::ensure!(
+        updated == 1,
+        "sandbox backend row missing during direct cold create bookkeeping"
+    );
+    tx.commit().await?;
+
+    observe_create_stage(
+        StartStage::CreateClaim,
+        StartPath::Cold,
+        profile,
+        claim_elapsed,
+    );
+    tracing::info!(
+        env = env_id,
+        slot = %objects.slot_name,
+        pvc = %objects.pvc_name,
+        snapshot = ?opts.workspace_source_snapshot,
+        "create: created direct cold Pod + PVC"
+    );
+
+    Ok(ActiveDirectColdSlot {
+        pool_name,
+        revision,
+        slot_name: objects.slot_name,
+        pod_uid,
+        pvc_name: objects.pvc_name,
+        pvc_uid,
+        opts,
+        expected_runtime,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attest_and_bind_direct_cold_pod(
+    ctx: &WorkerContext,
+    pvcs_api: &Api<PersistentVolumeClaim>,
+    runtime: &dyn RuntimeDriver,
+    authority: &ActivityAuthority,
+    placement: &Placement,
+    env: &EnvironmentRow,
+    intent: &RenderingIntent,
+    active: &ActiveDirectColdSlot,
+    live_pod: &Pod,
+    profile: crate::start_metrics::StartProfile,
+) -> anyhow::Result<(String, String)> {
+    let env_id = env.id.as_str();
+    let (pod_uid, pod_ip) = pod_live_identity(live_pod)
+        .filter(|(uid, _)| uid == &active.pod_uid)
+        .ok_or_else(|| {
+            anyhow::anyhow!("direct cold Pod {} missing live UID/IP", active.slot_name)
+        })?;
+
+    let pvc = pvcs_api
+        .get_opt(&active.pvc_name)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("direct cold PVC {} is missing", active.pvc_name))?;
+    if let Err(reason) = attest_bound_direct_pvc(&pvc, &active.pvc_name, &active.pvc_uid) {
+        anyhow::bail!(
+            "direct cold PVC {} failed verification: {reason}",
+            active.pvc_name
+        );
+    }
+
+    let member = member_facts(live_pod)?;
+    let hosted_egress = ctx.sandbox_cfg.hosted_egress.enabled;
+    let direct_pool_policy_ok = if hosted_egress {
+        verify_direct_policy(runtime, placement).await?
+    } else {
+        true
+    };
+    let expected_gen = authority.operation_generation().to_string();
+    anyhow::ensure!(
+        member.controllers.is_empty()
+            && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
+            && member.labels.get(LABEL_ORG_ID).map(String::as_str) == Some(env.org_id.as_str())
+            && member
+                .labels
+                .get(LABEL_OPERATION_GENERATION)
+                .map(String::as_str)
+                == Some(expected_gen.as_str())
+            && member
+                .labels
+                .get(DIRECT_WARM_POOL_LABEL)
+                .map(String::as_str)
+                == Some(active.pool_name.as_str())
+            && member
+                .annotations
+                .get(POOL_REVISION_ANNOTATION)
+                .map(String::as_str)
+                == Some(active.revision.as_str())
+            && workspace_has_exact_pool_revision_env(&member, &active.revision),
+        "direct cold Pod {} identity labels, revision, or ownership mismatch",
+        active.slot_name
+    );
+    if let Err(reason) = attest_direct_member_security(
+        &member,
+        &active.expected_runtime,
+        &active.opts,
+        hosted_egress,
+        direct_pool_policy_ok,
+    ) {
+        anyhow::bail!(
+            "direct cold Pod {} failed security attestation: {reason}",
+            active.slot_name
+        );
+    }
+    let claimed_pvc = WorkspacePvc::Claim {
+        name: active.pvc_name.clone(),
+        uid: active.pvc_uid.clone(),
+        bound: true,
+    };
+    anyhow::ensure!(
+        volume_matches(&member, &claimed_pvc),
+        "direct cold Pod {} does not mount PVC {}",
+        active.slot_name,
+        active.pvc_name
+    );
+
+    let expected_attestation = DirectPodAttestationExpectation {
+        namespace: &placement.namespace,
+        pod_name: &active.slot_name,
+        pod_uid: &pod_uid,
+        pod_ip: &pod_ip,
+        environment_id: env_id,
+        organization_id: &env.org_id,
+        operation_generation: authority.operation_generation(),
+    };
+    runtime.observe_patched_direct_pod_attestation(&expected_attestation, &member);
+
+    let bind_started = std::time::Instant::now();
+    let mut tx = authority.pool().begin().await?;
+    let locked_env = authority
+        .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
+        .await?;
+    validate_template_metadata(&locked_env, intent)?;
+    let captured = pod_scope_capture(&locked_env).ok_or_else(|| {
+        anyhow::anyhow!("environment projection capture unavailable for direct cold create")
+    })?;
+    sqlx::query(
+        r#"UPDATE sandbox_environment_backend
+              SET sandbox_claim_uid = $1, pod_ip = $2, pod_name = $3
+            WHERE environment_id = $4"#,
+    )
+    .bind(&pod_uid)
+    .bind(&pod_ip)
+    .bind(&active.slot_name)
+    .bind(env_id)
+    .execute(&mut *tx)
+    .await?;
+    let record = BindingRecord {
+        environment_id: env_id.to_owned(),
+        organization_id: locked_env.org_id.clone(),
+        pod_uid: pod_uid.clone(),
+        namespace: placement.namespace.clone(),
+        pod_name: active.slot_name.clone(),
+        claim_uid: pod_uid.clone(),
+        sandbox_uid: pod_uid.clone(),
+        workspace_pvc_uid: Some(active.pvc_uid.clone()),
+        operation_generation: captured.operation_generation,
+        projection_selection_sha256: captured.projection_selection_sha256,
+        managed_credential_clients: captured.managed_credential_clients,
+        credential_scope: WorkspaceCredentialScope::Pod,
+    };
+    let outcome = write_binding(&mut tx, &record).await?;
+    let bind_milestone = if outcome == WriteOutcome::Recorded {
+        record_bind_log_in_tx(&mut tx, &locked_env, StartPath::Cold, bind_started).await?
+    } else {
+        None
+    };
+    tx.commit().await?;
+
+    if let Some((path, since)) = bind_milestone {
+        record_create_milestone(env_id, CreateMilestone::Bound, path, profile, since);
+    }
+
+    Ok((pod_uid, pod_ip))
+}
+
+async fn wait_direct_cold_pod_ready(
+    pods_api: &Api<Pod>,
+    pod_name: &str,
+    expected_uid: &str,
+    timeout: Duration,
+) -> anyhow::Result<Pod> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(pod) = pods_api.get_opt(pod_name).await? {
+            if pod.metadata.uid.as_deref() != Some(expected_uid) {
+                anyhow::bail!("direct cold Pod {pod_name} was replaced during startup");
+            }
+            if let Some(failure) = pod_container_start_failure(&pod) {
+                return Err(failure.into());
+            }
+            if pod_terminally_failed(&pod) {
+                anyhow::bail!("direct cold Pod {pod_name} failed to start");
+            }
+            if pod_is_ready(&pod)
+                && pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.pod_ip.as_deref())
+                    .is_some_and(|ip| !ip.trim().is_empty())
+            {
+                return Ok(pod);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if let Some(no_capacity) = pod_unschedulable(&pod) {
+                    return Err(no_capacity.into());
+                }
+                anyhow::bail!("timed out waiting for direct cold Pod {pod_name} to become ready");
+            }
+        } else {
+            anyhow::bail!("direct cold Pod {pod_name} disappeared during startup");
+        }
+        tokio::time::sleep(POD_POLL_INTERVAL).await;
+    }
+}
+
+fn pod_container_start_failure(pod: &Pod) -> Option<ContainerStartFailed> {
+    let status = pod.status.as_ref()?;
+    for container in status
+        .init_container_statuses
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .chain(status.container_statuses.as_deref().into_iter().flatten())
+    {
+        if let Some(waiting) = container.state.as_ref().and_then(|s| s.waiting.as_ref())
+            && let Some(reason) = waiting.reason.as_deref()
+            && matches!(
+                reason,
+                "ImagePullBackOff"
+                    | "ErrImagePull"
+                    | "InvalidImageName"
+                    | "CreateContainerConfigError"
+                    | "CreateContainerError"
+                    | "RunContainerError"
+            )
+        {
+            return Some(ContainerStartFailed {
+                container: container.name.clone(),
+                image: container.image.clone(),
+                reason: reason.to_owned(),
+                message: waiting.message.clone().unwrap_or_default(),
+                exit_code: None,
+            });
+        }
+    }
+    None
+}
+
+fn pod_unschedulable(pod: &Pod) -> Option<NoCapacity> {
+    let condition = pod
+        .status
+        .as_ref()?
+        .conditions
+        .as_deref()?
+        .iter()
+        .find(|c| c.type_ == "PodScheduled" && c.status == "False")?;
+    if condition.reason.as_deref() != Some("Unschedulable") {
+        return None;
+    }
+    Some(NoCapacity::capacity(
+        condition.message.clone().unwrap_or_default(),
+    ))
+}
+
+async fn verify_direct_policy(
+    runtime: &dyn RuntimeDriver,
+    placement: &Placement,
+) -> anyhow::Result<bool> {
+    let Some(expected) = runtime.rendered_direct_warm_pool_network_policy(Isolation::Standard)?
+    else {
+        return Ok(false);
+    };
+    let live = runtime
+        .workspace_network_policies(&placement.namespace)
+        .await?;
+    Ok(live
+        .iter()
+        .find(|p| p.name == DIRECT_WARM_POOL_NETWORK_POLICY)
+        .is_some_and(|p| p.facts == expected))
+}
+
+async fn delete_with_uid<K>(api: &Api<K>, name: &str, uid: &str) -> anyhow::Result<()>
+where
+    K: kube::Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    let params = DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    };
+    match api.delete(name, &params).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 || status.code == 409 => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::RenderingIdentity;
+    use crate::sandbox::template::{RUNTIME_PROFILE_COMMODITY, StandardRuntime};
+    use crate::sandbox::warm_pool::WorkspaceShape;
+
+    fn sample_env(isolation_tier: &str, runtime_profile: &str) -> EnvironmentRow {
+        EnvironmentRow {
+            id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            org_id: "org-1".to_owned(),
+            preset_id: None,
+            env_type: "sandbox".to_owned(),
+            state: "creating".to_owned(),
+            desired_state: "started".to_owned(),
+            external_cleanup_completed_at: None,
+            cpu_millicores: 2000,
+            memory_mb: 4096,
+            disk_gb: 20,
+            source_snapshot_id: None,
+            isolation_tier: isolation_tier.to_owned(),
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: runtime_profile.to_owned(),
+            systemd_environments_enabled: false,
+            never_ran: true,
+            ttl_seconds: None,
+            project_spec: Default::default(),
+            operation_generation: 1,
+            projection_selection: Ok(None),
+            managed_credential_clients: Ok(Default::default()),
+        }
+    }
+
+    fn sample_intent(image: &str, runtime_profile: &str, isolation: Isolation) -> RenderingIntent {
+        RenderingIntent {
+            image: image.to_owned(),
+            template_base: "workspace".to_owned(),
+            isolation,
+            dedicated_cpu: false,
+            systemd_workspace: false,
+            runtime_profile: runtime_profile.to_owned(),
+            systemd_opted_in: false,
+            shape: WorkspaceShape {
+                cpu_millicores: 2000,
+                memory_mib: 4096,
+                disk_gib: 20,
+            },
+            identity: RenderingIdentity {
+                environment_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                organization_id: "org-1".to_owned(),
+                operation_generation: 1,
+                projection_selection_sha256: None,
+                earlier_projection_selection_sha256: Vec::new(),
+                managed_credential_clients: Default::default(),
+                source_snapshot_id: None,
+                source_capture_kind: None,
+                vm_restore_generation: None,
+                confidential_storage_manifest_uri: String::new(),
+            },
+        }
+    }
+
+    fn sample_cfg_standard() -> SandboxWorkerCfg {
+        crate::egress::gateway_check::assume_verified();
+        SandboxWorkerCfg {
+            pod_namespace: "dev".to_owned(),
+            sandbox_namespace: "dev-sandboxes".to_owned(),
+            runtime_profile: RUNTIME_PROFILE_STANDARD.to_owned(),
+            daemon_image: "ghcr.io/codewiresh/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+            hosted_egress: crate::egress::own_mode::HostedEgress::on(
+                crate::sandbox::template::HostedEgressTemplate {
+                    stream_addr: "10.96.0.10:8089".to_owned(),
+                    binding_addr: "10.96.0.11:8087".to_owned(),
+                    gateway_addr: "10.96.0.12:443".to_owned(),
+                    derp_addr: "derp.example.test=10.96.0.13:8443".to_owned(),
+                    derp_tls_port: 8443,
+                    cluster_dns_ip: "10.96.0.10".to_owned(),
+                    fence_revision: "rev-1".to_owned(),
+                    udp_relay_peers: Vec::new(),
+                    gateway: crate::sandbox::template::GatewayPeer {
+                        namespace: "envoy-gateway-system".to_owned(),
+                        gateway_name: "codewire-public".to_owned(),
+                        gateway_namespace: "dev".to_owned(),
+                        port: 443,
+                    },
+                },
+            ),
+            standard_runtime: Some(
+                StandardRuntime::from_config(
+                    "ghcr.io/codewiresh/pod-runtime@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+                    &[crate::sandbox::runtime_config::WorkspaceDiskConfig {
+                        workspace_image: "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+                        disk_image: "ghcr.io/codewiresh/disk@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_owned(),
+                        verity_root_hash: "a".repeat(64),
+                        verity_salt: "b".repeat(32),
+                    }],
+                )
+                .unwrap()
+                .with_arbitrary_images(true),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resumable_direct_cold_slot_requires_direct_claim_slot_and_pvc_anchor() {
+        let mut backend = BackendRow {
+            claim_name: "direct-11111111-1111-4111-8111-111111111111".to_owned(),
+            pod_name: "cw-dpool-2000m-4096mi-20gi-a1b2c3d4-deadbeef".to_owned(),
+            workspace_pvc_name: Some(
+                "cw-dpool-2000m-4096mi-20gi-a1b2c3d4-deadbeef-workspace".to_owned(),
+            ),
+            workspace_pvc_uid: Some("pvc-uid-1".to_owned()),
+            ..Default::default()
+        };
+        assert!(has_resumable_direct_cold_slot(&backend));
+
+        backend.claim_name = "sandbox-11111111-1111-4111-8111-111111111111".to_owned();
+        assert!(!has_resumable_direct_cold_slot(&backend));
+
+        backend.claim_name = "direct-11111111-1111-4111-8111-111111111111".to_owned();
+        backend.workspace_pvc_uid = None;
+        assert!(!has_resumable_direct_cold_slot(&backend));
+    }
+
+    #[test]
+    fn eligibility_allows_standard_custom_image_and_excludes_confidential_and_unpinned_commodity() {
+        // SAFETY: unit test reads/writes process env in a focused check.
+        unsafe { std::env::set_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV, "true") };
+        let cfg = sample_cfg_standard();
+
+        // Standard custom image (oci-pull) is eligible even without @sha256 on user image.
+        let std_env = sample_env("standard", RUNTIME_PROFILE_STANDARD);
+        let custom_intent = sample_intent(
+            "ubuntu:24.04",
+            RUNTIME_PROFILE_STANDARD,
+            Isolation::Standard,
+        );
+        assert!(can_direct_cold_create(&cfg, &std_env, &custom_intent));
+
+        // Confidential is excluded.
+        let conf_env = sample_env("confidential", RUNTIME_PROFILE_CONFIDENTIAL);
+        let conf_intent = sample_intent(
+            "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            RUNTIME_PROFILE_CONFIDENTIAL,
+            Isolation::Confidential,
+        );
+        assert!(!can_direct_cold_create(&cfg, &conf_env, &conf_intent));
+
+        // Unpinned commodity image is excluded; digest-pinned commodity is eligible.
+        let comm_cfg = SandboxWorkerCfg {
+            runtime_profile: RUNTIME_PROFILE_COMMODITY.to_owned(),
+            daemon_image: cfg.daemon_image.clone(),
+            ..Default::default()
+        };
+        let comm_env = sample_env("standard", RUNTIME_PROFILE_COMMODITY);
+        let unpinned_comm = sample_intent(
+            "ubuntu:24.04",
+            RUNTIME_PROFILE_COMMODITY,
+            Isolation::Standard,
+        );
+        assert!(!can_direct_cold_create(
+            &comm_cfg,
+            &comm_env,
+            &unpinned_comm
+        ));
+        let pinned_comm = sample_intent(
+            "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            RUNTIME_PROFILE_COMMODITY,
+            Isolation::Standard,
+        );
+        assert!(can_direct_cold_create(&comm_cfg, &comm_env, &pinned_comm));
+
+        // SAFETY: unit test cleans up its own env var override before returning.
+        unsafe { std::env::remove_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV) };
+    }
+}
