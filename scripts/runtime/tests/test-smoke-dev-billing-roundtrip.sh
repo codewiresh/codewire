@@ -208,7 +208,7 @@ case "$path" in
   /codewire.v1.EnvironmentService/CreateEnvironment)
     grep -q 'synthetic-session-token-billing-roundtrip-5688' "$cookie_in" || { emit 401 '{}'; exit 0; }
     # Must use default sandbox resources (no explicit cpu/memory/disk overrides).
-    jq -e '.orgId == "org_rehearsal_1" and .ttlSeconds == 3600 and .projectSpec == {schemaVersion: 1} and (.name | test("^payg-smoke-[0-9a-f]{12}$"))' \
+    jq -e '.orgId == "org_rehearsal_1" and .ttlSeconds == 3600 and .projectSpec == {schemaVersion: 1, workingDirectory: "/workspace"} and (.name | test("^payg-smoke-[0-9a-f]{12}$"))' \
       <<<"$data" >/dev/null || { emit 400 '{"code":"invalid_argument","message":"unexpected CreateEnvironment payload"}'; exit 0; }
     if [[ "$MOCK_MODE" == create_env_disk_exceeded ]]; then
       emit 403 '{"code":"permission_denied","message":"Pay as you go allows up to 100 GiB disk per sandbox"}'

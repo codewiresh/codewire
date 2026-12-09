@@ -450,7 +450,7 @@ payg_max_disk_gib="$(jq -r '.maxDiskGib // 0' <<<"$payg_overview")"
 scratch_env_name="payg-smoke-${scratch_suffix}"
 create_env_body="$(jq -nc --arg org "$org_id" --arg name "$scratch_env_name" \
   --argjson ttl "$SANDBOX_TTL_SECONDS" \
-  '{orgId: $org, name: $name, ttlSeconds: $ttl, projectSpec: {schemaVersion: 1}}')"
+  '{orgId: $org, name: $name, ttlSeconds: $ttl, projectSpec: {schemaVersion: 1, workingDirectory: "/workspace"}}')"
 created_env="$(call codewire.v1.EnvironmentService/CreateEnvironment "$create_env_body")"
 SCRATCH_ENV_ID="$(jq -r '.environment.id // ""' <<<"$created_env")"
 SCRATCH_ENV_ORG_ID="$org_id"
