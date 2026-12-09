@@ -60,6 +60,24 @@ class Configuration(unittest.TestCase):
                     self.assertEqual(len(config.split(b"CONFIG_COMPAT_32BIT_TIME=y\n")), 2)
                     self.assertIn(b"# CONFIG_X86_X32_ABI is not set\n", config)
                     self.assertIn(b"# CONFIG_MEM_SOFT_DIRTY is not set\n", config)
+                    self.assertIn(b"# CONFIG_EFI is not set\n", baseline)
+                    self.assertIn(b"# CONFIG_MD is not set\n", baseline)
+                    self.assertIn(b"# CONFIG_VIRT_DRIVERS is not set\n", baseline)
+                    self.assertIn(b"# CONFIG_CRYPTO_XTS is not set\n", baseline)
+                    for flag in (
+                        b"CONFIG_EFI=y\n",
+                        b"CONFIG_EFI_STUB=y\n",
+                        b"CONFIG_AMD_MEM_ENCRYPT=y\n",
+                        b"CONFIG_SEV_GUEST=y\n",
+                        b"CONFIG_BLK_DEV_DM=y\n",
+                        b"CONFIG_DM_CRYPT=y\n",
+                        b"CONFIG_DM_INTEGRITY=y\n",
+                        b"CONFIG_DM_VERITY=y\n",
+                        b"CONFIG_CRYPTO_XTS=y\n",
+                    ):
+                        self.assertEqual(len(config.split(flag)), 2, flag)
+                    self.assertIn(b"# CONFIG_INTEL_TDX_GUEST is not set\n", config)
+                    self.assertIn(b"# CONFIG_EFI_SECRET is not set\n", config)
                 else:
                     self.assertIn(b"# CONFIG_COMPAT is not set\n", config)
                     self.assertIn(b"# CONFIG_COMPAT_32BIT_TIME is not set\n", config)
@@ -78,35 +96,36 @@ class Configuration(unittest.TestCase):
             with self.subTest(arch=arch), self.assertRaisesRegex(ValueError, "config differs"):
                 kernel.configuration(codewire2, self.pins[arch])
 
-    def test_the_previous_codewire4_configs_without_criu_are_refused(self):
-        expected = {
-            "x86_64": "4d1059816af7209b56f01e041535a44f1bf5de2e29b303dba6ec76d8bcdc0d30",
-            "arm64": "d2e5dfe6d51d92e67a73147aaf2f4b32ae57c6564157dd3b0b8a211d1bbccec6",
-        }
-        for arch, config in self.configs.items():
-            codewire4 = config.replace(
-                b"CONFIG_CHECKPOINT_RESTORE=y\n", b"# CONFIG_CHECKPOINT_RESTORE is not set\n"
-            ).replace(
-                b"CONFIG_KCMP=y\n", b"# CONFIG_KCMP is not set\n"
-            ).replace(
-                b"CONFIG_UNIX_DIAG=y\n", b"# CONFIG_UNIX_DIAG is not set\n"
-            ).replace(
-                b"CONFIG_INET_DIAG=y\nCONFIG_INET_TCP_DIAG=y\nCONFIG_INET_UDP_DIAG=y\n"
-                b"CONFIG_INET_RAW_DIAG=y\n# CONFIG_INET_DIAG_DESTROY is not set\n",
-                b"# CONFIG_INET_DIAG is not set\n",
-            ).replace(
-                b"CONFIG_NETLINK_DIAG=y\n", b"# CONFIG_NETLINK_DIAG is not set\n"
-            ).replace(
-                b"# CONFIG_PROC_MEM_NO_FORCE is not set\nCONFIG_SECURITY=y\n",
-                b"# CONFIG_PROC_MEM_NO_FORCE is not set\n"
-                b"# CONFIG_MSEAL_SYSTEM_MAPPINGS is not set\nCONFIG_SECURITY=y\n",
-            )
-            if arch == "x86_64":
-                codewire4 = codewire4.replace(b"# CONFIG_MEM_SOFT_DIRTY is not set\n", b"")
-            with self.subTest(arch=arch):
-                self.assertEqual(hashlib.sha256(codewire4).hexdigest(), expected[arch])
-                with self.assertRaisesRegex(ValueError, "config differs"):
-                    kernel.configuration(codewire4, self.pins[arch])
+    def test_the_previous_codewire4_arm64_and_codewire5_x86_64_configs_are_refused(self):
+        arm64 = self.configs["arm64"].replace(
+            b"CONFIG_CHECKPOINT_RESTORE=y\n", b"# CONFIG_CHECKPOINT_RESTORE is not set\n"
+        ).replace(
+            b"CONFIG_KCMP=y\n", b"# CONFIG_KCMP is not set\n"
+        ).replace(
+            b"CONFIG_UNIX_DIAG=y\n", b"# CONFIG_UNIX_DIAG is not set\n"
+        ).replace(
+            b"CONFIG_INET_DIAG=y\nCONFIG_INET_TCP_DIAG=y\nCONFIG_INET_UDP_DIAG=y\n"
+            b"CONFIG_INET_RAW_DIAG=y\n# CONFIG_INET_DIAG_DESTROY is not set\n",
+            b"# CONFIG_INET_DIAG is not set\n",
+        ).replace(
+            b"CONFIG_NETLINK_DIAG=y\n", b"# CONFIG_NETLINK_DIAG is not set\n"
+        ).replace(
+            b"# CONFIG_PROC_MEM_NO_FORCE is not set\nCONFIG_SECURITY=y\n",
+            b"# CONFIG_PROC_MEM_NO_FORCE is not set\n"
+            b"# CONFIG_MSEAL_SYSTEM_MAPPINGS is not set\nCONFIG_SECURITY=y\n",
+        )
+        self.assertEqual(
+            hashlib.sha256(arm64).hexdigest(),
+            "d2e5dfe6d51d92e67a73147aaf2f4b32ae57c6564157dd3b0b8a211d1bbccec6",
+        )
+        with self.assertRaisesRegex(ValueError, "config differs"):
+            kernel.configuration(arm64, self.pins["arm64"])
+
+        x86_without_sev = self.configs["x86_64"].replace(
+            b"CONFIG_SEV_GUEST=y\n", b"# CONFIG_SEV_GUEST is not set\n"
+        )
+        with self.assertRaisesRegex(ValueError, "config differs"):
+            kernel.configuration(x86_without_sev, self.pins["x86_64"])
 
     def test_unadmitted_kernel_surface_and_duplicate_flag_are_refused(self):
         for arch, config in self.configs.items():
@@ -124,6 +143,9 @@ class Configuration(unittest.TestCase):
             if arch == "x86_64":
                 variants.append(config.replace(b"# CONFIG_X86_X32_ABI is not set\n", b"CONFIG_X86_X32_ABI=y\n"))
                 variants.append(config.replace(b"# CONFIG_MEM_SOFT_DIRTY is not set\n", b"CONFIG_MEM_SOFT_DIRTY=y\n"))
+                variants.append(config.replace(b"# CONFIG_INTEL_TDX_GUEST is not set\n", b"CONFIG_INTEL_TDX_GUEST=y\n"))
+                variants.append(config.replace(b"CONFIG_DM_CRYPT=y\n", b"# CONFIG_DM_CRYPT is not set\n"))
+                variants.append(config.replace(b"CONFIG_DM_INTEGRITY=y\n", b"# CONFIG_DM_INTEGRITY is not set\n"))
             else:
                 variants.append(config.replace(b"# CONFIG_COMPAT is not set\n", b"CONFIG_COMPAT=y\n"))
             for changed in variants:
@@ -146,7 +168,7 @@ class Configuration(unittest.TestCase):
 
     def test_x86_64_pins_are_unchanged(self):
         x86 = self.pins["x86_64"]
-        self.assertEqual(x86["config_sha256"], "65d99274f5e445d3a865ea6f1e465b704ac138d4fd54e6ce4b0236b625d14f7a")
+        self.assertEqual(x86["config_sha256"], "604db18aa9c480d6237d6025f857bafcdca37e93740dc6025b1fc549edafb505")
         self.assertEqual(x86["baseline_config_sha256"], "f4c7056b7b1622e3939179521280db1bbc5ce21355685dc9e455fd83add9a4f3")
         self.assertEqual((x86["gcc_version"], x86["ld_version"], x86["pahole_version"]),
                          ("gcc (GCC) 16.1.1 20260728", "GNU ld (GNU Binutils) 2.47", None))
@@ -177,18 +199,18 @@ class Configuration(unittest.TestCase):
         for arch, pins in self.pins.items():
             with self.subTest(arch=arch):
                 self.assertEqual(kernel.digest(kernel.INPUTS / "dax.patch"), pins["patch_sha256"])
-                self.assertEqual(pins["release"], "6.18.48-codewire5")
+                self.assertEqual(pins["release"], "6.18.48-codewire6")
 
     def test_image_release_checks(self):
-        banner = b"Linux version 6.18.48-codewire5 (codewire@codewire) "
+        banner = b"Linux version 6.18.48-codewire6 (codewire@codewire) "
         arm64 = bytearray(0x40); arm64[0x38:0x3c] = b"ARM\x64"
         kernel.check_image(bytes(arm64) + banner, self.pins["arm64"])
-        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire5", b"codewire4")):
+        for bad in (bytes(0x40) + banner, bytes(arm64) + banner.replace(b"codewire6", b"codewire5")):
             with self.assertRaisesRegex(ValueError, "arm64 kernel image"):
                 kernel.check_image(bad, self.pins["arm64"])
-        kernel.check_image(bytes(512) + b"6.18.48-codewire5", self.pins["x86_64"])
+        kernel.check_image(bytes(512) + b"6.18.48-codewire6", self.pins["x86_64"])
         with self.assertRaisesRegex(ValueError, "release"):
-            kernel.check_image(bytes(65536) + b"6.18.48-codewire5", self.pins["x86_64"])
+            kernel.check_image(bytes(65536) + b"6.18.48-codewire6", self.pins["x86_64"])
 
 
 class FileCustody(unittest.TestCase):

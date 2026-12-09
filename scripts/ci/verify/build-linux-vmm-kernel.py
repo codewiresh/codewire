@@ -10,7 +10,10 @@ runtime publisher's verity-measured cache needs (codewire#3694), CHECKPOINT_REST
 INET_DIAG_DESTROY and x86_64 MEM_SOFT_DIRTY off), which in-VM CRIU requires
 (codewire#7119), and on x86_64 only, IA32_EMULATION and COMPAT_32BIT_TIME
 (with the compat symbols olddefconfig selects, keeping X86_X32_ABI and arm64
-COMPAT off; codewire#5602, #5638).
+COMPAT off; codewire#5602, #5638) plus AMD SEV-SNP guest support
+(EFI, EFI_STUB, AMD_MEM_ENCRYPT, VIRT_DRIVERS, SEV_GUEST) and device-mapper
+authenticated storage (MD, BLK_DEV_DM, DM_CRYPT, DM_INTEGRITY, DM_VERITY,
+CRYPTO_XTS, keeping INTEL_TDX_GUEST and EFI_SECRET off; codewire#76).
 Both architectures share the pinned source, DAX compatibility patch, bc and
 build identity. Recorded build metadata is reconstructed; this command does not
 claim to reproduce the original kernel or verify its historical signing
@@ -178,6 +181,115 @@ def configuration(raw, pins):
             (b"CONFIG_COMPAT_BINFMT_ELF=y\n", b""),
             (b"# CONFIG_XFRM_USER_COMPAT is not set\n", b""),
             (b"# CONFIG_NETFILTER_XTABLES_COMPAT is not set\n", b""),
+            # Confidential SEV-SNP guest + dm-crypt/dm-integrity/dm-verity (codewire#76).
+            (b"CONFIG_DYNAMIC_PHYSICAL_MASK=y\n", b""),
+            (b"# CONFIG_AMD_SECURE_AVIC is not set\n", b""),
+            (b"# CONFIG_INTEL_TDX_GUEST is not set\n", b""),
+            (b"CONFIG_X86_MEM_ENCRYPT=y\n"
+             b"CONFIG_AMD_MEM_ENCRYPT=y\n", b""),
+            (b"CONFIG_EFI=y\n"
+             b"CONFIG_EFI_STUB=y\n"
+             b"CONFIG_EFI_HANDOVER_PROTOCOL=y\n"
+             b"# CONFIG_EFI_MIXED is not set\n"
+             b"# CONFIG_EFI_RUNTIME_MAP is not set\n",
+             b"# CONFIG_EFI is not set\n"),
+            (b"# CONFIG_ACPI_BGRT is not set\n", b""),
+            (b"CONFIG_ACPI_PRMT=y\n", b""),
+            (b"CONFIG_ARCH_USE_MEMREMAP_PROT=y\n", b""),
+            (b"CONFIG_ARCH_HAS_CC_PLATFORM=y\n", b""),
+            (b"CONFIG_BLK_DEV_INTEGRITY=y\n", b"# CONFIG_BLK_DEV_INTEGRITY is not set\n"),
+            (b"CONFIG_BLOCK_HOLDER_DEPRECATED=y\n"
+             b"CONFIG_BLK_MQ_STACKING=y\n\n", b""),
+            (b"#\n"
+             b"# EFI (Extensible Firmware Interface) Support\n"
+             b"#\n"
+             b"CONFIG_EFI_ESRT=y\n"
+             b"CONFIG_EFI_DXE_MEM_ATTRIBUTES=y\n"
+             b"CONFIG_EFI_RUNTIME_WRAPPERS=y\n"
+             b"# CONFIG_EFI_BOOTLOADER_CONTROL is not set\n"
+             b"# CONFIG_EFI_CAPSULE_LOADER is not set\n"
+             b"# CONFIG_EFI_TEST is not set\n"
+             b"# CONFIG_APPLE_PROPERTIES is not set\n"
+             b"# CONFIG_RESET_ATTACK_MITIGATION is not set\n"
+             b"# CONFIG_EFI_RCI2_TABLE is not set\n"
+             b"# CONFIG_EFI_DISABLE_PCI_DMA is not set\n"
+             b"CONFIG_EFI_EARLYCON=y\n"
+             b"CONFIG_EFI_CUSTOM_SSDT_OVERLAYS=y\n"
+             b"# CONFIG_EFI_DISABLE_RUNTIME is not set\n"
+             b"# CONFIG_EFI_COCO_SECRET is not set\n"
+             b"# CONFIG_OVMF_DEBUG_LOG is not set\n"
+             b"CONFIG_UNACCEPTED_MEMORY=y\n"
+             b"CONFIG_EFI_SBAT_FILE=\"\"\n"
+             b"# end of EFI (Extensible Firmware Interface) Support\n\n", b""),
+            (b"CONFIG_MD=y\n"
+             b"# CONFIG_BLK_DEV_MD is not set\n"
+             b"# CONFIG_BCACHE is not set\n"
+             b"CONFIG_BLK_DEV_DM_BUILTIN=y\n"
+             b"CONFIG_BLK_DEV_DM=y\n"
+             b"# CONFIG_DM_DEBUG is not set\n"
+             b"CONFIG_DM_BUFIO=y\n"
+             b"# CONFIG_DM_DEBUG_BLOCK_MANAGER_LOCKING is not set\n"
+             b"# CONFIG_DM_UNSTRIPED is not set\n"
+             b"CONFIG_DM_CRYPT=y\n"
+             b"# CONFIG_DM_SNAPSHOT is not set\n"
+             b"# CONFIG_DM_THIN_PROVISIONING is not set\n"
+             b"# CONFIG_DM_CACHE is not set\n"
+             b"# CONFIG_DM_WRITECACHE is not set\n"
+             b"# CONFIG_DM_EBS is not set\n"
+             b"# CONFIG_DM_ERA is not set\n"
+             b"# CONFIG_DM_CLONE is not set\n"
+             b"# CONFIG_DM_MIRROR is not set\n"
+             b"# CONFIG_DM_RAID is not set\n"
+             b"# CONFIG_DM_ZERO is not set\n"
+             b"# CONFIG_DM_MULTIPATH is not set\n"
+             b"# CONFIG_DM_DELAY is not set\n"
+             b"# CONFIG_DM_DUST is not set\n"
+             b"# CONFIG_DM_INIT is not set\n"
+             b"# CONFIG_DM_UEVENT is not set\n"
+             b"# CONFIG_DM_FLAKEY is not set\n"
+             b"CONFIG_DM_VERITY=y\n"
+             b"# CONFIG_DM_VERITY_VERIFY_ROOTHASH_SIG is not set\n"
+             b"# CONFIG_DM_VERITY_FEC is not set\n"
+             b"# CONFIG_DM_SWITCH is not set\n"
+             b"# CONFIG_DM_LOG_WRITES is not set\n"
+             b"CONFIG_DM_INTEGRITY=y\n"
+             b"CONFIG_DM_AUDIT=y\n"
+             b"# CONFIG_DM_VDO is not set\n",
+             b"# CONFIG_MD is not set\n"),
+            (b"CONFIG_INFINIBAND_ADDR_TRANS_CONFIGFS=y\n", b""),
+            (b"CONFIG_VIRT_DRIVERS=y\n"
+             b"CONFIG_VMGENID=y\n"
+             b"# CONFIG_VBOXGUEST is not set\n"
+             b"# CONFIG_NITRO_ENCLAVES is not set\n"
+             b"# CONFIG_EFI_SECRET is not set\n"
+             b"CONFIG_SEV_GUEST=y\n"
+             b"CONFIG_TSM_GUEST=y\n"
+             b"CONFIG_TSM_REPORTS=y\n",
+             b"# CONFIG_VIRT_DRIVERS is not set\n"),
+            (b"# CONFIG_MOST is not set\n", b""),
+            (b"# CONFIG_OCFS2_FS is not set\n", b""),
+            (b"CONFIG_CONFIGFS_FS=y\n"
+             b"CONFIG_EFIVAR_FS=y\n",
+             b"# CONFIG_CONFIGFS_FS is not set\n"),
+            (b"# CONFIG_DLM is not set\n", b""),
+            (b"# CONFIG_IMA_SECURE_AND_OR_TRUSTED_BOOT is not set\n", b""),
+            (b"CONFIG_XOR_BLOCKS=y\n"
+             b"CONFIG_ASYNC_CORE=y\n"
+             b"CONFIG_ASYNC_XOR=y\n", b""),
+            (b"CONFIG_CRYPTO_XTS=y\n", b"# CONFIG_CRYPTO_XTS is not set\n"),
+            (b"CONFIG_CRYPTO_ESSIV=y\n", b"# CONFIG_CRYPTO_ESSIV is not set\n"),
+            (b"CONFIG_CRC_T10DIF=y\n"
+             b"CONFIG_CRC_T10DIF_ARCH=y\n", b""),
+            (b"CONFIG_CRC64=y\n"
+             b"CONFIG_CRC64_ARCH=y\n", b""),
+            (b"CONFIG_CRYPTO_LIB_AESGCM=y\n", b""),
+            (b"CONFIG_ARCH_HAS_FORCE_DMA_UNENCRYPTED=y\n", b""),
+            (b"CONFIG_DMA_COHERENT_POOL=y\n", b""),
+            (b"CONFIG_UCS2_STRING=y\n", b""),
+            (b"CONFIG_FONT_SUPPORT=y\n"
+             b"CONFIG_FONT_8x16=y\n"
+             b"CONFIG_FONT_AUTOSELECT=y\n", b""),
+            (b"# CONFIG_EFI_PGT_DUMP is not set\n", b""),
         ))
     before = raw
     for change, baseline in admitted:
@@ -190,6 +302,16 @@ def configuration(raw, pins):
             and b"CONFIG_KCMP=y\n" in raw
             and b"# CONFIG_INET_DIAG_DESTROY is not set\n" in raw,
             "kernel process-listing or checkpoint prerequisites differ")
+    if pins["architecture"] == "x86_64":
+        require(b"CONFIG_AMD_MEM_ENCRYPT=y\n" in raw
+                and b"CONFIG_SEV_GUEST=y\n" in raw
+                and b"CONFIG_BLK_DEV_DM=y\n" in raw
+                and b"CONFIG_DM_CRYPT=y\n" in raw
+                and b"CONFIG_DM_INTEGRITY=y\n" in raw
+                and b"CONFIG_DM_VERITY=y\n" in raw
+                and b"CONFIG_CRYPTO_XTS=y\n" in raw
+                and b"# CONFIG_INTEL_TDX_GUEST is not set\n" in raw,
+                "x86_64 confidential SEV-SNP or device-mapper prerequisites differ")
     # pahole only reports its version to Kconfig: no BTF is generated.
     pahole = pins["pahole_version"]
     detected = 0 if pahole is None else int(pahole.removeprefix("v").replace(".", ""))
@@ -482,7 +604,7 @@ def build(args):
     environment.update({"PATH": str(tools) + ":/usr/bin:/bin", "KBUILD_BUILD_USER": "codewire",
                         "KBUILD_BUILD_HOST": "codewire", "KBUILD_BUILD_VERSION": "1",
                         "KBUILD_BUILD_TIMESTAMP": pins["build_timestamp"]})
-    make = ["make", *shape["make"], "LOCALVERSION=-codewire5", pahole_setting]
+    make = ["make", *shape["make"], "LOCALVERSION=-codewire6", pahole_setting]
     run([*make, "olddefconfig"], "configure", tree)
     require(regular(tree / ".config") == config, "processed kernel config drifted")
     run([*make, "-j" + str(args.jobs), shape["target"]], "compile", tree)
