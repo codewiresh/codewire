@@ -1833,17 +1833,14 @@ export async function runDevUxWalkthrough(page: Page, options: {
     if (deletions.length && await retryHolds("setup-retry-delete", deletions)) passed("setup-retry-delete", started);
     await failing.close();
   };
-  if (slice === "core") {
-    // Run setup-retry on the independent failing tab alongside desktop on page.
-    await Promise.all([
-      desktop(page, detailPath, rows, send),
-      runSetupRetry(),
-    ]);
-    if (missed.length) throw new DevUxError(missed[0]);
-    return;
-  }
   await desktop(page, detailPath, rows, send);
-  await runLifecycleLiveState();
+  if (slice !== "core") {
+    await runLifecycleLiveState();
+  }
+  // Keep the setup-retry tab visible before visiting failing Sandboxes so
+  // terminal-readiness.js does not stay paused on document.hidden after
+  // desktop() opens and closes viewer tabs.
+  await failing.bringToFront();
   await runSetupRetry();
   if (missed.length) throw new DevUxError(missed[0]);
 }
