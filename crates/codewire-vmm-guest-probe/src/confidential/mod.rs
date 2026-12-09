@@ -9,6 +9,7 @@
 pub mod dm_ioctl;
 pub mod init_data;
 pub mod kbs;
+pub mod mkfs_ext4;
 pub mod sev_guest;
 pub mod storage;
 

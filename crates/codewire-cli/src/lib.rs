@@ -6,6 +6,8 @@ mod command_line;
 pub mod completion;
 use command_line::requested_json_output;
 mod activation_refusal;
+#[cfg(target_os = "linux")]
+mod confidential_kbs_request;
 pub mod config;
 mod console_client;
 mod credit_refusal;
@@ -721,6 +723,11 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(name = "__guest-oci-pull", hide = true)]
     GuestOciPull(guest_oci_pull::GuestOciPullArgs),
+    /// Pinned-CA HTTPS JSON request helper invoked by `codewire-vmm-guest-probe`
+    /// inside an AMD SEV-SNP guest to speak Trustee KBS RCAR v0 (`For #76`).
+    #[cfg(target_os = "linux")]
+    #[command(name = "__confidential-kbs-request", hide = true)]
+    ConfidentialKbsRequest,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[command(name = "__native-network-worker", hide = true)]
     NativeNetworkWorker(NativeNetworkWorkerArgs),
@@ -1277,6 +1284,8 @@ where
         }
         #[cfg(target_os = "linux")]
         Command::GuestOciPull(args) => guest_oci_pull::run(args).await,
+        #[cfg(target_os = "linux")]
+        Command::ConfidentialKbsRequest => confidential_kbs_request::run().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::NativeNetworkWorker(args) => run_native_network_worker(args).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]

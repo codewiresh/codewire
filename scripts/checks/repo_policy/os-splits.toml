@@ -20,7 +20,8 @@ reason = """Roles that run only inside a hosted Sandbox, which is Linux: the pla
 runtime, platform agent control and peer, the environment launcher, the hosted daemon and \
 access, snapshot clearing, a standard Pod's VM runtime (`cw __pod-runtime`, #5602), which \
 needs /dev/kvm, its Phase 1 isolated arbitrary-OCI pull helper (`cw __guest-oci-pull`), \
-and the guest Docker registry credential helper (`docker-credential-codewire`, #5967), \
+the guest confidential SEV-SNP KBS HTTPS transport helper (`cw __confidential-kbs-request`, \
+#76), and the guest Docker registry credential helper (`docker-credential-codewire`, #5967), \
 which run only inside the Linux guest VM. A Mac never runs them."""
 
 [groups.credentials]
@@ -168,7 +169,7 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/hosted_binding.rs" = { group = "hosted", count = 31 }
 "crates/codewire-cli/src/hosted_binding/tests.rs" = { group = "hosted", count = 3 }
 "crates/codewire-cli/src/hosted_daemon.rs" = { group = "hosted", count = 65 }
-"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 63 }
+"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 66 }
 "crates/codewire-cli/src/process.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/public_fetch.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/public_fetch/http.rs" = { group = "linux-tests", count = 1 }

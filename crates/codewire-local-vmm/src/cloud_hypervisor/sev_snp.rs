@@ -23,6 +23,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use codewire_vmm_guest_probe::SEED_DISK_SERIAL;
+pub use codewire_vmm_guest_probe::confidential::{
+    CONFIDENTIAL_WORKSPACE_DISK_SERIAL, INIT_DATA_DISK_SERIAL,
+};
 use codewire_vmm_guest_probe::cw_runtime::CW_RUNTIME_DISK_SERIAL;
 use codewire_vmm_guest_probe::hosted_control::{HOSTED_BROKER_PARAMETER, HostedWorkspaceInit};
 use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
@@ -31,17 +35,6 @@ use super::{
     CloudHypervisorConfigError, CommandSpec, FORBIDDEN_FLAGS, GUEST_KERNEL_CMDLINE, display,
     is_normal_absolute_path, push_option, validate_parameter_path, validate_sockets,
 };
-
-/// `virtio-blk` serial for the confidential workspace raw block volume
-/// (`linstor-confidential` PVC, encrypted in-guest via `dm-integrity` + `dm-crypt`).
-///
-/// Mirrors `codewire_vmm_guest_probe::confidential::CONFIDENTIAL_WORKSPACE_DISK_SERIAL`.
-pub const CONFIDENTIAL_WORKSPACE_DISK_SERIAL: &str = "CWCONFWS";
-
-/// `virtio-blk` serial for the read-only `CWINITD1`-framed `init_data` disk.
-///
-/// Mirrors `codewire_vmm_guest_probe::confidential::INIT_DATA_DISK_SERIAL`.
-pub const INIT_DATA_DISK_SERIAL: &str = "CWINITDT";
 
 /// Kernel command-line marker enabling the confidential SEV-SNP boot path in
 /// `codewire-vmm-guest-probe`.
@@ -106,6 +99,9 @@ pub struct ConfidentialSnpVmConfig {
     /// Read-only `CWINITD1`-framed raw disk image carrying the unmodified
     /// `init_data` TOML bytes with serial [`INIT_DATA_DISK_SERIAL`].
     pub init_data_disk: PathBuf,
+    /// Optional read-only `CWSEED1` disk carrying untrusted host-guest vsock
+    /// framing metadata (never trusted for any binary, rootfs, CA, or key).
+    pub seed_disk: Option<PathBuf>,
     /// Optional read-only sealed `cw-runtime` disk (`CWRUNTM1`).
     pub cw_runtime_disk: Option<PathBuf>,
     /// Optional read-only published `dm-verity` workspace image disk (`CWIMAGE1`).
@@ -195,6 +191,17 @@ impl ConfidentialSnpVmConfig {
                 INIT_DATA_DISK_SERIAL,
             ),
         );
+        if let Some(seed_disk) = &self.seed_disk {
+            push_option(
+                &mut arguments,
+                "--disk",
+                format!(
+                    "path={},readonly=on,direct=off,id=cw-seed,serial={},image_type=raw,backing_files=off,sparse=off,lock_granularity=full",
+                    display(seed_disk)?,
+                    SEED_DISK_SERIAL,
+                ),
+            );
+        }
         if let Some(cw_runtime_disk) = &self.cw_runtime_disk {
             push_option(
                 &mut arguments,
@@ -233,6 +240,7 @@ impl ConfidentialSnpVmConfig {
         arguments.push(OsString::from("--landlock"));
 
         let expected_disk_count = 2
+            + usize::from(self.seed_disk.is_some())
             + usize::from(self.cw_runtime_disk.is_some())
             + usize::from(self.image_disk.is_some());
         let command = CommandSpec {
@@ -263,6 +271,9 @@ impl ConfidentialSnpVmConfig {
             self.workspace_block_device.as_path(),
             self.init_data_disk.as_path(),
         ];
+        if let Some(disk) = &self.seed_disk {
+            disks.push(disk.as_path());
+        }
         if let Some(disk) = &self.cw_runtime_disk {
             disks.push(disk.as_path());
         }
@@ -287,6 +298,9 @@ impl ConfidentialSnpVmConfig {
             self.api_socket.as_path(),
             self.vsock_socket.as_path(),
         ];
+        if let Some(disk) = &self.seed_disk {
+            paths.push(disk.as_path());
+        }
         if let Some(disk) = &self.cw_runtime_disk {
             paths.push(disk.as_path());
         }
@@ -417,6 +431,7 @@ mod tests {
             host_data_hex: SAMPLE_HOST_DATA.to_owned(),
             workspace_block_device: PathBuf::from("/dev/codewire-workspace"),
             init_data_disk: PathBuf::from("/codewire/run/init-data.raw"),
+            seed_disk: Some(PathBuf::from("/codewire/run/seed.raw")),
             cw_runtime_disk: Some(PathBuf::from("/opt/codewire/runtime/cw-runtime.raw")),
             image_disk: Some(PathBuf::from("/image/image.raw")),
             hosted_workspace_init: Some(HostedWorkspaceInit::Image),
@@ -461,19 +476,23 @@ mod tests {
         assert!(cmdline.contains("codewire.workspace_init=image"));
 
         let disks = values(args, "--disk");
-        assert_eq!(disks.len(), 4);
+        assert_eq!(disks.len(), 5);
         assert!(disks[0].contains("path=/dev/codewire-workspace"));
         assert!(disks[0].contains("readonly=off,direct=on"));
         assert!(disks[0].contains("serial=CWCONFWS"));
         assert!(disks[1].contains("readonly=on,direct=off"));
         assert!(disks[1].contains("serial=CWINITDT"));
         assert!(
-            disks[2].contains(&format!("serial={CW_RUNTIME_DISK_SERIAL}"))
+            disks[2].contains(&format!("serial={SEED_DISK_SERIAL}"))
                 && disks[2].contains("readonly=on")
         );
         assert!(
-            disks[3].contains(&format!("serial={IMAGE_DISK_SERIAL}"))
+            disks[3].contains(&format!("serial={CW_RUNTIME_DISK_SERIAL}"))
                 && disks[3].contains("readonly=on")
+        );
+        assert!(
+            disks[4].contains(&format!("serial={IMAGE_DISK_SERIAL}"))
+                && disks[4].contains("readonly=on")
         );
 
         assert!(args.iter().any(|arg| arg == "--landlock"));
@@ -493,6 +512,7 @@ mod tests {
     #[test]
     fn minimal_two_disk_boot_without_optional_disks_is_accepted() {
         let mut minimal = config();
+        minimal.seed_disk = None;
         minimal.cw_runtime_disk = None;
         minimal.image_disk = None;
         minimal.hosted_workspace_init = None;

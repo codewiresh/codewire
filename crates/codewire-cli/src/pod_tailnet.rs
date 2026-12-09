@@ -55,13 +55,22 @@ const BIND_MAX_BACKOFF: Duration = Duration::from_secs(2);
 /// still unbound.
 const BIND_BURST_WINDOW: Duration = Duration::from_secs(30);
 
-/// Runs `cw __pod-runtime` with host-terminated direct-UDP tailnet enabled.
+/// Runs `cw __pod-runtime` with host-terminated direct-UDP tailnet enabled on
+/// `standard` Pods, or disabled (`None`) when `CODEWIRE_VM_CONFIDENTIAL` is set
+/// so WireGuard terminates strictly inside the AMD SEV-SNP guest (`For #76`).
 pub(crate) async fn run_pod_runtime() -> anyhow::Result<()> {
-    codewire_local_vmm::pod_runtime::run_pod_runtime_with_tailnet(Some(Arc::new(
-        PodTailnetLauncher,
-    )))
-    .await
-    .context("run the sandbox Pod's VM")
+    let confidential =
+        codewire_local_vmm::pod_runtime::confidential::PodConfidentialSettings::from_environment(
+            |name| std::env::var(name).ok(),
+        )
+        .context("parse confidential Pod runtime settings")?;
+    let launcher: Option<Arc<dyn HostTailnetLauncher>> = match confidential {
+        Some(_) => None,
+        None => Some(Arc::new(PodTailnetLauncher)),
+    };
+    codewire_local_vmm::pod_runtime::run_pod_runtime_with_tailnet(launcher)
+        .await
+        .context("run the sandbox Pod's VM")
 }
 
 struct PodTailnetLauncher;

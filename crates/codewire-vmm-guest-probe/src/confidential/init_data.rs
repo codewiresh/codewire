@@ -74,6 +74,10 @@ pub struct ConfidentialInitData {
     pub measured_binding_roots: String,
     pub workspace_verity: Option<MeasuredWorkspaceVerity>,
     pub registry_auth_uri: Option<String>,
+    /// Optional 64-lowercase-hex SHA-256 pinning the read-only `CWRUNTM1`
+    /// catalog inside measured `init_data` so an untrusted host cannot swap
+    /// `cw` or `codewire-daemon` inside a confidential SEV-SNP VM.
+    pub cw_runtime_catalog_sha256: Option<String>,
 }
 
 impl ConfidentialInitData {
@@ -169,6 +173,20 @@ impl ConfidentialInitData {
             ));
         }
 
+        let cw_runtime_catalog_sha256 = parsed
+            .data
+            .get("codewire_cw_runtime_catalog_sha256")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if cw_runtime_catalog_sha256
+            .as_deref()
+            .is_some_and(|hex| !is_lower_hex(hex, 64))
+        {
+            return Err(InitDataError::InvalidField(
+                "codewire_cw_runtime_catalog_sha256",
+            ));
+        }
+
         let host_data: [u8; 32] = Sha256::digest(raw_bytes).into();
         Ok(Self {
             raw_toml: raw_toml.to_owned(),
@@ -181,6 +199,7 @@ impl ConfidentialInitData {
             measured_binding_roots,
             workspace_verity,
             registry_auth_uri,
+            cw_runtime_catalog_sha256,
         })
     }
 

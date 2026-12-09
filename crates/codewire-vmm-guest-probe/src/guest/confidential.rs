@@ -1,0 +1,772 @@
+//! Live confidential AMD SEV-SNP guest early-boot sequence (`For #76`).
+//!
+//! Dispatched from PID 1 (`guest::run_init`) when `/proc/cmdline` carries the
+//! exact token `codewire.confidential=1`:
+//! 1. Reads and validates the unmodified `CWINITDT` (`CWINITD1`-framed)
+//!    `init_data` TOML whose SHA-256 is bound into AMD SP `HOST_DATA`.
+//! 2. Requires `codewire_cw_runtime_catalog_sha256` inside measured `init_data`
+//!    and mounts/verifies `CWRUNTM1` strictly against that measured hash (never
+//!    trusting unmeasured `CWSEED1` for any executable, CA root, URL, or key).
+//! 3. Starts the guest vsock network agent (`eth0` -> host `cw __native-network-worker`)
+//!    so the guest can dial `init_data.kbs_url` over L4 TCP passthrough.
+//! 4. Performs Trustee KBS RCAR v0 attestation via `/dev/sev-guest` and
+//!    unwraps the schema-3/profile-1 `StorageManifest` + 32-byte master key
+//!    strictly inside guest RAM (`CliKbsTransport` handles only public JSON and
+//!    JWE ciphertext, pinned exclusively to `init_data.kbs_ca_pem`).
+//! 5. Unlocks or initializes the raw `CWCONFWS` Block PVC with crash-tolerant
+//!    dual-slot HMAC-SHA256 `COCOPV` metadata, `dm-integrity` (`hmac(sha256)`),
+//!    `dm-crypt` (`capi:xts(aes)-plain64`), and pure-Rust ext4 formatting on
+//!    first boot.
+//! 6. Provides [`apply_measured_overrides`] so untrusted host `HostedSettings`
+//!    can never redirect `CODEWIRE_WORKSPACE_BINDING_URL`, inject rogue CA
+//!    roots, or suppress in-guest WireGuard (`CODEWIRE_TAILNET_HOST_TERMINATED`).
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use super::{
+    CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
+    NETWORK_GATEWAY_ADDRESS, SEED_DISK_SERIAL, STATE_MOUNT_PATH, SYS_BLOCK_PATH, WORKSPACE_PATH,
+    create_dir, mount_cw_runtime_catalog, mount_fs, mount_workspace_cgroups, read_seed_file,
+    record_boot_stage, spawn_guest_network_agent, start_boot_progress, validate_block_device,
+    validate_cw_runtime_catalog, wait_for_disk_by_serial, write_durable,
+};
+use crate::confidential::dm_ioctl::DmControl;
+use crate::confidential::init_data::{
+    ConfidentialInitData, INIT_DATA_DISK_HEADER_LEN, MAX_INIT_DATA_BYTES, decode_init_data_disk,
+};
+use crate::confidential::kbs::{KbsError, KbsHttpResponse, KbsSession, KbsTransport};
+use crate::confidential::mkfs_ext4::format_ext4;
+use crate::confidential::sev_guest::fetch_snp_report;
+use crate::confidential::storage::{
+    DATA_OFFSET_BYTES, DM_SECTOR_BYTES, DerivedVolumeKeys, METADATA_OFFSET_BYTES,
+    METADATA_SLOT_BYTES, METADATA_SLOT_COUNT, StorageManifest, VolumeMetadataRecord,
+};
+use crate::confidential::{CONFIDENTIAL_WORKSPACE_DISK_SERIAL, INIT_DATA_DISK_SERIAL};
+use crate::hosted_control::HostedSettings;
+use crate::{GuestBootStage, Sha256Value};
+
+/// Exact kernel command-line marker selecting the confidential SEV-SNP boot path.
+pub(super) const CONFIDENTIAL_CMDLINE_TOKEN: &str = "codewire.confidential=1";
+
+/// Linux `BLKGETSIZE64` ioctl number (`_IOR(0x12, 114, size_t)`).
+const BLKGETSIZE64: libc::Ioctl = 0x8008_1272u32 as libc::Ioctl;
+/// Linux `dm-integrity` on-disk superblock magic (`drivers/md/dm-integrity.c`).
+const DM_INTEGRITY_SB_MAGIC: [u8; 8] = *b"integrt\0";
+/// Byte offset of `le64 provided_data_sectors` inside `struct superblock`.
+const DM_INTEGRITY_PROVIDED_SECTORS_OFFSET: usize = 16;
+
+/// Measured binding trust root filename installed into `HostedSettings`.
+const MEASURED_BINDING_ROOTS_FILENAME: &str = "measured-binding-roots.pem";
+const WORKSPACE_BINDING_URL_ENV: &str = "CODEWIRE_WORKSPACE_BINDING_URL";
+const SANDBOX_API_PROXY_ENV: &str = "CODEWIRE_SANDBOX_API_PROXY";
+
+/// Returns `true` iff the kernel command line contains the exact token
+/// `codewire.confidential=1`.
+#[must_use]
+pub(super) fn is_confidential_cmdline(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .any(|token| token == CONFIDENTIAL_CMDLINE_TOKEN)
+}
+
+#[derive(Debug, Serialize)]
+struct KbsProxyRequest<'a> {
+    method: &'static str,
+    url: &'a str,
+    ca_pem: &'a str,
+    cookie: Option<&'a str>,
+    body: Option<&'a str>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KbsProxyResponse {
+    status: u16,
+    cookie: Option<String>,
+    body: String,
+}
+
+/// [`KbsTransport`] backed by the measured `cw __confidential-kbs-request`
+/// subcommand from `CWRUNTM1`, keeping `codewire-vmm-guest-probe` zero-`cc`
+/// while pinning TLS exclusively to `init_data.kbs_ca_pem`.
+pub struct CliKbsTransport {
+    cw_binary: PathBuf,
+    ca_pem: String,
+}
+
+impl CliKbsTransport {
+    #[must_use]
+    pub fn new(cw_binary: PathBuf, ca_pem: String) -> Self {
+        Self { cw_binary, ca_pem }
+    }
+
+    fn execute(
+        &self,
+        stage: &'static str,
+        method: &'static str,
+        url: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<KbsHttpResponse, KbsError> {
+        let payload = serde_json::to_vec(&KbsProxyRequest {
+            method,
+            url,
+            ca_pem: &self.ca_pem,
+            cookie,
+            body,
+        })
+        .map_err(|source| KbsError::Json { stage, source })?;
+
+        let mut child = Command::new(&self.cw_binary)
+            .arg("__confidential-kbs-request")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| KbsError::Transport {
+                stage,
+                message: format!("spawn cw __confidential-kbs-request: {err}"),
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&payload)
+                .map_err(|err| KbsError::Transport {
+                    stage,
+                    message: format!("write KBS proxy request: {err}"),
+                })?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|err| KbsError::Transport {
+                stage,
+                message: format!("wait for cw __confidential-kbs-request: {err}"),
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(KbsError::Transport {
+                stage,
+                message: format!(
+                    "cw __confidential-kbs-request exited {}: {}",
+                    output.status,
+                    stderr.trim()
+                ),
+            });
+        }
+        let parsed: KbsProxyResponse = serde_json::from_slice(&output.stdout)
+            .map_err(|source| KbsError::Json { stage, source })?;
+        Ok(KbsHttpResponse {
+            status: parsed.status,
+            cookie: parsed.cookie,
+            body: parsed.body.into_bytes(),
+        })
+    }
+}
+
+impl KbsTransport for CliKbsTransport {
+    fn post_json(
+        &mut self,
+        url: &str,
+        cookie: Option<&str>,
+        body: &[u8],
+    ) -> Result<KbsHttpResponse, KbsError> {
+        let body_str = std::str::from_utf8(body).map_err(|err| KbsError::Transport {
+            stage: "post-json",
+            message: format!("KBS request body is not UTF-8: {err}"),
+        })?;
+        self.execute("post-json", "POST", url, cookie, Some(body_str))
+    }
+
+    fn get(&mut self, url: &str, cookie: &str) -> Result<KbsHttpResponse, KbsError> {
+        self.execute("get", "GET", url, Some(cookie), None)
+    }
+}
+
+/// Enforces measured `init_data` trust anchors onto untrusted host-delivered
+/// [`HostedSettings`].
+///
+/// The untrusted host can never redirect `CODEWIRE_WORKSPACE_BINDING_URL`,
+/// inject additional TLS roots, enable host-terminated tailnet, or point the
+/// guest daemon at a host sandbox API proxy.
+pub fn apply_measured_overrides(settings: &mut HostedSettings, init_data: &ConfidentialInitData) {
+    settings.environment.insert(
+        WORKSPACE_BINDING_URL_ENV.to_owned(),
+        init_data.binding_url.clone(),
+    );
+    settings
+        .environment
+        .remove(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV);
+    settings.environment.remove(SANDBOX_API_PROXY_ENV);
+    settings.binding_tls_roots.clear();
+    settings.binding_tls_roots.insert(
+        MEASURED_BINDING_ROOTS_FILENAME.to_owned(),
+        init_data.measured_binding_roots.clone(),
+    );
+    settings.coordinator_extra_roots.clear();
+}
+
+/// Result of unlocking or initializing the confidential `CWCONFWS` volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnlockedConfidentialStorage {
+    pub integrity_mapper: String,
+    pub crypt_mapper: String,
+    pub crypt_device_path: PathBuf,
+    pub data_sectors: u64,
+    pub freshly_formatted: bool,
+}
+
+/// Runs the confidential AMD SEV-SNP early-boot sequence from PID 1.
+pub(super) fn run(_cmdline: &str) -> Result<()> {
+    let init_data_device = wait_for_disk_by_serial(
+        Path::new(SYS_BLOCK_PATH),
+        Path::new(DEV_PATH),
+        INIT_DATA_DISK_SERIAL,
+        DISK_DISCOVERY_TIMEOUT,
+    )
+    .context("locate confidential init_data disk (CWINITDT)")?;
+    let workspace_device = wait_for_disk_by_serial(
+        Path::new(SYS_BLOCK_PATH),
+        Path::new(DEV_PATH),
+        CONFIDENTIAL_WORKSPACE_DISK_SERIAL,
+        DISK_DISCOVERY_TIMEOUT,
+    )
+    .context("locate confidential workspace block device (CWCONFWS)")?;
+    ensure!(
+        init_data_device != workspace_device,
+        "CWINITDT and CWCONFWS must be distinct block devices"
+    );
+    validate_block_device(&init_data_device)?;
+    validate_block_device(&workspace_device)?;
+
+    let init_data = read_init_data_device(&init_data_device)?;
+    let expected_catalog_hex = init_data
+        .cw_runtime_catalog_sha256
+        .as_deref()
+        .context("measured init_data must pin codewire_cw_runtime_catalog_sha256")?;
+    let expected_catalog_sha = Sha256Value::parse_hex(expected_catalog_hex)
+        .context("parse measured codewire_cw_runtime_catalog_sha256")?;
+
+    // Ephemeral in-RAM state mount until the encrypted workspace is unlocked.
+    create_dir(Path::new(STATE_MOUNT_PATH), 0o700)?;
+    mount_fs(
+        "tmpfs",
+        STATE_MOUNT_PATH,
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        "mode=0700,size=16m",
+    )
+    .context("mount confidential in-memory state tmpfs")?;
+    create_dir(Path::new(CONTROL_PATH), 0o700)?;
+    record_boot_stage("confidential-init-data-loaded")?;
+    mount_workspace_cgroups()?;
+    record_boot_stage("cgroups-ready")?;
+
+    // Discover CWSEED1 (host-guest vsock framing only; never trusted for any
+    // binary hash, CA root, URL, or key) and CWRUNTM1 (verified strictly
+    // against measured `init_data.cw_runtime_catalog_sha256`).
+    let seed_device = wait_for_disk_by_serial(
+        Path::new(SYS_BLOCK_PATH),
+        Path::new(DEV_PATH),
+        SEED_DISK_SERIAL,
+        DISK_DISCOVERY_TIMEOUT,
+    )
+    .context("locate confidential vsock framing seed disk (CWSEED1)")?;
+    let cw_device = wait_for_disk_by_serial(
+        Path::new(SYS_BLOCK_PATH),
+        Path::new(DEV_PATH),
+        CW_RUNTIME_DISK_SERIAL,
+        DISK_DISCOVERY_TIMEOUT,
+    )
+    .context("locate sealed cw-runtime disk (CWRUNTM1)")?;
+    ensure!(
+        seed_device != init_data_device
+            && seed_device != workspace_device
+            && cw_device != init_data_device
+            && cw_device != workspace_device
+            && cw_device != seed_device,
+        "confidential boot disks must all be distinct"
+    );
+    validate_block_device(&seed_device)?;
+    validate_block_device(&cw_device)?;
+
+    let seed = read_seed_file(&seed_device)?;
+    mount_cw_runtime_catalog(&cw_device, expected_catalog_sha)?;
+    let cw_binary = resolve_measured_cw_binary(expected_catalog_sha)?;
+
+    start_boot_progress(&seed, GuestBootStage::RootMounted)?;
+    let _network_agent = spawn_guest_network_agent()?;
+    create_dir(Path::new("/etc"), 0o755)?;
+    write_durable(
+        Path::new("/etc/resolv.conf"),
+        format!("nameserver {NETWORK_GATEWAY_ADDRESS}\noptions timeout:2 attempts:3\n").as_bytes(),
+        0o444,
+    )
+    .context("publish confidential guest resolver configuration")?;
+
+    let transport = CliKbsTransport::new(cw_binary, init_data.kbs_ca_pem.clone());
+    let mut kbs = KbsSession::attest_snp(transport, &init_data, |report_data| {
+        fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))
+    })
+    .context("attest SEV-SNP guest to Trustee KBS")?;
+    record_boot_stage("confidential-attested")?;
+
+    let manifest_bytes = kbs
+        .get_resource(&init_data.storage_manifest_resource_path())
+        .context("fetch confidential storage manifest from Trustee KBS")?;
+    let key_resource = init_data.storage_key_resource_path();
+    let expected_key_uri = format!("kbs:///{key_resource}");
+    let (manifest, manifest_digest) = StorageManifest::parse_and_validate(
+        manifest_bytes.as_slice(),
+        &init_data.storage_manifest_tag,
+        &expected_key_uri,
+    )
+    .context("validate confidential storage manifest")?;
+
+    let raw_key = kbs
+        .get_resource(&key_resource)
+        .context("fetch confidential storage master key from Trustee KBS")?;
+    let master_key = manifest
+        .verify_master_key(raw_key.as_slice())
+        .context("verify confidential storage master key digest")?;
+    let keys = DerivedVolumeKeys::derive(&master_key, &manifest);
+
+    let dm = DmControl::open().context("open /dev/mapper/control")?;
+    let unlocked =
+        unlock_or_initialize_storage(&workspace_device, &manifest, manifest_digest, &keys, &dm)?;
+
+    create_dir(Path::new(WORKSPACE_PATH), 0o755)?;
+    let crypt_source = unlocked
+        .crypt_device_path
+        .to_str()
+        .context("confidential crypt mapper path is not UTF-8")?;
+    mount_fs(
+        crypt_source,
+        WORKSPACE_PATH,
+        "ext4",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        "errors=remount-ro",
+    )
+    .context("mount encrypted confidential workspace at /workspace")?;
+    record_boot_stage("confidential-storage-ready")?;
+
+    // Remain parked cleanly until PR 4 connects orchestration + workspace
+    // container handoff on Dev hardware.
+    super::image_build::wait_until_ready_served();
+    Ok(())
+}
+
+fn read_init_data_device(device: &Path) -> Result<ConfidentialInitData> {
+    let file = File::open(device).context("open CWINITDT block device")?;
+    let max_disk_read =
+        (INIT_DATA_DISK_HEADER_LEN + MAX_INIT_DATA_BYTES).next_multiple_of(4096) as u64;
+    let mut buf = Vec::new();
+    file.take(max_disk_read)
+        .read_to_end(&mut buf)
+        .context("read CWINITDT block device")?;
+    let raw_toml = decode_init_data_disk(&buf).context("decode CWINITD1 disk framing")?;
+    ConfidentialInitData::parse_raw(raw_toml).context("parse measured confidential init_data TOML")
+}
+
+fn resolve_measured_cw_binary(expected_catalog_sha: Sha256Value) -> Result<PathBuf> {
+    let catalog = validate_cw_runtime_catalog(Some(expected_catalog_sha))?
+        .context("sealed cw-runtime catalog is missing")?;
+    let active = catalog.active().map_err(anyhow::Error::msg)?;
+    Ok(Path::new(CW_RUNTIME_SOURCE)
+        .join(&active.payload.sha256)
+        .join("cw"))
+}
+
+fn block_device_size_bytes(file: &File) -> Result<u64> {
+    let mut size: u64 = 0;
+    // SAFETY: `file` is a validated Linux block device descriptor and
+    // `BLKGETSIZE64` writes one `u64` byte length into `size`.
+    let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut size) };
+    ensure!(
+        rc == 0,
+        "BLKGETSIZE64 failed on confidential block device: {}",
+        io::Error::last_os_error()
+    );
+    Ok(size)
+}
+
+/// Unlocks an existing `COCOPV` volume or formats a fresh volume on first boot,
+/// activating `dm-integrity` (`hmac(sha256)`) and `dm-crypt` (`aes-xts-plain64`).
+pub fn unlock_or_initialize_storage(
+    device_path: &Path,
+    manifest: &StorageManifest,
+    manifest_digest: [u8; 32],
+    keys: &DerivedVolumeKeys,
+    dm: &DmControl,
+) -> Result<UnlockedConfidentialStorage> {
+    let mut dev = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device_path)
+        .context("open confidential workspace block device")?;
+    let actual_bytes = block_device_size_bytes(&dev)?;
+    let _backing_sectors = manifest
+        .backing_sectors(actual_bytes)
+        .context("validate confidential workspace block device size")?;
+
+    let (slot0, slot1) = read_metadata_slots(&mut dev)?;
+    let backing_str = device_path
+        .to_str()
+        .context("confidential workspace block device path is not UTF-8")?;
+    let base_name = manifest.mapper_base_name();
+    let integrity_name = format!("{base_name}-int");
+    let crypt_name = format!("{base_name}-crypt");
+    let integrity_dev = format!("/dev/mapper/{integrity_name}");
+    let crypt_dev = PathBuf::from(format!("/dev/mapper/{crypt_name}"));
+    let int_params = keys.dm_integrity_params(backing_str);
+    let crypt_params = keys.dm_crypt_params(&integrity_dev);
+
+    if let Some(existing) = select_valid_metadata(&slot0, &slot1, &keys.record_auth_key)? {
+        existing
+            .verify_identity(manifest, manifest_digest)
+            .context("verify existing confidential volume metadata identity")?;
+        ensure!(
+            existing.data_sectors > 0 && existing.data_sectors.is_multiple_of(8),
+            "recorded confidential data_sectors is invalid"
+        );
+        dm.create_and_activate(
+            &integrity_name,
+            &format!("CWINT-{}", manifest.protection.luks_uuid),
+            existing.data_sectors,
+            "integrity",
+            int_params.as_str(),
+        )
+        .context("activate existing dm-integrity target")?;
+        if let Err(err) = dm.create_and_activate(
+            &crypt_name,
+            &format!("CWCRYPT-{}", manifest.protection.luks_uuid),
+            existing.data_sectors,
+            "crypt",
+            crypt_params.as_str(),
+        ) {
+            // Best-effort cleanup of integrity target when crypt activation fails.
+            let _ = dm.remove(&integrity_name);
+            return Err(err).context("activate existing dm-crypt target");
+        }
+        return Ok(UnlockedConfidentialStorage {
+            integrity_mapper: integrity_name,
+            crypt_mapper: crypt_name,
+            crypt_device_path: crypt_dev,
+            data_sectors: existing.data_sectors,
+            freshly_formatted: false,
+        });
+    }
+
+    // First boot: fail closed unless both metadata slots are completely zeroed
+    // (never overwrite a corrupted or foreign volume!).
+    ensure!(
+        slot0.iter().all(|&b| b == 0) && slot1.iter().all(|&b| b == 0),
+        "confidential volume metadata is non-zero but failed HMAC verification; refusing to format"
+    );
+
+    // Probe-activate a 1-block (8-sector) dm-integrity target so Linux writes
+    // the fresh dm-integrity superblock with exact `provided_data_sectors`.
+    let probe_name = format!("{base_name}-int-init");
+    dm.create_and_activate(
+        &probe_name,
+        &format!("CWINTINIT-{}", manifest.protection.luks_uuid),
+        8,
+        "integrity",
+        int_params.as_str(),
+    )
+    .context("initialize fresh dm-integrity superblock")?;
+    dm.remove(&probe_name)
+        .context("detach temporary dm-integrity initialization target")?;
+
+    let data_sectors = read_dm_integrity_provided_sectors(&mut dev)?;
+    ensure!(
+        data_sectors >= (crate::confidential::mkfs_ext4::MIN_EXT4_BYTES / DM_SECTOR_BYTES)
+            && data_sectors.is_multiple_of(8),
+        "dm-integrity provided_data_sectors ({data_sectors}) is too small or unaligned"
+    );
+
+    dm.create_and_activate(
+        &integrity_name,
+        &format!("CWINT-{}", manifest.protection.luks_uuid),
+        data_sectors,
+        "integrity",
+        int_params.as_str(),
+    )
+    .context("activate freshly initialized dm-integrity target")?;
+    if let Err(err) = dm.create_and_activate(
+        &crypt_name,
+        &format!("CWCRYPT-{}", manifest.protection.luks_uuid),
+        data_sectors,
+        "crypt",
+        crypt_params.as_str(),
+    ) {
+        // Best-effort cleanup of integrity target on first-boot crypt failure.
+        let _ = dm.remove(&integrity_name);
+        return Err(err).context("activate freshly initialized dm-crypt target");
+    }
+
+    // Format ext4 inside the authenticated dm-crypt device before recording
+    // the committed COCOPV metadata slots (crash-safe: a crash mid-format
+    // leaves slots zeroed rather than committing an unformatted volume).
+    let fs_uuid = derive_ext4_uuid(&manifest.protection.luks_uuid);
+    let format_res = (|| -> Result<()> {
+        let mut crypt_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&crypt_dev)
+            .context("open freshly created dm-crypt mapper for ext4 format")?;
+        format_ext4(
+            &mut crypt_file,
+            data_sectors * DM_SECTOR_BYTES,
+            fs_uuid,
+            "cw-conf-ws",
+        )
+        .context("format confidential ext4 filesystem")?;
+        crypt_file
+            .sync_all()
+            .context("sync formatted confidential ext4")?;
+        Ok(())
+    })();
+    if let Err(err) = format_res {
+        // Best-effort teardown of fresh targets if ext4 formatting failed.
+        let _ = dm.remove(&crypt_name);
+        let _ = dm.remove(&integrity_name);
+        return Err(err);
+    }
+
+    let record = VolumeMetadataRecord::new(1, manifest, manifest_digest, data_sectors);
+    let encoded_slot = record.encode_slot(&keys.record_auth_key);
+    write_metadata_slots(&mut dev, &encoded_slot, &encoded_slot)?;
+
+    Ok(UnlockedConfidentialStorage {
+        integrity_mapper: integrity_name,
+        crypt_mapper: crypt_name,
+        crypt_device_path: crypt_dev,
+        data_sectors,
+        freshly_formatted: true,
+    })
+}
+
+fn read_metadata_slots(
+    dev: &mut File,
+) -> Result<([u8; METADATA_SLOT_BYTES], [u8; METADATA_SLOT_BYTES])> {
+    let mut raw = [0u8; METADATA_SLOT_BYTES * METADATA_SLOT_COUNT];
+    dev.seek(SeekFrom::Start(METADATA_OFFSET_BYTES))
+        .context("seek to COCOPV metadata region")?;
+    dev.read_exact(&mut raw)
+        .context("read COCOPV dual metadata slots")?;
+    let mut slot0 = [0u8; METADATA_SLOT_BYTES];
+    let mut slot1 = [0u8; METADATA_SLOT_BYTES];
+    slot0.copy_from_slice(&raw[..METADATA_SLOT_BYTES]);
+    slot1.copy_from_slice(&raw[METADATA_SLOT_BYTES..]);
+    Ok((slot0, slot1))
+}
+
+fn write_metadata_slots(
+    dev: &mut File,
+    slot0: &[u8; METADATA_SLOT_BYTES],
+    slot1: &[u8; METADATA_SLOT_BYTES],
+) -> Result<()> {
+    dev.seek(SeekFrom::Start(METADATA_OFFSET_BYTES))
+        .context("seek to COCOPV metadata region for write")?;
+    dev.write_all(slot0)
+        .context("write COCOPV metadata slot 0")?;
+    dev.sync_all().context("sync COCOPV metadata slot 0")?;
+    dev.write_all(slot1)
+        .context("write COCOPV metadata slot 1")?;
+    dev.sync_all().context("sync COCOPV metadata slot 1")?;
+    Ok(())
+}
+
+fn select_valid_metadata(
+    slot0: &[u8; METADATA_SLOT_BYTES],
+    slot1: &[u8; METADATA_SLOT_BYTES],
+    auth_key: &[u8; 32],
+) -> Result<Option<VolumeMetadataRecord>> {
+    let r0 = VolumeMetadataRecord::decode_slot(slot0, auth_key).ok();
+    let r1 = VolumeMetadataRecord::decode_slot(slot1, auth_key).ok();
+    match (r0, r1) {
+        (Some(a), Some(b)) => Ok(Some(if a.generation >= b.generation { a } else { b })),
+        (Some(a), None) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn read_dm_integrity_provided_sectors(dev: &mut File) -> Result<u64> {
+    let mut sb = [0u8; 64];
+    dev.seek(SeekFrom::Start(DATA_OFFSET_BYTES))
+        .context("seek to dm-integrity superblock")?;
+    dev.read_exact(&mut sb)
+        .context("read dm-integrity superblock")?;
+    ensure!(
+        sb[0..8] == DM_INTEGRITY_SB_MAGIC,
+        "dm-integrity superblock magic mismatch after initialization"
+    );
+    let sectors = u64::from_le_bytes(
+        sb[DM_INTEGRITY_PROVIDED_SECTORS_OFFSET..DM_INTEGRITY_PROVIDED_SECTORS_OFFSET + 8]
+            .try_into()
+            .unwrap_or([0u8; 8]),
+    );
+    Ok(sectors)
+}
+
+fn derive_ext4_uuid(luks_uuid: &str) -> [u8; 16] {
+    if let Ok(parsed) = uuid::Uuid::parse_str(luks_uuid) {
+        return *parsed.as_bytes();
+    }
+    let digest = Sha256::digest(luks_uuid.as_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    fn sample_init_data() -> ConfidentialInitData {
+        let toml = r#"
+version = "0.1.0"
+algorithm = "sha256"
+
+[data]
+codewire_kbs_url = "https://10.44.0.45:8080"
+codewire_kbs_ca_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+codewire_workspace_storage_key_id = "11111111-2222-3333-4444-555555555555"
+codewire_workspace_storage_manifest_tag = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+codewire_workspace_binding_url = "https://binding.measured.example/v1"
+codewire_measured_binding_roots = "-----BEGIN CERTIFICATE-----\nMEASURED\n-----END CERTIFICATE-----\n"
+codewire_cw_runtime_catalog_sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+"#;
+        ConfidentialInitData::parse_raw(toml.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn confidential_cmdline_matches_exact_token_only() {
+        assert!(is_confidential_cmdline(
+            "console=ttyS0 rdinit=/init codewire.hosted_broker=1 codewire.confidential=1"
+        ));
+        assert!(!is_confidential_cmdline(
+            "console=ttyS0 rdinit=/init codewire.hosted_broker=1"
+        ));
+        assert!(!is_confidential_cmdline(
+            "console=ttyS0 codewire.confidential=0"
+        ));
+        assert!(!is_confidential_cmdline(
+            "console=ttyS0 notcodewire.confidential=1"
+        ));
+    }
+
+    #[test]
+    fn measured_overrides_pin_binding_and_strip_host_tailnet_and_api_proxy() {
+        let init_data = sample_init_data();
+        assert_eq!(
+            init_data.cw_runtime_catalog_sha256.as_deref(),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        );
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            WORKSPACE_BINDING_URL_ENV.to_owned(),
+            "https://evil-host.example".to_owned(),
+        );
+        env.insert(
+            codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.to_owned(),
+            "true".to_owned(),
+        );
+        env.insert(SANDBOX_API_PROXY_ENV.to_owned(), "1".to_owned());
+        env.insert("CODEWIRE_SAFE_SETTING".to_owned(), "keep".to_owned());
+
+        let mut roots = BTreeMap::new();
+        roots.insert("rogue.pem".to_owned(), "ROGUE".to_owned());
+        let mut extra = BTreeMap::new();
+        extra.insert("extra.pem".to_owned(), "EXTRA".to_owned());
+
+        let mut settings = HostedSettings {
+            environment: env,
+            binding_tls_roots: roots,
+            coordinator_extra_roots: extra,
+        };
+        apply_measured_overrides(&mut settings, &init_data);
+
+        assert_eq!(
+            settings
+                .environment
+                .get(WORKSPACE_BINDING_URL_ENV)
+                .map(String::as_str),
+            Some("https://binding.measured.example/v1")
+        );
+        assert!(
+            !settings
+                .environment
+                .contains_key(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+        );
+        assert!(!settings.environment.contains_key(SANDBOX_API_PROXY_ENV));
+        assert_eq!(
+            settings
+                .environment
+                .get("CODEWIRE_SAFE_SETTING")
+                .map(String::as_str),
+            Some("keep")
+        );
+        assert_eq!(settings.binding_tls_roots.len(), 1);
+        assert_eq!(
+            settings
+                .binding_tls_roots
+                .get(MEASURED_BINDING_ROOTS_FILENAME)
+                .map(String::as_str),
+            Some(init_data.measured_binding_roots.as_str())
+        );
+        assert!(settings.coordinator_extra_roots.is_empty());
+    }
+
+    #[test]
+    fn select_valid_metadata_prefers_higher_generation_and_handles_corrupt_slot() {
+        let synthetic_sha = "1".repeat(64);
+        let manifest_json = format!(
+            r#"{{"schemaVersion":3,"volumeId":"env-1","volumeVersion":"v1","deviceSizeBytes":1073741824,"access":"readWrite","protection":{{"type":"luks2-integrity-rw","profileVersion":1,"keyUri":"kbs:///default/k/1","keySha256":"{synthetic_sha}","luksUuid":"11111111-2222-3333-4444-555555555555"}}}}"#
+        );
+        let manifest_bytes = manifest_json.as_bytes();
+        let digest: [u8; 32] = Sha256::digest(manifest_bytes).into();
+        let tag = format!(
+            "sha256-{}",
+            crate::confidential::init_data::encode_lower_hex(&digest)
+        );
+        let (manifest, manifest_digest) =
+            StorageManifest::parse_and_validate(manifest_bytes, &tag, "kbs:///default/k/1")
+                .unwrap();
+        let auth_key = [0x99u8; 32];
+        let rec1 = VolumeMetadataRecord::new(1, &manifest, manifest_digest, 200_000);
+        let rec2 = VolumeMetadataRecord::new(2, &manifest, manifest_digest, 200_000);
+        let slot_a = rec1.encode_slot(&auth_key);
+        let slot_b = rec2.encode_slot(&auth_key);
+
+        let picked = select_valid_metadata(&slot_a, &slot_b, &auth_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.generation, 2);
+
+        let mut corrupt = slot_b;
+        corrupt[40] ^= 0xFF;
+        let fallback = select_valid_metadata(&slot_a, &corrupt, &auth_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.generation, 1);
+
+        let zeros = [0u8; METADATA_SLOT_BYTES];
+        assert!(
+            select_valid_metadata(&zeros, &zeros, &auth_key)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

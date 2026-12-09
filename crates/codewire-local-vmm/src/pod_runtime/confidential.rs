@@ -16,7 +16,14 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
+pub use codewire_vmm_guest_probe::confidential::init_data::{
+    INIT_DATA_DISK_HEADER_LEN, INIT_DATA_DISK_MAGIC, INIT_DATA_DISK_SECTOR_BYTES,
+    MAX_INIT_DATA_BYTES,
+};
+
 use super::settings::{EgressMode, PodImageSource};
+use crate::artifact::AdmittedArtifacts;
+use crate::cloud_hypervisor::{CloudHypervisorConfigError, ConfidentialSnpVmConfig};
 
 /// Environment variable selecting confidential VM mode (`"sev-snp"`).
 pub const CODEWIRE_VM_CONFIDENTIAL_ENV: &str = "CODEWIRE_VM_CONFIDENTIAL";
@@ -29,20 +36,6 @@ pub const CODEWIRE_CONFIDENTIAL_INIT_DATA_PATH_ENV: &str = "CODEWIRE_CONFIDENTIA
 pub const CODEWIRE_CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE_ENV: &str =
     "CODEWIRE_CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE";
 
-/// 8-byte framing magic at offset 0 of the read-only `CWINITDT` disk image.
-///
-/// Matches `codewire_vmm_guest_probe::confidential::init_data::INIT_DATA_DISK_MAGIC`.
-pub const INIT_DATA_DISK_MAGIC: [u8; 8] = *b"CWINITD1";
-
-/// Framing header size: 8-byte magic + 4-byte little-endian payload length.
-pub const INIT_DATA_DISK_HEADER_LEN: usize = 12;
-
-/// Sector alignment for the read-only `CWINITDT` raw disk image.
-pub const INIT_DATA_DISK_SECTOR_BYTES: usize = 4096;
-
-/// Upper bound on raw `init_data` TOML size (256 KiB).
-pub const MAX_INIT_DATA_BYTES: usize = 256 * 1024;
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfidentialRuntimeError {
     #[error("invalid or missing confidential Pod setting {0}")]
@@ -51,10 +44,14 @@ pub enum ConfidentialRuntimeError {
     NonAbsolutePath(&'static str, PathBuf),
     #[error("confidential untrusted-host policy violation: {0}")]
     PolicyViolation(&'static str),
+    #[error("confidential SEV-SNP boot requires an admitted IGVM firmware artifact")]
+    MissingIgvmArtifact,
     #[error("init_data payload is empty")]
     InitDataEmpty,
     #[error("init_data payload ({bytes} bytes) exceeds maximum {max} bytes")]
     InitDataTooLarge { bytes: usize, max: usize },
+    #[error("invalid Cloud Hypervisor SEV-SNP configuration: {0}")]
+    VmConfig(#[from] CloudHypervisorConfigError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -298,6 +295,64 @@ pub fn prepare_init_data_disk(
         raw_len: raw_bytes.len(),
         disk_len: disk_bytes.len(),
     })
+}
+
+/// Parameters for building a validated confidential SEV-SNP VM configuration
+/// inside `pod-runtime`.
+#[derive(Clone, Debug)]
+pub struct ConfidentialVmLaunchInputs {
+    pub init_data_disk_destination: PathBuf,
+    pub seed_disk: Option<PathBuf>,
+    pub cw_runtime_disk: Option<PathBuf>,
+    pub image_disk: Option<PathBuf>,
+    pub hosted_workspace_init:
+        Option<codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit>,
+    pub api_socket: PathBuf,
+    pub vsock_socket: PathBuf,
+    pub vsock_cid: u32,
+    pub vcpus: u8,
+    pub memory_mib: u32,
+}
+
+impl PodConfidentialSettings {
+    /// Validates the untrusted-host policy, verifies an admitted IGVM firmware
+    /// artifact is present, stages the `0400` `CWINITD1` disk image, and
+    /// returns the allowlist-checked [`ConfidentialSnpVmConfig`] + staged
+    /// [`PreparedInitDataDisk`].
+    pub fn build_vm_config(
+        &self,
+        artifacts: &AdmittedArtifacts,
+        capabilities: &UntrustedHostCapabilities,
+        inputs: ConfidentialVmLaunchInputs,
+    ) -> Result<(ConfidentialSnpVmConfig, PreparedInitDataDisk), ConfidentialRuntimeError> {
+        self.validate_untrusted_host_policy(capabilities)?;
+        let igvm = artifacts
+            .igvm
+            .as_ref()
+            .ok_or(ConfidentialRuntimeError::MissingIgvmArtifact)?;
+        let staged =
+            prepare_init_data_disk(&self.init_data_path, &inputs.init_data_disk_destination)?;
+        let config = ConfidentialSnpVmConfig {
+            executable: artifacts.cloud_hypervisor.path().to_owned(),
+            igvm: igvm.path().to_owned(),
+            kernel: artifacts.kernel.path().to_owned(),
+            initramfs: artifacts.initramfs.path().to_owned(),
+            host_data_hex: staged.host_data_hex.clone(),
+            workspace_block_device: self.workspace_block_device.clone(),
+            init_data_disk: staged.disk_path.clone(),
+            seed_disk: inputs.seed_disk,
+            cw_runtime_disk: inputs.cw_runtime_disk,
+            image_disk: inputs.image_disk,
+            hosted_workspace_init: inputs.hosted_workspace_init,
+            api_socket: inputs.api_socket,
+            vsock_socket: inputs.vsock_socket,
+            vsock_cid: inputs.vsock_cid,
+            vcpus: inputs.vcpus,
+            memory_mib: inputs.memory_mib,
+        };
+        config.validate()?;
+        Ok((config, staged))
+    }
 }
 
 fn parse_normal_absolute_path(

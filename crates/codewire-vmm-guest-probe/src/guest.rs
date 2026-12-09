@@ -69,6 +69,7 @@ mod docker_root;
 mod gh_projection;
 use bootstrap::runtime_path_environment;
 use bootstrap::with_boot_selection;
+pub mod confidential;
 pub mod egress_trust;
 mod hosted;
 mod hosted_ingress;
@@ -390,6 +391,12 @@ pub fn run_init() -> Result<()> {
     mount_minimal_filesystems()?;
     crate::rtc_clock::follow_if_requested()?;
     install_poweroff_handlers()?;
+
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline")
+        && confidential::is_confidential_cmdline(&cmdline)
+    {
+        return confidential::run(&cmdline);
+    }
 
     let seed_device = wait_for_disk_by_serial(
         Path::new(SYS_BLOCK_PATH),
