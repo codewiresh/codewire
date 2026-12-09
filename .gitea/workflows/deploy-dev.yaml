@@ -390,50 +390,97 @@ jobs:
           SERVICES_REF: ${{ steps.publish.outputs.services_harbor_ref }}
         run: scripts/ci/images/image-scan-login.sh prepare "$SERVICES_REF"
 
-      - name: Scan the dashboard image's OS packages (report only)
-        id: scan-dashboard
+      - name: Scan the runtime images in parallel for OS packages (report only)
+        id: scan-images
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
           DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          IMAGE: ${{ steps.publish.outputs.dashboard_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh dashboard "$IMAGE"
+          DASHBOARD_REF: ${{ steps.publish.outputs.dashboard_harbor_ref }}
+          DERP_REF: ${{ steps.publish.outputs.derp_harbor_ref }}
+          DAEMON_REF: ${{ steps.publish.outputs.daemon_harbor_ref }}
+          SERVICES_REF: ${{ steps.publish.outputs.services_harbor_ref }}
+          MESH_REF: ${{ steps.publish.outputs.mesh_harbor_ref }}
+        run: |
+          set -euo pipefail
+          # Bootstrap syft/grype once before fanning out so the five parallel
+          # scans never race on the shared tools directory (codewire#7424).
+          if ! command -v syft >/dev/null 2>&1 || ! command -v grype >/dev/null 2>&1; then
+            tools_dir="${RUNNER_TEMP:?}/os-scan-tools"
+            scripts/ci/images/install-image-scan-tools.sh "$tools_dir"
+            export PATH="$tools_dir:$PATH"
+          fi
+          # Warm the shared Grype vulnerability database once before parallel scans.
+          scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
+          mkdir -p "$scratch_root/os-scan-grype-db"
+          GRYPE_CHECK_FOR_APP_UPDATE=false \
+            GRYPE_DB_CACHE_DIR="$scratch_root/os-scan-grype-db" \
+            GRYPE_DB_AUTO_UPDATE=true \
+            grype db update >/dev/null 2>&1 || true
 
-      - name: Scan the derp image's OS packages (report only)
-        id: scan-derp
-        if: ${{ steps.scan-auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          IMAGE: ${{ steps.publish.outputs.derp_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh derp "$IMAGE"
-
-      - name: Scan the daemon image's OS packages (report only)
-        id: scan-daemon
-        if: ${{ steps.scan-auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          IMAGE: ${{ steps.publish.outputs.daemon_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh daemon "$IMAGE"
-
-      - name: Scan the services image's OS packages (report only)
-        id: scan-services
-        if: ${{ steps.scan-auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          IMAGE: ${{ steps.publish.outputs.services_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh services "$IMAGE"
-
-      - name: Scan the mesh image's OS packages (report only)
-        id: scan-mesh
-        if: ${{ steps.scan-auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          DOCKER_CONFIG: ${{ steps.scan-auth.outputs.docker_config }}
-          IMAGE: ${{ steps.publish.outputs.mesh_harbor_ref }}
-        run: scripts/ci/images/scan-runtime-image-os.sh mesh "$IMAGE"
+          scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
+          trap 'rm -rf -- "$scan_work"' EXIT
+          families=(dashboard derp daemon services mesh)
+          pids=()
+          (
+            rc=0
+            GITHUB_STEP_SUMMARY="$scan_work/dashboard.summary.md" \
+              scripts/ci/images/scan-runtime-image-os.sh dashboard "$DASHBOARD_REF" \
+              >"$scan_work/dashboard.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$scan_work/dashboard.rc"
+          ) &
+          pids+=("$!")
+          (
+            rc=0
+            GITHUB_STEP_SUMMARY="$scan_work/derp.summary.md" \
+              scripts/ci/images/scan-runtime-image-os.sh derp "$DERP_REF" \
+              >"$scan_work/derp.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$scan_work/derp.rc"
+          ) &
+          pids+=("$!")
+          (
+            rc=0
+            GITHUB_STEP_SUMMARY="$scan_work/daemon.summary.md" \
+              scripts/ci/images/scan-runtime-image-os.sh daemon "$DAEMON_REF" \
+              >"$scan_work/daemon.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$scan_work/daemon.rc"
+          ) &
+          pids+=("$!")
+          (
+            rc=0
+            GITHUB_STEP_SUMMARY="$scan_work/services.summary.md" \
+              scripts/ci/images/scan-runtime-image-os.sh services "$SERVICES_REF" \
+              >"$scan_work/services.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$scan_work/services.rc"
+          ) &
+          pids+=("$!")
+          (
+            rc=0
+            GITHUB_STEP_SUMMARY="$scan_work/mesh.summary.md" \
+              scripts/ci/images/scan-runtime-image-os.sh mesh "$MESH_REF" \
+              >"$scan_work/mesh.log" 2>&1 || rc=$?
+            printf '%s\n' "$rc" >"$scan_work/mesh.rc"
+          ) &
+          pids+=("$!")
+          for pid in "${pids[@]}"; do
+            wait "$pid" || true
+          done
+          overall_rc=0
+          for fam in "${families[@]}"; do
+            echo "=== OS-package scan: $fam ==="
+            cat "$scan_work/$fam.log" || true
+            if [[ -s "$scan_work/$fam.summary.md" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+              cat "$scan_work/$fam.summary.md" >>"$GITHUB_STEP_SUMMARY"
+            fi
+            fam_rc="$(cat "$scan_work/$fam.rc" 2>/dev/null || echo 1)"
+            if [[ "$fam_rc" == 0 ]]; then
+              printf '%s_outcome=success\n' "$fam" >>"$GITHUB_OUTPUT"
+            else
+              printf '%s_outcome=failure\n' "$fam" >>"$GITHUB_OUTPUT"
+              overall_rc=1
+            fi
+          done
+          exit "$overall_rc"
 
       - name: Remove the image scan's Harbor pull login
         if: ${{ always() && steps.scan-auth.outputs.docker_config != '' }}
@@ -445,20 +492,24 @@ jobs:
         if: ${{ steps.scan-auth.outcome == 'success' }}
         continue-on-error: true
         env:
-          SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-dashboard.outcome }}
+          SCAN_DASHBOARD_OUTCOME: ${{ steps.scan-images.outputs.dashboard_outcome }}
           DASHBOARD_REF: ${{ steps.publish.outputs.dashboard_harbor_ref }}
-          SCAN_DERP_OUTCOME: ${{ steps.scan-derp.outcome }}
+          SCAN_DERP_OUTCOME: ${{ steps.scan-images.outputs.derp_outcome }}
           DERP_REF: ${{ steps.publish.outputs.derp_harbor_ref }}
-          SCAN_DAEMON_OUTCOME: ${{ steps.scan-daemon.outcome }}
+          SCAN_DAEMON_OUTCOME: ${{ steps.scan-images.outputs.daemon_outcome }}
           DAEMON_REF: ${{ steps.publish.outputs.daemon_harbor_ref }}
-          SCAN_SERVICES_OUTCOME: ${{ steps.scan-services.outcome }}
+          SCAN_SERVICES_OUTCOME: ${{ steps.scan-images.outputs.services_outcome }}
           SERVICES_REF: ${{ steps.publish.outputs.services_harbor_ref }}
-          SCAN_MESH_OUTCOME: ${{ steps.scan-mesh.outcome }}
+          SCAN_MESH_OUTCOME: ${{ steps.scan-images.outputs.mesh_outcome }}
           MESH_REF: ${{ steps.publish.outputs.mesh_harbor_ref }}
         run: |
           set -euo pipefail
+          sign_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-sign.XXXXXX")"
+          trap 'rm -rf -- "$sign_work"' EXIT
           sign_rc=0
           failed_families=()
+          sign_pids=()
+          sign_families=()
           for entry in \
             "dashboard:${SCAN_DASHBOARD_OUTCOME}:${DASHBOARD_REF}" \
             "derp:${SCAN_DERP_OUTCOME}:${DERP_REF}" \
@@ -473,9 +524,25 @@ jobs:
               failed_families+=("$family")
               continue
             fi
-            scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
-              "$family" "$ref" "${RUNNER_TEMP:?}/os-scan-${family}-pass.json" \
-              scripts/ci/trust/codewire-runtime-signing.pub || sign_rc=1
+            sign_families+=("$family")
+            (
+              rc=0
+              scripts/ci/images/sign-runtime-image-set.sh --os-scan-pass \
+                "$family" "$ref" "${RUNNER_TEMP:?}/os-scan-${family}-pass.json" \
+                scripts/ci/trust/codewire-runtime-signing.pub \
+                >"$sign_work/$family.log" 2>&1 || rc=$?
+              printf '%s\n' "$rc" >"$sign_work/$family.rc"
+            ) &
+            sign_pids+=("$!")
+          done
+          for pid in "${sign_pids[@]}"; do
+            wait "$pid" || true
+          done
+          for family in "${sign_families[@]}"; do
+            cat "$sign_work/$family.log" || true
+            if [[ "$(cat "$sign_work/$family.rc" 2>/dev/null || echo 1)" != 0 ]]; then
+              sign_rc=1
+            fi
           done
           if [[ "${#failed_families[@]}" -gt 0 ]]; then
             printf '::warning::OS-package vulnerability scan did not pass for: %s (no dev.codewire.os-scan=pass signature attached)\n' \

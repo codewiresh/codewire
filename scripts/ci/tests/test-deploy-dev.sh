@@ -508,7 +508,7 @@ scan_steps="$(awk '
   capture { print }
 ' <<<"$publish_job")"
 scan_best_effort="$(grep -cE '^      - name: (Prepare the image scan|Scan the |Sign passing runtime image scan|Upload the runtime image scan)' <<<"$scan_steps")"
-[[ "$scan_best_effort" -eq 8 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
+[[ "$scan_best_effort" -eq 4 && "$scan_best_effort" -eq "$(grep -c '^        continue-on-error: true$' <<<"$scan_steps")" ]] ||
   fail "an image scan, pass-signing, or upload step can fail delivery"
 [[ "$(grep -n '^      - name: Dispatch only the canonical source SHA$' <<<"$publish_job" | cut -d: -f1)" -lt \
    "$(grep -n '^      - name: Prepare the image scan' <<<"$publish_job" | cut -d: -f1)" ]] ||
