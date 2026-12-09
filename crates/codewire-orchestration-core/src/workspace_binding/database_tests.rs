@@ -548,3 +548,69 @@ async fn db_standard_direct_slot_survives_pause_disconnect_and_stale_parked_wind
     .await;
     db.finish(result).await
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TEST_DATABASE_URL"]
+async fn db_access_grant_inputs_matches_individual_reads() -> Result<()> {
+    let db = TestDatabase::create().await?;
+    let result = async {
+        seed(&db, 1).await?;
+        let store = PgBindingStore::from_pool(db.pool.clone());
+
+        let empty = store.access_grant_inputs(ENV, true, true).await?;
+        ensure!(empty.app_ports.is_empty());
+        ensure!(empty.mesh.is_none());
+        ensure!(empty.identity_files.is_empty());
+        ensure!(empty.tailscale.is_none());
+
+        sqlx::query(
+            "INSERT INTO environment_ports (environment_id, port, label, access) \
+             VALUES ($1, 8080, 'web', 'creator'), ($1, 3000, 'app', 'creator'), \
+                    ($1, 5901, 'desktop', 'creator')",
+        )
+        .bind(ENV)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO identity_audiences (org_id, audience, file_name, created_by) \
+             VALUES ($1, 'https://bao.example', 'bao', $2)",
+        )
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .execute(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO environment_mesh_attachments \
+                 (environment_id, org_id, network_id, node_name, attached_by_user_id) \
+             VALUES ($1, $2, 'net-1', 'node-1', $3)",
+        )
+        .bind(ENV)
+        .bind(ORGANIZATION)
+        .bind(CREATOR)
+        .execute(&db.pool)
+        .await?;
+
+        let disabled = store.access_grant_inputs(ENV, false, false).await?;
+        ensure!(disabled.app_ports == vec![3000, 8080]);
+        ensure!(disabled.mesh.is_none());
+        ensure!(disabled.identity_files.is_empty());
+        ensure!(disabled.tailscale.is_none());
+
+        let full = store.access_grant_inputs(ENV, true, true).await?;
+        ensure!(full.app_ports == store.app_ports(ENV).await?);
+        ensure!(full.identity_files == store.identity_files(ENV).await?);
+        let expected_mesh = store.mesh_attachment(ENV).await?;
+        ensure!(
+            full.mesh
+                .as_ref()
+                .map(|m| (&m.org_id, &m.network_id, &m.node_name))
+                == expected_mesh
+                    .as_ref()
+                    .map(|m| (&m.org_id, &m.network_id, &m.node_name))
+        );
+        ensure!(full.tailscale.is_none());
+        Ok(())
+    }
+    .await;
+    db.finish(result).await
+}

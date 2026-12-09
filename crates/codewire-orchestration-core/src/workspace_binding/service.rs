@@ -42,9 +42,9 @@ use super::limits::{PodSlot, RequestLimits};
 use super::metrics;
 use super::self_check;
 use super::store::{
-    BindDefaults, BindingNotifications, BindingStore, BindingStoreUnavailable,
-    HostKeyNotifications, HostKeyRecord, InterceptionNotifications, LiveBinding, MeshAttachment,
-    MeshAttachmentReport, MeshIssueOutcome, TailscaleStatusReport, WorkspaceTailscaleTarget,
+    BindDefaults, BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord,
+    InterceptionNotifications, LiveBinding, MeshAttachment, MeshAttachmentReport, MeshIssueOutcome,
+    TailscaleStatusReport, WorkspaceTailscaleTarget,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_auth::{WorkspaceCredentialScope, issue_workspace_daemon_credential};
@@ -468,7 +468,7 @@ impl WorkspaceBindingState {
         member: &MemberFacts,
         binding: &LiveBinding,
     ) -> Result<RuntimeFacts, BindError> {
-        self.confirm_with_runtime(caller, member, binding, None)
+        self.confirm_with_runtime(caller, member, binding, None, true)
             .await
     }
 
@@ -477,7 +477,8 @@ impl WorkspaceBindingState {
         caller: &Caller,
         member: &MemberFacts,
         binding: &LiveBinding,
-        prefetched_runtime: Option<(&str, Option<RuntimeFacts>)>,
+        prefetched_runtime: Option<(String, Option<RuntimeFacts>)>,
+        recheck_live_binding: bool,
     ) -> Result<RuntimeFacts, BindError> {
         let identity = &caller.identity;
         if authorize::is_direct_warm_pod(member) {
@@ -497,24 +498,26 @@ impl WorkspaceBindingState {
             {
                 return Err(BindError::FailedPrecondition);
             }
-            let current = self
-                .store
-                .live_binding(
-                    identity.pod_uid(),
-                    identity.namespace(),
-                    identity.pod_name(),
-                )
-                .await
-                .map_err(|_| BindError::Unavailable)?;
-            let Some(current) = current else {
-                self.runtime()?
-                    .invalidate_pod_attestation(identity.pod_uid());
-                return Err(BindError::NotFound);
-            };
-            if current != *binding {
-                self.runtime()?
-                    .invalidate_pod_attestation(identity.pod_uid());
-                return Err(BindError::PermissionDenied);
+            if recheck_live_binding {
+                let current = self
+                    .store
+                    .live_binding(
+                        identity.pod_uid(),
+                        identity.namespace(),
+                        identity.pod_name(),
+                    )
+                    .await
+                    .map_err(|_| BindError::Unavailable)?;
+                let Some(current) = current else {
+                    self.runtime()?
+                        .invalidate_pod_attestation(identity.pod_uid());
+                    return Err(BindError::NotFound);
+                };
+                if current != *binding {
+                    self.runtime()?
+                        .invalidate_pod_attestation(identity.pod_uid());
+                    return Err(BindError::PermissionDenied);
+                }
             }
             return Ok(RuntimeFacts {
                 api_version: None,
@@ -661,29 +664,38 @@ impl WorkspaceBindingState {
         let wait = self
             .max_wait
             .min(Duration::from_secs(u64::from(wait_seconds)));
-        let binding = self
+        let (binding, waited) = self
             .wait_for_binding(&caller, wait)
             .await?
             .ok_or(BindError::NotFound)?;
 
-        // §4.6: the Pod may have changed during the wait; re-read the live Pod
-        // and its controlling Sandbox in parallel (using the immutable owner
-        // name authenticated in §4.4, falling back if it differs), then re-check
-        // the binding itself.
+        // §4.6: when the binding was already present without waiting and the
+        // direct warm Pod's freshly attested metadata already proves this exact
+        // binding, reuse it; otherwise re-read the live Pod (and Sandbox).
         let placement = Placement::new(&binding.namespace);
-        let known_owner_name =
-            authorize::bindable_pod(&caller.member, &caller.identity).map(|owner| owner.name);
-        let (member, prefetched_sandbox) =
-            tokio::join!(self.attested_member_live(&caller.identity), async {
-                let Some(owner_name) = known_owner_name.as_deref() else {
-                    return Ok(None);
-                };
-                self.runtime()?
-                    .attested_runtime(&placement, owner_name)
-                    .await
-                    .map_err(|_| BindError::Unavailable)
-            },);
-        let member = member?.ok_or(BindError::NotFound)?;
+        let reuse_direct_member = !waited
+            && authorize::is_direct_warm_pod(&caller.member)
+            && authorize::direct_bound_pod(&caller.member, &caller.identity, &binding);
+        let (member, prefetched) = if reuse_direct_member {
+            (caller.member.clone(), None)
+        } else {
+            let known_owner_name =
+                authorize::bindable_pod(&caller.member, &caller.identity).map(|owner| owner.name);
+            let (member, prefetched_sandbox) =
+                tokio::join!(self.attested_member_live(&caller.identity), async {
+                    let Some(owner_name) = known_owner_name.as_deref() else {
+                        return Ok(None);
+                    };
+                    self.runtime()?
+                        .attested_runtime(&placement, owner_name)
+                        .await
+                        .map_err(|_| BindError::Unavailable)
+                },);
+            let member = member?.ok_or(BindError::NotFound)?;
+            let prefetched_sandbox = prefetched_sandbox?;
+            let prefetched = known_owner_name.map(|name| (name, prefetched_sandbox));
+            (member, prefetched)
+        };
         // A Pod read without its spec can't show its runtime: refused too.
         if self.hosted_egress
             && (!member.has_spec
@@ -701,12 +713,8 @@ impl WorkspaceBindingState {
             );
             return Err(BindError::FailedPrecondition);
         }
-        let prefetched_sandbox = prefetched_sandbox?;
-        let prefetched = known_owner_name
-            .as_deref()
-            .map(|name| (name, prefetched_sandbox));
         let sandbox = self
-            .confirm_with_runtime(&caller, &member, &binding, prefetched)
+            .confirm_with_runtime(&caller, &member, &binding, prefetched, !reuse_direct_member)
             .await?;
 
         // §4.7: respond only while the reviewed token is still valid.
@@ -720,7 +728,6 @@ impl WorkspaceBindingState {
         let runtime = self.runtime()?;
         let proposed = intercepted(&member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
-        let first_bind = binding.interception.is_none();
         let is_direct = authorize::is_direct_warm_pod(&member);
         let mark_fut = async {
             if is_direct {
@@ -733,16 +740,13 @@ impl WorkspaceBindingState {
         };
         let access_fut = self.access_grant(&member, &binding);
         let bind_records_fut = async {
+            if let Some(decided) = binding.interception {
+                return Ok::<_, BindError>(decided);
+            }
             let trust_fut = self.store.record_trust(pod_uid, proposed);
-            let secrets_fut = async {
-                if first_bind {
-                    self.store.first_bind_secrets(&binding).await
-                } else {
-                    Ok(Vec::new())
-                }
-            };
+            let secrets_fut = self.store.first_bind_secrets(&binding);
             let front_door_fut = async {
-                if proposed && first_bind {
+                if proposed {
                     Some(self.store.front_door_hosts(pod_uid).await)
                 } else {
                     None
@@ -754,7 +758,7 @@ impl WorkspaceBindingState {
             let bound_secrets = secrets_res.map_err(|_| BindError::Unavailable)?;
             // #6290: a first bind that would intercept is refused unless the
             // Pod's own front door reported every name its selection binds.
-            if trusted && proposed && first_bind {
+            if trusted && proposed {
                 let reported = match prefetched_front_door {
                     Some(result) => result
                         .map_err(|_| BindError::Unavailable)?
@@ -863,11 +867,11 @@ impl WorkspaceBindingState {
                     return Err(self.refuse_bound_secrets(pod_uid, binding, &refusal).await);
                 }
             };
-        let registry_hosts = self
-            .store
-            .bound_registry_hosts(&binding.environment_id)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
+        let (registry_hosts, bound_cred_hosts) = tokio::try_join!(
+            self.store.bound_registry_hosts(&binding.environment_id),
+            self.store.bound_credential_hosts(&binding.environment_id),
+        )
+        .map_err(|_| BindError::Unavailable)?;
         if let Err(refusal) = super::bound_secrets::merge_registry_hosts(
             &mut bound_hosts,
             &registry_hosts,
@@ -876,11 +880,6 @@ impl WorkspaceBindingState {
         ) {
             return Err(self.refuse_bound_secrets(pod_uid, binding, &refusal).await);
         }
-        let bound_cred_hosts = self
-            .store
-            .bound_credential_hosts(&binding.environment_id)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
         if let Err(refusal) = super::bound_secrets::merge_bound_credential_hosts(
             &mut bound_hosts,
             &bound_cred_hosts,
@@ -1085,10 +1084,26 @@ impl WorkspaceBindingState {
         peer: Option<IpAddr>,
     ) -> Result<IssueMeshEnrollmentResponse, BindError> {
         let bound = self.bound(headers, peer).await?;
-        let attachment = self
-            .mesh_target(&bound.binding)
-            .await?
+        if self.access.mesh_url.is_empty() {
+            return Err(BindError::FailedPrecondition);
+        }
+        let MeshAttachment {
+            org_id,
+            network_id,
+            node_name,
+        } = self
+            .store
+            .mesh_attachment(&bound.binding.environment_id)
+            .await
+            .map_err(|_| BindError::Unavailable)?
             .ok_or(BindError::FailedPrecondition)?;
+        let attachment = WorkspaceMeshAttachment {
+            mesh_url: self.access.mesh_url.clone(),
+            org_id,
+            network_id,
+            node_name,
+            ..Default::default()
+        };
         let code = generate_enrollment_code().map_err(|_| BindError::Unavailable)?;
         let expires_at = i64::try_from(unix_now()?)
             .map_err(|_| BindError::Unavailable)?
@@ -1194,37 +1209,6 @@ impl WorkspaceBindingState {
         Ok(ReportWakeResponse::default())
     }
 
-    /// The Mesh network node the bound environment serves, when it joins one
-    /// and this platform offers hosted Mesh.
-    async fn mesh_target(
-        &self,
-        binding: &LiveBinding,
-    ) -> Result<Option<WorkspaceMeshAttachment>, BindError> {
-        if self.access.mesh_url.is_empty() {
-            return Ok(None);
-        }
-        let attachment = self
-            .store
-            .mesh_attachment(&binding.environment_id)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
-        Ok(attachment.map(
-            |MeshAttachment {
-                 org_id,
-                 network_id,
-                 node_name,
-             }| {
-                WorkspaceMeshAttachment {
-                    mesh_url: self.access.mesh_url.clone(),
-                    org_id,
-                    network_id,
-                    node_name,
-                    ..Default::default()
-                }
-            },
-        ))
-    }
-
     /// The bound environment's tailnet access: a peer token for its current
     /// generation and the public endpoints its daemon may use.
     async fn access_grant(
@@ -1248,24 +1232,72 @@ impl WorkspaceBindingState {
         let placement = Placement::new(&binding.namespace);
         let direct_udp_deferred_before =
             runtime.direct_udp_endpoint_deferred(&placement, &binding.environment_id);
-        let (direct_udp_endpoints, zone, app_ports, mesh, identity_files, tailscale) = tokio::join!(
+        let include_mesh = !self.access.mesh_url.is_empty();
+        let include_identity_files = self.identity.is_some();
+        let (direct_udp_endpoints, zone, grant_inputs) = tokio::join!(
             runtime.direct_udp_endpoints(&placement, &binding.environment_id),
             self.node_zone(member),
-            self.store.app_ports(&binding.environment_id),
-            self.mesh_target(binding),
-            self.identity_files(&binding.environment_id),
-            self.tailscale_target(binding),
+            self.store.access_grant_inputs(
+                &binding.environment_id,
+                include_mesh,
+                include_identity_files,
+            ),
         );
-        // The daemon leaves its network when a grant names none, so an
-        // unknown attachment fails the grant rather than detaching it.
-        let mesh = mesh?;
-        // The daemon replaces its served ports with this set, so an unknown
-        // set fails the grant rather than clearing them.
-        let app_ports = app_ports.map_err(|_| BindError::Unavailable)?;
-        // The daemon deletes the files a grant doesn't name, so an unknown
-        // list fails the grant rather than clearing them (#4664).
-        let identity_files = identity_files.map_err(|_| BindError::Unavailable)?;
-        let tailscale = tailscale?;
+        // Any missing port, mesh, identity-file, or Tailscale store read fails
+        // the grant rather than detaching or clearing state on the daemon.
+        let grant_inputs = grant_inputs.map_err(|_| BindError::Unavailable)?;
+        let app_ports = grant_inputs.app_ports;
+        let mesh = grant_inputs.mesh.map(
+            |MeshAttachment {
+                 org_id,
+                 network_id,
+                 node_name,
+             }| WorkspaceMeshAttachment {
+                mesh_url: self.access.mesh_url.clone(),
+                org_id,
+                network_id,
+                node_name,
+                ..Default::default()
+            },
+        );
+        let identity_files = WorkspaceIdentityFiles {
+            files: grant_inputs
+                .identity_files
+                .into_iter()
+                .map(|row| WorkspaceIdentityFile {
+                    audience: row.audience,
+                    file_name: row.file_name,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let tailscale = grant_inputs.tailscale.map(
+            |WorkspaceTailscaleTarget {
+                 desired_state,
+                 generation,
+                 provider,
+                 control_url,
+                 auth_mode,
+                 client_id,
+                 audience,
+                 tag,
+                 accept_routes,
+                 hostname,
+             }| WorkspaceTailscaleConfig {
+                desired_state: desired_state.as_str().to_owned(),
+                generation,
+                provider: provider.as_str().to_owned(),
+                control_url: control_url.unwrap_or_default(),
+                auth_mode: auth_mode.as_str().to_owned(),
+                client_id: client_id.unwrap_or_default(),
+                audience: audience.unwrap_or_default(),
+                tag: tag.unwrap_or_default(),
+                accept_routes,
+                hostname,
+                ..Default::default()
+            },
+        );
         let zone = zone.ok().flatten();
         match missing_direct_udp_log_level(
             &direct_udp_endpoints,
@@ -1310,66 +1342,6 @@ impl WorkspaceBindingState {
         })
     }
 
-    async fn tailscale_target(
-        &self,
-        binding: &LiveBinding,
-    ) -> Result<Option<WorkspaceTailscaleConfig>, BindError> {
-        let target = self
-            .store
-            .tailscale_target(&binding.environment_id)
-            .await
-            .map_err(|_| BindError::Unavailable)?;
-        Ok(target.map(
-            |WorkspaceTailscaleTarget {
-                 desired_state,
-                 generation,
-                 provider,
-                 control_url,
-                 auth_mode,
-                 client_id,
-                 audience,
-                 tag,
-                 accept_routes,
-                 hostname,
-             }| WorkspaceTailscaleConfig {
-                desired_state: desired_state.as_str().to_owned(),
-                generation,
-                provider: provider.as_str().to_owned(),
-                control_url: control_url.unwrap_or_default(),
-                auth_mode: auth_mode.as_str().to_owned(),
-                client_id: client_id.unwrap_or_default(),
-                audience: audience.unwrap_or_default(),
-                tag: tag.unwrap_or_default(),
-                accept_routes,
-                hostname,
-                ..Default::default()
-            },
-        ))
-    }
-
-    /// The Sandbox's identity token files, all of its organization's file
-    /// audiences; none while identity minting is off here.
-    async fn identity_files(
-        &self,
-        environment_id: &str,
-    ) -> Result<WorkspaceIdentityFiles, BindingStoreUnavailable> {
-        let rows = match self.identity {
-            Some(_) => self.store.identity_files(environment_id).await?,
-            None => Vec::new(),
-        };
-        Ok(WorkspaceIdentityFiles {
-            files: rows
-                .into_iter()
-                .map(|row| WorkspaceIdentityFile {
-                    audience: row.audience,
-                    file_name: row.file_name,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        })
-    }
-
     /// The enabled transport zone of the Pod's node, if it has one.
     async fn node_zone(
         &self,
@@ -1393,7 +1365,7 @@ impl WorkspaceBindingState {
         &self,
         caller: &Caller,
         wait: Duration,
-    ) -> Result<Option<LiveBinding>, BindError> {
+    ) -> Result<Option<(LiveBinding, bool)>, BindError> {
         let identity = &caller.identity;
         // Subscribe before the first query so a binding committed in between
         // leaves a stored wakeup.
@@ -1401,6 +1373,7 @@ impl WorkspaceBindingState {
         let deadline = Instant::now() + wait;
         let is_direct_warm = authorize::is_direct_warm_pod(&caller.member);
         let mut parked_guard: Option<ParkedSlotGuard> = None;
+        let mut waited = false;
         loop {
             if let Some(binding) = self
                 .store
@@ -1415,7 +1388,7 @@ impl WorkspaceBindingState {
                 if let Some(mut guard) = parked_guard {
                     guard.mark_leased();
                 }
-                return Ok(Some(binding));
+                return Ok(Some((binding, waited)));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1424,6 +1397,7 @@ impl WorkspaceBindingState {
                 }
                 return Ok(None);
             }
+            waited = true;
             if is_direct_warm {
                 const DIRECT_SLOT_PARKED_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
                 let guard = parked_guard.get_or_insert_with(|| ParkedSlotGuard {

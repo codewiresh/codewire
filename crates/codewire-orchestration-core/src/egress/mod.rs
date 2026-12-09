@@ -84,17 +84,15 @@ pub fn service_state(
             anyhow::bail!("hosted interception needs the platform credential runtime")
         }
         None => None,
-        Some(origin) => Some(Arc::new(interception_ca::RelayInterceptionCas {
-            broker: codewire_tls::ClientTlsEndpoint::new(
+        Some(origin) => Some(Arc::new(interception_ca::RelayInterceptionCas::new(
+            codewire_tls::ClientTlsEndpoint::new(
                 origin,
                 std::path::PathBuf::from(
                     crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE,
                 ),
             )?,
-            relay_token: std::path::PathBuf::from(
-                codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH,
-            ),
-        }) as Arc<dyn interception_ca::InterceptionCaSource>),
+            std::path::PathBuf::from(codewire_daemon_proto::CREDENTIAL_RELAY_TOKEN_PATH),
+        )) as Arc<dyn interception_ca::InterceptionCaSource>),
     };
     Ok(Some(service::EgressServiceState {
         attestation,

@@ -22,6 +22,7 @@
 //! value-blind.
 
 mod access;
+mod access_grant;
 pub(crate) mod authorize;
 #[cfg(test)]
 mod authorize_reference;

@@ -755,23 +755,36 @@ impl EgressServiceState {
         &self,
         binding: Option<LiveBinding>,
     ) -> Result<Assignment, ConnectError> {
+        Ok(self.assignment_with_bound_hosts(binding).await?.0)
+    }
+
+    async fn assignment_with_bound_hosts(
+        &self,
+        binding: Option<LiveBinding>,
+    ) -> Result<(Assignment, Vec<String>), ConnectError> {
         let Some(binding) = binding else {
-            return Ok(Assignment::Unbound);
+            return Ok((Assignment::Unbound, Vec::new()));
         };
-        let policy = environment_policy(&self.pool, &binding.environment_id, self.network_policies)
-            .await
-            .map_err(|error| unavailable("read the environment's policy", error))?;
+        let policy_fut = async {
+            environment_policy(&self.pool, &binding.environment_id, self.network_policies)
+                .await
+                .map_err(|error| unavailable("read the environment's policy", error))
+        };
+        let registry_fut = async {
+            self.bindings
+                .bound_registry_hosts(&binding.environment_id)
+                .await
+                .map_err(|_| unavailable("read bound registry hosts", "the binding store"))
+        };
+        let cred_fut = async {
+            self.bindings
+                .bound_credential_hosts(&binding.environment_id)
+                .await
+                .map_err(|_| unavailable("read bound credential hosts", "the binding store"))
+        };
+        let (policy, registry_hosts, bound_cred_hosts) =
+            tokio::try_join!(policy_fut, registry_fut, cred_fut)?;
         let mut bound_hosts = binding.bound_hosts.clone();
-        let registry_hosts = self
-            .bindings
-            .bound_registry_hosts(&binding.environment_id)
-            .await
-            .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
-        let bound_cred_hosts = self
-            .bindings
-            .bound_credential_hosts(&binding.environment_id)
-            .await
-            .map_err(|_| unavailable("read bound credential hosts", "the binding store"))?;
         for host in registry_hosts.into_iter().chain(bound_cred_hosts) {
             if !bound_hosts.contains(&host) {
                 bound_hosts.push(host);
@@ -782,12 +795,15 @@ impl EgressServiceState {
             &binding.managed_credential_clients,
             &bound_hosts,
         )?;
-        Ok(Assignment::Bound {
-            environment_id: binding.environment_id,
-            operation_generation: binding.operation_generation,
-            policy,
-            intercepts,
-        })
+        Ok((
+            Assignment::Bound {
+                environment_id: binding.environment_id,
+                operation_generation: binding.operation_generation,
+                policy,
+                intercepts,
+            },
+            bound_hosts,
+        ))
     }
 
     fn proto(&self, assignment: &Assignment) -> EgressAssignment {
@@ -1101,18 +1117,17 @@ impl EgressService for EgressConnectService {
                     ..Default::default()
                 });
             }
-            let reported = self
-                .state
-                .record_front_door_report(
+            let (reported, binding) = tokio::try_join!(
+                self.state.record_front_door_report(
                     &guest,
                     request
                         .front_door_hosts
                         .iter()
                         .map(|binding| (binding.host, binding.port, binding.suffix)),
                     request.bound_routes,
-                )
-                .await?;
-            let binding = self.state.live_binding(&guest).await?;
+                ),
+                self.state.live_binding(&guest),
+            )?;
             if binding.is_none() && is_vm_restore_pod(&facts) {
                 // A restoring Pod either inherits its environment's hibernated
                 // CA (#7009) or mints a fresh per-Pod CA for a live-snapshot
@@ -1136,36 +1151,10 @@ impl EgressService for EgressConnectService {
                 tracing::Span::current().record("environment_id", binding.environment_id.as_str());
                 self.state.lockdown_applied(&guest, &facts, binding).await?;
             }
-            let ca_certificate_der = self
-                .state
-                .interception_ca(&guest, &facts, binding.as_ref())
-                .await?;
-            let mut bound_hosts = binding
-                .as_ref()
-                .map(|b| b.bound_hosts.clone())
-                .unwrap_or_default();
-            if let Some(b) = &binding {
-                let registry_hosts = self
-                    .state
-                    .bindings
-                    .bound_registry_hosts(&b.environment_id)
-                    .await
-                    .map_err(|_| unavailable("read bound registry hosts", "the binding store"))?;
-                let bound_cred_hosts = self
-                    .state
-                    .bindings
-                    .bound_credential_hosts(&b.environment_id)
-                    .await
-                    .map_err(|_| {
-                        unavailable("read bound credential hosts", "the binding store")
-                    })?;
-                for host in registry_hosts.into_iter().chain(bound_cred_hosts) {
-                    if !bound_hosts.contains(&host) {
-                        bound_hosts.push(host);
-                    }
-                }
-            }
-            let assignment = self.state.assignment_of(binding).await?;
+            let (ca_certificate_der, (assignment, bound_hosts)) = tokio::try_join!(
+                self.state.interception_ca(&guest, &facts, binding.as_ref()),
+                self.state.assignment_with_bound_hosts(binding.clone()),
+            )?;
             // A front door that reports fewer names than the Pod is intercepted
             // for keeps every binding, and refuses the lost ones by name (#6421).
             if let (

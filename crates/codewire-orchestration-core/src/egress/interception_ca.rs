@@ -47,9 +47,83 @@ pub enum CaUnavailable {
 
 /// The credential service's `EnsureInterceptionCa`, asked over the relay's
 /// private TLS endpoint with orchestration's relay token and nothing else.
+///
+/// Reuses a single HTTP/2 TLS channel across concurrent admissions (with
+/// reconnect-once on transport failure) so 100-way burst wakes multiplex over
+/// one connection instead of opening a fresh TLS handshake per admission.
 pub struct RelayInterceptionCas {
     pub broker: ClientTlsEndpoint,
     pub relay_token: PathBuf,
+    channel: tokio::sync::RwLock<CachedChannel>,
+}
+
+#[derive(Default)]
+struct CachedChannel {
+    generation: u64,
+    channel: Option<tonic::transport::Channel>,
+}
+
+impl RelayInterceptionCas {
+    pub fn new(broker: ClientTlsEndpoint, relay_token: PathBuf) -> Self {
+        Self {
+            broker,
+            relay_token,
+            channel: tokio::sync::RwLock::new(CachedChannel::default()),
+        }
+    }
+
+    async fn channel(&self) -> Result<(u64, tonic::transport::Channel), CaUnavailable> {
+        {
+            let guard = self.channel.read().await;
+            if let Some(existing) = guard.channel.clone() {
+                return Ok((guard.generation, existing));
+            }
+        }
+        let mut guard = self.channel.write().await;
+        if let Some(existing) = guard.channel.clone() {
+            return Ok((guard.generation, existing));
+        }
+        let fresh = self
+            .broker
+            .connect()
+            .await
+            .map_err(|_| CaUnavailable::Connect)?;
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.channel = Some(fresh.clone());
+        Ok((guard.generation, fresh))
+    }
+
+    async fn reset_channel_if(&self, failed_generation: u64) {
+        let mut guard = self.channel.write().await;
+        if guard.generation == failed_generation {
+            guard.channel = None;
+        }
+    }
+
+    async fn send_ensure(
+        channel: tonic::transport::Channel,
+        pod_uid: &str,
+        pod_name: &str,
+        bearer: MetadataValue<tonic::metadata::Ascii>,
+    ) -> Result<Vec<u8>, tonic::Status> {
+        let mut request = tonic::Request::new(EnsureInterceptionCaRequest {
+            pod_uid: pod_uid.to_owned(),
+            pod_name: pod_name.to_owned(),
+        });
+        request.metadata_mut().insert("authorization", bearer);
+        crate::credential_relay_client::inject_broker_trace_metadata(request.metadata_mut());
+        let response = CredentialBrokerServiceClient::new(channel)
+            .ensure_interception_ca(request)
+            .await?;
+        Ok(response.into_inner().ca_certificate_der)
+    }
+}
+
+fn is_transport_retryable(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::Internal
+    )
 }
 
 #[async_trait]
@@ -63,26 +137,23 @@ impl InterceptionCaSource for RelayInterceptionCas {
             MetadataValue::try_from(authorization.as_str()).map_err(|_| CaUnavailable::Token)?;
         bearer.set_sensitive(true);
         let ask = async {
-            let channel = self
-                .broker
-                .connect()
-                .await
-                .map_err(|_| CaUnavailable::Connect)?;
-            let mut request = tonic::Request::new(EnsureInterceptionCaRequest {
-                pod_uid: pod_uid.to_owned(),
-                pod_name: pod_name.to_owned(),
-            });
-            request.metadata_mut().insert("authorization", bearer);
-            crate::credential_relay_client::inject_broker_trace_metadata(request.metadata_mut());
-            CredentialBrokerServiceClient::new(channel)
-                .ensure_interception_ca(request)
-                .await
-                .map_err(|_| CaUnavailable::Refused)
+            let (generation, channel) = self.channel().await?;
+            match Self::send_ensure(channel, pod_uid, pod_name, bearer.clone()).await {
+                Ok(der) => Ok(der),
+                Err(status) if is_transport_retryable(&status) => {
+                    self.reset_channel_if(generation).await;
+                    let (_, fresh) = self.channel().await?;
+                    Self::send_ensure(fresh, pod_uid, pod_name, bearer)
+                        .await
+                        .map_err(|_| CaUnavailable::Refused)
+                }
+                Err(_) => Err(CaUnavailable::Refused),
+            }
         };
-        let response = tokio::time::timeout(ENSURE_TIMEOUT, ask)
+        let der = tokio::time::timeout(ENSURE_TIMEOUT, ask)
             .await
             .map_err(|_| CaUnavailable::Connect)??;
-        checked(response.into_inner().ca_certificate_der)
+        checked(der)
     }
 }
 

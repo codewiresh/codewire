@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 
 use codewire_access::FirstBindSecret;
 
+pub use super::access_grant::AccessGrantInputs;
 pub use crate::egress::front_door_hosts::FrontDoorReport;
 use crate::environment_auth::WorkspaceCredentialScope;
 
@@ -250,6 +251,39 @@ pub trait BindingStore: Send + Sync {
     ) -> Result<Option<crate::runtime_transport::RuntimeTransportZone>, BindingStoreUnavailable>
     {
         Ok(None)
+    }
+
+    /// Fetches all per-environment access-grant inputs in one call.
+    async fn access_grant_inputs(
+        &self,
+        environment_id: &str,
+        include_mesh: bool,
+        include_identity_files: bool,
+    ) -> Result<AccessGrantInputs, BindingStoreUnavailable> {
+        let (app_ports, identity_files, mesh, tailscale) = tokio::try_join!(
+            self.app_ports(environment_id),
+            async {
+                if include_identity_files {
+                    self.identity_files(environment_id).await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+            async {
+                if include_mesh {
+                    self.mesh_attachment(environment_id).await
+                } else {
+                    Ok(None)
+                }
+            },
+            self.tailscale_target(environment_id),
+        )?;
+        Ok(AccessGrantInputs {
+            app_ports,
+            identity_files,
+            mesh,
+            tailscale,
+        })
     }
 
     /// The environment's exposed application ports, for its access grant.
@@ -770,6 +804,21 @@ impl BindingStore for PgBindingStore {
                 tracing::warn!(error = %error, "workspace binding transport zone lookup failed");
                 BindingStoreUnavailable
             })
+    }
+
+    async fn access_grant_inputs(
+        &self,
+        environment_id: &str,
+        include_mesh: bool,
+        include_identity_files: bool,
+    ) -> Result<AccessGrantInputs, BindingStoreUnavailable> {
+        super::access_grant::load_access_grant_inputs(
+            &self.pool,
+            environment_id,
+            include_mesh,
+            include_identity_files,
+        )
+        .await
     }
 
     async fn identity_files(
