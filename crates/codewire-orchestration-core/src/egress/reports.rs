@@ -6,7 +6,8 @@
 //! re-created; a report never names one. Records are kept for the
 //! environment the bind recorded, at most [`EGRESS_RECORD_LIMIT`] of them,
 //! and each refused one is also a `refused` event in the environment's audit
-//! log ([`audit`]), written in the same transaction.
+//! log ([`audit`]), written in the same transaction. Once it commits, each
+//! refused one is counted for operators ([`signals`]).
 //!
 //! One column is orchestration's own (migration 0033, #5068): the lockdown
 //! check's refusal of the Pod. No report writes it, and it outlives every
@@ -370,6 +371,7 @@ pub async fn record_records(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    signals::after_commit(&environment, records);
     Ok(true)
 }
 
@@ -403,3 +405,4 @@ fn unix_ms(ms: u64) -> Result<chrono::DateTime<chrono::Utc>, ReportError> {
 mod audit;
 #[cfg(test)]
 mod database_tests;
+mod signals;
