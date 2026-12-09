@@ -595,8 +595,8 @@ impl EgressServiceState {
                 .map_err(|error| unavailable("compile the image-pull policy", error))?;
             return Ok(Watched::Assignment(Assignment::ImagePull(policy)));
         }
-        if let Some(binding) = &binding
-            && bound_to != Some(binding.environment_id.as_str())
+        if let Some(binding_ref) = &binding
+            && bound_to != Some(binding_ref.environment_id.as_str())
         {
             let facts = self
                 .attestation
@@ -604,9 +604,14 @@ impl EgressServiceState {
                 .await
                 .map_err(|error| unavailable("read the guest Pod", error))?
                 .ok_or_else(denied)?;
-            if let Some(refusal) = self.lockdown_refusal(guest, &facts, binding).await? {
+            let (refusal_res, assignment_res) = tokio::join!(
+                self.lockdown_refusal(guest, &facts, binding_ref),
+                self.assignment_of(binding.clone()),
+            );
+            if let Some(refusal) = refusal_res? {
                 return Ok(Watched::Withheld(refusal));
             }
+            return Ok(Watched::Assignment(assignment_res?));
         }
         Ok(Watched::Assignment(self.assignment_of(binding).await?))
     }
@@ -1147,14 +1152,26 @@ impl EgressService for EgressConnectService {
             // is the shared template's, and it is assigned nothing of an
             // environment's. Its watch checks the lockdown before its first
             // bound assignment.
-            if let Some(binding) = &binding {
-                tracing::Span::current().record("environment_id", binding.environment_id.as_str());
-                self.state.lockdown_applied(&guest, &facts, binding).await?;
-            }
-            let (ca_certificate_der, (assignment, bound_hosts)) = tokio::try_join!(
-                self.state.interception_ca(&guest, &facts, binding.as_ref()),
-                self.state.assignment_with_bound_hosts(binding.clone()),
-            )?;
+            let (ca_certificate_der, (assignment, bound_hosts)) =
+                if let Some(binding_ref) = &binding {
+                    tracing::Span::current()
+                        .record("environment_id", binding_ref.environment_id.as_str());
+                    let (lockdown_res, assignment_res) = tokio::join!(
+                        self.state.lockdown_applied(&guest, &facts, binding_ref),
+                        self.state.assignment_with_bound_hosts(binding.clone()),
+                    );
+                    lockdown_res?;
+                    let ca_certificate_der = self
+                        .state
+                        .interception_ca(&guest, &facts, binding.as_ref())
+                        .await?;
+                    (ca_certificate_der, assignment_res?)
+                } else {
+                    tokio::try_join!(
+                        self.state.interception_ca(&guest, &facts, binding.as_ref()),
+                        self.state.assignment_with_bound_hosts(binding.clone()),
+                    )?
+                };
             // A front door that reports fewer names than the Pod is intercepted
             // for keeps every binding, and refuses the lost ones by name (#6421).
             if let (

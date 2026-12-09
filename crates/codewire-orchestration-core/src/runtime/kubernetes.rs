@@ -8,6 +8,7 @@ mod attestation_cache;
 mod confidential_hosts;
 mod evidence;
 pub mod members;
+mod network_policy_flight;
 pub mod observation;
 mod own_mode;
 pub mod pools;
@@ -73,6 +74,8 @@ pub struct KubernetesDriver {
     /// Short-TTL positive-only cache for verified Pod SA TokenReview identities
     /// and settled Pod metadata shared across BindWorkspace and EgressService.
     attestation_cache: Arc<attestation_cache::PodAttestationCache>,
+    /// Singleflight `NetworkPolicy` lists + static direct-warm policy cache.
+    network_policy_flight: Arc<network_policy_flight::NetworkPolicyFlight>,
     /// TokenReview at the workspace-binding audience, and nothing else.
     binding_reviewer: KubernetesPodIdentityVerifier,
     /// TokenReview of cw-egress calling `EgressService` (#4000).
@@ -95,32 +98,19 @@ impl KubernetesDriver {
     }
 
     pub(crate) fn new(client: kube::Client, rendering: KubernetesRenderConfig) -> Self {
+        let reviewer = |purpose| KubernetesPodIdentityVerifier::new(Some(client.clone()), purpose);
         Self {
             rendering: Arc::new(rendering),
-            binding_reviewer: KubernetesPodIdentityVerifier::new(
-                Some(client.clone()),
-                PodIdentityPurpose::WorkspaceBinding,
-            ),
-            egress_node_reviewer: KubernetesPodIdentityVerifier::new(
-                Some(client.clone()),
-                PodIdentityPurpose::EgressNode,
-            ),
-            egress_guest_reviewer: KubernetesPodIdentityVerifier::new(
-                Some(client.clone()),
-                PodIdentityPurpose::Egress,
-            ),
-            credential_service_reviewer: KubernetesPodIdentityVerifier::new(
-                Some(client.clone()),
-                PodIdentityPurpose::CredentialService,
-            ),
-            coordinator_reviewer: KubernetesPodIdentityVerifier::new(
-                Some(client.clone()),
-                PodIdentityPurpose::Coordinator,
-            ),
+            binding_reviewer: reviewer(PodIdentityPurpose::WorkspaceBinding),
+            egress_node_reviewer: reviewer(PodIdentityPurpose::EgressNode),
+            egress_guest_reviewer: reviewer(PodIdentityPurpose::Egress),
+            credential_service_reviewer: reviewer(PodIdentityPurpose::CredentialService),
+            coordinator_reviewer: reviewer(PodIdentityPurpose::Coordinator),
             client,
             pool_memory: Mutex::default(),
             warm_pool_cache: Arc::default(),
             attestation_cache: Arc::default(),
+            network_policy_flight: Arc::default(),
         }
     }
 
@@ -647,7 +637,9 @@ impl RuntimeAttestation for KubernetesDriver {
         &self,
         namespace: &str,
     ) -> anyhow::Result<Vec<NamedNetworkPolicy>> {
-        attestation::network_policies(&self.client, namespace).await
+        self.network_policy_flight
+            .list_workspace_policies(&self.client, namespace)
+            .await
     }
 
     fn rendered_template_network_policy(
@@ -665,10 +657,8 @@ impl RuntimeAttestation for KubernetesDriver {
         &self,
         isolation: Isolation,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
-        self.rendering
-            .direct_warm_pool_network_policy(isolation)
-            .map(attestation::rendered_network_policy)
-            .transpose()
+        self.network_policy_flight
+            .direct_pool_policy(&self.rendering, isolation)
     }
 
     fn rendered_direct_warm_claimed_network_policy(
@@ -676,10 +666,8 @@ impl RuntimeAttestation for KubernetesDriver {
         isolation: Isolation,
         runtime_class: Option<&str>,
     ) -> anyhow::Result<Option<NetworkPolicyFacts>> {
-        self.rendering
-            .direct_warm_claimed_network_policy(isolation, runtime_class)
-            .map(attestation::rendered_network_policy)
-            .transpose()
+        self.network_policy_flight
+            .direct_claimed_policy(&self.rendering, isolation, runtime_class)
     }
 
     fn rendered_workspace_network_policy(

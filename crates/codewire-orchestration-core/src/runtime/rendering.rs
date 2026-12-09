@@ -11,7 +11,7 @@ pub use crate::sandbox::warm_pool::WorkspaceShape;
 /// The isolation an environment runs with, from its row. A driver that can't
 /// provide one refuses it, naming that isolation as the reason (design §4.5),
 /// rather than running it with less.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Isolation {
     Standard,
     Confidential,
@@ -83,7 +83,7 @@ pub struct RenderingIntent {
 
 /// Outcome of the synchronous pre-bind access check on a fresh direct warm
 /// create before committing the workspace binding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PreBindAccess {
     /// No deferred direct-UDP Service creation is needed post-`running`.
     Complete,
@@ -95,7 +95,7 @@ pub enum PreBindAccess {
 
 /// Outcome of the synchronous post-bind access check on a fresh direct warm
 /// create before transitioning to `running`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PostBindAccess {
     /// All required per-environment access objects are already present.
     Complete,
@@ -107,7 +107,7 @@ pub enum PostBindAccess {
 
 /// Action for a deferred post-`running` Service task (`cw-daemon-<env>` or
 /// `cw-tailnet-udp-<env>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeferredDaemonServiceOp {
     Ensure,
     Delete,
