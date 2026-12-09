@@ -64,7 +64,7 @@ case "$target" in
   *) die "--target must be aarch64-unknown-linux-musl or x86_64-unknown-linux-musl" ;;
 esac
 [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "--version must be vMAJOR.MINOR.PATCH"
-case "$jobs" in [1-8]) ;; *) die "--jobs must be 1 to 8" ;; esac
+[[ "$jobs" =~ ^([1-9]|1[0-6])$ ]] || die "--jobs must be 1 to 16"
 absolute_file() {
   case "$2" in /*) ;; *) die "--$1 must be an absolute path" ;; esac
   [ "$1" = output ] || { [ -f "$2" ] && [ ! -L "$2" ]; } || die "--$1 is not a regular file"

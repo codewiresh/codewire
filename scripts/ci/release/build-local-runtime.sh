@@ -420,10 +420,12 @@ rm -rf \"\$PREP/cargo-home/registry/src\" \"\$PREP/cargo-home/git/checkouts\"
 
 # Parallelism for each serialized Cargo build: when building both targets in a
 # full release/dry-run with no explicit override, give each exclusive Cargo
-# build 8 jobs so serializing target chains keeps runner CPU utilization high.
+# build 14 jobs (safe inside the 20 GiB trusted VM while using idle cores on
+# the 64-thread metal host, codewire#7426) while keeping #7308's single-target
+# disk bound intact.
 cargo_build_jobs() {
   if [ -z "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ] && [ "$linux_target" = true ]; then
-    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-8}"
+    printf '%s\n' "${LOCAL_RUNTIME_JOBS:-14}"
   else
     printf '%s\n' "${LOCAL_RUNTIME_JOBS:-4}"
   fi

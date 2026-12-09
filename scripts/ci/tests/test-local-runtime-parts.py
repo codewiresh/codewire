@@ -705,7 +705,7 @@ class CwRuntimeBuilderTest(unittest.TestCase):
             ([*good, "--output", str(files["zig.tar.xz"])], "output already exists"),
             ([*good, "--output", str(base / "missing/cw")], "output parent does not exist"),
             ([*good, "--output", str(inside / "cw-runtime-test-output")], "inside the checkout and not git-ignored"),
-            ([*good, "--jobs", "16", "--output", str(base / "cw")], "--jobs must be 1 to 8"),
+            ([*good, "--jobs", "17", "--output", str(base / "cw")], "--jobs must be 1 to 16"),
             ([*good, "--cargo-cache", "relative-cache", "--output", str(base / "cw")],
              "--cargo-cache must be an absolute path"),
             ([*good, "--cargo-cache", str(files["zig.tar.xz"]), "--output", str(base / "cw")],
@@ -1377,10 +1377,10 @@ class ScratchDiskBoundTest(unittest.TestCase):
             self.assertEqual(r["lingering_scratch"], [], f"scratch dir lingered before next build: {builds}")
         guests = {r["target"]: r for r in builds if r["kind"] == "guest-root"}
         for r in guests.values():
-            self.assertEqual(r["cargo_build_jobs"], "8")
+            self.assertEqual(r["cargo_build_jobs"], "14")
         cws = [r for r in builds if r["kind"] == "cw"]
         for r in cws:
-            self.assertEqual(r["jobs"], "8")
+            self.assertEqual(r["jobs"], "14")
 
         # Single-target mode keeps the default 4-job budget and excludes aarch64.
         events_path.unlink()
