@@ -616,7 +616,7 @@ set -euo pipefail
    "$4" == */apps/dashboard/scripts/prepare-dev-smoke-browser-auth.ts ]] || exit 92
 helper_script="$4"
 shift 4
-[[ ( $# == 14 || ( $# == 16 && "${15}" == --ux-walkthrough && "${16}" == enabled ) ) && "$1" == --cw-bin && "$3" == --config-dir &&
+[[ ( $# == 14 || ( $# == 16 && "${15}" == --ux-walkthrough && ( "${16}" == enabled || "${16}" == core || "${16}" == lifecycle ) ) ) && "$1" == --cw-bin && "$3" == --config-dir &&
    "$5" == --credential-file && "$7" == --expected-user-id &&
    "$8" == 11111111111111111111111111111111 && "$9" == --expected-email &&
    "${10}" == owner@example.invalid && "${11}" == --expected-org-id &&
@@ -631,26 +631,44 @@ state="$(dirname "$2")/fresh-login-state"
 mkdir -p "$state"
 printf 'browser-helper\n' >"$state/browser-called"
 printf '%s\n' "${15:-none}" >"$state/ux-mode"
+printf '%s\n' "${16:-none}" >"$state/ux-slice"
 CW_CONFIG_DIR="$config_dir" "$2" --server https://codewire-dev.sh login --org "${12}"
 [[ "$(cat "$state/variant" 2>/dev/null || true)" != helper-failed ]] || exit 95
 BROWSER_STUB
   chmod 0700 "$DEV_SMOKE_BROWSER_AUTH_BUN_BIN"
 }
 
-for phase in application-secrets-all-scopes provider-ssh; do
+for phase in application-secrets-all-scopes ux-walkthrough-core application-secrets-all-scopes-lifecycle provider-ssh; do
   browser_login_fixture
   SMOKE_ONLY_PHASES=("$phase")
-  [[ "$phase" == application-secrets-all-scopes ]] || APP_SECRET_ALL_SCOPES=0
+  if [[ "$phase" == provider-ssh ]]; then APP_SECRET_ALL_SCOPES=0; fi
   validate_dev_smoke_browser_auth
-  if [[ "$phase" == provider-ssh ]]; then validate_provider_ssh_options; fi
+  if [[ "$phase" == provider-ssh ]]; then
+    validate_provider_ssh_options
+  else
+    SMOKE_SKIP_KUBE=1
+    validate_application_all_scopes_options
+  fi
   export AWS_SECRET_ACCESS_KEY=forbidden-owner-provider SSH_AUTH_SOCK=/forbidden/owner-agent BAO_TOKEN=forbidden
   prepare_fresh_oauth_cli
   grep -qx browser-helper "$APP_TEST_ROOT/fresh-login-state/browser-called" || fail 'browser helper was not selected'
-  if [[ "$phase" == application-secrets-all-scopes ]]; then
-    grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'all-scope UX was not selected'
-  else
-    grep -qx none "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'provider SSH gained UX mutation'
-  fi
+  case "$phase" in
+    application-secrets-all-scopes)
+      grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'all-scope UX was not selected'
+      grep -qx enabled "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'all-scope UX slice was not enabled'
+      ;;
+    ux-walkthrough-core)
+      grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'ux-walkthrough-core did not select UX walkthrough'
+      grep -qx core "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'ux-walkthrough-core did not select core slice'
+      ;;
+    application-secrets-all-scopes-lifecycle)
+      grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'all-scope-lifecycle did not select UX walkthrough'
+      grep -qx lifecycle "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'all-scope-lifecycle did not select lifecycle slice'
+      ;;
+    *)
+      grep -qx none "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'provider SSH gained UX mutation'
+      ;;
+  esac
   [[ -z "$(find "$SMOKE_OAUTH_RUNTIME_DIR" -mindepth 1 -maxdepth 1 -name '.cw-browser-auth-*' -print -quit)" ]] ||
     fail 'browser helper retained its disposable package workspace'
   cleanup_fresh_oauth_login

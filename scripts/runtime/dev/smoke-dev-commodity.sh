@@ -1343,8 +1343,9 @@ validate_application_secrets_options() {
 }
 
 validate_application_all_scopes_options() {
-  application_all_scopes_selected ||
+  if ! application_all_scopes_selected && ! ux_walkthrough_core_selected; then
     die 'application-secrets-all-scopes must be the sole selected phase'
+  fi
   [[ "$SMOKE_AUTH_MODE" == admin-oidc && -z "$CODEWIRE_ADMIN_OAUTH_CONFIG_DIR" &&
      -z "${CW_CONFIG_DIR:-}" ]] ||
     die 'application-secrets-all-scopes requires --admin-oidc without any saved login directory'
