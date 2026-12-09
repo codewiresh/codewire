@@ -129,15 +129,18 @@ impl EnvironmentHostKeys for EnvironmentClient {
 }
 
 pub(crate) const CLOUD_ALIAS_PREFIX: &str = "cw-cloud-";
+pub(crate) const HOST_ALIAS_PREFIX: &str = "cw-host-";
 pub(crate) const LOCAL_ALIAS_PREFIX: &str = "cw-local-";
 
-/// The placement an SSH host alias names (#3025). `cw-cloud-<ref>` is a
-/// cloud environment and `cw-local-<ref>` a local VM; neither ever resolves
-/// in the other placement. Anything else is a plain environment reference,
-/// taken as given: the bare `cw-<ref>` alias is retired (owner, 2026-10-24).
+/// The placement an SSH host alias names (#3025, #3609). `cw-cloud-<ref>` is a
+/// cloud environment, `cw-host-<host>-<ref>` an environment on an enrolled
+/// host, and `cw-local-<ref>` a local VM; none ever resolves in another
+/// placement. Anything else is a plain environment reference, taken as given:
+/// the bare `cw-<ref>` alias is retired (owner, 2026-10-24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AliasPlacement {
     Cloud,
+    Host,
     Local,
     Plain,
 }
@@ -158,6 +161,8 @@ impl<'a> SshAlias<'a> {
         let (placement, environment_ref) =
             if let Some(rest) = value.strip_prefix(CLOUD_ALIAS_PREFIX) {
                 (AliasPlacement::Cloud, rest)
+            } else if let Some(rest) = value.strip_prefix(HOST_ALIAS_PREFIX) {
+                (AliasPlacement::Host, rest)
             } else if let Some(rest) = value.strip_prefix(LOCAL_ALIAS_PREFIX) {
                 (AliasPlacement::Local, rest)
             } else {
@@ -180,6 +185,10 @@ impl<'a> SshAlias<'a> {
                 "`{CLOUD_ALIAS_PREFIX}{}` names a cloud environment, which --local does not reach",
                 self.environment_ref
             ),
+            (AliasPlacement::Host, Some(EnvironmentPlacement::Local)) => anyhow::bail!(
+                "`{HOST_ALIAS_PREFIX}{}` names an environment on a host, which --local does not reach",
+                self.environment_ref
+            ),
             (AliasPlacement::Local, Some(EnvironmentPlacement::Platform)) => anyhow::bail!(
                 "`{LOCAL_ALIAS_PREFIX}{}` names a local VM, which --cloud does not reach",
                 self.environment_ref
@@ -194,6 +203,104 @@ impl<'a> SshAlias<'a> {
         self.placement == AliasPlacement::Local
             || (self.placement == AliasPlacement::Plain
                 && placement == Some(EnvironmentPlacement::Local))
+    }
+}
+
+/// The placement-qualified SSH alias for an environment on an enrolled host
+/// (`cw-host-<host>-<ref>`, #3609).
+pub(crate) fn host_ssh_alias(host_name: &str, environment_ref: &str) -> String {
+    format!("{HOST_ALIAS_PREFIX}{host_name}-{environment_ref}")
+}
+
+/// The host-placed environment a qualified `cw-host-<host>-<ref>` names:
+/// `<host>` matches the host's name or ID, and `<ref>` resolves as an
+/// environment reference (exact ID, exact name, or unique ID prefix) only
+/// among environments placed on that host. Never matches a cloud Sandbox.
+pub(crate) fn resolve_qualified_host_ref(
+    environments: &[Environment],
+    host_and_env: &str,
+) -> anyhow::Result<String> {
+    let host_and_env = trimmed_required(host_and_env, "host environment reference")?;
+    let mut exact_id_matches = Vec::new();
+    let mut exact_name_matches = Vec::new();
+    let mut prefix_matches = Vec::new();
+
+    for environment in environments {
+        let Some(host) = &environment.host else {
+            continue;
+        };
+        let host_prefixes = [host.name.as_str(), host.id.as_str()];
+        let mut matched_id = false;
+        let mut matched_name = false;
+        let mut matched_prefix = false;
+        for prefix in host_prefixes {
+            if prefix.is_empty() {
+                continue;
+            }
+            let Some(rest) = host_and_env.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(env_ref) = rest.strip_prefix('-').filter(|r| !r.is_empty()) else {
+                continue;
+            };
+            if environment.id == env_ref {
+                matched_id = true;
+            }
+            if environment
+                .name
+                .as_deref()
+                .is_some_and(|name| name == env_ref)
+            {
+                matched_name = true;
+            }
+            if environment.id.starts_with(env_ref) {
+                matched_prefix = true;
+            }
+        }
+        if matched_id {
+            exact_id_matches.push(environment);
+        } else if matched_name {
+            exact_name_matches.push(environment);
+        } else if matched_prefix {
+            prefix_matches.push(environment);
+        }
+    }
+
+    let format_ids = |matches: &[&Environment]| {
+        matches
+            .iter()
+            .map(|environment| environment.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    match exact_id_matches.as_slice() {
+        [environment] => return Ok(environment.id.clone()),
+        [] => {}
+        matches => anyhow::bail!(
+            "multiple host environments match {host_and_env:?} (from `{HOST_ALIAS_PREFIX}{host_and_env}`), use full host ID and environment ID: {}",
+            format_ids(matches)
+        ),
+    }
+
+    match exact_name_matches.as_slice() {
+        [environment] => return Ok(environment.id.clone()),
+        [] => {}
+        matches => anyhow::bail!(
+            "multiple host environments match {host_and_env:?} (from `{HOST_ALIAS_PREFIX}{host_and_env}`), use ID: {}",
+            format_ids(matches)
+        ),
+    }
+
+    match prefix_matches.as_slice() {
+        [environment] => Ok(environment.id.clone()),
+        [] => anyhow::bail!(
+            "no host environment matches {host_and_env:?} (from `{HOST_ALIAS_PREFIX}{host_and_env}`); `cw hosts` and `cw ls` list yours"
+        ),
+        matches => anyhow::bail!(
+            "host environment {host_and_env:?} (from `{HOST_ALIAS_PREFIX}{host_and_env}`) matched multiple IDs, use a longer prefix or full ID: {}",
+            format_ids(matches)
+        ),
     }
 }
 
@@ -260,6 +367,13 @@ pub(crate) async fn resolve_cloud_alias(
                 .await
                 .context("list environments")?;
             resolve_qualified_cloud_ref(&environments, alias.environment_ref)
+        }
+        AliasPlacement::Host => {
+            let environments = client
+                .list_environments(org_id, false)
+                .await
+                .context("list environments")?;
+            resolve_qualified_host_ref(&environments, alias.environment_ref)
         }
         AliasPlacement::Local => Err(cloud_refuses_local_alias(alias.environment_ref)),
     }

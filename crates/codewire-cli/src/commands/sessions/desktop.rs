@@ -119,6 +119,7 @@ enum DesktopTarget {
     },
     Cloud {
         name: String,
+        host: Option<String>,
         org_id: String,
         environment_id: String,
         client: Box<codewire_client::CodewireClient>,
@@ -164,12 +165,14 @@ impl DesktopTarget {
             }
             EnvironmentSessionTarget::Platform {
                 target,
+                host,
                 org_id,
                 environment_id,
                 client,
                 ..
             } => Ok(Self::Cloud {
                 name: target.name,
+                host,
                 org_id,
                 environment_id,
                 client,
@@ -198,6 +201,11 @@ impl DesktopTarget {
         match self {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Local { environment_id, .. } => format!("{LOCAL_ALIAS_PREFIX}{environment_id}"),
+            Self::Cloud {
+                host: Some(host),
+                environment_id,
+                ..
+            } if !host.is_empty() => host_ssh_alias(host, environment_id),
             Self::Cloud { environment_id, .. } => format!("{CLOUD_ALIAS_PREFIX}{environment_id}"),
         }
     }
@@ -285,6 +293,7 @@ impl DesktopTarget {
                         org_id,
                         environment_id,
                         client,
+                        ..
                     } => explain_by_state(client, org_id, environment_id, Some(name), error).await,
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     Self::Local { .. } => error,

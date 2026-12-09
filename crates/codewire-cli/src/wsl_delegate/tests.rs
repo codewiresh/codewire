@@ -189,6 +189,13 @@ fn should_delegate_selects_local_and_never_cloud() {
     assert!(!parse(&["cw", "login"]));
     assert!(!parse(&["cw", "doctor"]));
     assert!(!parse(&["cw", "shell", "--stdio", "cw-cloud-app"]));
+    assert!(!parse(&["cw", "shell", "--stdio", "cw-host-build-box-app"]));
+    assert!(!parse(&[
+        "cw",
+        "ssh",
+        "known-hosts",
+        "cw-host-build-box-app"
+    ]));
 }
 
 #[test]

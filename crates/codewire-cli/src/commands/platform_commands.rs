@@ -1470,11 +1470,14 @@ pub(crate) struct SshConfigOptions {
 }
 
 /// The managed host blocks, with the placement flag each block's commands
-/// pass (#3025). There is no catch-all `cw-*` block: the bare `cw-<ref>`
+/// pass (#3025, #3609). There is no catch-all `cw-*` block: the bare `cw-<ref>`
 /// alias is retired (owner, 2026-10-24), so an environment is reached only by
 /// its placement-qualified alias.
-pub(crate) const MANAGED_SSH_HOSTS: &[(&str, &str)] =
-    &[("cw-local-*", " --local"), ("cw-cloud-*", " --cloud")];
+pub(crate) const MANAGED_SSH_HOSTS: &[(&str, &str)] = &[
+    ("cw-local-*", " --local"),
+    ("cw-cloud-*", " --cloud"),
+    ("cw-host-*", " --cloud"),
+];
 
 /// The managed directives with `cw_command` and the block's placement flag
 /// in place of the executable.
@@ -1834,14 +1837,24 @@ impl SshConfigOutcome {
                     "ssh ".to_string()
                 };
                 out.push('\n');
-                for (prefix, what) in [
-                    (LOCAL_ALIAS_PREFIX, "A local VM, by name or ID."),
-                    (CLOUD_ALIAS_PREFIX, "A cloud environment, by name or ID."),
+                for (example, what) in [
+                    (
+                        format!("{LOCAL_ALIAS_PREFIX}NAME"),
+                        "A local VM, by name or ID.",
+                    ),
+                    (
+                        format!("{CLOUD_ALIAS_PREFIX}NAME"),
+                        "A cloud environment, by name or ID.",
+                    ),
+                    (
+                        format!("{HOST_ALIAS_PREFIX}HOST-NAME"),
+                        "An environment on an enrolled host, by host and name or ID.",
+                    ),
                 ] {
                     out.push_str(&format!(
                         "{} {}\n  {}\n",
                         style.status(Status::Next),
-                        terminal_text(&format!("{ssh}{prefix}NAME")),
+                        terminal_text(&format!("{ssh}{example}")),
                         style.paint(Role::Dim, what)
                     ));
                 }

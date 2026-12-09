@@ -365,7 +365,12 @@ pub(crate) async fn handle_vscode_command(
             .await
             .context("look up the environment")?;
         ensure_cloud_connectable(&environment, &shown)?;
-        (format!("{CLOUD_ALIAS_PREFIX}{environment_id}"), shown)
+        let ssh_host = match &environment.host {
+            Some(host) if !host.name.is_empty() => host_ssh_alias(&host.name, &environment_id),
+            Some(host) => host_ssh_alias(&host.id, &environment_id),
+            None => format!("{CLOUD_ALIAS_PREFIX}{environment_id}"),
+        };
+        (ssh_host, shown)
     };
 
     // Keeps the managed SSH section current, silently: the link below

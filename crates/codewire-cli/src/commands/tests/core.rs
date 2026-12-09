@@ -152,6 +152,24 @@ Host cw-cloud-*
     GSSAPIDelegateCredentials no
     ServerAliveInterval 30
     ServerAliveCountMax 4
+Host cw-host-*
+    ProxyCommand /opt/codewire/bin/cw --cloud shell --stdio %n
+    User codewire
+    StrictHostKeyChecking yes
+    UserKnownHostsFile /dev/null
+    GlobalKnownHostsFile /dev/null
+    KnownHostsCommand /opt/codewire/bin/cw --cloud ssh known-hosts %H
+    HostKeyAlgorithms ssh-ed25519
+    UpdateHostKeys no
+    ForwardAgent no
+    ForwardX11 no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication no
+    GSSAPIAuthentication no
+    GSSAPIDelegateCredentials no
+    ServerAliveInterval 30
+    ServerAliveCountMax 4
 Host *
 # ---- END CODEWIRE ----";
 
@@ -217,8 +235,11 @@ fn managed_ssh_block_placement_is_idempotent() {
     let once = place_managed_ssh_section("Host other\n    User someone", &block).unwrap();
     let twice = place_managed_ssh_section(&once, &block).unwrap();
     assert_eq!(once, twice);
-    // A user option applies to both managed host blocks.
-    assert_eq!(once.matches("    ConnectTimeout 10\n").count(), 2);
+    // A user option applies to every managed host block.
+    assert_eq!(
+        once.matches("    ConnectTimeout 10\n").count(),
+        MANAGED_SSH_HOSTS.len()
+    );
     assert!(once.contains("    ConnectTimeout 10\n    ServerAliveInterval 30\n"));
 }
 
@@ -228,8 +249,14 @@ fn managed_ssh_block_placement_is_idempotent() {
 #[test]
 fn managed_ssh_block_keeps_sessions_alive_and_the_users_keepalive_wins() {
     let block = ssh_config_block(&ssh_test_options(&[])).unwrap();
-    assert_eq!(block.matches("    ServerAliveInterval 30\n").count(), 2);
-    assert_eq!(block.matches("    ServerAliveCountMax 4\n").count(), 2);
+    assert_eq!(
+        block.matches("    ServerAliveInterval 30\n").count(),
+        MANAGED_SSH_HOSTS.len()
+    );
+    assert_eq!(
+        block.matches("    ServerAliveCountMax 4\n").count(),
+        MANAGED_SSH_HOSTS.len()
+    );
 
     let block = ssh_config_block(&ssh_test_options(&["serveraliveinterval=60"])).unwrap();
     assert!(!block.contains("ServerAliveInterval 30"), "{block}");
@@ -237,7 +264,7 @@ fn managed_ssh_block_keeps_sessions_alive_and_the_users_keepalive_wins() {
         block
             .matches("    serveraliveinterval=60\n    ServerAliveCountMax 4\n")
             .count(),
-        2
+        MANAGED_SSH_HOSTS.len()
     );
     let block = ssh_config_block(&ssh_test_options(&["ServerAliveInterval 0"])).unwrap();
     assert!(!block.contains("ServerAliveInterval 30"), "{block}");
@@ -395,6 +422,22 @@ fn openssh_resolves_the_managed_block_first() {
         assert!(
             cloud.lines().any(|line| line == format!("{keyword} {value}")),
             "cw-cloud-demo {keyword}:\n{cloud}"
+        );
+    }
+    let host_vm = resolve("cw-host-build-box-demo");
+    for (keyword, value) in [
+        ("proxycommand", "/opt/codewire/bin/cw --cloud shell --stdio %n"),
+        (
+            "knownhostscommand",
+            "/opt/codewire/bin/cw --cloud ssh known-hosts %H",
+        ),
+        ("forwardagent", "no"),
+    ] {
+        assert!(
+            host_vm
+                .lines()
+                .any(|line| line == format!("{keyword} {value}")),
+            "cw-host-build-box-demo {keyword}:\n{host_vm}"
         );
     }
     let bare = resolve("cw-demo");
@@ -870,11 +913,11 @@ fn ssh_setup_output_names_the_outcome_the_file_and_the_next_step() {
     };
     assert_eq!(
         outcome(SshConfigChange::Written, &default, true, false, "", "x"),
-        "✓ Codewire SSH section written\n  /home/u/.ssh/config\n\n→ ssh cw-local-NAME\n  A local VM, by name or ID.\n→ ssh cw-cloud-NAME\n  A cloud environment, by name or ID.\n"
+        "✓ Codewire SSH section written\n  /home/u/.ssh/config\n\n→ ssh cw-local-NAME\n  A local VM, by name or ID.\n→ ssh cw-cloud-NAME\n  A cloud environment, by name or ID.\n→ ssh cw-host-HOST-NAME\n  An environment on an enrolled host, by host and name or ID.\n"
     );
     assert_eq!(
         outcome(SshConfigChange::Unchanged, &default, true, false, "x", "x"),
-        "✓ Codewire SSH section unchanged\n  /home/u/.ssh/config\n\n→ ssh cw-local-NAME\n  A local VM, by name or ID.\n→ ssh cw-cloud-NAME\n  A cloud environment, by name or ID.\n"
+        "✓ Codewire SSH section unchanged\n  /home/u/.ssh/config\n\n→ ssh cw-local-NAME\n  A local VM, by name or ID.\n→ ssh cw-cloud-NAME\n  A cloud environment, by name or ID.\n→ ssh cw-host-HOST-NAME\n  An environment on an enrolled host, by host and name or ID.\n"
     );
     assert_eq!(
         outcome(SshConfigChange::Removed, &default, true, false, "x", ""),
@@ -910,7 +953,7 @@ fn ssh_setup_output_names_the_outcome_the_file_and_the_next_step() {
     };
     assert_eq!(
         outcome(SshConfigChange::Written, &named, true, false, "", "x"),
-        "✓ Codewire SSH section written\n  /tmp/my ssh/config -> /tmp/dotfiles/config\n\n→ ssh -F '/tmp/my ssh/config' cw-local-NAME\n  A local VM, by name or ID.\n→ ssh -F '/tmp/my ssh/config' cw-cloud-NAME\n  A cloud environment, by name or ID.\n"
+        "✓ Codewire SSH section written\n  /tmp/my ssh/config -> /tmp/dotfiles/config\n\n→ ssh -F '/tmp/my ssh/config' cw-local-NAME\n  A local VM, by name or ID.\n→ ssh -F '/tmp/my ssh/config' cw-cloud-NAME\n  A cloud environment, by name or ID.\n→ ssh -F '/tmp/my ssh/config' cw-host-HOST-NAME\n  An environment on an enrolled host, by host and name or ID.\n"
     );
     assert_eq!(
         outcome(SshConfigChange::Removed, &named, true, false, "x", ""),

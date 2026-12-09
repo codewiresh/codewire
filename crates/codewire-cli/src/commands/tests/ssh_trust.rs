@@ -279,6 +279,10 @@
             alias(AliasPlacement::Cloud, "local-x")
         );
         assert_eq!(
+            SshAlias::parse("cw-host-build-box-app"),
+            alias(AliasPlacement::Host, "build-box-app")
+        );
+        assert_eq!(
             SshAlias::parse("cw-local-app"),
             alias(AliasPlacement::Local, "app")
         );
@@ -297,11 +301,11 @@
             SshAlias::parse("cw-cloud"),
             alias(AliasPlacement::Plain, "cw-cloud")
         );
-        for empty in ["", " ", "cw-cloud-", "cw-local-"] {
+        for empty in ["", " ", "cw-cloud-", "cw-host-", "cw-local-"] {
             assert_eq!(SshAlias::parse(empty), None, "{empty:?}");
         }
-        // A cloud alias under --local is a contradiction, refused before any
-        // lookup; --cloud and no flag accept it.
+        // A cloud or host alias under --local is a contradiction, refused
+        // before any lookup; --cloud and no flag accept it.
         let cloud = SshAlias::parse("cw-cloud-app").unwrap();
         assert!(cloud.check_placement(None).is_ok());
         assert!(
@@ -315,6 +319,20 @@
         assert_eq!(
             error.to_string(),
             "`cw-cloud-app` names a cloud environment, which --local does not reach"
+        );
+        let host = SshAlias::parse("cw-host-build-box-app").unwrap();
+        assert!(host.check_placement(None).is_ok());
+        assert!(
+            host.check_placement(Some(EnvironmentPlacement::Platform))
+                .is_ok()
+        );
+        assert!(!host.is_local(None));
+        let error = host
+            .check_placement(Some(EnvironmentPlacement::Local))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`cw-host-build-box-app` names an environment on a host, which --local does not reach"
         );
     }
 
@@ -425,4 +443,122 @@
             Cli::try_parse_from(["cw", "--cloud", "ssh", "known-hosts", "cw-cloud-app"]).unwrap();
         crate::validate_placement_scope(&cli.command, "ssh", cli.placement().unwrap(), false)
             .unwrap();
+    }
+
+    #[test]
+    fn a_qualified_host_alias_resolves_only_on_its_host() {
+        let mut on_build_box = test_environment(
+            "11111111-0000-4000-8000-000000000001",
+            Some("my-app"),
+            "running",
+        );
+        on_build_box.host = Some(crate::presentation::EnvironmentHost {
+            id: "aaaaaaaa-0000-4000-8000-00000000000a".into(),
+            name: "build-box".into(),
+        });
+        let mut on_other_host = test_environment(
+            "22222222-0000-4000-8000-000000000002",
+            Some("my-app"),
+            "running",
+        );
+        on_other_host.host = Some(crate::presentation::EnvironmentHost {
+            id: "bbbbbbbb-0000-4000-8000-00000000000b".into(),
+            name: "mac-mini".into(),
+        });
+        let cloud_only = test_environment(
+            "33333333-0000-4000-8000-000000000003",
+            Some("build-box-my-app"),
+            "running",
+        );
+        let envs = vec![
+            on_build_box.clone(),
+            on_other_host.clone(),
+            cloud_only.clone(),
+        ];
+
+        // Exact name, exact ID, ID prefix, and host UUID prefix all resolve
+        // to the environment on that host, even with hyphens in both names.
+        assert_eq!(
+            resolve_qualified_host_ref(&envs, "build-box-my-app").unwrap(),
+            on_build_box.id
+        );
+        assert_eq!(
+            resolve_qualified_host_ref(&envs, &format!("build-box-{}", on_build_box.id)).unwrap(),
+            on_build_box.id
+        );
+        assert_eq!(
+            resolve_qualified_host_ref(&envs, "build-box-1111").unwrap(),
+            on_build_box.id
+        );
+        assert_eq!(
+            resolve_qualified_host_ref(
+                &envs,
+                "aaaaaaaa-0000-4000-8000-00000000000a-my-app"
+            )
+            .unwrap(),
+            on_build_box.id
+        );
+        assert_eq!(
+            resolve_qualified_host_ref(&envs, "mac-mini-my-app").unwrap(),
+            on_other_host.id
+        );
+        assert_eq!(
+            host_ssh_alias("build-box", &on_build_box.id),
+            "cw-host-build-box-11111111-0000-4000-8000-000000000001"
+        );
+
+        // A cloud-only environment is never matched by a `cw-host-` alias.
+        let err = resolve_qualified_host_ref(&[cloud_only], "build-box-my-app")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("no host environment matches \"build-box-my-app\""),
+            "{err}"
+        );
+
+        // Ambiguous split across two hosts (`box` + `2-app` vs `box-2` + `app`)
+        // is refused rather than silently picking one.
+        let mut host_a = test_environment(
+            "44444444-0000-4000-8000-000000000004",
+            Some("2-app"),
+            "running",
+        );
+        host_a.host = Some(crate::presentation::EnvironmentHost {
+            id: "cccccccc-0000-4000-8000-00000000000c".into(),
+            name: "box".into(),
+        });
+        let mut host_b = test_environment(
+            "55555555-0000-4000-8000-000000000005",
+            Some("app"),
+            "running",
+        );
+        host_b.host = Some(crate::presentation::EnvironmentHost {
+            id: "dddddddd-0000-4000-8000-00000000000d".into(),
+            name: "box-2".into(),
+        });
+        let err = resolve_qualified_host_ref(&[host_a, host_b], "box-2-app")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("multiple host environments match \"box-2-app\""),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_alias_known_hosts_line_verifies_host_key() {
+        let encoded = ed25519_public_key_base64();
+        for host in ["cw-host-build-box-app", "[cw-host-build-box-app]:2222"] {
+            let source = FakeHostKeys::new(
+                Ok("env-host-1"),
+                Ok(Some(leak(format!("ssh-ed25519 {encoded}")))),
+            );
+            let target = KnownHostsTarget::parse(host).unwrap();
+            let line = known_hosts_line(&source, "org-1", &target).await.unwrap();
+            assert_eq!(line, format!("{host} ssh-ed25519 {encoded}\n"));
+            assert_eq!(
+                *source.seen.lock().unwrap(),
+                ["resolve org-1 Host build-box-app", "key org-1 env-host-1"]
+            );
+        }
     }
