@@ -779,23 +779,40 @@ assert_single_image_os_scan() {
     fail "the $family sign job does not upload OS-package scan findings artifacts"
   grep -Fq "name: Enforce the $family OS-package vulnerability gate" <<<"$job" ||
     fail "the $family sign job is missing its blocking OS-package vulnerability gate step"
-  local sign_pos scan_pos remove_pos upload_pos gate_pos
+  local sign_pos scan_pos remove_pos sign_scan_pos upload_pos gate_pos tag_pos
   sign_pos="$(grep -n 'sign-runtime-image-set.sh --' <<<"$job" | head -n 1 | cut -d: -f1)"
   scan_pos="$(grep -n "scan-runtime-image-os.sh $family" <<<"$job" | cut -d: -f1)"
   remove_pos="$(grep -n 'image-scan-login.sh remove' <<<"$job" | cut -d: -f1)"
+  sign_scan_pos="$(grep -n 'sign-runtime-image-set.sh --os-scan-pass' <<<"$job" | cut -d: -f1)"
   upload_pos="$(grep -n "name: $family-os-scan-findings-" <<<"$job" | cut -d: -f1)"
   gate_pos="$(grep -n "name: Enforce the $family OS-package vulnerability gate" <<<"$job" | cut -d: -f1)"
+  tag_pos="$(grep -n "$family-image-tag.sh tag" <<<"$job" | cut -d: -f1)"
   [[ -n "$sign_pos" && -n "$scan_pos" && "$sign_pos" -lt "$scan_pos" ]] ||
     fail "the $family OS-package scan runs before signing"
   [[ -n "$remove_pos" && -n "$upload_pos" && "$remove_pos" -lt "$upload_pos" ]] ||
     fail "the $family findings upload runs before removing the Harbor pull login"
+  [[ -n "$sign_scan_pos" && -n "$gate_pos" && "$sign_scan_pos" -lt "$gate_pos" ]] ||
+    fail "the $family --os-scan-pass signing does not run before the blocking gate"
   [[ -n "$upload_pos" && -n "$gate_pos" && "$upload_pos" -lt "$gate_pos" ]] ||
     fail "the $family blocking gate runs before uploading scan findings"
-  local gate_block
+  [[ -n "$gate_pos" && -n "$tag_pos" && "$gate_pos" -lt "$tag_pos" ]] ||
+    fail "the $family fp- fingerprint tag is published before the blocking OS-package vulnerability gate (#7446)"
+  local gate_block tag_block
   gate_block="$(awk -v fam="$family" '/^      - name: / { capture = ($0 ~ ("Enforce the " fam " OS-package vulnerability gate")) } capture { print }' <<<"$job")"
   if grep -Fq 'continue-on-error: true' <<<"$gate_block"; then
     fail "the $family blocking OS-package vulnerability gate still continues on error"
   fi
+  grep -Fq 'SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}' <<<"$gate_block" ||
+    fail "the $family blocking OS-package vulnerability gate does not require --os-scan-pass signing"
+  tag_block="$(awk -v fam="$family" '/^      - name: / { capture = ($0 ~ ("Publish the (cw-)?" fam " fingerprint tag")) } capture { print }' <<<"$job")"
+  grep -Fq "$family-image-tag.sh tag" <<<"$tag_block" ||
+    fail "the $family fp- tag is not in its own post-gate publish step"
+  if grep -Eq 'continue-on-error: true|always\(\)' <<<"$tag_block"; then
+    fail "the $family fp- tag publish step must be fail-closed"
+  fi
+  grep -Fq "steps.scan.outcome == 'success'" <<<"$tag_block" &&
+    grep -Fq "steps.sign-scan.outcome == 'success'" <<<"$tag_block" ||
+    fail "the $family fp- tag publish step does not gate on passing OS scan and scan-pass signing"
 }
 assert_single_image_os_scan egress "$egress_sign_job"
 assert_single_image_os_scan kvm-device-plugin "$plugin_sign_job"

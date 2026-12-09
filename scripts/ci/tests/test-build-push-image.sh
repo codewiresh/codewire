@@ -412,9 +412,9 @@ verify_debian_snapshot_origin_contract() {
       "$SERVICES_DOCKERFILE"; do
     for architecture in amd64 arm64; do
       deb_block="$(sed -n "/^FROM scratch AS debian-security-debs-$architecture\$/,/^FROM /p" "$dockerfile")"
-      [[ "$(grep -cF 'ADD --checksum=sha256:' <<<"$deb_block")" -eq 6 ]] ||
-        fail "$(basename "$dockerfile") $architecture security-deb stage does not checksum-pin all 6 updates"
-      [[ "$(grep -cF 'https://snapshot.debian.org/archive/debian-security/20261129T130320Z/pool/updates/main/' <<<"$deb_block")" -eq 6 ]] ||
+      [[ "$(grep -cF 'ADD --checksum=sha256:' <<<"$deb_block")" -eq 8 ]] ||
+        fail "$(basename "$dockerfile") $architecture security-deb stage does not checksum-pin all 8 updates"
+      [[ "$(grep -cF 'https://snapshot.debian.org/archive/debian-security/20261208T184340Z/pool/updates/main/' <<<"$deb_block")" -eq 8 ]] ||
         fail "$(basename "$dockerfile") $architecture security-deb stage does not use the reviewed immutable debian-security snapshot"
     done
   done

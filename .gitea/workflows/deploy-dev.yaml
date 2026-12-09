@@ -651,14 +651,15 @@ jobs:
             --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
 
       # Signs nothing a tag points at: only the build's reported digest, and
-      # only while this commit's source tag still names it.
+      # only while this commit's source tag still names it. The fp- alias is
+      # published only after the OS-package scan and --os-scan-pass signing
+      # succeed (#7446).
       - name: Sign the exact cw-egress image this run built
         id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
           CODEWIRE_EGRESS_CANDIDATE: ${{ needs.build-egress-image.outputs.candidate_ref }}
-          CODEWIRE_EGRESS_FINGERPRINT: ${{ needs.deploy-selection.outputs.egress_image_fingerprint }}
         run: |
           set -euo pipefail
           source_digest="$(scripts/ci/images/egress-image-tag.sh source-digest "$GITHUB_SHA")"
@@ -668,12 +669,13 @@ jobs:
           }
           scripts/ci/images/sign-runtime-image-set.sh --egress "$CODEWIRE_EGRESS_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
-          scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
 
       # Blocking OS-package scan of the signed cw-egress digest (codewire#5402).
-      # Runs after signing and tagging (Dev delivery never waits on this job):
-      # uses pull-only Harbor login shredded in always(), signs dev.codewire.os-scan=pass
-      # on clean pass, uploads findings JSON/SBOM, and fails the job on fixable High/Critical.
+      # Runs after runtime signing and before publishing the fp- alias (Dev
+      # delivery never waits on this job): uses pull-only Harbor login shredded
+      # in always(), signs dev.codewire.os-scan=pass on clean pass, uploads
+      # findings JSON/SBOM, and fails the job on fixable High/Critical or a
+      # missing scan-pass signature.
       - name: Prepare the image scan's Harbor pull login
         id: scan-auth
         if: ${{ steps.sign.outcome == 'success' }}
@@ -698,6 +700,7 @@ jobs:
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
       - name: Sign the egress image scan pass
+        id: sign-scan
         if: ${{ steps.scan.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -724,12 +727,22 @@ jobs:
         env:
           SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success || "$SIGN_SCAN_OUTCOME" != success ]]; then
             echo "::error::egress failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
             exit 1
           fi
+
+      - name: Publish the cw-egress fingerprint tag
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        env:
+          CODEWIRE_EGRESS_CANDIDATE: ${{ needs.build-egress-image.outputs.candidate_ref }}
+          CODEWIRE_EGRESS_FINGERPRINT: ${{ needs.deploy-selection.outputs.egress_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          scripts/ci/images/egress-image-tag.sh tag "$CODEWIRE_EGRESS_CANDIDATE" "$CODEWIRE_EGRESS_FINGERPRINT"
 
   # The /dev/kvm device plugin's own image (#6202) is built and signed here and
   # never delivered, exactly as cw-egress is: only a merged pin in
@@ -804,14 +817,15 @@ jobs:
             --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
 
       # Signs nothing a tag points at: only the build's reported digest, and
-      # only while this commit's source tag still names it.
+      # only while this commit's source tag still names it. The fp- alias is
+      # published only after the OS-package scan and --os-scan-pass signing
+      # succeed (#7446).
       - name: Sign the exact kvm device plugin image this run built
         id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
           CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
-          CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT: ${{ needs.deploy-selection.outputs.kvm_device_plugin_image_fingerprint }}
         run: |
           set -euo pipefail
           source_digest="$(scripts/ci/images/kvm-device-plugin-image-tag.sh source-digest "$GITHUB_SHA")"
@@ -821,7 +835,6 @@ jobs:
           }
           scripts/ci/images/sign-runtime-image-set.sh --kvm-device-plugin "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
-          scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
 
       # Blocking OS-package scan of the signed kvm-device-plugin digest (codewire#5402).
       - name: Prepare the image scan's Harbor pull login
@@ -848,6 +861,7 @@ jobs:
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
       - name: Sign the kvm-device-plugin image scan pass
+        id: sign-scan
         if: ${{ steps.scan.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -874,12 +888,22 @@ jobs:
         env:
           SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success || "$SIGN_SCAN_OUTCOME" != success ]]; then
             echo "::error::kvm-device-plugin failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
             exit 1
           fi
+
+      - name: Publish the kvm-device-plugin fingerprint tag
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        env:
+          CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE: ${{ needs.build-kvm-device-plugin-image.outputs.candidate_ref }}
+          CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT: ${{ needs.deploy-selection.outputs.kvm_device_plugin_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          scripts/ci/images/kvm-device-plugin-image-tag.sh tag "$CODEWIRE_KVM_DEVICE_PLUGIN_CANDIDATE" "$CODEWIRE_KVM_DEVICE_PLUGIN_FINGERPRINT"
 
   # The standard pod-runtime image (#5602) is built and signed here and never
   # delivered, exactly as cw-egress is: only a merged pin in
@@ -1010,14 +1034,15 @@ jobs:
             --sha "$GITHUB_SHA" --tree "$(git rev-parse "$GITHUB_SHA^{tree}")" --github-output
 
       # Signs nothing a tag points at: only the build's reported digest, and
-      # only while this commit's source tag still names it.
+      # only while this commit's source tag still names it. The fp- alias is
+      # published only after the OS-package scan and --os-scan-pass signing
+      # succeed (#7446).
       - name: Sign the exact pod-runtime image this run built
         id: sign
         if: ${{ steps.verdict.outputs.verified == 'true' }}
         env:
           CODEWIRE_MAIN_CI_RUN: ${{ steps.verdict.outputs.ci_run }}
           CODEWIRE_POD_RUNTIME_CANDIDATE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
-          CODEWIRE_POD_RUNTIME_FINGERPRINT: ${{ needs.deploy-selection.outputs.pod_runtime_image_fingerprint }}
         run: |
           set -euo pipefail
           source_digest="$(scripts/ci/images/pod-runtime-image-tag.sh source-digest "$GITHUB_SHA")"
@@ -1027,7 +1052,6 @@ jobs:
           }
           scripts/ci/images/sign-runtime-image-set.sh --pod-runtime "$CODEWIRE_POD_RUNTIME_CANDIDATE" \
             scripts/ci/trust/codewire-runtime-signing.pub
-          scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
 
       # Blocking OS-package scan of the signed pod-runtime digest (codewire#5402).
       - name: Prepare the image scan's Harbor pull login
@@ -1054,6 +1078,7 @@ jobs:
         run: scripts/ci/images/image-scan-login.sh remove "$SCAN_DOCKER_CONFIG"
 
       - name: Sign the pod-runtime image scan pass
+        id: sign-scan
         if: ${{ steps.scan.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -1080,12 +1105,22 @@ jobs:
         env:
           SCAN_AUTH_OUTCOME: ${{ steps.scan-auth.outcome }}
           SCAN_OUTCOME: ${{ steps.scan.outcome }}
+          SIGN_SCAN_OUTCOME: ${{ steps.sign-scan.outcome }}
         run: |
           set -euo pipefail
-          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success ]]; then
+          if [[ "$SCAN_AUTH_OUTCOME" != success || "$SCAN_OUTCOME" != success || "$SIGN_SCAN_OUTCOME" != success ]]; then
             echo "::error::pod-runtime failed the OS-package vulnerability scan gate (no dev.codewire.os-scan=pass signature attached)" >&2
             exit 1
           fi
+
+      - name: Publish the pod-runtime fingerprint tag
+        if: ${{ steps.verdict.outputs.verified == 'true' && steps.sign.outcome == 'success' && steps.scan-auth.outcome == 'success' && steps.scan.outcome == 'success' && steps.sign-scan.outcome == 'success' }}
+        env:
+          CODEWIRE_POD_RUNTIME_CANDIDATE: ${{ needs.build-pod-runtime-image.outputs.candidate_ref }}
+          CODEWIRE_POD_RUNTIME_FINGERPRINT: ${{ needs.deploy-selection.outputs.pod_runtime_image_fingerprint }}
+        run: |
+          set -euo pipefail
+          scripts/ci/images/pod-runtime-image-tag.sh tag "$CODEWIRE_POD_RUNTIME_CANDIDATE" "$CODEWIRE_POD_RUNTIME_FINGERPRINT"
 
   # The standard workspace disk (#5602; docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md,
   # "Building the workspace disk in CI") is built on the KVM runner, then

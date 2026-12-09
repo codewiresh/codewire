@@ -104,8 +104,8 @@ if [[ "$(pin show --commit "$main_sha")" == "$digest" ]]; then
 fi
 
 reference="$CODEWIRE_IMAGE_REGISTRY/codewire/egress@$digest"
-sources="$("$VERIFIER" --egress "$reference" "$PUBLIC_KEY")" ||
-  die "$reference has no valid main-CI-verified signature"
+sources="$("$VERIFIER" --require-os-scan --egress "$reference" "$PUBLIC_KEY")" ||
+  die "$reference has no valid main-CI-verified signature and OS-package scan pass"
 accepted=''
 while read -r source; do
   [[ "$source" =~ ^[0-9a-f]{40}$ ]] || continue

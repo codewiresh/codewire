@@ -67,9 +67,10 @@ MOCK
 cat >"$repo/scripts/ci/images/verify-runtime-image-signatures.sh" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$1" == --egress ]] || exit 64
+[[ "$1" == --require-os-scan && "$2" == --egress ]] || exit 64
 [[ -z "${GIT_CONFIG_VALUE_0:-}" ]] || { echo 'the verifier inherited the bot header' >&2; exit 97; }
-printf '%s\n' "$2" >>"${FAKE_VERIFY_CALLS:?}"
+printf '%s\n' "$3" >>"${FAKE_VERIFY_CALLS:?}"
+[[ "${FAKE_OS_SCAN_PASS:-1}" == 1 ]] || { echo 'no valid OS-package scan pass signature' >&2; exit 1; }
 [[ -n "${FAKE_SIGNED_SOURCES:-}" ]] || { echo 'no valid signature' >&2; exit 1; }
 printf '%s\n' $FAKE_SIGNED_SOURCES
 MOCK
@@ -164,8 +165,15 @@ export FAKE_FP_DIGEST="$DIGEST"
 if FAKE_SIGNED_SOURCES='' propose >"$work/unsigned.out" 2>"$work/unsigned.err"; then
   fail 'an image without a verified signature was proposed'
 fi
-grep -Fq 'no valid main-CI-verified signature' "$work/unsigned.err" || fail 'the unsigned refusal was not attributable'
+grep -Fq 'no valid main-CI-verified signature and OS-package scan pass' "$work/unsigned.err" || fail 'the unsigned refusal was not attributable'
 [[ ! -s "$FAKE_CURL_CALLS" ]] || fail 'an unverified image reached Forgejo'
+
+# A signed image without a passing OS-package scan signature is refused (#7446).
+if FAKE_SIGNED_SOURCES="$signed_source" FAKE_OS_SCAN_PASS=0 propose >"$work/unscanned.out" 2>"$work/unscanned.err"; then
+  fail 'an image without a passing OS-package scan signature was proposed'
+fi
+grep -Fq 'no valid main-CI-verified signature and OS-package scan pass' "$work/unscanned.err" || fail 'the OS-scan refusal was not attributable'
+[[ ! -s "$FAKE_CURL_CALLS" ]] || fail 'an image without an OS-scan pass reached Forgejo'
 
 # A verified signature whose source main does not contain is refused.
 foreign="$(printf '7%.0s' {1..40})"
