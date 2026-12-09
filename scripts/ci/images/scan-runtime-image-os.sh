@@ -89,7 +89,25 @@ trap 'rm -rf -- "$work"' EXIT
 export TMPDIR="$scan_tmpdir"
 printf 'ignore: []\n' >"$work/grype.yaml"
 
-export GRYPE_DB_REQUIRE_UPDATE_CHECK=true GRYPE_DB_AUTO_UPDATE=true GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h
+grype_db_cache="$scratch_root/os-scan-grype-db"
+mkdir -p "$grype_db_cache"
+
+# When the caller warmed the shared disk-backed Grype DB once before parallel
+# scans in the same job (IMAGE_SCAN_PREWARMED_GRYPE_DB=true), skip redundant
+# concurrent downloads while still enforcing hash and age validation on start.
+grype_auto_update=true
+grype_require_update_check=true
+if [[ "${IMAGE_SCAN_PREWARMED_GRYPE_DB:-false}" == "true" ]]; then
+  grype_auto_update=false
+  grype_require_update_check=false
+fi
+
+export GRYPE_DB_CACHE_DIR="$grype_db_cache" \
+  GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
+  GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
+  GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
+  GRYPE_DB_VALIDATE_AGE=true \
+  GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h
 scan_rc=0
 supplychain image -only-fixed -fail-on high -sbom "$sbom_path" "$image" || scan_rc=$?
 
@@ -134,9 +152,6 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
     [[ "$env_key" == GRYPE_* ]] && unset_grype+=(-u "$env_key")
   done < <(env)
 
-  grype_db_cache="$scratch_root/os-scan-grype-db"
-  mkdir -p "$grype_db_cache"
-
   # Collect the complete findings breakdown (OS fixable High/Critical, excepted,
   # unfixed, and informational non-OS findings) from the exact SBOM with an
   # isolated empty Grype config and fresh hash-verified vulnerability DB.
@@ -145,8 +160,8 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
   if env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
       GRYPE_DB_CACHE_DIR="$grype_db_cache" \
-      GRYPE_DB_AUTO_UPDATE=true \
-      GRYPE_DB_REQUIRE_UPDATE_CHECK=true \
+      GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
+      GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \
@@ -179,8 +194,8 @@ if [[ -f "$sbom_path" && ! -L "$sbom_path" ]]; then
     env "${unset_grype[@]}" \
       GRYPE_CHECK_FOR_APP_UPDATE=false \
       GRYPE_DB_CACHE_DIR="$grype_db_cache" \
-      GRYPE_DB_AUTO_UPDATE=true \
-      GRYPE_DB_REQUIRE_UPDATE_CHECK=true \
+      GRYPE_DB_AUTO_UPDATE="$grype_auto_update" \
+      GRYPE_DB_REQUIRE_UPDATE_CHECK="$grype_require_update_check" \
       GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
       GRYPE_DB_VALIDATE_AGE=true \
       GRYPE_DB_MAX_ALLOWED_BUILT_AGE=120h \

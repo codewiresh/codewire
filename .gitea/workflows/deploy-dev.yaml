@@ -410,13 +410,18 @@ jobs:
             scripts/ci/images/install-image-scan-tools.sh "$tools_dir"
             export PATH="$tools_dir:$PATH"
           fi
-          # Warm the shared Grype vulnerability database once before parallel scans.
+          # Warm the shared Grype vulnerability database once before parallel scans
+          # so the 5 parallel scanners do not race on concurrent DB downloads.
           scratch_root="${GITHUB_WORKSPACE:?}/.tmp"
           mkdir -p "$scratch_root/os-scan-grype-db"
-          GRYPE_CHECK_FOR_APP_UPDATE=false \
+          prewarmed=false
+          if GRYPE_CHECK_FOR_APP_UPDATE=false \
             GRYPE_DB_CACHE_DIR="$scratch_root/os-scan-grype-db" \
             GRYPE_DB_AUTO_UPDATE=true \
-            grype db update >/dev/null 2>&1 || true
+            GRYPE_DB_VALIDATE_BY_HASH_ON_START=true \
+            grype db update >/dev/null 2>&1; then
+            prewarmed=true
+          fi
 
           scan_work="$(mktemp -d "${RUNNER_TEMP:?}/os-scan-parallel.XXXXXX")"
           trap 'rm -rf -- "$scan_work"' EXIT
@@ -424,7 +429,8 @@ jobs:
           pids=()
           (
             rc=0
-            GITHUB_STEP_SUMMARY="$scan_work/dashboard.summary.md" \
+            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+              GITHUB_STEP_SUMMARY="$scan_work/dashboard.summary.md" \
               scripts/ci/images/scan-runtime-image-os.sh dashboard "$DASHBOARD_REF" \
               >"$scan_work/dashboard.log" 2>&1 || rc=$?
             printf '%s\n' "$rc" >"$scan_work/dashboard.rc"
@@ -432,7 +438,8 @@ jobs:
           pids+=("$!")
           (
             rc=0
-            GITHUB_STEP_SUMMARY="$scan_work/derp.summary.md" \
+            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+              GITHUB_STEP_SUMMARY="$scan_work/derp.summary.md" \
               scripts/ci/images/scan-runtime-image-os.sh derp "$DERP_REF" \
               >"$scan_work/derp.log" 2>&1 || rc=$?
             printf '%s\n' "$rc" >"$scan_work/derp.rc"
@@ -440,7 +447,8 @@ jobs:
           pids+=("$!")
           (
             rc=0
-            GITHUB_STEP_SUMMARY="$scan_work/daemon.summary.md" \
+            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+              GITHUB_STEP_SUMMARY="$scan_work/daemon.summary.md" \
               scripts/ci/images/scan-runtime-image-os.sh daemon "$DAEMON_REF" \
               >"$scan_work/daemon.log" 2>&1 || rc=$?
             printf '%s\n' "$rc" >"$scan_work/daemon.rc"
@@ -448,7 +456,8 @@ jobs:
           pids+=("$!")
           (
             rc=0
-            GITHUB_STEP_SUMMARY="$scan_work/services.summary.md" \
+            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+              GITHUB_STEP_SUMMARY="$scan_work/services.summary.md" \
               scripts/ci/images/scan-runtime-image-os.sh services "$SERVICES_REF" \
               >"$scan_work/services.log" 2>&1 || rc=$?
             printf '%s\n' "$rc" >"$scan_work/services.rc"
@@ -456,7 +465,8 @@ jobs:
           pids+=("$!")
           (
             rc=0
-            GITHUB_STEP_SUMMARY="$scan_work/mesh.summary.md" \
+            IMAGE_SCAN_PREWARMED_GRYPE_DB="$prewarmed" \
+              GITHUB_STEP_SUMMARY="$scan_work/mesh.summary.md" \
               scripts/ci/images/scan-runtime-image-os.sh mesh "$MESH_REF" \
               >"$scan_work/mesh.log" 2>&1 || rc=$?
             printf '%s\n' "$rc" >"$scan_work/mesh.rc"
