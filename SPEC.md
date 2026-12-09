@@ -2687,6 +2687,49 @@ refusals are in `cw --local policy log` ("Networking and egress").
 The journey is [docs/journeys/audit-log.md](docs/journeys/audit-log.md),
 not yet observed.
 
+### Boundary signals
+
+Target, not shipped (#7479): an operator is told when a hosted Sandbox's
+egress boundary refuses its traffic, not only the Sandbox's members. The
+node's own network and process monitoring can't see these refusals: the
+guest's traffic leaves through a network stack inside its Pod, so only
+Codewire can report them. Two places refuse a `standard` Sandbox's traffic,
+and each reports through a log line and a counter an alert can read. Neither
+carries a destination, an address, a port or any other text the guest chose.
+The audit log keeps those for the Sandbox's members ("Sandbox audit log").
+
+- **What cw-egress refused, as orchestration stores it.** For each refused
+  record of a `ReportRecords` call it stores, orchestration adds the
+  record's count to `codewire_egress_refusals_total{reason, transport}`.
+  `reason` is one of the fixed reason codes ("Networking and egress") and
+  `transport` is `dns`, `tcp` or `udp`, so the counter has at most 24 series
+  and none per environment. For a stored call that holds a
+  `protected_address` refusal, orchestration also writes one log line,
+  `egress protected-address refusals stored`, with the environment, the
+  transport and the summed count for each transport. A record orchestration
+  does not store, such as an unbound warm member's, is counted nowhere.
+- **What the Pod's own broker refused.** A `standard` Pod runs an egress
+  broker of its own that allows only the platform's peers. A guest
+  connection that bypasses the daemon's stream to cw-egress, such as a raw
+  socket opened by root in the VM, reaches that broker, and it refuses
+  every such connection into the runner's refusal log. Every 10 s, the pod
+  runtime writes one line to its standard error for each reason and
+  transport whose count grew:
+  `standard runtime: egress-refusal {"generation":G,"reason":R,"transport":T,"count":N}`.
+  `count` is the number of refusals since the previous line. It is taken
+  from totals that never shrink, so rows dropped from the bounded log still
+  count. The line has fixed fields only, and the guest can't forge a line
+  that starts `standard runtime:` (`docs/dev/IDLE-STOP.md`). At most one
+  line per reason and transport is written each 10 s, however much the
+  guest sends.
+- **Metrics for the Pod's line come from the log pipeline**, not from a
+  port on the Pod. The Pod's own network carries the guest's traffic, so it
+  listens on nothing new for this.
+
+The journey is `operator-refusal-signal` in
+[docs/journeys/network-and-egress.md](docs/journeys/network-and-egress.md),
+not yet observed.
+
 ## 9. Configuration for self-hosting
 
 A Codewire deployment names its own registries and hosts; the product ships no

@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-12-08. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-12-09. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -38,6 +38,7 @@ separately.
 | `locked-refuses-managed-github` | #4926 | partly observed 2026-11-28, source f883f3a943 (synthetic-broker build, interception off: `open`, `locked`, both-hosts, `github.com`-only, live allow and back to `open` with no restart; platform-profile state and real private-repo clone not yet walked) | not yet observed | n/a | n/a |
 | `egress-late-answer` | #4948 | not yet observed | not yet observed | n/a | n/a |
 | `refusal-log` | #5058, #4000, #3997 | observed 2026-11-21, a build of 385cf721d9, c403fcf960 after a rebase onto main (the egress broker's rows; an intercepted host's rows, slice 2, not yet observed; the UDP rows not yet observed) | not yet observed | no command yet (#4000) | no command yet (#4000) |
+| `operator-refusal-signal` | #7479 | n/a | n/a | not yet observed | not yet observed |
 | `refusal-in-environment` | #4015 | no command yet | no command yet | no command yet | no command yet |
 | `refusal-readable` | #5057, #5058 | no command yet | no command yet | n/a | n/a |
 | `learn-mode` | #4015 | after launch | after launch | after launch | after launch |
@@ -994,6 +995,55 @@ in `docs/dev/SECRETS-AND-CREDENTIALS.md`.
   - Not walked here: an intercepted host's rows (slice 2), more than
     1,000 rows, an older supervisor, learn mode (#4015), and the interception
     smoke's assertion (#5046).
+
+## `operator-refusal-signal`: an operator is told when a Sandbox's egress is refused
+
+Issue: #7479. `SPEC.md` "Boundary signals" defines it.
+
+- **Entry points:** none for a user. The operator reads orchestration's
+  metrics, its log, and the Sandbox Pod's log, through the deployment's own
+  log and metrics pipeline.
+- **States to exercise:**
+  - a `standard` Sandbox that refused nothing;
+  - a protected address refused through the daemon's stream: an ordinary
+    `curl` from the workload to `169.254.169.254`;
+  - a name refused by the Sandbox's policy (`name_not_allowed`), which is
+    counted but writes no line;
+  - a protected address refused at the Pod's own broker: the same dial,
+    sent as root in the VM from the guest's `eth0` so it bypasses the
+    daemon's stream;
+  - the same raw dial repeated many times within 10 s;
+  - an unbound warm member's report, which orchestration doesn't store.
+- **Driving it:** on Dev, from a scratch Sandbox with the default policy:
+
+  ```sh
+  cw --cloud exec --in signal-walk -- curl -sS -m 5 http://169.254.169.254/
+  cw --cloud exec --in signal-walk -- curl -sS -m 5 https://not-allowed.example/
+  cw --cloud exec --in signal-walk -- docker run --rm --network host \
+    curlimages/curl -sS -m 5 --interface eth0 http://169.254.169.254/
+  ```
+
+  Then run the raw dial in a loop of 100. Read
+  `codewire_egress_refusals_total`, orchestration's log and the Sandbox
+  Pod's log for the minute around each step.
+- **Proof:**
+  - the counter rose by the refused count under `protected_address` and
+    `tcp` for the first step, and under `name_not_allowed` for the second;
+  - orchestration wrote one `egress protected-address refusals stored`
+    line for the first step, naming the environment, and none for the
+    second;
+  - the Pod's log has one `standard runtime: egress-refusal` line with
+    `"reason":"protected_address"` and `"transport":"tcp"` for the raw
+    dial, and for the loop at most one such line in each 10 s, whose counts
+    add up to 100;
+  - no line or label carries `169.254.169.254`, a port, a name or any text
+    the workload sent;
+  - nothing was written for the Sandbox that refused nothing.
+- **Gotchas:** the raw dial needs root in the VM, which privileged
+  Docker-in-Docker gives. Without `--interface eth0` the dial takes the
+  workload's ordinary route through the daemon's stream, and only the first
+  proof moves.
+- **Observed:** not yet observed.
 
 ## `refusal-in-environment`: an agent finds out why a connection failed
 
