@@ -676,16 +676,38 @@ struct BaoHealthResponse {
     cluster_id: String,
 }
 
+const OPENBAO_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Strictly below `SecretReadinessPolicy::default().timeout` (20 s) so a hung
+/// OpenBao call (such as `/login` blocked on `TokenReview`) surfaces its exact
+/// `failure_class` instead of being masked as an opaque readiness timeout (#7481).
+const OPENBAO_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const OPENBAO_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const OPENBAO_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
 impl OpenBaoTransitProvider {
     pub fn new(
         config: OpenBaoTransitConfig,
         identity: Arc<dyn OpenBaoWorkloadIdentity>,
     ) -> Result<Self, SecretEnvelopeError> {
+        Self::new_with_request_timeout(config, identity, OPENBAO_REQUEST_TIMEOUT)
+    }
+
+    fn new_with_request_timeout(
+        config: OpenBaoTransitConfig,
+        identity: Arc<dyn OpenBaoWorkloadIdentity>,
+        request_timeout: Duration,
+    ) -> Result<Self, SecretEnvelopeError> {
         let https_only = config.address.scheme() == "https";
         let http = reqwest::Client::builder()
             .https_only(https_only)
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(OPENBAO_CONNECT_TIMEOUT.min(request_timeout))
+            .timeout(request_timeout)
+            // Detect a blackholed HTTP/2 peer within 15 s (interval + timeout),
+            // under the 20 s readiness deadline (#7481).
+            .http2_keep_alive_interval(OPENBAO_HTTP2_KEEP_ALIVE_INTERVAL)
+            .http2_keep_alive_timeout(OPENBAO_HTTP2_KEEP_ALIVE_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
             .build()
             .map_err(|_| {
                 SecretEnvelopeError::configuration(
@@ -745,10 +767,21 @@ impl OpenBaoTransitProvider {
             })
             .send()
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                tracing::warn!(
+                    failure_class = "openbao-auth-unavailable",
+                    timed_out = error.is_timeout(),
+                    connect = error.is_connect(),
+                    "OpenBao authentication request failed"
+                );
                 SecretEnvelopeError::provider("openbao-auth-unavailable", provider, None, None)
             })?;
         if !response.status().is_success() {
+            tracing::warn!(
+                failure_class = "openbao-auth-rejected",
+                status = response.status().as_u16(),
+                "OpenBao authentication request was rejected"
+            );
             return Err(SecretEnvelopeError::provider(
                 "openbao-auth-rejected",
                 provider,
@@ -791,7 +824,15 @@ impl OpenBaoTransitProvider {
             .json(body)
             .send()
             .await
-            .map_err(|_| SecretEnvelopeError::provider(class, provider, None, None))?;
+            .map_err(|error| {
+                tracing::warn!(
+                    failure_class = class,
+                    timed_out = error.is_timeout(),
+                    connect = error.is_connect(),
+                    "OpenBao transit request failed"
+                );
+                SecretEnvelopeError::provider(class, provider, None, None)
+            })?;
         if !response.status().is_success() {
             return Err(SecretEnvelopeError::provider(class, provider, None, None));
         }
@@ -934,7 +975,13 @@ impl KekProvider for OpenBaoTransitProvider {
             .query_pairs_mut()
             .append_pair("standbyok", "true")
             .append_pair("perfstandbyok", "true");
-        let response = self.http.get(health_url).send().await.map_err(|_| {
+        let response = self.http.get(health_url).send().await.map_err(|error| {
+            tracing::warn!(
+                failure_class = "openbao-authority-unavailable",
+                timed_out = error.is_timeout(),
+                connect = error.is_connect(),
+                "OpenBao health request failed"
+            );
             SecretEnvelopeError::provider("openbao-authority-unavailable", provider, None, None)
         })?;
         if !response.status().is_success() {
@@ -1570,6 +1617,56 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(oversized.failure_class(), "openbao-datakey-failed");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn openbao_hung_login_fails_with_auth_unavailable_before_readiness_timeout() {
+        assert!(
+            OPENBAO_REQUEST_TIMEOUT < Duration::from_secs(20),
+            "OpenBao request timeout must stay below the 20 s readiness deadline"
+        );
+        let app = Router::new().route(
+            "/v1/auth/kubernetes/login",
+            post(|| async {
+                std::future::pending::<()>().await;
+                StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let config = OpenBaoTransitConfig::new(
+            format!("http://{address}").parse().unwrap(),
+            "kubernetes".into(),
+            "tenant-role".into(),
+            "transit".into(),
+            "tenant-dek".into(),
+            "cluster-test-1".into(),
+        )
+        .unwrap();
+        let provider = OpenBaoTransitProvider::new_with_request_timeout(
+            config,
+            crate::openbao_workload_identity::static_workload_identity("projected-jwt"),
+            Duration::from_millis(100),
+        )
+        .unwrap();
+
+        let error = match tokio::time::timeout(
+            Duration::from_secs(30),
+            provider.generate(&context("/users/user_1")),
+        )
+        .await
+        .expect("hung login must time out rather than wedge")
+        {
+            Ok(_) => panic!("hung OpenBao login must not succeed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.failure_class(), "openbao-auth-unavailable");
 
         server.abort();
     }

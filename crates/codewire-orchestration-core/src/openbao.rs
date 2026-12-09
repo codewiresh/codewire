@@ -30,6 +30,10 @@ pub(crate) fn valid_openbao_authority(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
+const OPENBAO_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OPENBAO_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const OPENBAO_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) fn restricted_http_client(
     timeout: Duration,
     https_only: bool,
@@ -38,7 +42,11 @@ pub(crate) fn restricted_http_client(
     let mut builder = reqwest::Client::builder()
         .https_only(https_only)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout);
+        .connect_timeout(OPENBAO_CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .http2_keep_alive_interval(OPENBAO_HTTP2_KEEP_ALIVE_INTERVAL)
+        .http2_keep_alive_timeout(OPENBAO_HTTP2_KEEP_ALIVE_TIMEOUT)
+        .http2_keep_alive_while_idle(true);
     if let Some(root_certificate_pem) = root_certificate_pem {
         let certificate = reqwest::Certificate::from_pem(root_certificate_pem)?;
         builder = builder.add_root_certificate(certificate);

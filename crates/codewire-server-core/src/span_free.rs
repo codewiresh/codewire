@@ -59,15 +59,59 @@ pub async fn kube_client_default_preferring(
 }
 
 #[cfg(feature = "kubernetes-identity")]
+#[derive(Clone, Copy, Debug)]
+struct KubeTransportKeepAlive {
+    connect_timeout: std::time::Duration,
+    pool_idle_timeout: std::time::Duration,
+    http2_interval: Option<std::time::Duration>,
+    http2_timeout: std::time::Duration,
+    tcp_idle: std::time::Duration,
+    tcp_interval: std::time::Duration,
+    tcp_retries: u32,
+}
+
+#[cfg(feature = "kubernetes-identity")]
+impl Default for KubeTransportKeepAlive {
+    fn default() -> Self {
+        use std::time::Duration;
+        Self {
+            // Bound single-Service dials below readiness and TokenRequest
+            // deadlines when a dead control-plane node is still listed in
+            // `default/endpoints/kubernetes` (#7481).
+            connect_timeout: Duration::from_secs(5),
+            pool_idle_timeout: Duration::from_secs(30),
+            // Detect a blackholed HTTP/2 peer within 15 s (interval + timeout),
+            // under the 20 s readiness deadline (#7481).
+            http2_interval: Some(Duration::from_secs(10)),
+            http2_timeout: Duration::from_secs(5),
+            tcp_idle: Duration::from_secs(15),
+            tcp_interval: Duration::from_secs(5),
+            tcp_retries: 3,
+        }
+    }
+}
+
+#[cfg(feature = "kubernetes-identity")]
 pub(crate) fn kube_client_dialing(
+    config: kube::Config,
+    dialer: PreferredDialer,
+) -> kube::Result<kube::Client> {
+    kube_client_dialing_with(config, dialer, KubeTransportKeepAlive::default(), false)
+}
+
+#[cfg(feature = "kubernetes-identity")]
+fn kube_client_dialing_with(
     mut config: kube::Config,
     dialer: PreferredDialer,
+    keep_alive: KubeTransportKeepAlive,
+    http2_only: bool,
 ) -> kube::Result<kube::Client> {
     use std::time::Duration;
 
     use http::{Request, Response, header::HeaderMap};
     use hyper::body::Incoming;
     use hyper_util::client::legacy::connect::HttpConnector;
+    use hyper_util::rt::TokioTimer;
     use kube::client::{Body, ClientBuilder, ConfigExt as _, DynBody};
     use tower::{BoxError, ServiceBuilder, ServiceExt as _};
     use tower_http::{ServiceExt as _, classify::ServerErrorsFailureClass, trace::TraceLayer};
@@ -90,13 +134,42 @@ pub(crate) fn kube_client_dialing(
 
     let mut http = HttpConnector::new();
     http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_keepalive(Some(keep_alive.tcp_idle));
+    http.set_keepalive_interval(Some(keep_alive.tcp_interval));
+    http.set_keepalive_retries(Some(keep_alive.tcp_retries));
     let https = config.rustls_https_connector_with_connector(http)?;
     let mut connector = hyper_timeout::TimeoutConnector::new(dialer.wrap(https));
-    connector.set_connect_timeout(config.connect_timeout);
+    // PreferredDialer bounds each preferred server itself; without preferred
+    // servers, cap kube's 30 s default so a blackholed Service endpoint fails
+    // fast rather than exceeding readiness deadlines (#7481).
+    let connect_timeout = if dialer.is_empty() {
+        Some(
+            config
+                .connect_timeout
+                .map_or(keep_alive.connect_timeout, |timeout| {
+                    timeout.min(keep_alive.connect_timeout)
+                }),
+        )
+    } else {
+        config.connect_timeout
+    };
+    connector.set_connect_timeout(connect_timeout);
     connector.set_read_timeout(config.read_timeout);
     connector.set_write_timeout(config.write_timeout);
-    let client: hyper_util::client::legacy::Client<_, Body> =
-        hyper_util::client::legacy::Builder::new(DetachedExecutor).build(connector);
+    let mut builder = hyper_util::client::legacy::Builder::new(DetachedExecutor);
+    builder
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(keep_alive.pool_idle_timeout)
+        .http2_only(http2_only);
+    if let Some(interval) = keep_alive.http2_interval {
+        builder
+            .http2_keep_alive_interval(Some(interval))
+            .http2_keep_alive_timeout(keep_alive.http2_timeout)
+            .http2_keep_alive_while_idle(true);
+    }
+    let client: hyper_util::client::legacy::Client<_, Body> = builder.build(connector);
 
     let service = ServiceBuilder::new()
         .layer(config.base_uri_layer())
@@ -182,141 +255,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    /// Records which spans have closed.
-    #[derive(Clone, Default)]
-    struct Closed(Arc<Mutex<Vec<String>>>);
-
-    impl<S> tracing_subscriber::Layer<S> for Closed
-    where
-        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-    {
-        fn on_close(&self, id: tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
-            if let Some(span) = ctx.span(&id) {
-                self.0.lock().unwrap().push(span.name().to_string());
-            }
-        }
-    }
-
-    /// Spawns a long-lived task inside `request` through `executor`, ends
-    /// the request, and says whether `request` closed while the task lives.
-    async fn request_closes_while_task_lives<E>(executor: E) -> bool
-    where
-        E: hyper::rt::Executor<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
-    {
-        let closed = Closed::default();
-        let subscriber = tracing_subscriber::registry().with(closed.clone());
-        let _default = tracing::subscriber::set_default(subscriber);
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        {
-            let request = tracing::info_span!("request");
-            let _entered = request.enter();
-            // A connection driver: lives until its connection closes.
-            executor.execute(Box::pin(async move {
-                let _ = stopped.await;
-            }));
-        }
-        tokio::task::yield_now().await;
-        let closed_early = closed
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|name| name == "request");
-        let _ = stop.send(());
-        closed_early
-    }
-
-    #[tokio::test]
-    async fn the_detached_executor_never_holds_the_request_span() {
-        assert!(request_closes_while_task_lives(super::DetachedExecutor).await);
-    }
-
-    /// A connection spawned through hyper-util's executor inside
-    /// [`super::detached`] does not hold the caller's span.
-    #[tokio::test]
-    async fn a_connection_opened_inside_detached_work_never_holds_the_caller_span() {
-        use tracing::Instrument as _;
-
-        let closed = Closed::default();
-        let subscriber = tracing_subscriber::registry().with(closed.clone());
-        let _default = tracing::subscriber::set_default(subscriber);
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        async move {
-            super::detached(async move {
-                hyper::rt::Executor::execute(&hyper_util::rt::TokioExecutor::new(), async move {
-                    let _ = stopped.await;
-                });
-            })
-            .await;
-        }
-        .instrument(tracing::info_span!("request"))
-        .await;
-        tokio::task::yield_now().await;
-        let closed_early = closed
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|name| name == "request");
-        let _ = stop.send(());
-        assert!(closed_early);
-    }
-
-    /// One Kubernetes API request through `client`, against a server that
-    /// keeps the connection open, made inside a `request` span. Says whether
-    /// `request` has closed once the response is read and the span dropped.
-    #[cfg(feature = "kubernetes-identity")]
-    async fn kube_request_span_closes(build: fn(kube::Config) -> kube::Client) -> bool {
-        use tracing::Instrument as _;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let service = hyper::service::service_fn(|_| async {
-                        Ok::<_, std::convert::Infallible>(hyper::Response::new(
-                            http_body_util::Full::new(hyper::body::Bytes::from_static(b"{}")),
-                        ))
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .keep_alive(true)
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-
-        let closed = Closed::default();
-        let subscriber = tracing_subscriber::registry().with(closed.clone());
-        let _default = tracing::subscriber::set_default(subscriber);
-        let client = build(kube::Config::new(
-            format!("http://{address}").parse().unwrap(),
-        ));
-        async {
-            let request = http::Request::get("/version").body(Vec::new()).unwrap();
-            client.request_text(request).await.unwrap();
-        }
-        .instrument(tracing::info_span!("request"))
-        .await;
-        tokio::task::yield_now().await;
-        closed
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|name| name == "request")
-    }
-
-    #[cfg(feature = "kubernetes-identity")]
-    #[tokio::test]
-    async fn the_span_free_kube_client_releases_the_request_span() {
-        assert!(kube_request_span_closes(|config| super::kube_client(config).unwrap()).await);
-    }
-}
+mod tests;

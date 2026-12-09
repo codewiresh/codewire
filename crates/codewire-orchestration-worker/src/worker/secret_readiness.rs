@@ -153,7 +153,13 @@ impl SecretReadiness {
                     tracing::error!("tenant secret readiness verification panicked");
                     Outcome::Panicked
                 }
-                Err(_) => Outcome::TimedOut,
+                Err(_) => {
+                    tracing::warn!(
+                        timeout_ms = u64::try_from(policy.timeout.as_millis()).unwrap_or(u64::MAX),
+                        "tenant secret readiness verification timed out before dependency returned an error"
+                    );
+                    Outcome::TimedOut
+                }
             };
             let elapsed = started.elapsed();
             verify_seconds_metric()
