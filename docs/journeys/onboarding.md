@@ -113,7 +113,7 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
   **Max** $100/mo Recommended in green with $250 compute, unlimited sandboxes,
   16 vCPU / 32 GB RAM, unlimited teammates; **Ultra** $500/mo with $1,250
   compute, unlimited sandboxes, 16 vCPU / 32 GB RAM, unlimited teammates
-  (#7412, not yet observed); **Pay as you go** $0/mo with up to 10 sandboxes,
+  (#7412); **Pay as you go** $0/mo with up to 10 sandboxes,
   showing the organization's `$20` free compute credit when present and still
   opening the in-page Stripe card modal when no card is saved so the user is
   asked for a card and can either save one with `$0` charged today or skip
@@ -179,9 +179,34 @@ Updated 2026-12-08. All 9 steps observed on Dev (`#6659`, open sign-up + capacit
       card. Stripe 3DS bank confirmation stacking order was verified in
       Playwright fixture tests (`ssr-dashboard.onboarding.ssr.ts`), not
       triggered live with a 3DS test card on Dev.
-    - `#7411` (`$20` default sign-up credit shown on Step 2, PAYG opening the
-      card modal with credit on file, skipping the card and creating a Sandbox
-      immediately on the `$20` balance): not yet observed on Dev or Production.
+  - Dev, 2026-12-09 (`7f56e5c277`, `promote-dev` `#103568`,
+    `dashboard@sha256:2a4e4f03001d`, `services@sha256:279c69897ca9`, headless
+    Chromium `1440×900` and `390×844`, synthetic scratch account
+    `success+cw-7411walk-1209@simulator.amazonses.com`, deleted cleanly
+    afterwards with 0 leftovers, #7411, #7412):
+    - **`#7412` Ultra + PAYG (10) / Pro (50):** `/pricing` bento page and
+      Compare Plans table rendered **Ultra** (`$500 / mo`, `$1,250 / mo`
+      compute, Unlimited sandboxes, `16 vCPU · 32 GB · 200 GB`, Unlimited
+      teammates), **Pro** (`$40 / mo`, `$100 / mo` compute, `Up to 50`
+      sandboxes), and **Pay as you go** (`$0 / mo`, `Up to 10` sandboxes) with
+      0 overflow (`1440/1440`, `390/390`) and 0 console/page/HTTP errors.
+      Visiting `/signup?plan=ultra` preserved `codewire_onboarding_plan=ultra`
+      and rendered the `Selected` badge on **Ultra** alongside all 4 stacked
+      plan cards on `/cw-7411-a-1209/onboarding/plan`; `#switch-plan-dialog` on
+      `/cw-7411-a-1209/billing/` showed all 4 plans with the same updated
+      limits cleanly at both viewports.
+    - **`#7411` `$20` sign-up credit + skippable card + no double-grant:**
+      first organization `cw-7411-a-1209` received `20,000,000,000` nano-USD
+      (`signup_credit` grant) and set `users.signup_credit_granted_at`; Step 2
+      showed the `$20` free cloud compute subtitle and `$20 free credit ready`
+      on PAYG; clicking **Choose PAYG** opened `#payg-card-dialog` (*"$0
+      charged today"*, **Skip adding a card**); clicking **Skip adding a card**
+      advanced to `/cw-7411-a-1209/onboarding/2fa` with
+      `has_payment_method=false`; Billing showed `$20.00` and `No card yet.`;
+      cloud Sandbox `walk-7411-sb` was admitted and ran immediately on the
+      `$20` balance without a card. Creating a second org (`cw-7411-b-1209`)
+      and deleting both orgs then recreating a third (`cw-7411-c-1209`) both
+      received `$0` (`0` ledger rows, no `$20` copy on Step 2).
   - Production: not yet observed.
 
 ## 3. `onboarding-2fa`: secure your account

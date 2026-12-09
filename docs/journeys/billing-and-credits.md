@@ -57,7 +57,7 @@ the first Production release after codewire/deploy#245.
 | `billing-plan-switch-and-cancel` | observed 2026-12-08 (`77066b9dfb`, #6659; `past_due` failed renewal not induced live) | not yet observed |
 | `billing-plan-quotas` | observed 2026-12-08 (`77066b9dfb`, #6659) | not yet observed |
 | `billing-create-rate-limits` | observed 2026-12-07 at `2176b94711` (#7338) | not yet observed |
-| `billing-signup-credit` | not yet observed (#7411) | not yet observed (#7411) |
+| `billing-signup-credit` | observed 2026-12-09 (`7f56e5c277`, #7411) | not yet observed (#7411) |
 
 ## Before the walk
 
@@ -623,7 +623,10 @@ Issue: #6659, #7412. The rule is [`docs/dev/BILLING.md`](../dev/BILLING.md),
       `$20` top-up (`20,000,000,000` nano-USD).
     - **`unlimited` bypass:** visiting `/cw-bp-unlim-1208b/onboarding/plan`
       redirected immediately to `/cw-bp-unlim-1208b/`.
-  - Dev (#7412 Ultra checkout & allowance): not yet observed.
+  - Dev, 2026-12-09 (`7f56e5c277`, `promote-dev` `#103568`, `dashboard@sha256:2a4e4f03001d`, `services@sha256:279c69897ca9`, migration `0105` applied, headless Chromium at `1440×900` and `390×844`, #7412):
+    - `billing_plan_definitions` verified live in Dev Postgres: `ultra` (`$500/mo`, `$1,250` included compute, unlimited concurrent sandboxes, 16 vCPU / 32 GiB / 200 GiB, unlimited teammates), `payg` (`max_concurrent_sandboxes=10`), and `pro` (`max_concurrent_sandboxes=50`).
+    - `/pricing` bento page and Compare Plans table, `/{slug}/onboarding/plan` (including `/signup?plan=ultra` → `codewire_onboarding_plan=ultra` → `Selected` badge on **Ultra**), and `/{slug}/billing/` `#switch-plan-dialog` all rendered **Ultra · $500 / month** (`$1,250/mo compute`, unlimited sandboxes, `16 vCPU, 32 GB RAM`, unlimited teammates), **Pro · $40 / month** (`Up to 50 sandboxes`), and **Pay as you go · $0 / month** (`Up to 10 sandboxes`) with zero horizontal overflow (`1440/1440` and `390/390`), dialog fit (`dlgFits=true`), and zero console/page/HTTP errors.
+    - Live Ultra Stripe Hosted Checkout & allowance draw not yet triggered on Dev.
   - Production: not yet observed.
 
 ## 14. `billing-plan-allowance-draw`: monthly allowance draws before prepaid credit
@@ -886,5 +889,10 @@ Issue: #7338. The configuration and precedence rules are in
   reports `$20.00` with `has_payment_method = false`, and `CreateEnvironment`
   admits a cloud Sandbox.
 - **Observed:**
-  - Dev: not yet observed (#7411).
+  - Dev, 2026-12-09 (`7f56e5c277`, `promote-dev` `#103568`, `dashboard@sha256:2a4e4f03001d`, `services@sha256:279c69897ca9`, migration `0106` applied, `billing_catalog_settings.signup_credit_cents=2000`, headless Chromium at `1440×900` and `390×844`, synthetic verified scratch account `success+cw-7411walk-1209@simulator.amazonses.com`, deleted cleanly afterwards with 0 leftovers):
+    - Creating first organization `cw-7411-a-1209` (`2a0de13589ea4c1e8443a9264f724246`) set `users.signup_credit_granted_at = 2026-12-09 00:17:00.966515+00`, wrote exactly 1 `grant` row (`idempotency_key='signup_credit'`, `amount_nano_eur=20000000000`) to `billing_credit_ledger`, and initialized `billing_credit_balances.balance_nano_eur=20000000000`.
+    - Step 2 (`/cw-7411-a-1209/onboarding/plan`) showed *"You have $20 of free cloud compute ready to use. Add a card or choose a plan now, or skip for now. Local VMs stay free forever."* and `$20 free credit ready` on **Pay as you go**; clicking **Choose PAYG** opened `#payg-card-dialog` (*"You already have $20 of free compute ($0 charged today)"* + **Skip adding a card**); clicking **Skip adding a card** advanced to `/cw-7411-a-1209/onboarding/2fa` with `has_payment_method=false`.
+    - `/cw-7411-a-1209/billing/` displayed `Compute credit: $20.00` and `Payment methods: No card yet.` with 0 overflow (`1440/1440`, `390/390`) and 0 console/page/HTTP errors.
+    - Creating cloud Sandbox `walk-7411-sb` (`f11eb2eb-bf1d-42da-9d76-3b6bd360dbc4`, `2 vCPU · 8 GiB · 120 GiB`) succeeded immediately without a card, reached **Running**, and drew `-886,043` nano-USD from the `$20` balance (`balance_nano_eur=19,999,113,957`) before deletion (`state=destroyed`).
+    - Anti-farming verified: creating a second org `cw-7411-b-1209` (`7578ff97be9c40f5ba735551bdd81570`) and deleting both orgs then recreating a third org `cw-7411-c-1209` (`b74f429d459c4a34bf3d6f747f7fa4c2`) both received `$0` (`0` ledger rows, `0` balance rows, `$0.00` on Billing, no `$20` copy on Step 2) while `users.signup_credit_granted_at` remained set.
   - Production: not yet observed (#7411).
