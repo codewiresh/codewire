@@ -270,28 +270,39 @@ spec:
         variables.isStartMode && variables.standardPod &&
         variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists(e, e.name == 'CODEWIRE_IMAGE_SOURCE' && has(e.value) && e.value == 'oci-pull'))
+    - name: isClearing
+      expression: >-
+        variables.isCreate &&
+        request.name.matches('^cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$')
   validations:
     # Exact slot naming, zero ownerReferences, required pool labels, revision
     # annotation, and forbidden labels apply to BOTH CREATE and UPDATE, so
-    # orchestration can never create or update any non-cw-dpool-* Pod.
+    # orchestration can never create or update any non-cw-dpool-* Pod (except
+    # immutable direct snapshot-clearing Pods on CREATE).
     - expression: >-
-        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
         has(object.metadata.labels) &&
-        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
         'app.kubernetes.io/managed-by' in object.metadata.labels &&
         object.metadata.labels['app.kubernetes.io/managed-by'] == 'codewire' &&
         'codewire.sh/type' in object.metadata.labels &&
+        !variables.forbiddenLabels.exists(k, k in object.metadata.labels) &&
+        (!has(object.metadata.annotations) || !('io.katacontainers.config.hypervisor.kernel_params' in object.metadata.annotations)) &&
+        (variables.isClearing ? (
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/snapshot-id']) &&
+        object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' &&
+        'codewire.sh/snapshot-id' in object.metadata.labels &&
+        request.name.endsWith('-' + object.metadata.labels['codewire.sh/snapshot-id'] + '-clear')
+        ) : (
+        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}$') &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/direct-warm-pool', 'codewire.sh/egress', 'codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation']) &&
         object.metadata.labels['codewire.sh/type'] == 'workspace' &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
         request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-') &&
-        !variables.forbiddenLabels.exists(k, k in object.metadata.labels) &&
         has(object.metadata.annotations) &&
         'codewire.sh/pool-revision' in object.metadata.annotations &&
-        object.metadata.annotations['codewire.sh/pool-revision'].matches('^[0-9a-f]{64}$') &&
-        !('io.katacontainers.config.hypervisor.kernel_params' in object.metadata.annotations)
-      message: direct warm-pool Pods keep exact cw-dpool- slot naming, zero ownerReferences, required pool labels and 64-hex pool-revision, and carry no confidential or agent-sandbox warm-pool metadata
+        object.metadata.annotations['codewire.sh/pool-revision'].matches('^[0-9a-f]{64}$')))
+      message: direct Pods keep exact cw-dpool- slot or cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and carry no confidential or agent-sandbox warm-pool metadata
     # UPDATE is strictly restricted to write-once addition of the three
     # environment identity labels on an unclaimed cw-dpool-* Pod, with zero
     # spec, annotation, finalizer or existing label changes.
@@ -357,7 +368,7 @@ spec:
       message: a direct warm-pool Pod sets only the identity-free workspace and DinD variables (plus broker, gVisor sidecar, or standard VM literals when applicable), takes no envFrom and reads only its own Pod UID
     # Immutable pool-revision and binding listener URL on workspace container.
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.pod.containers.exists_one(c, c.name == 'workspace') &&
         variables.pod.containers.all(c, c.name != 'workspace' ||
         (has(c.env) && c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_BINDING_URL') &&
@@ -367,7 +378,7 @@ spec:
       message: a direct warm-pool workspace binds through the workspace binding listener and carries its pool revision in its immutable Pod spec
     # Memory-only 16Mi codewire-run volume.
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         size(variables.volumes.filter(v, v.name == 'codewire-run')) == 1 &&
         variables.volumes.all(v, v.name != 'codewire-run' ||
         dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
@@ -377,7 +388,7 @@ spec:
       message: the daemon's run directory codewire-run is exactly one emptyDir with medium Memory and sizeLimit 16Mi
     # Plain mount paths and exact /codewire/run mount.
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m,
         !(m.name == 'codewire-run' || !m.mountPath.startsWith('/') ||
         m.mountPath.matches('//|(^|/)[.][.]?(/|$)') ||
@@ -389,7 +400,8 @@ spec:
         variables.pod.containers.exists(c, c.name == 'workspace' && has(c.volumeMounts) &&
         c.volumeMounts.exists(m, m.name == 'codewire-run' && m.mountPath == '/codewire/run')))
       message: every mount at or under /codewire/run, every mount of codewire-run and every mount path that is not plain is exactly codewire-run at /codewire/run (plus egress-trust at /codewire/run/egress-trust on gvisor), and the workspace container mounts it there
-    # Volume allowlist and 1:1 workspace PVC binding (claimName == request.name + '-workspace').
+    # Volume allowlist and 1:1 workspace PVC binding (claimName == request.name + '-workspace',
+    # or 'workspace-' + request.name for direct clearing Pods).
     - expression: >-
         !variables.isCreate || (
         size(variables.volumes.filter(v, has(v.persistentVolumeClaim))) == 1 &&
@@ -409,8 +421,8 @@ spec:
         dyn(v.persistentVolumeClaim).all(k, k in ['claimName', 'readOnly']) &&
         (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly) &&
         has(v.persistentVolumeClaim.claimName) &&
-        v.persistentVolumeClaim.claimName == request.name + '-workspace'))))
-      message: a direct warm-pool Pod mounts only images, emptyDirs, public roots ConfigMaps (ca.crt only), workspace-audience projected tokens (and egress token with hosted egress on), and its exact 1:1 workspace PVC (<pod>-workspace)
+        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace'))))))
+      message: a direct Pod mounts only allowed volumes and its exact 1:1 workspace PVC (<pod>-workspace, or workspace-<pod> for clearing)
     # Dedicated tokenless codewire-sandbox ServiceAccount.
     - expression: >-
         !variables.isCreate || (
@@ -489,15 +501,45 @@ spec:
         !has(variables.pod.hostAliases) && !has(variables.pod.nodeName) &&
         variables.volumes.all(v, !has(v.hostPath)))
       message: direct warm-pool Pods share no host or process namespace, mount no hostPath, carry no host alias and are never pinned to a node
-    # Only mount-workspace holds volumeDevices (workspace).
+    # Only mount-workspace (or direct clearing clear container) holds volumeDevices (workspace).
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.pod.containers.all(c, !has(c.volumeDevices)) &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, !has(c.volumeDevices) ||
         (c.name == 'mount-workspace' && size(c.volumeDevices) == 1 &&
         c.volumeDevices[0].name == 'workspace'))))
       message: only the mount-workspace init container holds the workspace device
+    # Direct snapshot/checkpoint/fork clearing Pod shape (#7414): one `clear`
+    # container running `cw __snapshot-clear` inside a VM RuntimeClass with
+    # zero ingress/egress (enforced by static cw-snapshot-clearing NetPol).
+    - expression: >-
+        !variables.isClearing || (
+        has(variables.pod.restartPolicy) && variables.pod.restartPolicy == 'Never' &&
+        has(variables.pod.enableServiceLinks) && !variables.pod.enableServiceLinks &&
+        (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'clear' &&
+        size(variables.volumes) == 1 && variables.volumes[0].name == 'workspace' &&
+        has(variables.volumes[0].persistentVolumeClaim) &&
+        (has(variables.pod.runtimeClassName) ? variables.pod.runtimeClassName : '') in variables.runtimeClasses &&
+        variables.pod.containers.all(c,
+        !has(c.args) && !has(c.env) && !has(c.envFrom) &&
+        (size(variables.daemonRepositories) == 0 || c.image in variables.localImages ||
+        c.image.split('@')[0] in variables.daemonRepositories) &&
+        has(c.command) &&
+        (c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--block', '/dev/codewire-clearing', '--report', '/dev/termination-log'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm', '/workspace', '--report', '/dev/termination-log'] ||
+        c.command == ['/usr/local/bin/cw', '__snapshot-clear', '--standard-vm-live-checkpoint', '/workspace', '--report', '/dev/termination-log']) &&
+        has(c.securityContext) &&
+        !(has(c.securityContext.privileged) && c.securityContext.privileged) &&
+        has(c.securityContext.allowPrivilegeEscalation) && !c.securityContext.allowPrivilegeEscalation &&
+        has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem &&
+        has(c.securityContext.capabilities) &&
+        has(c.securityContext.capabilities.drop) && c.securityContext.capabilities.drop == ['ALL'] &&
+        has(c.securityContext.capabilities.add) && c.securityContext.capabilities.add == ['DAC_OVERRIDE', 'FOWNER'] &&
+        (!has(c.volumeDevices) || (size(c.volumeDevices) == 1 && c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-clearing'))))
+      message: a direct clearing Pod runs one clear container with cw __snapshot-clear from the support image inside a VM RuntimeClass with readOnlyRootFilesystem, no privilege escalation, and only its workspace PVC
     # Exact mount-workspace script and volume state mode (new* in pool mode, existing* in start mode).
     - expression: >-
         !variables.isCreate ||
@@ -510,20 +552,20 @@ spec:
         variables.volumes.exists(v, v.name == 'codewire-bin' && has(v.image) &&
         has(v.image.reference) && v.image.reference == c.image)))
       message: mount-workspace runs exactly its rendered script, matching pool/start volume state, from the workspace daemon's support image
-    # Hosted egress broker label matches switch (or kept broker start).
+    # Hosted egress broker label matches switch (or kept broker start; clearing Pods carry no egress label).
     - expression: >-
-        !variables.isCreate ||
+        !variables.isCreate || variables.isClearing ||
         (variables.hostedEgress ? variables.broker : !variables.egressLabelled)
       message: with hosted egress on, every direct warm-pool Pod is broker-mode (codewire.sh/egress=broker); with it off, none carries the egress label except a broker Start-from-stopped
     # Broker required environment variables.
     - expression: >-
-        !variables.isCreate || !variables.hostedEgress ||
+        !variables.isCreate || variables.isClearing || !variables.hostedEgress ||
         variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         variables.brokerRequiredEnvironment.all(n, c.env.exists(e, e.name == n && has(e.value) && size(e.value) > 0)))
       message: with hosted egress on, the workspace container sets all required broker addresses
     # Broker resolver: 192.0.2.1 only.
     - expression: >-
-        !variables.isCreate || !variables.hostedEgress || (
+        !variables.isCreate || variables.isClearing || !variables.hostedEgress || (
         has(variables.pod.dnsPolicy) && variables.pod.dnsPolicy == 'None' &&
         has(variables.pod.dnsConfig) && dyn(variables.pod.dnsConfig).all(k, k in ['nameservers', 'searches']) &&
         has(variables.pod.dnsConfig.nameservers) && variables.pod.dnsConfig.nameservers == ['192.0.2.1'] &&
@@ -531,7 +573,7 @@ spec:
       message: with hosted egress on, the netstack resolver 192.0.2.1 is a direct warm-pool Pod's only nameserver, with no search list or options
     # Broker privilege boundaries.
     - expression: >-
-        !variables.isCreate || !variables.hostedEgress || (
+        !variables.isCreate || variables.isClearing || !variables.hostedEgress || (
         has(variables.pod.securityContext) &&
         has(variables.pod.securityContext.runAsUser) && variables.pod.securityContext.runAsUser == 1000 &&
         has(variables.pod.securityContext.runAsGroup) && variables.pod.securityContext.runAsGroup == 1000 &&
@@ -565,7 +607,7 @@ spec:
       message: with hosted egress on, the Pod runs as 1000:1000 with no extra groups or sysctls; only hosted-egress-tun, mount-workspace (before TUN), gVisor egress-tunnel/codewire-daemon-init, and official dind run as root; no container adds unexpected capabilities or sets allowPrivilegeEscalation true
     # Privileged TUN init (commodity VM broker mode).
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.pod.containers.all(c, c.name != 'hosted-egress-tun') &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, c.name != 'hosted-egress-tun' ||
@@ -586,7 +628,7 @@ spec:
       message: hosted-egress-tun runs only as an init container with hosted egress on under a VM runtime class with its exact command, daemon image, and /dev/net mount
     # Memory-only egress-devnet volume for commodity broker mode.
     - expression: >-
-        !variables.isCreate || (
+        !variables.isCreate || variables.isClearing || (
         variables.volumes.all(v, v.name != 'egress-devnet' ||
         variables.hostedEgress && !variables.standardPod && !variables.gvisorPod && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
         dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
@@ -734,25 +776,43 @@ spec:
   matchConditions:
     - name: orchestration-service-account
       expression: request.userInfo.username.matches('^system:serviceaccount:[^:]+:codewire-orchestration$')
+  variables:
+    - name: isClearingPvc
+      expression: >-
+        request.name.matches('^workspace-cw-(snap|ckpt|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-clear$')
   validations:
     - expression: >-
-        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$') &&
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
         has(object.metadata.labels) &&
-        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool']) &&
         'app.kubernetes.io/managed-by' in object.metadata.labels &&
         object.metadata.labels['app.kubernetes.io/managed-by'] == 'codewire' &&
+        !['codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation', 'codewire.sh/isolation-tier', 'agents.x-k8s.io/warm-pool-sandbox', 'agents.x-k8s.io/sandbox-uid'].exists(k, k in object.metadata.labels) &&
+        (variables.isClearingPvc ? (
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/type', 'codewire.sh/snapshot-id']) &&
+        'codewire.sh/type' in object.metadata.labels &&
+        object.metadata.labels['codewire.sh/type'] == 'snapshot-clearing' &&
+        'codewire.sh/snapshot-id' in object.metadata.labels &&
+        request.name.endsWith('-' + object.metadata.labels['codewire.sh/snapshot-id'] + '-clear')
+        ) : (
+        request.name.matches('^cw-dpool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-[0-9a-f]{8}-workspace$') &&
+        object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool']) &&
         'codewire.sh/direct-warm-pool' in object.metadata.labels &&
         object.metadata.labels['codewire.sh/direct-warm-pool'].matches('^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$') &&
-        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-') &&
-        !['codewire.sh/environment-id', 'codewire.sh/org-id', 'codewire.sh/environment-operation-generation', 'codewire.sh/isolation-tier', 'agents.x-k8s.io/warm-pool-sandbox', 'agents.x-k8s.io/sandbox-uid'].exists(k, k in object.metadata.labels)
-      message: direct warm-pool PVCs keep exact cw-dpool-<slot>-workspace naming, zero ownerReferences, required pool labels, and no identity, confidential or agent-sandbox warm-pool labels
+        request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')))
+      message: direct PVCs keep exact cw-dpool-<slot>-workspace or workspace-cw-(snap|ckpt|fork)-<uuid>-clear naming, zero ownerReferences, required labels, and no identity, confidential or agent-sandbox warm-pool labels
     - expression: >-
+        (variables.isClearingPvc ? (
+        has(object.spec.dataSource) &&
+        has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
+        has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
+        has(object.spec.dataSource.name) &&
+        object.spec.dataSource.name == request.name.substring(10, size(request.name) - 6) + '-raw'
+        ) : (
         (!has(object.spec.dataSource) ||
         (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' &&
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
-        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))) &&
+        object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))))) &&
         !has(object.spec.dataSourceRef) &&
         !has(object.spec.volumeName) &&
         !has(object.spec.selector) &&
@@ -761,7 +821,7 @@ spec:
         object.spec.accessModes == ['ReadWriteOnce'] &&
         has(object.spec.resources) && has(object.spec.resources.requests) &&
         'storage' in object.spec.resources.requests
-      message: direct workspace PVCs must be ReadWriteOnce claims with no dataSourceRef, selector, empty storageClassName or pre-bound volumeName, and may only restore from a Codewire cw-snap- or cw-fork- VolumeSnapshot
+      message: direct PVCs must be ReadWriteOnce claims with no dataSourceRef, selector, empty storageClassName or pre-bound volumeName, and may only restore from a matching Codewire VolumeSnapshot
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

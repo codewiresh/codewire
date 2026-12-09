@@ -339,7 +339,7 @@ transformers:
         value: dev-sandboxes
     target:
       kind: ServiceAccount|NetworkPolicy
-      name: cw-image-cache
+      name: cw-(image-cache|snapshot-clearing)
   - |-
     apiVersion: builtin
     kind: PatchTransformer

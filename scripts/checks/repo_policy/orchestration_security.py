@@ -221,6 +221,7 @@ DIRECT_WARM_POOL_POLICY = "codewire-orchestration-direct-warm-pool"
 DIRECT_WARM_POOL_PVC_POLICY = "codewire-orchestration-direct-warm-pool-pvc"
 DIRECT_WARM_POOL_NETWORK_POLICY = "cw-direct-warm-pool"
 DIRECT_WARM_CLAIMED_NETWORK_POLICY = "cw-direct-warm-claimed"
+SNAPSHOT_CLEARING_NETWORK_POLICY = "cw-snapshot-clearing"
 WARM_POOL_NAME_PATTERN = "^cw-pool-[1-9][0-9]{0,9}m-[1-9][0-9]{0,9}mi-[1-9][0-9]{0,9}gi-[0-9a-f]{8}$"
 WARM_POOL_DIGEST_PATTERN = "^[^@ ]+@sha256:[0-9a-f]{64}$"
 # The identity-free workspace and DinD variables, and the pool revision
@@ -2102,6 +2103,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
         pvc_binding = exactly_one(resources, "ValidatingAdmissionPolicyBinding", DIRECT_WARM_POOL_PVC_POLICY, label, output)
         netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_POOL_NETWORK_POLICY, label, output)
         claimed_netpol = exactly_one(resources, "NetworkPolicy", DIRECT_WARM_CLAIMED_NETWORK_POLICY, label, output)
+        clearing_netpol = exactly_one(resources, "NetworkPolicy", SNAPSHOT_CLEARING_NETWORK_POLICY, label, output)
         if pod_policy:
             if metadata_field(pod_policy, "namespace") is not None:
                 output.append(f"{label}: {DIRECT_WARM_POOL_POLICY} must remain cluster-scoped")
@@ -2122,6 +2124,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "!variables.identity.exists(k, k in oldObject.metadata.labels)",
                 "object.spec == oldObject.spec",
                 "v.persistentVolumeClaim.claimName == request.name + '-workspace'",
+                "v.persistentVolumeClaim.claimName == 'workspace-' + request.name",
+                "c.command == ['/usr/local/bin/cw', '__snapshot-clear', '/workspace']",
                 "size(variables.volumes.filter(v, has(v.persistentVolumeClaim))) == 1",
                 "variables.pod.serviceAccountName == 'codewire-sandbox'",
                 "variables.pod.automountServiceAccountToken == false",
@@ -2188,6 +2192,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "object.metadata.labels.all(k, k in ['app.kubernetes.io/managed-by', 'codewire.sh/direct-warm-pool'])",
                 "request.name.startsWith('cw-dpool-' + object.metadata.labels['codewire.sh/direct-warm-pool'].substring(8) + '-')",
                 "(!has(object.spec.dataSource) || (has(object.spec.dataSource.apiGroup) && object.spec.dataSource.apiGroup == 'snapshot.storage.k8s.io' && has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' && has(object.spec.dataSource.name) && object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))",
+                "object.spec.dataSource.name == request.name.substring(10, size(request.name) - 6) + '-raw'",
                 "!has(object.spec.dataSourceRef)",
                 "!has(object.spec.volumeName)",
                 "!has(object.spec.selector)",
@@ -2260,6 +2265,18 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                     f"{label}: {DIRECT_WARM_CLAIMED_NETWORK_POLICY} must live in {target['role_namespace']}, "
                     f"select codewire.sh/direct-warm-pool+codewire.sh/environment-id Exists without broker Pods, "
                     f"isolate Ingress+Egress, and admit {target['subject_namespace']} orchestration on TCP 7777/2222/1-65535"
+                )
+        if clearing_netpol:
+            expected_clearing_netpol = compact(
+                "spec: podSelector: matchLabels: codewire.sh/type: snapshot-clearing policyTypes: - Ingress - Egress"
+            )
+            if (
+                metadata_field(clearing_netpol, "namespace") != target["role_namespace"]
+                or compact(top_level_block(clearing_netpol, "spec")) != expected_clearing_netpol
+            ):
+                output.append(
+                    f"{label}: {SNAPSHOT_CLEARING_NETWORK_POLICY} must live in {target['role_namespace']} "
+                    f"and deny all ingress and egress for codewire.sh/type=snapshot-clearing Pods"
                 )
 
     def verify_resources(resources: list[str], target: dict[str, str], label: str) -> list[str]:
@@ -2752,6 +2769,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             DIRECT_WARM_POOL_PVC_POLICY,
             DIRECT_WARM_POOL_NETWORK_POLICY,
             DIRECT_WARM_CLAIMED_NETWORK_POLICY,
+            SNAPSHOT_CLEARING_NETWORK_POLICY,
         ]:
             expect_rejected(f"missing {missing}", lambda resources, missing=missing: [
                 resource for resource in resources

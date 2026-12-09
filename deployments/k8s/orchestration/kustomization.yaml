@@ -18,6 +18,7 @@ resources:
   - direct-warm-pool-authz.yaml
   - direct-warm-pool-network-policy.yaml
   - direct-warm-claimed-network-policy.yaml
+  - snapshot-clearing-network-policy.yaml
   - network-policy-authz.yaml
   - claim-authz.yaml
   - workspace-binding-network-policy.yaml

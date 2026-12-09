@@ -3128,9 +3128,14 @@ mod tests {
             .unwrap();
 
         let writes = writes.lock().unwrap();
-        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert_eq!(writes.len(), 2, "{writes:?}");
         assert_eq!(writes[0].0, "PATCH");
         assert!(writes[0].2.contains("Suspended"), "{writes:?}");
+        assert_eq!(writes[1].0, "DELETE");
+        assert!(
+            writes[1].1.ends_with("/pods/cw-snap-snap-1-clear"),
+            "{writes:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

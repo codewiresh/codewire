@@ -1,0 +1,19 @@
+# Static cluster-owned zero-ingress / zero-egress NetworkPolicy for direct
+# snapshot, checkpoint, and ephemeral-fork clearing Pods (#7414).
+# Replaces the per-template NetworkPolicy the agent-sandbox controller created
+# for clearing SandboxTemplates. Orchestration cannot edit or delete this
+# policy (codewire-orchestration-network-policy VAP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cw-snapshot-clearing
+  namespace: prod
+  labels:
+    app.kubernetes.io/component: orchestration
+spec:
+  podSelector:
+    matchLabels:
+      codewire.sh/type: snapshot-clearing
+  policyTypes:
+    - Ingress
+    - Egress

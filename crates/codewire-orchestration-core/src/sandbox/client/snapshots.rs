@@ -7,7 +7,8 @@ use crate::sandbox::shadow_warm_pool_name;
 use crate::sandbox::snapshots::{
     CaptureKind, ClearingOpts, LABEL_SOURCE_VOLUME_MODE, VolumeMode, clearing_capture_name,
     clearing_capture_volume_name, kept_capture_name, raw_capture_name, render_clearing_claim_for,
-    render_clearing_pool_for, render_clearing_template, render_volume_snapshot,
+    render_clearing_pool_for, render_clearing_template, render_direct_clearing_objects,
+    render_volume_snapshot,
 };
 
 /// What a VolumeSnapshot's status says.
@@ -247,8 +248,43 @@ impl SandboxClient {
             .map_err(|_| anyhow::anyhow!("VolumeSnapshot {name} was not ready in time"))?
     }
 
-    /// Create a clearing Sandbox's template, shadow pool and claim, or find them.
+    /// Create a clearing PVC + Pod directly when `CODEWIRE_DIRECT_COLD_CREATE=true`
+    /// (#7414), or create the legacy clearing `SandboxTemplate` + shadow
+    /// `SandboxWarmPool` + `SandboxClaim` otherwise. Every write is idempotent
+    /// on 409 Conflict.
     pub async fn ensure_clearing_sandbox(&self, opts: &ClearingOpts<'_>) -> anyhow::Result<()> {
+        if crate::sandbox::direct_pool::direct_cold_create_enabled() {
+            let objects = render_direct_clearing_objects(&self.namespace, opts)?;
+            match self
+                .persistent_volume_claims()
+                .create(&PostParams::default(), &objects.pvc)
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(error)) if error.code == 409 => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "create direct clearing PVC {}: {error}",
+                        objects.pvc_name
+                    ));
+                }
+            }
+            match self
+                .pods()
+                .create(&PostParams::default(), &objects.pod)
+                .await
+            {
+                Ok(_) => {}
+                Err(kube::Error::Api(error)) if error.code == 409 => {}
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "create direct clearing Pod {}: {error}",
+                        objects.pod_name
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let snapshot_id = opts.snapshot_id;
         let template: DynamicObject =
             serde_json::from_value(render_clearing_template(&self.namespace, opts))?;
@@ -299,8 +335,13 @@ impl SandboxClient {
             .await
     }
 
-    /// Stop the clearing Sandbox's Pod for `kind` + `capture_id` and wait until
-    /// it is gone, which is when its filesystem is unmounted.
+    /// Stop the clearing Pod for `kind` + `capture_id` and wait until it is
+    /// gone, which is when its filesystem is unmounted.
+    ///
+    /// For a legacy `SandboxClaim` clearing Pod, suspends its `Sandbox` CR so
+    /// the controller removes the Pod without restarting it. For a direct
+    /// clearing Pod (no `Sandbox` CR, 404), deletes the Pod directly before
+    /// waiting for it to be absent.
     pub async fn stop_clearing_capture_pod(
         &self,
         kind: CaptureKind,
@@ -309,16 +350,18 @@ impl SandboxClient {
     ) -> anyhow::Result<()> {
         let name = clearing_capture_name(kind, capture_id);
         let patch = serde_json::json!({ "spec": { "operatingMode": "Suspended" } });
+        let pods = self.pods();
         match self
             .sandboxes()
             .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await
         {
             Ok(_) => {}
-            Err(kube::Error::Api(error)) if error.code == 404 => {}
+            Err(kube::Error::Api(error)) if error.code == 404 => {
+                delete_object("clearing Pod", &pods, &name).await?;
+            }
             Err(error) => return Err(anyhow::anyhow!("suspend clearing Sandbox: {error}")),
         }
-        let pods = self.pods();
         let wait = async {
             while pods
                 .get_opt(&name)
@@ -363,6 +406,7 @@ impl SandboxClient {
         let kept_name = kept_capture_name(kind, capture_id);
         let snapshots = self.volume_snapshots();
         let volumes = self.persistent_volume_claims();
+        let pods = self.pods();
         let mut first_error = None;
         let mut note = |result: anyhow::Result<()>| {
             if let Err(error) = result
@@ -376,10 +420,11 @@ impl SandboxClient {
             note(delete_object("VolumeSnapshot", &snapshots, &kept_name).await);
         }
         note(delete_object("clearing SandboxClaim", &self.claims, &name).await);
+        note(delete_object("clearing Pod", &pods, &name).await);
         note(delete_object("clearing volume", &volumes, &volume).await);
         note(delete_object("VolumeSnapshot", &snapshots, &raw).await);
 
-        let (kept_gone, volume_gone, raw_gone) = tokio::join!(
+        let (kept_gone, pod_gone, volume_gone, raw_gone) = tokio::join!(
             async {
                 if kept == KeptSnapshot::Delete {
                     wait_until_gone("VolumeSnapshot", &snapshots, &kept_name, timeout).await
@@ -387,10 +432,12 @@ impl SandboxClient {
                     Ok(())
                 }
             },
+            wait_until_gone("clearing Pod", &pods, &name, timeout),
             wait_until_gone("clearing volume", &volumes, &volume, timeout),
             wait_until_gone("VolumeSnapshot", &snapshots, &raw, timeout),
         );
         note(kept_gone);
+        note(pod_gone);
         note(volume_gone);
         note(raw_gone);
 
@@ -779,6 +826,171 @@ mod tests {
         );
         assert!(
             restore_size_gib_from_progress("cw-snap-1", &VolumeSnapshotProgress::Failed).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_clearing_creates_only_pvc_and_pod_and_stop_deletes_pod() {
+        let state = Arc::new(Mutex::new(Cluster::default()));
+        let created: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let shared = state.clone();
+        let created_log = created.clone();
+        let service = Router::new().fallback(move |request: Request<Body>| {
+            let shared = shared.clone();
+            let created_log = created_log.clone();
+            async move {
+                let path: Vec<String> = request
+                    .uri()
+                    .path()
+                    .split('/')
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let method = request.method().clone();
+                let body_bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let mut cluster = shared.lock().unwrap();
+                if method == Method::POST {
+                    let plural = path.last().cloned().unwrap_or_default();
+                    let parsed: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+                    let name = parsed
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let key = (plural.clone(), name.clone());
+                    let already = cluster.objects.contains(&key);
+                    if !already {
+                        cluster.objects.insert(key);
+                        created_log
+                            .lock()
+                            .unwrap()
+                            .push((plural.clone(), name.clone()));
+                    }
+                    drop(cluster);
+                    let kind = match plural.as_str() {
+                        "persistentvolumeclaims" => "PersistentVolumeClaim",
+                        "pods" => "Pod",
+                        _ => "Object",
+                    };
+                    let (status, resp) = if already {
+                        (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                                "reason": "AlreadyExists", "code": 409,
+                            }),
+                        )
+                    } else {
+                        (
+                            StatusCode::CREATED,
+                            json!({
+                                "apiVersion": "v1", "kind": kind,
+                                "metadata": { "name": name, "namespace": "dev-sandboxes" },
+                            }),
+                        )
+                    };
+                    return Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(Body::from(resp.to_string()))
+                        .unwrap();
+                }
+                let key = (path[path.len() - 2].clone(), path[path.len() - 1].clone());
+                if method == Method::DELETE && cluster.objects.contains(&key) {
+                    cluster.deletes.push(key.1.clone());
+                    cluster.deleted.insert(key.clone());
+                }
+                cluster.settle();
+                let found = cluster.objects.contains(&key);
+                drop(cluster);
+                let kind = match key.0.as_str() {
+                    "persistentvolumeclaims" => "PersistentVolumeClaim",
+                    "pods" => "Pod",
+                    _ => "Object",
+                };
+                let (status, resp) = if found {
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "apiVersion": "v1", "kind": kind,
+                            "metadata": { "name": key.1, "namespace": "dev-sandboxes" },
+                        }),
+                    )
+                } else {
+                    (
+                        StatusCode::NOT_FOUND,
+                        json!({
+                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                            "reason": "NotFound", "code": 404,
+                        }),
+                    )
+                };
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(resp.to_string()))
+                    .unwrap()
+            }
+        });
+        let client = SandboxClient::new(Client::new(service, "default"), "dev-sandboxes");
+        let clearing_opts = ClearingOpts {
+            kind: CaptureKind::Snapshot,
+            snapshot_id: ID,
+            support_image: "ghcr.io/codewiresh/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            runtime_class: "commodity",
+            storage_class: "linstor-local",
+            restore_size: "20Gi",
+            volume_mode: VolumeMode::StandardVmLiveCheckpoint,
+        };
+
+        // SAFETY: isolated unit test toggling its feature flag before cleanup.
+        unsafe {
+            std::env::set_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV, "true");
+        }
+        client
+            .ensure_clearing_sandbox(&clearing_opts)
+            .await
+            .unwrap();
+        // Idempotent retry on 409 Conflict succeeds cleanly.
+        client
+            .ensure_clearing_sandbox(&clearing_opts)
+            .await
+            .unwrap();
+        // SAFETY: restore env var after test call.
+        unsafe {
+            std::env::remove_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV);
+        }
+
+        assert_eq!(
+            *created.lock().unwrap(),
+            vec![
+                (
+                    "persistentvolumeclaims".to_owned(),
+                    clearing_volume_name(ID)
+                ),
+                ("pods".to_owned(), clearing_name(ID)),
+            ],
+            "direct clearing must create ONLY PVC + Pod with zero SandboxClaim/Template/WarmPool"
+        );
+
+        // Post-exit kept-snapshot barrier: stop_clearing_pod deletes direct Pod when Sandbox CR is 404.
+        client
+            .stop_clearing_pod(ID, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .objects
+                .contains(&("pods".to_owned(), clearing_name(ID))),
+            "stop_clearing_pod must delete the direct clearing Pod and wait until absent"
+        );
+        assert!(
+            state.lock().unwrap().objects.contains(&volume_key()),
+            "stop_clearing_pod must retain the clearing PVC for the kept VolumeSnapshot"
         );
     }
 }

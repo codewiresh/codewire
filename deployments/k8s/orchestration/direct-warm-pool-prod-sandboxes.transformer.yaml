@@ -10,4 +10,4 @@ target:
   group: networking.k8s.io
   version: v1
   kind: NetworkPolicy
-  name: cw-direct-warm-(pool|claimed)
+  name: cw-(direct-warm-(pool|claimed)|snapshot-clearing)

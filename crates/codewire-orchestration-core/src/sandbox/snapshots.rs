@@ -5,10 +5,14 @@
 //! and residue proof never see it, and no binding, network, credential or
 //! service-account token, so it can do nothing but clear its own volume.
 
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 
 use super::template::{SANDBOX_SERVICE_ACCOUNT, render_sandbox_shadow_pool};
 use super::{EXTENSIONS_API_VERSION, LABEL_TYPE, shadow_warm_pool_name};
+
+const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+const MANAGED_BY_CODEWIRE: &str = "codewire";
 
 pub const VOLUME_SNAPSHOT_API_VERSION: &str = "snapshot.storage.k8s.io/v1";
 pub const LABEL_SNAPSHOT_ID: &str = "codewire.sh/snapshot-id";
@@ -340,6 +344,85 @@ pub fn render_clearing_template(namespace: &str, opts: &ClearingOpts<'_>) -> Val
             // admits nothing either way.
             "networkPolicy": { "ingress": [], "egress": [] },
         },
+    })
+}
+
+/// Rendered direct clearing PVC + Pod pair (#7414) — replaces the legacy
+/// `SandboxTemplate` + shadow `SandboxWarmPool` + `SandboxClaim` clearing path
+/// with identical container spec, VM `runtimeClassName`, securityContext, and
+/// zero-egress `cw-snapshot-clearing` NetworkPolicy isolation.
+#[derive(Clone, Debug)]
+pub struct DirectClearingObjects {
+    pub pod_name: String,
+    pub pvc_name: String,
+    pub pvc: PersistentVolumeClaim,
+    pub pod: Pod,
+}
+
+/// Render the direct clearing PVC (`workspace-cw-(snap|ckpt|fork)-<id>-clear`)
+/// and Pod (`cw-(snap|ckpt|fork)-<id>-clear`) from [`render_clearing_template`].
+pub fn render_direct_clearing_objects(
+    namespace: &str,
+    opts: &ClearingOpts<'_>,
+) -> anyhow::Result<DirectClearingObjects> {
+    let pod_name = clearing_capture_name(opts.kind, opts.snapshot_id);
+    let pvc_name = clearing_capture_volume_name(opts.kind, opts.snapshot_id);
+    let template = render_clearing_template(namespace, opts);
+
+    let claim_spec = template
+        .pointer("/spec/volumeClaimTemplates/0/spec")
+        .ok_or_else(|| anyhow::anyhow!("clearing template missing volumeClaimTemplates[0].spec"))?
+        .clone();
+    let pvc_json = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+            "name": pvc_name,
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+                LABEL_TYPE: CLEARING_TYPE,
+                LABEL_SNAPSHOT_ID: opts.snapshot_id,
+            },
+        },
+        "spec": claim_spec,
+    });
+    let pvc: PersistentVolumeClaim = serde_json::from_value(pvc_json)
+        .map_err(|err| anyhow::anyhow!("deserialize direct clearing PVC {pvc_name}: {err}"))?;
+
+    let mut pod_spec = template
+        .pointer("/spec/podTemplate/spec")
+        .ok_or_else(|| anyhow::anyhow!("clearing template missing podTemplate.spec"))?
+        .clone();
+    pod_spec["volumes"] = json!([{
+        "name": "workspace",
+        "persistentVolumeClaim": {
+            "claimName": pvc_name,
+        },
+    }]);
+
+    let pod_json = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": pod_name,
+            "namespace": namespace,
+            "labels": {
+                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+                LABEL_TYPE: CLEARING_TYPE,
+                LABEL_SNAPSHOT_ID: opts.snapshot_id,
+            },
+        },
+        "spec": pod_spec,
+    });
+    let pod: Pod = serde_json::from_value(pod_json)
+        .map_err(|err| anyhow::anyhow!("deserialize direct clearing Pod {pod_name}: {err}"))?;
+
+    Ok(DirectClearingObjects {
+        pod_name,
+        pvc_name,
+        pvc,
+        pod,
     })
 }
 
@@ -783,5 +866,78 @@ mod tests {
         )));
         assert!(!is_clearing_sandbox("sandbox-env-1"));
         assert!(!is_clearing_sandbox("cw-pool-2000m-4096mi-120gi-abcd1234"));
+    }
+
+    #[test]
+    fn render_direct_clearing_objects_matches_all_kinds_and_volume_modes() {
+        for kind in CaptureKind::ALL {
+            for mode in [
+                VolumeMode::Filesystem,
+                VolumeMode::Block,
+                VolumeMode::StandardVm,
+                VolumeMode::StandardVmLiveCheckpoint,
+            ] {
+                let clearing_opts = ClearingOpts {
+                    kind,
+                    volume_mode: mode,
+                    ..opts()
+                };
+                let rendered =
+                    render_direct_clearing_objects("dev-sandboxes", &clearing_opts).unwrap();
+                assert_eq!(rendered.pod_name, clearing_capture_name(kind, ID));
+                assert_eq!(rendered.pvc_name, clearing_capture_volume_name(kind, ID));
+                assert!(rendered.pvc.metadata.owner_references.is_none());
+                assert!(rendered.pod.metadata.owner_references.is_none());
+
+                let pvc_labels = rendered.pvc.metadata.labels.as_ref().unwrap();
+                assert_eq!(
+                    pvc_labels.get(MANAGED_BY_LABEL).map(String::as_str),
+                    Some(MANAGED_BY_CODEWIRE)
+                );
+                assert_eq!(
+                    pvc_labels.get(LABEL_TYPE).map(String::as_str),
+                    Some(CLEARING_TYPE)
+                );
+                assert_eq!(
+                    pvc_labels.get(LABEL_SNAPSHOT_ID).map(String::as_str),
+                    Some(ID)
+                );
+
+                let ds = rendered
+                    .pvc
+                    .spec
+                    .as_ref()
+                    .unwrap()
+                    .data_source
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(ds.api_group.as_deref(), Some("snapshot.storage.k8s.io"));
+                assert_eq!(ds.kind, "VolumeSnapshot");
+                assert_eq!(ds.name, raw_capture_name(kind, ID));
+
+                let pod_spec = rendered.pod.spec.as_ref().unwrap();
+                assert_eq!(pod_spec.restart_policy.as_deref(), Some("Never"));
+                assert_eq!(
+                    pod_spec.service_account_name.as_deref(),
+                    Some(SANDBOX_SERVICE_ACCOUNT)
+                );
+                assert_eq!(pod_spec.automount_service_account_token, Some(false));
+                assert_eq!(pod_spec.enable_service_links, Some(false));
+                assert_eq!(pod_spec.runtime_class_name.as_deref(), Some("commodity"));
+                let volumes = pod_spec.volumes.as_deref().unwrap();
+                assert_eq!(volumes.len(), 1);
+                assert_eq!(volumes[0].name, "workspace");
+                assert_eq!(
+                    volumes[0]
+                        .persistent_volume_claim
+                        .as_ref()
+                        .unwrap()
+                        .claim_name,
+                    rendered.pvc_name
+                );
+                assert_eq!(pod_spec.containers.len(), 1);
+                assert_eq!(pod_spec.containers[0].name, "clear");
+            }
+        }
     }
 }
