@@ -531,7 +531,41 @@ RUN PIPX_HOME=/opt/codewire/agents/pipx PIPX_BIN_DIR=/opt/codewire/agents/bin pi
 
 FROM workspace-floating-tools AS workspace
 USER root
+ARG TARGETARCH
 COPY --from=workspace-agents --chown=0:0 /opt/codewire/agents/ /opt/codewire/agents/
+
+# Build stages install only from the dated Ubuntu snapshot for reproducibility;
+# switch the final runtime image to Ubuntu's standard signed Noble archives so
+# live `apt-get update` is not throttled by snapshot.ubuntu.com and receives
+# current security updates.
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) \
+        printf '%s\n' \
+          'Types: deb' \
+          'URIs: http://archive.ubuntu.com/ubuntu/' \
+          'Suites: noble noble-updates noble-backports' \
+          'Components: main restricted universe multiverse' \
+          'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          '' \
+          'Types: deb' \
+          'URIs: http://security.ubuntu.com/ubuntu/' \
+          'Suites: noble-security' \
+          'Components: main restricted universe multiverse' \
+          'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          > /etc/apt/sources.list.d/ubuntu.sources ;; \
+      arm64) \
+        printf '%s\n' \
+          'Types: deb' \
+          'URIs: http://ports.ubuntu.com/ubuntu-ports/' \
+          'Suites: noble noble-updates noble-backports noble-security' \
+          'Components: main restricted universe multiverse' \
+          'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          > /etc/apt/sources.list.d/ubuntu.sources ;; \
+      *) echo "unsupported workspace image architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    chmod 0644 /etc/apt/sources.list.d/ubuntu.sources; \
+    rm -rf /var/lib/apt/lists/*
 
 # Keep the source-built CLI after the moving developer tools. The final image proves
 # and exposes the exact binary built from this source tree.

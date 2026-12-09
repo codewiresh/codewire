@@ -190,6 +190,10 @@ grep -qxF 'COPY --chown=0:0 --chmod=0644 images/workspace/systemd/codewire-daemo
   "$workspace_dockerfile" || fail 'workspace image does not install codewire-daemon.service'
 grep -qxF 'USER codewire' "$workspace_dockerfile" ||
   fail 'workspace image must still finish as USER codewire for non-systemd runtimes'
+grep -qF 'URIs: http://archive.ubuntu.com/ubuntu/' "$workspace_dockerfile" &&
+  grep -qF 'URIs: http://security.ubuntu.com/ubuntu/' "$workspace_dockerfile" &&
+  grep -qF 'URIs: http://ports.ubuntu.com/ubuntu-ports/' "$workspace_dockerfile" ||
+  fail 'final workspace image does not switch runtime APT sources to standard signed Ubuntu Noble archives'
 # The cache host is CI configuration; no image input may name it.
 if git -C "$ROOT" grep -nIE 'apt-snapshot-cache|forgejo-runner-control|svc\.cluster\.local' -- \
     images scripts/ci/images "${tracked_dockerfiles[@]}" docker-bake.hcl; then
