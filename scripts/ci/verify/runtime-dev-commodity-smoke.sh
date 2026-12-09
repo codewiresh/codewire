@@ -42,7 +42,7 @@ SMOKE_SSH_CONNECT_TIMEOUT="${SMOKE_SSH_CONNECT_TIMEOUT:-60}"
 
 previous_arg=""
 for arg in "$@"; do
-  if [[ "$previous_arg" == "--only" && "$arg" == "application-secrets-all-scopes" ]]; then
+  if [[ "$previous_arg" == "--only" && ( "$arg" == "application-secrets-all-scopes" || "$arg" == "ux-walkthrough-core" || "$arg" == "application-secrets-all-scopes-lifecycle" ) ]]; then
     SMOKE_SKIP_KUBE=1
   fi
   previous_arg="$arg"

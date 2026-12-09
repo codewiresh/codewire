@@ -38,6 +38,8 @@ export const BROWSER_CONTRACT = Object.freeze({
   signOut: /^sign out of this browser$/i,
 });
 
+type UxWalkthroughSlice = "all" | "core" | "lifecycle";
+
 type Options = {
   cwBin: string;
   configDir: string;
@@ -47,6 +49,7 @@ type Options = {
   expectedOrgId: string;
   chromiumExecutable: string;
   uxWalkthrough: boolean;
+  uxWalkthroughSlice: UxWalkthroughSlice;
 };
 
 export type CredentialDocument = {
@@ -118,8 +121,16 @@ export function parseOptions(argv: string[]): Options {
     if ((!accepted.has(name) && name !== "--ux-walkthrough") || !value || values.has(name)) fail("invalid-arguments");
     values.set(name, value);
   }
-  if ([...accepted].some((key) => !values.has(key))
-    || (values.has("--ux-walkthrough") && values.get("--ux-walkthrough") !== "enabled")) fail("invalid-arguments");
+  const uxRaw = values.get("--ux-walkthrough");
+  let uxWalkthrough = false;
+  let uxWalkthroughSlice: UxWalkthroughSlice = "all";
+  if (uxRaw !== undefined) {
+    uxWalkthrough = true;
+    if (uxRaw === "enabled") uxWalkthroughSlice = "all";
+    else if (uxRaw === "core" || uxRaw === "lifecycle") uxWalkthroughSlice = uxRaw;
+    else fail("invalid-arguments");
+  }
+  if ([...accepted].some((key) => !values.has(key))) fail("invalid-arguments");
   return {
     cwBin: values.get("--cw-bin")!,
     configDir: values.get("--config-dir")!,
@@ -128,7 +139,8 @@ export function parseOptions(argv: string[]): Options {
     expectedEmail: values.get("--expected-email")!,
     expectedOrgId: values.get("--expected-org-id")!,
     chromiumExecutable: values.get("--chromium-executable")!,
-    uxWalkthrough: values.has("--ux-walkthrough"),
+    uxWalkthrough,
+    uxWalkthroughSlice,
   };
 }
 
@@ -577,6 +589,7 @@ export async function main(argv: string[], totalTimeoutMs = TOTAL_TIMEOUT_MS): P
     const current = await runText(options.cwBin, env, ["org", "current"], deadline);
     assertIdentityResponses(whoami, organizations, current, options);
     if (options.uxWalkthrough) {
+      const slice = options.uxWalkthroughSlice;
       const slug = uxOrganizationSlug(organizations, options.expectedOrgId);
       const own = () => {
         const owned = new OwnedUxSandbox(options.expectedUserId, options.expectedOrgId, async (args, limit) => {
@@ -592,7 +605,7 @@ export async function main(argv: string[], totalTimeoutMs = TOTAL_TIMEOUT_MS): P
       const { runDevUxWalkthrough } = await import("./dev-ux-walkthrough");
       await withinDeadline(() => runDevUxWalkthrough(page!, {
         slug, userId: options.expectedUserId, orgId: options.expectedOrgId,
-        owned, deadline, own,
+        owned, deadline, own, slice,
       }), deadline);
     }
     await withinDeadline(() => signOut(page!), deadline);

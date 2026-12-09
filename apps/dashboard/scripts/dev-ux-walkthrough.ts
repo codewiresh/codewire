@@ -1176,11 +1176,14 @@ async function desktop(page: Page, detailPath: string, rows: Locator, send: (com
   }
 }
 
+export type DevUxWalkthroughSlice = "all" | "core" | "lifecycle";
+
 export async function runDevUxWalkthrough(page: Page, options: {
   slug: string; userId: string; orgId: string; owned: OwnedUxSandbox; deadline: number;
-  own: () => OwnedUxSandbox;
+  own: () => OwnedUxSandbox; slice?: DevUxWalkthroughSlice;
 }): Promise<void> {
   const { slug, userId, orgId, owned, deadline, own } = options;
+  const slice: DevUxWalkthroughSlice = options.slice ?? "all";
   page.setDefaultTimeout(15_000);
   page.setDefaultNavigationTimeout(30_000);
   // Terminal sockets pass through unchanged. The reconnect journey drops the
@@ -1196,27 +1199,32 @@ export async function runDevUxWalkthrough(page: Page, options: {
     });
   });
   const socketsOf = (id: string | null) => terminalSockets.filter((socket) => socket.sessionId === id);
-  for (const width of [1440, 390]) {
-    await page.setViewportSize({ width, height: 900 });
-    await stage(`account-home-${width}`, () => accountHome(page, slug));
-    await credentials(page, slug, width);
-    await settings(page, slug, width);
-    if (width === 1440) {
-      await updatesLink(page);
-      await networkPolicies(page, slug);
-      await stage("settings-to-create-1440", async () => {
-        // Personal pages visited directly carry no organization context, so
-        // start from organization-scoped Settings, where Create is offered.
-        await visit(page, `/settings/?org=${slug}`);
-        await page.getByRole("link", { name: "Create Sandbox", exact: true }).first().click();
-        const form = page.locator("[data-environment-form]");
-        await expect(form).toHaveAttribute("data-create-draft-actor", userId);
-        await expect(form).toHaveAttribute("data-create-draft-organization", orgId);
-      });
+  if (slice === "lifecycle") {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await visit(page, `/${slug}/new/`);
+  } else {
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      await stage(`account-home-${width}`, () => accountHome(page, slug));
+      await credentials(page, slug, width);
+      await settings(page, slug, width);
+      if (width === 1440) {
+        await updatesLink(page);
+        await networkPolicies(page, slug);
+        await stage("settings-to-create-1440", async () => {
+          // Personal pages visited directly carry no organization context, so
+          // start from organization-scoped Settings, where Create is offered.
+          await visit(page, `/settings/?org=${slug}`);
+          await page.getByRole("link", { name: "Create Sandbox", exact: true }).first().click();
+          const form = page.locator("[data-environment-form]");
+          await expect(form).toHaveAttribute("data-create-draft-actor", userId);
+          await expect(form).toHaveAttribute("data-create-draft-organization", orgId);
+        });
+      }
+      await createForm(page, slug, userId, orgId, width);
     }
-    await createForm(page, slug, userId, orgId, width);
+    await page.setViewportSize({ width: 1440, height: 900 });
   }
-  await page.setViewportSize({ width: 1440, height: 900 });
   let previewPattern = "";
   await stage("create-sandbox", async () => {
     await owned.admit(deadline);
@@ -1289,6 +1297,71 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(button(page, "New tab")).toBeEnabled({ timeout: 60_000 });
     await page.locator('[data-home-tab-panel]:not([hidden]) [data-home-open="terminal"]').click();
   }, accepted);
+  const runLifecycleLiveState = async () => {
+    await stage("lifecycle-live-state", async () => {
+      await button(page, "Stop").click();
+      const stop = dialog(page, `Stop ${owned.name}?`);
+      await expect(button(stop, "Cancel")).toBeFocused();
+      // Each confirmation says what happens to processes, files and the deadline.
+      for (const effect of ["Running processes and terminal sessions will end.", "Workspace files are kept",
+        "Stopping does not cancel automatic deletion."]) await expect(stop).toContainText(effect);
+      await button(stop, "Cancel").click();
+      await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
+      // Stop and Start run in-place without a page reload, duplicate banners, or
+      // ?message= redirects (#7010).
+      await page.evaluate(() => { document.documentElement.dataset.uxLifecycleInPlace = "1"; });
+      await button(page, "Stop").click();
+      await button(stop, "Stop Sandbox").click();
+      await expect(stop).toBeHidden();
+      await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+      await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+      await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+      await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped", { timeout: 120_000 });
+      expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
+      await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+      await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+      await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+      await expect(notice(page)).toBeVisible();
+      await expect(notice(page)).toHaveAttribute("data-graphic", "stopped");
+      await expect(noticeText(page)).toContainText("Files saved");
+      await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeHidden();
+      await button(page, "Start Sandbox").click();
+      await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+      await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+      await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+      // This Sandbox's setup finished on its first run, so a restart shows the
+      // start row alone, from the first paint until it runs.
+      const restarted = Date.now();
+      const shownAlone = await holds("lifecycle-live-state-start-list", [
+        ...startListShown(page, "Sandbox start requested."),
+        ["one-row", () => expect(startListRows(page)).toHaveText([START_ROW])],
+      ]);
+      await expect(page.locator("[data-sandbox-state]")).toHaveText("running", { timeout: 240_000 });
+      expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
+      await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
+      await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
+      await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
+      await expect(notice(page)).toBeHidden();
+      await expect(button(page, "New tab")).toBeEnabled({ timeout: 60_000 });
+      if (shownAlone && await holds("lifecycle-live-state-start-list", [
+        ["one-row-kept", async () => expect(await startListRows(page).allTextContents()).toEqual([START_ROW])],
+      ])) passed("lifecycle-live-state-start-list", restarted);
+      await button(await workspaceMenu(page, "More actions"), "Delete").click();
+      const deletion = dialog(page, `Delete ${owned.name}?`);
+      await expect(button(deletion, "Cancel")).toBeFocused();
+      await expect(deletion).toContainText("This permanently deletes the Sandbox and its workspace files.");
+      await button(deletion, "Cancel").click();
+      await button(await workspaceMenu(page, "More actions"), "Delete").click();
+      await button(deletion, "Delete Sandbox").click();
+      await expect(page).toHaveURL(`${ORIGIN}/${slug}/?message=environment-destroying&environment=${id}`);
+      // Independent CLI finally cleanup proves terminal destruction, even when
+      // the browser loses an acknowledgment. Do not equate this redirect to it.
+    });
+  };
+  if (slice === "lifecycle") {
+    await runLifecycleLiveState();
+    return;
+  }
   // The page above joined the start part-way: it may hold the start row, the
   // setup steps still to come, or no list at all if the Sandbox already ran.
   const ran = Date.now();
@@ -1669,154 +1742,108 @@ export async function runDevUxWalkthrough(page: Page, options: {
     await expect(resize).not.toBeVisible();
     await expect(button(sandboxMenu, "Resize")).toBeFocused();
   });
-  await desktop(page, detailPath, rows, send);
-  await stage("lifecycle-live-state", async () => {
-    await button(page, "Stop").click();
-    const stop = dialog(page, `Stop ${owned.name}?`);
-    await expect(button(stop, "Cancel")).toBeFocused();
-    // Each confirmation says what happens to processes, files and the deadline.
-    for (const effect of ["Running processes and terminal sessions will end.", "Workspace files are kept",
-      "Stopping does not cancel automatic deletion."]) await expect(stop).toContainText(effect);
-    await button(stop, "Cancel").click();
-    await expect(page.locator("[data-sandbox-state]")).toHaveText("running");
-    // Stop and Start run in-place without a page reload, duplicate banners, or
-    // ?message= redirects (#7010).
-    await page.evaluate(() => { document.documentElement.dataset.uxLifecycleInPlace = "1"; });
-    await button(page, "Stop").click();
-    await button(stop, "Stop Sandbox").click();
-    await expect(stop).toBeHidden();
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
-    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
-    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
-    await expect(page.locator("[data-sandbox-state]")).toHaveText("stopped", { timeout: 120_000 });
-    expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
-    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
-    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
-    await expect(notice(page)).toBeVisible();
-    await expect(notice(page)).toHaveAttribute("data-graphic", "stopped");
-    await expect(noticeText(page)).toContainText("Files saved");
-    await expect(page.locator('[data-sandbox-actions] [data-sandbox-action="start"]')).toBeHidden();
-    await button(page, "Start Sandbox").click();
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
-    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
-    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
-    // This Sandbox's setup finished on its first run, so a restart shows the
-    // start row alone, from the first paint until it runs.
-    const restarted = Date.now();
-    const shownAlone = await holds("lifecycle-live-state-start-list", [
-      ...startListShown(page, "Sandbox start requested."),
-      ["one-row", () => expect(startListRows(page)).toHaveText([START_ROW])],
+  const runSetupRetry = async () => {
+    // Each check runs only on what the one before it showed: a Retry needs
+    // the failed Sandbox, and the list needs the Retry.
+    let started = Date.now();
+    const install = !!installPath
+      && await retryHolds("setup-retry-banner", failedOpen(failing, installPath, "Running install command"));
+    if (install) passed("setup-retry-banner", started);
+    started = Date.now();
+    const resumed = install && await retryHolds("setup-retry-resume", [
+      ["fixed", async () => {
+        await typeLine(failing, `touch ${SETUP_FIXED} && printf '__UX_%s__\\n' FIXED`);
+        await expect(failing.locator("[data-terminal-tab-panel]:not([hidden]) .xterm-rows")).toContainText("__UX_FIXED__");
+      }],
+      ["retried", async () => {
+        // A Retry returns to this same page, so wait for the page it returns to.
+        await Promise.all([
+          failing.waitForEvent("framenavigated", (frame) => frame === failing.mainFrame()),
+          button(notice(failing), "Retry setup").click(),
+        ]);
+        await failing.waitForLoadState("domcontentloaded");
+      }],
+      // The banner says "Setting up" while the Retry runs, and goes once setup
+      // completes; a Sandbox ready with nothing to say shows no notice.
+      ["ready", async () => {
+        await expect(notice(failing)).toBeHidden({ timeout: 120_000 });
+        await expect(failing.locator("[data-sandbox-state]")).toHaveText("running");
+        await expect(button(failing, "New tab")).toBeEnabled({ timeout: 60_000 });
+      }],
     ]);
-    await expect(page.locator("[data-sandbox-state]")).toHaveText("running", { timeout: 240_000 });
-    expect(await page.evaluate(() => document.documentElement.dataset.uxLifecycleInPlace)).toBe("1");
-    await expect(page).toHaveURL(`${ORIGIN}${detailPath}`);
-    await expect(page.locator("[data-sandbox-action-message]:visible")).toHaveCount(0);
-    await expect(page.locator("[data-sandbox-observation-status]")).toBeHidden();
-    await expect(notice(page)).toBeHidden();
-    await expect(button(page, "New tab")).toBeEnabled({ timeout: 60_000 });
-    if (shownAlone && await holds("lifecycle-live-state-start-list", [
-      ["one-row-kept", async () => expect(await startListRows(page).allTextContents()).toEqual([START_ROW])],
-    ])) passed("lifecycle-live-state-start-list", restarted);
-    await button(await workspaceMenu(page, "More actions"), "Delete").click();
-    const deletion = dialog(page, `Delete ${owned.name}?`);
-    await expect(button(deletion, "Cancel")).toBeFocused();
-    await expect(deletion).toContainText("This permanently deletes the Sandbox and its workspace files.");
-    await button(deletion, "Cancel").click();
-    await button(await workspaceMenu(page, "More actions"), "Delete").click();
-    await button(deletion, "Delete Sandbox").click();
-    await expect(page).toHaveURL(`${ORIGIN}/${slug}/?message=environment-destroying&environment=${id}`);
-    // Independent CLI finally cleanup proves terminal destruction, even when
-    // the browser loses an acknowledgment. Do not equate this redirect to it.
-  });
-  // Each check runs only on what the one before it showed: a Retry needs
-  // the failed Sandbox, and the list needs the Retry.
-  let started = Date.now();
-  const install = !!installPath
-    && await retryHolds("setup-retry-banner", failedOpen(failing, installPath, "Running install command"));
-  if (install) passed("setup-retry-banner", started);
-  started = Date.now();
-  const resumed = install && await retryHolds("setup-retry-resume", [
-    ["fixed", async () => {
-      await typeLine(failing, `touch ${SETUP_FIXED} && printf '__UX_%s__\\n' FIXED`);
-      await expect(failing.locator("[data-terminal-tab-panel]:not([hidden]) .xterm-rows")).toContainText("__UX_FIXED__");
-    }],
-    ["retried", async () => {
-      // A Retry returns to this same page, so wait for the page it returns to.
-      await Promise.all([
-        failing.waitForEvent("framenavigated", (frame) => frame === failing.mainFrame()),
-        button(notice(failing), "Retry setup").click(),
-      ]);
-      await failing.waitForLoadState("domcontentloaded");
-    }],
-    // The banner says "Setting up" while the Retry runs, and goes once setup
-    // completes; a Sandbox ready with nothing to say shows no notice.
-    ["ready", async () => {
-      await expect(notice(failing)).toBeHidden({ timeout: 120_000 });
-      await expect(failing.locator("[data-sandbox-state]")).toHaveText("running");
-      await expect(button(failing, "New tab")).toBeEnabled({ timeout: 60_000 });
-    }],
-  ]);
-  if (resumed) passed("setup-retry-resume", started);
-  // The list keeps its rows once the Sandbox is ready, a Retry that ends
-  // before the page follows it included (#6034).
-  started = Date.now();
-  let labels: string[] = [];
-  if (resumed && await retryHolds("setup-retry-resume-list", [
-    ["retry-heading", () => expect(failing.locator("[data-setup-progress] h2")).toHaveText("Retrying setup")],
-    ["install-ran", async () => {
-      labels = await setupRows(failing).locator(":scope > .cw-setup-row > .cw-setup-stage-label").allTextContents();
-      expect(labels.indexOf("Running install command")).toBeGreaterThan(0);
-      await expect(setupRows(failing).nth(labels.indexOf("Running install command")))
-        .toHaveAttribute("data-state", "completed");
-    }],
-    // The steps before install were done on the failed run and are not run again.
-    ["earlier-done", async () => {
-      for (const row of (await setupRows(failing).all()).slice(0, labels.indexOf("Running install command"))) {
-        await expect(row).toHaveAttribute("data-instant", "");
-      }
-    }],
-  ])) passed("setup-retry-resume-list", started);
-  else if (resumed) {
-    // What the list held, by fixed step names and states only.
-    const rows = await setupRows(failing).evaluateAll((items) => items.map((item) => ({
-      label: item.querySelector(":scope > .cw-setup-row > .cw-setup-stage-label")?.textContent ?? "",
-      state: item.getAttribute("data-state") ?? "",
-      instant: item.hasAttribute("data-instant"),
-    })));
-    console.error(`[dev-ux] setup-retry-resume-list:rows ${setupRowsSeen(rows)}`);
-  }
-  started = Date.now();
-  const reclone = dialog(failing, "Retry cloning?");
-  if (clonePath && await retryHolds("setup-retry-reclone", [
-    ...failedOpen(failing, clonePath, "Cloning repositories"),
-    // The reason is ours and names the project's host (#5053).
-    ["host-named", () => expect(noticeText(failing)).toContainText(`: ${new URL(ORIGIN).host} `)],
-    ["asked", async () => {
-      await button(notice(failing), "Retry setup").click();
-      // The server refuses to clone again unasked and returns with its question.
-      await expect(failing).toHaveURL(`${ORIGIN}${clonePath}?confirm=reclone`);
-      await expect(reclone).toBeVisible();
-    }],
-    ["cancelled", async () => {
-      await button(reclone, "Cancel").click();
-      await expect(reclone).toBeHidden();
-      await expect(noticeText(failing)).toHaveText(/^Setup failed at Cloning repositories: /);
-    }],
-  ])) passed("setup-retry-reclone", started);
-  // Deleting both here starts their destruction together; the harness's own
-  // cleanup then confirms each by its ID, whatever happened above.
-  const remove = (path: string, name: string) => async () => {
-    await visit(failing, path);
-    await button(await workspaceMenu(failing, "More actions"), "Delete").click();
-    await button(dialog(failing, `Delete ${name}?`), "Delete Sandbox").click();
-    await expect(failing).toHaveURL(`${ORIGIN}/${slug}/?message=environment-destroying&environment=${path.split("/")[2]}`);
+    if (resumed) passed("setup-retry-resume", started);
+    // The list keeps its rows once the Sandbox is ready, a Retry that ends
+    // before the page follows it included (#6034).
+    started = Date.now();
+    let labels: string[] = [];
+    if (resumed && await retryHolds("setup-retry-resume-list", [
+      ["retry-heading", () => expect(failing.locator("[data-setup-progress] h2")).toHaveText("Retrying setup")],
+      ["install-ran", async () => {
+        labels = await setupRows(failing).locator(":scope > .cw-setup-row > .cw-setup-stage-label").allTextContents();
+        expect(labels.indexOf("Running install command")).toBeGreaterThan(0);
+        await expect(setupRows(failing).nth(labels.indexOf("Running install command")))
+          .toHaveAttribute("data-state", "completed");
+      }],
+      // The steps before install were done on the failed run and are not run again.
+      ["earlier-done", async () => {
+        for (const row of (await setupRows(failing).all()).slice(0, labels.indexOf("Running install command"))) {
+          await expect(row).toHaveAttribute("data-instant", "");
+        }
+      }],
+    ])) passed("setup-retry-resume-list", started);
+    else if (resumed) {
+      // What the list held, by fixed step names and states only.
+      const rows = await setupRows(failing).evaluateAll((items) => items.map((item) => ({
+        label: item.querySelector(":scope > .cw-setup-row > .cw-setup-stage-label")?.textContent ?? "",
+        state: item.getAttribute("data-state") ?? "",
+        instant: item.hasAttribute("data-instant"),
+      })));
+      console.error(`[dev-ux] setup-retry-resume-list:rows ${setupRowsSeen(rows)}`);
+    }
+    started = Date.now();
+    const reclone = dialog(failing, "Retry cloning?");
+    if (clonePath && await retryHolds("setup-retry-reclone", [
+      ...failedOpen(failing, clonePath, "Cloning repositories"),
+      // The reason is ours and names the project's host (#5053).
+      ["host-named", () => expect(noticeText(failing)).toContainText(`: ${new URL(ORIGIN).host} `)],
+      ["asked", async () => {
+        await button(notice(failing), "Retry setup").click();
+        // The server refuses to clone again unasked and returns with its question.
+        await expect(failing).toHaveURL(`${ORIGIN}${clonePath}?confirm=reclone`);
+        await expect(reclone).toBeVisible();
+      }],
+      ["cancelled", async () => {
+        await button(reclone, "Cancel").click();
+        await expect(reclone).toBeHidden();
+        await expect(noticeText(failing)).toHaveText(/^Setup failed at Cloning repositories: /);
+      }],
+    ])) passed("setup-retry-reclone", started);
+    // Deleting both here starts their destruction together; the harness's own
+    // cleanup then confirms each by its ID, whatever happened above.
+    const remove = (path: string, name: string) => async () => {
+      await visit(failing, path);
+      await button(await workspaceMenu(failing, "More actions"), "Delete").click();
+      await button(dialog(failing, `Delete ${name}?`), "Delete Sandbox").click();
+      await expect(failing).toHaveURL(`${ORIGIN}/${slug}/?message=environment-destroying&environment=${path.split("/")[2]}`);
+    };
+    started = Date.now();
+    const deletions: Expectation[] = [];
+    if (clonePath) deletions.push(["clone-deleted", remove(clonePath, cloning.name)]);
+    if (installPath) deletions.push(["install-deleted", remove(installPath, installing.name)]);
+    if (deletions.length && await retryHolds("setup-retry-delete", deletions)) passed("setup-retry-delete", started);
+    await failing.close();
   };
-  started = Date.now();
-  const deletions: Expectation[] = [];
-  if (clonePath) deletions.push(["clone-deleted", remove(clonePath, cloning.name)]);
-  if (installPath) deletions.push(["install-deleted", remove(installPath, installing.name)]);
-  if (deletions.length && await retryHolds("setup-retry-delete", deletions)) passed("setup-retry-delete", started);
-  await failing.close();
+  if (slice === "core") {
+    // Run setup-retry on the independent failing tab alongside desktop on page.
+    await Promise.all([
+      desktop(page, detailPath, rows, send),
+      runSetupRetry(),
+    ]);
+    if (missed.length) throw new DevUxError(missed[0]);
+    return;
+  }
+  await desktop(page, detailPath, rows, send);
+  await runLifecycleLiveState();
+  await runSetupRetry();
   if (missed.length) throw new DevUxError(missed[0]);
 }

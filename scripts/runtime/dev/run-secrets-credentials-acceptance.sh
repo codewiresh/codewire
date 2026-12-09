@@ -22,6 +22,13 @@ readonly -a JOURNEYS=(
   dev-initial-private-checkout
 )
 
+# Split all-scope journeys selectable via --only (deploy#539); omitted from the
+# default serial matrix so the full matrix never runs them twice.
+readonly -a ONLY_JOURNEYS=(
+  dev-ux-walkthrough-core
+  dev-application-all-scopes-part2
+)
+
 ACCEPTANCE_NORMAL_CW_BIN="${ACCEPTANCE_NORMAL_CW_BIN:-}"
 ACCEPTANCE_SYNTHETIC_CW_BIN="${ACCEPTANCE_SYNTHETIC_CW_BIN:-}"
 ACCEPTANCE_NATIVE_DATA_PLANE_SMOKE_BIN="${ACCEPTANCE_NATIVE_DATA_PLANE_SMOKE_BIN:-}"
@@ -121,7 +128,7 @@ die() {
 
 journey_exists() {
   local expected="$1" journey
-  for journey in "${JOURNEYS[@]}"; do
+  for journey in "${JOURNEYS[@]}" "${ONLY_JOURNEYS[@]}"; do
     [[ "$journey" != "$expected" ]] || return 0
   done
   return 1
@@ -270,7 +277,7 @@ readiness_reason() {
     local-platform-mesh)
       local_platform_mesh_ready || { printf '%s' 'explicit normal CLI/local platform/Mesh inputs unavailable'; return 1; }
       ;;
-    dev-application-all-scopes)
+    dev-application-all-scopes|dev-ux-walkthrough-core|dev-application-all-scopes-part2)
       dev_application_all_scopes_ready || {
         printf '%s' 'explicit normal CLI/Dev API inputs unavailable'; return 1;
       }
@@ -405,6 +412,32 @@ start_fixed_child() {
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
           --only application-secrets-all-scopes
       ;;
+    dev-ux-walkthrough-core)
+      start_isolated_child "${browser_auth_env[@]}" \
+        CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_DEV_SERVER_URL="${EXPECTED_CODEWIRE_DEV_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_EMAIL="${EXPECTED_CODEWIRE_ADMIN_EMAIL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_USER_ID="${EXPECTED_CODEWIRE_ADMIN_USER_ID:-}" \
+        EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+        SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
+        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+          --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
+          --only ux-walkthrough-core
+      ;;
+    dev-application-all-scopes-part2)
+      start_isolated_child "${browser_auth_env[@]}" \
+        CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_DEV_SERVER_URL="${EXPECTED_CODEWIRE_DEV_SERVER_URL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_EMAIL="${EXPECTED_CODEWIRE_ADMIN_EMAIL:-}" \
+        EXPECTED_CODEWIRE_ADMIN_USER_ID="${EXPECTED_CODEWIRE_ADMIN_USER_ID:-}" \
+        EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
+        SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
+        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+          --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
+          --only application-secrets-all-scopes-lifecycle
+      ;;
     dev-provider-ssh)
       start_isolated_child "${browser_auth_env[@]}" \
         CODEWIRE_SERVER_URL="${CODEWIRE_SERVER_URL:-}" \
@@ -469,12 +502,17 @@ start_fixed_child() {
   esac
 }
 
+RUN_JOURNEYS=("${JOURNEYS[@]}")
+if [[ -n "$SELECTED_JOURNEY" ]]; then
+  RUN_JOURNEYS=("$SELECTED_JOURNEY")
+fi
+
 print_summary() {
   local journey
   [[ "$SUMMARY_PRINTED" == 0 ]] || return
   SUMMARY_PRINTED=1
   printf '[secrets-credentials-acceptance] summary\n'
-  for journey in "${JOURNEYS[@]}"; do
+  for journey in "${RUN_JOURNEYS[@]}"; do
     selected "$journey" || continue
     printf '[secrets-credentials-acceptance] %-30s %s' "$journey" "${JOURNEY_STATUS[$journey]:-NOT RUN}"
     if [[ -n "${JOURNEY_REASON[$journey]:-}" ]]; then
@@ -487,7 +525,7 @@ print_summary() {
 # shellcheck disable=SC2329 # Reached through the signal-trap entrypoint.
 mark_remaining_after_signal() {
   local journey
-  for journey in "${JOURNEYS[@]}"; do
+  for journey in "${RUN_JOURNEYS[@]}"; do
     selected "$journey" || continue
     [[ -n "${JOURNEY_STATUS[$journey]:-}" ]] || {
       JOURNEY_STATUS[$journey]='NOT RUN'
@@ -523,7 +561,7 @@ trap 'forward_signal HUP' HUP
 trap 'forward_signal INT' INT
 trap 'forward_signal TERM' TERM
 
-for journey in "${JOURNEYS[@]}"; do
+for journey in "${RUN_JOURNEYS[@]}"; do
   selected "$journey" || continue
   if [[ "$STOP_AFTER_FAILURE" == 1 ]]; then
     JOURNEY_STATUS[$journey]='NOT RUN'
@@ -559,7 +597,7 @@ done
 print_summary
 
 result=0
-for journey in "${JOURNEYS[@]}"; do
+for journey in "${RUN_JOURNEYS[@]}"; do
   selected "$journey" || continue
   [[ "${JOURNEY_STATUS[$journey]:-NOT RUN}" == PASS ]] || result=1
 done

@@ -525,7 +525,7 @@ while (($# > 0)); do
     --only)
       [[ $# -ge 2 ]] || die "--only requires a phase"
       case "$2" in
-        kube|exec|coco|docker|docker-store|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|provider-ssh)
+        kube|exec|coco|docker|docker-store|doctor|ssh|tailnet-ssh|derp-ssh|websocket-ssh|host-key|ssh-burst|app-preview|resize-guest|application-secrets|application-secrets-all-scopes|application-secrets-all-scopes-lifecycle|ux-walkthrough-core|provider-ssh)
           SMOKE_ONLY_PHASES+=("$2")
           ;;
         *)
@@ -1303,19 +1303,27 @@ create_environment() {
 application_secrets_selected() {
   local phase
   for phase in "${SMOKE_ONLY_PHASES[@]}"; do
-    [[ "$phase" != application-secrets && "$phase" != application-secrets-all-scopes ]] || return 0
+    [[ "$phase" != application-secrets && "$phase" != application-secrets-all-scopes && "$phase" != application-secrets-all-scopes-lifecycle ]] || return 0
   done
   return 1
 }
 
+ux_walkthrough_core_selected() {
+  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == ux-walkthrough-core ]]
+}
+
+application_all_scopes_lifecycle_selected() {
+  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == application-secrets-all-scopes-lifecycle ]]
+}
+
 application_all_scopes_selected() {
-  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && "${SMOKE_ONLY_PHASES[0]}" == application-secrets-all-scopes ]]
+  [[ "${#SMOKE_ONLY_PHASES[@]}" == 1 && ( "${SMOKE_ONLY_PHASES[0]}" == application-secrets-all-scopes || "${SMOKE_ONLY_PHASES[0]}" == application-secrets-all-scopes-lifecycle ) ]]
 }
 
 application_all_scopes_requested() {
   local phase
   for phase in "${SMOKE_ONLY_PHASES[@]}"; do
-    [[ "$phase" != application-secrets-all-scopes ]] || return 0
+    [[ "$phase" != application-secrets-all-scopes && "$phase" != application-secrets-all-scopes-lifecycle ]] || return 0
   done
   return 1
 }
@@ -1414,7 +1422,13 @@ prepare_dev_smoke_browser_login() {
   local -a ux_args=()
   # Only this protected all-scope journey admits the disposable UX sandbox.
   # Provider-SSH and other browser login consumers retain their existing scope.
-  if application_all_scopes_selected; then ux_args=(--ux-walkthrough enabled); fi
+  if ux_walkthrough_core_selected; then
+    ux_args=(--ux-walkthrough core)
+  elif application_all_scopes_lifecycle_selected; then
+    ux_args=(--ux-walkthrough lifecycle)
+  elif application_all_scopes_selected; then
+    ux_args=(--ux-walkthrough enabled)
+  fi
   work_parent="$(dirname -- "$config_dir")"
   work_dir="$(mktemp -d "$work_parent/.cw-browser-auth.XXXXXX")" ||
     die 'cannot create isolated browser helper runtime'
@@ -5569,7 +5583,7 @@ run_selected_phase() {
     application-secrets)
       run_application_secrets_smoke
       ;;
-    application-secrets-all-scopes)
+    application-secrets-all-scopes|application-secrets-all-scopes-lifecycle)
       run_application_secrets_smoke
       ;;
     provider-ssh)
@@ -5640,7 +5654,13 @@ run_selected_phases() {
   local phase
 
   for phase in "${SMOKE_ONLY_PHASES[@]}"; do
-    if [[ "$phase" == docker-store ]]; then smoke_stage docker; else smoke_stage "$phase"; fi
+    if [[ "$phase" == docker-store ]]; then
+      smoke_stage docker
+    elif [[ "$phase" == application-secrets-all-scopes-lifecycle ]]; then
+      smoke_stage application-secrets-all-scopes
+    else
+      smoke_stage "$phase"
+    fi
     log "running selected smoke phase: $phase"
     run_selected_phase "$phase"
   done
@@ -5677,13 +5697,20 @@ main() {
   if [[ -n "$DEV_SMOKE_BROWSER_AUTH_CREDENTIAL_FILE" ]]; then
     [[ ${#SMOKE_ONLY_PHASES[@]} == 1 ]] ||
       die 'browser automation supports only the all-scope or provider-SSH acceptance journey'
-    if ! application_all_scopes_selected && ! provider_ssh_selected; then
+    if ! application_all_scopes_selected && ! ux_walkthrough_core_selected && ! provider_ssh_selected; then
       die 'browser automation supports only the all-scope or provider-SSH acceptance journey'
     fi
   fi
   require_uint SMOKE_CLEANUP_ATTEMPTS "$SMOKE_CLEANUP_ATTEMPTS"
   require_uint SMOKE_CLEANUP_RETRY_DELAY "$SMOKE_CLEANUP_RETRY_DELAY"
   ((SMOKE_CLEANUP_ATTEMPTS >= 1)) || die 'SMOKE_CLEANUP_ATTEMPTS must be at least 1'
+  if ux_walkthrough_core_selected; then
+    SMOKE_SKIP_KUBE=1
+    validate_application_all_scopes_options
+    prepare_fresh_oauth_cli
+    log 'ux-walkthrough-core passed'
+    return 0
+  fi
   if application_all_scopes_requested; then
     APP_SECRET_ALL_SCOPES=1
     SMOKE_SKIP_KUBE=1
