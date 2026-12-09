@@ -283,6 +283,13 @@ impl PendingCreatedAudit {
 /// The async work is boxed behind a non-inlined boundary so the large worker
 /// state machines never inflate `create_environment_core`'s future or stack
 /// frame in unoptimized builds.
+/// Whether `env` may use the Kubernetes inline warm-create fast path: only
+/// Kubernetes-backed sandboxes (`env.host.is_none()`), never host-placed VMs
+/// (#3609).
+fn is_inline_warm_eligible_environment(env: &Environment) -> bool {
+    env.env_type == "sandbox" && env.host.is_none()
+}
+
 pub(crate) async fn try_inline_warm_create(
     state: &ApiState,
     env: &Environment,
@@ -293,7 +300,7 @@ pub(crate) async fn try_inline_warm_create(
     let Some(wctx) = state.inline_worker.as_ref() else {
         return InlineWarmOutcome::NotCandidate;
     };
-    if env.env_type != "sandbox"
+    if !is_inline_warm_eligible_environment(env)
         || !wctx.sandbox_cfg.has_warm_pools_configured()
         || wctx.runtime.is_none()
     {
@@ -915,5 +922,18 @@ mod tests {
         let mut bad_gen = snap_pending;
         bad_gen.operation_generation = -1;
         assert!(apply_tx3_completion_snapshot(&env, &bad_gen).is_none());
+    }
+
+    #[test]
+    fn host_placed_environments_are_never_inline_warm_candidates() {
+        let mut env = sample_plain_environment();
+        assert!(is_inline_warm_eligible_environment(&env));
+        env.host = Some(crate::api::environments::EnvironmentHost {
+            id: "host-1".to_owned(),
+            name: "build-box".to_owned(),
+        });
+        // Regression guard for #3609: a host-placed environment must never
+        // enter the Kubernetes inline warm-create fast path.
+        assert!(!is_inline_warm_eligible_environment(&env));
     }
 }

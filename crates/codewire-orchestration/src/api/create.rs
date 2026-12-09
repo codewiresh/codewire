@@ -1159,19 +1159,23 @@ async fn insert_environment_attempt(
                 .map_err(insert_refused)?;
             scan_environment(&row)?
         };
-        let inline_row = inline_warm::build_plain_inline_row(
-            &environment,
-            &org_state,
-            &p.runtime,
-            &p.body.project_spec,
-        );
-        let prefetch = inline_warm::try_prelease_in_insert_tx(
-            &mut transaction,
-            &mut environment,
-            inline_row,
-            direct_warm,
-        )
-        .await?;
+        let prefetch = if host_id.is_none() {
+            let inline_row = inline_warm::build_plain_inline_row(
+                &environment,
+                &org_state,
+                &p.runtime,
+                &p.body.project_spec,
+            );
+            inline_warm::try_prelease_in_insert_tx(
+                &mut transaction,
+                &mut environment,
+                inline_row,
+                direct_warm,
+            )
+            .await?
+        } else {
+            None
+        };
         (environment, prefetch)
     } else {
         let row = sqlx::query(SQL)
