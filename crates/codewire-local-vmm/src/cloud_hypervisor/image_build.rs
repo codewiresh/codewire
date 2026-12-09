@@ -158,6 +158,7 @@ impl ImageBuildVmConfig {
             expected_disk_count: 3,
             expected_fs_count: 0,
             landlock_rule: None,
+            confidential_sev_snp: false,
         };
         command.validate_allowlist()?;
         Ok(command)

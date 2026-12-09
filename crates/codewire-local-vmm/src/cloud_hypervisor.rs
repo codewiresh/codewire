@@ -17,8 +17,10 @@ use codewire_vmm_guest_probe::image_disk::IMAGE_DISK_SERIAL;
 
 mod image_build;
 mod oci_pull;
+pub mod sev_snp;
 pub use image_build::ImageBuildVmConfig;
 pub use oci_pull::OciPullVmConfig;
+pub use sev_snp::ConfidentialSnpVmConfig;
 
 pub const DEFAULT_VCPUS: u8 = 1;
 pub const DEFAULT_MEMORY_MIB: u32 = 512;
@@ -579,6 +581,7 @@ impl CloudHypervisorConfig {
                 + usize::from(self.image_disk.is_some()),
             expected_fs_count: self.virtiofs.len(),
             landlock_rule,
+            confidential_sev_snp: false,
         };
         command.validate_allowlist()?;
         Ok(command)
@@ -652,6 +655,7 @@ pub struct CommandSpec {
     expected_disk_count: usize,
     expected_fs_count: usize,
     landlock_rule: Option<String>,
+    confidential_sev_snp: bool,
 }
 
 impl fmt::Debug for CommandSpec {
@@ -682,6 +686,7 @@ impl CommandSpec {
             expected_disk_count: 0,
             expected_fs_count: 0,
             landlock_rule: None,
+            confidential_sev_snp: false,
         }
     }
 
@@ -693,6 +698,7 @@ impl CommandSpec {
             expected_disk_count: 3,
             expected_fs_count: 0,
             landlock_rule: None,
+            confidential_sev_snp: false,
         }
     }
 
@@ -704,10 +710,14 @@ impl CommandSpec {
             expected_disk_count: 3,
             expected_fs_count: 0,
             landlock_rule: None,
+            confidential_sev_snp: false,
         }
     }
 
     pub fn validate_allowlist(&self) -> Result<(), CloudHypervisorConfigError> {
+        if self.confidential_sev_snp {
+            return sev_snp::validate_allowlist(self);
+        }
         let mut counts = std::collections::BTreeMap::<&str, usize>::new();
         let mut index = 0;
         while index < self.arguments.len() {
@@ -806,6 +816,10 @@ pub enum CloudHypervisorConfigError {
     NonUtf8Path(PathBuf),
     #[error("Cloud Hypervisor disk layout configuration is invalid")]
     InvalidDiskLayout,
+    #[error("invalid SEV-SNP host_data digest: expected 64 lowercase hexadecimal characters")]
+    InvalidHostData,
+    #[error("invalid Cloud Hypervisor value for {flag}")]
+    InvalidFlagValue { flag: &'static str },
 }
 
 /// The API and hybrid-vsock sockets are distinct, in distinct directories

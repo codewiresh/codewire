@@ -41,6 +41,7 @@ use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 
 mod api_proxy;
 mod baked_catalog;
+pub mod confidential;
 mod guest_log;
 mod hibernate;
 mod hosted;
