@@ -252,12 +252,12 @@ selection_has_any() {
 collect_changed_paths "$PREFLIGHT_CHANGED_PATHS"
 
 if [ -n "${PREFLIGHT_RELEASE_TAG_REF:-}" ]; then
-  # A release tag push checks only what this checkout can know, so it needs no
-  # Forgejo token: just tag and push (owner, 2026-10-23, #2892). deploy-prod's
-  # release selection reverifies the tag from main's code before anything is
-  # published: the release tagger's signature, main CI, the dry run and Dev
-  # acceptance of the exact commit, and Kind while the receipt's
-  # RELEASE_REQUIRES_KIND says so (waived, owner, 2026-10-25, #3013).
+  # Verify locally everything deploy-prod's "Verify canonical release tag" job
+  # requires so a tag deploy-prod would reject fails fast before push: signed
+  # annotated tag on main, fresh workspace pin, published support pair, and
+  # exact-commit green Forgejo receipts (ci.yaml, dev-deployment-smoke-receipt.yaml,
+  # and cw-release-dry-run.yaml). deploy-prod reverifies from main's code before
+  # publishing (#2892).
   printf '==> release tag signature\n'
   release_tag_object="${PREFLIGHT_RELEASE_TAG_OBJECT_SHA:-}"
   [ "$(git -C "$REPO_ROOT" cat-file -t "$release_tag_object" 2>/dev/null)" = tag ] ||
@@ -294,7 +294,16 @@ if [ -n "${PREFLIGHT_RELEASE_TAG_REF:-}" ]; then
   printf '==> release tag support pair\n'
   "$REPO_ROOT/scripts/ci/release/verify-release-support-pair.sh" "$release_commit" ||
     fail 'release commit has no published support pair; tag a commit support-images published'
-  printf 'preflight: signed release tag on main; deploy-prod verifies the rest before it publishes\n'
+  # Fail fast locally if Forgejo is missing any exact-commit receipt
+  # deploy-prod.yaml requires (ci.yaml, dev-deployment-smoke-receipt.yaml,
+  # cw-release-dry-run.yaml), and suggest the newest green main commit.
+  printf '==> release tag Forgejo receipts\n'
+  python3 "$REPO_ROOT/scripts/dev/preflight-release-receipts.py" \
+    --commit "$release_commit" \
+    --main "$release_main" \
+    --remote "$release_remote" ||
+    fail 'release commit is missing required Forgejo receipts; deploy-prod.yaml would reject this tag'
+  printf 'preflight: signed release tag on main with verified receipts; deploy-prod verifies again before it publishes\n'
   printf 'preflight: OK\n'
   exit 0
 fi

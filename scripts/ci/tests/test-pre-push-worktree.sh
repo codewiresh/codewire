@@ -74,6 +74,8 @@ stub scripts/ci/verify/run-integration-verification.sh ''
 printf 'import os, sys\nopen(os.environ["PREFLIGHT_TEST_TOOL_LOG"], "a").write("workspace-image-pin %%s\\n" %% sys.argv[1:])\n' \
   > "$repo/scripts/ci/images/workspace-image-pin.py"
 stub scripts/ci/release/verify-release-support-pair.sh ''
+printf 'import os, sys\nopen(os.environ["PREFLIGHT_TEST_TOOL_LOG"], "a").write("preflight-release-receipts %%s\\n" %% sys.argv[1:])\nif os.environ.get("PREFLIGHT_TEST_FAIL_RECEIPTS") == "1":\n    sys.stderr.write("preflight: release tag commit is missing required Forgejo receipts\\n")\n    raise SystemExit(1)\n' \
+  > "$repo/scripts/dev/preflight-release-receipts.py"
 cat > "$TMP/bin/tool-stub" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -189,7 +191,7 @@ assert_tag_push_passes() { # NAME TAG
   assert_contains "$1" "$output" 'preflight: signed release tag on main'
   assert_contains "$1" "$(cat "$log")" 'workspace-image-pin'
   assert_contains "$1" "$(cat "$log")" 'verify-release-support-pair.sh'
-  assert_not_contains "$1" "$(cat "$log")" 'verify-release-tag-receipt'
+  assert_contains "$1" "$(cat "$log")" 'preflight-release-receipts'
   if grep -q '^cargo ' "$log"; then fail "$1: a release tag push ran the push check"; fi
 }
 assert_tag_push_refused() { # NAME TAG EXPECTED
@@ -198,12 +200,18 @@ assert_tag_push_refused() { # NAME TAG EXPECTED
   assert_contains "$1" "$output" "$3"
   assert_not_contains "$1" "$(cat "$log")" 'verify-release-support-pair.sh'
 }
-# Without a token, a signed tag at main or on main pushes. Before #2892 made
-# the push local, both were refused: "exact-main release receipt is unavailable".
+# A signed tag at main or on main pushes once pin, support pair and Forgejo
+# receipts pass; missing receipts refuse the push before reaching the remote.
 signed_tag v9.9.9 HEAD
 (unset GITEA_TOKEN GITHUB_SERVER_URL; assert_tag_push_passes tag_at_main v9.9.9)
 signed_tag v9.9.8 "$seed"
 (unset GITEA_TOKEN GITHUB_SERVER_URL; assert_tag_push_passes tag_on_main v9.9.8)
+signed_tag v9.9.10 HEAD
+if output="$(PREFLIGHT_TEST_FAIL_RECEIPTS=1 push refs/tags/v9.9.10)"; then
+  fail 'missing_receipts: a release tag missing Forgejo receipts was accepted'
+fi
+assert_contains missing_receipts "$output" 'release commit is missing required Forgejo receipts'
+assert_contains missing_receipts "$(cat "$log")" 'preflight-release-receipts'
 # A commit that is not on the remote's main is refused.
 signed_tag v9.9.7 "$side"
 assert_tag_push_refused tag_off_main v9.9.7 "which is not on origin's main"
