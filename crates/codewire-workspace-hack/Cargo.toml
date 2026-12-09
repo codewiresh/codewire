@@ -47,6 +47,7 @@ ctutils = { version = "0.4.8", default-features = false, features = ["subtle"] }
 curve25519-dalek-164d15cefe24d7eb = { package = "curve25519-dalek", version = "4.1.3", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
 curve25519-dalek-cdf1610d3e1514e9 = { package = "curve25519-dalek", version = "5.1.0", features = ["rand_core"] }
 data-encoding = { version = "2.11.0" }
+der = { version = "0.8.3", default-features = false, features = ["oid", "pem", "std"] }
 deranged = { version = "0.5.8", features = ["powerfmt", "serde"] }
 derive_more = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = ["mac", "std"] }
@@ -194,6 +195,7 @@ ctutils = { version = "0.4.8", default-features = false, features = ["subtle"] }
 curve25519-dalek-164d15cefe24d7eb = { package = "curve25519-dalek", version = "4.1.3", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
 curve25519-dalek-cdf1610d3e1514e9 = { package = "curve25519-dalek", version = "5.1.0", features = ["rand_core"] }
 data-encoding = { version = "2.11.0" }
+der = { version = "0.8.3", default-features = false, features = ["oid", "pem", "std"] }
 deranged = { version = "0.5.8", features = ["powerfmt", "serde"] }
 derive_more = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 derive_more-impl = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }

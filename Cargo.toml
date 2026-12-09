@@ -191,7 +191,9 @@ tiny_http = "0.12"
 open = "5"
 
 # Crypto
+aes = "0.8.4"
 aes-gcm = "=0.10.3"
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "arithmetic"] }
 sha1 = "0.10"
 sha2 = "0.10"
 hmac = "0.12"
