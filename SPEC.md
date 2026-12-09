@@ -529,7 +529,10 @@ detail; this section states the contract.
   kernel tier (`runsc`) with no Docker and no `/dev/kvm`; legacy `commodity`
   (Kata Containers with Cloud Hypervisor) remains supported for existing
   Sandboxes and custom user images whose disk is not yet built for `standard`;
-  `confidential` is Kata with QEMU-SNP on eligible nodes; `runc` and `none` are
+  `confidential` is currently Kata with QEMU-SNP on eligible nodes and is
+  migrating to Codewire's own Cloud Hypervisor SEV-SNP `pod-runtime` attested
+  by Trustee (no Kata Containers or CoCo `guest-components`,
+  `docs/journeys/confidential-runtime.md`, #76, #2321); `runc` and `none` are
   diagnostic only and refused for managed creation unless
   `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`
   ([docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md](docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md)).

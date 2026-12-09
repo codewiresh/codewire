@@ -1,7 +1,6 @@
 //! The device plugin service the kubelet calls on this plugin's socket.
 
 use std::os::unix::fs::FileTypeExt;
-use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -9,15 +8,15 @@ use tokio::sync::watch;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status};
 
-use crate::CONTAINER_DEVICE;
+use crate::serve::DeviceTarget;
 use crate::v1beta1::device_plugin_server::DevicePlugin;
 use crate::v1beta1::{
     AllocateRequest, AllocateResponse, ContainerAllocateResponse, Device, DevicePluginOptions,
-    DeviceSpec, Empty, ListAndWatchResponse, PreStartContainerRequest, PreStartContainerResponse,
+    Empty, ListAndWatchResponse, PreStartContainerRequest, PreStartContainerResponse,
     PreferredAllocationRequest, PreferredAllocationResponse,
 };
 
-/// Whether the node's device can be handed out.
+/// Whether the node's required device set can be handed out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Health {
     Healthy,
@@ -25,11 +24,18 @@ pub(crate) enum Health {
 }
 
 impl Health {
-    /// A node device is usable when its path is a character device.
-    pub(crate) fn of(device: &Path) -> Self {
-        match std::fs::metadata(device) {
-            Ok(metadata) if metadata.file_type().is_char_device() => Self::Healthy,
-            _ => Self::Unhealthy,
+    /// A device set is usable only when every required host path is a character
+    /// device.
+    pub(crate) fn of_target(target: &DeviceTarget) -> Self {
+        let all_char = target.host_paths().into_iter().all(|device| {
+            std::fs::metadata(device)
+                .map(|metadata| metadata.file_type().is_char_device())
+                .unwrap_or(false)
+        });
+        if all_char {
+            Self::Healthy
+        } else {
+            Self::Unhealthy
         }
     }
 
@@ -41,20 +47,23 @@ impl Health {
     }
 }
 
-/// Every advertised device is the same node device: the count only bounds
-/// how many Pods on the node may hold it at once.
+/// Every advertised device hands out the same host device set: the count only
+/// bounds how many Pods on the node may hold it at once.
 pub(crate) struct KvmPlugin {
     ids: Arc<[String]>,
-    node_device: String,
+    target: DeviceTarget,
     health: watch::Receiver<Health>,
 }
 
 impl KvmPlugin {
-    pub(crate) fn new(count: u16, node_device: String, health: watch::Receiver<Health>) -> Self {
-        let ids = (0..count).map(|index| format!("kvm-{index}")).collect();
+    pub(crate) fn new(count: u16, target: DeviceTarget, health: watch::Receiver<Health>) -> Self {
+        let prefix = target.id_prefix();
+        let ids = (0..count)
+            .map(|index| format!("{prefix}-{index}"))
+            .collect();
         Self {
             ids,
-            node_device,
+            target,
             health,
         }
     }
@@ -127,11 +136,7 @@ impl DevicePlugin for KvmPlugin {
                 )));
             }
             container_responses.push(ContainerAllocateResponse {
-                devices: vec![DeviceSpec {
-                    container_path: CONTAINER_DEVICE.to_owned(),
-                    host_path: self.node_device.clone(),
-                    permissions: "rw".to_owned(),
-                }],
+                devices: self.target.device_specs(),
                 ..ContainerAllocateResponse::default()
             });
         }

@@ -16,7 +16,7 @@ itself a runtime or a CRI handler.
 | `standard` | `standard` | Codewire's own VM runtime (Cloud Hypervisor inside a non-root container) | default hosted runtime (Dev and Production, #6817) | VM boundary whose VM process is itself confined to a container with no capabilities; claims no secrecy from the host's root |
 | `gvisor` | `gvisor` | gVisor (`runsc` user-space Sentry kernel, `systrap` platform) | target, organization opt-in (#6935) | user-space syscall-interception boundary without a hardware VM or `/dev/kvm`; no Docker; claims no secrecy from the host's root |
 | `commodity` | `commodity` | Kata + Cloud Hypervisor through `kata-clh` | legacy compatibility (existing Sandboxes and custom images) | VM boundary and defense in depth; no CoCo/SNP/TDX host-root secrecy |
-| `confidential` | `confidential` | Kata + QEMU-SNP through `kata-qemu-snp` for the first dev proof | host/SNP proof in progress | hardware TEE boundary; attestation and Trustee secret-release gates are later proof work |
+| `confidential` | `confidential` | Kata + QEMU-SNP (`kata-qemu-snp`); migrating to Codewire's own Cloud Hypervisor SEV-SNP `pod-runtime` + Trustee (#76, #2321) | host/SNP proof in progress | hardware TEE boundary; untrusted-host `pod-runtime` + Trustee attestation and secret-release gates |
 
 ["The `standard` profile"](#the-standard-profile) below has `standard`'s rules,
 and ["The `gvisor` profile"](#the-gvisor-profile) has `gvisor`'s rules.
@@ -434,6 +434,12 @@ at `/dev/kvm` with read and write access, and nothing else: no mount, no
 variable, no other device. A Pod on a node with none free stays Pending with
 "Insufficient codewire.sh/kvm". When the device is missing the plugin reports
 every one unhealthy, and the scheduler stops placing Pods there.
+
+With `--sev-snp`, the same binary registers `codewire.sh/sev-snp` on socket
+`codewire-sev-snp.sock` for AMD SEV-SNP nodes (`docs/journeys/confidential-runtime.md`,
+#76). It hands each allocated container both `/dev/kvm` and `/dev/sev` read and
+write, and marks every advertised slot `Unhealthy` unless both host paths are
+character devices.
 
 The plugin runs as root and privileged, the one privileged container this
 profile adds. Root, to make its socket in the kubelet's root-owned device

@@ -13,7 +13,9 @@ use codewire_kvm_device_plugin::v1beta1::{
     AllocateRequest, ContainerAllocateRequest, DeviceSpec, Empty, ListAndWatchResponse,
     RegisterRequest,
 };
-use codewire_kvm_device_plugin::{Config, Error, KUBELET_SOCKET, PLUGIN_SOCKET, run};
+use codewire_kvm_device_plugin::{
+    Config, DeviceTarget, Error, KUBELET_SOCKET, PLUGIN_SOCKET, SEV_SNP_PLUGIN_SOCKET, run,
+};
 use hyper_util::rt::TokioIo;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -61,16 +63,34 @@ fn start_plugin(
     node_device: &Path,
     devices: u16,
 ) -> tokio::task::JoinHandle<Result<std::convert::Infallible, Error>> {
+    start_plugin_target(
+        dir,
+        DeviceTarget::Kvm {
+            kvm_device: node_device.to_str().unwrap().to_owned(),
+        },
+        devices,
+    )
+}
+
+fn start_plugin_target(
+    dir: &Path,
+    target: DeviceTarget,
+    devices: u16,
+) -> tokio::task::JoinHandle<Result<std::convert::Infallible, Error>> {
     tokio::spawn(run(Config {
         plugin_dir: dir.to_owned(),
-        node_device: node_device.to_str().unwrap().to_owned(),
+        target,
         devices: NonZeroU16::new(devices).unwrap(),
         poll: Duration::from_millis(20),
     }))
 }
 
 async fn plugin_client(dir: &Path) -> DevicePluginClient<Channel> {
-    let socket: PathBuf = dir.join(PLUGIN_SOCKET);
+    plugin_client_at(dir, PLUGIN_SOCKET).await
+}
+
+async fn plugin_client_at(dir: &Path, socket_name: &str) -> DevicePluginClient<Channel> {
+    let socket: PathBuf = dir.join(socket_name);
     let connector = tower::service_fn(move |_| {
         let socket = socket.clone();
         async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(socket).await?)) }
@@ -224,4 +244,118 @@ async fn stops_when_the_kubelet_refuses_the_registration() {
         .unwrap();
     let ended = bounded("the plugin to stop", plugin).await.unwrap();
     assert!(matches!(ended, Err(Error::Refused(_))), "{ended:?}");
+}
+
+#[tokio::test]
+async fn registers_codewire_sev_snp_and_hands_out_kvm_and_sev_read_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registrations = start_kubelet(dir.path(), false);
+    let _plugin = start_plugin_target(
+        dir.path(),
+        DeviceTarget::SevSnp {
+            kvm_device: "/dev/null".to_owned(),
+            sev_device: "/dev/zero".to_owned(),
+        },
+        2,
+    );
+
+    let registration = bounded("a registration", registrations.recv())
+        .await
+        .unwrap();
+    assert_eq!(registration.version, "v1beta1");
+    assert_eq!(registration.endpoint, "codewire-sev-snp.sock");
+    assert_eq!(registration.resource_name, "codewire.sh/sev-snp");
+    let options = registration.options.unwrap();
+    assert!(!options.pre_start_required);
+    assert!(!options.get_preferred_allocation_available);
+
+    let mut client = plugin_client_at(dir.path(), SEV_SNP_PLUGIN_SOCKET).await;
+    let mut updates = bounded("ListAndWatch", client.list_and_watch(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_list(&mut updates).await,
+        listed("Healthy", &["sev-snp-0", "sev-snp-1"])
+    );
+
+    let response = bounded("Allocate", client.allocate(allocation(&["sev-snp-0"])))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.container_responses.len(), 1);
+    let container = &response.container_responses[0];
+    assert_eq!(
+        container.devices,
+        vec![
+            DeviceSpec {
+                container_path: "/dev/kvm".to_owned(),
+                host_path: "/dev/null".to_owned(),
+                permissions: "rw".to_owned(),
+            },
+            DeviceSpec {
+                container_path: "/dev/sev".to_owned(),
+                host_path: "/dev/zero".to_owned(),
+                permissions: "rw".to_owned(),
+            },
+        ]
+    );
+    assert!(container.mounts.is_empty());
+    assert!(container.envs.is_empty());
+    assert!(container.annotations.is_empty());
+    assert!(container.cdi_devices.is_empty());
+
+    let refused = bounded("Allocate", client.allocate(allocation(&["kvm-0"])))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn sev_snp_requires_both_kvm_and_sev_character_devices_for_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let kvm_path = dir.path().join("kvm");
+    let sev_path = dir.path().join("sev");
+    std::os::unix::fs::symlink("/dev/null", &kvm_path).unwrap();
+
+    let mut registrations = start_kubelet(dir.path(), false);
+    let _plugin = start_plugin_target(
+        dir.path(),
+        DeviceTarget::SevSnp {
+            kvm_device: kvm_path.to_str().unwrap().to_owned(),
+            sev_device: sev_path.to_str().unwrap().to_owned(),
+        },
+        1,
+    );
+    bounded("a registration", registrations.recv())
+        .await
+        .unwrap();
+
+    let mut client = plugin_client_at(dir.path(), SEV_SNP_PLUGIN_SOCKET).await;
+    let mut updates = bounded("ListAndWatch", client.list_and_watch(Empty {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        next_list(&mut updates).await,
+        listed("Unhealthy", &["sev-snp-0"])
+    );
+
+    // A regular file at /dev/sev must keep health Unhealthy; replacing it with
+    // a character device brings the pair Healthy, and losing /dev/kvm drops it
+    // back to Unhealthy.
+    std::fs::write(&sev_path, b"not-a-char-dev").unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    std::fs::remove_file(&sev_path).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &sev_path).unwrap();
+    assert_eq!(
+        next_list(&mut updates).await,
+        listed("Healthy", &["sev-snp-0"])
+    );
+
+    std::fs::remove_file(&kvm_path).unwrap();
+    assert_eq!(
+        next_list(&mut updates).await,
+        listed("Unhealthy", &["sev-snp-0"])
+    );
 }

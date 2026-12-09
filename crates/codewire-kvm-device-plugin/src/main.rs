@@ -1,6 +1,6 @@
-//! cw-kvm-device-plugin: hands the node's `/dev/kvm` to Pods that request
-//! `codewire.sh/kvm`. It runs as a DaemonSet on the nodes that may run
-//! `standard` sandboxes.
+//! cw-kvm-device-plugin: hands the node's `/dev/kvm` (or `/dev/kvm` and
+//! `/dev/sev` in `--sev-snp` mode) to Pods that request `codewire.sh/kvm` or
+//! `codewire.sh/sev-snp`.
 
 use std::num::NonZeroU16;
 use std::path::PathBuf;
@@ -8,14 +8,21 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use codewire_kvm_device_plugin::{CONTAINER_DEVICE, Config, KUBELET_PLUGIN_DIR, run};
+use codewire_kvm_device_plugin::{
+    CONTAINER_DEVICE, Config, DeviceTarget, KUBELET_PLUGIN_DIR, SEV_CONTAINER_DEVICE, run,
+};
 
 #[derive(Parser)]
-#[command(about = "Hands /dev/kvm to Pods that request codewire.sh/kvm")]
+#[command(about = "Hands /dev/kvm (or /dev/kvm + /dev/sev with --sev-snp) to sandbox Pods")]
 struct Args {
-    /// How many Pods on this node may hold /dev/kvm at once.
+    /// How many Pods on this node may hold the advertised resource at once.
     #[arg(long)]
     devices: NonZeroU16,
+
+    /// Advertise `codewire.sh/sev-snp` (both `/dev/kvm` and `/dev/sev`) instead
+    /// of `codewire.sh/kvm`.
+    #[arg(long)]
+    sev_snp: bool,
 }
 
 #[tokio::main]
@@ -28,9 +35,19 @@ async fn main() -> ExitCode {
         )
         .init();
     let args = Args::parse();
+    let target = if args.sev_snp {
+        DeviceTarget::SevSnp {
+            kvm_device: CONTAINER_DEVICE.to_owned(),
+            sev_device: SEV_CONTAINER_DEVICE.to_owned(),
+        }
+    } else {
+        DeviceTarget::Kvm {
+            kvm_device: CONTAINER_DEVICE.to_owned(),
+        }
+    };
     let config = Config {
         plugin_dir: PathBuf::from(KUBELET_PLUGIN_DIR),
-        node_device: CONTAINER_DEVICE.to_owned(),
+        target,
         devices: args.devices,
         poll: Duration::from_secs(5),
     };
