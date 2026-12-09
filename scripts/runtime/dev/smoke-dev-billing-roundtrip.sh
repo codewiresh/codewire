@@ -3,9 +3,15 @@
 # Stripe's own webhook delivery of it, observed through the product.
 #
 # As the billing-rehearsal identity, whose organization is on the Regular
-# rate card and holds a saved Stripe test card, it signs in with a browser
-# session (AddCredit is NeverKey per #5688), adds EUR 5 of credit once, waits
-# for Stripe's `invoice.paid` webhook delivery, and signs out before exit.
+# rate card (non-exempt, not Unlimited) and holds a saved Stripe test card, it
+# signs in with a browser session (AddCredit, ActivatePaygPlan,
+# CreateOrganization and DeleteOrganization are NeverKey per #5688), adds EUR 5
+# of credit once, waits for Stripe's `invoice.paid` webhook delivery, verifies
+# new-organization onboarding (`CreateOrganization` + non-exempt overview +
+# exact-ID `DeleteOrganization` cleanup) and non-exempt PAYG default-sandbox
+# admission (`ActivatePaygPlan` + `CreateEnvironment` with default resources
+# through real `billing_plan_definitions` enforcement + exact-ID
+# `DeleteEnvironment` cleanup), and signs out before exit.
 # Billing charges the saved card through Stripe and credits the balance at
 # once. The proof that Stripe then reached billing is the `invoice_paid`
 # billing event for that charge: only billing's handler of Stripe's
@@ -35,13 +41,22 @@ readonly DEV_SERVER_URL="https://codewire-dev.sh"
 readonly OPENBAO_ADDR="${CODEWIRE_OPENBAO_ADDR:-https://openbao.example.invalid}"
 readonly OPENBAO_PATH="apps/codewire/dev/ci-billing-rehearsal"
 readonly REHEARSAL_EMAIL="codewire-dev-billing-rehearsal@codewire-dev.sh"
+readonly REHEARSAL_ORG_SLUG="codewire-dev-billing-rehearsal"
 readonly AMOUNT_CENTS=500
 readonly NANO_EUR_PER_CENT=10000000
+readonly SANDBOX_TTL_SECONDS=3600
 
 WORK=""
 COOKIE_JAR=""
 DOCUMENT_STDIN=false
 SIGNED_IN=false
+SCRATCH_ORG_ID=""
+SCRATCH_ORG_SLUG=""
+SCRATCH_ENV_ORG_ID=""
+SCRATCH_ENV_ID=""
+SCRATCH_ENV_NAME=""
+CALL_STATUS=""
+CALL_BODY=""
 
 usage() {
   cat <<'USAGE'
@@ -51,7 +66,10 @@ Usage:
 Dev only. Signs in as codewire-dev-billing-rehearsal@codewire-dev.sh using the
 password in apps/codewire/dev/ci-billing-rehearsal, charges EUR 5 against the
 saved Stripe test card via BillingService/AddCredit, waits for Stripe's
-invoice.paid webhook delivery, and signs out on every exit.
+invoice.paid webhook delivery, exercises non-exempt PAYG onboarding and default
+sandbox admission (CreateOrganization + DeleteOrganization, ActivatePaygPlan,
+CreateEnvironment with default resources + DeleteEnvironment), and signs out on
+every exit.
 
 With --document-stdin, reads at most 4 KiB of the OpenBao KV v2 document from
 stdin instead of calling bao through the workstation access client.
@@ -108,6 +126,10 @@ finish() {
     if [[ "$DOCUMENT_STDIN" == false && -d "$WORK/bao" ]]; then
       openbao_access_cleanup "$WORK/bao" "$OPENBAO_ADDR" 2>/dev/null || status=$((status ? status : 1))
     fi
+    if [[ "$SIGNED_IN" == true ]]; then
+      cleanup_scratch_environment || status=$((status ? status : 1))
+      cleanup_scratch_organization || status=$((status ? status : 1))
+    fi
     if [[ "$SIGNED_IN" == true || ( -n "$COOKIE_JAR" && -s "$COOKIE_JAR" ) ]]; then
       end_session || status=$((status ? status : 1))
     fi
@@ -140,6 +162,9 @@ server="${CODEWIRE_SERVER_URL:-$DEV_SERVER_URL}"
 wait_seconds="${BILLING_ROUNDTRIP_WAIT_SECONDS:-180}"
 [[ "$wait_seconds" =~ ^[0-9]+$ && "$wait_seconds" -ge 30 && "$wait_seconds" -le 900 ]] ||
   die 'BILLING_ROUNDTRIP_WAIT_SECONDS must be 30 to 900'
+org_delete_wait_seconds="${BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS:-60}"
+[[ "$org_delete_wait_seconds" =~ ^[0-9]+$ && "$org_delete_wait_seconds" -ge 1 && "$org_delete_wait_seconds" -le 300 ]] ||
+  die 'BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS must be 1 to 300'
 
 required=(curl find grep head id jq mktemp rm stat tr)
 [[ "$DOCUMENT_STDIN" == true ]] || required+=(bao cmp dirname sed timeout wc)
@@ -228,22 +253,93 @@ jq -e --arg email "$REHEARSAL_EMAIL" '.user.email == $email' <<<"$session" >/dev
   die 'signed-in session is not the billing-rehearsal identity'
 
 # One Connect JSON call using the session cookie jar on tmpfs, never on argv.
-call() {
-  local method="$1" body="$2" response status
+call_status() {
+  local method="$1" body="$2" response
+  CALL_STATUS=""
+  CALL_BODY=""
   response="$(curl -sS --max-time 30 -X POST -b "$COOKIE_JAR" \
     -H 'Content-Type: application/json' \
-    --data "$body" -w '\n%{http_code}' "$server/$method")" || die "$method: request failed"
-  status="${response##*$'\n'}"
-  response="${response%$'\n'*}"
-  [[ "$status" == 200 ]] || die "$method: HTTP $status $(jq -c '{code, message}' <<<"$response" 2>/dev/null || true)"
-  printf '%s' "$response"
+    --data "$body" -w '\n%{http_code}' "$server/$method")" || return 1
+  CALL_STATUS="${response##*$'\n'}"
+  CALL_BODY="${response%$'\n'*}"
+  return 0
+}
+
+call() {
+  local method="$1" body="$2"
+  call_status "$method" "$body" || die "$method: request failed"
+  [[ "$CALL_STATUS" == 200 ]] || die "$method: HTTP $CALL_STATUS $(jq -c '{code, message}' <<<"$CALL_BODY" 2>/dev/null || true)"
+  printf '%s' "$CALL_BODY"
+}
+
+cleanup_scratch_environment() {
+  [[ -n "$SCRATCH_ENV_ID" && -n "$SCRATCH_ENV_ORG_ID" ]] || return 0
+  local attempt body
+  body="$(jq -nc --arg org "$SCRATCH_ENV_ORG_ID" --arg env "$SCRATCH_ENV_ID" \
+    '{orgId: $org, environmentId: $env}')"
+  for attempt in 1 2 3; do
+    if call_status codewire.v1.EnvironmentService/DeleteEnvironment "$body"; then
+      if [[ "$CALL_STATUS" == 200 || "$CALL_STATUS" == 404 ]]; then
+        log "deleted scratch PAYG sandbox $SCRATCH_ENV_ID ($SCRATCH_ENV_NAME)"
+        SCRATCH_ENV_ID=""
+        SCRATCH_ENV_ORG_ID=""
+        SCRATCH_ENV_NAME=""
+        return 0
+      fi
+    fi
+    [[ "$attempt" == 3 ]] || sleep 1
+  done
+  printf 'billing-roundtrip: failed to delete scratch PAYG sandbox %s (%s)\n' \
+    "$SCRATCH_ENV_ID" "$SCRATCH_ENV_NAME" >&2
+  return 1
+}
+
+cleanup_scratch_organization() {
+  [[ -n "$SCRATCH_ORG_ID" ]] || return 0
+  local attempt body deleted=false deadline
+  body="$(jq -nc --arg org "$SCRATCH_ORG_ID" '{orgId: $org}')"
+  for attempt in 1 2 3; do
+    if call_status codewire.v1.OrganizationService/DeleteOrganization "$body"; then
+      if [[ "$CALL_STATUS" == 200 || "$CALL_STATUS" == 404 || "$CALL_STATUS" == 409 ]]; then
+        deleted=true
+        break
+      fi
+    fi
+    [[ "$attempt" == 3 ]] || sleep 1
+  done
+  if [[ "$deleted" != true ]]; then
+    printf 'billing-roundtrip: failed to delete scratch organization %s (%s)\n' \
+      "$SCRATCH_ORG_ID" "$SCRATCH_ORG_SLUG" >&2
+    return 1
+  fi
+  # Organization deletion is asynchronous; wait until GetOrganization returns
+  # 404 so no deleting scratch organization lingers into the next run.
+  deadline=$(($(date +%s) + org_delete_wait_seconds))
+  while :; do
+    if call_status codewire.v1.OrganizationService/GetOrganization "$body" &&
+        [[ "$CALL_STATUS" == 404 ]]; then
+      log "deleted scratch organization $SCRATCH_ORG_ID ($SCRATCH_ORG_SLUG)"
+      SCRATCH_ORG_ID=""
+      SCRATCH_ORG_SLUG=""
+      return 0
+    fi
+    if (($(date +%s) >= deadline)); then
+      printf 'billing-roundtrip: scratch organization %s (%s) still present after %ss\n' \
+        "$SCRATCH_ORG_ID" "$SCRATCH_ORG_SLUG" "$org_delete_wait_seconds" >&2
+      return 1
+    fi
+    sleep 2
+  done
 }
 
 orgs="$(call codewire.v1.OrganizationService/ListOrganizations '{}')"
 [[ "$(jq '.organizations | length' <<<"$orgs")" == 1 ]] ||
   die 'the identity must belong to exactly one organization'
 org_id="$(jq -r '.organizations[0].organization.id' <<<"$orgs")"
-billing_page="$server/$(jq -r '.organizations[0].organization.slug' <<<"$orgs")/billing/"
+org_slug="$(jq -r '.organizations[0].organization.slug' <<<"$orgs")"
+[[ "$org_slug" == "$REHEARSAL_ORG_SLUG" ]] ||
+  die "unexpected organization slug: $org_slug"
+billing_page="$server/$org_slug/billing/"
 org_body="$(jq -nc --arg org "$org_id" '{orgId: $org}')"
 
 overview="$(call codewire.console.v1.BillingService/GetBillingOverview "$org_body")"
@@ -292,10 +388,79 @@ while :; do
         and ((.id as $id | $seen | index($id)) | not))] | first // empty')"
   if [[ -n "$event" ]]; then
     log "Stripe delivered invoice.paid for $(jq -r '.stripeItemId // "?"' <<<"$event") after $(($(date +%s) - started))s"
-    printf 'billing-roundtrip: PASS charged EUR %d.%02d, credited, and delivered by Stripe\n' \
-      $((AMOUNT_CENTS / 100)) $((AMOUNT_CENTS % 100))
-    exit 0
+    break
   fi
   (($(date +%s) < deadline)) || die "no invoice_paid delivery within ${wait_seconds}s"
   sleep 5
 done
+
+# Non-exempt PAYG onboarding & default-sandbox-create verification:
+# 1. Exercise CreateOrganization on a unique scratch slug so a broken org
+#    creation or rate-limit path (such as HTTP 503) fails Dev delivery before
+#    reaching Production. The per-user org_create limit is 5/day; hitting HTTP
+#    429 resource_exhausted proves the rate-limit query succeeded without 503
+#    and avoids flaking busy Dev days.
+scratch_uuid="$(tr -d '-' </proc/sys/kernel/random/uuid)"
+scratch_suffix="${scratch_uuid:0:12}"
+scratch_org_slug="payg-smoke-${scratch_suffix}"
+scratch_org_name="PAYG Smoke ${scratch_suffix}"
+create_org_body="$(jq -nc --arg name "$scratch_org_name" --arg slug "$scratch_org_slug" \
+  '{name: $name, slug: $slug}')"
+call_status codewire.v1.OrganizationService/CreateOrganization "$create_org_body" ||
+  die 'codewire.v1.OrganizationService/CreateOrganization: request failed'
+if [[ "$CALL_STATUS" == 200 ]]; then
+  SCRATCH_ORG_ID="$(jq -r '.organization.id // ""' <<<"$CALL_BODY")"
+  SCRATCH_ORG_SLUG="$(jq -r '.organization.slug // ""' <<<"$CALL_BODY")"
+  [[ -n "$SCRATCH_ORG_ID" && "$SCRATCH_ORG_SLUG" == "$scratch_org_slug" ]] ||
+    die 'CreateOrganization returned an unexpected organization payload'
+  scratch_overview="$(call codewire.console.v1.BillingService/GetBillingOverview \
+    "$(jq -nc --arg org "$SCRATCH_ORG_ID" '{orgId: $org}')")"
+  [[ "$(jq -r '.unmetered // false' <<<"$scratch_overview")" == false ]] ||
+    die 'newly created organization must not be unmetered'
+  log "created scratch organization $SCRATCH_ORG_ID ($SCRATCH_ORG_SLUG), unmetered=false"
+  cleanup_scratch_organization || die 'scratch organization cleanup failed'
+elif [[ "$CALL_STATUS" == 429 ]] &&
+    jq -e '.code == "resource_exhausted"' <<<"$CALL_BODY" >/dev/null 2>&1; then
+  log "CreateOrganization reached daily per-user org_create limit (HTTP 429 resource_exhausted)"
+else
+  die "codewire.v1.OrganizationService/CreateOrganization: HTTP $CALL_STATUS $(jq -c '{code, message}' <<<"$CALL_BODY" 2>/dev/null || true)"
+fi
+
+# 2. Ensure the non-exempt rehearsal organization is on the active PAYG plan
+#    and verify CreateEnvironment with the default sandbox configuration (no
+#    explicit CPU/memory/disk overrides) succeeds through real
+#    billing_plan_definitions enforcement, then delete it by exact ID.
+payg_overview="$(call codewire.console.v1.BillingService/GetBillingOverview "$org_body")"
+payg_plan="$(jq -r '.plan // ""' <<<"$payg_overview")"
+payg_status="$(jq -r '.status // ""' <<<"$payg_overview")"
+if [[ "$payg_plan" != payg || "$payg_status" != active ]]; then
+  call codewire.console.v1.BillingService/ActivatePaygPlan "$org_body" >/dev/null
+  payg_overview="$(call codewire.console.v1.BillingService/GetBillingOverview "$org_body")"
+  payg_plan="$(jq -r '.plan // ""' <<<"$payg_overview")"
+  payg_status="$(jq -r '.status // ""' <<<"$payg_overview")"
+fi
+[[ "$(jq -r '.unmetered // false' <<<"$payg_overview")" == false ]] ||
+  die 'PAYG rehearsal organization must not be unmetered'
+[[ "$payg_plan" == payg && "$payg_status" == active ]] ||
+  die "PAYG rehearsal organization is not active on payg (plan=${payg_plan:-none} status=${payg_status:-none})"
+payg_max_disk_gib="$(jq -r '.maxDiskGib // 0' <<<"$payg_overview")"
+[[ "$payg_max_disk_gib" =~ ^[0-9]+$ && "$payg_max_disk_gib" -gt 0 ]] ||
+  die "PAYG plan definition reported invalid maxDiskGib=${payg_max_disk_gib}"
+
+scratch_env_name="payg-smoke-${scratch_suffix}"
+create_env_body="$(jq -nc --arg org "$org_id" --arg name "$scratch_env_name" \
+  --argjson ttl "$SANDBOX_TTL_SECONDS" \
+  '{orgId: $org, name: $name, ttlSeconds: $ttl, projectSpec: {schemaVersion: 1}}')"
+created_env="$(call codewire.v1.EnvironmentService/CreateEnvironment "$create_env_body")"
+SCRATCH_ENV_ID="$(jq -r '.environment.id // ""' <<<"$created_env")"
+SCRATCH_ENV_ORG_ID="$org_id"
+SCRATCH_ENV_NAME="$scratch_env_name"
+created_env_name="$(jq -r '.environment.name // ""' <<<"$created_env")"
+[[ -n "$SCRATCH_ENV_ID" && "$created_env_name" == "$scratch_env_name" ]] ||
+  die 'CreateEnvironment returned an unexpected environment payload'
+log "created default PAYG sandbox $SCRATCH_ENV_ID ($SCRATCH_ENV_NAME) with payg maxDiskGib=${payg_max_disk_gib}"
+cleanup_scratch_environment || die 'scratch PAYG sandbox cleanup failed'
+
+printf 'billing-roundtrip: PASS charged EUR %d.%02d, credited, delivered by Stripe, and verified non-exempt PAYG default sandbox create\n' \
+  $((AMOUNT_CENTS / 100)) $((AMOUNT_CENTS % 100))
+exit 0
