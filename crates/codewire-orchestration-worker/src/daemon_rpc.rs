@@ -187,6 +187,19 @@ pub struct EnvironmentDaemonStatus {
 /// As `GetEnvironmentDaemonStatus` for a worker, dialing `pod_ip` directly
 /// when the caller just bound and proved that exact Pod (#6790), avoiding a
 /// ClusterIP propagation wait on a freshly created Service.
+pub async fn environment_daemon_status_for_pod_with_token(
+    namespace: &str,
+    environment_id: &str,
+    pod_ip: &str,
+    token: String,
+) -> AppResult<EnvironmentDaemonStatus> {
+    let endpoint = pod_daemon_endpoint(pod_ip)
+        .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id));
+    let channel =
+        connect_daemon_endpoint(environment_id, endpoint, DaemonRequestBudget::Control).await?;
+    query_daemon(channel, token, "").await
+}
+
 pub async fn environment_daemon_status_for_worker_at_pod_ip(
     pool: &PgPool,
     runtime: Option<&dyn RuntimeDriver>,
@@ -562,8 +575,10 @@ pub async fn daemon_channel_for_endpoint(
     endpoint: String,
     budget: DaemonRequestBudget,
 ) -> AppResult<(Channel, String)> {
-    let token = resolve_daemon_credential(pool, runtime, session_secret, environment_id).await?;
-    let channel = connect_daemon_endpoint(environment_id, endpoint, budget).await?;
+    let (token, channel) = tokio::try_join!(
+        resolve_daemon_credential(pool, runtime, session_secret, environment_id),
+        connect_daemon_endpoint(environment_id, endpoint, budget),
+    )?;
     Ok((channel, token))
 }
 

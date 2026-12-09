@@ -30,9 +30,8 @@ use super::super::workspace_binding::{
     pod_scope_capture, wake_bound_standard_pod, write_binding,
 };
 use super::{
-    ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, DaemonRead,
-    SandboxWorkerCfg, duration_meta, elapsed_meta, front_door_hosts, observe_create_stage,
-    pool_route, readiness_wait, ready_timeout_for_environment, record_error,
+    ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, SandboxWorkerCfg,
+    duration_meta, elapsed_meta, observe_create_stage, pool_route, record_error,
     validate_template_metadata,
 };
 use crate::lifecycle::{PgLifecycleStore, Service};
@@ -69,6 +68,7 @@ pub use atomic_lease::{
 #[cfg(test)]
 use tx3::{DirectCreateCommitEntries, can_fast_path_noop_setup};
 pub(super) use tx3::{DirectCreateTx3Input, commit_direct_create_tx3};
+use tx3::{DirectDaemonRead, prove_direct_warm_access};
 
 use codewire_server_core::org_deletion::OrganizationMutationLeaseHandle;
 
@@ -463,7 +463,7 @@ async fn commit_binding_and_prove(
     intent: &RenderingIntent,
     leased: &LeasedDirectSlot,
     profile: StartProfile,
-) -> anyhow::Result<(String, Duration, DaemonRead, PostBindAccess)> {
+) -> anyhow::Result<(String, Duration, DirectDaemonRead, PostBindAccess)> {
     let slot = &leased.slot;
     let env_id = intent.identity.environment_id.as_str();
     // TX2: Re-fence authority and template metadata (since K8s mutations ran
@@ -540,12 +540,6 @@ async fn commit_binding_and_prove(
     // resumes and reconnects `BindWorkspace` immediately (#5602, #7060).
     wake_bound_standard_pod(outcome, &locked_env, CREATE_MUTATION_STATES, &slot.pod_ip);
 
-    // Prove workspace SSH access directly on the bound Pod IP while checking
-    // post-bind access: when `cw-direct-warm-claimed` is verified exact, no
-    // per-environment K8s writes block `running` and `cw-daemon-<env>` is
-    // created asynchronously post-`running`; otherwise both `cw-daemon-<env>`
-    // and `cw-daemon-net-<env>` complete synchronously before `running`.
-    // TX2 just verified authority, so defer the first background authority poll.
     let runtime = ctx.require_runtime()?;
     let daemon_svc_fut = async {
         if leased.resumed {
@@ -559,19 +553,19 @@ async fn commit_binding_and_prove(
     let gateway_started = std::time::Instant::now();
     let (proven_pod_uid, post_bind_access) = authority
         .run_while_authoritative_for_states_after_commit(CREATE_MUTATION_STATES, async {
-            let prove_fut = readiness_wait(front_door_hosts::prove_access_fast(
+            let prove_fut = prove_direct_warm_access(
                 ctx,
+                runtime,
                 placement,
-                env_id,
-                ready_timeout_for_environment(&ctx.sandbox_cfg, &locked_env),
+                &locked_env,
                 &host_keys,
-                Some(bound_pod_rx),
-            ));
+                bound_pod_rx,
+            );
             tokio::try_join!(prove_fut, daemon_svc_fut)
         })
         .await?;
     let gateway_elapsed = gateway_started.elapsed();
-    let daemon_read = DaemonRead::spawn_at(ctx, &slot.namespace, env_id, Some(&slot.pod_ip));
+    let daemon_read = DirectDaemonRead::spawn(&ctx.sandbox_cfg.session_secret, env_id, slot);
     Ok((
         proven_pod_uid,
         gateway_elapsed,
@@ -586,7 +580,7 @@ async fn finalize_direct_create(
     leased: LeasedDirectSlot,
     proven_pod_uid: String,
     gateway_elapsed: Duration,
-    daemon_read: DaemonRead,
+    daemon_read: DirectDaemonRead,
     env_id: &str,
     profile: StartProfile,
     org_mutation_lease: Option<&OrganizationMutationLeaseHandle>,

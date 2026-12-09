@@ -4,6 +4,24 @@
 
 use super::*;
 
+pub(crate) async fn resolve_environment_daemon_target(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+) -> AppResult<super::super::proxy::SandboxTarget> {
+    resolve_target(state, user, org_id, environment_id).await
+}
+
+pub(crate) async fn connect_environment_daemon_bridge_client(
+    state: &ApiState,
+    target: &super::super::proxy::SandboxTarget,
+) -> AppResult<DaemonClient> {
+    let (channel, token) = daemon_channel_for_target(state, target).await?;
+    DaemonClient::from_channel(channel, token)
+        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+}
+
 pub(super) async fn session_client_for_target(
     state: &ApiState,
     user: &AuthUser,

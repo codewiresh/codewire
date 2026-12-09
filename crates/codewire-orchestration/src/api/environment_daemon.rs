@@ -384,10 +384,9 @@ impl EnvironmentDaemonSessionAttachment {
 }
 
 /// Resolve an authorized environment to the shared host-side daemon client.
-///
-/// The environment-scoped credential remains inside orchestration and is
-/// marked sensitive by `DaemonClient`; public adapters receive only the typed
-/// client handle.
+pub(crate) use session_client::{
+    connect_environment_daemon_bridge_client, resolve_environment_daemon_target,
+};
 #[tracing::instrument(level = "debug", skip_all, fields(environment_id = %environment_id))]
 pub(crate) async fn environment_daemon_bridge_client_core(
     state: &ApiState,
@@ -395,15 +394,8 @@ pub(crate) async fn environment_daemon_bridge_client_core(
     org_id: &str,
     environment_id: &str,
 ) -> AppResult<DaemonClient> {
-    if state.runtime.is_none() {
-        return Err(AppError::ServiceUnavailable(
-            "sandbox client not configured".into(),
-        ));
-    }
-    let target = resolve_target(state, user, org_id, environment_id).await?;
-    let (channel, token) = daemon_channel_for_target(state, &target).await?;
-    DaemonClient::from_channel(channel, token)
-        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+    let target = resolve_environment_daemon_target(state, user, org_id, environment_id).await?;
+    connect_environment_daemon_bridge_client(state, &target).await
 }
 
 pub async fn get_environment_daemon_status_core(

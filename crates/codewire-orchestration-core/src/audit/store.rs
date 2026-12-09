@@ -123,8 +123,7 @@ fn count(event: &Event) -> i64 {
 pub async fn record(connection: &mut PgConnection, event: &Event) -> Result<(), AuditError> {
     let columns = event.what.columns(&actor_key(event))?;
     if columns.folds {
-        add_to_fold(connection, event, &columns).await?;
-        notify(connection, &event.org_id, &event.environment_id).await
+        add_to_fold_and_notify(connection, event, &columns).await
     } else {
         insert_event_and_notify(connection, event, &columns).await
     }
@@ -184,12 +183,12 @@ async fn insert_event_and_notify(
     Ok(())
 }
 
-/// Adds `event` to its subject's row for the hour it began in. The row keeps
-/// the fields of the latest event, such as a refusal's latest address. A
-/// refusal past the hour's subject bound adds to the hour's overflow row
-/// instead ([`super::bound`]); the check and the write share one
-/// transaction, a savepoint inside the caller's, so its lock covers both.
-async fn add_to_fold(
+/// Adds `event` to its subject's row for the hour it began in and emits
+/// `audit_changes` in the same round-trip. For non-`Refused` folds (such as
+/// `Exec` and `Preview`), runs as a single CTE without an extra transaction
+/// wrapper or separate `pg_notify` statement. For `Refused` events, keeps the
+/// subject-bound overflow check and write inside one transaction.
+async fn add_to_fold_and_notify(
     connection: &mut PgConnection,
     event: &Event,
     columns: &Columns,
@@ -199,32 +198,51 @@ async fn add_to_fold(
         .duration_trunc(TimeDelta::hours(1))
         .map_err(|_| AuditError::Hour(event.first))?;
     let pending_key = format!("{}|{}", columns.subject, hour.to_rfc3339());
-    let mut tx = connection.begin().await?;
-    if columns.kind == Kind::Refused
-        && super::bound::overflowed(&mut tx, event, columns, hour, &pending_key).await?
-    {
+    let notify_payload = format!("{}:{}", event.org_id, event.environment_id);
+    if columns.kind == Kind::Refused {
+        let mut tx = connection.begin().await?;
+        if super::bound::overflowed(&mut tx, event, columns, hour, &pending_key).await? {
+            notify(&mut tx, &event.org_id, &event.environment_id).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        upsert_fold_and_notify(&mut tx, event, columns, &pending_key, &notify_payload).await?;
         tx.commit().await?;
         return Ok(());
     }
+    upsert_fold_and_notify(connection, event, columns, &pending_key, &notify_payload).await
+}
+
+async fn upsert_fold_and_notify(
+    connection: &mut PgConnection,
+    event: &Event,
+    columns: &Columns,
+    pending_key: &str,
+    notify_payload: &str,
+) -> Result<(), AuditError> {
     let actor = actor_columns(&event.actor);
     sqlx::query(
-        "INSERT INTO sandbox_audit_pending (org_id, environment_id, kind, action, subject, \
-         pending, pending_key, first_at, last_at, count, actor_type, actor_id, actor_label, \
-         actor_role, client_ip, detail) \
-         VALUES ($1, $2, $3, $4, $5, 'fold', $6, $7, $8, $9, $10, $11, $12, $13, $14::inet, $15) \
-         ON CONFLICT (environment_id, kind, pending_key) DO UPDATE SET \
-           count = sandbox_audit_pending.count + EXCLUDED.count, \
-           first_at = LEAST(sandbox_audit_pending.first_at, EXCLUDED.first_at), \
-           last_at = GREATEST(sandbox_audit_pending.last_at, EXCLUDED.last_at), \
-           detail = CASE WHEN EXCLUDED.last_at >= sandbox_audit_pending.last_at \
-             THEN EXCLUDED.detail ELSE sandbox_audit_pending.detail END",
+        "WITH up AS ( \
+           INSERT INTO sandbox_audit_pending (org_id, environment_id, kind, action, subject, \
+           pending, pending_key, first_at, last_at, count, actor_type, actor_id, actor_label, \
+           actor_role, client_ip, detail) \
+           VALUES ($1, $2, $3, $4, $5, 'fold', $6, $7, $8, $9, $10, $11, $12, $13, $14::inet, $15) \
+           ON CONFLICT (environment_id, kind, pending_key) DO UPDATE SET \
+             count = sandbox_audit_pending.count + EXCLUDED.count, \
+             first_at = LEAST(sandbox_audit_pending.first_at, EXCLUDED.first_at), \
+             last_at = GREATEST(sandbox_audit_pending.last_at, EXCLUDED.last_at), \
+             detail = CASE WHEN EXCLUDED.last_at >= sandbox_audit_pending.last_at \
+               THEN EXCLUDED.detail ELSE sandbox_audit_pending.detail END \
+           RETURNING 1 \
+         ) \
+         SELECT pg_notify('audit_changes', $16) FROM up",
     )
     .bind(&event.org_id)
     .bind(&event.environment_id)
     .bind(columns.kind.as_str())
     .bind(&columns.action)
     .bind(&columns.subject)
-    .bind(&pending_key)
+    .bind(pending_key)
     .bind(event.first)
     .bind(event.last.max(event.first))
     .bind(count(event))
@@ -234,9 +252,9 @@ async fn add_to_fold(
     .bind(actor.role)
     .bind(event.client_ip.map(|ip| ip.to_string()))
     .bind(&columns.detail)
-    .execute(&mut *tx)
+    .bind(notify_payload)
+    .execute(connection)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -273,8 +291,7 @@ pub async fn open_session_with_key(
         return Err(AuditError::NotASession);
     }
     if columns.folds {
-        add_to_fold(&mut connection, event, &columns).await?;
-        notify(&mut connection, &event.org_id, &event.environment_id).await?;
+        add_to_fold_and_notify(&mut connection, event, &columns).await?;
         return Ok(None);
     }
     let key = key.into();

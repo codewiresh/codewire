@@ -12,7 +12,9 @@ use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::RequestContext;
 
 use crate::api::ApiState;
-use crate::api::environment_daemon::environment_daemon_bridge_client_core;
+use crate::api::environment_daemon::{
+    connect_environment_daemon_bridge_client, resolve_environment_daemon_target,
+};
 use crate::connect::rendered_workspace_error;
 
 pub fn router(state: ApiState) -> connectrpc::Router {
@@ -104,23 +106,25 @@ impl ExecBackend for PlatformExecBackend {
         environment_id: &str,
     ) -> Result<DaemonClient, connectrpc::ConnectError> {
         let user = auth_user(ctx)?.clone();
-        let client =
-            environment_daemon_bridge_client_core(&self.state, &user, org_id, environment_id)
-                .await
-                .map_err(|error| render(&error, request_id(ctx)))?;
-        // An exec folds per caller, address and hour: nothing stays open.
-        drop(
-            super::audit::open_access(
+        let target = resolve_environment_daemon_target(&self.state, &user, org_id, environment_id)
+            .await
+            .map_err(|error| render(&error, request_id(ctx)))?;
+        // Access is already granted by `resolve_environment_daemon_target`;
+        // overlap the Exec audit fold with daemon connect + credential lookup.
+        let (client, access_guard) = tokio::join!(
+            connect_environment_daemon_bridge_client(&self.state, &target),
+            super::audit::open_access_for_org(
                 &self.state,
                 codewire_server_core::connect::auth_context(ctx).ok(),
                 &user,
                 ctx.headers(),
+                org_id,
                 environment_id,
                 crate::audit::Surface::Exec,
-            )
-            .await,
+            ),
         );
-        Ok(client)
+        drop(access_guard);
+        client.map_err(|error| render(&error, request_id(ctx)))
     }
 }
 

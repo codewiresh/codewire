@@ -623,18 +623,54 @@ pub(crate) async fn open_access(
     environment_id: &str,
     surface: crate::audit::Surface,
 ) -> AccessGuard {
-    let session = async {
-        let org_id: Option<String> =
-            sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
-                .bind(environment_id)
-                .fetch_optional(&state.pool)
-                .await?;
-        let Some(org_id) = org_id else {
-            return Ok(None);
+    let org_id: Option<String> =
+        match sqlx::query_scalar("SELECT org_id FROM environments WHERE id = $1")
+            .bind(environment_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            Ok(org_id) => org_id,
+            Err(error) => {
+                tracing::warn!(%error, environment_id, "audit log: recording an access failed");
+                return AccessGuard {
+                    pool: state.pool.clone(),
+                    session: None,
+                };
+            }
         };
-        let actor = crate::audit::actor(&state.pool, user, credential, &org_id).await;
+    let Some(org_id) = org_id else {
+        return AccessGuard {
+            pool: state.pool.clone(),
+            session: None,
+        };
+    };
+    open_access_for_org(
+        state,
+        credential,
+        user,
+        headers,
+        &org_id,
+        environment_id,
+        surface,
+    )
+    .await
+}
+
+/// Like [`open_access`] when the caller has already authorized `org_id`,
+/// avoiding an extra `SELECT org_id FROM environments` round-trip.
+pub(crate) async fn open_access_for_org(
+    state: &crate::api::ApiState,
+    credential: Option<&codewire_server_core::auth::CredentialContext>,
+    user: &codewire_server_core::auth::AuthUser,
+    headers: &axum::http::HeaderMap,
+    org_id: &str,
+    environment_id: &str,
+    surface: crate::audit::Surface,
+) -> AccessGuard {
+    let session = async {
+        let actor = crate::audit::actor(&state.pool, user, credential, org_id).await;
         let mut event = crate::audit::Event::once(
-            &org_id,
+            org_id,
             environment_id,
             actor,
             Utc::now(),

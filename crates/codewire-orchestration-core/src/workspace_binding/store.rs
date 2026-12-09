@@ -37,7 +37,7 @@ pub const WORKSPACE_INTERCEPTION_CHANNEL: &str = "workspace_binding_interception
 /// Dedicated pool for the workspace-binding listener so high-concurrency
 /// bursts (e.g. 100 concurrent sandboxes binding simultaneously) never starve
 /// behind the main orchestration pool.
-const BINDING_POOL_CONNECTIONS: u32 = 20;
+const BINDING_POOL_CONNECTIONS: u32 = 40;
 const BINDING_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 const LISTENER_RETRY: Duration = Duration::from_secs(2);
 

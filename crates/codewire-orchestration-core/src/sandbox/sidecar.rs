@@ -658,10 +658,9 @@ async fn finish_key_exchange(
     let handle = russh::client::connect_stream(sidecar_ssh_config(), stream, pinned)
         .await
         .map_err(classify_handshake_error)?;
-    // Best effort: the proof is complete whether or not the goodbye lands.
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "", "en")
-        .await;
+    // Proof is complete once the pinned key exchange succeeds; drop the handle
+    // immediately instead of waiting on an extra disconnect round-trip.
+    drop(handle);
     Ok(())
 }
 

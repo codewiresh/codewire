@@ -4,10 +4,132 @@ use sqlx::Acquire as _;
 
 use super::super::super::activity_authority::ActivityAuthority;
 use super::super::super::env_data::EnvironmentRow;
+use super::super::super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
+use super::super::super::setup::DaemonReadiness;
 use super::super::super::start_timing::with_since_accepted;
-use super::super::{CreateHandover, DirectCreateApiSnapshot, ReconciledRuntime};
+use super::super::{
+    CreateHandover, DirectCreateApiSnapshot, ReconciledRuntime, front_door_hosts, readiness_wait,
+};
 use crate::network_policies::RawEgressEnforcement;
+use crate::runtime::{BoundPodHint, Placement, RuntimeDriver};
 use crate::sandbox::direct_pool::{direct_claim_name, store::WarmPoolSlotRow};
+use crate::sandbox::host_keys::RecordedHostKeys;
+use crate::worker::WorkerContext;
+
+/// Proves SSH access on a freshly bound direct warm-Pod, skipping the two
+/// front-door/bound-secret refusal DB polling queries on plain creates that
+/// carry neither credentials nor bound secrets.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prove_direct_warm_access(
+    ctx: &WorkerContext,
+    runtime: &dyn RuntimeDriver,
+    placement: &Placement,
+    env: &EnvironmentRow,
+    host_keys: &RecordedHostKeys<'_>,
+    bound_pod_rx: tokio::sync::watch::Receiver<Option<BoundPodHint>>,
+) -> anyhow::Result<String> {
+    let env_id = env.id.as_str();
+    let timeout = super::super::ready_timeout_for_environment(&ctx.sandbox_cfg, env);
+    let needs_refusal_watch =
+        !env.project_spec.secrets.project.is_empty() || env.project_spec.credentials.is_some();
+    if needs_refusal_watch {
+        readiness_wait(front_door_hosts::prove_access_fast(
+            ctx,
+            placement,
+            env_id,
+            timeout,
+            host_keys,
+            Some(bound_pod_rx),
+        ))
+        .await
+    } else {
+        readiness_wait(runtime.prove_access_fast(
+            placement,
+            env_id,
+            timeout,
+            host_keys,
+            ctx.host_key_notifications.clone(),
+            Some(bound_pod_rx),
+        ))
+        .await
+    }
+}
+
+/// Reads daemon readiness directly from a freshly bound direct warm-Pod using
+/// its in-memory Pod-scoped credential, avoiding a redundant
+/// `sandbox_workspace_bindings` query on every create and retry.
+pub(super) struct DirectDaemonRead(tokio::task::JoinHandle<Option<DaemonReadiness>>);
+
+impl DirectDaemonRead {
+    pub(super) fn spawn(session_secret: &str, env_id: &str, slot: &WarmPoolSlotRow) -> Self {
+        let token = daemon_credential_for(
+            session_secret,
+            env_id,
+            &slot.pod_uid,
+            WorkspaceCredentialScope::Pod,
+        )
+        .ok();
+        let namespace = slot.namespace.clone();
+        let env_id = env_id.to_owned();
+        let pod_ip = slot.pod_ip.clone();
+        Self(tokio::spawn(async move {
+            let token = token?;
+            let timeout = Duration::from_millis(750);
+            let deadline = tokio::time::Instant::now() + timeout;
+            let retry_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let status = tokio::time::timeout(
+                    remaining,
+                    crate::daemon_rpc::environment_daemon_status_for_pod_with_token(
+                        &namespace,
+                        &env_id,
+                        &pod_ip,
+                        token.clone(),
+                    ),
+                )
+                .await;
+                match status {
+                    Ok(Ok(status)) => {
+                        let defaults_generation = status
+                            .diagnostics
+                            .iter()
+                            .find(|d| {
+                                d.healthy
+                                    && d.name
+                                        == codewire_daemon_proto::WORKSPACE_DEFAULTS_DIAGNOSTIC
+                            })
+                            .and_then(|d| {
+                                codewire_daemon_proto::workspace_defaults_generation(&d.message)
+                            });
+                        return Some(DaemonReadiness {
+                            state: crate::daemon_rpc::daemon_state_token(status.state),
+                            defaults_generation,
+                            message: status.message,
+                        });
+                    }
+                    Ok(Err(_)) if tokio::time::Instant::now() < retry_deadline => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    _ => return None,
+                }
+            }
+        }))
+    }
+
+    pub(super) async fn finish(mut self) -> Option<DaemonReadiness> {
+        (&mut self.0).await.ok().flatten()
+    }
+}
+
+impl Drop for DirectDaemonRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub(super) fn can_fast_path_noop_setup(
     env: &EnvironmentRow,
