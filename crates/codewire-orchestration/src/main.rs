@@ -1261,6 +1261,20 @@ async fn main() -> anyhow::Result<()> {
         // CONNECT_TESTING_SURFACE=1 (dev-stack/CI/kind only).
         .with_connect_testing_surface(auth.clone())
         .with_routes(codewire_orchestration::api::router(api_state.clone(), auth))
+        .with_routes(codewire_mcp::router(codewire_mcp::McpConfig {
+            public_origin: std::env::var("PUBLIC_OIDC_ISSUER_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| api_state.frontend_url.clone()),
+            upstream_api_url: format!(
+                "http://127.0.0.1:{}",
+                listeners
+                    .public
+                    .local_addr()
+                    .context("read public listener addr for MCP upstream")?
+                    .port()
+            ),
+        }))
         .into_router();
     let app = codewire_orchestration::api::preview::mount_outside(app, api_state);
 

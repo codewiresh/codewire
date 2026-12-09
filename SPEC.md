@@ -2747,3 +2747,41 @@ CLI and local VM configuration is documented for users on the site
   (`scripts/dev/preflight.sh`), and a product change is done only when it has
   been observed working in the product
   ([CONTRIBUTING.md](CONTRIBUTING.md), [docs/TESTING.md](docs/TESTING.md)).
+
+## 11. Hosted MCP server
+
+Codewire exposes a hosted Model Context Protocol (MCP) server over Streamable
+HTTP at `https://codewire.sh/mcp` (and the same `/mcp` path on self-hosted
+origins) so AI agents and IDE clients can manage cloud Sandboxes without the
+CLI.
+
+- **Transport:** Streamable HTTP MCP (JSON-RPC 2.0 over `POST /mcp`, returning
+  `application/json`; `GET /mcp` returns `405 Method Not Allowed` in stateless
+  mode; `DELETE /mcp` returns `204 No Content`). Every response carries
+  `Cache-Control: no-store, private` and strips CDN cache directives.
+- **Authentication and scoping:** `/mcp` accepts only `Authorization: Bearer`
+  credentials (`cw_` organization API keys, OAuth user tokens, or OIDC access
+  tokens carrying `codewire.api`). Browser session cookies
+  (`codewire.session_token`) are ignored. Unauthenticated requests receive HTTP
+  `401` with `WWW-Authenticate: Bearer resource_metadata="..."` pointing to the
+  RFC 9728 Protected Resource Metadata document at
+  `/.well-known/oauth-protected-resource/mcp` (and
+  `/.well-known/oauth-protected-resource`).
+- **OAuth 2.1 for MCP clients:** `codewire-idp` / `codewire-oidc` supports
+  interactive MCP clients via PKCE (`S256` only), RFC 8707 `resource` parameter
+  validation against the canonical MCP resource URL, Client ID Metadata
+  Documents (CIMD, HTTPS `client_id` URLs validated against SSRF and cached in
+  memory with a bounded TTL), and rate-limited RFC 7591 Dynamic Client
+  Registration (public PKCE-only clients at `/api/oauth/register`).
+- **Tools and isolation:** All tool calls delegate to `codewire-orchestration`'s
+  Connect-RPC API using the caller's bearer credential, inheriting all
+  organization membership checks, `ApiKeyPermissions`, revocation, rate limits,
+  and audit logs. Tools use `sandbox` naming and cover organization discovery,
+  Sandbox lifecycle (`create_sandbox`, `list_sandboxes`, `get_sandbox`,
+  `control_sandbox`, `delete_sandbox`), command execution (`exec_command`),
+  durable background sessions (`launch_session`, `list_sessions`,
+  `read_session_output`, `send_session_input`, `stop_session`), files
+  (`read_file`, `write_file`, `list_files`), disk snapshots (`create_snapshot`,
+  `list_snapshots`), preview ports (`expose_port`), and bounded logs
+  (`get_sandbox_logs`). Outputs are bounded and safely truncated.
+- **Journey:** [docs/journeys/mcp.md](docs/journeys/mcp.md).

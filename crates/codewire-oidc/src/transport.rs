@@ -44,6 +44,7 @@ pub fn router(provider: Provider) -> Router {
         .route(&paths.revocation, post(revoke))
         .route(&paths.device_authorization, post(device_authorization))
         .route(&paths.end_session, get(end_session).post(end_session))
+        .route(&paths.registration, post(register))
         .with_state(provider)
 }
 
@@ -55,6 +56,19 @@ async fn jwks(State(p): State<Provider>) -> Response {
     match p.jwks().await {
         Ok(j) => Json(j).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn register(
+    State(p): State<Provider>,
+    Json(req): Json<crate::registration::DynamicClientRegistrationRequest>,
+) -> Response {
+    if p.client_registrar().is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match p.register_client(&req).await {
+        Ok(resp) => no_store((StatusCode::CREATED, Json(resp)).into_response()),
+        Err(e) => oauth_error(&e),
     }
 }
 
@@ -80,6 +94,7 @@ async fn authorize(
         code_challenge_method: q.get("code_challenge_method").cloned(),
         prompt: q.get("prompt").cloned(),
         max_age: q.get("max_age").and_then(|s| s.parse().ok()),
+        resource: q.get("resource").cloned(),
     };
     match p.authorize(&ctx, params).await {
         Ok(AuthorizeOutcome::Redirect(url)) | Ok(AuthorizeOutcome::RedirectToLogin(url)) => {
@@ -132,7 +147,7 @@ async fn token(
 
     let result = match form.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
-            p.exchange_authorization_code(
+            p.exchange_authorization_code_with_resource(
                 &client_id,
                 client_secret.as_deref(),
                 form.get("code").map(String::as_str).unwrap_or_default(),
@@ -140,6 +155,7 @@ async fn token(
                     .map(String::as_str)
                     .unwrap_or_default(),
                 form.get("code_verifier").map(String::as_str),
+                form.get("resource").map(String::as_str),
             )
             .await
         }

@@ -26,6 +26,8 @@ pub struct EndpointPaths {
     pub end_session: String,
     /// Device-authorization endpoint path (RFC 8628).
     pub device_authorization: String,
+    /// Dynamic client registration endpoint path (RFC 7591).
+    pub registration: String,
 }
 
 impl Default for EndpointPaths {
@@ -39,6 +41,7 @@ impl Default for EndpointPaths {
             introspection: "/api/oauth/introspect".into(),
             end_session: "/api/oauth/end_session".into(),
             device_authorization: "/api/oauth/device_authorization".into(),
+            registration: "/api/oauth/register".into(),
         }
     }
 }
@@ -65,6 +68,12 @@ pub struct DiscoveryDocument {
     /// `device_authorization_endpoint` (RFC 8628; only when device flow is enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_authorization_endpoint: Option<String>,
+    /// `registration_endpoint` (RFC 7591; only when dynamic registration is enabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registration_endpoint: Option<String>,
+    /// `client_id_metadata_document_supported` (MCP OAuth 2.1 CIMD).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id_metadata_document_supported: Option<bool>,
     /// `scopes_supported`.
     pub scopes_supported: Vec<String>,
     /// `response_types_supported`.
@@ -117,6 +126,8 @@ impl DiscoveryDocument {
             introspection_endpoint: url(&paths.introspection),
             end_session_endpoint: url(&paths.end_session),
             device_authorization_endpoint: device_flow.then(|| url(&paths.device_authorization)),
+            registration_endpoint: None,
+            client_id_metadata_document_supported: None,
             scopes_supported,
             response_types_supported: vec!["code".into()],
             response_modes_supported: vec!["query".into()],
@@ -137,6 +148,18 @@ impl DiscoveryDocument {
                 "picture".into(),
             ],
         }
+    }
+
+    /// Advertise the RFC 7591 dynamic client registration endpoint.
+    pub fn with_registration_endpoint(mut self, endpoint: String) -> Self {
+        self.registration_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Advertise Client ID Metadata Document (CIMD) support.
+    pub fn with_cimd_supported(mut self, supported: bool) -> Self {
+        self.client_id_metadata_document_supported = supported.then_some(true);
+        self
     }
 }
 

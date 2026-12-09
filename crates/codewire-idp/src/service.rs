@@ -23,8 +23,8 @@ use codewire_oidc::{
 use sqlx::PgPool;
 
 use crate::{
-    PgAuthorizationStore, PgClientStore, PgDeviceAuthorizationStore, PgKeyStore, PgTokenCustomizer,
-    PgTokenStore, PgUserAuthenticator, SigningKekKeyring,
+    McpClientStore, PgAuthorizationStore, PgDeviceAuthorizationStore, PgKeyStore,
+    PgTokenCustomizer, PgTokenStore, PgUserAuthenticator, SigningKekKeyring,
     auth_session::{SignupInvitePolicy, SignupMode},
 };
 
@@ -177,6 +177,8 @@ pub async fn build_provider(
     tracing::info!(validated, kid = %signer.kid, "oidc signing-key envelopes ready");
 
     let device_store = PgDeviceAuthorizationStore::new(pool.clone(), capability_hmac_secret)?;
+    let client_store = Arc::new(McpClientStore::new(pool.clone()));
+    let mcp_resource = format!("{}/mcp", cfg.issuer.trim_end_matches('/'));
 
     Ok(Provider::builder(ProviderConfig {
         issuer: Issuer(cfg.issuer.clone()),
@@ -187,7 +189,10 @@ pub async fn build_provider(
     .tokens(Arc::new(
         PgTokenStore::new(pool.clone()).with_reuse_revocation(cfg.revoke_reused_refresh_tokens),
     ))
-    .clients(Arc::new(PgClientStore::new(pool.clone())))
+    .clients(client_store.clone())
+    .client_registrar(client_store)
+    .cimd_supported(true)
+    .allowed_resources(vec![mcp_resource])
     .keys(Arc::new(keys))
     .device_store(Arc::new(device_store))
     .device_verification_uri(format!("{}/device", cfg.frontend_url.trim_end_matches('/')))
@@ -249,6 +254,7 @@ async fn callback(
         // sends a session older than the original request to sign in again.
         prompt: req.prompt.clone(),
         max_age: req.max_age,
+        resource: req.resource.clone(),
     };
     // The resumed authorize() creates its own request row; drop the original.
     let _ = p.auth_requests().delete(&stored.id).await;

@@ -59,6 +59,7 @@ struct AuthRequestRow {
     code_challenge: Option<String>,
     code_challenge_method: Option<String>,
     user_id: Option<String>,
+    audience: Option<Vec<String>>,
     prompt: Option<String>,
     max_age: Option<i64>,
     /// Whole seconds since the request was stored, rounded up, so a sign-in
@@ -98,6 +99,7 @@ impl From<AuthRequestRow> for StoredAuthRequest {
                 code_challenge_method: r.code_challenge_method,
                 prompt,
                 max_age: bound.map(|seconds| seconds.max(0).unsigned_abs()),
+                resource: r.audience.and_then(|mut a| a.drain(..).next()),
             },
             subject: r.user_id.map(Subject),
         }
@@ -117,9 +119,9 @@ impl AuthorizationStore for PgAuthorizationStore {
             INSERT INTO oidc_auth_requests
                 (id, client_id, scopes, redirect_uri, state, nonce,
                  response_type, code_challenge, code_challenge_method,
-                 user_id, done, expires_at, prompt, max_age)
+                 user_id, done, expires_at, prompt, max_age, audience)
             VALUES ($1, $2, $3, $4, $5, $6, 'code', $7, $8, $9, false,
-                    NOW() + $10::interval, $11, $12)
+                    NOW() + $10::interval, $11, $12, $13)
             "#,
         )
         .bind(&id)
@@ -137,6 +139,7 @@ impl AuthorizationStore for PgAuthorizationStore {
             req.max_age
                 .map(|seconds| i64::try_from(seconds).unwrap_or(i64::MAX)),
         )
+        .bind(req.resource.as_ref().map(|r| vec![r.clone()]))
         .execute(&self.pool)
         .await
         .map_err(StoreError::new)?;
@@ -152,7 +155,7 @@ impl AuthorizationStore for PgAuthorizationStore {
         let row: Option<AuthRequestRow> = sqlx::query_as(
             r#"
             SELECT id, client_id, scopes, redirect_uri, state, nonce,
-                   code_challenge, code_challenge_method, user_id, prompt, max_age,
+                   code_challenge, code_challenge_method, user_id, audience, prompt, max_age,
                    CEIL(EXTRACT(EPOCH FROM NOW() - created_at))::bigint AS age_secs
             FROM oidc_auth_requests
             WHERE id = $1 AND expires_at > NOW()
@@ -247,6 +250,7 @@ mod tests {
             code_challenge: Some("chal".into()),
             code_challenge_method: Some("S256".into()),
             user_id: Some("user_1".into()),
+            audience: None,
             prompt: None,
             max_age: None,
             age_secs: 0,
@@ -275,6 +279,7 @@ mod tests {
             code_challenge: None,
             code_challenge_method: None,
             user_id: None,
+            audience: None,
             prompt: prompt.map(str::to_string),
             max_age,
             age_secs,

@@ -53,6 +53,7 @@
     "/api/oauth/device_verification",
     "/api/oauth/end_session",
     "/api/oauth/introspect",
+    "/api/oauth/register",
     "/api/oauth/revoke",
     "/api/oauth/token",
     "/api/oauth/userinfo",
@@ -102,7 +103,7 @@
       ".with_connect_routes(crate::connect::router(state.clone()))"
     ]
   },
-  "oidc_config_route_count": 8,
+  "oidc_config_route_count": 9,
   "client_raw_v1_suffixes": [
     "/ssh-proxy",
     "/terminal"

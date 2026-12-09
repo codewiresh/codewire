@@ -79,6 +79,12 @@ pub enum ErrorCode {
     UnsupportedResponseType,
     /// `invalid_scope`
     InvalidScope,
+    /// `invalid_target` (RFC 8707 — unknown or disallowed `resource` indicator)
+    InvalidTarget,
+    /// `invalid_client_metadata` (RFC 7591 / CIMD)
+    InvalidClientMetadata,
+    /// `invalid_redirect_uri` (RFC 7591)
+    InvalidRedirectUri,
     /// `access_denied`
     AccessDenied,
     /// `authorization_pending` (RFC 8628 — device flow, user hasn't approved yet)
@@ -109,6 +115,9 @@ impl ErrorCode {
             ErrorCode::UnsupportedGrantType => "unsupported_grant_type",
             ErrorCode::UnsupportedResponseType => "unsupported_response_type",
             ErrorCode::InvalidScope => "invalid_scope",
+            ErrorCode::InvalidTarget => "invalid_target",
+            ErrorCode::InvalidClientMetadata => "invalid_client_metadata",
+            ErrorCode::InvalidRedirectUri => "invalid_redirect_uri",
             ErrorCode::AccessDenied => "access_denied",
             ErrorCode::AuthorizationPending => "authorization_pending",
             ErrorCode::SlowDown => "slow_down",

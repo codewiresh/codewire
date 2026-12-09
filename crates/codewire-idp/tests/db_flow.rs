@@ -2558,6 +2558,7 @@ async fn account_access_completion_paths_serialize_in_both_orders(pool: PgPool, 
                 code_challenge_method: None,
                 prompt: None,
                 max_age: None,
+                resource: None,
             },
             subject: Some(Subject(user_id.clone())),
         };
@@ -6811,6 +6812,7 @@ async fn expired_oidc_rows(pool: PgPool) {
             code_challenge_method: Some("S256".into()),
             prompt: None,
             max_age: None,
+            resource: None,
         },
         subject: None,
     };

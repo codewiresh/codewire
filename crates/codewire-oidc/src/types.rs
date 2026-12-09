@@ -192,6 +192,8 @@ pub struct AuthorizationRequest {
     pub prompt: Option<String>,
     /// OIDC `max_age` (seconds).
     pub max_age: Option<u64>,
+    /// RFC 8707 `resource` indicator, when supplied by the client.
+    pub resource: Option<String>,
 }
 
 /// A stored authorization request, once persisted by the store.

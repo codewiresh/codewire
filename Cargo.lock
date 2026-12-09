@@ -2359,6 +2359,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "codewire-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "buffa",
+ "codewire",
+ "codewire-proto",
+ "codewire-workspace-hack",
+ "futures",
+ "http",
+ "http-body-util",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "codewire-mesh"
 version = "0.1.0"
 dependencies = [
@@ -2464,6 +2487,7 @@ dependencies = [
  "codewire-egress-front-door-bridge",
  "codewire-egress-node",
  "codewire-egress-policy",
+ "codewire-mcp",
  "codewire-orchestration-core",
  "codewire-orchestration-worker",
  "codewire-platform-credentials",

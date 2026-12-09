@@ -121,6 +121,19 @@ pub trait ClientStore: Send + Sync {
     async fn verify_secret(&self, client_id: &str, secret: &str) -> StoreResult<bool>;
 }
 
+/// Persistence for RFC 7591 dynamic client registration of public PKCE clients.
+///
+/// Optional — only hosts that enable dynamic registration implement and inject
+/// it on [`crate::ProviderBuilder`].
+#[async_trait]
+pub trait ClientRegistrar: Send + Sync {
+    /// Persist a validated public PKCE client and return its assigned identity.
+    async fn register_public_client(
+        &self,
+        registration: crate::registration::ValidatedClientRegistration,
+    ) -> Result<crate::registration::RegisteredClient, crate::error::OAuthError>;
+}
+
 /// Access to the provider's signing keys.
 ///
 /// id_tokens are signed with **EdDSA (Ed25519)**. The active signer mints

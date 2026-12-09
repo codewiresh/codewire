@@ -115,6 +115,12 @@ codewire.localhost {
 		reverse_proxy 127.0.0.1:5173
 	}
 
+	# Hosted Streamable HTTP MCP endpoint and RFC 9728 protected-resource metadata.
+	@mcp path /mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/*
+	handle @mcp {
+		reverse_proxy 127.0.0.1:8084
+	}
+
 	# All remaining API traffic is Rust orchestration. IdP, coordinator,
 	# billing, and the browser GitHub callback have narrower matchers above.
 	handle /api/* {

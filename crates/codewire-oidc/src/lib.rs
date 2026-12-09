@@ -37,6 +37,7 @@ pub mod flow;
 pub mod introspection;
 pub mod jwks;
 pub mod pkce;
+pub mod registration;
 pub mod store;
 pub mod token;
 #[cfg(feature = "axum")]
@@ -53,9 +54,14 @@ pub use flow::{AuthorizeOutcome, RawAuthorizeParams, TokenResponse};
 pub use introspection::IntrospectionResponse;
 pub use jwks::{Jwk, Jwks, PublicJwk, SigningKey};
 pub use pkce::CodeChallengeMethod;
+pub use registration::{
+    CimdDocument, DynamicClientRegistrationRequest, DynamicClientRegistrationResponse,
+    RegisteredClient, ValidatedClientRegistration, parse_cimd_document,
+    validate_cimd_client_id_url, validate_public_registration, validate_redirect_uri,
+};
 pub use store::{
-    AuthorizationStore, ClientStore, DeviceAuthorizationStore, KeyStore, TokenCustomizer,
-    TokenStore, UserAuthenticator, UserTokenIssue, UserTokenStore,
+    AuthorizationStore, ClientRegistrar, ClientStore, DeviceAuthorizationStore, KeyStore,
+    TokenCustomizer, TokenStore, UserAuthenticator, UserTokenIssue, UserTokenStore,
 };
 pub use types::{
     AccessGrant, ApplicationType, AuthCodeGrant, AuthMethod, AuthOutcome, AuthRequestId,
@@ -95,6 +101,9 @@ pub struct Provider {
     device_store: Option<Arc<dyn store::DeviceAuthorizationStore>>,
     device_verification_uri: Option<String>,
     user_tokens: Option<Arc<dyn store::UserTokenStore>>,
+    client_registrar: Option<Arc<dyn store::ClientRegistrar>>,
+    cimd_supported: bool,
+    allowed_resources: Vec<String>,
 }
 
 impl std::fmt::Debug for Provider {
@@ -156,6 +165,21 @@ impl Provider {
         self.user_tokens.as_ref()
     }
 
+    /// The dynamic client registrar, if RFC 7591 registration is enabled.
+    pub fn client_registrar(&self) -> Option<&Arc<dyn store::ClientRegistrar>> {
+        self.client_registrar.as_ref()
+    }
+
+    /// Whether Client ID Metadata Documents (CIMD) are advertised in discovery.
+    pub fn cimd_supported(&self) -> bool {
+        self.cimd_supported
+    }
+
+    /// Allowed RFC 8707 `resource` indicators (canonical URLs).
+    pub fn allowed_resources(&self) -> &[String] {
+        &self.allowed_resources
+    }
+
     /// The user-facing verification URI for device flow (where the end-user
     /// enters their user code). Defaults to `{issuer}/device` when unset.
     pub fn device_verification_uri(&self) -> String {
@@ -171,12 +195,21 @@ impl Provider {
     ///
     /// Pure — derived from the static configuration, safe to cache.
     pub fn discovery(&self) -> DiscoveryDocument {
-        DiscoveryDocument::build(
+        let mut doc = DiscoveryDocument::build(
             &self.config.issuer,
             &self.config.paths,
             self.config.scopes_supported.clone(),
             self.device_store.is_some(),
-        )
+        );
+        if self.client_registrar.is_some() {
+            let origin = self.config.issuer.as_str().trim_end_matches('/');
+            doc = doc
+                .with_registration_endpoint(format!("{origin}{}", self.config.paths.registration));
+        }
+        if self.cimd_supported {
+            doc = doc.with_cimd_supported(true);
+        }
+        doc
     }
 
     /// Build the JWKS document from the [`KeyStore`]'s published keys.
@@ -203,6 +236,9 @@ pub struct ProviderBuilder {
     device_store: Option<Arc<dyn store::DeviceAuthorizationStore>>,
     device_verification_uri: Option<String>,
     user_tokens: Option<Arc<dyn store::UserTokenStore>>,
+    client_registrar: Option<Arc<dyn store::ClientRegistrar>>,
+    cimd_supported: bool,
+    allowed_resources: Vec<String>,
 }
 
 impl ProviderBuilder {
@@ -219,6 +255,9 @@ impl ProviderBuilder {
             device_store: None,
             device_verification_uri: None,
             user_tokens: None,
+            client_registrar: None,
+            cimd_supported: false,
+            allowed_resources: Vec::new(),
         }
     }
 
@@ -278,6 +317,24 @@ impl ProviderBuilder {
         self
     }
 
+    /// Enable RFC 7591 dynamic client registration for public PKCE clients.
+    pub fn client_registrar(mut self, r: Arc<dyn store::ClientRegistrar>) -> Self {
+        self.client_registrar = Some(r);
+        self
+    }
+
+    /// Advertise Client ID Metadata Document (CIMD) support in discovery.
+    pub fn cimd_supported(mut self, supported: bool) -> Self {
+        self.cimd_supported = supported;
+        self
+    }
+
+    /// Configure allowed RFC 8707 `resource` indicators (canonical URLs).
+    pub fn allowed_resources(mut self, resources: Vec<String>) -> Self {
+        self.allowed_resources = resources;
+        self
+    }
+
     /// Finish building, returning the [`Provider`].
     ///
     /// # Errors
@@ -299,6 +356,9 @@ impl ProviderBuilder {
             device_store: self.device_store,
             user_tokens: self.user_tokens,
             device_verification_uri: self.device_verification_uri,
+            client_registrar: self.client_registrar,
+            cimd_supported: self.cimd_supported,
+            allowed_resources: self.allowed_resources,
         })
     }
 }

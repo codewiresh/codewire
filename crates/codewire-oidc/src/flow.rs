@@ -47,6 +47,8 @@ pub struct RawAuthorizeParams {
     pub prompt: Option<String>,
     /// `max_age`.
     pub max_age: Option<u64>,
+    /// RFC 8707 `resource` indicator.
+    pub resource: Option<String>,
 }
 
 /// The outcome of [`Provider::authorize`].
@@ -175,12 +177,37 @@ impl Provider {
             )));
         }
 
-        // 4. scopes — must request openid and be a subset of the client's.
-        let scopes = Scopes::parse(params.scope.as_deref().unwrap_or(""));
-        if !scopes.contains("openid") {
+        // 3b. RFC 8707 resource indicator — when provided, must match an
+        // allowed resource URI configured on the provider.
+        let resource = params
+            .resource
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
+        if let Some(ref res) = resource
+            && let Err(err) = self.validate_resource(res)
+        {
+            return Ok(err_redirect(err));
+        }
+
+        // 4. scopes — standard OIDC requires `openid`; OAuth 2.1 resource
+        // requests (RFC 8707 `resource` present) may request resource scopes
+        // such as `codewire.api` without `openid`.
+        let mut scopes = Scopes::parse(params.scope.as_deref().unwrap_or(""));
+        if resource.is_some() && scopes.0.is_empty() && client.scopes.contains("codewire.api") {
+            scopes = Scopes(vec!["codewire.api".into()]);
+        }
+        if resource.is_none() && !scopes.contains("openid") {
             return Ok(err_redirect(OAuthError::new(
                 crate::ErrorCode::InvalidScope,
                 "the openid scope is required",
+            )));
+        }
+        if scopes.0.is_empty() {
+            return Ok(err_redirect(OAuthError::new(
+                crate::ErrorCode::InvalidScope,
+                "at least one scope is required",
             )));
         }
         if let Some(bad) = scopes.0.iter().find(|s| !client.scopes.contains(s)) {
@@ -217,6 +244,7 @@ impl Provider {
             code_challenge_method: Some("S256".into()),
             prompt: params.prompt.clone(),
             max_age: params.max_age,
+            resource,
         };
         let id = self
             .auth_requests()
@@ -282,6 +310,39 @@ impl Provider {
         }
     }
 
+    /// Validate an RFC 8707 `resource` indicator against the provider's
+    /// configured `allowed_resources`.
+    pub fn validate_resource(&self, resource: &str) -> Result<(), OAuthError> {
+        let normalized = resource.trim_end_matches('/');
+        let allowed = self
+            .allowed_resources()
+            .iter()
+            .any(|r| r.trim_end_matches('/') == normalized);
+        if allowed {
+            Ok(())
+        } else {
+            Err(OAuthError::new(
+                crate::ErrorCode::InvalidTarget,
+                "unknown or disallowed resource indicator",
+            ))
+        }
+    }
+
+    /// Dynamically register a public PKCE OAuth 2.1 client (RFC 7591).
+    pub async fn register_client(
+        &self,
+        request: &crate::registration::DynamicClientRegistrationRequest,
+    ) -> Result<crate::registration::DynamicClientRegistrationResponse, OAuthError> {
+        let Some(registrar) = self.client_registrar() else {
+            return Err(OAuthError::invalid_request(
+                "dynamic client registration is not enabled",
+            ));
+        };
+        let validated = crate::registration::validate_public_registration(request)?;
+        let registered = registrar.register_public_client(validated).await?;
+        Ok(registered.into())
+    }
+
     /// Exchange an authorization code for tokens at the token endpoint.
     pub async fn exchange_authorization_code(
         &self,
@@ -291,6 +352,31 @@ impl Provider {
         redirect_uri: &str,
         code_verifier: Option<&str>,
     ) -> Result<TokenResponse, OAuthError> {
+        self.exchange_authorization_code_with_resource(
+            client_id,
+            client_secret,
+            code,
+            redirect_uri,
+            code_verifier,
+            None,
+        )
+        .await
+    }
+
+    /// Exchange an authorization code for tokens, validating an optional
+    /// RFC 8707 `resource` indicator.
+    pub async fn exchange_authorization_code_with_resource(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: Option<&str>,
+        resource: Option<&str>,
+    ) -> Result<TokenResponse, OAuthError> {
+        if let Some(res) = resource.map(str::trim).filter(|r| !r.is_empty()) {
+            self.validate_resource(res)?;
+        }
         // Authenticate the client.
         let client = match self.clients().get(client_id).await? {
             Some(c) if !c.disabled => c,

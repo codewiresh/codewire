@@ -91,6 +91,8 @@ map_token() {
     rust_pkg_codewire_orchestration | rust_pkg_codewire_orchestration_core | \
       rust_pkg_codewire_orchestration_worker)
       want "$token" edge-contract workspace-services final-fencing runtime-acceptance credentials ;;
+    # Hosted Streamable HTTP MCP server mounted on orchestration's public edge (#7408).
+    rust_pkg_codewire_mcp) want "$token" edge-contract ;;
     # The client's examples are the session, run and coordinator ingress smokes;
     # the SDK crate carries every RPC they make.
     rust_pkg_codewire | rust_pkg_codewire_client) want "$token" edge-contract workspace-services integrated ;;

@@ -366,6 +366,29 @@ spec:
       backendRefs:
         - name: codewire-orchestration
           port: 8084
+    - name: mcp
+      matches:
+        - path:
+            type: Exact
+            value: /mcp
+        - path:
+            type: Exact
+            value: /.well-known/oauth-protected-resource
+        - path:
+            type: Exact
+            value: /.well-known/oauth-protected-resource/mcp
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - name: Strict-Transport-Security
+                value: "max-age=31536000; includeSubDomains"
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: [traceparent, tracestate, baggage]
+      backendRefs:
+        - name: codewire-orchestration
+          port: 8084
     {{- end }}
     {{- if $.Values.idp.enabled }}
     - name: idp
@@ -585,6 +608,12 @@ spec:
                 - name: ":path"
                   type: RegularExpression
                   value: "^/api/oauth/device(/.*)?([?].*)?$"
+          limit: { requests: 20, unit: Minute }
+        - clientSelectors:
+            - headers:
+                - name: ":path"
+                  type: RegularExpression
+                  value: "^/api/oauth/register([?].*)?$"
           limit: { requests: 20, unit: Minute }
 {{- end }}
 {{- end }}

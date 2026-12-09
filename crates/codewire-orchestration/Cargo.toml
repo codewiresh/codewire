@@ -68,6 +68,7 @@ codewire-daemon-proto = { workspace = true }
 # Platform network policies compile and digest like local ones (#4000).
 codewire-egress-node = { workspace = true }
 codewire-egress-policy = { workspace = true }
+codewire-mcp = { workspace = true }
 codewire-orchestration-core = { workspace = true }
 codewire-orchestration-worker = { workspace = true }
 codewire-platform-credentials = { workspace = true }
