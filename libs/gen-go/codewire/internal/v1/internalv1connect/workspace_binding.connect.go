@@ -63,6 +63,9 @@ const (
 	// WorkspaceBindingServiceIssueSandboxApiTokenProcedure is the fully-qualified name of the
 	// WorkspaceBindingService's IssueSandboxApiToken RPC.
 	WorkspaceBindingServiceIssueSandboxApiTokenProcedure = "/codewire.internal.v1.WorkspaceBindingService/IssueSandboxApiToken"
+	// WorkspaceBindingServiceDeliverMeshReplyProcedure is the fully-qualified name of the
+	// WorkspaceBindingService's DeliverMeshReply RPC.
+	WorkspaceBindingServiceDeliverMeshReplyProcedure = "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply"
 )
 
 // WorkspaceBindingServiceClient is a client for the codewire.internal.v1.WorkspaceBindingService
@@ -110,6 +113,9 @@ type WorkspaceBindingServiceClient interface {
 	// held strictly outside the guest microVM in `pod-runtime` (#6978,
 	// docs/dev/SANDBOX-API-AUTH.md).
 	IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error)
+	// Delivers the settled reply of a cross-environment Mesh message addressed to
+	// the bound Pod back to the originating sender's inbox (#7478).
+	DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error)
 }
 
 // NewWorkspaceBindingServiceClient constructs a client for the
@@ -190,6 +196,13 @@ func NewWorkspaceBindingServiceClient(httpClient connect.HTTPClient, baseURL str
 			connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueSandboxApiToken")),
 			connect.WithClientOptions(opts...),
 		),
+		deliverMeshReply: connect.NewClient[v1.DeliverMeshReplyRequest, v1.DeliverMeshReplyResponse](
+			httpClient,
+			baseURL+WorkspaceBindingServiceDeliverMeshReplyProcedure,
+			connect.WithSchema(workspaceBindingServiceMethods.ByName("DeliverMeshReply")),
+			connect.WithIdempotency(connect.IdempotencyIdempotent),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -205,6 +218,7 @@ type workspaceBindingServiceClient struct {
 	issueIdentityToken    *connect.Client[v1.IssueIdentityTokenRequest, v1.IssueIdentityTokenResponse]
 	reportTailscaleStatus *connect.Client[v1.ReportTailscaleStatusRequest, v1.ReportTailscaleStatusResponse]
 	issueSandboxApiToken  *connect.Client[v1.IssueSandboxApiTokenRequest, v1.IssueSandboxApiTokenResponse]
+	deliverMeshReply      *connect.Client[v1.DeliverMeshReplyRequest, v1.DeliverMeshReplyResponse]
 }
 
 // BindWorkspace calls codewire.internal.v1.WorkspaceBindingService.BindWorkspace.
@@ -257,6 +271,11 @@ func (c *workspaceBindingServiceClient) IssueSandboxApiToken(ctx context.Context
 	return c.issueSandboxApiToken.CallUnary(ctx, req)
 }
 
+// DeliverMeshReply calls codewire.internal.v1.WorkspaceBindingService.DeliverMeshReply.
+func (c *workspaceBindingServiceClient) DeliverMeshReply(ctx context.Context, req *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error) {
+	return c.deliverMeshReply.CallUnary(ctx, req)
+}
+
 // WorkspaceBindingServiceHandler is an implementation of the
 // codewire.internal.v1.WorkspaceBindingService service.
 type WorkspaceBindingServiceHandler interface {
@@ -302,6 +321,9 @@ type WorkspaceBindingServiceHandler interface {
 	// held strictly outside the guest microVM in `pod-runtime` (#6978,
 	// docs/dev/SANDBOX-API-AUTH.md).
 	IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error)
+	// Delivers the settled reply of a cross-environment Mesh message addressed to
+	// the bound Pod back to the originating sender's inbox (#7478).
+	DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error)
 }
 
 // NewWorkspaceBindingServiceHandler builds an HTTP handler from the service implementation. It
@@ -377,6 +399,13 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 		connect.WithSchema(workspaceBindingServiceMethods.ByName("IssueSandboxApiToken")),
 		connect.WithHandlerOptions(opts...),
 	)
+	workspaceBindingServiceDeliverMeshReplyHandler := connect.NewUnaryHandler(
+		WorkspaceBindingServiceDeliverMeshReplyProcedure,
+		svc.DeliverMeshReply,
+		connect.WithSchema(workspaceBindingServiceMethods.ByName("DeliverMeshReply")),
+		connect.WithIdempotency(connect.IdempotencyIdempotent),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.internal.v1.WorkspaceBindingService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case WorkspaceBindingServiceBindWorkspaceProcedure:
@@ -399,6 +428,8 @@ func NewWorkspaceBindingServiceHandler(svc WorkspaceBindingServiceHandler, opts 
 			workspaceBindingServiceReportTailscaleStatusHandler.ServeHTTP(w, r)
 		case WorkspaceBindingServiceIssueSandboxApiTokenProcedure:
 			workspaceBindingServiceIssueSandboxApiTokenHandler.ServeHTTP(w, r)
+		case WorkspaceBindingServiceDeliverMeshReplyProcedure:
+			workspaceBindingServiceDeliverMeshReplyHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -446,4 +477,8 @@ func (UnimplementedWorkspaceBindingServiceHandler) ReportTailscaleStatus(context
 
 func (UnimplementedWorkspaceBindingServiceHandler) IssueSandboxApiToken(context.Context, *connect.Request[v1.IssueSandboxApiTokenRequest]) (*connect.Response[v1.IssueSandboxApiTokenResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.IssueSandboxApiToken is not implemented"))
+}
+
+func (UnimplementedWorkspaceBindingServiceHandler) DeliverMeshReply(context.Context, *connect.Request[v1.DeliverMeshReplyRequest]) (*connect.Response[v1.DeliverMeshReplyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.internal.v1.WorkspaceBindingService.DeliverMeshReply is not implemented"))
 }

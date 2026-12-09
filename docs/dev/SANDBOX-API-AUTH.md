@@ -112,3 +112,28 @@ mint grant (returning `503` if the Sandbox is not yet bound or disabled).
 - **Refused actions:** Calling sibling sandboxes (`cw info OTHER`), `cw ls`,
   `cw api-keys create`, etc. returns a clear refusal from the control plane
   naming the sandbox scope limit.
+
+## Mesh Peer Capabilities (`MeshMessage` & `MeshCommand`, #7478)
+
+Target, not shipped (#7478): when a hosted `standard` Sandbox is attached to an
+active, non-revoked Codewire Mesh Network whose peer access policy allows
+`managed` or `commands` (and `CODEWIRE_AGENT_MESH_ENABLED=true`),
+`IssueSandboxApiToken` includes `SandboxCapability::MeshMessage` (bit 1,
+`"mesh-message"`) and, when the network allows `commands`,
+`SandboxCapability::MeshCommand` (bit 2, `"mesh-command"`).
+
+| RPC Method | Required Capability | Enforcement |
+| --- | --- | --- |
+| `/codewire.v1.MeshPeerService/ListMeshPeers` | `MeshMessage` | Peers on caller's own active `(org_id, network_id)` that caller is authorized to reach; never returns `pod_uid`, `claim_uid`, `pvc_uid`, or non-mesh org environments |
+| `/codewire.v1.MeshPeerService/SendMeshMessage` | `MeshMessage` (managed) / `MeshCommand` (terminal) | Same `(org_id, network_id)`, non-revoked, `min(network_access, target_access)`, creator match or `operator` grant, idempotent `request_id`, `<= 64 KiB`, `30/min` (burst `10`), `<= 16` in-flight per pair, `hop_count <= 16`, metadata-only DB |
+| `/codewire.v1.MeshPeerService/GetMeshMessage` | `MeshMessage` | Single-message read isolation (`from_peer_id == caller` only); bounded long-poll `wait_up_to_seconds <= 10` |
+| `/codewire.v1.MeshPeerService/ListSelfSessions` | `SelfRead` or `MeshMessage` | `self` only |
+| `/codewire.v1.MeshPeerService/ReadSelfInbox` | `SelfRead` or `MeshMessage` | `self` only |
+| `/codewire.v1.MeshPeerService/ExecMeshPeerCommand` | `MeshCommand` | Effective access must be `commands`; same network + creator/operator gate |
+| `/codewire.v1.MeshPeerService/LaunchMeshPeerSession` | `MeshCommand` | Effective access must be `commands`; same network + creator/operator gate |
+
+When a remote managed agent finishes a turn triggered by `SendMeshMessage`, its
+daemon calls `WorkspaceBindingService.DeliverMeshReply` on `:8087` (authenticated
+by live Pod `TokenReview` + Pod IP); orchestration verifies
+`(message_id, to_peer_id == calling_pod_env)` and atomically delivers one
+deterministic `MessageAction::Notification` into the sender's inbox.

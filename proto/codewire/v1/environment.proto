@@ -3,6 +3,7 @@ syntax = "proto3";
 package codewire.v1;
 
 import "codewire/v1/common.proto";
+import "codewire/v1/mesh_peer.proto";
 import "codewire/v1/network_policy.proto";
 import "codewire/v1/tailscale.proto";
 import "codewire/v1/port.proto";
@@ -272,6 +273,9 @@ message Environment {
   EnvironmentTailscaleStatus tailscale = 53;
   // Who in the organization can see and use this Sandbox.
   EnvironmentVisibility visibility = 54;
+  // Optional per-environment Mesh peer access narrowing ceiling (#7478).
+  // Unspecified inherits the attached Mesh network's peer_access policy.
+  MeshNetworkAccess network_access = 55;
 }
 
 // The host an environment runs on, as it is now.
@@ -398,6 +402,9 @@ message CreateEnvironmentRequest {
   // Who in the organization can see and use this Sandbox. Unspecified defaults
   // to ENVIRONMENT_VISIBILITY_PRIVATE.
   EnvironmentVisibility visibility = 41;
+  // Optional per-environment Mesh peer access narrowing ceiling (#7478).
+  // Cannot widen above the attached Mesh network's peer_access policy.
+  MeshNetworkAccess network_access = 42;
 }
 
 // An environment's placement (#3609). Exactly one field is set.

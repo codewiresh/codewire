@@ -1765,6 +1765,19 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
             .await;
         sandbox_api::observe_sandbox_api_token(result)
     }
+
+    async fn deliver_mesh_reply(
+        &self,
+        _ctx: RequestContext,
+        _request: ServiceRequest<
+            '_,
+            codewire_proto::codewire::internal::v1::DeliverMeshReplyRequest,
+        >,
+    ) -> ServiceResult<codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse> {
+        Err(ConnectError::unimplemented(
+            "DeliverMeshReply is not yet implemented",
+        ))
+    }
 }
 
 fn non_empty_string(value: String) -> Option<String> {

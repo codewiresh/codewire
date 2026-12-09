@@ -1,0 +1,266 @@
+syntax = "proto3";
+
+package codewire.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// MeshPeerService provides peer discovery, managed agent messaging, and
+// policy-gated peer commands across environments on one Codewire Mesh network
+// (#7478). Sandbox callers authenticate via `/codewire/run/cw-api.sock`
+// (`SandboxPrincipal`) with zero user credentials inside the guest VM.
+service MeshPeerService {
+  // Lists peers on the caller's active Mesh network that the caller is
+  // authorized to reach, with their online state, effective access level, and
+  // running session summaries. Never returns internal Pod or PVC identifiers.
+  rpc ListMeshPeers(ListMeshPeersRequest) returns (ListMeshPeersResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Sends a durable message (<= 64 KiB) to a peer's managed conversation (or a
+  // terminal session when effective access is COMMANDS). Idempotent on
+  // request_id. Control-plane storage records routing metadata and a SHA-256
+  // digest only, never message text.
+  rpc SendMeshMessage(SendMeshMessageRequest) returns (SendMeshMessageResponse);
+
+  // Reads status and final reply of one message previously sent by the caller
+  // (single-message read isolation). Supports bounded long-polling up to 10s.
+  rpc GetMeshMessage(GetMeshMessageRequest) returns (GetMeshMessageResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Lists sessions running inside the calling sandbox itself.
+  rpc ListSelfSessions(ListSelfSessionsRequest) returns (ListSelfSessionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Reads the inbox of one managed conversation inside the calling sandbox.
+  rpc ReadSelfInbox(ReadSelfInboxRequest) returns (ReadSelfInboxResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Runs a bounded non-interactive command on a peer when effective access is
+  // COMMANDS.
+  rpc ExecMeshPeerCommand(ExecMeshPeerCommandRequest)
+      returns (ExecMeshPeerCommandResponse);
+
+  // Launches a durable session on a peer when effective access is COMMANDS.
+  rpc LaunchMeshPeerSession(LaunchMeshPeerSessionRequest)
+      returns (LaunchMeshPeerSessionResponse);
+
+  // Returns the peer access policy for a Mesh network (#7478).
+  rpc GetMeshNetworkPolicy(GetMeshNetworkPolicyRequest)
+      returns (GetMeshNetworkPolicyResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Updates the peer access policy for a Mesh network (#7478).
+  rpc UpdateMeshNetworkPolicy(UpdateMeshNetworkPolicyRequest)
+      returns (UpdateMeshNetworkPolicyResponse);
+}
+
+// MeshNetworkAccess bounds what peers on one Mesh network may do to each other
+// (#7478).
+enum MeshNetworkAccess {
+  MESH_NETWORK_ACCESS_UNSPECIFIED = 0;
+  // Published TCP ports only (cw network connect); no peer messaging or commands.
+  MESH_NETWORK_ACCESS_PORTS = 1;
+  // Published ports plus messaging running managed agent conversations (default).
+  MESH_NETWORK_ACCESS_MANAGED = 2;
+  // Managed messaging plus launching sessions, running commands, and terminal input.
+  MESH_NETWORK_ACCESS_COMMANDS = 3;
+}
+
+enum MeshPeerPlacement {
+  MESH_PEER_PLACEMENT_UNSPECIFIED = 0;
+  MESH_PEER_PLACEMENT_CLOUD = 1;
+  MESH_PEER_PLACEMENT_HOST_VM = 2;
+  MESH_PEER_PLACEMENT_LOCAL_VM = 3;
+  MESH_PEER_PLACEMENT_HOST = 4;
+}
+
+enum MeshMessageState {
+  MESH_MESSAGE_STATE_UNSPECIFIED = 0;
+  MESH_MESSAGE_STATE_ACCEPTED = 1;
+  MESH_MESSAGE_STATE_RUNNING = 2;
+  MESH_MESSAGE_STATE_COMPLETED = 3;
+  MESH_MESSAGE_STATE_ERROR = 4;
+  MESH_MESSAGE_STATE_INTERRUPTED = 5;
+  MESH_MESSAGE_STATE_UNKNOWN = 6;
+}
+
+message MeshPeerSession {
+  string session_id = 1;
+  string name = 2;
+  bool managed = 3;
+  string agent_kind = 4;
+  string state = 5;
+  bool busy = 6;
+}
+
+message MeshPeer {
+  string peer_id = 1;
+  string node_name = 2;
+  MeshPeerPlacement placement = 3;
+  string host_name = 4;
+  bool online = 5;
+  bool is_self = 6;
+  MeshNetworkAccess effective_access = 7;
+  repeated MeshPeerSession sessions = 8;
+}
+
+message MeshPeerMessage {
+  string message_id = 1;
+  string request_id = 2;
+  string from_peer_id = 3;
+  string from_peer_name = 4;
+  string from_session_id = 5;
+  string to_peer_id = 6;
+  string to_peer_name = 7;
+  string to_session_id = 8;
+  string to_session_name = 9;
+  // "managed" or "terminal".
+  string delivery = 10;
+  MeshMessageState state = 11;
+  string reply_text = 12;
+  string error_reason = 13;
+  uint32 hop_count = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp settled_at = 16;
+}
+
+message MeshInboxEntry {
+  string message_id = 1;
+  string action = 2;
+  MeshMessageState state = 3;
+  string from_peer_name = 4;
+  string from_session_id = 5;
+  string text = 6;
+  string reply_text = 7;
+  string error_reason = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message ListMeshPeersRequest {
+  // Optional for sandbox callers (inferred from SandboxPrincipal).
+  string org_id = 1;
+  // Optional for sandbox callers (inferred from active Mesh attachment).
+  string network_id = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+}
+
+message ListMeshPeersResponse {
+  string network_id = 1;
+  MeshNetworkAccess network_access = 2;
+  repeated MeshPeer peers = 3;
+  string next_page_token = 4;
+}
+
+message SendMeshMessageRequest {
+  string org_id = 1;
+  // Target node name or environment ID on the caller's Mesh network.
+  string target_peer = 2;
+  // Optional target session name or ID; omitted selects the sole running
+  // managed conversation.
+  string target_session = 3;
+  // Message text (<= 64 KiB).
+  string text = 4;
+  // Canonical client-generated UUID for idempotency.
+  string request_id = 5;
+  optional string reply_to = 6;
+  // Optional caller session ID to receive the settled completion notification.
+  optional string notify_sender_session = 7;
+  // Must be true to target a non-managed terminal session (requires COMMANDS).
+  bool allow_terminal = 8;
+}
+
+message SendMeshMessageResponse {
+  MeshPeerMessage message = 1;
+}
+
+message GetMeshMessageRequest {
+  string org_id = 1;
+  string message_id = 2;
+  // Bounded server-side long-poll duration (0..=10 seconds).
+  uint32 wait_up_to_seconds = 3;
+}
+
+message GetMeshMessageResponse {
+  MeshPeerMessage message = 1;
+}
+
+message ListSelfSessionsRequest {
+  string org_id = 1;
+  int32 page_size = 2;
+  string page_token = 3;
+}
+
+message ListSelfSessionsResponse {
+  repeated MeshPeerSession sessions = 1;
+  string next_page_token = 2;
+}
+
+message ReadSelfInboxRequest {
+  string org_id = 1;
+  // Optional session name or ID; omitted selects the sole managed conversation.
+  string session_id = 2;
+  uint32 limit = 3;
+}
+
+message ReadSelfInboxResponse {
+  string session_id = 1;
+  string session_name = 2;
+  repeated MeshInboxEntry entries = 3;
+}
+
+message ExecMeshPeerCommandRequest {
+  string org_id = 1;
+  string target_peer = 2;
+  repeated string command = 3;
+  string working_dir = 4;
+  uint32 timeout_seconds = 5;
+}
+
+message ExecMeshPeerCommandResponse {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  bool truncated = 4;
+}
+
+message LaunchMeshPeerSessionRequest {
+  string org_id = 1;
+  string target_peer = 2;
+  string name = 3;
+  repeated string command = 4;
+  string working_dir = 5;
+  bool pty = 6;
+}
+
+message LaunchMeshPeerSessionResponse {
+  MeshPeerSession session = 1;
+}
+
+message GetMeshNetworkPolicyRequest {
+  string org_id = 1;
+  string network_id = 2;
+}
+
+message GetMeshNetworkPolicyResponse {
+  string org_id = 1;
+  string network_id = 2;
+  MeshNetworkAccess peer_access = 3;
+}
+
+message UpdateMeshNetworkPolicyRequest {
+  string org_id = 1;
+  string network_id = 2;
+  MeshNetworkAccess peer_access = 3;
+}
+
+message UpdateMeshNetworkPolicyResponse {
+  string org_id = 1;
+  string network_id = 2;
+  MeshNetworkAccess peer_access = 3;
+}

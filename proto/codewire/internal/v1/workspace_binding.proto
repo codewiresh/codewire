@@ -74,6 +74,12 @@ service WorkspaceBindingService {
   // held strictly outside the guest microVM in `pod-runtime` (#6978,
   // docs/dev/SANDBOX-API-AUTH.md).
   rpc IssueSandboxApiToken(IssueSandboxApiTokenRequest) returns (IssueSandboxApiTokenResponse);
+
+  // Delivers the settled reply of a cross-environment Mesh message addressed to
+  // the bound Pod back to the originating sender's inbox (#7478).
+  rpc DeliverMeshReply(DeliverMeshReplyRequest) returns (DeliverMeshReplyResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
 }
 
 message BindWorkspaceRequest {
@@ -358,4 +364,20 @@ message IssueSandboxApiTokenResponse {
   string server_url = 5;
   // Granted capability names (e.g. ["self-read"]).
   repeated string capabilities = 6;
+}
+
+message DeliverMeshReplyRequest {
+  // Canonical UUID of the mesh_agent_messages row addressed to this Pod.
+  string message_id = 1;
+  // Terminal state: "completed", "error", "interrupted", or "unknown".
+  string terminal_state = 2;
+  // Bounded reply text (<= 64 KiB). Never stored in control-plane DB.
+  string reply_text = 3;
+  // Bounded sanitized error reason when terminal_state is "error".
+  string error_reason = 4;
+}
+
+message DeliverMeshReplyResponse {
+  // True when orchestration delivered (or had already delivered) the reply.
+  bool delivered = 1;
 }

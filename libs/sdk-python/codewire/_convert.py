@@ -30,9 +30,10 @@ _ENVIRONMENT_DESCRIPTOR_FIELDS = {
     47: "suspended_at", 48: "idle_hibernate_seconds",
     49: "hibernated_at", 50: "hibernate_reason",
     51: "hibernate_fallback_reason", 52: "labels",
-    # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
+    # Managed Tailscale attachment (#5741) and Mesh peer access (#7478) are not exposed on the Python SDK yet.
     53: "tailscale",
     54: "visibility",
+    55: "network_access",
 }
 
 _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
@@ -52,9 +53,10 @@ _CREATE_ENVIRONMENT_DESCRIPTOR_FIELDS = {
     37: "idle_suspend_seconds",
     38: "idle_hibernate_seconds",
     39: "labels",
-    # Managed Tailscale attachment (#5741) is not exposed on the Python SDK yet.
+    # Managed Tailscale attachment (#5741) and Mesh peer access (#7478) are not exposed on the Python SDK yet.
     40: "tailscale",
     41: "visibility",
+    42: "network_access",
 }
 
 _SOURCE_DESCRIPTOR_FIELDS = {
@@ -176,6 +178,7 @@ def environment_to_dict(message: Message) -> dict[str, Any]:
     for field, prefix in (
         ("network_state", "NETWORK_ATTACHMENT_STATE_"),
         ("network_failure", "NETWORK_ATTACHMENT_FAILURE_"),
+        ("network_access", "MESH_NETWORK_ACCESS_"),
     ):
         # Absent when unspecified, like the REST resource.
         if int(getattr(message, field)) == 0:

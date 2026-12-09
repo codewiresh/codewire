@@ -71,16 +71,17 @@ use codewire_proto::codewire::v1::{
     GetOrganizationResponse, HostTunnelReady, InvitationStatus, JoinMeshNetworkRequest,
     ListSecretProjectsResponse, ListSecretsResponse, MESH_GROUP_SERVICE_SERVICE_NAME,
     MESH_INVITE_SERVICE_SERVICE_NAME, MESH_KEY_VALUE_SERVICE_SERVICE_NAME,
-    MESH_NETWORK_SERVICE_SERVICE_NAME, MESH_NODE_SERVICE_SERVICE_NAME, MeshInvite, MeshKeyValue,
-    MeshNetwork, MeshNode, MeshNodeEnrollment, ORGANIZATION_SERVICE_SERVICE_NAME, OrgMember,
-    OrgRole, Organization, OrganizationDeletionState, PORT_SERVICE_SERVICE_NAME,
-    PRESET_SERVICE_SERVICE_NAME, Port, PortAccess, Preset, PreviewWorkloadSecretResolutionResponse,
-    ProjectAgents, ProjectCredentialBinding, ProjectResources, ProjectSecretBindings,
-    ProjectSkillSelection, ProjectSkillSource, ProjectSpec, ProjectStoragePlacement,
-    RedeemMeshNodeEnrollmentRequest, RedeemMeshNodeEnrollmentResponse, RepositorySpec,
-    ResolvedWorkloadSecretMetadata, SECRET_SERVICE_PREVIEW_WORKLOAD_SECRET_RESOLUTION_SPEC,
-    SECRET_SERVICE_SERVICE_NAME, SecretMetadata, SetMeshKeyValueRequest, SetProjectSecretRequest,
-    SetSecretRequest, SetUserSecretRequest, UpdatePresetRequest, WorkloadSecretSource,
+    MESH_NETWORK_SERVICE_SERVICE_NAME, MESH_NODE_SERVICE_SERVICE_NAME,
+    MESH_PEER_SERVICE_SERVICE_NAME, MeshInvite, MeshKeyValue, MeshNetwork, MeshNode,
+    MeshNodeEnrollment, ORGANIZATION_SERVICE_SERVICE_NAME, OrgMember, OrgRole, Organization,
+    OrganizationDeletionState, PORT_SERVICE_SERVICE_NAME, PRESET_SERVICE_SERVICE_NAME, Port,
+    PortAccess, Preset, PreviewWorkloadSecretResolutionResponse, ProjectAgents,
+    ProjectCredentialBinding, ProjectResources, ProjectSecretBindings, ProjectSkillSelection,
+    ProjectSkillSource, ProjectSpec, ProjectStoragePlacement, RedeemMeshNodeEnrollmentRequest,
+    RedeemMeshNodeEnrollmentResponse, RepositorySpec, ResolvedWorkloadSecretMetadata,
+    SECRET_SERVICE_PREVIEW_WORKLOAD_SECRET_RESOLUTION_SPEC, SECRET_SERVICE_SERVICE_NAME,
+    SecretMetadata, SetMeshKeyValueRequest, SetProjectSecretRequest, SetSecretRequest,
+    SetUserSecretRequest, UpdatePresetRequest, WorkloadSecretSource,
 };
 
 #[test]
@@ -93,6 +94,10 @@ fn mesh_contracts_are_owned_by_the_audience_packages() {
         (
             MESH_NODE_SERVICE_SERVICE_NAME,
             "codewire.v1.MeshNodeService",
+        ),
+        (
+            MESH_PEER_SERVICE_SERVICE_NAME,
+            "codewire.v1.MeshPeerService",
         ),
         (
             MESH_INVITE_SERVICE_SERVICE_NAME,

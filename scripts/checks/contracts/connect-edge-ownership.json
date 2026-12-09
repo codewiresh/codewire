@@ -36,6 +36,7 @@
     "codewire.v1.MeshKeyValueService": "mesh",
     "codewire.v1.MeshNetworkService": "mesh",
     "codewire.v1.MeshNodeService": "mesh",
+    "codewire.v1.MeshPeerService": "orchestration",
     "codewire.v1.OrganizationService": "orchestration",
     "codewire.v1.PortService": "orchestration",
     "codewire.v1.PresetService": "orchestration",

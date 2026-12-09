@@ -318,3 +318,21 @@ class IssueSandboxApiTokenResponse(_message.Message):
     server_url: str
     capabilities: _containers.RepeatedScalarFieldContainer[str]
     def __init__(self, token: _Optional[str] = ..., expires_at: _Optional[int] = ..., environment_id: _Optional[str] = ..., org_id: _Optional[str] = ..., server_url: _Optional[str] = ..., capabilities: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class DeliverMeshReplyRequest(_message.Message):
+    __slots__ = ("message_id", "terminal_state", "reply_text", "error_reason")
+    MESSAGE_ID_FIELD_NUMBER: _ClassVar[int]
+    TERMINAL_STATE_FIELD_NUMBER: _ClassVar[int]
+    REPLY_TEXT_FIELD_NUMBER: _ClassVar[int]
+    ERROR_REASON_FIELD_NUMBER: _ClassVar[int]
+    message_id: str
+    terminal_state: str
+    reply_text: str
+    error_reason: str
+    def __init__(self, message_id: _Optional[str] = ..., terminal_state: _Optional[str] = ..., reply_text: _Optional[str] = ..., error_reason: _Optional[str] = ...) -> None: ...
+
+class DeliverMeshReplyResponse(_message.Message):
+    __slots__ = ("delivered",)
+    DELIVERED_FIELD_NUMBER: _ClassVar[int]
+    delivered: bool
+    def __init__(self, delivered: _Optional[bool] = ...) -> None: ...

@@ -1430,6 +1430,27 @@ other. A page learns that a node or an attachment changed from the live event
 stream, never by polling; those events are part of #5115 and #5118, and none
 exists yet.
 
+Target, not shipped (#7478): **Mesh peer messaging and commands** (`MeshPeerService`)
+extend a Mesh Network beyond L4 published ports (`cw network connect`) so peers on
+one Mesh Network — Cloud Sandboxes, BYOM Host VMs, Local VMs, and Trusted Local
+Hosts — can discover each other (`cw network nodes`), send durable messages to
+managed agent conversations (`cw msg`, `cw inbox`, `cw wait --message`) with
+automatic reply-to-inbox delivery, and (when permitted) launch sessions or run
+commands (`cw run`, `cw exec`, terminal `cw msg`), without placing any user
+credential or bearer token inside a guest VM. Each Mesh Network carries a peer
+access policy (`ports`, `managed` by default, or `commands`); an environment may
+narrow its own attachment (`--network-access`, never widen), and a bare
+`--type host` requires an explicit local `--access`. Effective access from peer A
+to peer B is `min(network_access, target_access)`, and cross-user calls on a
+shared organization Mesh Network require `A.creator == B.creator` or an explicit
+`operator`/`owner` grant on B. `codewire-orchestration` enforces live membership,
+revocation, rate (`30/min`, burst `10`), payload (`64 KiB`), in-flight (`16` per
+pair), and reply-chain (`hop_count <= 16`) bounds, stores routing metadata and a
+SHA-256 digest only (never message bodies), and attests sender identity
+server-side. Cloud `standard` Sandboxes authenticate over `/codewire/run/cw-api.sock`
+with host-injected `cwsb_` capabilities (`MeshMessage` / `MeshCommand`); the
+journey is [docs/journeys/agent-mesh.md](docs/journeys/agent-mesh.md).
+
 ### Credentials on the host
 
 The local credential authority (`cw __local-credential-authority`, on

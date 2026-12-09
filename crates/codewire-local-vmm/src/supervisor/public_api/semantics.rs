@@ -119,6 +119,8 @@ const ENVIRONMENT_FIELDS: &[FieldSemantics] = &[
     field(53, "tailscale", ZERO),
     // A local VM is single-user on this host, so visibility stays unspecified/private.
     field(54, "visibility", ZERO),
+    // Per-environment Mesh peer access narrowing (#7478); local VMs report unspecified until Phase 2.
+    field(55, "network_access", ZERO),
 ];
 
 pub(super) const PUBLIC_MESSAGE_SEMANTICS: &[MessageSemantics] = &[

@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
+from .workspace_binding_pb2 import AllocatePeerRelayRequest, AllocatePeerRelayResponse, BindWorkspaceRequest, BindWorkspaceResponse, DeliverMeshReplyRequest, DeliverMeshReplyResponse, IssueIdentityTokenRequest, IssueIdentityTokenResponse, IssueMeshEnrollmentRequest, IssueMeshEnrollmentResponse, IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse, RecordHostKeyRequest, RecordHostKeyResponse, RefreshAccessRequest, RefreshAccessResponse, ReportMeshAttachmentRequest, ReportMeshAttachmentResponse, ReportTailscaleStatusRequest, ReportTailscaleStatusResponse, ReportWakeRequest, ReportWakeResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -63,6 +63,9 @@ class WorkspaceBindingService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def issue_sandbox_api_token(self, request: IssueSandboxApiTokenRequest, ctx: RequestContext[IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse]) -> IssueSandboxApiTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def deliver_mesh_reply(self, request: DeliverMeshReplyRequest, ctx: RequestContext[DeliverMeshReplyRequest, DeliverMeshReplyResponse]) -> DeliverMeshReplyResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -178,6 +181,16 @@ class WorkspaceBindingServiceASGIApplication(ConnectASGIApplication[WorkspaceBin
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.issue_sandbox_api_token,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply": Endpoint.unary(
+                    method=MethodInfo(
+                        name="DeliverMeshReply",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=DeliverMeshReplyRequest,
+                        output=DeliverMeshReplyResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=svc.deliver_mesh_reply,
                 ),
             },
             interceptors=interceptors,
@@ -419,6 +432,26 @@ class WorkspaceBindingServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def deliver_mesh_reply(
+        self,
+        request: DeliverMeshReplyRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeliverMeshReplyResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeliverMeshReply",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=DeliverMeshReplyRequest,
+                output=DeliverMeshReplyResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class WorkspaceBindingServiceSync(Protocol):
     def bind_workspace(self, request: BindWorkspaceRequest, ctx: RequestContext[BindWorkspaceRequest, BindWorkspaceResponse]) -> BindWorkspaceResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -448,6 +481,9 @@ class WorkspaceBindingServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def issue_sandbox_api_token(self, request: IssueSandboxApiTokenRequest, ctx: RequestContext[IssueSandboxApiTokenRequest, IssueSandboxApiTokenResponse]) -> IssueSandboxApiTokenResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def deliver_mesh_reply(self, request: DeliverMeshReplyRequest, ctx: RequestContext[DeliverMeshReplyRequest, DeliverMeshReplyResponse]) -> DeliverMeshReplyResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -561,6 +597,16 @@ class WorkspaceBindingServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.issue_sandbox_api_token,
+                ),
+                "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="DeliverMeshReply",
+                        service_name="codewire.internal.v1.WorkspaceBindingService",
+                        input=DeliverMeshReplyRequest,
+                        output=DeliverMeshReplyResponse,
+                        idempotency_level=IdempotencyLevel.IDEMPOTENT,
+                    ),
+                    function=service.deliver_mesh_reply,
                 ),
             },
             interceptors=interceptors,
@@ -788,6 +834,25 @@ class WorkspaceBindingServiceClientSync(ConnectClientSync):
                 input=IssueSandboxApiTokenRequest,
                 output=IssueSandboxApiTokenResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def deliver_mesh_reply(
+        self,
+        request: DeliverMeshReplyRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> DeliverMeshReplyResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="DeliverMeshReply",
+                service_name="codewire.internal.v1.WorkspaceBindingService",
+                input=DeliverMeshReplyRequest,
+                output=DeliverMeshReplyResponse,
+                idempotency_level=IdempotencyLevel.IDEMPOTENT,
             ),
             headers=headers,
             timeout_ms=timeout_ms,

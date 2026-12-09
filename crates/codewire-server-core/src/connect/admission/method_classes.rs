@@ -225,6 +225,16 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.MeshNodeService/CreateMeshNodeEnrollment", Needs(P::ManageMesh)),
     ("/codewire.v1.MeshNodeService/RedeemMeshNodeEnrollment", Needs(P::ManageMesh)),
 
+    ("/codewire.v1.MeshPeerService/ListMeshPeers", EveryKey),
+    ("/codewire.v1.MeshPeerService/SendMeshMessage", EveryKey),
+    ("/codewire.v1.MeshPeerService/GetMeshMessage", EveryKey),
+    ("/codewire.v1.MeshPeerService/ListSelfSessions", EveryKey),
+    ("/codewire.v1.MeshPeerService/ReadSelfInbox", EveryKey),
+    ("/codewire.v1.MeshPeerService/ExecMeshPeerCommand", EveryKey),
+    ("/codewire.v1.MeshPeerService/LaunchMeshPeerSession", EveryKey),
+    ("/codewire.v1.MeshPeerService/GetMeshNetworkPolicy", EveryKey),
+    ("/codewire.v1.MeshPeerService/UpdateMeshNetworkPolicy", Needs(P::ManageMesh)),
+
     ("/codewire.v1.NetworkPolicyService/CreateNetworkPolicy", Needs(P::WriteNetworkPolicies)),
     ("/codewire.v1.NetworkPolicyService/ListNetworkPolicies", EveryKey),
     ("/codewire.v1.NetworkPolicyService/GetNetworkPolicy", EveryKey),
