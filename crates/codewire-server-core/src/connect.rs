@@ -1116,7 +1116,8 @@ fn is_native_grpc_essence(essence: &str) -> bool {
 
 /// D7: one INFO event per RPC request — service, method, admitted wire
 /// protocol (or `unknown` for a pre-admission rejection), Connect status code,
-/// duration, credential kind, privacy-conscious principal fingerprint,
+/// non-sensitive `google.rpc.ErrorInfo.reason` when present on non-OK unary
+/// errors, duration, credential kind, privacy-conscious principal fingerprint,
 /// server-derived synthetic classification, and user agent. Target
 /// `connect_rpc`.
 async fn log_rpc(req: Request, next: Next) -> Response {
@@ -1153,7 +1154,7 @@ async fn log_rpc(req: Request, next: Next) -> Response {
         .get::<ValidatedRpcProtocol>()
         .map(|protocol| protocol.0)
         .unwrap_or("unknown");
-    let (code, resp) = connect_code_for_response(resp).await;
+    let (code, error_reason, resp) = connect_code_for_response(resp).await;
 
     tracing::info!(
         target: "connect_rpc",
@@ -1161,6 +1162,7 @@ async fn log_rpc(req: Request, next: Next) -> Response {
         method = %method,
         protocol = %protocol,
         code = %code,
+        error_reason = error_reason.as_deref().map(tracing::field::display),
         http_status,
         duration_ms,
         credential = %credential,
@@ -1172,23 +1174,64 @@ async fn log_rpc(req: Request, next: Next) -> Response {
     resp
 }
 
-/// Derives the Connect status code for a served response.
+/// Cap on logged `google.rpc.ErrorInfo.reason` codes so only bounded machine
+/// identifiers reach `connect_rpc` logs.
+const MAX_ERROR_REASON_BYTES: usize = 128;
+
+fn is_safe_error_reason(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= MAX_ERROR_REASON_BYTES
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn extract_error_info_reason(doc: &serde_json::Value) -> Option<String> {
+    use base64::Engine as _;
+
+    let encoded = doc
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find(|detail| {
+            detail
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|type_name| {
+                    type_name == "google.rpc.ErrorInfo"
+                        || type_name.rsplit('/').next() == Some("google.rpc.ErrorInfo")
+                })
+        })?
+        .get("value")?
+        .as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(encoded))
+        .ok()?;
+    let info: codewire_proto::google::rpc::ErrorInfo =
+        buffa::Message::decode_from_slice(&bytes).ok()?;
+    is_safe_error_reason(&info.reason).then_some(info.reason)
+}
+
+/// Derives the Connect status code and optional `google.rpc.ErrorInfo.reason`
+/// for a served response.
 ///
 /// A native-gRPC trailers-only response echoes `grpc-status` in its response
 /// headers, and that canonical status takes precedence over HTTP 200.
 /// Otherwise HTTP 200 is `ok` (streaming end-of-stream errors that exist only
 /// in body trailers are not visible at this layer).
 /// Unary errors are `application/json` Connect error documents, so for
-/// small JSON error bodies the authoritative `code` field is read from the
-/// body (which is then restored untouched); anything else falls back to the
-/// Connect spec's HTTP-to-code table.
-async fn connect_code_for_response(resp: Response) -> (String, Response) {
+/// small JSON error bodies the authoritative `code` and non-sensitive
+/// `ErrorInfo.reason` are read from the body (which is then restored
+/// untouched); anything else falls back to the Connect spec's HTTP-to-code
+/// table.
+async fn connect_code_for_response(resp: Response) -> (String, Option<String>, Response) {
     let status = resp.status();
     if let Some(code) = grpc_code_for_response_headers(resp.headers()) {
-        return (code.to_owned(), resp);
+        return (code.to_owned(), None, resp);
     }
     if status == StatusCode::OK {
-        return ("ok".to_owned(), resp);
+        return ("ok".to_owned(), None, resp);
     }
 
     // Connect unary errors are always small `application/json` documents;
@@ -1212,11 +1255,17 @@ async fn connect_code_for_response(resp: Response) -> (String, Response) {
         let (parts, body) = resp.into_parts();
         match axum::body::to_bytes(body, MAX_ERROR_SNIFF_BYTES as usize).await {
             Ok(bytes) => {
-                let code = serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .ok()
+                let doc = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                let code = doc
+                    .as_ref()
                     .and_then(|v| v.get("code")?.as_str().map(str::to_owned))
                     .unwrap_or_else(|| connect_code_for_http_status(status).to_owned());
-                return (code, Response::from_parts(parts, Body::from(bytes)));
+                let error_reason = doc.as_ref().and_then(extract_error_info_reason);
+                return (
+                    code,
+                    error_reason,
+                    Response::from_parts(parts, Body::from(bytes)),
+                );
             }
             Err(err) => {
                 // The original body is unrecoverable; surface an explicit
@@ -1224,12 +1273,12 @@ async fn connect_code_for_response(resp: Response) -> (String, Response) {
                 tracing::error!(error = %err, "failed to buffer Connect error body");
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                return ("internal".to_owned(), resp);
+                return ("internal".to_owned(), None, resp);
             }
         }
     }
 
-    (connect_code_for_http_status(status).to_owned(), resp)
+    (connect_code_for_http_status(status).to_owned(), None, resp)
 }
 
 fn grpc_code_for_response_headers(headers: &http::HeaderMap) -> Option<&'static str> {
@@ -1510,7 +1559,7 @@ mod tests {
             "application/grpc+proto"
         );
         assert_eq!(grpc.headers().get("grpc-status").unwrap(), "16");
-        let (code, _) = connect_code_for_response(grpc).await;
+        let (code, _, _) = connect_code_for_response(grpc).await;
         assert_eq!(code, "unauthenticated");
     }
 
@@ -1532,7 +1581,7 @@ mod tests {
             response
                 .headers_mut()
                 .insert("grpc-status", HeaderValue::from_str(raw).unwrap());
-            let (code, _) = connect_code_for_response(response).await;
+            let (code, _, _) = connect_code_for_response(response).await;
             assert_eq!(code, expected, "grpc-status {raw}");
         }
     }
@@ -1770,5 +1819,144 @@ mod tests {
             connect_code_for_http_status(StatusCode::GATEWAY_TIMEOUT),
             "deadline_exceeded"
         );
+    }
+
+    #[tokio::test]
+    async fn log_rpc_logs_non_sensitive_error_info_reason_without_message_or_metadata() {
+        use std::io;
+        use std::sync::Mutex;
+        use tower::ServiceExt as _;
+        use tracing::instrument::WithSubscriber as _;
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || SharedWriter(Arc::clone(&writer_buf)))
+            .finish();
+
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let pii_marker = "sensitive-user@example.test";
+        let secret_marker = "cw_synthetic_secret_marker";
+        let router = axum::Router::new()
+            .route(
+                "/codewire.v1.EnvironmentService/CreateEnvironment",
+                axum::routing::post(move || async move {
+                    let wire = app_error_to_wire(
+                        &AppError::Coded {
+                            status: StatusCode::FORBIDDEN,
+                            code: "plan_vm_size_exceeded",
+                            detail: format!("detail for {pii_marker}").into(),
+                        },
+                        Some(secret_marker),
+                    );
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    wire.into_http_response(&headers).map(Body::new)
+                }),
+            )
+            .route(
+                "/codewire.v1.EnvironmentService/ListEnvironments",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        "{}",
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn(log_rpc));
+
+        let refused = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.v1.EnvironmentService/CreateEnvironment")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .expect("request"),
+            )
+            .with_subscriber(dispatch.clone())
+            .await
+            .expect("infallible");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(refused.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let doc: serde_json::Value = serde_json::from_slice(&body).expect("JSON error");
+        assert_eq!(doc["code"], "permission_denied");
+
+        let ok = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/codewire.v1.EnvironmentService/ListEnvironments")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .expect("request"),
+            )
+            .with_subscriber(dispatch)
+            .await
+            .expect("infallible");
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let logs = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
+        let error_line = logs
+            .lines()
+            .find(|line| line.contains("CreateEnvironment"))
+            .unwrap_or_else(|| panic!("missing CreateEnvironment log line:\n{logs}"));
+        assert!(
+            error_line.contains("code=permission_denied"),
+            "unexpected error line: {error_line}"
+        );
+        assert!(
+            error_line.contains("error_reason=PLAN_VM_SIZE_EXCEEDED"),
+            "missing error_reason in line: {error_line}"
+        );
+        assert!(
+            !error_line.contains(pii_marker) && !error_line.contains(secret_marker),
+            "log line leaked detail or metadata: {error_line}"
+        );
+
+        let ok_line = logs
+            .lines()
+            .find(|line| line.contains("ListEnvironments"))
+            .unwrap_or_else(|| panic!("missing ListEnvironments log line:\n{logs}"));
+        assert!(ok_line.contains("code=ok"), "unexpected ok line: {ok_line}");
+        assert!(
+            !ok_line.contains("error_reason"),
+            "OK RPC should not log error_reason: {ok_line}"
+        );
+    }
+
+    #[test]
+    fn extract_error_info_reason_rejects_non_identifier_values() {
+        let unsafe_info = codewire_proto::google::rpc::ErrorInfo {
+            reason: "freeform text with spaces and email@example.test".to_owned(),
+            domain: "codewire.sh".to_owned(),
+            ..Default::default()
+        };
+        let wire = connectrpc::ConnectError::permission_denied("denied").with_detail(
+            connectrpc::ErrorDetail::from_message("google.rpc.ErrorInfo", &unsafe_info),
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&wire.to_json()).expect("JSON");
+        assert_eq!(extract_error_info_reason(&doc), None);
     }
 }

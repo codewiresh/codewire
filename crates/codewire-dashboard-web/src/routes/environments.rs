@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     pin::Pin,
 };
@@ -2513,7 +2514,7 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
         return;
     }
     if !form.has_errors() {
-        let message = create_error_message(error).to_owned();
+        let message = create_error_message(error).into_owned();
         if error.code == ErrorCode::AlreadyExists {
             form.name_error = message;
         } else {
@@ -2522,39 +2523,135 @@ fn apply_create_error(form: &mut EnvironmentCreateFormView, error: &ConnectError
     }
 }
 
-fn create_error_message(error: &ConnectError) -> &'static str {
+const MAX_SAFE_SERVER_MESSAGE_CHARS: usize = 300;
+
+fn safe_server_sentence(error: &ConnectError) -> Option<String> {
+    let raw = error.message.as_deref()?.trim();
+    if raw.is_empty()
+        || raw.chars().count() > MAX_SAFE_SERVER_MESSAGE_CHARS
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut chars = raw.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    let suffix = if raw.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    Some(format!("{}{}{suffix}", first.to_uppercase(), rest))
+}
+
+fn create_error_message(error: &ConnectError) -> Cow<'static, str> {
     match connect_error_reason(error).as_deref() {
         Some("PROJECT_FEATURE_PENDING") => {
-            return "This repository has no saved Sandbox configuration. Enter a workspace image or use a configured repository.";
+            return Cow::Borrowed(
+                "This repository has no saved Sandbox configuration. Enter a workspace image or use a configured repository.",
+            );
         }
-        Some("INVALID_REPO_URL") => return "Enter a valid repository URL.",
+        Some("INVALID_REPO_URL") => return Cow::Borrowed("Enter a valid repository URL."),
         Some("REPO_NOT_FOUND") => {
-            return "The repository was not found. Check the URL and repository access.";
+            return Cow::Borrowed(
+                "The repository was not found. Check the URL and repository access.",
+            );
         }
         Some("REPO_NOT_ACCESSIBLE") => {
-            return "The repository could not be read. Check its URL and repository access.";
+            return Cow::Borrowed(
+                "The repository could not be read. Check its URL and repository access.",
+            );
         }
-        Some("CREDIT_EXHAUSTED") => return page_error("credit"),
-        Some("ORG_NOT_ACTIVATED") => return page_error("activation-pending"),
-        Some("SNAPSHOT_NOT_FOUND") => return page_error("snapshot-not-found"),
-        Some("SNAPSHOT_NOT_READY") => return page_error("snapshot-not-ready"),
-        Some("SNAPSHOTS_UNAVAILABLE") => return page_error("snapshot-unavailable"),
+        Some("CREDIT_EXHAUSTED") => return Cow::Borrowed(page_error("credit")),
+        Some("ORG_NOT_ACTIVATED") => return Cow::Borrowed(page_error("activation-pending")),
+        Some("PLAN_REQUIRED") => {
+            return Cow::Borrowed(
+                "This organization does not have an active plan. Choose a plan on Billing, or create a free local Sandbox with cw create --local.",
+            );
+        }
+        Some("PLAN_VM_SIZE_EXCEEDED") => {
+            return match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(message),
+                None => Cow::Borrowed(
+                    "This Sandbox size exceeds your current plan's limits. Choose a smaller size or upgrade your plan on Billing.",
+                ),
+            };
+        }
+        Some("PLAN_SANDBOX_LIMIT_REACHED") => {
+            return match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(message),
+                None => Cow::Borrowed(
+                    "Your organization has reached its plan's concurrent Sandbox limit. Stop a Sandbox or upgrade your plan on Billing.",
+                ),
+            };
+        }
+        Some("QUOTA_EXCEEDED") => {
+            return match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(format!(
+                    "{message} Stop or delete a Sandbox, or check your limits on Billing."
+                )),
+                None => Cow::Borrowed(page_error("quota")),
+            };
+        }
+        Some("RESOURCE_LIMIT_EXCEEDED") => {
+            return match safe_server_sentence(error) {
+                Some(message) => Cow::Owned(format!(
+                    "{message} Lower the requested CPU or memory, stop another Sandbox, or check your limits on Billing."
+                )),
+                None => Cow::Borrowed(
+                    "This Sandbox exceeds your organization's CPU or memory limit. Lower the requested resources, stop another Sandbox, or check your limits on Billing.",
+                ),
+            };
+        }
+        Some("ORGANIZATION_SUSPENDED") => {
+            return Cow::Borrowed(
+                "This organization is suspended. Contact hello@codewire.sh if you think this is a mistake.",
+            );
+        }
+        Some("CONFIDENTIAL_NOT_ENABLED") => {
+            return Cow::Borrowed("Confidential Sandboxes are not enabled for this organization.");
+        }
+        Some("CONFIDENTIAL_STORAGE_DISABLED") => {
+            return Cow::Borrowed(
+                "Confidential persistent storage is not enabled on this deployment.",
+            );
+        }
+        Some("CONFIDENTIAL_DISK_LIMIT_EXCEEDED") => {
+            return Cow::Borrowed(
+                "Confidential Sandboxes support at most 50 GiB of persistent disk.",
+            );
+        }
+        Some("SYSTEMD_WORKSPACE_NOT_ENABLED") => {
+            return Cow::Borrowed("Systemd workspaces are not enabled for this organization.");
+        }
+        Some("GVISOR_NOT_ENABLED") => {
+            return Cow::Borrowed("gVisor Sandboxes are not enabled for this organization.");
+        }
+        Some("GVISOR_REQUIRES_HOSTED_EGRESS") => {
+            return Cow::Borrowed("gVisor Sandboxes require hosted egress on this deployment.");
+        }
+        Some("SNAPSHOT_NOT_FOUND") => return Cow::Borrowed(page_error("snapshot-not-found")),
+        Some("SNAPSHOT_NOT_READY") => return Cow::Borrowed(page_error("snapshot-not-ready")),
+        Some("SNAPSHOTS_UNAVAILABLE") => return Cow::Borrowed(page_error("snapshot-unavailable")),
         Some("SNAPSHOT_SOURCE_CONFIDENTIAL") => {
-            return "Confidential Sandboxes cannot start from a snapshot.";
+            return Cow::Borrowed("Confidential Sandboxes cannot start from a snapshot.");
         }
         Some("SNAPSHOT_SOURCE_REPOSITORY") => {
-            return "Sandboxes started from a snapshot take their files from the snapshot, not a repository.";
+            return Cow::Borrowed(
+                "Sandboxes started from a snapshot take their files from the snapshot, not a repository.",
+            );
         }
         _ => {}
     }
-    match error.code {
+    Cow::Borrowed(match error.code {
         ErrorCode::InvalidArgument => "The repository or Sandbox options are invalid.",
         ErrorCode::AlreadyExists => "A Sandbox with that name already exists.",
         ErrorCode::FailedPrecondition => "This Sandbox configuration cannot be created yet.",
         ErrorCode::PermissionDenied => "You do not have permission to create this Sandbox.",
+        ErrorCode::ResourceExhausted => page_error("rate-limited"),
         ErrorCode::DeadlineExceeded => "Sandbox creation took too long and was cancelled.",
         _ => "Sandbox creation is temporarily unavailable.",
-    }
+    })
 }
 
 fn indexed_key(key: &str, prefix: &str) -> Option<usize> {
@@ -4823,6 +4920,136 @@ mod tests {
         assert_eq!(form.name_error, "A Sandbox with that name already exists.");
         assert!(form.form_error.is_empty());
         assert!(!form.name_error.contains("untrusted upstream detail"));
+    }
+
+    #[test]
+    fn create_error_message_explains_plan_quota_and_feature_refusal_reasons() {
+        let wire = |status: StatusCode, code: &'static str, detail: &str| {
+            codewire_server_core::connect::app_error_to_wire(
+                &codewire_server_core::AppError::Coded {
+                    status,
+                    code,
+                    detail: detail.to_owned().into(),
+                },
+                None,
+            )
+        };
+
+        let vm_size = wire(
+            StatusCode::FORBIDDEN,
+            "plan_vm_size_exceeded",
+            "Pay as you go allows up to 8 vCPU, 16 GB RAM, and 120 GB disk per sandbox; upgrade your plan on Billing for larger sizes",
+        );
+        let mut form = default_create_form("token".to_owned(), true);
+        apply_create_error(&mut form, &vm_size);
+        assert_eq!(
+            form.form_error,
+            "Pay as you go allows up to 8 vCPU, 16 GB RAM, and 120 GB disk per sandbox; upgrade your plan on Billing for larger sizes."
+        );
+        let vm_size_fallback = wire(
+            StatusCode::FORBIDDEN,
+            "plan_vm_size_exceeded",
+            "line1\nline2",
+        );
+        assert!(create_error_message(&vm_size_fallback).contains("Billing"));
+        assert!(!create_error_message(&vm_size_fallback).contains("line1"));
+
+        let sandbox_limit = wire(
+            StatusCode::FORBIDDEN,
+            "plan_sandbox_limit_reached",
+            "Pay as you go allows up to 5 concurrent sandboxes; stop one or upgrade your plan on Billing",
+        );
+        assert_eq!(
+            create_error_message(&sandbox_limit),
+            "Pay as you go allows up to 5 concurrent sandboxes; stop one or upgrade your plan on Billing."
+        );
+        let sandbox_limit_fallback = wire(StatusCode::FORBIDDEN, "plan_sandbox_limit_reached", "");
+        assert!(create_error_message(&sandbox_limit_fallback).contains("concurrent Sandbox limit"));
+        assert!(create_error_message(&sandbox_limit_fallback).contains("Billing"));
+
+        let quota = wire(
+            StatusCode::FORBIDDEN,
+            "quota_exceeded",
+            "sandbox environment limit reached (2/2)",
+        );
+        assert_eq!(
+            create_error_message(&quota),
+            "Sandbox environment limit reached (2/2). Stop or delete a Sandbox, or check your limits on Billing."
+        );
+        let quota_fallback = wire(StatusCode::FORBIDDEN, "quota_exceeded", "");
+        assert_eq!(create_error_message(&quota_fallback), page_error("quota"));
+
+        let resource_limit = wire(
+            StatusCode::FORBIDDEN,
+            "resource_limit_exceeded",
+            "CPU limit would be exceeded (4000+4000 > 6000 millicores)",
+        );
+        assert_eq!(
+            create_error_message(&resource_limit),
+            "CPU limit would be exceeded (4000+4000 > 6000 millicores). Lower the requested CPU or memory, stop another Sandbox, or check your limits on Billing."
+        );
+        let resource_limit_fallback = wire(StatusCode::FORBIDDEN, "resource_limit_exceeded", "");
+        assert!(create_error_message(&resource_limit_fallback).contains("CPU or memory limit"));
+        assert!(create_error_message(&resource_limit_fallback).contains("Billing"));
+
+        for (status, code, expected_fragment) in [
+            (
+                StatusCode::FORBIDDEN,
+                "organization_suspended",
+                "organization is suspended",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "confidential_not_enabled",
+                "Confidential Sandboxes are not enabled",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "systemd_workspace_not_enabled",
+                "Systemd workspaces are not enabled",
+            ),
+            (
+                StatusCode::PAYMENT_REQUIRED,
+                "plan_required",
+                "does not have an active plan",
+            ),
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "gvisor_not_enabled",
+                "gVisor Sandboxes are not enabled",
+            ),
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "gvisor_requires_hosted_egress",
+                "gVisor Sandboxes require hosted egress",
+            ),
+        ] {
+            let error = wire(status, code, "untrusted upstream detail");
+            let message = create_error_message(&error);
+            assert!(
+                message.contains(expected_fragment),
+                "{code}: got {message:?}, expected {expected_fragment:?}"
+            );
+            assert!(
+                !message.contains("untrusted upstream detail"),
+                "{code}: leaked untrusted detail in {message:?}"
+            );
+            assert_ne!(
+                message, "You do not have permission to create this Sandbox.",
+                "{code}: fell back to generic permission error"
+            );
+        }
+
+        let unmapped_permission = ConnectError::permission_denied("raw denial");
+        assert_eq!(
+            create_error_message(&unmapped_permission),
+            "You do not have permission to create this Sandbox."
+        );
+        let unmapped_rate_limit = ConnectError::resource_exhausted("slow down");
+        assert_eq!(
+            create_error_message(&unmapped_rate_limit),
+            page_error("rate-limited")
+        );
     }
 
     #[test]
