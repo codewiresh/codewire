@@ -152,7 +152,7 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
     .expect_err("PAYG refuses 16 vCPU");
     assert_eq!(coded_code(&err), Some("plan_vm_size_exceeded"));
 
-    // Resize VM-size check admits at the plan cap (100 GB disk) and refuses growth past it (200 GB).
+    // Resize VM-size check admits at the plan cap (120 GB disk) and refuses growth past it (121 / 200 GB).
     admission::check_plan_vm_size_in(
         &mut tx,
         org_id,
@@ -160,10 +160,22 @@ async fn db_plan_allowance_and_quotas_govern_admission() {
         RuntimeBackend::Kubernetes,
         4_000,
         8_192,
-        100,
+        120,
     )
     .await
-    .expect("PAYG resize admits 100 GB disk");
+    .expect("PAYG resize admits 120 GB disk");
+    let err = admission::check_plan_vm_size_in(
+        &mut tx,
+        org_id,
+        CreditEnforcement::On,
+        RuntimeBackend::Kubernetes,
+        4_000,
+        8_192,
+        121,
+    )
+    .await
+    .expect_err("PAYG resize refuses 121 GB disk");
+    assert_eq!(coded_code(&err), Some("plan_vm_size_exceeded"));
     let err = admission::check_plan_vm_size_in(
         &mut tx,
         org_id,
@@ -713,5 +725,63 @@ async fn db_cloud_activation_gates_cloud_compute_and_propagates_on_invite() {
         .execute(pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL; run by the database capability gate"]
+async fn db_default_cloud_sandbox_resources_pass_every_plan_definition() {
+    let fixture = LeaseFixture::seed("synthetic-plan-default-fit").await;
+    let pool = &fixture.pool;
+    let org_id = fixture.id.as_str();
+
+    let plan_keys: Vec<String> =
+        sqlx::query_scalar("SELECT plan_key FROM billing_plan_definitions ORDER BY plan_key")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert!(
+        plan_keys.len() >= 4,
+        "expected seeded billing_plan_definitions rows, got {plan_keys:?}"
+    );
+
+    for plan_key in &plan_keys {
+        upsert_subscription(pool, org_id, plan_key, "active").await;
+        for isolation_tier in ["standard", "gvisor", "confidential"] {
+            let mut spec = codewire_project::ProjectSpec::default();
+            crate::api::create::apply_environment_resource_defaults(&mut spec, isolation_tier);
+            let cpu = i32::try_from(spec.resources.cpu_millicores.expect("default cpu")).unwrap();
+            let mem = i32::try_from(spec.resources.memory_mib.expect("default memory")).unwrap();
+            let disk = i32::try_from(spec.resources.disk_gib.expect("default disk")).unwrap();
+
+            let mut tx = pool.begin().await.unwrap();
+            let result = admission::check_plan_in(
+                &mut tx,
+                org_id,
+                OrgEnvironmentUsage {
+                    active_total: 0,
+                    active_sandbox: 0,
+                    total_cpu: 0,
+                    total_memory_mb: 0,
+                },
+                &QuotaRequest {
+                    credit_enforcement: CreditEnforcement::On,
+                    quota: NO_QUOTA,
+                    env_type: "sandbox",
+                    backend: RuntimeBackend::Kubernetes,
+                    cpu_millicores: cpu,
+                    memory_mb: mem,
+                    disk_gb: disk,
+                },
+            )
+            .await;
+            tx.rollback().await.unwrap();
+            assert!(
+                result.is_ok(),
+                "default {isolation_tier} resources ({cpu}m / {mem}Mi / {disk}Gi) must fit plan {plan_key:?}: {result:?}"
+            );
+        }
+    }
+
     fixture.cleanup().await;
 }

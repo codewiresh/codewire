@@ -1595,7 +1595,7 @@ fn default_memory_mib(isolation_tier: &str) -> u64 {
     }
 }
 
-fn apply_environment_resource_defaults(
+pub(crate) fn apply_environment_resource_defaults(
     spec: &mut codewire_project::ProjectSpec,
     isolation_tier: &str,
 ) {
