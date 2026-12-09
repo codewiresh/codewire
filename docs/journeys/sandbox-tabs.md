@@ -12,7 +12,7 @@ running surface.
 
 ## Where the journey stands
 
-Updated 2026-12-03. Written first; every step is **not yet observed**.
+Updated 2026-12-09. `sandbox-tabs-lifecycle-transitions` partly observed on Dev (Stop detail and inventory flows for `#6952`); all other steps remain **not yet observed**.
 
 | ID | Kind | Dev | Production |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
 | `sandbox-tabs-agent-pi-durable` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-suspend-screen` | not yet observed | not yet observed | not yet observed |
 | `sandbox-tabs-usage-metrics` | not yet observed | not yet observed | not yet observed |
-| `sandbox-tabs-lifecycle-transitions` | not yet observed | not yet observed | not yet observed |
+| `sandbox-tabs-lifecycle-transitions` | not yet observed | partly observed 2026-12-09 (`7f56e5c277`, `codewire/deploy` `7e91b447`, `#6952` Stop detail + inventory flows; Hibernate/Wake not yet observed) | not yet observed |
 
 ## `sandbox-tabs-home`: Tab Home Page on empty Sandbox and `+`
 
@@ -243,7 +243,11 @@ Updated 2026-12-03. Written first; every step is **not yet observed**.
   - Postgres `environments_live_changes` notifies `environment_changes` on `suspended_at`, `hibernated_at`, `hibernate_reason`, `hibernate_fallback_reason`, and `stop_reason` changes, and orchestration writes hibernate metadata before `state = 'stopped'` so `stopped` never flashes before `hibernated`;
   - zero horizontal scroll at 390 px, `capitalsOffset` within 0.75 px on **Wake Sandbox**, and zero CSP violations under `style-src-attr 'none'`.
 - **Gotchas:** no-JS form POSTs keep their 303 redirect fallback, while omitting transitional `?message=` banners on the detail page and stripping `?message=` with `history.replaceState` when JS runs.
-- **Observed:** not yet observed.
+- **Observed:** partly observed on Dev, 2026-12-09, Dev source `7f56e5c277` (`codewire/deploy` `7e91b447`, `promote-dev` idle, `#6952`, `#7022`), in headless Chromium (`1440×900`) as synthetic `e2e@codewire.sh` in org `codewire-dev-e2e` using scratch Sandbox `cw-6952-stop-walk-mxg0z16f` (`8ed7460a-fafa-4b0f-915c-823cafc70da1`):
+  - **Detail page in-place Stop:** clicking **Stop → Stop Sandbox** kept the page in place (zero reload, URL stayed `/codewire-dev-e2e/<id>/` with no `?message=environment-stopping`), rendered `0` `[data-sandbox-action-message]` banners before, during (`+92ms`: pill `stopping`, centered `"Stopping…"`), and after live SSE settlement (`+4898ms`: pill `stopped`, `data-graphic="stopped"`, `"Stopped just now · Files saved"`, **Start Sandbox** visible). Navigating directly to `?message=environment-stopping` stripped `?message=` via `history.replaceState` and rendered `0` `"Sandbox stop requested."` banners.
+  - **Inventory list Stop and auto-dismiss:** stopping from `/codewire-dev-e2e/` stayed on `/codewire-dev-e2e/` with no redirect banner; `[data-inventory-status]` announced `"Stopping cw-6952-stop-walk-mxg0z16f…"`, auto-dismissed at `+3500ms`, then announced `"cw-6952-stop-walk-mxg0z16f stopped."` on live SSE settlement (`+4726ms`) and auto-dismissed at `+3500ms`. Navigating directly to `/codewire-dev-e2e/?message=environment-stopping` showed `"Sandbox stop requested."` and auto-dismissed to empty within 3.5 s. Zero CSP violations. Note: submitting the shared `dialog[data-inventory-stop-dialog]` left the row's `details.cw-menu` open (`environments.js` only closes `form.closest("details[open]")`), so `refreshRow` waited until the row menu closed.
+  - **Teardown:** deleted `8ed7460a-fafa-4b0f-915c-823cafc70da1` by exact ID and verified `activeCount=0` (`baseline=0`).
+  - **Not yet observed:** Hibernate, Wake, `prefers-reduced-motion`, 390 px mobile layout, and Production.
 
 ## `sandbox-tabs-agent-long-conversations`: Long conversation pagination, context usage, Compact, and truncation notices
 
