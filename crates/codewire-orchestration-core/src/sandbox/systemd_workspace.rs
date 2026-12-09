@@ -132,6 +132,12 @@ pub fn bring_up_refusal(
 /// `workspace-systemd`; on `commodity` it requires the configured legacy
 /// repository. Every later Pod renders from this answer as the environment
 /// records it, never from the image again.
+///
+/// For a host-placed environment (`placed_on_host = true`), the host runs its
+/// own local VM runtime image rather than a hosted Kubernetes `standard`
+/// systemd Pod, so the canonical workspace image is never classified as a
+/// hosted systemd workspace; only an explicit legacy systemd-workspace image
+/// is flagged and refused.
 pub fn kind_at_create(
     images: &RuntimeImages,
     image: &str,
@@ -145,6 +151,17 @@ pub fn kind_at_create(
         Some(refusal) => Err(refusal),
         None => Ok(true),
     }
+}
+
+/// [`kind_at_create`] for a host-placed create: only an explicit legacy
+/// systemd-workspace image is treated as a systemd workspace (and then
+/// refused); the canonical default workspace image stays plain because the
+/// host runs its own local VM runtime.
+fn host_kind_at_create(images: &RuntimeImages, image: &str) -> Result<bool, Refusal> {
+    if images.systemd_workspace(image) == SystemdWorkspaceImage::No {
+        return Ok(false);
+    }
+    Err(NEEDS_VM_RUNTIME)
 }
 
 /// What a create records, admitted: `None` for a plain environment, or the
@@ -172,6 +189,7 @@ pub async fn admit_create<'a>(
         .fetch_optional(pool)
         .await?
         .unwrap_or(false),
+        None if create.placed_on_host => host_kind_at_create(images, create.image)?,
         None => kind_at_create(
             images,
             create.image,
@@ -544,6 +562,31 @@ mod tests {
         assert_eq!(
             refusal(&moved, &pinned()),
             Some("systemd_workspace_not_offered")
+        );
+    }
+
+    #[test]
+    fn host_create_allows_canonical_workspace_image_on_standard_and_refuses_legacy_systemd() {
+        let unified = format!(
+            "registry.example.invalid/codewire/workspace@sha256:{}",
+            "0123456789abcdef".repeat(4)
+        );
+        // On a `standard` deployment, the unified workspace image is a systemd
+        // workspace for hosted Pods, but a host runs its own local VM runtime
+        // image and must not be refused as a hosted systemd workspace (#3609).
+        assert_eq!(
+            kind_at_create(&images(), &unified, "standard", "standard"),
+            Ok(true)
+        );
+        assert_eq!(host_kind_at_create(&images(), &unified), Ok(false));
+        assert_eq!(
+            host_kind_at_create(&images(), super::super::canonical_workspace_runtime_image()),
+            Ok(false)
+        );
+        // An explicit legacy systemd-workspace image is still refused on a host.
+        assert_eq!(
+            host_kind_at_create(&images(), &pinned()),
+            Err(NEEDS_VM_RUNTIME)
         );
     }
 }

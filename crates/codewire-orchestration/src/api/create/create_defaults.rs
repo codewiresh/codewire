@@ -30,6 +30,12 @@ pub(super) async fn resolve_create_defaults(
         Some(preset)
     } else if !body.project_spec.preset.is_empty() || !body.project_spec.image.is_empty() {
         resolve_project_preset(pool, org_id, &body.project_spec).await?
+    } else if body.placement_host.is_some() && !body.project_spec.repositories.is_empty() {
+        // An enrolled host always runs its own local VM runtime image, so a
+        // `--repo` create on a host needs neither a preset nor an explicit
+        // `--image` and never falls into hosted repository analysis (#3609).
+        body.project_spec.image = crate::sandbox::canonical_workspace_runtime_image().to_owned();
+        None
     } else if let Some(repository_source) = body
         .project_spec
         .repositories
