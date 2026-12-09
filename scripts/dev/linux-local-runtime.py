@@ -53,11 +53,13 @@ CW_TARGET = "x86_64-unknown-linux-musl"
 CW_TARGETS = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
 KERNEL_RELEASE = "6.18.48-codewire5"
 KERNEL_LIMIT = 64 * 1024 * 1024
+IGVM_LIMIT = 64 * 1024 * 1024
 ZIP_LIMIT = 64 * 1024 * 1024
 # Lock key and installed file name; cw installs executables 0500 and data 0400
 # (crates/codewire-local-vmm/src/artifact.rs).
 EXECUTABLES = (("cloud_hypervisor", "cloud-hypervisor"), ("virtiofsd", "virtiofsd"))
 DATA = (("kernel", "kernel"), ("initramfs", "initramfs"))
+OPTIONAL_DATA = (("igvm", "stage0.igvm"),)
 GUEST_ROOT_HINT = ("build it with scripts/ci/release/build-runtime-guest-root.sh --target "
                    "x86_64-unknown-linux-musl")
 KERNEL_HINT = "build it with scripts/ci/release/build-runtime-kernel.sh --arch x86_64"
@@ -140,6 +142,21 @@ def check_kernel(path: Path) -> bytes:
             "%s is not an x86 bzImage (no boot sector signature or HdrS header); %s" % (path, KERNEL_HINT))
     require(KERNEL_RELEASE.encode() in data[:65536],
             "%s is not the %s kernel; %s" % (path, KERNEL_RELEASE, KERNEL_HINT))
+    return data
+
+
+def check_igvm(path: Path) -> bytes:
+    data = read_input(path, IGVM_LIMIT, "the IGVM firmware")
+    require(len(data) >= 24 and data[:4] == b"IGVM",
+            "%s is not an IGVM image (missing IGVM magic header)" % path)
+    format_version = int.from_bytes(data[4:8], "little")
+    min_offset = 24 if format_version == 1 else 32 if format_version == 2 else 0
+    variable_offset = int.from_bytes(data[8:12], "little")
+    variable_size = int.from_bytes(data[12:16], "little")
+    total_size = int.from_bytes(data[16:20], "little")
+    require(min_offset != 0 and variable_offset >= min_offset and variable_offset % 8 == 0
+            and variable_offset + variable_size <= total_size and total_size == len(data),
+            "%s has an invalid IGVM fixed header or file size" % path)
     return data
 
 
@@ -256,7 +273,7 @@ def put(output: Path, data: bytes) -> dict:
 
 
 def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_zip: Path, cw_runtime: Path,
-         output: Path, revision: str = "", components=(), pins=None) -> bytes:
+         output: Path, revision: str = "", components=(), pins=None, igvm: Path | None = None) -> bytes:
     """Write the linux-x86_64 runtime directory into a new `output`."""
     pins = pins or sources.load_pins()
     host = pins["linux_runtime"]
@@ -267,6 +284,10 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
     executables = {"cloud_hypervisor": cloud_hypervisor(cloud_hypervisor_path, host["cloud_hypervisor"]),
                    "virtiofsd": virtiofsd(virtiofsd_zip, host["virtiofsd"])}
     data = {"kernel": check_kernel(kernel), "initramfs": check_initramfs(initramfs)}
+    optional_data = ()
+    if igvm is not None:
+        data["igvm"] = check_igvm(igvm)
+        optional_data = OPTIONAL_DATA
     revision = source_revision(revision)
     cw_lock, cw_pack = check_cw_runtime(cw_runtime, CW_TARGET, revision)
     require(output.is_absolute(), "--output must be an absolute path: %s" % output)
@@ -276,7 +297,7 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
     for key, name in EXECUTABLES:
         lock[key] = {"path": name, "architecture": ARCHITECTURE, "version": host[key]["version"],
                      **put(output, executables[key])}
-    for key, name in DATA:
+    for key, name in DATA + optional_data:
         lock[key] = {"path": name, "architecture": ARCHITECTURE, **put(output, data[key])}
     target = {"lock": lock, "cw_runtime": {"lock": put(output, cw_lock), "pack": put(output, cw_pack)}}
     if listed:
@@ -290,7 +311,7 @@ def pack(kernel: Path, initramfs: Path, cloud_hypervisor_path: Path, virtiofsd_z
     except release.ReleaseError as error:
         raise PackError("the packed runtime does not verify: %s" % error) from None
     require(loaded is not None and loaded[0] == document, "the packed runtime does not verify")
-    for key, _name in EXECUTABLES + DATA:
+    for key, _name in EXECUTABLES + DATA + optional_data:
         log("%-16s sha256=%s size=%d" % (key, lock[key]["sha256"], lock[key]["size"]))
     log("%-16s sha256=%s size=%d" % ("cw_runtime.pack", target["cw_runtime"]["pack"]["sha256"],
                                      target["cw_runtime"]["pack"]["size"]))
@@ -308,6 +329,8 @@ def main(argv=None) -> int:
     packer.add_argument("--virtiofsd-zip", type=Path, required=True, help="the pinned virtiofsd release zip")
     packer.add_argument("--cw-runtime", type=Path, required=True,
                         help="directory with a sealed x86_64 cw-runtime.lock.json and runtime.pack")
+    packer.add_argument("--igvm", type=Path, default=None,
+                        help="optional IGVM firmware image (stage0.igvm) for confidential SEV-SNP guests")
     packer.add_argument("--components", type=Path, action="append", default=[],
                         help="directory from local_runtime_sources.py fetch; repeatable")
     packer.add_argument("--source-revision", default="", help="the source commit (default: git rev-parse HEAD)")
@@ -320,7 +343,7 @@ def main(argv=None) -> int:
     try:
         if args.command == "pack":
             pack(args.kernel, args.initramfs, args.cloud_hypervisor, args.virtiofsd_zip, args.cw_runtime,
-                 args.output, args.source_revision, args.components)
+                 args.output, args.source_revision, args.components, igvm=args.igvm)
         else:
             revision = source_revision(args.source_revision)
             _lock, data = check_cw_runtime(args.dir, args.target, revision)

@@ -211,6 +211,30 @@ class PackTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.PackError, "already exists"):
             self.pack()
 
+    def test_pack_accepts_optional_igvm_and_rejects_malformed_header(self):
+        igvm = self.base / "stage0.igvm"
+        valid = (
+            b"IGVM"
+            + (1).to_bytes(4, "little")
+            + (24).to_bytes(4, "little")
+            + (16).to_bytes(4, "little")
+            + (64).to_bytes(4, "little")
+            + bytes(64 - 20)
+        )
+        igvm.write_bytes(valid)
+        document = self.pack(igvm=igvm)
+        lock = json.loads(document)["targets"]["linux-x86_64"]["lock"]
+        self.assertEqual(
+            lock["igvm"],
+            {"path": "stage0.igvm", "size": len(valid), "sha256": sha(valid), "architecture": "x86_64"},
+        )
+        self.assertEqual((self.output / "blobs/sha256" / sha(valid)).read_bytes(), valid)
+
+        bad_igvm = self.base / "bad.igvm"
+        bad_igvm.write_bytes(b"NOPE" + bytes(60))
+        with self.assertRaisesRegex(runtime.PackError, "IGVM"):
+            self.pack(output=self.base / "out-bad-igvm", igvm=bad_igvm)
+
     def test_versions_follow_artifact_admission(self):
         artifact = (REPOSITORY / "crates/codewire-local-vmm/src/artifact.rs").read_text()
         for key, constant in (("cloud_hypervisor", "CLOUD_HYPERVISOR_RELEASE"), ("virtiofsd", "VIRTIOFSD_RELEASE")):
@@ -222,7 +246,7 @@ class PackTests(unittest.TestCase):
         decoder = (REPOSITORY / "crates/codewire-cw-release/src/local_runtime.rs").read_text()
         linux_lock = re.search(r"struct LinuxLock \{(.*?)\}", decoder, re.S).group(1)
         self.assertEqual(re.findall(r"(\w+):", linux_lock),
-                         ["schema_version", "cloud_hypervisor", "virtiofsd", "kernel", "initramfs"])
+                         ["schema_version", "cloud_hypervisor", "virtiofsd", "kernel", "initramfs", "igvm"])
 
     def test_cloud_hypervisor_must_be_the_pinned_static_build(self):
         pin = self.inputs.pins["linux_runtime"]["cloud_hypervisor"]

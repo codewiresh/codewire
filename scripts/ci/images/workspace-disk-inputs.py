@@ -30,6 +30,7 @@ from pathlib import Path
 
 EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
 DATA = ("kernel", "initramfs")
+OPTIONAL_DATA = ("igvm",)
 SMOKE = "codewire-local-vmm-smoke"
 DISK_FILES = ({"config.json", "image.raw", "record.json"}, {"config.json", "image.raw", "index.json", "record.json"})
 MAX_LOCK = 64 * 1024
@@ -59,10 +60,12 @@ def lock_entries(runtime):
     require(path.is_file() and not path.is_symlink(), "the runtime has no artifacts.lock file")
     require(path.stat().st_size <= MAX_LOCK, "artifacts.lock is too large")
     lock = json.loads(path.read_text())
-    require(isinstance(lock, dict) and set(lock) == {"schema_version", *EXECUTABLES, *DATA},
-            "artifacts.lock is not exactly Cloud Hypervisor, virtiofsd, the kernel and the guest root")
+    required_keys = {"schema_version", *EXECUTABLES, *DATA}
+    require(isinstance(lock, dict) and required_keys <= set(lock) <= required_keys | set(OPTIONAL_DATA),
+            "artifacts.lock is not Cloud Hypervisor, virtiofsd, the kernel, the guest root and optional IGVM")
     entries = []
-    for key in EXECUTABLES + DATA:
+    present_optional = tuple(key for key in OPTIONAL_DATA if key in lock)
+    for key in EXECUTABLES + DATA + present_optional:
         entry = lock[key]
         name = entry.get("path") if isinstance(entry, dict) else None
         require(isinstance(name, str) and name and "/" not in name and name not in (".", ".."),

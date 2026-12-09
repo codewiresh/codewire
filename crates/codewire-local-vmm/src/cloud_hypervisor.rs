@@ -877,6 +877,7 @@ mod tests {
             virtiofsd: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
+            igvm: None,
         };
         CloudHypervisorConfig::new(
             &artifacts,
@@ -1343,6 +1344,7 @@ mod tests {
             virtiofsd: None,
             kernel: artifact("/artifacts/kernel"),
             initramfs: artifact("/artifacts/initramfs"),
+            igvm: None,
         };
         let generation = "b".repeat(64);
         let unified = CloudHypervisorConfig::new_unified(

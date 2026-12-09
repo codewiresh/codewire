@@ -124,7 +124,7 @@ egress crates/codewire-orchestration-core/src/runtime/kubernetes/own_mode*/** cr
 egress crates/codewire-local-vmm/src/pod_runtime/** crates/codewire-local-vmm/src/pod_runtime/hosted.rs
 egress crates/codewire-local-vmm/src/pod_runtime.rs crates/codewire-local-vmm/src/pod_runtime.rs
 egress crates/codewire-local-vmm/src/artifact* crates/codewire-local-vmm/src/artifact.rs
-egress crates/codewire-local-vmm/src/artifact*/** absent
+egress crates/codewire-local-vmm/src/artifact*/** crates/codewire-local-vmm/src/artifact/igvm.rs
 egress crates/codewire-local-vmm/src/local_https/** crates/codewire-local-vmm/src/local_https/ca.rs
 egress crates/codewire-local-vmm/src/local_https.rs crates/codewire-local-vmm/src/local_https.rs
 egress crates/codewire-local-vmm/src/supervisor/** crates/codewire-local-vmm/src/supervisor/boot_egress.rs

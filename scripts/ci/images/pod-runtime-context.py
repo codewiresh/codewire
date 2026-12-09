@@ -45,6 +45,7 @@ CW_TARGET = "x86_64-unknown-linux-musl"
 # (crates/codewire-local-vmm/src/artifact.rs).
 EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
 DATA = ("kernel", "initramfs")
+OPTIONAL_DATA = ("igvm",)
 MAX_CW = 512 * 1024 * 1024
 
 
@@ -67,8 +68,9 @@ def runtime_target(runtime: Path) -> tuple[dict, str]:
     require(target is not None, "the local runtime has no %s target" % PLATFORM)
     require("cw_runtime" in target, "the %s target has no sealed cw runtime" % PLATFORM)
     lock = target["lock"]
-    require(set(lock) == {"schema_version", *EXECUTABLES, *DATA},
-            "the %s lock is not exactly Cloud Hypervisor, virtiofsd, the kernel and the guest root" % PLATFORM)
+    required_keys = {"schema_version", *EXECUTABLES, *DATA}
+    require(required_keys <= set(lock) <= required_keys | set(OPTIONAL_DATA),
+            "the %s lock is not Cloud Hypervisor, virtiofsd, the kernel, the guest root and optional IGVM" % PLATFORM)
     return target, document["source_revision"]
 
 
@@ -123,7 +125,8 @@ def assemble(runtime: Path, cw: Path | None, output: Path) -> str:
     root.mkdir(mode=0o700)
     artifacts.mkdir(mode=0o700)
     lock = target["lock"]
-    for key in EXECUTABLES + DATA:
+    present_optional = tuple(key for key in OPTIONAL_DATA if key in lock)
+    for key in EXECUTABLES + DATA + present_optional:
         entry = lock[key]
         name = entry["path"]
         require(isinstance(name, str) and name and "/" not in name and name not in (".", ".."),

@@ -277,6 +277,10 @@ struct LinuxLock {
     virtiofsd: Option<VersionedSpec>,
     kernel: Spec,
     initramfs: Spec,
+    /// Optional IGVM firmware image (`stage0.igvm`) for confidential AMD
+    /// SEV-SNP guests. Never `null`, which the packer does not write.
+    #[serde(default, deserialize_with = "present")]
+    igvm: Option<Spec>,
 }
 
 #[derive(Deserialize)]
@@ -385,6 +389,14 @@ impl TargetLock {
                         virtiofsd.size,
                         virtiofsd.sha256.as_str(),
                         virtiofsd.architecture.as_str(),
+                    ));
+                }
+                if let Some(igvm) = &lock.igvm {
+                    specs.push((
+                        igvm.path.as_str(),
+                        igvm.size,
+                        igvm.sha256.as_str(),
+                        igvm.architecture.as_str(),
                     ));
                 }
                 specs

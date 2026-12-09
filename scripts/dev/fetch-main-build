@@ -77,6 +77,7 @@ MAX_RUNTIME_BYTES = 4 * 1024 * 1024 * 1024
 # (crates/codewire-local-vmm/src/artifact.rs; scripts/ci/images/pod-runtime-context.py).
 RUNTIME_EXECUTABLES = ("cloud_hypervisor", "virtiofsd")
 RUNTIME_DATA = ("kernel", "initramfs")
+RUNTIME_OPTIONAL_DATA = ("igvm",)
 RUNTIME_FILES = ("artifacts.lock", "cw-runtime.lock.json", "runtime.pack")
 CW_TARGET = "x86_64-unknown-linux-musl"
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -335,14 +336,16 @@ def check_runtime(entries, source):
     if not isinstance(lock_path, Path):
         raise Refused("the image's runtime has no artifacts.lock")
     lock = release.parse_canonical(lock_path.read_bytes())
-    if not isinstance(lock, dict) or set(lock) != {"schema_version", *RUNTIME_EXECUTABLES, *RUNTIME_DATA}:
-        raise Refused("the runtime's artifacts.lock is not exactly Cloud Hypervisor, virtiofsd, the kernel and the guest root")
+    required_keys = {"schema_version", *RUNTIME_EXECUTABLES, *RUNTIME_DATA}
+    if not isinstance(lock, dict) or not (required_keys <= set(lock) <= required_keys | set(RUNTIME_OPTIONAL_DATA)):
+        raise Refused("the runtime's artifacts.lock is not Cloud Hypervisor, virtiofsd, the kernel, the guest root and optional IGVM")
     modes = {"": 0o700, "artifacts": 0o700}
     for name in RUNTIME_FILES:
         if not isinstance(relative.get(name), Path):
             raise Refused(f"the image's runtime has no {name}")
         modes[name] = 0o400
-    for key in RUNTIME_EXECUTABLES + RUNTIME_DATA:
+    present_optional = tuple(key for key in RUNTIME_OPTIONAL_DATA if key in lock)
+    for key in RUNTIME_EXECUTABLES + RUNTIME_DATA + present_optional:
         entry = lock[key]
         name = entry.get("path") if isinstance(entry, dict) else None
         if not isinstance(name, str) or not name or "/" in name or name in (".", ".."):

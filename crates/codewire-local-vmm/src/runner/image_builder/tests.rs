@@ -201,6 +201,7 @@ fn build_work_sockets_pass_image_build_vm_config_validation() {
         virtiofsd: None,
         kernel: AdmittedArtifact::for_test("/opt/codewire/vmlinux"),
         initramfs: AdmittedArtifact::for_test("/opt/codewire/initramfs.cpio"),
+        igvm: None,
     };
     let assert_valid = |work: &BuildWork| {
         let config = ImageBuildVmConfig::new(

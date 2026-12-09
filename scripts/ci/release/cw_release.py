@@ -744,13 +744,15 @@ def _runtime_lock_files(platform, lock):
             spec(e2fsprogs["dumpe2fs"])
     else:
         require({"schema_version", "cloud_hypervisor", "kernel", "initramfs"} <= set(lock)
-                <= {"schema_version", "cloud_hypervisor", "virtiofsd", "kernel", "initramfs"},
+                <= {"schema_version", "cloud_hypervisor", "virtiofsd", "kernel", "initramfs", "igvm"},
                 "local runtime lock is invalid")
         spec(lock["cloud_hypervisor"], versioned=True)
         spec(lock["kernel"])
         spec(lock["initramfs"])
         if lock.get("virtiofsd") is not None:
             spec(lock["virtiofsd"], versioned=True)
+        if "igvm" in lock:
+            spec(lock["igvm"])
     require(type(lock["schema_version"]) is int and lock["schema_version"] == 1, "local runtime lock is invalid")
     paths = set()
     for value in specs:

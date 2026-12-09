@@ -366,3 +366,49 @@ fn shared_fixtures_agree_with_the_release_scripts() {
         );
     }
 }
+
+#[test]
+fn linux_lock_accepts_optional_igvm_and_rejects_explicit_null() {
+    let mut value = json!({
+        "schema": LOCAL_RUNTIME_SCHEMA,
+        "source_revision": "0".repeat(40),
+        "targets": {
+            "linux-x86_64": {
+                "lock": {
+                    "schema_version": 1,
+                    "cloud_hypervisor": {
+                        "path": "cloud-hypervisor",
+                        "size": 100,
+                        "sha256": digest(1),
+                        "architecture": "x86_64",
+                        "version": "v54.0",
+                    },
+                    "kernel": {
+                        "path": "kernel",
+                        "size": 200,
+                        "sha256": digest(2),
+                        "architecture": "x86_64",
+                    },
+                    "initramfs": {
+                        "path": "initramfs",
+                        "size": 300,
+                        "sha256": digest(3),
+                        "architecture": "x86_64",
+                    },
+                    "igvm": {
+                        "path": "stage0.igvm",
+                        "size": 400,
+                        "sha256": digest(4),
+                        "architecture": "x86_64",
+                    },
+                },
+            },
+        },
+    });
+    let document = decode(&value).unwrap();
+    assert_eq!(document.blobs().len(), 4);
+    assert!(document.blobs().iter().any(|blob| blob.sha256 == digest(4)));
+
+    value["targets"]["linux-x86_64"]["lock"]["igvm"] = json!(null);
+    assert!(decode(&value).is_err());
+}
