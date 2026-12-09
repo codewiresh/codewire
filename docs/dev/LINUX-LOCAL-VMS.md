@@ -26,7 +26,8 @@ The runtime lives in `~/.cache/codewire/local-vmm-v1/`:
 
 | File | What it is |
 | --- | --- |
-| `artifacts/cloud-hypervisor` | Cloud Hypervisor v54.0, the upstream static build |
+| `artifacts/cloud-hypervisor` | Cloud Hypervisor v55.0 (built from pinned upstream source with `igvm,sev_snp,fw_cfg` on `x86_64`; upstream static build on `arm64`) |
+| `artifacts/stage0.igvm` | Oak SEV-SNP `stage0.igvm` firmware image (`x86_64` confidential VMs, optional in `artifacts.lock.json`) |
 | `artifacts/virtiofsd` | virtiofsd v1.14.0, the upstream static build, for direct host folders |
 | `artifacts/kernel` | the Codewire Linux 6.18.48 guest kernel |
 | `artifacts/initramfs` | the Codewire guest root (guest init, BusyBox, runc) |
@@ -115,7 +116,7 @@ and a guest poweroff, and kills its network worker, egress broker and Mesh
 transport to see the VM fail closed. Along the way it checks the VMM's
 confinement and the guest's isolation. Nothing in CI runs it.
 
-Its VMM checks are derived for Cloud Hypervisor v54.0, the exact pinned
+Its VMM checks are derived for Cloud Hypervisor v55.0, the exact pinned
 release, and refuse to run against any other:
 
 - **seccomp:** the VMM runs with exactly one `--seccomp true`. Its main
@@ -564,7 +565,7 @@ still starts after `cw upgrade`, even once its source is deleted, exactly as an
 existing VM does after an upgrade. A disk snapshot holds no VMM state, so it
 does not depend on the Cloud Hypervisor version: running VMs keep the VMM they
 started with until they restart, the next `cw` release carries Cloud
-Hypervisor v54.0, and a snapshot taken from a VM still on the previous one
+Hypervisor v55.0, and a snapshot taken from a VM still on the previous one
 starts on it.
 
 Disk snapshots need this `cw`'s supervisor (protocol 19), on Linux or a Mac

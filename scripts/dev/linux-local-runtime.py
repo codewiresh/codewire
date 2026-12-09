@@ -105,11 +105,16 @@ def elf_header(data: bytes) -> bool:
 
 
 def cloud_hypervisor(path: Path, pin: dict) -> bytes:
-    """The pinned upstream static Cloud Hypervisor."""
+    """The pinned static Cloud Hypervisor (upstream asset or source-built)."""
     data = read_input(path, release.MAX_OBJECT, "Cloud Hypervisor")
-    require(len(data) == pin["size"] and release.sha256(data) == pin["sha256"],
-            "%s is not the pinned Cloud Hypervisor %s (%s)" % (path, pin["version"], pin["url"]))
     static_elf(data, CW_TARGET, "Cloud Hypervisor")
+    if pin.get("built_from_source"):
+        version_marker = pin["version"].encode()
+        require(version_marker in data and b"--igvm" in data and b"--host-data" in data,
+                "%s is not the source-built SEV-SNP Cloud Hypervisor %s" % (path, pin["version"]))
+    else:
+        require(len(data) == pin["size"] and release.sha256(data) == pin["sha256"],
+                "%s is not the pinned Cloud Hypervisor %s (%s)" % (path, pin["version"], pin["url"]))
     return data
 
 

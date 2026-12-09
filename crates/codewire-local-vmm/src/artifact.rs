@@ -29,7 +29,7 @@ mod igvm;
 
 pub const ARTIFACT_LOCK_SCHEMA_VERSION: u32 = 1;
 #[cfg(target_os = "linux")]
-pub const CLOUD_HYPERVISOR_RELEASE: &str = "v54.0";
+pub const CLOUD_HYPERVISOR_RELEASE: &str = "v55.0";
 #[cfg(target_os = "linux")]
 pub const VIRTIOFSD_RELEASE: &str = "v1.14.0";
 #[cfg(target_os = "linux")]
@@ -1464,7 +1464,10 @@ fn expected_virtiofsd_version_output(bytes: &[u8]) -> bool {
 fn expected_cloud_hypervisor_version_output(bytes: &[u8]) -> bool {
     matches!(
         bytes,
-        b"cloud-hypervisor v54.0" | b"cloud-hypervisor v54.0\n"
+        b"cloud-hypervisor v55.0"
+            | b"cloud-hypervisor v55.0\n"
+            | b"cloud-hypervisor v55.0.0"
+            | b"cloud-hypervisor v55.0.0\n"
     )
 }
 

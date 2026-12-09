@@ -43,7 +43,11 @@ PIN_SECTIONS = {"schema", "kernel_builder", "kernel_bc", "guest_root_builder", "
 GUEST_TARGETS = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
 # The Linux target's host programs: lock key -> the release artifact
 # admission requires (crates/codewire-local-vmm/src/artifact.rs).
-LINUX_RUNTIME = {"cloud_hypervisor": "v54.0", "virtiofsd": "v1.14.0"}
+LINUX_RUNTIME = {
+    "cloud_hypervisor": "v55.0",
+    "igvm_stage0": "oak-stage0-8cbdac566f22",
+    "virtiofsd": "v1.14.0",
+}
 TIMEOUT = 120
 
 
@@ -82,8 +86,21 @@ def load_pins(path=PINS):
         if "member" in entry:
             require(isinstance(entry["member"], str) and release.is_hex(entry.get("member_sha256"), 64)
                     and bounded(entry.get("member_size")), f"Linux runtime {name} archive member pin is invalid")
+        elif name == "igvm_stage0":
+            require(bounded(entry.get("size"))
+                    and type(entry.get("cpucount")) is int and 1 <= entry["cpucount"] <= 128
+                    and str(entry.get("buildigvm_url", "")).startswith("https://")
+                    and release.is_hex(entry.get("buildigvm_sha256"), 64)
+                    and bounded(entry.get("output_size"))
+                    and release.is_hex(entry.get("output_sha256"), 64),
+                    f"Linux runtime {name} IGVM pin is invalid")
         else:
             require(bounded(entry.get("size")), f"Linux runtime {name} pin has no size")
+            if entry.get("built_from_source"):
+                features = entry.get("features")
+                require(isinstance(features, list) and features
+                        and all(isinstance(f, str) and f for f in features),
+                        f"Linux runtime {name} source-build features pin is invalid")
     builder = pins["cw_runtime_builder"]
     require(isinstance(builder, dict) and https_pin(builder.get("zig", {}))
             and release._runtime_text(builder.get("cargo_zigbuild"), "."), "cw runtime builder pins are invalid")

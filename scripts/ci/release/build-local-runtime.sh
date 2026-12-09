@@ -169,7 +169,9 @@ cached() {
     0) return 0 ;;
     3) if [ -n "${LOCAL_RUNTIME_BUILD_ONLY:-}" ]; then
          [ "$part" != "$LOCAL_RUNTIME_BUILD_ONLY" ] || return 1
-         [ "$part" != kernel-x86_64 ] || return 2
+         case "$part" in
+           kernel-x86_64|cloud-hypervisor-x86_64|igvm-stage0-x86_64) return 2 ;;
+         esac
          echo "build-local-runtime: $part is not cached and this run builds only $LOCAL_RUNTIME_BUILD_ONLY" >&2
          exit 4
        fi
@@ -282,7 +284,7 @@ check() {
     host_facts
     facts=(--host-facts "$work/host.json")
   fi
-  for part in $( [ "$mode" = linux ] && echo kernel-arm64 kernel-x86_64 ||
+  for part in $( [ "$mode" = linux ] && echo kernel-arm64 kernel-x86_64 cloud-hypervisor-x86_64 igvm-stage0-x86_64 ||
                  echo e2fsprogs-macos git-macos vz-runner-macos ); do
     recipe="$(python3 "$parts" recipe --part "$part" "${facts[@]}")"
     status=0
@@ -475,14 +477,66 @@ x86_64-parts() {
   guest_root x86_64-unknown-linux-musl "$work/initramfs-x86_64.cpio"
 }
 
+linux_part_lookup() {
+  local part="$1" dir="$2" recipe status=0
+  recipe="$(python3 "$parts" recipe --part "$part")"
+  cached "$part" "$recipe" "$dir" || status=$?
+  case "$status" in
+    0) log "$part cached (recipe $recipe)" ;;
+    1) log "$part not cached (recipe $recipe); building it"
+       linux_parts_missing+=("$part") ;;
+    *) log "$part not cached (recipe $recipe); this run builds only $LOCAL_RUNTIME_BUILD_ONLY, so it packs no Linux x86_64 target"
+       linux_target=false ;;
+  esac
+}
+
+cloud_hypervisor_build() {
+  local dir="$work/cloud-hypervisor-x86_64" recipe jobs
+  recipe="$(python3 "$parts" recipe --part cloud-hypervisor-x86_64)"
+  jobs="$(cargo_build_jobs)"
+  mkdir -m 0700 "$work/ch-build"
+  "$release_dir/build-runtime-cloud-hypervisor.sh" \
+    --source-tarball "$work/cloud-hypervisor-src.tar.xz" \
+    --rust-std "$work/rust-std-x86_64-unknown-linux-musl.tar.xz" \
+    --zig "$work/zig.tar.xz" \
+    --zigbuild-tools "$work/rust-cache/tools" \
+    --output "$work/ch-build/out" --jobs "$jobs" \
+    ${job_container_args[@]+"${job_container_args[@]}"}
+  mkdir -m 0700 "$dir"
+  outputs cloud-hypervisor-x86_64 "$work/ch-build/out" "$dir"
+  record cloud-hypervisor-x86_64 "$recipe" "$dir" "$output/linux-x86_64-built"
+  chmod -R u+w "${work:?}/ch-build" 2>/dev/null || true
+  rm -rf "${work:?}/ch-build"
+}
+
+igvm_stage0_build() {
+  local dir="$work/igvm-stage0-x86_64" recipe jobs
+  recipe="$(python3 "$parts" recipe --part igvm-stage0-x86_64)"
+  jobs="$(cargo_build_jobs)"
+  mkdir -m 0700 "$work/igvm-build"
+  "$release_dir/build-runtime-igvm.sh" \
+    --stage0 "$work/stage0_bin" \
+    --buildigvm-tarball "$work/buildigvm.tar.gz" \
+    --output "$work/igvm-build/out" --jobs "$jobs" \
+    ${job_container_args[@]+"${job_container_args[@]}"}
+  mkdir -m 0700 "$dir"
+  outputs igvm-stage0-x86_64 "$work/igvm-build/out" "$dir"
+  record igvm-stage0-x86_64 "$recipe" "$dir" "$output/linux-x86_64-built"
+  chmod -R u+w "${work:?}/igvm-build" 2>/dev/null || true
+  rm -rf "${work:?}/igvm-build"
+}
+
 linux() {
   job_container_args=()
   [ -z "${LOCAL_RUNTIME_JOB_CONTAINER:-}" ] || job_container_args=(--job-container "$LOCAL_RUNTIME_JOB_CONTAINER")
   # The slow parts first: with LOCAL_RUNTIME_NO_BUILD a miss stops here.
   kernels_missing=()
+  linux_parts_missing=()
   linux_target=true
   kernel_lookup arm64 "$output/kernel"
   kernel_lookup x86_64 "$work/kernel-x86_64"
+  linux_part_lookup cloud-hypervisor-x86_64 "$work/cloud-hypervisor-x86_64"
+  linux_part_lookup igvm-stage0-x86_64 "$work/igvm-stage0-x86_64"
 
   # Every pinned download before any build, so an unreachable origin fails
   # the run in minutes, not after the builds.
@@ -495,8 +549,16 @@ linux() {
   done
   fetch "$(pin guest_root_builder protoc url)" "$(pin guest_root_builder protoc sha256)" "$work/protoc.zip"
   fetch "$(pin cw_runtime_builder zig url)" "$(pin cw_runtime_builder zig sha256)" "$work/zig.tar.xz"
-  fetch "$(pin linux_runtime cloud_hypervisor url)" "$(pin linux_runtime cloud_hypervisor sha256)" \
-    "$work/cloud-hypervisor"
+  if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
+    fetch "$(pin linux_runtime cloud_hypervisor url)" "$(pin linux_runtime cloud_hypervisor sha256)" \
+      "$work/cloud-hypervisor-src.tar.xz"
+  fi
+  if [[ " ${linux_parts_missing[*]} " == *" igvm-stage0-x86_64 "* ]]; then
+    fetch "$(pin linux_runtime igvm_stage0 url)" "$(pin linux_runtime igvm_stage0 sha256)" \
+      "$work/stage0_bin"
+    fetch "$(pin linux_runtime igvm_stage0 buildigvm_url)" "$(pin linux_runtime igvm_stage0 buildigvm_sha256)" \
+      "$work/buildigvm.tar.gz"
+  fi
   fetch "$(pin linux_runtime virtiofsd url)" "$(pin linux_runtime virtiofsd sha256)" "$work/virtiofsd.zip"
   python3 "$release_dir/local_runtime_sources.py" fetch --side linux-host --output "$work/host-sources"
   local guest
@@ -518,6 +580,14 @@ linux() {
   # Cargo cache and cargo-zigbuild once first so every build reuses them
   # read-only.
   prepare_rust_cache
+  if [[ " ${linux_parts_missing[*]} " == *" cloud-hypervisor-x86_64 "* ]]; then
+    cloud_hypervisor_build
+    rm -f "$work/cloud-hypervisor-src.tar.xz"
+  fi
+  if [[ " ${linux_parts_missing[*]} " == *" igvm-stage0-x86_64 "* ]]; then
+    igvm_stage0_build
+    rm -f "$work/stage0_bin" "$work/buildigvm.tar.gz"
+  fi
   if [ -n "${LOCAL_RUNTIME_LINUX_X86_64_ONLY:-}" ]; then
     [ "$linux_target" = true ] || die "the Linux x86_64 target cannot be packed without its kernel"
     side_by_side x86_64-parts
@@ -540,7 +610,8 @@ linux() {
   python3 "$root/scripts/dev/linux-local-runtime.py" pack \
     --kernel "$work/kernel-x86_64/vmlinuz-$(pin sources linux version)-codewire6" \
     --initramfs "$work/initramfs-x86_64.cpio" \
-    --cloud-hypervisor "$work/cloud-hypervisor" --virtiofsd-zip "$work/virtiofsd.zip" \
+    --igvm "$work/igvm-stage0-x86_64/stage0.igvm" \
+    --cloud-hypervisor "$work/cloud-hypervisor-x86_64/cloud-hypervisor" --virtiofsd-zip "$work/virtiofsd.zip" \
     --cw-runtime "$work/cw-runtime-x86_64" \
     --components "$output/sources" --components "$work/host-sources" \
     --source-revision "$source_sha" --output "$output/linux-x86_64"

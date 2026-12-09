@@ -86,7 +86,7 @@ class RecipeTest(unittest.TestCase):
         # the inputs they had before the Linux kernel joined the cache.
         for name in ("e2fsprogs-macos", "git-macos"):
             self.assertNotIn("arch", parts.PARTS[name])
-        self.assertEqual(parts.SIDE_PARTS, {"linux": ("kernel-arm64", "kernel-x86_64"),
+        self.assertEqual(parts.SIDE_PARTS, {"linux": ("kernel-arm64", "kernel-x86_64", "cloud-hypervisor-x86_64", "igvm-stage0-x86_64"),
                                             "macos": ("e2fsprogs-macos", "git-macos", "vz-runner-macos")})
         script = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
         for side, names in parts.SIDE_PARTS.items():
@@ -448,7 +448,7 @@ class BuildScriptTest(unittest.TestCase):
         script = (ROOT / "scripts/ci/release/build-local-runtime.sh").read_text()
         cached = script.split("\ncached() {\n", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('[ "$part" != "$LOCAL_RUNTIME_BUILD_ONLY" ] || return 1', cached)
-        self.assertIn('[ "$part" != kernel-x86_64 ] || return 2', cached)
+        self.assertIn('kernel-x86_64|cloud-hypervisor-x86_64|igvm-stage0-x86_64) return 2 ;;', cached)
         self.assertIn("this run builds only $LOCAL_RUNTIME_BUILD_ONLY\" >&2\n         exit 4", cached)
         linux = script.split("\nlinux() {\n", 1)[1].split("\n}\n", 1)[0]
         self.assertIn('  [ "$linux_target" = true ] || return 0\n', linux)
@@ -524,7 +524,8 @@ class GuestRootBuilderTest(unittest.TestCase):
     """The guest root builds in its pinned container, never on the runner's toolchain."""
 
     RUNNER_SCRIPTS = ("build-local-runtime.sh", "build-runtime-kernel.sh", "build-runtime-guest-root.sh",
-                      "build-runtime-cw.sh", "runtime-container.sh")
+                      "build-runtime-cw.sh", "build-runtime-cloud-hypervisor.sh", "build-runtime-igvm.sh",
+                      "runtime-container.sh")
 
     def test_the_runner_toolchain_is_never_changed(self):
         # The CI runner's Rust toolchain is sealed; a rustup change fails only
@@ -1703,12 +1704,19 @@ class SourcesTest(unittest.TestCase):
         self.assertIn(f'pub const CLOUD_HYPERVISOR_RELEASE: &str = "{host["cloud_hypervisor"]["version"]}";',
                       artifact)
         self.assertIn(f'pub const VIRTIOFSD_RELEASE: &str = "{host["virtiofsd"]["version"]}";', artifact)
-        # The exact Cloud Hypervisor every Linux qualification ran.
+        # Cloud Hypervisor v55.0 is built from the pinned vendored source tarball
+        # with KVM SEV-SNP, IGVM, and fw_cfg enabled, and cached as a slow part.
         smoke = (ROOT / "scripts/ci/verify/smoke-local-vmm-cloud-hypervisor.sh").read_text()
-        self.assertIn(f"readonly REQUIRED_CH_SHA256='{host['cloud_hypervisor']['sha256']}'", smoke)
-        self.assertIn(f"readonly REQUIRED_CH_SIZE='{host['cloud_hypervisor']['size']}'", smoke)
+        self.assertIn(f"readonly REQUIRED_CH_VERSION='{host['cloud_hypervisor']['version']}'", smoke)
+        self.assertTrue(host["cloud_hypervisor"]["built_from_source"])
+        self.assertEqual(host["cloud_hypervisor"]["features"],
+                         ["io_uring", "kvm", "igvm", "sev_snp", "fw_cfg"])
         self.assertEqual(host["cloud_hypervisor"]["url"], "https://github.com/cloud-hypervisor/cloud-hypervisor/"
-                                                          "releases/download/v54.0/cloud-hypervisor-static")
+                                                          "releases/download/v55.0/cloud-hypervisor-v55.0.tar.xz")
+        self.assertEqual(host["igvm_stage0"]["cpucount"], 128)
+        self.assertEqual(host["igvm_stage0"]["output_size"], 414120)
+        self.assertEqual(host["igvm_stage0"]["output_sha256"],
+                         "1f948fb233655a151d443f0790addc8ca1a15ec0265c0927745956ed9c003594")
         self.assertEqual(host["virtiofsd"]["member"], "target/x86_64-unknown-linux-musl/release/virtiofsd")
         self.assertTrue(host["virtiofsd"]["url"].startswith("https://gitlab.com/-/project/21523468/uploads/"))
         self.assertEqual(host["virtiofsd"]["release"], "https://gitlab.com/virtio-fs/virtiofsd/-/releases/v1.14.0")

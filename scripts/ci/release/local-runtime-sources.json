@@ -70,12 +70,33 @@
   },
   "linux_runtime": {
     "cloud_hypervisor": {
-      "version": "v54.0",
-      "origin": "the upstream release asset cloud-hypervisor-static: a static musl x86_64 build, the exact binary every Linux qualification ran",
-      "release": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/v54.0",
-      "url": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-static",
-      "size": 7365360,
-      "sha256": "4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b"
+      "version": "v55.0",
+      "built_from_source": true,
+      "features": [
+        "io_uring",
+        "kvm",
+        "igvm",
+        "sev_snp",
+        "fw_cfg"
+      ],
+      "origin": "static x86_64-unknown-linux-musl build from the vendored upstream v55.0 source tarball with KVM SEV-SNP, IGVM, and fw_cfg enabled (build-runtime-cloud-hypervisor.sh)",
+      "release": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/tag/v55.0",
+      "url": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-v55.0.tar.xz",
+      "size": 32738340,
+      "sha256": "20cdf2d0cc5ff73d35ee978dab352563ccac78f83d14c686e204c07497771208"
+    },
+    "igvm_stage0": {
+      "version": "oak-stage0-8cbdac566f22",
+      "origin": "pinned Oak stage0_bin from Cloud Hypervisor v55.0 KVM CVM test_assets.yaml, packaged into 128-vCPU SEV-SNP stage0.igvm by pinned buildigvm (build-runtime-igvm.sh)",
+      "release": "https://github.com/project-oak/oak",
+      "url": "https://storage.googleapis.com/oak-files/sha2-256:8cbdac566f22b71d2209bba951f5679b22155e25599f81053be5e5bbae9b2ed5",
+      "size": 524288,
+      "sha256": "8cbdac566f22b71d2209bba951f5679b22155e25599f81053be5e5bbae9b2ed5",
+      "cpucount": 128,
+      "buildigvm_url": "https://gitlab.com/qemu-project/buildigvm/-/archive/58264592c62ca8828de4874870de0fd2e8ae3dbf/buildigvm-58264592c62ca8828de4874870de0fd2e8ae3dbf.tar.gz",
+      "buildigvm_sha256": "70aa1b419f232b06d3655e3b1ae76aeda42e76240609e361b69ba2cc1c9eb1f4",
+      "output_size": 414120,
+      "output_sha256": "1f948fb233655a151d443f0790addc8ca1a15ec0265c0927745956ed9c003594"
     },
     "virtiofsd": {
       "version": "v1.14.0",
@@ -237,10 +258,10 @@
       "sha256": "26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3"
     },
     "cloud-hypervisor": {
-      "version": "54.0",
+      "version": "55.0",
       "license": "Apache-2.0 AND BSD-3-Clause",
-      "url": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.0/cloud-hypervisor-v54.0.tar.xz",
-      "sha256": "72681ec9c85fe7a456f21eb9e716c690ff1e16a154e396fb8d0cc42e89b3db7f",
+      "url": "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-v55.0.tar.xz",
+      "sha256": "20cdf2d0cc5ff73d35ee978dab352563ccac78f83d14c686e204c07497771208",
       "note": "the upstream release source, with every crate it builds vendored"
     },
     "virtiofsd": {

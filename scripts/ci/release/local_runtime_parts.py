@@ -69,6 +69,35 @@ PARTS = {
         "executables": (),
         "host": False,
     },
+    "cloud-hypervisor-x86_64": {
+        "files": (
+            "scripts/ci/release/build-runtime-cloud-hypervisor.sh",
+            "scripts/ci/release/runtime-container.sh",
+        ),
+        "pins": (
+            ("guest_root_builder", "image"),
+            ("guest_root_builder", "rust_std", "x86_64-unknown-linux-musl"),
+            ("cw_runtime_builder",),
+            ("linux_runtime", "cloud_hypervisor"),
+            ("sources", "cloud-hypervisor"),
+        ),
+        "outputs": ("cloud-hypervisor",),
+        "executables": ("cloud-hypervisor",),
+        "host": False,
+    },
+    "igvm-stage0-x86_64": {
+        "files": (
+            "scripts/ci/release/build-runtime-igvm.sh",
+            "scripts/ci/release/runtime-container.sh",
+        ),
+        "pins": (
+            ("guest_root_builder", "image"),
+            ("linux_runtime", "igvm_stage0"),
+        ),
+        "outputs": ("stage0.igvm",),
+        "executables": (),
+        "host": False,
+    },
     "e2fsprogs-macos": {
         "files": ("scripts/dev/macos-ext4-tool.py", "scripts/dev/macos-command-owner.py"),
         "pins": (("sources", "e2fsprogs"),),
@@ -102,7 +131,7 @@ PARTS = {
     },
 }
 # The slow parts each side of build-local-runtime.sh takes from the cache.
-SIDE_PARTS = {"linux": ("kernel-arm64", "kernel-x86_64"),
+SIDE_PARTS = {"linux": ("kernel-arm64", "kernel-x86_64", "cloud-hypervisor-x86_64", "igvm-stage0-x86_64"),
               "macos": ("e2fsprogs-macos", "git-macos", "vz-runner-macos")}
 # What a record may say about the run that built its part: the release source
 # and version, the run, and the runners that built and signed it, and Apple's

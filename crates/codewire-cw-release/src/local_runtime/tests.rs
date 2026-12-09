@@ -207,7 +207,7 @@ fn a_linux_lock_is_checked_by_its_target_architecture() {
     let linux = |arch: &str| {
         json!({
             "schema_version": 1,
-            "cloud_hypervisor": {"path": "cloud-hypervisor", "size": 1, "sha256": digest(11), "architecture": arch, "version": "v54.0"},
+            "cloud_hypervisor": {"path": "cloud-hypervisor", "size": 1, "sha256": digest(11), "architecture": arch, "version": "v55.0"},
             "kernel": {"path": "kernel", "size": 2, "sha256": digest(12), "architecture": arch},
             "initramfs": {"path": "initramfs", "size": 3, "sha256": digest(13), "architecture": arch},
         })
@@ -381,7 +381,7 @@ fn linux_lock_accepts_optional_igvm_and_rejects_explicit_null() {
                         "size": 100,
                         "sha256": digest(1),
                         "architecture": "x86_64",
-                        "version": "v54.0",
+                        "version": "v55.0",
                     },
                     "kernel": {
                         "path": "kernel",

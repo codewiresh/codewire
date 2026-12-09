@@ -44,16 +44,18 @@ fn lock_json() -> Vec<u8> {
 #[test]
 fn version_probe_accepts_exact_v54_release_output_only() {
     for accepted in [
-        b"cloud-hypervisor v54.0".as_slice(),
-        b"cloud-hypervisor v54.0\n".as_slice(),
+        b"cloud-hypervisor v55.0".as_slice(),
+        b"cloud-hypervisor v55.0\n".as_slice(),
+        b"cloud-hypervisor v55.0.0".as_slice(),
+        b"cloud-hypervisor v55.0.0\n".as_slice(),
     ] {
         assert!(expected_cloud_hypervisor_version_output(accepted));
     }
     for rejected in [
         b"cloud-hypervisor v53.0\n".as_slice(),
         b"cloud-hypervisor v54.1".as_slice(),
-        b"cloud-hypervisor v54.0\nMigration Protocol Versions: 0\n".as_slice(),
-        b"cloud-hypervisor v54.0\nunexpected\n".as_slice(),
+        b"cloud-hypervisor v55.0\nMigration Protocol Versions: 0\n".as_slice(),
+        b"cloud-hypervisor v55.0\nunexpected\n".as_slice(),
     ] {
         assert!(!expected_cloud_hypervisor_version_output(rejected));
     }
@@ -85,7 +87,7 @@ fn lock_rejects_unknown_fields() {
             "size": 1,
             "sha256": "a".repeat(64),
             "architecture": "x86_64",
-            "version": "v54.0",
+            "version": "v55.0",
             "surprise": true
         },
         "kernel": {

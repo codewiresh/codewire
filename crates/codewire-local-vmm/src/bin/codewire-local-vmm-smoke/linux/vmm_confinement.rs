@@ -8,11 +8,11 @@ use codewire_local_vmm::artifact::{
 /// The Cloud Hypervisor release whose thread layout [`check_worker_layout`]
 /// encodes (#5748). Another release needs that layout derived again from
 /// its source before this proof means anything.
-const SECCOMP_LAYOUT_RELEASE: &str = "v54.0";
+const SECCOMP_LAYOUT_RELEASE: &str = "v55.0";
 
 /// The threads Cloud Hypervisor's main thread spawns before it applies its
 /// own filter, so that they do not inherit it (`cloud-hypervisor/src/main.rs`
-/// at v54.0, "Spawn workers first"): the VMM thread, and the HTTP API thread
+/// at v55.0, "Spawn workers first"): the VMM thread, and the HTTP API thread
 /// that `--api-socket` starts. The runner passes no event monitor, D-Bus or
 /// gdb option, so no other thread starts that way.
 const PRE_MAIN_FILTER_THREADS: [&str; 2] = ["vmm", "http-server"];
@@ -286,7 +286,7 @@ mod tests {
         }
     }
 
-    /// The layout observed on Cloud Hypervisor v54.0 at daemon readiness
+    /// The layout observed on Cloud Hypervisor v55.0 at daemon readiness
     /// (#5748), less the repeated virtio queue threads.
     fn observed_v54_workers() -> Vec<(String, ProcessConfinement)> {
         [

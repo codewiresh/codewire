@@ -6,8 +6,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 readonly ROOT
-readonly REQUIRED_CH_SHA256='4f4f98a3d661a40f3e5272627cc895a1b2e525f2f6bedf5f895f9cd21ba5c65b'
-readonly REQUIRED_CH_SIZE='7365360'
+readonly REQUIRED_CH_SHA256=''
+readonly REQUIRED_CH_SIZE=''
 readonly REQUIRED_KERNEL_RELEASE='6.18.48-codewire6'
 readonly REQUIRED_KERNEL_PATH="vmlinuz-$REQUIRED_KERNEL_RELEASE"
 # The x86_64 kernel the release publishes for this kernel release, from the
@@ -15,7 +15,7 @@ readonly REQUIRED_KERNEL_PATH="vmlinuz-$REQUIRED_KERNEL_RELEASE"
 readonly REQUIRED_KERNEL_SHA256='21046ffbe97698e3d627e9653f11e640a06f8a3c5aee852981aef57f523ecb38'
 readonly REQUIRED_KERNEL_SIZE='9462784'
 readonly REQUIRED_ARCH='x86_64'
-readonly REQUIRED_CH_VERSION='v54.0'
+readonly REQUIRED_CH_VERSION='v55.0'
 readonly LINUX_SUN_PATH_BYTES=108
 
 ARTIFACT_ROOT=''

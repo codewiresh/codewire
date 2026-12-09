@@ -1926,7 +1926,7 @@ async fn publish_checkpoint_with_catalog(
         source_generation: 3,
         vsock_cid: 7,
         vmm: crate::supervisor::checkpoints::VmmPin {
-            version: "v54.0".to_owned(),
+            version: "v55.0".to_owned(),
             sha256: "c".repeat(64),
         },
         guest_checkpoint_abi: codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI,
@@ -2246,7 +2246,7 @@ fn a_checkpoint_manifest_must_name_its_own_kind_and_memory() {
         source_generation: 1,
         vsock_cid: 3,
         vmm: crate::supervisor::checkpoints::VmmPin {
-            version: "v54.0".to_owned(),
+            version: "v55.0".to_owned(),
             sha256: "a".repeat(64),
         },
         guest_checkpoint_abi: codewire_vmm_guest_probe::GUEST_CHECKPOINT_ABI,
