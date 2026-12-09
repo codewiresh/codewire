@@ -683,7 +683,7 @@ jobs:
     # Medium, not light (infra#1534): it needs Docker (DinD) and the warm Rust
     # cache at /ci-cache, which the cloud light runner has neither of.
     name: Standard verification
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') }}
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || ((contains(needs.verification-selection.outputs.selection, '|web|') || contains(needs.verification-selection.outputs.selection, '|docs|') || contains(needs.verification-selection.outputs.selection, '|ios|')) && (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL')) }}
     enable-openid-connect: true
     timeout-minutes: 30
     needs: [verification-selection]
@@ -805,7 +805,7 @@ jobs:
     # them behind language and SDK verification. These checks still need the
     # dependency egress and compute budget intentionally absent from the light runner.
     name: Tooling / delivery contract verification
-    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') }}
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && (vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM') || ((contains(needs.verification-selection.outputs.selection, '|workspace_agents|') || contains(needs.verification-selection.outputs.selection, '|security|')) && (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM') || (vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL || 'unset-CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL')) }}
     timeout-minutes: 30
     needs: [verification-selection]
     if: ${{ needs.verification-selection.outputs.tooling_expected == 'true' }}

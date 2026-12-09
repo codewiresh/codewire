@@ -18,6 +18,12 @@ def by_trust(trusted: str, untrusted: str) -> str:
             f"|| (vars.{untrusted} || 'unset-{untrusted}') }}}}")
 
 
+def by_trust_or_docker(trusted: str, docker_untrusted: str, parallel_untrusted: str, docker_cond: str) -> str:
+    return (f"${{{{ {MAIN_PUSH} && (vars.{trusted} || 'unset-{trusted}') "
+            f"|| ({docker_cond} && (vars.{docker_untrusted} || 'unset-{docker_untrusted}') "
+            f"|| (vars.{parallel_untrusted} || 'unset-{parallel_untrusted}')) }}}}")
+
+
 UNTRUSTED_LIGHT = one("CODEWIRE_CI_RUNNER_UNTRUSTED_LIGHT")
 TRUSTED_LIGHT = one("CODEWIRE_CI_RUNNER_TRUSTED_LIGHT")
 # The small jobs every run starts and ends on (the gate, selection, the
@@ -32,6 +38,21 @@ HEAVY = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_HEAVY", "CODEWIRE_CI_RUNNER_UNTRUST
 MEDIUM = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM", "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM")
 # Warm medium-parallel VM for non-Docker PR/merge-queue medium jobs (infra#1534 Wave 5 Option B).
 MEDIUM_PARALLEL = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM", "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL")
+# Conditional medium routing (infra#3309): PR/MQ runs without Docker families
+# route to the 8-slot medium-parallel warm VM (docker_host="-"), reserving the 2
+# ephemeral Docker medium slots for web/docs/ios/workspace-agents/security and service tests.
+MEDIUM_STANDARD = by_trust_or_docker(
+    "CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM",
+    "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM",
+    "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL",
+    "(contains(needs.verification-selection.outputs.selection, '|web|') || contains(needs.verification-selection.outputs.selection, '|docs|') || contains(needs.verification-selection.outputs.selection, '|ios|'))",
+)
+MEDIUM_TOOLING = by_trust_or_docker(
+    "CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM",
+    "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM",
+    "CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM_PARALLEL",
+    "(contains(needs.verification-selection.outputs.selection, '|workspace_agents|') || contains(needs.verification-selection.outputs.selection, '|security|'))",
+)
 KIND = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_KIND", "CODEWIRE_CI_RUNNER_UNTRUSTED_KIND")
 # Compile once (infra#1632): main on trusted Heavy, every other run on the build runner.
 BUILD = by_trust("CODEWIRE_CI_RUNNER_TRUSTED_BUILD", "CODEWIRE_CI_RUNNER_UNTRUSTED_BUILD")

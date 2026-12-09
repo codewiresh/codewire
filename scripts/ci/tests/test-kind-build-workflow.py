@@ -1063,6 +1063,10 @@ class MainPushDeferralContractTests(unittest.TestCase):
         self.assertEqual(actions_value(medium, self.context("push") | {
             "vars.CODEWIRE_CI_RUNNER_UNTRUSTED_MEDIUM": "untrusted-medium-label"}),
             "unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM")
+        # Conditional medium routing (infra#3309): Standard and Tooling use
+        # the 8-slot medium-parallel warm VM unless a Docker family is selected.
+        self.assertEqual(self.workflow["jobs"]["standard"]["runs-on"], runners.MEDIUM_STANDARD)
+        self.assertEqual(self.workflow["jobs"]["tooling"]["runs-on"], runners.MEDIUM_TOOLING)
         # Compile once (infra#1632): a main push compiles on the main build
         # runner and never on the pull request one or on Heavy; a pull request
         # never on the main build runner.

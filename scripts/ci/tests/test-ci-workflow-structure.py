@@ -86,7 +86,7 @@ TRUSTED_STEPS = {"select": ("scripts/ci/select/select-verification.sh", "scripts
                  "receipt": ("scripts/ci/receipts/verify-tested-tree-receipt.sh",),
                  "dispatch": ("scripts/ci/select/emit-verification-matrices.sh",)}
 # A metal guest bounds its Cargo jobs by its memory; a build runner sizes its own.
-METAL = {runners.MEDIUM, runners.MEDIUM_PARALLEL, runners.HEAVY}
+METAL = {runners.MEDIUM, runners.MEDIUM_PARALLEL, runners.MEDIUM_STANDARD, runners.MEDIUM_TOOLING, runners.HEAVY}
 BUILD = {runners.BUILD, runners.CHECKS}
 # Kind runs on the cloud Heavy label until it runs in a metal guest.
 CLOUD = {runners.KIND}
@@ -481,7 +481,7 @@ def workflow_errors(name, text):
         drift_exception = not drift
     for job_name, job in jobs.items():
         runner = job.get("runs-on")
-        if not isinstance(runner, str) or not RUNNER_EXPRESSION.fullmatch(runner):
+        if not isinstance(runner, str) or (runner not in KNOWN_RUNNERS and not RUNNER_EXPRESSION.fullmatch(runner)):
             errors.append(f"{name} {job_name} runs on {runner!r}, not a repository-variable runner expression")
         # A run a pull request can start reaches a trusted-only runner by no
         # job: a by-trust expression is its only way there, for a push to main.
