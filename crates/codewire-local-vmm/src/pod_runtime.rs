@@ -42,6 +42,7 @@ use crate::{CloudHypervisorRunner, CreateVmRequest, RunnerConfig, RunnerError};
 mod api_proxy;
 mod baked_catalog;
 pub mod confidential;
+mod egress_signal;
 mod guest_log;
 mod hibernate;
 mod hosted;
@@ -52,6 +53,7 @@ mod suspend;
 mod tailnet;
 #[cfg(test)]
 mod tests;
+mod until_stop;
 pub use api_proxy::bind_host_api_proxy_listener;
 pub use baked_catalog::prepare_baked_catalog;
 use codewire_vmm_guest_probe::image_disk::BuildId;
@@ -64,6 +66,7 @@ pub use tailnet::{
     HostTailnetContext, HostTailnetFuture, HostTailnetLauncher, WakeVmFn,
     bind_exclusive_tailnet_udp, bind_exclusive_udp_at, connect_guest_ssh,
 };
+use until_stop::run_until_stop;
 
 /// The runtime image's own artifacts: Cloud Hypervisor, the guest kernel and
 /// the guest root, with the lock that pins them.
@@ -1258,74 +1261,6 @@ async fn boot_and_wait(
         stop,
     )
     .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_until_stop(
-    runner: &CloudHypervisorRunner,
-    engine_root: &Path,
-    mut running: crate::runner::RunningVm,
-    suspender: Arc<suspend::Suspender<crate::runner::SuspendControl>>,
-    hibernate_control: Arc<hibernate::HibernateControl>,
-    control_tasks: Vec<tokio::task::JoinHandle<()>>,
-    published_tasks: Vec<tokio::task::JoinHandle<()>>,
-    host_tailnet: Option<tailnet::HostTailnetGuard>,
-    settings: &PodSettings,
-    image: &AdmittedImage,
-    paths: &PodPaths,
-    mut stop: std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
-) -> Result<(), PodRuntimeError> {
-    let exit = loop {
-        tokio::select! {
-            () = &mut stop => {
-                if hibernate_control.is_armed() {
-                    if let Some(guard) = host_tailnet {
-                        guard.stop();
-                    }
-                    return perform_hibernate(
-                        runner,
-                        engine_root,
-                        &mut running,
-                        &suspender,
-                        control_tasks,
-                        published_tasks,
-                        settings,
-                        image,
-                        paths,
-                    )
-                    .await;
-                }
-                eprintln!("standard runtime: stopping the VM");
-                // A paused VM is woken first, so the guest shuts down cleanly.
-                break suspend::stop_awake(
-                    &suspender,
-                    tokio::time::timeout(STOP_TIMEOUT, running.stop()),
-                )
-                .await
-                .unwrap_or(Ok(ExitClass::StillRunning))?;
-            }
-            () = tokio::time::sleep(EXIT_POLL) => {
-                let exit = running.try_exit()?;
-                if exit != ExitClass::StillRunning {
-                    break exit;
-                }
-                suspender.write_state_when_due().await;
-                suspender.refresh().await?;
-            }
-        }
-    };
-    if let Some(guard) = host_tailnet {
-        guard.stop();
-    }
-    for task in control_tasks.into_iter().chain(published_tasks) {
-        task.abort();
-    }
-    clear_ready(&paths.run_directory);
-    eprintln!("standard runtime: the VM ended: {exit:?}");
-    match exit {
-        ExitClass::GuestShutdown => Ok(()),
-        other => Err(PodRuntimeError::GuestFailed(format!("{other:?}"))),
-    }
 }
 
 /// Runs `CloudHypervisorRunner::hibernate` on Kubernetes SIGTERM when

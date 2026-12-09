@@ -223,6 +223,68 @@ fn past_its_bound_the_runner_log_drops_the_least_recently_seen_and_says_so() {
     );
 }
 
+/// The totals count every refusal the egress broker reported, by reason and
+/// transport whatever the port, and keep counting rows the log dropped. An
+/// intercepted host's refusals are the front door's, never in them.
+#[test]
+fn network_totals_count_every_refusal_by_reason_and_transport_past_the_bound() {
+    let log = RunnerRefusalLog::new(0);
+    assert_eq!(log.network_totals(), Vec::new());
+    for index in 0..1_100_u64 {
+        log.file(
+            RefusalBatch {
+                rows: vec![RefusedRow {
+                    count: 1,
+                    ..row(
+                        Destination::Address(V4),
+                        Transport::Tcp {
+                            port: u16::try_from(index % 2 + 80).unwrap(),
+                        },
+                        RefusalReason::ProtectedAddress,
+                    )
+                }],
+                dropped: 0,
+            },
+            index,
+        );
+    }
+    log.file(
+        RefusalBatch {
+            rows: vec![row(
+                Destination::checked_name("example.org"),
+                Transport::Udp { port: 3478 },
+                RefusalReason::UdpNotCarried,
+            )],
+            dropped: 0,
+        },
+        2_000,
+    );
+    log.file_intercepted(
+        vec![intercepted(
+            "api.example.com",
+            RefusalCode::NameNotAllowed,
+            5,
+        )],
+        0,
+        2_001,
+    );
+    assert_eq!(
+        log.network_totals(),
+        vec![
+            RefusalTotal {
+                reason: RefusalReason::ProtectedAddress,
+                transport: RefusalTransport::Tcp,
+                count: 1_100,
+            },
+            RefusalTotal {
+                reason: RefusalReason::UdpNotCarried,
+                transport: RefusalTransport::Udp,
+                count: 3,
+            },
+        ]
+    );
+}
+
 fn intercepted(host: &str, code: RefusalCode, count: u64) -> InterceptedRow {
     InterceptedRow {
         host: host.to_owned(),

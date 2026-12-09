@@ -19,7 +19,7 @@
 //! reason's index in [`RefusalReason::ALL`], the policy digest and the
 //! count (`u64`, never 0). An address is 4 and four bytes or 6 and sixteen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -405,7 +405,45 @@ struct LogInner {
     dropped_by_reporters: u64,
     rejected: u64,
     refused: u64,
+    /// The egress broker's refusals by reason and transport, dropped rows
+    /// included.
+    network_totals: BTreeMap<(RefusalReason, RefusalTransport), u64>,
     last_unix_ms: Option<u64>,
+}
+
+/// The transport a refusal total is kept under; a port never splits one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RefusalTransport {
+    Dns,
+    Tcp,
+    Udp,
+}
+
+impl RefusalTransport {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    const fn of(transport: Transport) -> Self {
+        match transport {
+            Transport::Dns => Self::Dns,
+            Transport::Tcp { .. } => Self::Tcp,
+            Transport::Udp { .. } => Self::Udp,
+        }
+    }
+}
+
+/// How many of the egress broker's refusals had one reason and transport
+/// since the VM started. It never shrinks: a row the log drops stays counted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusalTotal {
+    pub reason: RefusalReason,
+    pub transport: RefusalTransport,
+    pub count: u64,
 }
 
 /// What the log holds when it is read.
@@ -438,6 +476,7 @@ impl RunnerRefusalLog {
                 dropped_by_reporters: 0,
                 rejected: 0,
                 refused: 0,
+                network_totals: BTreeMap::new(),
                 last_unix_ms: None,
             }),
         }
@@ -463,6 +502,11 @@ impl RunnerRefusalLog {
         inner.dropped_by_reporters = inner.dropped_by_reporters.saturating_add(batch.dropped);
         for row in batch.rows {
             inner.refused = inner.refused.saturating_add(row.count);
+            let total = inner
+                .network_totals
+                .entry((row.reason, RefusalTransport::of(row.transport)))
+                .or_default();
+            *total = total.saturating_add(row.count);
             inner.last_unix_ms = Some(now_unix_ms);
             inner.log.fold(
                 EgressObservation {
@@ -556,6 +600,20 @@ impl RunnerRefusalLog {
             refused: inner.refused,
             last_unix_ms: inner.last_unix_ms,
         }
+    }
+
+    /// The egress broker's refusals by reason and transport since the VM
+    /// started, in a fixed order, leaving out those that never happened.
+    pub fn network_totals(&self) -> Vec<RefusalTotal> {
+        self.lock()
+            .network_totals
+            .iter()
+            .map(|(&(reason, transport), &count)| RefusalTotal {
+                reason,
+                transport,
+                count,
+            })
+            .collect()
     }
 
     /// The log stays consistent if a holder panicked: every change is one
