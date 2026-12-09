@@ -432,14 +432,21 @@ pub fn template_spec_current(live: &DynamicObject, rendered: &Value) -> bool {
     })
 }
 
-/// The configured percentage (validated by `WarmPoolConfig`) of the smallest
-/// schedulable runtime node, per resource. Members may all land on one node,
-/// so the cap bounds the total against a single node. No schedulable node,
-/// or an unreadable allocatable, is a zero budget. Members that take a
-/// `/dev/kvm` device (`kvm`) run only on nodes that advertise one, so only
-/// those count, and their device count is capped the same way (#5602).
+/// The configured percentage (validated by `WarmPoolConfig`) of each
+/// schedulable eligible runtime node, summed across the fleet per resource.
+/// No schedulable node, or an unreadable allocatable on any eligible node,
+/// is a zero budget. Members that take a `/dev/kvm` device (`kvm`) run only
+/// on nodes that advertise one, so only those count, and their device count
+/// is capped the same way (#5602).
+///
+/// Matches [`available_pool_budget`]: on a single-node cluster the cap is
+/// `max_node_percent` of that node; on a multi-node cluster every schedulable
+/// runtime node contributes its own `max_node_percent` slice, and a cordoned
+/// or NotReady node drops out automatically.
 pub fn node_budget(runtime_nodes: &[Node], max_node_percent: u8, kvm: bool) -> Budget {
-    let mut smallest: Option<(i128, i128, i128)> = None;
+    let percent = i128::from(max_node_percent);
+    let mut total = Budget::default();
+    let mut eligible_nodes = 0usize;
     for node in runtime_nodes.iter().filter(|node| node_schedulable(node)) {
         let allocatable = node
             .status
@@ -459,22 +466,17 @@ pub fn node_budget(runtime_nodes: &[Node], max_node_percent: u8, kvm: bool) -> B
         else {
             return Budget::default();
         };
-        smallest = Some(match smallest {
-            None => (cpu, memory, devices),
-            Some((low_cpu, low_memory, low_devices)) => (
-                low_cpu.min(cpu),
-                low_memory.min(memory),
-                low_devices.min(devices),
-            ),
-        });
+        eligible_nodes += 1;
+        total.cpu_millis += cpu * percent / 100;
+        total.memory_bytes += memory * percent / 100;
+        if kvm {
+            total.kvm_devices += devices * percent / 100;
+        }
     }
-    let (cpu, memory, devices) = smallest.unwrap_or_default();
-    let percent = i128::from(max_node_percent);
-    Budget {
-        cpu_millis: cpu * percent / 100,
-        memory_bytes: memory * percent / 100,
-        kvm_devices: if kvm { devices * percent / 100 } else { 0 },
+    if eligible_nodes == 0 {
+        return Budget::default();
     }
+    total
 }
 
 /// Live headroom budget left for unclaimed warm-pool Pods across schedulable

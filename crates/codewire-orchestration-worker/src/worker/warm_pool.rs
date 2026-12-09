@@ -3,8 +3,8 @@
 //!
 //! `SANDBOX_WARM_POOL_SHAPES` names the shapes, each rendered by C1's
 //! identity-free renderer (`render_configured_warm_pool`), and
-//! `SANDBOX_WARM_POOL_MAX_NODE_PERCENT` the share of the smallest runtime node
-//! they may reserve together: 25% unless a deployment sets its own budget
+//! `SANDBOX_WARM_POOL_MAX_NODE_PERCENT` the share of each schedulable runtime
+//! node they may reserve together: 25% unless a deployment sets its own budget
 //! (owner, 2026-11-08, #2238). Every 30 s the leader asks the driver for one
 //! pass toward them ([`RuntimePools::keep_pools`]); on every tick it is not the
 //! leader, it has the driver forget what earlier passes remembered.

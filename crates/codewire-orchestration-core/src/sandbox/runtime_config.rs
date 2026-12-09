@@ -23,8 +23,8 @@ use super::warm_pool::{ConfiguredShape, MAX_POOL_MEMBERS, WorkspaceShape};
 pub const SANDBOX_RUNTIME_CONFIG_JSON_ENV: &str = "SANDBOX_RUNTIME_CONFIG_JSON";
 /// Path to a mounted JSON configuration file.
 pub const SANDBOX_RUNTIME_CONFIG_FILE_ENV: &str = "SANDBOX_RUNTIME_CONFIG_FILE";
-/// Default percentage of the smallest runtime node all warm pools together may
-/// reserve when `warm_pool.max_node_percent` is omitted.
+/// Default percentage of each schedulable runtime node all warm pools together
+/// may reserve when `warm_pool.max_node_percent` is omitted.
 pub const DEFAULT_WARM_POOL_MAX_NODE_PERCENT: u8 = 25;
 
 /// Failure to load, parse, or validate [`SandboxRuntimeConfig`].
@@ -96,8 +96,8 @@ pub struct WorkspaceDiskConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WarmPoolJsonConfig {
-    /// Maximum percentage (1..=100) of the smallest schedulable runtime node
-    /// all unclaimed warm pools together may reserve. Defaults to
+    /// Maximum percentage (1..=100) of each schedulable runtime node all
+    /// unclaimed warm pools together may reserve. Defaults to
     /// [`DEFAULT_WARM_POOL_MAX_NODE_PERCENT`].
     #[serde(default)]
     pub max_node_percent: Option<u8>,

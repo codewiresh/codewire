@@ -763,19 +763,21 @@ fn node(name: &str, cpu: &str, memory: &str, ready: bool, cordoned: bool) -> Nod
 }
 
 #[test]
-fn the_node_cap_uses_the_configured_percentage_of_the_smallest_schedulable_node() {
+fn the_node_cap_sums_the_configured_percentage_across_schedulable_nodes() {
     let nodes = [
         node("large", "16", "64Gi", true, false),
         node("medium", "7800m", "32Gi", true, false),
         node("cordoned", "2", "8Gi", true, true),
         node("not-ready", "1", "4Gi", false, false),
     ];
+    // Multi-node: large (4000m / 16Gi) + medium (1950m / 8Gi); cordoned & not-ready excluded.
     let budget = node_budget(&nodes, 25, false);
-    assert_eq!(budget.cpu_millis, 1950);
-    assert_eq!(budget.memory_bytes, 8 << 30);
-    let dev_budget = node_budget(&nodes, 50, false);
-    assert_eq!(dev_budget.cpu_millis, 3900);
-    assert_eq!(dev_budget.memory_bytes, 16 << 30);
+    assert_eq!((budget.cpu_millis, budget.memory_bytes), (5950, 24 << 30));
+    let half = node_budget(&nodes, 50, false);
+    assert_eq!((half.cpu_millis, half.memory_bytes), (11_900, 48 << 30));
+    // Single schedulable node (or when peer is cordoned): capped to that node alone.
+    let single = node_budget(&nodes[1..], 50, false);
+    assert_eq!((single.cpu_millis, single.memory_bytes), (3900, 16 << 30));
     assert_eq!(node_budget(&[], 50, false), Budget::default());
     assert_eq!(node_budget(&nodes[2..], 25, false), Budget::default());
     let unreadable = node("odd", "lots", "64Gi", true, false);
@@ -787,7 +789,7 @@ fn the_node_cap_uses_the_configured_percentage_of_the_smallest_schedulable_node(
 }
 
 /// #5602: a `standard` member takes a `/dev/kvm` device, so its budget counts
-/// only the nodes that advertise one, and caps the devices too.
+/// only the nodes that advertise one, and sums their capped slices.
 #[test]
 fn a_kvm_budget_counts_only_nodes_with_the_device_and_caps_it() {
     let with_kvm = |name: &str, cpu: &str, memory: &str, devices: &str| {
@@ -807,22 +809,20 @@ fn a_kvm_budget_counts_only_nodes_with_the_device_and_caps_it() {
     let nodes = [
         with_kvm("kvm-large", "16", "64Gi", "110"),
         with_kvm("kvm-medium", "8", "32Gi", "40"),
-        // Smaller than both, but it has no device: a member never lands here.
+        // No device: excluded when kvm=true, included when kvm=false.
         node("plain", "2", "8Gi", true, false),
     ];
     let budget = node_budget(&nodes, 50, true);
     assert_eq!(
         budget,
         Budget {
-            cpu_millis: 4000,
-            memory_bytes: 16 << 30,
-            kvm_devices: 20,
+            cpu_millis: 12_000,
+            memory_bytes: 48 << 30,
+            kvm_devices: 75,
         }
     );
-    // Without devices the plain node is the smallest, and no device counts.
     let plain = node_budget(&nodes, 50, false);
-    assert_eq!((plain.cpu_millis, plain.kvm_devices), (1000, 0));
-    // No node advertises a device: nothing fits.
+    assert_eq!((plain.cpu_millis, plain.kvm_devices), (13_000, 0));
     assert_eq!(node_budget(&nodes[2..], 50, true), Budget::default());
 }
 
@@ -1536,7 +1536,7 @@ fn available_pool_budget_keeps_full_pool_on_multi_node_cluster_with_free_peer_no
     };
     let nodes = [with_kvm("rt-1"), with_kvm("rt-2")];
     let overheads = ClassOverheads::new();
-    let static_cap = node_budget(&nodes, 30, true); // 76.8 GiB
+    let static_cap = node_budget(&nodes, 30, true); // 153.6 GiB across 2 nodes
 
     // rt-1 is 90% full (230 GiB), but rt-2 is idle (217.6 GiB available under 85% cap).
     let heavy_on_rt1 = scheduled_pod(

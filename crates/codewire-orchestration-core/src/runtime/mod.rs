@@ -247,8 +247,8 @@ impl std::fmt::Debug for WantedPool {
 pub struct WantedPools {
     /// In configuration order, which is the order the cap clamps them in.
     pub pools: Vec<WantedPool>,
-    /// Validated percentage (1..=100): the share of one shared runtime host
-    /// that every pool together may reserve. Drivers without shared hosts
+    /// Validated percentage (1..=100): the share of each schedulable runtime
+    /// host that every pool together may reserve. Drivers without shared hosts
     /// bound pools by their own limits.
     pub max_host_percent: u8,
     /// Where the image cache's DaemonSet lives, the namespace its writer

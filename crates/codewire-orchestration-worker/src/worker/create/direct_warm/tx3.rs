@@ -31,7 +31,7 @@ pub(super) async fn prove_direct_warm_access(
     let env_id = env.id.as_str();
     let timeout = super::super::ready_timeout_for_environment(&ctx.sandbox_cfg, env);
     let needs_refusal_watch =
-        !env.project_spec.secrets.project.is_empty() || env.project_spec.credentials.is_some();
+        !env.project_spec.secrets.is_empty() || env.project_spec.credentials.is_some();
     if needs_refusal_watch {
         readiness_wait(front_door_hosts::prove_access_fast(
             ctx,
