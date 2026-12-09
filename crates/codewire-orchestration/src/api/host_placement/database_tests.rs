@@ -27,7 +27,7 @@ fn small() -> HostRequest<'static> {
     HostRequest {
         isolation_tier: "standard",
         image: "",
-        repositories: 0,
+        repositories: &[],
         secrets: false,
         credentials: false,
         network: false,

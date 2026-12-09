@@ -411,7 +411,13 @@ async fn journal_then_observe(
         }
         (None, Kind::Create(create)) => {
             let spec = accepted_project(create).map_err(failed)?;
-            let workspace = client.empty_workspace().map_err(failed)?;
+            let workspace = if spec.repositories.is_empty() {
+                client.empty_workspace().map_err(failed)?
+            } else {
+                // When repositories are declared, the supervisor clones them
+                // directly into the workspace and does not read source_path.
+                (String::new(), String::new())
+            };
             let request = create_request(operation.id, &operation.vm, create, spec, workspace)
                 .map_err(failed)?;
             client.ensure_runtime().await.map_err(failed)?;
@@ -515,10 +521,27 @@ fn check_fence(
     Ok(())
 }
 
+/// Whether `source` is an anonymous HTTPS repository URL accepted by the local
+/// VM supervisor (`validate_anonymous_https_source`).
+fn is_anonymous_https_repository(source: &str) -> bool {
+    if source.starts_with('-') {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 /// The project `create` carries, if this host can build it. It asks for
-/// nothing from this computer: no image, repositories, credentials, secrets
-/// or skills (a skill would copy the owner's own files into the VM), and
-/// nothing `cw --local create` refuses.
+/// nothing from this computer: no image, credentials, secrets or skills (a
+/// skill would copy the owner's own files into the VM), anonymous HTTPS
+/// repositories only, and nothing `cw --local create` refuses.
 fn accepted_project(create: &HostCreate) -> Result<codewire_project::ProjectSpec, Failure> {
     let digest = format!("{:x}", Sha256::digest(&create.project_spec_json));
     if digest != create.project_spec_sha256 {
@@ -534,14 +557,20 @@ fn accepted_project(create: &HostCreate) -> Result<codewire_project::ProjectSpec
             "a host runs its own runtime's image; the project must name none",
         ));
     }
-    if !spec.repositories.is_empty()
-        || spec.credentials.is_some()
-        || !spec.secrets.is_empty()
-        || !spec.skills.is_empty()
+    if spec
+        .repositories
+        .iter()
+        .any(|repo| !is_anonymous_https_repository(&repo.source))
     {
         return Err(Failure::new(
             "unsupported_project",
-            "this host cannot yet set up repositories, credentials, secrets or skills; create with an empty workspace",
+            "this host currently supports public HTTPS repositories only; authenticated and SSH repositories come with host credentials",
+        ));
+    }
+    if spec.credentials.is_some() || !spec.secrets.is_empty() || !spec.skills.is_empty() {
+        return Err(Failure::new(
+            "unsupported_project",
+            "this host cannot yet set up credentials, secrets or skills",
         ));
     }
     let unsupported = super::super::native::host_create::unsupported_project_fields(&spec, false);

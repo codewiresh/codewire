@@ -832,7 +832,7 @@ async fn placed_host(
     let request = super::host_placement::HostRequest {
         isolation_tier: p.isolation_tier,
         image: &p.body.project_spec.image,
-        repositories: p.body.project_spec.repositories.len(),
+        repositories: &p.body.project_spec.repositories,
         secrets: !p.body.project_spec.secrets.is_empty(),
         credentials: p.body.project_spec.credentials.is_some(),
         network: p.body.network.is_some(),

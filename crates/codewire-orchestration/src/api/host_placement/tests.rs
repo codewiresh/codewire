@@ -38,7 +38,7 @@ fn request() -> HostRequest<'static> {
     HostRequest {
         isolation_tier: "standard",
         image: "",
-        repositories: 0,
+        repositories: &[],
         secrets: false,
         credentials: false,
         network: false,
@@ -79,6 +79,35 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
         })
         .is_ok()
     );
+    // Public anonymous HTTPS repositories are accepted and cloned by the host
+    // supervisor.
+    let public_https = [codewire_project::RepositorySpec {
+        source: "https://github.com/example/app.git".into(),
+        destination: "/workspace/app".into(),
+        ..Default::default()
+    }];
+    assert!(
+        refuse_unsupported(&HostRequest {
+            repositories: &public_https,
+            ..request()
+        })
+        .is_ok()
+    );
+    let ssh_repo = [codewire_project::RepositorySpec {
+        source: "git@github.com:example/app.git".into(),
+        destination: "/workspace/app".into(),
+        ..Default::default()
+    }];
+    let auth_https_repo = [codewire_project::RepositorySpec {
+        source: "https://token@github.com/example/app.git".into(),
+        destination: "/workspace/app".into(),
+        ..Default::default()
+    }];
+    let plain_http_repo = [codewire_project::RepositorySpec {
+        source: "http://github.com/example/app.git".into(),
+        destination: "/workspace/app".into(),
+        ..Default::default()
+    }];
     for (changed, expected) in [
         (
             HostRequest {
@@ -89,7 +118,21 @@ fn what_a_host_cant_run_yet_is_refused_by_name() {
         ),
         (
             HostRequest {
-                repositories: 1,
+                repositories: &ssh_repo,
+                ..request()
+            },
+            "host_repository_unsupported",
+        ),
+        (
+            HostRequest {
+                repositories: &auth_https_repo,
+                ..request()
+            },
+            "host_repository_unsupported",
+        ),
+        (
+            HostRequest {
+                repositories: &plain_http_repo,
                 ..request()
             },
             "host_repository_unsupported",

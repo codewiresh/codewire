@@ -168,15 +168,33 @@ fn a_create_is_refused_unless_this_host_can_build_it_from_the_project() {
     });
     assert_eq!(refused(&imaged).code, "unsupported_project");
 
-    let repository = host_create(&codewire_project::ProjectSpec {
+    // Public anonymous HTTPS repositories are accepted; SSH, plain HTTP, and
+    // URLs with embedded credentials are refused until host credentials land.
+    let public_repository = host_create(&codewire_project::ProjectSpec {
         repositories: vec![codewire_project::RepositorySpec {
             source: "https://example.com/app.git".into(),
-            destination: "app".into(),
+            destination: "/workspace/app".into(),
             ..Default::default()
         }],
         ..Default::default()
     });
-    assert_eq!(refused(&repository).code, "unsupported_project");
+    assert!(accepted_project(&public_repository).is_ok());
+
+    for bad_source in [
+        "git@example.com:org/app.git",
+        "http://example.com/app.git",
+        "https://token@example.com/app.git",
+    ] {
+        let repository = host_create(&codewire_project::ProjectSpec {
+            repositories: vec![codewire_project::RepositorySpec {
+                source: bad_source.into(),
+                destination: "/workspace/app".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(refused(&repository).code, "unsupported_project");
+    }
 
     let credentials = host_create(&codewire_project::ProjectSpec {
         credentials: Some(codewire_project::CredentialBinding {
@@ -298,6 +316,8 @@ struct FakeSupervisor {
     environments: HashMap<String, local::Environment>,
     creates: usize,
     changes: usize,
+    empty_workspace_calls: usize,
+    last_create: Option<local::CreateEnvironmentRequest>,
 }
 
 impl FakeSupervisor {
@@ -331,6 +351,7 @@ impl Supervisor for FakeSupervisor {
     }
 
     fn empty_workspace(&mut self) -> Result<(String, String), Failure> {
+        self.empty_workspace_calls += 1;
         Ok(("/empty".into(), "copy".into()))
     }
 
@@ -342,6 +363,7 @@ impl Supervisor for FakeSupervisor {
             return Err(tonic::Status::already_exists("the name is taken"));
         }
         self.creates += 1;
+        self.last_create = Some(request.clone());
         self.journal(&request.request_id, local::OperationKind::Create, LOCAL);
         let mut environment = local_environment(LOCAL, 1, local::EnvironmentState::Running);
         environment.name = request.name.clone();
@@ -397,6 +419,38 @@ fn host_create_operation() -> host_operation::Kind {
     host_operation::Kind::Create(Box::new(host_create(
         &codewire_project::ProjectSpec::default(),
     )))
+}
+
+#[tokio::test]
+async fn a_create_with_public_https_repository_skips_empty_workspace_and_preserves_repo() {
+    let mut supervisor = FakeSupervisor::default();
+    let spec = codewire_project::ProjectSpec {
+        repositories: vec![codewire_project::RepositorySpec {
+            source: "https://github.com/example/app.git".into(),
+            destination: "/workspace/app".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let create = parsed(
+        host_operation::Kind::Create(Box::new(host_create(&spec))),
+        "",
+        0,
+    );
+    let outcome = finished(attempt_with(&mut supervisor, &create).await);
+    assert!(matches!(outcome, Outcome::Done(_)));
+    assert_eq!(supervisor.creates, 1);
+    assert_eq!(supervisor.empty_workspace_calls, 0);
+    let request = supervisor.last_create.expect("recorded create request");
+    assert!(request.source_path.is_empty());
+    assert!(request.implicit_path_mode.is_empty());
+    let decoded: codewire_project::ProjectSpec =
+        serde_json::from_slice(&request.project_spec_json).unwrap();
+    assert_eq!(decoded.repositories.len(), 1);
+    assert_eq!(
+        decoded.repositories[0].source,
+        "https://github.com/example/app.git"
+    );
 }
 
 #[tokio::test]

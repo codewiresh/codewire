@@ -37,7 +37,9 @@ pub(crate) struct HostRequest<'a> {
     /// The spec's image; a host runs only its own default, so only the
     /// canonical workspace image (which the host replaces) is accepted.
     pub image: &'a str,
-    pub repositories: usize,
+    /// Repositories to clone into the workspace. Hosts currently accept
+    /// anonymous HTTPS repositories only (matching `codewire-local-vmm`).
+    pub repositories: &'a [codewire_project::RepositorySpec],
     /// Application secrets or a credential profile were selected.
     pub secrets: bool,
     pub credentials: bool,
@@ -54,6 +56,23 @@ pub(crate) struct HostRequest<'a> {
 /// create or after.
 pub(crate) fn network_policy_unsupported() -> codewire_server_core::AppError {
     crate::errors::host_network_policy_unsupported()
+}
+
+/// Whether `source` is an anonymous HTTPS repository URL accepted by the local
+/// VM supervisor (`validate_anonymous_https_source` in `codewire-local-vmm`).
+fn is_anonymous_https_repository(source: &str) -> bool {
+    if source.starts_with('-') {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(source) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// What a host create can't have yet, named. Checked before any read.
@@ -87,10 +106,14 @@ pub(crate) fn refuse_unsupported(request: &HostRequest<'_>) -> AppResult<()> {
             "environments on a host can't use application secrets or a credential profile yet",
         );
     }
-    if request.repositories > 0 {
+    if request
+        .repositories
+        .iter()
+        .any(|repo| !is_anonymous_https_repository(&repo.source))
+    {
         return unsupported(
             "host_repository_unsupported",
-            "environments on a host start with an empty workspace for now; repositories come later",
+            "environments on a host currently support public HTTPS repositories only; authenticated and SSH repositories come with host credentials",
         );
     }
     if request.network {
