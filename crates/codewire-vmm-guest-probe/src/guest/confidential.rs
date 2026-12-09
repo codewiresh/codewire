@@ -34,9 +34,12 @@ use sha2::{Digest as _, Sha256};
 use super::{
     CONTROL_PATH, CW_RUNTIME_DISK_SERIAL, CW_RUNTIME_SOURCE, DEV_PATH, DISK_DISCOVERY_TIMEOUT,
     NETWORK_GATEWAY_ADDRESS, SEED_DISK_SERIAL, STATE_MOUNT_PATH, SYS_BLOCK_PATH, WORKSPACE_PATH,
-    create_dir, mount_cw_runtime_catalog, mount_fs, mount_workspace_cgroups, read_seed_file,
-    record_boot_stage, spawn_guest_network_agent, start_boot_progress, validate_block_device,
-    validate_cw_runtime_catalog, wait_for_disk_by_serial, write_durable,
+    create_dir, create_state_layout, finish_confidential_hosted_boot, hosted, hosted_oci,
+    image_attach, initialize_live_cw_runtime_measured, mount_cw_runtime_catalog, mount_fs,
+    mount_unified_docker_data, mount_unified_root_generation, mount_workspace_cgroups,
+    read_seed_file, record_boot_stage, root_lower_path, spawn_guest_network_agent,
+    start_boot_progress, systemd_init, validate_block_device, validate_cw_runtime_catalog,
+    wait_for_disk_by_serial, write_durable,
 };
 use crate::confidential::dm_ioctl::DmControl;
 use crate::confidential::init_data::{
@@ -51,6 +54,8 @@ use crate::confidential::storage::{
 };
 use crate::confidential::{CONFIDENTIAL_WORKSPACE_DISK_SERIAL, INIT_DATA_DISK_SERIAL};
 use crate::hosted_control::HostedSettings;
+use crate::image_disk::{IMAGE_DISK_MOUNT, IMAGE_DISK_SERIAL};
+use crate::workspace_plan::WorkspacePlan;
 use crate::{GuestBootStage, Sha256Value};
 
 /// Exact kernel command-line marker selecting the confidential SEV-SNP boot path.
@@ -264,7 +269,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     )
     .context("mount confidential in-memory state tmpfs")?;
     create_dir(Path::new(CONTROL_PATH), 0o700)?;
-    record_boot_stage("confidential-init-data-loaded")?;
+    record_boot_stage("state-mounted")?;
     mount_workspace_cgroups()?;
     record_boot_stage("cgroups-ready")?;
 
@@ -301,7 +306,10 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     let cw_binary = resolve_measured_cw_binary(expected_catalog_sha)?;
 
     start_boot_progress(&seed, GuestBootStage::RootMounted)?;
-    let _network_agent = spawn_guest_network_agent()?;
+    let mut network_agent = spawn_guest_network_agent()?;
+    network_agent
+        .wait_for_host()
+        .context("wait for host network worker before confidential KBS attestation")?;
     create_dir(Path::new("/etc"), 0o755)?;
     write_durable(
         Path::new("/etc/resolv.conf"),
@@ -315,7 +323,7 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
         fetch_snp_report(report_data).map_err(|err| KbsError::Report(err.to_string()))
     })
     .context("attest SEV-SNP guest to Trustee KBS")?;
-    record_boot_stage("confidential-attested")?;
+    record_boot_stage("disks-admitted")?;
 
     let manifest_bytes = kbs
         .get_resource(&init_data.storage_manifest_resource_path())
@@ -340,25 +348,121 @@ pub(super) fn run(_cmdline: &str) -> Result<()> {
     let dm = DmControl::open().context("open /dev/mapper/control")?;
     let unlocked =
         unlock_or_initialize_storage(&workspace_device, &manifest, manifest_digest, &keys, &dm)?;
-
-    create_dir(Path::new(WORKSPACE_PATH), 0o755)?;
     let crypt_source = unlocked
         .crypt_device_path
         .to_str()
         .context("confidential crypt mapper path is not UTF-8")?;
+
+    let Some(verity) = init_data.workspace_verity.clone() else {
+        // Attestation & confidential-storage probe mode (no workspace image):
+        // mount the unlocked dm-crypt+dm-integrity filesystem at /workspace,
+        // signal terminal readiness, and wait cleanly for poweroff.
+        create_dir(Path::new(WORKSPACE_PATH), 0o755)?;
+        mount_fs(
+            crypt_source,
+            WORKSPACE_PATH,
+            "ext4",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            "errors=remount-ro",
+        )
+        .context("mount encrypted confidential workspace at /workspace")?;
+        record_boot_stage("daemon-started")?;
+        super::image_build::wait_until_ready_served();
+        return Ok(());
+    };
+
+    // Full confidential hosted workspace mode:
+    // 1. Replace the early in-RAM tmpfs at /state with the unlocked encrypted
+    //    and authenticated dm-crypt+dm-integrity volume so /workspace,
+    //    /home/codewire, rootfs overlay upper, and Docker layers all live on
+    //    authenticated encrypted storage.
+    unmount_early_state_tmpfs()?;
     mount_fs(
         crypt_source,
-        WORKSPACE_PATH,
+        STATE_MOUNT_PATH,
         "ext4",
         libc::MS_NOSUID | libc::MS_NODEV,
         "errors=remount-ro",
     )
-    .context("mount encrypted confidential workspace at /workspace")?;
-    record_boot_stage("confidential-storage-ready")?;
+    .context("mount encrypted confidential volume at /state")?;
+    create_dir(Path::new(CONTROL_PATH), 0o700)?;
+    record_boot_stage("state-mounted")?;
 
-    // Remain parked cleanly until PR 4 connects orchestration + workspace
-    // container handoff on Dev hardware.
-    super::image_build::wait_until_ready_served();
+    // 2. Discover CWIMAGE1, activate read-only dm-verity verified against
+    //    measured init_data.workspace_verity, and mount at /image.
+    let image_device = wait_for_disk_by_serial(
+        Path::new(SYS_BLOCK_PATH),
+        Path::new(DEV_PATH),
+        IMAGE_DISK_SERIAL,
+        DISK_DISCOVERY_TIMEOUT,
+    )
+    .context("locate confidential workspace image disk (CWIMAGE1)")?;
+    ensure!(
+        image_device != init_data_device
+            && image_device != workspace_device
+            && image_device != seed_device
+            && image_device != cw_device,
+        "CWIMAGE1 must be distinct from every other confidential disk"
+    );
+    validate_block_device(&image_device)?;
+    let image_backing = image_device
+        .to_str()
+        .context("CWIMAGE1 device path is not UTF-8")?;
+    let verity_name = "cw-conf-image";
+    let verity_params = verity.dm_verity_params(image_backing);
+    dm.create_and_activate_readonly(
+        verity_name,
+        "CW-CONF-VERITY",
+        verity.data_sectors(),
+        "verity",
+        &verity_params,
+    )
+    .context("activate dm-verity over confidential CWIMAGE1")?;
+    image_attach::mount_verified_device(Path::new("/dev/mapper/cw-conf-image"))?;
+
+    // 3. Mount unified root generation & Docker data on encrypted /state and
+    //    publish measured CWRUNTM1 (verified strictly against init_data).
+    mount_unified_root_generation(&verity.root_hash)?;
+    if seed.docker_data_disk() {
+        mount_unified_docker_data()?;
+    }
+    record_boot_stage("root-mounted")?;
+    create_state_layout()?;
+    if let Some(cache) = initialize_live_cw_runtime_measured(&seed, expected_catalog_sha)? {
+        drop(cache);
+    }
+
+    // 4. Derive WorkspacePlan directly from the dm-verity-verified OCI
+    //    config.json and hand off into the hosted daemon supervision loop
+    //    with measured init_data overrides enforced on HostedSettings.
+    let verity_root_sha = Sha256Value::parse_hex(&verity.root_hash)
+        .context("parse measured workspace verity root hash")?;
+    let config_bytes = hosted_oci::read_disk_oci_config(Path::new(IMAGE_DISK_MOUNT))?;
+    let labels = hosted_oci::extract_oci_labels(&config_bytes);
+    systemd_init::configure_hosted_workspace_init(Path::new(root_lower_path()), labels.as_ref());
+    let plan = WorkspacePlan::from_confidential_verified_disk(
+        verity_root_sha,
+        &config_bytes,
+        Path::new(root_lower_path()),
+    )
+    .context("derive workspace plan from dm-verity-verified confidential image disk")?;
+    let plan =
+        systemd_init::finalize_setup_plan_for_boot(true, Path::new(root_lower_path()), plan)?;
+
+    let hosted = hosted::start_confidential(&seed, init_data)?;
+    finish_confidential_hosted_boot(&seed, plan, hosted, network_agent)
+}
+
+fn unmount_early_state_tmpfs() -> Result<()> {
+    let target = std::ffi::CString::new(STATE_MOUNT_PATH).context("encode /state path")?;
+    // SAFETY: `target` is a valid NUL-terminated path pointing to the early
+    // confidential tmpfs mount.
+    let rc = unsafe { libc::umount2(target.as_ptr(), 0) };
+    ensure!(
+        rc == 0,
+        "unmount early confidential tmpfs at {STATE_MOUNT_PATH}: {}",
+        io::Error::last_os_error()
+    );
     Ok(())
 }
 

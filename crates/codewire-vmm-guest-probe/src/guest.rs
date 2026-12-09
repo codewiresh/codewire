@@ -830,6 +830,90 @@ async fn rekey_daemon(
     checkpoint::acknowledge_rekey(checkpoint::DAEMON_REKEY, &seed, removed)
 }
 
+fn initialize_live_cw_runtime_measured(
+    seed: &Seed,
+    expected: Sha256Value,
+) -> Result<Option<crate::cw_runtime_publisher::RuntimeCache>> {
+    let catalog =
+        validate_cw_runtime_catalog(Some(expected))?.context("missing bound cw bootstrap")?;
+    let binding = crate::cw_runtime_live::RuntimeBinding {
+        environment_id: seed.vm_id(),
+        generation: seed.generation(),
+        bootstrap_catalog_sha256: expected.to_string(),
+    };
+    crate::cw_runtime_publisher::RuntimeCache::initialize_hosted(
+        binding,
+        &catalog,
+        Path::new(CW_RUNTIME_SOURCE),
+        Path::new(INIT_PATH),
+        None,
+    )
+    .map(Some)
+}
+
+/// Finishes booting a confidential SEV-SNP hosted workspace after `CWCONFWS`
+/// is mounted at `/state`, `dm-verity` `CWIMAGE1` is mounted at `/image`,
+/// measured `CWRUNTM1` is published, and `hosted::start_confidential` is
+/// listening (`For #76`). Trim, checkpointing, direct shares, and host
+/// snapshot/restore hooks remain strictly disabled.
+fn finish_confidential_hosted_boot(
+    seed: &Seed,
+    plan: WorkspacePlan,
+    hosted: Arc<hosted::HostedState>,
+    network: GuestNetworkAgent,
+) -> Result<()> {
+    let plan = with_boot_selection(plan, seed)?;
+    create_dir(Path::new("/run/codewire"), 0o700)?;
+    persist_active_workspace_plan(&plan)?;
+    record_boot_stage("workspace-plan-ready")?;
+    normalize_initial_persistent_ownership(&plan)?;
+    prepare_codex_projection(&plan, seed)?;
+    record_boot_stage("ownership-ready")?;
+    prepare_install_state()?;
+    let poweroff = prepare_container_control(seed, &plan.identity)?;
+    prepare_gh_projection(&plan.identity, seed)?;
+    prepare_docker_runtime(seed, &plan.identity)?;
+    record_boot_stage("container-control-ready")?;
+    prepare_workspace_generation(&plan, seed.docker_data_disk() || systemd_init::active())?;
+    hosted_oci::ensure_hosted_passwd_group(Path::new(ROOT_MERGED_PATH), &plan.identity)?;
+    egress_trust::publish(seed, Path::new(ROOT_MERGED_PATH))?;
+    let docker_active = if seed.docker_data_disk() {
+        docker_tooling_present(Path::new(ROOT_MERGED_PATH))
+    } else {
+        false
+    };
+    record_boot_stage("root-generation-ready")?;
+    if let Err(error) = expose_persistent_layout(&plan) {
+        record_boot_stage("workspace-layout-failed")?;
+        return Err(error);
+    }
+    seed_github_known_hosts(&plan.identity, seed.managed_credential_clients());
+    if docker_active && let Err(error) = prepare_docker_root(&plan) {
+        record_boot_stage("workspace-docker-root-failed")?;
+        return Err(error);
+    }
+    record_boot_stage("persistent-layout-ready")?;
+    let docker = if docker_active {
+        Some(spawn_docker_daemon(&plan.identity)?)
+    } else {
+        None
+    };
+    hosted.prepare(&plan)?;
+    systemd_init::prepare_for_boot(true)?;
+    let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
+    let mut workspace = spawn_workspace_container(
+        &plan,
+        false,
+        daemon.0.as_mut().expect("daemon start child is present"),
+    )?;
+    record_boot_stage("workspace-running")?;
+    let network = network.into_child()?;
+    hosted::wait_until_ready(&plan.identity, &mut workspace)?;
+    record_boot_stage("daemon-started")?;
+    let daemon = daemon.0.take().expect("daemon start child is present");
+    supervise_guest(daemon, workspace, network, docker, poweroff, None)
+}
+
 fn initialize_live_cw_runtime(
     seed: &Seed,
 ) -> Result<Option<crate::cw_runtime_publisher::RuntimeCache>> {

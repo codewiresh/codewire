@@ -12,6 +12,11 @@ pub(super) enum NetworkProgressAttemptError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NetworkProgressGoal {
     NetworkReady,
+    /// Confidential SEV-SNP early boot: the guest's vsock progress server is
+    /// up at `RootMounted` and waiting for the host network worker before
+    /// dialing Trustee KBS.
+    #[cfg(target_os = "linux")]
+    RootMounted,
     Terminal,
     /// An image disk builder's layers are ready (#4646).
     LayersReady,
@@ -86,6 +91,8 @@ pub(super) async fn wait_for_network_progress_attempt(
                 NetworkProgressGoal::NetworkReady => {
                     frame.stage >= GuestBootStage::RootGenerationReady
                 }
+                #[cfg(target_os = "linux")]
+                NetworkProgressGoal::RootMounted => frame.stage >= GuestBootStage::RootMounted,
                 NetworkProgressGoal::Terminal => frame.stage.is_terminal(),
                 NetworkProgressGoal::LayersReady => frame.stage >= GuestBootStage::RootLayersReady,
             }

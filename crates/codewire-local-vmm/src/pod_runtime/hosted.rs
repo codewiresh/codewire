@@ -331,6 +331,48 @@ pub(super) async fn open_published_ports<V: PausableVm>(
     Ok(tasks)
 }
 
+/// Publishes Pod ports (`7777` and `2222`) directly to hybrid vsock for a
+/// confidential AMD SEV-SNP VM without suspend, wake, or snapshot hooks
+/// (`For #76`).
+pub(super) async fn open_direct_published_ports(
+    vsock_socket: &Path,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, PodRuntimeError> {
+    let mut tasks = Vec::new();
+    for (published, ingress) in PUBLISHED_PORTS {
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, published)).await?;
+        let socket = vsock_socket.to_owned();
+        tasks.push(tokio::spawn(async move {
+            let joins = Arc::new(tokio::sync::Semaphore::new(HOSTED_INGRESS_MAX_JOINS));
+            loop {
+                let Ok((inbound, _)) = listener.accept().await else {
+                    continue;
+                };
+                let _ = inbound.set_nodelay(true);
+                let Ok(permit) = Arc::clone(&joins).try_acquire_owned() else {
+                    continue;
+                };
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Ok(Ok(guest)) = tokio::time::timeout(
+                        HOSTED_INGRESS_CONNECT,
+                        crate::hybrid_vsock::connect_hybrid_vsock(&socket, ingress),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let _ = join_until_idle_waking(inbound, guest, HOSTED_INGRESS_IDLE, || async {
+                        Ok(())
+                    })
+                    .await;
+                });
+            }
+        }));
+    }
+    Ok(tasks)
+}
+
 /// Joins each connection on one of the Pod's published ports, byte for byte,
 /// to the guest's ingress port for it over the VM's hybrid vsock socket: at
 /// most [`HOSTED_INGRESS_MAX_JOINS`] at once, refused over that, each closed

@@ -58,6 +58,30 @@ struct RawInitDataToml {
 pub struct MeasuredWorkspaceVerity {
     pub root_hash: String,
     pub salt: String,
+    /// Exact count of 4096-byte ext4 data blocks preceding the appended
+    /// SHA-256 `dm-verity` Merkle hash tree on `CWIMAGE1`.
+    pub data_blocks: u64,
+}
+
+impl MeasuredWorkspaceVerity {
+    /// Logical length of the verified ext4 device in 512-byte sectors.
+    #[must_use]
+    pub fn data_sectors(&self) -> u64 {
+        self.data_blocks.saturating_mul(8)
+    }
+
+    /// Formats the Linux `dm-verity` v1 single-device target parameters
+    /// (`hash_start_block == data_blocks`, 4096-byte data and hash blocks,
+    /// `sha256`, `restart_on_corruption` disabled so I/O fails closed).
+    #[must_use]
+    pub fn dm_verity_params(&self, backing_device: &str) -> String {
+        format!(
+            "1 {backing_device} {backing_device} 4096 4096 {blocks} {blocks} sha256 {root} {salt}",
+            blocks = self.data_blocks,
+            root = self.root_hash,
+            salt = self.salt,
+        )
+    }
 }
 
 /// Typed, validated confidential guest configuration parsed from raw
@@ -145,12 +169,29 @@ impl ConfidentialInitData {
             .get("codewire_workspace_verity_salt")
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        let workspace_verity = match (verity_root, verity_salt) {
-            (None, None) => None,
-            (Some(root_hash), Some(salt))
+        let verity_blocks = parsed
+            .data
+            .get("codewire_workspace_verity_data_blocks")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let workspace_verity = match (verity_root, verity_salt, verity_blocks) {
+            (None, None, None) => None,
+            (Some(root_hash), Some(salt), Some(blocks_raw))
                 if is_lower_hex(&root_hash, 64) && is_lower_hex(&salt, 32) =>
             {
-                Some(MeasuredWorkspaceVerity { root_hash, salt })
+                let data_blocks = blocks_raw.parse::<u64>().map_err(|_| {
+                    InitDataError::InvalidField("codewire_workspace_verity_data_blocks")
+                })?;
+                if data_blocks == 0 || data_blocks.checked_mul(8).is_none() {
+                    return Err(InitDataError::InvalidField(
+                        "codewire_workspace_verity_data_blocks",
+                    ));
+                }
+                Some(MeasuredWorkspaceVerity {
+                    root_hash,
+                    salt,
+                    data_blocks,
+                })
             }
             _ => {
                 return Err(InitDataError::InvalidField(
@@ -319,6 +360,7 @@ mod tests {
                 "codewire_measured_binding_roots = \"-----BEGIN CERTIFICATE-----\\nROOT\\n-----END CERTIFICATE-----\\n\"\n",
                 "codewire_workspace_verity_root_hash = \"{root}\"\n",
                 "codewire_workspace_verity_salt = \"{salt}\"\n",
+                "codewire_workspace_verity_data_blocks = \"1024\"\n",
             ),
             manifest = "a".repeat(64),
             root = "b".repeat(64),
@@ -355,7 +397,18 @@ mod tests {
             Some(MeasuredWorkspaceVerity {
                 root_hash: "b".repeat(64),
                 salt: "c".repeat(32),
+                data_blocks: 1024,
             })
+        );
+        let verity = parsed.workspace_verity.as_ref().unwrap();
+        assert_eq!(verity.data_sectors(), 8192);
+        assert_eq!(
+            verity.dm_verity_params("/dev/vdc"),
+            format!(
+                "1 /dev/vdc /dev/vdc 4096 4096 1024 1024 sha256 {} {}",
+                "b".repeat(64),
+                "c".repeat(32)
+            )
         );
     }
 

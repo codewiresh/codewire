@@ -62,6 +62,9 @@ fn an_index_pairs_only_when_it_is_the_named_one_and_selects_the_disks_manifest()
         architecture: "amd64".to_owned(),
         manifest_sha256: manifest.clone(),
         disk_bytes: 4096,
+        verity_data_blocks: None,
+        verity_root_hash: None,
+        verity_salt: None,
     };
     let directory = tempfile::tempdir().unwrap();
     let index = |architecture: &str| {

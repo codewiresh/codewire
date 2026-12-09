@@ -170,6 +170,50 @@ class DiskLine(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not hold exactly a built disk's files", result.stderr)
 
+    def test_append_verity_builds_deterministic_merkle_tree_and_updates_record(self):
+        # 129 blocks forces a 2-level Merkle tree (128 digests/block -> 2 leaf + 1 top = 3 hash blocks).
+        data_blocks = 129
+        image = self.dir / "image.raw"
+        payload = bytearray()
+        for idx in range(data_blocks):
+            payload.extend(hashlib.sha256(f"block-{idx}".encode()).digest() * 128)
+        image.write_bytes(bytes(payload))
+        record_path = self.dir / "record.json"
+        record = dict(self.record, disk_bytes=data_blocks * 4096)
+        record_path.write_text(json.dumps(record))
+
+        result = subprocess.run(
+            [str(DISK), "append-verity", "--image", str(image), "--record", str(record_path)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updated = json.loads(record_path.read_text())
+        self.assertEqual(updated["verity_data_blocks"], data_blocks)
+        self.assertEqual(updated["verity_salt"], self.record["build_id"])
+        self.assertEqual(len(updated["verity_root_hash"]), 64)
+        self.assertEqual(updated["disk_bytes"], (data_blocks + 3) * 4096)
+        self.assertEqual(image.stat().st_size, updated["disk_bytes"])
+        # Data prefix must be untouched.
+        self.assertEqual(image.read_bytes()[:data_blocks * 4096], bytes(payload))
+
+        if shutil.which("veritysetup"):
+            verify = subprocess.run(
+                [
+                    "veritysetup", "verify",
+                    "--no-superblock",
+                    "--format=1",
+                    "--hash=sha256",
+                    "--data-block-size=4096",
+                    "--hash-block-size=4096",
+                    f"--data-blocks={data_blocks}",
+                    f"--hash-offset={data_blocks * 4096}",
+                    f"--salt={updated['verity_salt']}",
+                    str(image), str(image), updated["verity_root_hash"],
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

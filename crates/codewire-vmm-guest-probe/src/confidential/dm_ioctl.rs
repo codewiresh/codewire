@@ -74,11 +74,44 @@ impl DmControl {
         target_type: &str,
         params: &str,
     ) -> Result<(), DmIoctlError> {
+        self.create_and_activate_with_flags(name, uuid, length_sectors, target_type, params, 0)
+    }
+
+    /// Creates a read-only device-mapper node (setting `DM_READONLY_FLAG`,
+    /// required by `dm-verity`), loads one single-target table, and activates it.
+    pub fn create_and_activate_readonly(
+        &self,
+        name: &str,
+        uuid: &str,
+        length_sectors: u64,
+        target_type: &str,
+        params: &str,
+    ) -> Result<(), DmIoctlError> {
+        const DM_READONLY_FLAG: u32 = 1 << 0;
+        self.create_and_activate_with_flags(
+            name,
+            uuid,
+            length_sectors,
+            target_type,
+            params,
+            DM_READONLY_FLAG,
+        )
+    }
+
+    fn create_and_activate_with_flags(
+        &self,
+        name: &str,
+        uuid: &str,
+        length_sectors: u64,
+        target_type: &str,
+        params: &str,
+        load_flags: u32,
+    ) -> Result<(), DmIoctlError> {
         let mut create_buf = build_dm_ioctl_header(name, uuid, 0)?;
         self.ioctl("DM_DEV_CREATE", name, DM_DEV_CREATE, &mut create_buf)?;
 
         let mut load_buf =
-            build_table_load_buffer(name, uuid, length_sectors, target_type, params)?;
+            build_table_load_buffer(name, uuid, length_sectors, target_type, params, load_flags)?;
         if let Err(err) = self.ioctl("DM_TABLE_LOAD", name, DM_TABLE_LOAD, &mut load_buf) {
             // Best-effort cleanup of the just-created inactive node; return the load error.
             let _ = self.remove(name);
@@ -165,6 +198,7 @@ fn build_table_load_buffer(
     length_sectors: u64,
     target_type: &str,
     params: &str,
+    flags: u32,
 ) -> Result<Zeroizing<Vec<u8>>, DmIoctlError> {
     if length_sectors == 0 {
         return Err(DmIoctlError::InvalidInput("length_sectors"));
@@ -185,7 +219,7 @@ fn build_table_load_buffer(
         return Err(DmIoctlError::InvalidInput("params"));
     }
 
-    let mut buf = Zeroizing::new(build_dm_ioctl_header(name, uuid, 0)?);
+    let mut buf = Zeroizing::new(build_dm_ioctl_header(name, uuid, flags)?);
     // target_count at offset 20..24
     buf[20..24].copy_from_slice(&1u32.to_le_bytes());
 
@@ -218,6 +252,7 @@ mod tests {
             2048,
             "integrity",
             "/dev/vdb 32784 32 J 2 block_size:4096 internal_hash:hmac(sha256):00",
+            0,
         )
         .unwrap();
         assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 4);
@@ -230,6 +265,7 @@ mod tests {
             u32::try_from(DM_IOCTL_STRUCT_LEN).unwrap()
         );
         assert_eq!(u32::from_le_bytes(buf[20..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(buf[36..40].try_into().unwrap()), 0);
         assert_eq!(&buf[48..60], b"cw-conf-test");
         assert_eq!(&buf[176..188], b"CW-TEST-UUID");
         let spec = DM_IOCTL_STRUCT_LEN;
@@ -241,20 +277,31 @@ mod tests {
         assert!(
             u32::from_le_bytes(buf[spec + 20..spec + 24].try_into().unwrap()).is_multiple_of(8)
         );
+
+        let ro_buf = build_table_load_buffer(
+            "cw-conf-verity",
+            "CW-VERITY",
+            8192,
+            "verity",
+            "1 /dev/vdc /dev/vdc 4096 4096 1024 1024 sha256 aa bb",
+            1,
+        )
+        .unwrap();
+        assert_eq!(u32::from_le_bytes(ro_buf[36..40].try_into().unwrap()), 1);
     }
 
     #[test]
     fn rejects_invalid_dm_names_or_zero_sectors() {
         assert!(matches!(
-            build_table_load_buffer("", "u", 10, "crypt", "p"),
+            build_table_load_buffer("", "u", 10, "crypt", "p", 0),
             Err(DmIoctlError::InvalidInput("name"))
         ));
         assert!(matches!(
-            build_table_load_buffer("bad\0name", "u", 10, "crypt", "p"),
+            build_table_load_buffer("bad\0name", "u", 10, "crypt", "p", 0),
             Err(DmIoctlError::InvalidInput("name"))
         ));
         assert!(matches!(
-            build_table_load_buffer("ok", "u", 0, "crypt", "p"),
+            build_table_load_buffer("ok", "u", 0, "crypt", "p", 0),
             Err(DmIoctlError::InvalidInput("length_sectors"))
         ));
     }

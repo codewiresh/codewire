@@ -255,6 +255,9 @@ fn a_published_disk_is_admitted_only_as_its_record_names_it() {
         architecture: "amd64".to_owned(),
         manifest_sha256: MANIFEST.to_owned(),
         disk_bytes,
+        verity_data_blocks: None,
+        verity_root_hash: None,
+        verity_salt: None,
     };
     let write_record = |disk_bytes: u64| {
         fs::write(
@@ -313,4 +316,70 @@ fn a_published_disk_is_admitted_only_as_its_record_names_it() {
         }
         .is_valid()
     );
+}
+
+#[test]
+fn published_disk_validates_optional_dm_verity_fields_all_or_none() {
+    let directory = tempfile::tempdir().unwrap();
+    let id = image_disk_id("amd64", MANIFEST).unwrap();
+    let build = new_build_id();
+    let root_hash = "ab".repeat(32);
+    let base = ImageDiskRecord {
+        schema_version: 1,
+        image_disk_id: id.clone(),
+        build_id: build.clone(),
+        format_version: IMAGE_DISK_FORMAT_VERSION,
+        architecture: "amd64".to_owned(),
+        manifest_sha256: MANIFEST.to_owned(),
+        disk_bytes: 12288,
+        verity_data_blocks: Some(2),
+        verity_root_hash: Some(root_hash.clone()),
+        verity_salt: Some(build.clone()),
+    };
+    fs::write(directory.path().join(DISK_NAME), vec![0_u8; 12288]).unwrap();
+    fs::write(
+        directory.path().join(RECORD_NAME),
+        serde_json::to_vec(&base).unwrap(),
+    )
+    .unwrap();
+    let admitted = admit_published(directory.path(), &id, &build).unwrap();
+    assert_eq!(admitted.record.verity_data_blocks, Some(2));
+    assert_eq!(
+        admitted.record.verity_root_hash.as_deref(),
+        Some(root_hash.as_str())
+    );
+    assert_eq!(admitted.record.verity_salt.as_deref(), Some(build.as_str()));
+
+    for invalid_record in [
+        // Partial metadata is refused.
+        ImageDiskRecord {
+            verity_salt: None,
+            ..base.clone()
+        },
+        // Data blocks consuming the whole file leave no room for hash tree.
+        ImageDiskRecord {
+            verity_data_blocks: Some(3),
+            ..base.clone()
+        },
+        // Malformed root hash is refused.
+        ImageDiskRecord {
+            verity_root_hash: Some("not-hex".to_owned()),
+            ..base.clone()
+        },
+        // Odd-length salt is refused.
+        ImageDiskRecord {
+            verity_salt: Some("abc".to_owned()),
+            ..base
+        },
+    ] {
+        fs::write(
+            directory.path().join(RECORD_NAME),
+            serde_json::to_vec(&invalid_record).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            admit_published(directory.path(), &id, &build),
+            Err(ImageDiskError::InvalidRecord(_))
+        ));
+    }
 }

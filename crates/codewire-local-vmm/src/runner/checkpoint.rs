@@ -492,6 +492,9 @@ mod tests {
             architecture: "amd64".to_owned(),
             manifest_sha256: "1".repeat(64),
             disk_bytes: 8192,
+            verity_data_blocks: None,
+            verity_root_hash: None,
+            verity_salt: None,
         };
         std::fs::write(
             directory.join("record.json"),

@@ -258,6 +258,9 @@ impl ImageDiskAttachment {
                         manifest_sha256: CUSTOM_IMAGE_DISK_ID_SENTINEL.to_owned(),
                         build_id: custom.record.build_id,
                         disk_bytes: custom.record.disk_bytes,
+                        verity_data_blocks: None,
+                        verity_root_hash: None,
+                        verity_salt: None,
                     },
                 })
             }
@@ -407,11 +410,24 @@ pub struct ImageDiskRecord {
     pub architecture: String,
     pub manifest_sha256: String,
     pub disk_bytes: u64,
+    /// Optional appended `dm-verity` v1 SHA-256 Merkle tree metadata on
+    /// published workspace disks so `confidential` guests verify every 4 KiB
+    /// read against their measured `init_data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verity_data_blocks: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verity_root_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verity_salt: Option<String>,
 }
 
 impl ImageDiskRecord {
     fn validate(&self, image_disk_id: &str) -> Result<(), ImageDiskError> {
-        if self.disk_bytes != IMAGE_DISK_BYTES {
+        if self.disk_bytes != IMAGE_DISK_BYTES
+            || self.verity_data_blocks.is_some()
+            || self.verity_root_hash.is_some()
+            || self.verity_salt.is_some()
+        {
             return Err(ImageDiskError::InvalidRecord(image_disk_id.to_owned()));
         }
         self.validate_published(image_disk_id)
@@ -429,6 +445,26 @@ impl ImageDiskRecord {
         {
             return Err(invalid());
         }
+        match (
+            self.verity_data_blocks,
+            self.verity_root_hash.as_deref(),
+            self.verity_salt.as_deref(),
+        ) {
+            (None, None, None) => {}
+            (Some(data_blocks), Some(root_hash), Some(salt)) => {
+                let Some(data_bytes) = data_blocks.checked_mul(4096) else {
+                    return Err(invalid());
+                };
+                if data_blocks == 0
+                    || data_bytes >= self.disk_bytes
+                    || !digest(root_hash)
+                    || !valid_verity_salt(salt)
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
         if self::image_disk_id(&self.architecture, &self.manifest_sha256).map_err(|_| invalid())?
             != image_disk_id
         {
@@ -436,6 +472,14 @@ impl ImageDiskRecord {
         }
         Ok(())
     }
+}
+
+fn valid_verity_salt(value: &str) -> bool {
+    (2..=128).contains(&value.len())
+        && value.len().is_multiple_of(2)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// A sealed image disk, admitted for one attachment.
@@ -627,6 +671,9 @@ impl ImageDiskStore {
                 architecture: architecture.to_owned(),
                 manifest_sha256: manifest_sha256.to_owned(),
                 disk_bytes: IMAGE_DISK_BYTES,
+                verity_data_blocks: None,
+                verity_root_hash: None,
+                verity_salt: None,
             },
             path: directory.path().join(DISK_NAME),
             staged: (created.dev(), created.ino()),

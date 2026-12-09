@@ -146,6 +146,41 @@ impl WorkspacePlan {
         )
     }
 
+    /// Builds a hosted [`WorkspacePlan`] directly from a `dm-verity`-verified
+    /// OCI `config.json` on a confidential SEV-SNP image disk without reading
+    /// any untrusted `CWSETUP1` pack (`For #76`).
+    pub(crate) fn from_confidential_verified_disk(
+        verity_root_hash: Sha256Value,
+        config_bytes: &[u8],
+        lower: &Path,
+    ) -> Result<Self, WorkspacePlanError> {
+        let project_bytes = ProjectSpec::default()
+            .canonical_json()
+            .map_err(|_| WorkspacePlanError::Project)?;
+        let header = SetupHeader::layout(
+            verity_root_hash,
+            verity_root_hash,
+            SetupArchitecture::Amd64,
+            crate::SetupBlob {
+                size: project_bytes.len() as u64,
+                sha256: Sha256Value::calculate(&project_bytes),
+            },
+            crate::SetupBlob {
+                size: config_bytes.len() as u64,
+                sha256: Sha256Value::calculate(config_bytes),
+            },
+            Vec::new(),
+        )
+        .map_err(|_| WorkspacePlanError::ImageConfiguration)?;
+        Self::from_verified_setup_with_mode(
+            &project_bytes,
+            config_bytes,
+            &header,
+            lower,
+            IdentityResolutionMode::HostedUid1000,
+        )
+    }
+
     fn from_verified_setup_with_mode(
         project_bytes: &[u8],
         config_bytes: &[u8],

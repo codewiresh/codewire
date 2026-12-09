@@ -137,15 +137,21 @@ struct Received {
 pub(super) struct HostedState {
     layout: HostedLayout,
     broker_mode: bool,
+    confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
     received: Mutex<Received>,
     changed: Condvar,
 }
 
 impl HostedState {
-    fn new(layout: HostedLayout, broker_mode: bool) -> Self {
+    fn new(
+        layout: HostedLayout,
+        broker_mode: bool,
+        confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
+    ) -> Self {
         Self {
             layout,
             broker_mode,
+            confidential_init_data,
             received: Mutex::new(Received::default()),
             changed: Condvar::new(),
         }
@@ -255,15 +261,22 @@ impl HostedState {
     fn accept(&self, message: HostedMessage) -> Result<()> {
         let mut received = self.lock();
         match message {
-            HostedMessage::Settings(settings) => {
+            HostedMessage::Settings(mut settings) => {
                 // Settings are a boot's, read once (cw-security's condition).
                 ensure!(
                     received.settings.is_none(),
                     "this boot's hosted settings already arrived"
                 );
+                if let Some(init_data) = &self.confidential_init_data {
+                    crate::guest::confidential::apply_measured_overrides(&mut settings, init_data);
+                }
                 received.settings = Some(settings);
             }
             HostedMessage::RestoreSettings(settings) => {
+                ensure!(
+                    self.confidential_init_data.is_none(),
+                    "restore settings are forbidden in confidential SEV-SNP mode"
+                );
                 let RestorePhase::AwaitingSettings { generation } = received.restore else {
                     anyhow::bail!("restore settings are refused outside a pending restore");
                 };
@@ -351,7 +364,24 @@ pub(super) fn admit_thaw() -> Result<()> {
 /// Starts the listener on its own thread and waits until it listens. Each
 /// exchange derives its key from the current boot identity (`checkpoint`), so
 /// a post-restore `Resume` rotates the hosted control key automatically.
-pub(super) fn start(_seed: &Seed) -> Result<Arc<HostedState>> {
+pub(super) fn start(seed: &Seed) -> Result<Arc<HostedState>> {
+    start_with_confidential(seed, None)
+}
+
+/// Starts the hosted control listener in confidential AMD SEV-SNP mode
+/// (`For #76`), forcing measured `init_data` trust roots and binding URL onto
+/// every received `HostedSettings` and refusing `RestoreSettings`.
+pub(super) fn start_confidential(
+    seed: &Seed,
+    init_data: crate::confidential::init_data::ConfidentialInitData,
+) -> Result<Arc<HostedState>> {
+    start_with_confidential(seed, Some(init_data))
+}
+
+fn start_with_confidential(
+    _seed: &Seed,
+    confidential_init_data: Option<crate::confidential::init_data::ConfidentialInitData>,
+) -> Result<Arc<HostedState>> {
     // Verify the current boot identity yields a valid key before listening.
     current_control_key()?;
     let command_line = kernel_command_line()?;
@@ -365,6 +395,7 @@ pub(super) fn start(_seed: &Seed) -> Result<Arc<HostedState>> {
     let state = Arc::new(HostedState::new(
         HostedLayout::default(),
         mode == HostedEgressMode::Broker,
+        confidential_init_data,
     ));
     let _ = HOSTED_STATE.set(Arc::clone(&state)); // Set once per boot.
     let served = Arc::clone(&state);
@@ -1217,7 +1248,7 @@ mod tests {
     fn init_running_boot(layout: HostedLayout) -> HostedState {
         // SAFETY: getuid and getgid read this process's ids and cannot fail.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let state = HostedState::new(layout, true);
+        let state = HostedState::new(layout, true, None);
         state
             .accept(HostedMessage::Settings(test_settings(
                 "old-pod-uid",
@@ -1234,6 +1265,77 @@ mod tests {
             .unwrap();
         state.publish(uid, gid).unwrap();
         state
+    }
+
+    #[test]
+    fn confidential_hosted_state_enforces_measured_overrides_and_refuses_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_init_data = format!(
+            concat!(
+                "version = \"0.1.0\"\n",
+                "algorithm = \"sha256\"\n",
+                "[data]\n",
+                "codewire_kbs_url = \"https://10.44.0.45:8080\"\n",
+                "codewire_kbs_ca_pem = \"-----BEGIN CERTIFICATE-----\\nKBS\\n-----END CERTIFICATE-----\\n\"\n",
+                "codewire_workspace_storage_key_id = \"550e8400-e29b-41d4-a716-446655440000\"\n",
+                "codewire_workspace_storage_manifest_tag = \"sha256-{manifest}\"\n",
+                "codewire_workspace_binding_url = \"https://measured.binding.internal:8087\"\n",
+                "codewire_measured_binding_roots = \"-----BEGIN CERTIFICATE-----\\nMEASURED\\n-----END CERTIFICATE-----\\n\"\n",
+            ),
+            manifest = "a".repeat(64),
+        );
+        let init_data = crate::confidential::init_data::ConfidentialInitData::parse_raw(
+            raw_init_data.as_bytes(),
+        )
+        .unwrap();
+        let state = HostedState::new(test_layout(dir.path()), true, Some(init_data));
+
+        let mut hostile = test_settings("pod-uid-1", "rogue.crt", "ROGUE-CA");
+        hostile.environment.insert(
+            "CODEWIRE_WORKSPACE_BINDING_URL".to_owned(),
+            "https://evil.invalid:8087".to_owned(),
+        );
+        hostile.environment.insert(
+            codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV.to_owned(),
+            "1".to_owned(),
+        );
+        hostile
+            .coordinator_extra_roots
+            .insert("extra.crt".to_owned(), "EXTRA".to_owned());
+
+        state.accept(HostedMessage::Settings(hostile)).unwrap();
+        let stored = state.lock().settings.clone().unwrap();
+        assert_eq!(
+            stored
+                .environment
+                .get("CODEWIRE_WORKSPACE_BINDING_URL")
+                .map(String::as_str),
+            Some("https://measured.binding.internal:8087")
+        );
+        assert!(
+            !stored
+                .environment
+                .contains_key(codewire_daemon_proto::TAILNET_HOST_TERMINATED_ENV)
+        );
+        assert!(stored.coordinator_extra_roots.is_empty());
+        assert_eq!(stored.binding_tls_roots.len(), 1);
+        assert!(
+            stored
+                .binding_tls_roots
+                .values()
+                .next()
+                .unwrap()
+                .contains("MEASURED")
+        );
+
+        let restore_err = state
+            .accept(HostedMessage::RestoreSettings(test_settings(
+                "pod-uid-2",
+                "rogue.crt",
+                "ROGUE",
+            )))
+            .unwrap_err();
+        assert!(restore_err.to_string().contains("forbidden"));
     }
 
     /// Restore settings are mounted from a dedicated root-owned directory with

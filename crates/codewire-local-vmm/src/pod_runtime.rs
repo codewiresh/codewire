@@ -92,6 +92,13 @@ const DAEMON_VSOCK_PORT: u32 = 7_777;
 /// names the VM's files and channel, never the environment.
 const POD_VM_ID: Uuid = Uuid::from_u128(0x5ead_0001_0000_4000_8000_0000_0000_0001);
 const BOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Confidential first-boot budget covering Trustee KBS attestation,
+/// `dm-integrity` initialization, `mkfs_ext4`, and `dm-verity` setup
+/// (aligned with kubelet's 25m `runtimeRequestTimeout` on SNP nodes).
+const CONFIDENTIAL_BOOT_TIMEOUT: Duration = Duration::from_secs(1_200);
+/// Period for refreshing projected Kubernetes service-account tokens into a
+/// running confidential SEV-SNP guest.
+const CONFIDENTIAL_TOKEN_REFRESH_POLL: Duration = Duration::from_secs(30);
 /// How long a restored daemon has to re-bind and send `rebind-ok\n` before
 /// falling back to a clean cold boot from disks (#6647).
 const REBIND_TIMEOUT: Duration = Duration::from_secs(90);
@@ -149,6 +156,8 @@ pub enum PodRuntimeError {
     #[error("the guest did not finish booting: {0}")]
     GuestFailed(String),
     #[error(transparent)]
+    Confidential(#[from] confidential::ConfidentialRuntimeError),
+    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -194,12 +203,258 @@ pub async fn run_pod_runtime() -> Result<(), PodRuntimeError> {
 pub async fn run_pod_runtime_with_tailnet(
     tailnet: Option<Arc<dyn HostTailnetLauncher>>,
 ) -> Result<(), PodRuntimeError> {
+    let confidential_settings =
+        confidential::PodConfidentialSettings::from_environment(|name| std::env::var(name).ok())?;
     let settings = PodSettings::from_environment(|name| std::env::var(name).ok())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    if let Some(confidential_settings) = confidential_settings {
+        return run_confidential_with_tailnet(
+            &settings,
+            &confidential_settings,
+            &PodPaths::default(),
+            tailnet.is_some(),
+            async move {
+                terminate.recv().await;
+            },
+        )
+        .await;
+    }
     run_with_tailnet(&settings, &PodPaths::default(), tailnet, async move {
         terminate.recv().await;
     })
     .await
+}
+
+/// Boots and supervises a confidential AMD SEV-SNP sandbox VM inside
+/// `pod-runtime` (`For #76`).
+///
+/// Enforces the untrusted-host policy (`validate_untrusted_host_policy`),
+/// starts `cw __native-network-worker` BEFORE hosted control handoff so the
+/// guest can attest to Trustee KBS and unlock its encrypted storage, disables
+/// suspend/hibernate/snapshot and host-terminated tailnet, and periodically
+/// forwards rotated projected tokens into the running guest.
+pub async fn run_confidential_with_tailnet(
+    settings: &PodSettings,
+    confidential_settings: &confidential::PodConfidentialSettings,
+    paths: &PodPaths,
+    host_tailnet_enabled: bool,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), PodRuntimeError> {
+    let started = std::time::Instant::now();
+    confidential_settings.validate_untrusted_host_policy(
+        &confidential::UntrustedHostCapabilities {
+            egress_mode: settings.egress_mode,
+            host_tailnet_enabled,
+            host_api_proxy_enabled: std::env::var_os("CODEWIRE_SANDBOX_API_PROXY").is_some(),
+            restore_generation: settings.restore_generation,
+            hibernate_or_suspend_enabled: false,
+            image_source: settings.image_source.clone(),
+        },
+    )?;
+
+    let raw_init_data = fs::read(&confidential_settings.init_data_path)?;
+    let parsed_init_data =
+        codewire_vmm_guest_probe::confidential::init_data::ConfidentialInitData::parse_raw(
+            &raw_init_data,
+        )
+        .map_err(|_| {
+            confidential::ConfidentialRuntimeError::InvalidSetting(
+                confidential::CODEWIRE_CONFIDENTIAL_INIT_DATA_PATH_ENV,
+            )
+        })?;
+    let workspace_mode = parsed_init_data.workspace_verity.is_some();
+
+    let engine_root = ensure_private_dir(&paths.state_volume.join("runtime"))?;
+    let runner = CloudHypervisorRunner::new(RunnerConfig {
+        state_root: engine_root.clone(),
+        artifact_root: paths.artifact_root.clone(),
+        artifact_lock: paths.artifact_lock.clone(),
+    })
+    .await?;
+    let (cw_runtime_root, catalog) =
+        baked_catalog::resolve_cw_runtime(&engine_root, &paths.cw_runtime_lock)?;
+    let runner = runner.with_cw_runtime_root(cw_runtime_root)?;
+
+    let (image_disk, hosted_workspace_init) = if workspace_mode {
+        let PodImageSource::ImageDisk {
+            image_disk_id,
+            build_id,
+        } = &settings.image_source
+        else {
+            return Err(confidential::ConfidentialRuntimeError::PolicyViolation(
+                "confidential SEV-SNP workspace requires published image-disk",
+            )
+            .into());
+        };
+        let image = admit_published_image(settings, paths, image_disk_id, build_id)?;
+        (
+            Some(image.attachment(&paths.image_disk)),
+            Some(settings.workspace_init),
+        )
+    } else {
+        (None, None)
+    };
+
+    let (hosted_settings, initial_tokens) = if workspace_mode {
+        let hs = hosted::read_settings(|name| std::env::var(name).ok(), &paths.hosted, false)?;
+        let tok = hosted::read_tokens(&paths.hosted, settings.egress_mode)?;
+        (Some(hs), Some(tok))
+    } else {
+        (None, None)
+    };
+
+    let network_policy = CompiledPolicy::locked_with_platform_peers(&settings.platform_peers)?;
+    let mut running = runner
+        .start_confidential_snp(crate::runner::ConfidentialSnpLaunchRequest {
+            vm_id: POD_VM_ID,
+            generation: next_generation(&engine_root)?,
+            vsock_cid: vsock_cid(POD_VM_ID),
+            daemon_vsock_port: DAEMON_VSOCK_PORT,
+            vcpus: settings.vcpus,
+            memory_mib: settings.memory_mib,
+            workspace_block_device: confidential_settings.workspace_block_device.clone(),
+            init_data_path: confidential_settings.init_data_path.clone(),
+            cw_runtime_catalog_generation: catalog,
+            image_disk,
+            hosted_workspace_init,
+            docker_data_disk: workspace_mode,
+            network_policy,
+            udp_peers: settings.udp_peers.clone(),
+        })
+        .await?;
+
+    let executable = fs::canonicalize(std::env::current_exe()?)?;
+    // Start the host network worker BEFORE hosted control handoff so the
+    // confidential guest can reach Trustee KBS (`CODEWIRE_POD_PLATFORM_PEERS`)
+    // and unlock its encrypted storage before opening hosted control.
+    if let Err(error) = running
+        .start_network_worker(&executable, BOOT_TIMEOUT)
+        .await
+    {
+        let _ = running.stop(STOP_TIMEOUT).await;
+        return Err(error.into());
+    }
+
+    let mut last_tokens = initial_tokens.clone();
+    if let (Some(hs), Some(tok)) = (hosted_settings, initial_tokens) {
+        if let Err(error) = running
+            .send_hosted_with_timeout(
+                &codewire_vmm_guest_probe::hosted_control::HostedMessage::Settings(hs),
+                CONFIDENTIAL_BOOT_TIMEOUT,
+            )
+            .await
+        {
+            let _ = running.stop(STOP_TIMEOUT).await;
+            return Err(error.into());
+        }
+        if let Err(error) = running
+            .send_hosted_with_timeout(
+                &codewire_vmm_guest_probe::hosted_control::HostedMessage::Tokens(tok),
+                CONFIDENTIAL_BOOT_TIMEOUT,
+            )
+            .await
+        {
+            let _ = running.stop(STOP_TIMEOUT).await;
+            return Err(error.into());
+        }
+    }
+
+    let published_tasks = if workspace_mode {
+        match hosted::open_direct_published_ports(&running.paths().vsock_socket).await {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                let _ = running.stop(STOP_TIMEOUT).await;
+                return Err(error);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let stage = match running
+        .authenticated_guest_terminal_stage(CONFIDENTIAL_BOOT_TIMEOUT)
+        .await
+    {
+        Ok(stage) => stage,
+        Err(error) => {
+            for task in published_tasks {
+                task.abort();
+            }
+            let _ = running.stop(STOP_TIMEOUT).await;
+            return Err(error.into());
+        }
+    };
+    if stage.is_failure() {
+        for task in published_tasks {
+            task.abort();
+        }
+        let _ = running.stop(STOP_TIMEOUT).await;
+        return Err(PodRuntimeError::GuestFailed(format!("{stage:?}")));
+    }
+    if let Err(error) = mark_ready(&paths.run_directory) {
+        for task in published_tasks {
+            task.abort();
+        }
+        let _ = running.stop(STOP_TIMEOUT).await;
+        return Err(error.into());
+    }
+    eprintln!(
+        "confidential runtime: SEV-SNP guest is ready after {} ms (workspace_mode={workspace_mode})",
+        started.elapsed().as_millis(),
+    );
+
+    tokio::pin!(stop);
+    let mut poll = tokio::time::interval(EXIT_POLL);
+    let mut token_poll = tokio::time::interval(CONFIDENTIAL_TOKEN_REFRESH_POLL);
+    let mut exit_result = Ok(());
+    loop {
+        tokio::select! {
+            () = &mut stop => {
+                eprintln!("confidential runtime: Pod stopping; powering off SEV-SNP guest");
+                break;
+            }
+            _ = poll.tick() => {
+                if let Some(status) = running.try_wait_vmm()? {
+                    if !status.success() {
+                        exit_result = Err(PodRuntimeError::Runner(RunnerError::ExitedDuringStart));
+                    }
+                    break;
+                }
+                if running.network_worker_exited()? {
+                    exit_result = Err(PodRuntimeError::Runner(RunnerError::ExitedDuringStart));
+                    break;
+                }
+            }
+            _ = token_poll.tick(), if workspace_mode => {
+                if let Ok(fresh) = hosted::read_tokens(&paths.hosted, settings.egress_mode)
+                    && last_tokens.as_ref() != Some(&fresh)
+                {
+                    if let Err(error) = running
+                        .send_hosted_with_timeout(
+                            &codewire_vmm_guest_probe::hosted_control::HostedMessage::Tokens(
+                                fresh.clone(),
+                            ),
+                            Duration::from_secs(15),
+                        )
+                        .await
+                    {
+                        eprintln!("confidential runtime: token refresh failed: {error}");
+                    } else {
+                        last_tokens = Some(fresh);
+                    }
+                }
+            }
+        }
+    }
+
+    for task in published_tasks {
+        task.abort();
+    }
+    clear_ready(&paths.run_directory);
+    let stop_result = running.stop(STOP_TIMEOUT).await;
+    exit_result?;
+    stop_result?;
+    Ok(())
 }
 
 /// Build-time entrypoint for `images/pod-runtime/Dockerfile`: pre-bakes the

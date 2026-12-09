@@ -71,6 +71,26 @@ pub(super) fn mount(others: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+/// Mounts an already-verified `dm-verity` image mapper device read-only at
+/// `/image` for confidential SEV-SNP guests (`For #76`).
+pub(super) fn mount_verified_device(device: &Path) -> Result<()> {
+    validate_block_device(device)?;
+    create_dir(Path::new(IMAGE_DISK_MOUNT), 0o755)?;
+    let source = device
+        .to_str()
+        .context("the verified image mapper path is not UTF-8")?;
+    mount_fs(
+        source,
+        IMAGE_DISK_MOUNT,
+        "ext4",
+        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV,
+        "noload",
+    )
+    .context("mount the dm-verity image disk read-only")?;
+    let _ = ATTACHED.set(());
+    Ok(())
+}
+
 /// The first boot's check: the setup pack and the image disk agree on the
 /// build, which is then recorded for later boots. A combined root's pack on
 /// an attached VM, or the other way round, is refused.
