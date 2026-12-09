@@ -149,10 +149,11 @@ impl AppBuilder {
         self
     }
 
-    /// Merges the caller's own router into the application. Mount it
-    /// last so health routes win on path conflicts.
+    /// Merges the caller's own router into the application. Repeated calls
+    /// merge in order; health and metrics routes are mounted last so they win
+    /// on path conflicts.
     pub fn with_routes(mut self, routes: Router) -> Self {
-        self.user_routes = routes;
+        self.user_routes = self.user_routes.merge(routes);
         self
     }
 

@@ -70,3 +70,57 @@ async fn every_browser_route_refusal_is_never_shared_cached() {
         assert_never_shared_cached(&response);
     }
 }
+
+#[tokio::test]
+async fn app_builder_serves_browser_and_mcp_routes_together() {
+    let state = state().await;
+    let app = codewire_server_core::AppBuilder::new("codewire-orchestration-test")
+        .without_metrics()
+        .with_routes(router(state.clone(), state.auth.clone()))
+        .with_routes(codewire_mcp::router(codewire_mcp::McpConfig {
+            public_origin: "https://codewire.example.test".into(),
+            upstream_api_url: "http://127.0.0.1:1".into(),
+        }))
+        .into_router();
+
+    for path in [
+        "/api/v1/organizations/org-no-store/environments/env-no-store/terminal",
+        "/api/v1/organizations/org-no-store/environments/env-no-store/ssh-proxy",
+        SSH_PROXY_CHECK,
+        "/api/v1/preview-auth/authorize?challenge=synthetic",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "browser route must remain mounted alongside MCP: {path}"
+        );
+        assert!(
+            response.status().is_client_error(),
+            "{path}: {}",
+            response.status()
+        );
+        assert_never_shared_cached(&response);
+    }
+
+    let metadata = app
+        .clone()
+        .oneshot(
+            Request::get("/.well-known/oauth-protected-resource")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metadata.status(), StatusCode::OK);
+
+    let mcp_get = app
+        .oneshot(Request::get("/mcp").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(mcp_get.status(), StatusCode::METHOD_NOT_ALLOWED);
+}

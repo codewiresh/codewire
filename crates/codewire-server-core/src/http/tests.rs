@@ -94,3 +94,41 @@ async fn without_metrics_leaves_metrics_off_the_router() {
     let default = super::AppBuilder::new("codewire-test-default").into_router();
     assert_eq!(status(default, "/metrics").await, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn chained_with_routes_merges_instead_of_overwriting() {
+    let app = super::AppBuilder::new("codewire-test-merge")
+        .without_metrics()
+        .with_routes(never_shared_cached(Router::new().route(
+            "/first",
+            get(|| async { (cacheable_headers(), "first").into_response() }),
+        )))
+        .with_routes(Router::new().route("/second", get(|| async { "second" })))
+        .with_routes(never_shared_cached(Router::new().route(
+            "/third",
+            get(|| async { (cacheable_headers(), "third").into_response() }),
+        )))
+        .into_router();
+
+    let first = app
+        .clone()
+        .oneshot(Request::get("/first").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_never_shared_cached(&first);
+
+    let second = app
+        .clone()
+        .oneshot(Request::get("/second").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let third = app
+        .oneshot(Request::get("/third").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(third.status(), StatusCode::OK);
+    assert_never_shared_cached(&third);
+}
