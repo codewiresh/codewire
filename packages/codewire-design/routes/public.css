@@ -1216,7 +1216,7 @@ ul.body { margin: 0; padding: 0; list-style: none; row-gap: var(--gap); }
   justify-content: center;
   height: var(--bento-32);
   padding: var(--bento-nav-cta-pad);
-  border-radius: var(--bento-radius-nav-inner);
+  border-radius: var(--radius-pill);
   background: var(--ink);
   color: var(--paper);
   font: 500 var(--bento-fs-13)/var(--lh-none) var(--f-sans);
@@ -1286,7 +1286,7 @@ html:not(.js) :is(body[data-route="home"], body[data-route="pricing"]) .cw-site-
   margin-top: var(--space-m);
   text-align: center;
   border-bottom: 0;
-  border-radius: var(--bento-radius-md);
+  border-radius: var(--radius-pill);
   background: var(--ink);
   color: var(--paper);
 }

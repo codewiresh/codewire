@@ -809,6 +809,45 @@ test("the collapsed homepage nav insets Get started equally on top, bottom, and 
   }
 });
 
+// The homepage top nav "Get started" CTA (and the mobile menu "Get started"
+// button) must stay a full rounded pill rather than collapsing to a rounded
+// rectangle on desktop or mobile viewports.
+test("homepage top nav CTA stays a full pill", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/home.html`);
+  await page.evaluate(() => document.fonts.ready);
+
+  const expectFullPill = async (selector: string) => {
+    const metrics = await page.locator(selector).evaluate((el) => {
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return {
+        height: rect.height,
+        radii: [
+          parseFloat(style.borderTopLeftRadius),
+          parseFloat(style.borderTopRightRadius),
+          parseFloat(style.borderBottomRightRadius),
+          parseFloat(style.borderBottomLeftRadius),
+        ],
+      };
+    });
+    expect(metrics.height, `${selector} height`).toBeGreaterThan(0);
+    for (const radius of metrics.radii) {
+      expect(radius, `${selector} corner radius is a full pill`).toBeGreaterThanOrEqual(Math.max(metrics.height / 2, 999));
+    }
+  };
+
+  await expect(page.locator("#floatNav .nav-cta")).toBeVisible();
+  await expectFullPill("#floatNav .nav-cta");
+
+  if (page.viewportSize()!.width <= 900) {
+    await page.locator("#menuBtn").click();
+    await expect(page.locator("#menu .signup")).toBeVisible();
+    await expectFullPill("#menu .signup");
+  }
+});
+
 // What draws every fixture: the browser's GPU process. A host GPU driver in it
 // can block, and then no frame arrives and every click waits out its timeout
 // for a stable element (#3019). playwright.config.ts keeps the browser off the
