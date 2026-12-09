@@ -24,7 +24,7 @@ met by a base-URL route.
 
 ## Where the walk stands
 
-Updated 2026-12-06. A hosted Sandbox is recorded on Dev and on Production
+Updated 2026-12-08. A hosted Sandbox is recorded on Dev and on Production
 separately.
 
 | ID | Issue | Linux local VM | macOS local VM | Dev | Production |
@@ -48,12 +48,12 @@ separately.
 | `agent-codex-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-claude-websocket` | #3999 | no command yet | no command yet | n/a | n/a |
 | `agent-github` | #3999 | no command yet | partly observed 2026-11-19, v0.4.24 (read only) | n/a | n/a |
-| `no-token-at-rest` | #3999 (#4897), #4001, #6194 | partly observed 2026-11-28, released v0.4.43 (shape scan on disks, VM checkpoint, logs and host state with synthetic Anthropic and OpenAI keys under interception, exit 0; real sign-ins not yet walked) | not yet observed | partly observed 2026-11-28, Dev source af17223b15 / f883f3a943, released v0.4.43 (shape scan on Sandbox filesystem, session logs, readable process `environ`/`cmdline` and streamed Dev cluster logs with synthetic Anthropic and OpenAI keys, exit 0; `--processes` as root blocked by dropped `CAP_SYS_PTRACE` and real sign-ins not yet walked) | not yet observed |
+| `no-token-at-rest` | #3999 (#4897), #4001, #4002, #6194 | partly observed 2026-11-28 (released v0.4.43) and 2026-12-08 (released v0.4.63 / `838cb532fb`, post-#7272: retired `egress-intercept=off` ignored, `OPENAI_BASE_URL` unset with `cwp1_` OpenAI/Anthropic front-door swaps, user-owned login files preserved across stop/start, canary scan exit 0 across VM disks, checkpoint and logs, shape scan 0 real/canary provider tokens; real sign-ins not yet walked) | not yet observed | partly observed 2026-11-28 (Dev `af17223b15`, v0.4.43) and 2026-12-08 (Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, v0.4.63: `hosted-interception-gate.sh` pass with `OPENAI_API_KEY` `cwp1_` + `OPENAI_BASE_URL` unset, user-owned login preservation across stop/start, in-Sandbox shape scan exit 0 across `4,593` files; real sign-ins not yet walked) | not yet observed |
 | `agent-own-key` | #3999, #4001, #5215 | partly observed 2026-11-21 (main e62d4d033: `locked` Anthropic swap & refusal, #5555), 2026-11-25 (main 2974028837: unselected host public CA, selection-change bind/unbind, `credential_conflict`), and 2026-12-06 (released v0.4.51 / 6b480610b3, post-#6481: `api.openai.com` stand-in `403 selected_credential_only`, own key/no-cred forwarded under `open` & `403 name_not_allowed` under `locked`, live custom policy allow/rm on running VM; `claude -p` under `locked` with real sign-in not yet walked) | no command yet | partly observed 2026-11-25 (Dev source 2974028837: selected/unselected host CA and selection change) and 2026-12-06 (Dev source 132d0f4a20, `codewire/deploy` `2bfc93b5`, post-#6478: `api.openai.com` front door refuses stand-in, own key and no-cred `403 selected_credential_only` while `OPENAI_BASE_URL` loopback swaps the synthetic key; #5215) | no command yet |
 | `agent-fail-closed` | #3999, #4001 | partly observed 2026-11-19, source 911a51f01 (the ended front door shown) and 2026-11-18, source 582326b40 (the smoke) | no command yet | no command yet | no command yet |
 | `agent-switch-off` | #3999, #4002 | retired (#4002, #7272) | retired (#4002, #7272) | n/a | n/a |
 | `local-vm-disk-cleared` | #6277 | observed 2026-11-25, source a76dad14ba (#6277) | partly observed 2026-11-25, source c6470caabd: off then on, the scans and the flags (#6277) | n/a | n/a |
-| `agent-hosted` | #4001 | n/a | n/a | partly observed 2026-11-29, Dev source `5f93780a58` (`#6774`, re-walking `8c68d9ecd4`): `platform.claude.com:443` leaf and Claude Code's own managed refresh at `POST /v1/oauth/token` (plus `403` refusals) now pass (#6197); live personal profile edit no longer returns HTTP 503 (`set anthropic` exits 0 and advances `profile_revision`), but post-edit `cw --cloud exec`/`run` fails with `environment launch denied or expired` until `stop`+`start` (#6736); joined front-door 120 s idle end and fresh-stream recovery observed 2026-12-01, Dev source `609828ede5` (#4963) | no command yet |
+| `agent-hosted` | #4001, #4002 | n/a | n/a | partly observed 2026-11-29 (Dev `5f93780a58`: `platform.claude.com:443` leaf and Claude Code managed refresh, #6197; live profile edit #6736), 2026-12-01 (Dev `609828ede5`: joined front-door 120 s idle end and recovery, #4963), and 2026-12-08 (Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, `cw v0.4.63`: `hosted-interception-gate.sh` pass including post-#7272/#7296 `OPENAI_API_KEY` `cwp1_` placeholder with `OPENAI_BASE_URL` unset and `api.openai.com` TLS front-door swap, `cw exec`/`cw run` parity, user-owned login preservation across stop/start, and in-Sandbox shape scan exit 0; live real-token `claude -p`/`codex exec` turns not yet walked) | no command yet |
 | `hosted-enforcement` | #4000 | n/a | n/a | partly observed 2026-11-23, Dev source 42306388f8 (`cw info` on a selected and a changed revision and on `locked`), 2026-11-24, Dev source d9abce139c (a lockdown not applied fails closed), and 2026-12-06, Dev source 0b06869b4d (#5565: `locked` blocks API/dashboard/preview from inside with one-line `cw` refusal and refusal-log counts while outside `cw exec`/`shell` work; custom policy allowing `codewire-dev.sh` restores inside `cw ls`) | not yet observed |
 
 #2537's status comment of 2026-10-24 records an earlier host walk of
@@ -2072,6 +2072,59 @@ The shape scan:
     - Walk output leak check came back clean (zero control or synthetic
       credential bytes printed); checkpoint, VM, profile and credentials were
       removed by exact name.
+  - **Linux local VM (post-#4002/#7272):** partly observed 2026-12-08 on an
+    x86_64 KVM host with released `cw v0.4.63` (`838cb532fb`, Linux local VM
+    runtime `27636f0244d4`, default workspace image
+    `sha256:91fdebc1914f8cf0e5aa67020a91c585d4ef07b6d4721e1dcaa745ffb292c816`),
+    in an isolated throwaway `HOME` with a private Secret Service:
+    - Wrote the image baseline from clean VM `base-4002` with
+      `scripts/ci/verify/scan-token-shapes.py --write-baseline` across
+      `image.raw:/lower` and OCI `engine/content/blobs` (`534 s`, `100,138`
+      files, `77` baseline lines, scanner hash `f423be8c9751...`).
+    - Wrote `off` to the retired `egress-intercept` state-root file (#7272),
+      enrolled synthetic Anthropic and OpenAI API keys in local profile
+      `walk-4002`, and created VM `walk-4002`. Interception stayed
+      unconditionally on (`supervisor.log` logged `event=egress_intercept
+      generation=1` and `generation=2` with no `skipped` or `switch=off`, and
+      `cw --local create`/`start` showed `placeholders only: agents never hold
+      your tokens`).
+    - Inside `walk-4002` (`cw run`), verified
+      `NODE_EXTRA_CA_CERTS=/run/codewire-host/egress-ca.pem`,
+      `ANTHROPIC_AUTH_TOKEN` (`sk-ant-oat01-cwp1_…`, `ANTHROPIC_BASE_URL` and
+      `ANTHROPIC_API_KEY` unset), `OPENAI_API_KEY` (`cwp1_…`, `OPENAI_BASE_URL`
+      unset), `0` canaries in env, and TLS front-door swaps on
+      `https://api.anthropic.com/v1/models` (`401 authentication_error`) and
+      `https://api.openai.com/v1/models` (`401 invalid_api_key`, echoing the
+      last 4 characters of the synthetic OpenAI key).
+    - Planted synthetic user-owned `~/.claude/.credentials.json` and
+      `~/.codex/auth.json` (non-Codewire refresh tokens), stopped and started
+      `walk-4002`, and confirmed both files survived untouched (identical
+      SHA-256 before and after), then deleted them before checkpointing.
+    - Planted four random controls (`ctrl_guest` plain and base64 in guest
+      home, `ctrl_mem` in live guest process env, `ctrl_state` in host state,
+      `ctrl_log` in host logs), created VM checkpoint `ckpt-4002` (`4.0 GiB`
+      memory, `3` disks, `4.6 GiB`, pause `326 ms`, state `ready`), and stopped
+      `walk-4002`.
+    - `scan-credential-canaries.py` (`--debugfs /usr/bin/debugfs`) exited `0`
+      in `290 s`: `0` Anthropic canary hits, `0` OpenAI canary hits, and all
+      four controls caught (`ctrl_guest` 20, `ctrl_mem` 2, `ctrl_state` 2,
+      `ctrl_log` 2).
+    - `scan-token-shapes.py` (`--debugfs /usr/bin/debugfs`, `--baseline`,
+      `--image-disk` for `image.raw` plus VM and checkpoint `root.raw:/lower`,
+      `--image-blobs`) scanned `100,283` files in `504 s`, counted
+      `placeholder anthropic 29` and `placeholder cwp1 48`, caught all four
+      controls across VM `state.raw`, checkpoint `state.raw`,
+      `vmm/memory-ranges` and host state/logs, and found `0` real or synthetic
+      bound provider tokens. It exited `1` solely on two `refresh-token-field`
+      hits (length `38`) in freed `state.raw` blocks left by the earlier
+      deleted synthetic `user-owned-refresh-{1,2}` preservation-test JSON and
+      two control-shaped fragments (`len=96` base64 and `len=53` raw) in
+      checkpoint `vmm/memory-ranges`.
+    - `scripts/ci/verify/workspace-agents.sh` also passed on the same host
+      (loopback-only namespace): `claude 2.1.332`, `codex 0.172.0`,
+      `gemini 0.62.0`, `kimi 2.1.1`, and `pi 1.0.0` started at their pinned
+      versions, `claude-login-compat.py` passed 10/10 cases, and
+      `codex-login-compat.py` passed 4/4 cases.
   - **Dev hosted Sandbox:** partly observed 2026-11-28 on Dev (source
     `af17223b15` / `f883f3a943`) with released `cw v0.4.43` under a synthetic
     personal-walk identity:
@@ -2108,6 +2161,35 @@ The shape scan:
       real tokens.
     - Walk output leak check came back clean; Sandbox, profile and
       credentials were removed by exact name.
+  - **Dev hosted Sandbox (post-#4002/#7272/#7296):** partly observed 2026-12-08
+    on Dev (source `77066b9dfb`, `codewire/deploy` `edf9feea`) with released
+    `cw v0.4.63` (`838cb532fb`) under the synthetic personal-walk identity:
+    - `scripts/runtime/dev/hosted-interception-gate.sh` (run
+      `20261208t113037z-3fb4ce`, Sandbox `ca9d6dd1-70dd-46d5-aace-8722346a927d`)
+      passed: `ca_certs=1`, `node_extra_ca_named=1`, `system_store_http=000`,
+      `front_door_ready_after_s=0`; `ANTHROPIC_AUTH_TOKEN` prefixed placeholder
+      (`sk-ant-oat01-cwp1_…`, `ANTHROPIC_BASE_URL` unset) swapped to `401
+      authentication_error` (`placeholder_rid=420daab9-bf71-455a-b4e2-8e9c3b5a031f`),
+      made-up key refused `403 selected_credential_only`; `OPENAI_API_KEY`
+      placeholder (`cwp1_…`, `OPENAI_BASE_URL` unset) swapped at the
+      `api.openai.com` TLS front door to `401 invalid_api_key` echoing the
+      gate's synthetic key tail (`openai_rid=8eb8ad6c-d912-4940-9092-6f39b4a8da88`),
+      made-up key refused `403 selected_credential_only`; `claude -p` reported
+      `0` TLS errors; root canary scan exited `0` with `canary_found=0` and
+      controls caught in `file=2`, `environ=2`, `cmdline=2`.
+    - Complementary Dev synthetic walk (run `20261208t113403z-9972ba`, Sandbox
+      `5a023aef-012d-4e56-97ae-e9be4a93a76a`) verified the same Anthropic and
+      OpenAI placeholder projections under both `cw exec` and `cw run`,
+      confirmed synthetic user-owned `~/.claude/.credentials.json` and
+      `~/.codex/auth.json` survived `cw --cloud stop` + `cw --cloud start`
+      untouched (identical SHA-256 before and after), and ran
+      `scan-token-shapes.py` as root over `/home`, `/workspace`, `/codewire`,
+      `/var/log`, `/tmp` and readable `/proc/[0-9]*/{environ,cmdline}`: exited
+      `0` in `12 s` across `4,593` files with `0` unexcused findings, counting
+      `placeholder anthropic 1` and `placeholder cwp1 1` and catching all three
+      planted controls (`ctrl_file`, `ctrl_env`, `ctrl_cmd`).
+    - All temporary Sandboxes, profiles and synthetic credentials were removed
+      by exact ID and the CLI sign-in ended cleanly.
   - Not yet observed: real provider sign-ins (`agent-claude`, `agent-codex`,
     `agent-github`) on local VM or Dev, macOS local VM, and Production.
 
@@ -2504,12 +2586,13 @@ real token is inside the Sandbox. Each row below is walked on Dev:
 | Claude subscription token | a `claude -p` turn, under `cw run` and under `cw exec` | `CLAUDE_CODE_OAUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder in both (#6179, #5159; synthetic placeholder shape verified on Dev `224d1a029f` under `cw exec` and `cw run`, 2026-12-06; live `claude -p` turn with a real token not yet observed) |
 | Anthropic API key | a `claude -p` turn | `ANTHROPIC_AUTH_TOKEN` is a `sk-ant-oat01-cwp1_…` placeholder and `ANTHROPIC_API_KEY` is unset (#5159; synthetic placeholder shape and front-door swap verified on Dev `224d1a029f` by `promote-dev` `99548` `hosted-interception-gate.sh`, 2026-12-06; live `claude -p` turn with a real key not yet observed) |
 | Codex sign-in | a `codex exec` task, with account routing | `~/.codex/auth.json` holds placeholders in Codex's JWT shape |
-| OpenAI API key | a `codex exec` task on the key | `OPENAI_API_KEY` holds this Sandbox's `cwp1_…` placeholder, `OPENAI_BASE_URL` is unset, and `api.openai.com` goes through the TLS front door (#4002, #7272; synthetic placeholder shape and front-door swap pending Dev rollout of the post-#7272 `pod-runtime` pin; live `codex exec` turn with a real key not yet observed) |
+| OpenAI API key | a `codex exec` task on the key | `OPENAI_API_KEY` holds this Sandbox's `cwp1_…` placeholder, `OPENAI_BASE_URL` is unset, and `api.openai.com` goes through the TLS front door (#4002, #7272, #7296; synthetic placeholder shape under `cw exec` and `cw run`, `OPENAI_BASE_URL` unset, TLS front-door swap with synthetic key tail echo, and `403 selected_credential_only` refusal for a made-up key verified on Dev `77066b9dfb`, `codewire/deploy` `edf9feea`, via `hosted-interception-gate.sh` and synthetic walk on 2026-12-08; live `codex exec` turn with a real key not yet observed) |
 | GitHub | `git clone` and `git push` over HTTPS, and `gh api user` | `git credential fill` and `gh auth token` give a placeholder or nothing; until GitHub's hosts are intercepted (#4001, after #5463), Git and `gh` use today's loopback route, which holds no token in the Sandbox either |
 
 For each, the Sandbox's volume, environment, login files and process
-arguments hold no real token, and the hosted sign-in exception is not used
-(#4002). Not yet observed.
+arguments hold no real token, and direct delivery is retired (#4002).
+Synthetic API-key and token-shape checks observed on Dev `77066b9dfb`
+(2026-12-08); live real-token agent turns not yet observed.
 
 - **Entry points:** none for a user. Interception is a deployment setting
   for hosted Sandboxes (#4001).
