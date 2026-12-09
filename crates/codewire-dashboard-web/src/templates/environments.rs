@@ -1,0 +1,152 @@
+use crate::billing_banner::BillingBannerView;
+use crate::billing_connect::BillingPageView;
+use crate::view::DashboardView;
+use crate::view::EnvironmentCreateFormView;
+use crate::view::EnvironmentRow;
+use crate::view::EnvironmentsPageView;
+use crate::view::OrganizationContext;
+use askama::Template;
+
+#[derive(Template)]
+#[template(path = "organization-environments.html")]
+pub(crate) struct OrganizationEnvironmentsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a EnvironmentsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "organization-environments-content.html")]
+pub(crate) struct OrganizationEnvironmentsContentTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a EnvironmentsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "organization-network-policies.html")]
+pub(crate) struct NetworkPoliciesTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::network_policies::ListPageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "organization-network-policies-list.html")]
+pub(crate) struct NetworkPoliciesListFragmentTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::network_policies::ListPageView,
+}
+
+#[derive(Template)]
+#[template(path = "organization-network-policy.html")]
+pub(crate) struct NetworkPolicyTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::network_policies::PolicyPageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "organization-tailscale.html")]
+pub(crate) struct OrganizationTailscaleTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::tailscale::TailscalePageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "workspace-tailscale-indicator.html")]
+pub(crate) struct WorkspaceTailscaleIndicatorTemplate<'a> {
+    pub(crate) tailscale: Option<&'a crate::tailscale_connect::EnvironmentTailscaleView>,
+}
+
+#[derive(Template)]
+#[template(path = "sandbox-audit.html")]
+pub(crate) struct SandboxAuditTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::sandbox_audit::AuditPageView,
+    pub(crate) active_tab: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "hosts.html")]
+pub(crate) struct HostsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) hosts: Vec<crate::hosts_connect::HostRow>,
+    /// Why the hosts could not be read; empty when they were.
+    pub(crate) error: String,
+}
+
+#[derive(Template)]
+#[template(path = "snapshots.html")]
+pub(crate) struct SnapshotsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::snapshots::SnapshotsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "snapshots-list.html")]
+pub(crate) struct SnapshotsListTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a crate::routes::snapshots::SnapshotsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "environment-create-form.html")]
+pub(crate) struct EnvironmentCreateFormTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) form: &'a EnvironmentCreateFormView,
+}
+
+#[derive(Template)]
+#[template(path = "environment-list.html")]
+pub(crate) struct EnvironmentListTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a EnvironmentsPageView,
+}
+
+/// One row of the Sandboxes list, for a live update of that row (#4762).
+#[derive(Template)]
+#[template(path = "environment-row.html")]
+pub(crate) struct EnvironmentRowTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) page: &'a EnvironmentsPageView,
+    pub(crate) sandbox: &'a EnvironmentRow,
+}
+
+/// The billing banner fragment: one `.cw-banner`, or a hidden placeholder.
+/// Either re-fetches itself when the organization's credit changes or the
+/// live stream resyncs (#4762), so a banner appears and goes without a
+/// reload.
+#[derive(Template)]
+#[template(path = "billing-banner.html")]
+pub(crate) struct BillingBannerTemplate<'a> {
+    pub(crate) banner: Option<BillingBannerView>,
+    pub(crate) slug: &'a str,
+}
+
+/// The Billing page's live part, which its fragment re-renders.
+#[derive(Template)]
+#[template(path = "organization-billing-stack.html")]
+pub(crate) struct BillingStackTemplate<'a> {
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) billing: &'a BillingPageView,
+}
+
+#[derive(Template)]
+#[template(path = "sandbox-rail.html")]
+pub(crate) struct SandboxRailTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+}
+
+#[derive(Template)]
+#[template(path = "environment-resize-operation.html")]
+pub(crate) struct EnvironmentResizeOperationTemplate<'a> {
+    pub(crate) organization: &'a crate::view::OrganizationContext,
+    pub(crate) operation: &'a crate::view::EnvironmentResizeOperationView,
+}

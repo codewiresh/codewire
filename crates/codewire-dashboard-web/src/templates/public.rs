@@ -1,0 +1,70 @@
+use crate::view::DashboardView;
+use crate::view::PersonalApiKeysPageView;
+use crate::view::PersonalSecretsPageView;
+use askama::Template;
+
+#[derive(Template)]
+#[template(path = "home.html")]
+pub(crate) struct HomeTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+}
+
+#[derive(Template)]
+#[template(path = "pricing.html")]
+pub(crate) struct PricingTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+    /// The sign-up credit as the page says it ("€10"), or `None` when there
+    /// is none and the page promises nothing.
+    pub(crate) signup_credit: Option<String>,
+    /// Regular's rates, or `None` when billing has never answered and the
+    /// page shows no prices.
+    pub(crate) rates: Option<crate::public_rates::PricingRatesView>,
+}
+
+#[derive(Template)]
+#[template(path = "privacy.html")]
+pub(crate) struct PrivacyTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+}
+
+#[derive(Template)]
+#[template(path = "terms.html")]
+pub(crate) struct TermsTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+}
+
+/// The public Updates page. `posts` is `None` when Liminal has never answered.
+#[derive(Template)]
+#[template(path = "updates.html")]
+pub(crate) struct UpdatesTemplate {
+    /// Where this deployment is served, for the share tags' absolute URLs.
+    pub(crate) public_origin: String,
+    pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
+}
+
+/// The Updates feed rendered inside the signed-in dashboard chrome (#6842).
+#[derive(Template)]
+#[template(path = "dashboard-updates.html")]
+pub(crate) struct DashboardUpdatesTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) posts: Option<std::sync::Arc<Vec<crate::updates_connect::UpdatePost>>>,
+}
+
+#[derive(Template)]
+#[template(path = "settings-secrets.html")]
+pub(crate) struct SettingsSecretsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a PersonalSecretsPageView,
+}
+
+#[derive(Template)]
+#[template(path = "settings-api-keys.html")]
+pub(crate) struct SettingsApiKeysTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a PersonalApiKeysPageView,
+    pub(crate) user_tokens: &'a crate::account_user_tokens::UserTokensView,
+}

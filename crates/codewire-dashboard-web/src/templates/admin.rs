@@ -1,0 +1,119 @@
+use crate::admin_connect::AdminCatalogView;
+use crate::admin_connect::AdminOrganizationView;
+use crate::admin_connect::AdminOrganizations;
+use crate::admin_connect::AdminStatsView;
+use crate::admin_connect::AuditLogRow;
+use crate::admin_connect::FeedbackFilter;
+use crate::admin_connect::FeedbackRow;
+use crate::admin_connect::FeedbackSenderView;
+use crate::admin_connect::QuotaView;
+use crate::admin_connect::pricing::PricingPageView;
+use crate::admin_organization_deletion::AdminOrganizationDeletionView;
+use crate::view::AccountAccessView;
+use crate::view::AdminAccountDeletionView;
+use crate::view::DashboardView;
+use askama::Template;
+
+#[derive(Template)]
+#[template(path = "admin-overview.html")]
+pub(crate) struct AdminOverviewTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) stats: &'a AdminStatsView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-organizations.html")]
+pub(crate) struct AdminOrganizationsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organizations: &'a AdminOrganizations,
+    pub(crate) defaults: &'a QuotaView,
+    pub(crate) csrf_token: &'a str,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "admin-organization.html")]
+pub(crate) struct AdminOrganizationTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a AdminOrganizationView,
+    pub(crate) csrf_token: &'a str,
+    /// A fresh key for the credit form, so a resubmitted form applies its
+    /// adjustment once (#3381).
+    pub(crate) credit_key: &'a str,
+    /// An adjustment below zero awaiting the administrator's answer (#4754).
+    pub(crate) credit_confirmation: Option<&'a crate::admin_connect::CreditConfirmationView>,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "admin-accounts.html")]
+pub(crate) struct AdminAccountsTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) accounts: &'a [AccountAccessView],
+    /// Narrowed to one account, as from a feedback row.
+    pub(crate) one_account: bool,
+    pub(crate) filter: &'a str,
+    pub(crate) total_count: usize,
+    pub(crate) waiting_count: usize,
+    pub(crate) ready_count: usize,
+    pub(crate) csrf_token: &'a str,
+    pub(crate) message: &'a str,
+    pub(crate) error: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "admin-account-delete.html")]
+pub(crate) struct AdminAccountDeleteTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a AdminAccountDeletionView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-organization-delete.html")]
+pub(crate) struct AdminOrganizationDeleteTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a AdminOrganizationDeletionView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-audit.html")]
+pub(crate) struct AdminAuditTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) logs: &'a [AuditLogRow],
+    pub(crate) action: &'a str,
+    pub(crate) info_selected: bool,
+    pub(crate) warn_selected: bool,
+    pub(crate) error_selected: bool,
+    pub(crate) has_previous: bool,
+    pub(crate) has_next: bool,
+    pub(crate) previous_url: &'a str,
+    pub(crate) next_url: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "admin-feedback.html")]
+pub(crate) struct AdminFeedbackTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) rows: &'a [FeedbackRow],
+    pub(crate) filter: FeedbackFilter,
+    /// Showing a page after the first, so an empty one is not "no feedback yet".
+    pub(crate) later_page: bool,
+    pub(crate) first_page_url: &'a str,
+    pub(crate) next_page_url: &'a str,
+}
+
+#[derive(Template)]
+#[template(path = "admin-billing.html")]
+pub(crate) struct AdminBillingTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) catalog: &'a AdminCatalogView,
+}
+
+#[derive(Template)]
+#[template(path = "admin-pricing.html")]
+pub(crate) struct AdminPricingTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) page: &'a PricingPageView,
+}
