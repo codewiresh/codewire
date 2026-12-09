@@ -492,23 +492,23 @@ where
     }
 }
 
-struct DirectSlotAnchor<'a> {
-    ns: &'a str,
-    slot_name: &'a str,
-    pvc_name: &'a str,
-    pvc_uid: &'a str,
+pub(crate) struct DirectSlotAnchor<'a> {
+    pub(crate) ns: &'a str,
+    pub(crate) slot_name: &'a str,
+    pub(crate) pvc_name: &'a str,
+    pub(crate) pvc_uid: &'a str,
 }
 
-struct PreparedDirectSlot {
-    pool_name: String,
-    revision: String,
-    opts: TemplateOpts,
-    expected_runtime: RuntimeFacts,
-    objects: DirectSlotObjects,
-    intent: crate::runtime::RenderingIntent,
+pub(crate) struct PreparedDirectSlot {
+    pub(crate) pool_name: String,
+    pub(crate) revision: String,
+    pub(crate) opts: TemplateOpts,
+    pub(crate) expected_runtime: RuntimeFacts,
+    pub(crate) objects: DirectSlotObjects,
+    pub(crate) intent: crate::runtime::RenderingIntent,
 }
 
-async fn render_and_prepare_direct_slot(
+pub(crate) async fn render_and_prepare_direct_slot(
     ctx: &WorkerContext,
     kube: &kube::Client,
     runtime: &dyn RuntimeDriver,
@@ -583,7 +583,7 @@ async fn render_and_prepare_direct_slot(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn attest_and_bind_recreated_pod(
+pub(crate) async fn attest_and_bind_recreated_pod(
     ctx: &WorkerContext,
     runtime: &dyn RuntimeDriver,
     env: &EnvironmentRow,
@@ -1149,7 +1149,7 @@ pub(crate) async fn delete_direct_pod_and_wait_absent(
         .await
 }
 
-async fn wait_direct_pod_ready(
+pub(crate) async fn wait_direct_pod_ready(
     pods_api: &Api<Pod>,
     pod_name: &str,
     expected_uid: &str,

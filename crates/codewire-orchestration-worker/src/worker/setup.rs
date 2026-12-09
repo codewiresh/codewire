@@ -78,6 +78,7 @@ fn plain_clone_command(url: &str, destination: &str) -> Vec<String> {
 
 mod clone_failure;
 mod clone_progress;
+mod direct_recovery;
 mod git_identity;
 mod github_checkout;
 mod post_start;
@@ -925,6 +926,9 @@ fn setup_exec_env(spec: &codewire_project::ProjectSpec) -> BTreeMap<String, Stri
 pub struct WorkerSetupOps<'a> {
     pub ctx: &'a WorkerContext,
     pub env: EnvironmentRow,
+    /// Claim identifier from `sandbox_environment_backend` (`direct-*` for
+    /// direct Pods without a `SandboxClaim` CR).
+    pub claim_name: String,
     pub authority: &'a ActivityAuthority,
     pub phase_authority: SetupPhaseAuthority,
     pub activity_ctx: Option<ActivityContext>,
@@ -1020,7 +1024,14 @@ impl WorkerSetupOps<'_> {
         let guard = self.phase_authority.begin_reap(old_owner).await?;
         let suspend_result = tokio::time::timeout(
             Duration::from_secs(30),
-            runtime.scale_down_current(&placement, &input.environment_id),
+            direct_recovery::suspend_runtime(
+                runtime,
+                &placement,
+                &self.claim_name,
+                &input.environment_id,
+                &pod_name,
+                old_uid,
+            ),
         )
         .await;
         guard.commit().await?;
@@ -1164,84 +1175,13 @@ impl WorkerSetupOps<'_> {
             return Err(SetupActivityCancelled.into());
         }
 
-        let Some(resume_guard) = self.phase_authority.begin_resume(old_owner).await? else {
-            return Err(super::activity_authority::AuthorityLost.into());
-        };
-        let resume_result = tokio::time::timeout(
-            Duration::from_secs(30),
-            self.runtime()?.scale_up_current(
-                &Placement::new(&input.namespace),
-                &input.environment_id,
-                self.support_image(),
-            ),
-        )
-        .await;
-        resume_guard.commit().await?;
-        match resume_result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                return self.settle_failed_recovery(input, old_owner, error).await;
-            }
-            Err(_) => {
-                return self
-                    .settle_failed_recovery(
-                        input,
-                        old_owner,
-                        anyhow::anyhow!("setup recovery resume request timed out"),
-                    )
-                    .await;
-            }
-        }
-
-        let replacement_probe = match await_setup_or_cancel(self.activity_ctx.as_ref(), async {
-            tokio::time::timeout(
-                replacement_runtime_timeout(input),
-                self.authority.run_while_authoritative_for_states(
-                    SETUP_MUTATION_STATES,
-                    self.wait_for_replacement_runtime(input, old_uid),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "setup recovery exceeded the replacement runtime deadline for {}",
-                    input.environment_id
-                )
-            })?
-        })
-        .await
-        {
-            Ok(probe) => probe,
-            Err(error) => {
-                return self.settle_failed_recovery(input, old_owner, error).await;
-            }
-        };
-        let backend_update = self
-            .authority
-            .execute_for_states(
-                SETUP_MUTATION_STATES,
-                sqlx::query(
-                    "UPDATE sandbox_environment_backend SET pod_name = $1, pod_ip = $2 \
-                     WHERE environment_id = $3",
-                )
-                .bind(&replacement_probe.pod_name)
-                .bind(&replacement_probe.pod_ip)
-                .bind(&input.environment_id),
-            )
-            .await;
-        if !matches!(backend_update, Ok(ref result) if result.rows_affected() == 1) {
-            return self
-                .settle_failed_recovery(
-                    input,
-                    old_owner,
-                    anyhow::anyhow!("setup recovery backend update did not converge"),
-                )
-                .await;
-        }
+        #[cfg_attr(not(feature = "kind-e2e"), allow(unused_variables))]
+        let new_pod_uid =
+            direct_recovery::resume_setup_runtime(self, input, old_owner, old_uid).await?;
         setup_fencing_evidence!(SetupFencingEvidence::ReplacementReady {
             environment_id: self.phase_authority.environment_id().to_string(),
             old_pod_uid: old_uid.to_string(),
-            new_pod_uid: replacement_probe.pod_uid.clone(),
+            new_pod_uid,
         });
         if let Err(error) = self.phase_authority.finish_recovery(old_owner).await {
             match self.suspend_and_observe(input, old_owner).await {
@@ -2518,6 +2458,7 @@ async fn run_setup(
             ops: WorkerSetupOps {
                 ctx,
                 env,
+                claim_name: backend.claim_name.clone(),
                 authority,
                 phase_authority,
                 activity_ctx,

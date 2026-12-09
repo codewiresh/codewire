@@ -20,6 +20,7 @@ pub async fn handle_post_start_configuration(
     let mut ops = WorkerSetupOps {
         ctx,
         env,
+        claim_name: backend.claim_name.clone(),
         authority,
         phase_authority: phase_authority.clone(),
         activity_ctx: Some(activity_ctx),
