@@ -112,9 +112,15 @@ test("onboarding card dialog keeps stable centered stacking order during Stripe 
   await expect(dialog.locator("#payg-card-title")).toHaveText("Save a card for Pro");
   const modalBox = (await dialog.boundingBox())!;
 
-  await dialog.locator("[data-card-submit]").click();
+  const submit = dialog.locator("[data-card-submit]");
+  await submit.click();
   await expect(page.locator("#synthetic-stripe-3ds")).toBeVisible();
   await expect(dialog).toHaveAttribute("data-card-confirming", "true");
+  await expect(submit).toBeDisabled();
+  await expect(submit).toHaveAttribute("aria-busy", "true");
+  await expect(submit.locator(".cw-spinner")).toHaveCount(1);
+  await expect(submit).toHaveText("Verifying card…");
+  await expect(dialog.locator("[data-card-status]")).toContainText("Verifying your card");
 
   // During 3DS confirmation, the Save-a-card dialog stays centered at the same
   // viewport center and width (status text may grow its height symmetrically)
@@ -154,6 +160,88 @@ test("onboarding card dialog keeps stable centered stacking order during Stripe 
   await expect(page.locator(".cw-dialog-backdrop")).toHaveCount(0);
   await expect(dialog.getByRole("alert")).toContainText("Your bank didn't confirm the card.");
   expect(await dialog.evaluate((node) => node.matches(":modal"))).toBe(true);
+  await expect(submit).toBeEnabled();
+  await expect(submit).not.toHaveAttribute("aria-busy");
+  await expect(submit.locator(".cw-spinner")).toHaveCount(0);
+  await expect(submit).toHaveText("Save card");
+});
+
+test("onboarding PAYG card dialog aligns Automatic top-up switch and label vertically and enters saving state immediately", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  await page.addInitScript(() => {
+    const state = { resolveSubmit: null as null | ((value: unknown) => void) };
+    (window as unknown as Record<string, unknown>).__cwSubmitState = state;
+    (window as unknown as Record<string, unknown>).Stripe = () => ({
+      elements: () => ({
+        create: () => ({ on: () => {}, mount: (el: HTMLElement) => { el.textContent = "Synthetic card field"; } }),
+        submit: () => new Promise((resolve) => {
+          state.resolveSubmit = resolve;
+        }),
+      }),
+      confirmSetup: async () => ({ error: { message: "Should not reach confirmSetup on validation error." } }),
+    });
+  });
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-plan.html`);
+  await page.getByRole("button", { name: "Choose PAYG", exact: true }).click();
+
+  const dialog = page.locator("#payg-card-dialog");
+  await expect(dialog).toBeVisible();
+
+  // Automatic top-up switch and label share the same vertical centre.
+  const topUpRow = dialog.locator("[data-card-top-up-row]");
+  await expect(topUpRow).toBeVisible();
+  const alignment = await topUpRow.evaluate((row) => {
+    const style = getComputedStyle(row);
+    const toggle = row.querySelector(".cw-switch")!.getBoundingClientRect();
+    const label = row.querySelector(".cw-label")!.getBoundingClientRect();
+    return {
+      display: style.display,
+      alignItems: style.alignItems,
+      diff: Math.abs((toggle.top + toggle.height / 2) - (label.top + label.height / 2)),
+    };
+  });
+  expect(alignment.display).toBe("flex");
+  expect(alignment.alignItems).toBe("center");
+  expect(alignment.diff).toBeLessThanOrEqual(1.5);
+
+  // Clicking Save card updates button, spinner, status and disabled controls
+  // synchronously before elements.submit() resolves.
+  const submit = dialog.locator("[data-card-submit]");
+  const cancel = dialog.locator("[data-card-cancel]");
+  const skip = dialog.locator(".cw-onboarding-modal-skip");
+  const status = dialog.locator("[data-card-status]");
+  const form = dialog.locator("form[data-card-form]");
+
+  await submit.click();
+  await expect(form).toHaveAttribute("aria-busy", "true");
+  await expect(submit).toBeDisabled();
+  await expect(submit).toHaveAttribute("aria-busy", "true");
+  await expect(submit.locator(".cw-spinner")).toHaveCount(1);
+  await expect(submit).toHaveText("Saving card…");
+  await expect(cancel).toBeDisabled();
+  await expect(skip).toBeDisabled();
+  await expect(status).toBeVisible();
+  await expect(status).toHaveText("Saving your card…");
+
+  // Validation error restores the button, status, and controls cleanly.
+  await page.evaluate(() => {
+    const state = (window as unknown as Record<string, unknown>).__cwSubmitState as {
+      resolveSubmit: null | ((value: unknown) => void);
+    };
+    state.resolveSubmit?.({ error: { message: "Your card number is incomplete." } });
+  });
+  await expect(form).toHaveAttribute("aria-busy", "false");
+  await expect(submit).toBeEnabled();
+  await expect(submit).not.toHaveAttribute("aria-busy");
+  await expect(submit.locator(".cw-spinner")).toHaveCount(0);
+  await expect(submit).toHaveText("Save card");
+  await expect(cancel).toBeEnabled();
+  await expect(skip).toBeEnabled();
+  await expect(status).toBeHidden();
+  await expect(dialog.locator("[data-card-error]")).toHaveText("Your card number is incomplete. Nothing was saved or charged.");
 });
 
 test("onboarding code and AI steps open shared credential dialogs inline without leaving onboarding", async ({ page }) => {

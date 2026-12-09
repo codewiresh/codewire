@@ -86,7 +86,9 @@
         amount: region.querySelector("[data-card-top-up-amount]"),
         submit: owner ? owner.querySelector("[data-add-credit-submit]") : region.querySelector("[data-card-submit]"),
         cancel: region.querySelector("[data-card-cancel]"),
+        skip: region.querySelector(".cw-onboarding-modal-skip"),
         stripe: null, elements: null, mounting: null, confirmed: "",
+        saving: false, idleLabel: "",
       });
     }
     return forms.get(region);
@@ -102,16 +104,45 @@
     form.error.hidden = !text;
     form.error.textContent = text || "";
   };
-  const busy = (form, on) => {
+  const setSubmitLabel = (button, text, spinning) => {
+    if (!button) return;
+    if (spinning) {
+      const spinner = document.createElement("span");
+      spinner.className = "cw-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = text;
+      button.replaceChildren(spinner, label);
+    } else {
+      button.textContent = text;
+    }
+  };
+  const busy = (form, on, label) => {
     form.region.setAttribute("aria-busy", on ? "true" : "false");
-    if (form.submit) form.submit.disabled = on;
+    if (form.submit) {
+      if (on) {
+        if (!form.idleLabel) form.idleLabel = form.submit.textContent || "";
+        form.submit.disabled = true;
+        form.submit.setAttribute("aria-busy", "true");
+        if (label) setSubmitLabel(form.submit, label, true);
+      } else {
+        form.submit.disabled = false;
+        form.submit.removeAttribute("aria-busy");
+        if (!form.done && form.idleLabel) {
+          setSubmitLabel(form.submit, form.idleLabel, false);
+          form.idleLabel = "";
+          syncDialog(form);
+        }
+      }
+    }
     if (form.cancel) form.cancel.disabled = on;
+    if (form.skip) form.skip.disabled = on;
   };
 
   // The dialog's button names the charge saving makes: with no credit left
   // and top-up on, saving charges the top-up at once (owner, 2026-11-14).
   const syncDialog = (form) => {
-    if (!form.topUp || !form.amount || form.done) return;
+    if (!form.topUp || !form.amount || form.done || form.saving) return;
     form.amount.disabled = !form.topUp.checked;
     const euros = `$${form.amount.value}`;
     form.region.querySelectorAll("[data-card-top-up-euros]").forEach((node) => { node.textContent = euros; });
@@ -143,7 +174,7 @@
   // caps (#4874).
   const mount = (form) => {
     form.mounting ||= (async () => {
-      say(form, "Loading the card form…");
+      if (!form.saving) say(form, "Loading the card form…");
       await loadStripe();
       if (!setup.dataset.cardKey) throw new Error(OFF);
       form.stripe = window.Stripe(setup.dataset.cardKey);
@@ -159,10 +190,10 @@
         if (event.empty) settle();
       });
       payment.mount(form.element);
-      say(form, "");
+      if (!form.saving) say(form, "");
     })().catch((error) => {
       form.mounting = null;
-      say(form, "");
+      if (!form.saving) say(form, "");
       fail(form, error.message);
       throw error;
     });
@@ -198,8 +229,12 @@
   };
 
   const save = async (form) => {
+    if (form.saving) return;
+    form.saving = true;
     fail(form, "");
-    busy(form, true);
+    busy(form, true, "Saving card…");
+    say(form, "Saving your card…");
+    let navigating = false;
     const dialog = form.region.closest("dialog");
     const wasModal = Boolean(dialog?.open && dialog.matches(":modal"));
     let backdrop = null;
@@ -220,6 +255,7 @@
         // The card's own checks first, at the field, before any SetupIntent.
         const submitted = await form.elements.submit();
         if (submitted.error) {
+          say(form, "");
           fail(form, `${submitted.error.message || "The card wasn't accepted."} Nothing was saved or charged.`);
           return;
         }
@@ -239,6 +275,8 @@
           dialog.close();
           dialog.show();
         }
+        setSubmitLabel(form.submit, "Verifying card…", true);
+        say(form, "Verifying your card — complete any bank check if prompted…");
         const { error, setupIntent } = await form.stripe.confirmSetup({
           elements: form.elements, clientSecret: begun.client_secret, redirect: "if_required",
           confirmParams: { return_url: returnUrl(form) },
@@ -253,6 +291,7 @@
         }
         form.confirmed = setupIntent.id;
       }
+      setSubmitLabel(form.submit, "Finishing…", true);
       say(form, "Finishing…");
       const planInput = form.region.querySelector("[data-card-plan-input]");
       const finishFields = { setup_intent: form.confirmed };
@@ -273,6 +312,7 @@
         }
         form.confirmed = "";
         form.done = next;
+        form.idleLabel = "";
         if (form.cancel) form.cancel.hidden = true;
         form.submit.removeAttribute("data-card-pays");
         form.submit.textContent = "Done";
@@ -284,6 +324,7 @@
           waiting: setup.dataset.cardWaiting === "true",
         });
       }
+      navigating = true;
       window.location.assign(next);
     } catch (error) {
       restoreModal();
@@ -291,7 +332,10 @@
       // A confirmed card is saved with Stripe; only the finish is retried.
       fail(form, form.confirmed ? `${error.message} Your card is saved with Stripe; try again to finish.` : error.message);
     } finally {
-      busy(form, false);
+      if (!navigating) {
+        form.saving = false;
+        busy(form, false);
+      }
     }
   };
 

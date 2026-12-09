@@ -1196,6 +1196,11 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   animation: cw-spin 0.8s linear infinite;
 }
 
+.cw-button .cw-spinner {
+  border-color: currentColor;
+  border-right-color: transparent;
+}
+
 .cw-skeleton {
   display: block;
   height: var(--space-3);

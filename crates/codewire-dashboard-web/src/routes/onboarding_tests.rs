@@ -1677,6 +1677,7 @@ fn capacity_gated_onboarding_templates_match_approved_copy_and_skip_options() {
     assert!(plan.contains(r#"data-card-plan="pro""#));
     assert!(plan.contains(r#"data-card-plan="max""#));
     assert!(plan.contains(r#"data-card-plan="payg""#));
+    assert!(plan.contains(r#"/assets/codewire/routes/billing-admin-v1.css"#));
     assert!(!plan.contains("SetupIntent"));
     assert!(!plan.contains("setup intent"));
 
