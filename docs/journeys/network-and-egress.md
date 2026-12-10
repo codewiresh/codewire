@@ -1813,6 +1813,11 @@ Issue: #3999. Hosted Sandboxes follow with #4001.
   - the SSH-form clone works: over HTTPS with the managed credential on a
     profile without a key, over SSH with the profile's key on one with a key;
   - `gh api user` prints the connected account's login;
+  - `printenv CARGO_NET_GIT_FETCH_WITH_CLI` prints `true` while GitHub's hosts
+    are bound (unless the image or project set it), so `cargo` fetches
+    `https://github.com/` Git dependencies via the `git` CLI instead of
+    embedded `libgit2` (not yet observed on a fresh rollout; observed failing
+    without it and passing with it on Production `v0.4.68`);
   - the anonymous clone succeeds, and the credential broker's log shows no
     lease for it;
   - the user's own token gets GitHub's own answer on both paths (200), with no

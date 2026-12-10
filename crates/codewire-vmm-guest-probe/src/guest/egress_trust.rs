@@ -85,6 +85,11 @@ pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 2] = [
 /// the same terms.
 pub(crate) const CODEX_TRUST_ENVIRONMENT: [(&str, &str); 1] =
     [("CODEX_CA_CERTIFICATE", WORKSPACE_TRUST_BUNDLE_PATH)];
+/// Cargo's embedded `libgit2` ignores `GIT_CONFIG_*` `sslCAInfo` and
+/// credential helpers; routing Git fetches through the `git` CLI lets Cargo
+/// honor both while GitHub's hosts are bound, without replacing any CA store.
+pub(crate) const CARGO_GIT_CLI_ENVIRONMENT: [(&str, &str); 1] =
+    [("CARGO_NET_GIT_FETCH_WITH_CLI", "true")];
 /// A system bundle is a few hundred KiB; anything far larger is not one.
 const MAX_IMAGE_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
 const PUBLISHED_MODE: u32 = 0o444;
@@ -94,8 +99,9 @@ const RESOLVE_IN_IMAGE: ResolveFlags = ResolveFlags::IN_ROOT
     .union(ResolveFlags::NO_XDEV);
 
 /// This boot's active plan with [`TRUST_ENVIRONMENT`] (`NODE_EXTRA_CA_CERTS`
-/// and `SSL_CERT_DIR`) when it has a CA, and [`CODEX_TRUST_ENVIRONMENT`] too
-/// while `clients` holds Codex.
+/// and `SSL_CERT_DIR`) when it has a CA, [`CODEX_TRUST_ENVIRONMENT`] while
+/// `clients` holds Codex, and [`CARGO_GIT_CLI_ENVIRONMENT`] while `clients`
+/// holds GitHub.
 pub(super) fn with_trust_environment(
     plan: crate::workspace_plan::WorkspacePlan,
     certificate: Option<&EgressCaCertificate>,
@@ -111,8 +117,13 @@ pub(super) fn with_trust_environment(
     } else {
         &[]
     };
+    let cargo_git: &[(&str, &str)] = if clients.contains(ManagedCredentialClient::GitHub) {
+        &CARGO_GIT_CLI_ENVIRONMENT
+    } else {
+        &[]
+    };
     let (plan, kept) = plan
-        .with_environment_defaults(&[TRUST_ENVIRONMENT.as_slice(), codex].concat())
+        .with_environment_defaults(&[TRUST_ENVIRONMENT.as_slice(), codex, cargo_git].concat())
         .context("point the workspace at the egress CA")?;
     for name in kept {
         eprintln!(
@@ -345,6 +356,7 @@ mod tests {
             "CURL_CA_BUNDLE",
             "GIT_SSL_CAINFO",
             "CODEX_CA_CERTIFICATE",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
         ] {
             assert_eq!(
                 environment_of(&plan, replaced_store),
@@ -353,6 +365,34 @@ mod tests {
             );
         }
         assert_eq!(plan.environment.len(), plain.environment.len() + 2);
+    }
+
+    #[test]
+    fn a_boot_with_a_ca_and_github_defaults_cargo_git_fetch_with_cli() {
+        let plain = super::super::tests::test_workspace_plan();
+        let github = ManagedCredentialClients::from_profile_slots(["github"]).unwrap();
+        let plan = with_trust_environment(plain.clone(), Some(&certificate()), github).unwrap();
+        assert_eq!(
+            environment_of(&plan, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("true")
+        );
+        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
+
+        let without_ca = with_trust_environment(plain.clone(), None, github).unwrap();
+        assert_eq!(
+            environment_of(&without_ca, "CARGO_NET_GIT_FETCH_WITH_CLI"),
+            None
+        );
+
+        let mut image = plain;
+        image
+            .environment
+            .push("CARGO_NET_GIT_FETCH_WITH_CLI=false".to_owned());
+        let kept = with_trust_environment(image, Some(&certificate()), github).unwrap();
+        assert_eq!(
+            environment_of(&kept, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("false")
+        );
     }
 
     #[test]

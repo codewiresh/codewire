@@ -2710,6 +2710,13 @@ above.
     `https://github.com/` URLs only, so no other host's trust changes. Git's
     TLS library on the image reads one bundle file, which is why it gets the
     whole bundle and not the CA alone.
+  - Whenever GitHub's hosts or a host-bound Git Basic credential are bound
+    with a front-door CA, the guest also defaults
+    `CARGO_NET_GIT_FETCH_WITH_CLI=true` unless the image or project already
+    sets it. Cargo's embedded `libgit2` ignores both `GIT_CONFIG_*` `sslCAInfo`
+    and Git credential helpers, so routing Git fetches through the `git` CLI
+    lets Cargo resolve HTTPS Git dependencies without replacing any global CA
+    bundle.
   - What limits the CA differs by placement:
     - in a local VM, the CA is name-constrained to the bound hosts, and only
       the front door holds its key;

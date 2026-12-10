@@ -191,6 +191,18 @@ fn build_managed_process_env_from(
         .is_some_and(codewire_access::Interception::hosted_ca_installed)
     {
         name_hosted_egress_ca(config, &persisted, &mut inherited);
+    } else if config
+        .credential_bridge
+        .as_ref()
+        .is_some_and(|identity| identity.transport == CredentialBridgeTransport::Local)
+        && has_intercepted_git(config.interception.as_ref())
+    {
+        default_env_var(
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+            "true",
+            &persisted,
+            &mut inherited,
+        );
     }
     let mut entries =
         build_process_env_from(config, persisted, extra, term, inherited, fallback_shell);
@@ -245,10 +257,13 @@ fn bypass_proxy_for_loopback(
 /// daemon installed, `SSL_CERT_DIR` the image's own certificate directory
 /// then the CA's hashed directory (so OpenSSL, `curl`, Python, Go, and `gh`
 /// add the CA to their roots for intercepted provider hosts and host-bound
-/// application secrets alike, #4001, #4003), and `CODEX_CA_CERTIFICATE` the
-/// bundle while the Codex client is selected. A name the image or the project
-/// already sets is kept, and that tool then does not trust the front door;
-/// a kept `SSL_CERT_DIR`, and a `GIT_SSL_CAINFO` that overrides Git's
+/// application secrets alike, #4001, #4003), `CODEX_CA_CERTIFICATE` the
+/// bundle while the Codex client is selected, and
+/// `CARGO_NET_GIT_FETCH_WITH_CLI=true` while GitHub or a host-bound Git Basic
+/// host is intercepted (because Cargo's embedded `libgit2` ignores
+/// `GIT_CONFIG_*` `sslCAInfo` and credential helpers). A name the image or the
+/// project already sets is kept, and that tool then does not trust the front
+/// door; a kept `SSL_CERT_DIR`, and a `GIT_SSL_CAINFO` that overrides Git's
 /// setting, are logged, as a local guest logs them.
 fn name_hosted_egress_ca(
     config: &Config,
@@ -281,12 +296,11 @@ fn name_hosted_egress_ca(
         .interception
         .as_ref()
         .is_some_and(|interception| interception.github().is_some());
+    if has_intercepted_git(config.interception.as_ref()) {
+        trust.push(("CARGO_NET_GIT_FETCH_WITH_CLI", "true".to_owned()));
+    }
     for (name, path) in trust {
-        let set = inherited.iter().any(|(inherited, _)| inherited == name)
-            || environment_names(persisted).any(|persisted| persisted == name);
-        if !set {
-            inherited.push((name.to_owned(), path));
-        } else if name == "SSL_CERT_DIR" {
+        if !default_env_var(name, &path, persisted, inherited) && name == "SSL_CERT_DIR" {
             tracing::info!(
                 name,
                 "the image or project sets this name, so it is kept and clients using it do not trust the egress front door"
@@ -305,6 +319,28 @@ fn name_hosted_egress_ca(
             "the image or project sets this name, so Git does not trust the egress front door"
         );
     }
+}
+
+fn has_intercepted_git(interception: Option<&codewire_access::Interception>) -> bool {
+    interception.is_some_and(|interception| {
+        interception.github().is_some() || !interception.bound_git().is_empty()
+    })
+}
+
+/// Insert `name=value` into `inherited` only when neither `inherited` nor
+/// `persisted` already sets `name`. Returns `true` when inserted.
+fn default_env_var(
+    name: &str,
+    value: &str,
+    persisted: &[String],
+    inherited: &mut Vec<(String, String)>,
+) -> bool {
+    let set = inherited.iter().any(|(inherited, _)| inherited == name)
+        || environment_names(persisted).any(|persisted| persisted == name);
+    if !set {
+        inherited.push((name.to_owned(), value.to_owned()));
+    }
+    !set
 }
 
 /// The image's own certificate directory, which `SSL_CERT_DIR` names before
@@ -716,6 +752,10 @@ mod tests {
             value(&github, "GH_TOKEN").as_deref(),
             Some(placeholder.as_str())
         );
+        assert_eq!(
+            value(&github, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("true")
+        );
         let entries = git_config(&github);
         assert!(entries.contains(&(
             "http.https://github.com/.sslCAInfo".to_owned(),
@@ -728,7 +768,13 @@ mod tests {
                     && value.contains(placeholder.as_str()))
         );
 
-        let image = vec![("SSL_CERT_DIR".to_owned(), "/opt/corp-certs".to_owned())];
+        let image = vec![
+            ("SSL_CERT_DIR".to_owned(), "/opt/corp-certs".to_owned()),
+            (
+                "CARGO_NET_GIT_FETCH_WITH_CLI".to_owned(),
+                "false".to_owned(),
+            ),
+        ];
         let own = build_managed_process_env_from(&config, Vec::new(), &[], "", image, "/bin/sh")
             .unwrap()
             .entries;
@@ -736,13 +782,24 @@ mod tests {
             value(&own, "SSL_CERT_DIR").as_deref(),
             Some("/opt/corp-certs")
         );
-        let project = vec!["SSL_CERT_DIR=/opt/project-certs".to_owned()];
+        assert_eq!(
+            value(&own, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("false")
+        );
+        let project = vec![
+            "SSL_CERT_DIR=/opt/project-certs".to_owned(),
+            "CARGO_NET_GIT_FETCH_WITH_CLI=false".to_owned(),
+        ];
         let own = build_managed_process_env_from(&config, project, &[], "", Vec::new(), "/bin/sh")
             .unwrap()
             .entries;
         assert_eq!(
             value(&own, "SSL_CERT_DIR").as_deref(),
             Some("/opt/project-certs")
+        );
+        assert_eq!(
+            value(&own, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
+            Some("false")
         );
 
         config.interception = Some(installed);
@@ -751,6 +808,7 @@ mod tests {
             value(&without, "SSL_CERT_DIR").as_deref(),
             Some("/etc/ssl/certs:/codewire/run/egress-trust/ca.d")
         );
+        assert_eq!(value(&without, "CARGO_NET_GIT_FETCH_WITH_CLI"), None);
         assert_ne!(
             value(&without, "GH_TOKEN").as_deref(),
             Some(placeholder.as_str())
@@ -760,6 +818,71 @@ mod tests {
                 .with_github(placeholder.clone(), HOSTED_EGRESS_TRUST_BUNDLE_PATH),
         );
         assert_eq!(value(&managed_entries(&config), "SSL_CERT_DIR"), None);
+        assert_eq!(
+            value(&managed_entries(&config), "CARGO_NET_GIT_FETCH_WITH_CLI"),
+            None
+        );
+
+        // Host-bound Git Basic credentials also need `git` CLI on both hosted
+        // and local placements so Cargo reads their `GIT_CONFIG_*` entries.
+        let key = codewire_access::PlaceholderKey::from_slice(&[0x55; 32]).unwrap();
+        let env_id = codewire_access::EnvironmentId::parse("env-cargo-bound-git").unwrap();
+        let cred_id = codewire_access::CredentialId::parse("cred-bound-git").unwrap();
+        let bound_git = vec![
+            codewire_access::BoundCredentialGitEntry::new(
+                codewire_access::BoundHost::parse(
+                    "git.corp.example",
+                    &codewire_access::ReservedHosts::default(),
+                )
+                .unwrap(),
+                "git-user",
+                codewire_access::BoundCredentialPlaceholder::derive(&key, &env_id, &cred_id, None),
+            )
+            .unwrap(),
+        ];
+        let mut bound_hosted = selected_config(
+            PathBuf::from("/home/codewire"),
+            &["anthropic"],
+            CredentialBridgeTransport::Hosted,
+        );
+        bound_hosted.interception = Some(
+            codewire_access::Interception::new(None)
+                .with_hosted_ca_installed()
+                .with_bound_credentials(
+                    Vec::new(),
+                    bound_git.clone(),
+                    HOSTED_EGRESS_TRUST_BUNDLE_PATH,
+                ),
+        );
+        assert_eq!(
+            value(
+                &managed_entries(&bound_hosted),
+                "CARGO_NET_GIT_FETCH_WITH_CLI"
+            )
+            .as_deref(),
+            Some("true")
+        );
+
+        let mut bound_local = selected_config(
+            PathBuf::from("/home/codewire"),
+            &["anthropic"],
+            CredentialBridgeTransport::Local,
+        );
+        bound_local.interception = Some(
+            codewire_access::Interception::new(None).with_bound_credentials(
+                Vec::new(),
+                bound_git,
+                codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH,
+            ),
+        );
+        assert_eq!(
+            value(
+                &managed_entries(&bound_local),
+                "CARGO_NET_GIT_FETCH_WITH_CLI"
+            )
+            .as_deref(),
+            Some("true")
+        );
     }
 
     fn selected_config(
