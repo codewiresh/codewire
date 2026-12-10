@@ -136,4 +136,17 @@ impl proto::MeshPeerService for MeshPeerServiceImpl {
             .map_err(|err| workspace_rpc_error(&err, &ctx))?;
         connectrpc::Response::ok(resp)
     }
+
+    async fn list_mesh_network_summaries(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, proto::ListMeshNetworkSummariesRequest>,
+    ) -> ServiceResult<proto::ListMeshNetworkSummariesResponse> {
+        let user = auth_user(&ctx)?;
+        let req = request.to_owned_message();
+        let resp = mesh_peer::list_mesh_network_summaries(&self.state, user, &req)
+            .await
+            .map_err(|err| workspace_rpc_error(&err, &ctx))?;
+        connectrpc::Response::ok(resp)
+    }
 }

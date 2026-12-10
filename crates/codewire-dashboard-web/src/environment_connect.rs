@@ -35,6 +35,7 @@ pub(crate) struct EnvironmentCreateOptions {
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) mesh_networks: Vec<crate::mesh_connect::MeshNetworkSummaryRow>,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
     pub(crate) preview_base_domain: String,
     pub(crate) confidential_available: bool,
@@ -350,6 +351,7 @@ pub(crate) async fn create_options(
     // turn only adds round trips before the choices appear. Credit has its
     // own short budget and never fails the choices.
     let tailscale_cookie = cookie.clone();
+    let mesh_cookie = cookie.clone();
     let snapshot_cookie = cookie;
     let (
         setup,
@@ -357,6 +359,7 @@ pub(crate) async fn create_options(
         billing_context,
         gvisor_discount_percent,
         network_policies,
+        mesh_networks,
         tailscale_connections,
         snapshots,
     ) = tokio::join!(
@@ -368,6 +371,11 @@ pub(crate) async fn create_options(
         crate::billing_connect::create_billing_context(state, tailscale_cookie.clone(), org_id),
         crate::public_rates::gvisor_discount_percent(state),
         crate::network_policies_connect::list(state, tailscale_cookie.clone(), org_id),
+        async move {
+            crate::mesh_connect::list_networks(state, mesh_cookie, org_id)
+                .await
+                .unwrap_or_default()
+        },
         async move {
             if tailscale_enabled {
                 crate::tailscale_connect::list(state, tailscale_cookie, org_id)
@@ -449,6 +457,7 @@ pub(crate) async fn create_options(
         presets,
         snapshots,
         network_policies: network_policies.ok(),
+        mesh_networks,
         tailscale_connections,
         preview_base_domain: validated_preview_domain(&setup.preview_base_domain),
         confidential_available,
@@ -1200,6 +1209,7 @@ pub(crate) fn environment_row(environment: Environment) -> EnvironmentRow {
             &environment.network,
             environment.network_state,
             environment.network_failure,
+            environment.network_access,
         ),
         tailscale: environment
             .tailscale

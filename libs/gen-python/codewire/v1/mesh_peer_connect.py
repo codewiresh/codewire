@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .mesh_peer_pb2 import ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse
+from .mesh_peer_pb2 import ExecMeshPeerCommandRequest, ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse, GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, LaunchMeshPeerSessionRequest, LaunchMeshPeerSessionResponse, ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse, ListMeshPeersRequest, ListMeshPeersResponse, ListSelfSessionsRequest, ListSelfSessionsResponse, ReadSelfInboxRequest, ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse, UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -60,6 +60,9 @@ class MeshPeerService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def update_mesh_network_policy(self, request: UpdateMeshNetworkPolicyRequest, ctx: RequestContext[UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse]) -> UpdateMeshNetworkPolicyResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_mesh_network_summaries(self, request: ListMeshNetworkSummariesRequest, ctx: RequestContext[ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse]) -> ListMeshNetworkSummariesResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -165,6 +168,16 @@ class MeshPeerServiceASGIApplication(ConnectASGIApplication[MeshPeerService]):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.update_mesh_network_policy,
+                ),
+                "/codewire.v1.MeshPeerService/ListMeshNetworkSummaries": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListMeshNetworkSummaries",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=ListMeshNetworkSummariesRequest,
+                        output=ListMeshNetworkSummariesResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_mesh_network_summaries,
                 ),
             },
             interceptors=interceptors,
@@ -394,6 +407,28 @@ class MeshPeerServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def list_mesh_network_summaries(
+        self,
+        request: ListMeshNetworkSummariesRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListMeshNetworkSummariesResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListMeshNetworkSummaries",
+                service_name="codewire.v1.MeshPeerService",
+                input=ListMeshNetworkSummariesRequest,
+                output=ListMeshNetworkSummariesResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
 class MeshPeerServiceSync(Protocol):
     def list_mesh_peers(self, request: ListMeshPeersRequest, ctx: RequestContext[ListMeshPeersRequest, ListMeshPeersResponse]) -> ListMeshPeersResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -420,6 +455,9 @@ class MeshPeerServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def update_mesh_network_policy(self, request: UpdateMeshNetworkPolicyRequest, ctx: RequestContext[UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse]) -> UpdateMeshNetworkPolicyResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_mesh_network_summaries(self, request: ListMeshNetworkSummariesRequest, ctx: RequestContext[ListMeshNetworkSummariesRequest, ListMeshNetworkSummariesResponse]) -> ListMeshNetworkSummariesResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -523,6 +561,16 @@ class MeshPeerServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.update_mesh_network_policy,
+                ),
+                "/codewire.v1.MeshPeerService/ListMeshNetworkSummaries": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListMeshNetworkSummaries",
+                        service_name="codewire.v1.MeshPeerService",
+                        input=ListMeshNetworkSummariesRequest,
+                        output=ListMeshNetworkSummariesResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_mesh_network_summaries,
                 ),
             },
             interceptors=interceptors,
@@ -742,4 +790,25 @@ class MeshPeerServiceClientSync(ConnectClientSync):
             ),
             headers=headers,
             timeout_ms=timeout_ms,
+        )
+    def list_mesh_network_summaries(
+        self,
+        request: ListMeshNetworkSummariesRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListMeshNetworkSummariesResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListMeshNetworkSummaries",
+                service_name="codewire.v1.MeshPeerService",
+                input=ListMeshNetworkSummariesRequest,
+                output=ListMeshNetworkSummariesResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
         )

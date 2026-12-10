@@ -234,6 +234,7 @@ const METHOD_CLASSES: &[(&str, MethodClass)] = &[
     ("/codewire.v1.MeshPeerService/LaunchMeshPeerSession", EveryKey),
     ("/codewire.v1.MeshPeerService/GetMeshNetworkPolicy", EveryKey),
     ("/codewire.v1.MeshPeerService/UpdateMeshNetworkPolicy", Needs(P::ManageMesh)),
+    ("/codewire.v1.MeshPeerService/ListMeshNetworkSummaries", EveryKey),
 
     ("/codewire.v1.NetworkPolicyService/CreateNetworkPolicy", Needs(P::WriteNetworkPolicies)),
     ("/codewire.v1.NetworkPolicyService/ListNetworkPolicies", EveryKey),

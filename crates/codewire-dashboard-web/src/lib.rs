@@ -37,6 +37,7 @@ mod github_check;
 mod hosts_connect;
 mod live_connect;
 mod mailto;
+mod mesh_connect;
 mod network_policies_connect;
 mod organization_connect;
 mod personal_api_keys_connect;

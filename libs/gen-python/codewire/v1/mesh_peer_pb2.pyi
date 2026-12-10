@@ -336,3 +336,29 @@ class UpdateMeshNetworkPolicyResponse(_message.Message):
     network_id: str
     peer_access: MeshNetworkAccess
     def __init__(self, org_id: _Optional[str] = ..., network_id: _Optional[str] = ..., peer_access: _Optional[_Union[MeshNetworkAccess, str]] = ...) -> None: ...
+
+class MeshNetworkSummary(_message.Message):
+    __slots__ = ("network_id", "peer_access", "attached_count", "online_count")
+    NETWORK_ID_FIELD_NUMBER: _ClassVar[int]
+    PEER_ACCESS_FIELD_NUMBER: _ClassVar[int]
+    ATTACHED_COUNT_FIELD_NUMBER: _ClassVar[int]
+    ONLINE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    network_id: str
+    peer_access: MeshNetworkAccess
+    attached_count: int
+    online_count: int
+    def __init__(self, network_id: _Optional[str] = ..., peer_access: _Optional[_Union[MeshNetworkAccess, str]] = ..., attached_count: _Optional[int] = ..., online_count: _Optional[int] = ...) -> None: ...
+
+class ListMeshNetworkSummariesRequest(_message.Message):
+    __slots__ = ("org_id",)
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    def __init__(self, org_id: _Optional[str] = ...) -> None: ...
+
+class ListMeshNetworkSummariesResponse(_message.Message):
+    __slots__ = ("org_id", "networks")
+    ORG_ID_FIELD_NUMBER: _ClassVar[int]
+    NETWORKS_FIELD_NUMBER: _ClassVar[int]
+    org_id: str
+    networks: _containers.RepeatedCompositeFieldContainer[MeshNetworkSummary]
+    def __init__(self, org_id: _Optional[str] = ..., networks: _Optional[_Iterable[_Union[MeshNetworkSummary, _Mapping]]] = ...) -> None: ...

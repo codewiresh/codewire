@@ -56,6 +56,14 @@ service MeshPeerService {
   // Updates the peer access policy for a Mesh network (#7478).
   rpc UpdateMeshNetworkPolicy(UpdateMeshNetworkPolicyRequest)
       returns (UpdateMeshNetworkPolicyResponse);
+
+  // Lists Mesh networks known to the organization's control plane (from
+  // configured policies and active environment attachments) with their access
+  // policy and attached/online peer counts (#7478).
+  rpc ListMeshNetworkSummaries(ListMeshNetworkSummariesRequest)
+      returns (ListMeshNetworkSummariesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
 }
 
 // MeshNetworkAccess bounds what peers on one Mesh network may do to each other
@@ -263,4 +271,20 @@ message UpdateMeshNetworkPolicyResponse {
   string org_id = 1;
   string network_id = 2;
   MeshNetworkAccess peer_access = 3;
+}
+
+message MeshNetworkSummary {
+  string network_id = 1;
+  MeshNetworkAccess peer_access = 2;
+  uint32 attached_count = 3;
+  uint32 online_count = 4;
+}
+
+message ListMeshNetworkSummariesRequest {
+  string org_id = 1;
+}
+
+message ListMeshNetworkSummariesResponse {
+  string org_id = 1;
+  repeated MeshNetworkSummary networks = 2;
 }

@@ -387,6 +387,73 @@ pub async fn update_mesh_network_policy(
     })
 }
 
+#[derive(sqlx::FromRow)]
+struct MeshNetworkSummaryRow {
+    network_id: String,
+    peer_access: String,
+    attached_count: i64,
+    online_count: i64,
+}
+
+pub async fn list_mesh_network_summaries(
+    state: &ApiState,
+    user: &AuthUser,
+    request: &proto::ListMeshNetworkSummariesRequest,
+) -> AppResult<proto::ListMeshNetworkSummariesResponse> {
+    if request.org_id.trim().is_empty() {
+        return Err(AppError::BadRequest("org_id is required".into()));
+    }
+    require_org_member(&state.pool, user, &request.org_id).await?;
+    let rows: Vec<MeshNetworkSummaryRow> = sqlx::query_as(
+        r#"WITH active_attachments AS (
+               SELECT ma.network_id,
+                      COUNT(*)::bigint AS attached_count,
+                      COUNT(*) FILTER (WHERE e.state = 'running')::bigint AS online_count
+                 FROM environment_mesh_attachments ma
+                 JOIN environments e ON e.id = ma.environment_id
+                WHERE ma.org_id = $1
+                  AND ma.status <> 'failed'
+                  AND ma.status <> 'revoked'
+                  AND e.destroyed_at IS NULL
+                  AND e.deletion_requested_at IS NULL
+                GROUP BY ma.network_id
+           ),
+           org_policies AS (
+               SELECT network_id, peer_access
+                 FROM mesh_network_policies
+                WHERE org_id = $1
+           )
+           SELECT COALESCE(p.network_id, a.network_id) AS network_id,
+                  COALESCE(p.peer_access, 'managed') AS peer_access,
+                  COALESCE(a.attached_count, 0)::bigint AS attached_count,
+                  COALESCE(a.online_count, 0)::bigint AS online_count
+             FROM org_policies p
+             FULL OUTER JOIN active_attachments a
+               ON a.network_id = p.network_id
+            ORDER BY network_id ASC"#,
+    )
+    .bind(&request.org_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let networks = rows
+        .into_iter()
+        .map(|row| proto::MeshNetworkSummary {
+            network_id: row.network_id,
+            peer_access: to_access_proto(&row.peer_access).into(),
+            attached_count: u32::try_from(row.attached_count.max(0)).unwrap_or(u32::MAX),
+            online_count: u32::try_from(row.online_count.max(0)).unwrap_or(u32::MAX),
+            ..Default::default()
+        })
+        .collect();
+
+    Ok(proto::ListMeshNetworkSummariesResponse {
+        org_id: request.org_id.clone(),
+        networks,
+        ..Default::default()
+    })
+}
+
 pub async fn list_mesh_peers(
     state: &ApiState,
     caller: AuthenticatedCaller<'_>,
@@ -2010,6 +2077,24 @@ mod database_tests {
             updated.peer_access.as_known(),
             Some(proto::MeshNetworkAccess::Commands)
         );
+        let summaries = list_mesh_network_summaries(
+            &state,
+            &member_user,
+            &proto::ListMeshNetworkSummariesRequest {
+                org_id: org_id.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("org member lists mesh network summaries");
+        assert_eq!(summaries.networks.len(), 1);
+        assert_eq!(summaries.networks[0].network_id, network_id);
+        assert_eq!(
+            summaries.networks[0].peer_access.as_known(),
+            Some(proto::MeshNetworkAccess::Commands)
+        );
+        assert_eq!(summaries.networks[0].attached_count, 2);
+        assert_eq!(summaries.networks[0].online_count, 2);
 
         // 2. PgBindingStore::lookup_sandbox_api_subject filters out revoked attachments.
         let binding_store = PgBindingStore::connect_lazy(&db_url).expect("binding store");

@@ -1,0 +1,55 @@
+<div class="cw-stack" data-sandbox-mesh-options>
+  <ul class="cw-ts-option-list" aria-label="Mesh Network choices">
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-option-copy">
+            <span data-mesh-option-name>None (isolated)</span>
+            <small>Do not attach this Sandbox to an Agent Mesh network.</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="mesh_network_selection" value=""{% if form.mesh_network_selection.is_empty() %} checked{% endif %}>
+      </label>
+    </li>
+    {% for net in form.mesh_networks %}
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-option-copy">
+            <span data-mesh-option-name>{{ net.network_id }}</span>
+            <small>{{ net.access_label }} · {{ net.peer_count_label() }}</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="mesh_network_selection" value="net:{{ net.network_id }}"{% if form.mesh_network_selection == format!("net:{}", net.network_id) %} checked{% endif %}>
+      </label>
+    </li>
+    {% endfor %}
+    <li>
+      <label class="cw-ts-option">
+        <span class="cw-ts-option-lead">
+          <span class="cw-ts-option-copy">
+            <span data-mesh-option-name>Custom network name</span>
+            <small>Join a Mesh network created via <code>cw network create</code>.</small>
+          </span>
+        </span>
+        <input class="cw-radio" type="radio" name="mesh_network_selection" value="custom"{% if form.mesh_network_selection == "custom" %} checked{% endif %}>
+      </label>
+      <div class="cw-ts-interactive-fields" data-mesh-custom-fields>
+        <div class="cw-field">
+          <label class="cw-label" for="create-mesh-network-custom">Mesh network name</label>
+          <input class="cw-input cw-input--mono" id="create-mesh-network-custom" name="mesh_network_custom" value="{{ form.mesh_network_custom }}" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63">
+        </div>
+      </div>
+    </li>
+  </ul>
+  <div class="cw-field">
+    <label class="cw-label" for="create-mesh-network-access">Per-Sandbox access cap (optional)</label>
+    <select class="cw-select" id="create-mesh-network-access" name="mesh_network_access">
+      <option value=""{% if form.mesh_network_access.is_empty() %} selected{% endif %}>Inherit network policy</option>
+      <option value="ports"{% if form.mesh_network_access == "ports" %} selected{% endif %}>Ports only — no incoming agent messages or commands</option>
+      <option value="managed"{% if form.mesh_network_access == "managed" %} selected{% endif %}>Managed agents — cap at managed messaging (no cw exec/run)</option>
+      <option value="commands"{% if form.mesh_network_access == "commands" %} selected{% endif %}>Commands — allow up to commands (never widens network policy)</option>
+    </select>
+  </div>
+  <p class="cw-field-help">Manage networks and inspect live peers in <a href="/{{ organization.slug }}/networks/">Mesh Networks</a>.</p>
+</div>

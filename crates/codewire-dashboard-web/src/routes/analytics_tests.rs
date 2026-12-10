@@ -76,6 +76,7 @@ fn every_path_parameter_is_a_name_or_an_id() {
             "bucket",
             "environment_id",
             "name",
+            "network_id",
             "organization_id",
             "run_id",
             "session_id",

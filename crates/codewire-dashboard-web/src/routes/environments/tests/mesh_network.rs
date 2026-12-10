@@ -43,12 +43,11 @@ fn sandbox_details_renders_mesh_network_attached_pending_revoked_detached_and_ev
     assert_eq!(detached.mesh_network_label(), "Not on a Mesh Network");
     assert_eq!(detached.mesh_network_readiness(), None);
     let detached_html = render_terminal(&organization, detached);
-    assert_eq!(
-        detached_html
-            .matches("<dt>Mesh Network</dt><dd data-sandbox-mesh-network>Not on a Mesh Network · <a class=\"cw-link-button\" href=\"/docs/agents/mesh\">Mesh Networks</a></dd>")
-            .count(),
-        2
+    let detached_line = format!(
+        "<dt>Mesh Network</dt><dd data-sandbox-mesh-network>Not on a Mesh Network · <a class=\"cw-link-button\" href=\"/{}/networks/\">Mesh Networks</a></dd>",
+        organization.slug
     );
+    assert_eq!(detached_html.matches(&detached_line).count(), 2);
 
     // Attached, joining, revoked, unspecified state, and every failure reason
     // match `cw info` wording verbatim.
@@ -111,13 +110,31 @@ fn sandbox_details_renders_mesh_network_attached_pending_revoked_detached_and_ev
         assert_eq!(row.mesh_network_label(), expected);
         assert_eq!(row.mesh_network_readiness().as_deref(), Some(expected));
         let html = render_terminal(&organization, row);
-        let line = format!("<dt>Mesh Network</dt><dd data-sandbox-mesh-network>{expected}</dd>");
+        let line = format!(
+            "<dt>Mesh Network</dt><dd data-sandbox-mesh-network><a href=\"/{}/networks/team/\">{expected}</a></dd>",
+            organization.slug
+        );
         assert_eq!(
             html.matches(&line).count(),
             2,
             "expected {line} in both details views"
         );
     }
+
+    // Per-sandbox network_access cap is surfaced alongside attachment state.
+    let capped = environment_connect::environment_row(Environment {
+        id: ENV_ID.into(),
+        name: "api-server".into(),
+        state: EnvironmentState::Running.into(),
+        cpu_millicores: 2000,
+        memory_mb: 4096,
+        disk_gb: 20,
+        network: "team".into(),
+        network_state: NetworkAttachmentState::Attached.into(),
+        network_access: codewire_proto::codewire::v1::MeshNetworkAccess::Ports.into(),
+        ..Default::default()
+    });
+    assert_eq!(capped.mesh_network_label(), "team · attached · cap: ports");
 }
 
 #[tokio::test]

@@ -2316,6 +2316,10 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) preset_saved: bool,
     pub(crate) network_policy: String,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
+    pub(crate) mesh_network_selection: String,
+    pub(crate) mesh_network_custom: String,
+    pub(crate) mesh_network_access: String,
+    pub(crate) mesh_networks: Vec<crate::mesh_connect::MeshNetworkSummaryRow>,
     pub(crate) tailscale_selection: String,
     pub(crate) tailscale_control_url: String,
     pub(crate) tailscale_accept_routes: bool,
@@ -2380,6 +2384,25 @@ impl EnvironmentCreateFormView {
 
     pub(crate) fn repository_limit(&self) -> usize {
         MAX_CREATE_REPOSITORIES
+    }
+
+    pub(crate) fn mesh_network_summary(&self) -> String {
+        let network = if let Some(name) = self.mesh_network_selection.strip_prefix("net:") {
+            name.trim()
+        } else if self.mesh_network_selection == "custom" {
+            self.mesh_network_custom.trim()
+        } else {
+            ""
+        };
+        if network.is_empty() {
+            return "None".to_owned();
+        }
+        match self.mesh_network_access.trim() {
+            "ports" => format!("{network} (ports)"),
+            "managed" => format!("{network} (managed)"),
+            "commands" => format!("{network} (commands)"),
+            _ => network.to_owned(),
+        }
     }
 
     pub(crate) fn tailscale_summary(&self) -> String {

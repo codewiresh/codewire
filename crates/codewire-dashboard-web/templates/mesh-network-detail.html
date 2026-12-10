@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="/assets/codewire/theme-v1.js"></script>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true},{"code":"...","swap":true}]}' >
+    <title>{{ detail.network_id }} · Mesh Networks · {{ organization.name }} · Codewire</title>
+    <link rel="icon" href="/assets/codewire/brand-icon-v1.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/assets/codewire/design-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/dashboard-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/organizations-v1.css">
+    <link rel="stylesheet" href="/assets/codewire/routes/hosts-v1.css">
+    <script src="/assets/codewire/htmx-2.0.10.min.js" integrity="sha384-H5SrcfygHmAuTDZphMHqBJLc3FhssKjG7w/CeCpFReSfwBWDTKpkzPP8c+cLsK+V" defer></script>
+    <script src="/assets/codewire/dashboard-v1.js" defer></script>
+    <script src="/assets/codewire/live-v1.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="mesh-network-detail">
+    {% include "billing-banner-slot.html" %}
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="{{ view.sidebar_collapsed }}">
+      <aside class="cw-sidebar-slot">{% include "sidebar.html" %}</aside>
+      <header class="cw-mobile-bar"><button class="cw-mobile-toggle" type="button" data-sidebar-toggle aria-label="Toggle sidebar"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-menu"/></svg></button><a class="cw-brand" href="/dashboard/"><img src="/assets/codewire/console-logo-v1.svg" alt=""><span class="cw-sr-only">Codewire</span></a></header>
+      <button class="cw-mobile-overlay" type="button" data-sidebar-close aria-label="Close sidebar"></button>
+      <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
+      <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "networks" %}{% include "console-header.html" %}
+        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+          <header class="cw-page-header">
+            <div>
+              <p class="cw-host-meta"><a href="/{{ organization.slug }}/networks/">← Mesh Networks</a></p>
+              <h1 class="cw-page-title">{{ detail.network_id }}</h1>
+              <p class="cw-page-description">Effective access on each peer is the lower of this network's policy and any per-Sandbox cap. Downgrades take effect on the very next peer RPC.</p>
+            </div>
+            <div>
+              {% if detail.access_tone.is_empty() %}<span class="cw-badge">{{ detail.access_label }}</span>{% else %}<span class="cw-badge" data-tone="{{ detail.access_tone }}">{{ detail.access_label }}</span>{% endif %}
+            </div>
+          </header>
+          <div class="cw-stack">
+            {% if !notice.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>{% endif %}
+            {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
+            {% if organization.can_admin %}
+            <section class="cw-card" aria-labelledby="mesh-policy-title">
+              <div class="cw-card-header"><h2 id="mesh-policy-title" class="cw-card-title">Access policy</h2></div>
+              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <div class="cw-field">
+                  <label class="cw-label" for="mesh-detail-access">Network peer access ceiling</label>
+                  <select class="cw-select" id="mesh-detail-access" name="peer_access">
+                    <option value="ports"{% if detail.access_value == "ports" %} selected{% endif %}>Ports only — TCP port forwarding, no agent messaging</option>
+                    <option value="managed"{% if detail.access_value == "managed" %} selected{% endif %}>Managed agents — ports + message running managed agents</option>
+                    <option value="commands"{% if detail.access_value == "commands" %} selected{% endif %}>Commands — managed + cw run, cw exec, terminal input</option>
+                  </select>
+                </div>
+                <div><button class="cw-button cw-button--accent" type="submit">Update policy</button></div>
+              </form>
+            </section>
+            {% endif %}
+            {% if detail.peers.is_empty() %}
+            <section class="cw-card cw-empty" aria-labelledby="mesh-peers-empty-title">
+              <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-monitor"/></svg></span>
+              <h2 id="mesh-peers-empty-title" class="cw-empty-title">No attached peers yet</h2>
+              <p class="cw-empty-copy">Attach a Sandbox when creating it in the dashboard, or run <code>cw create --network {{ detail.network_id }}</code>.</p>
+            </section>
+            {% else %}
+            <section class="cw-card" aria-labelledby="mesh-peers-title">
+              <div class="cw-card-header"><h2 id="mesh-peers-title" class="cw-card-title">Peers ({{ detail.peers.len() }})</h2></div>
+              <ul class="cw-list cw-host-list" data-mesh-peer-list>
+                {% for peer in detail.peers %}
+                <li class="cw-list-row cw-host-row" data-mesh-peer-row="{{ peer.node_name }}">
+                  <div class="cw-host-copy">
+                    <strong>{% if let Some(url) = peer.sandbox_url %}<a href="{{ url }}">{{ peer.node_name }}</a>{% else %}{{ peer.node_name }}{% endif %}</strong>
+                    <p class="cw-host-meta">{{ peer.placement_label }}</p>
+                    {% if !peer.sessions.is_empty() %}
+                    <p class="cw-host-meta">Sessions: {% for session in peer.sessions %}{% if !loop.first %}, {% endif %}<code>{{ session.name }}</code> ({{ session.kind_label }} · {{ session.state }}){% endfor %}</p>
+                    {% endif %}
+                  </div>
+                  <div class="cw-host-status">
+                    {% if peer.state_tone.is_empty() %}<span class="cw-badge">{{ peer.state_label }}</span>{% else %}<span class="cw-badge" data-tone="{{ peer.state_tone }}">{{ peer.state_label }}</span>{% endif %}
+                    {% if peer.effective_access_tone.is_empty() %}<span class="cw-badge">{{ peer.effective_access_label }}</span>{% else %}<span class="cw-badge" data-tone="{{ peer.effective_access_tone }}">{{ peer.effective_access_label }}</span>{% endif %}
+                  </div>
+                </li>
+                {% endfor %}
+              </ul>
+            </section>
+            {% endif %}
+          </div>
+        </div></div>
+      </main>
+    </div>
+  </body>
+</html>

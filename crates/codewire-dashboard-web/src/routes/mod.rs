@@ -25,6 +25,7 @@ mod github_repositories;
 mod hosts;
 mod invitations;
 mod live_events;
+mod mesh_networks;
 mod my_invitations;
 pub(crate) mod network_policies;
 pub(crate) mod onboarding;
@@ -830,6 +831,21 @@ fn organization_resource_routes() -> Router<AppState> {
         )
         .route("/{slug}/hosts", get(slash_redirect))
         .route("/{slug}/hosts/", get(hosts::page))
+        .route("/{slug}/networks", get(slash_redirect))
+        .route("/{slug}/networks/", get(mesh_networks::list_page))
+        .route(
+            "/{slug}/networks/_actions/policy",
+            post(mesh_networks::register_policy).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/{slug}/networks/{network_id}", get(slash_redirect))
+        .route(
+            "/{slug}/networks/{network_id}/",
+            get(mesh_networks::detail_page),
+        )
+        .route(
+            "/{slug}/networks/{network_id}/_actions/policy",
+            post(mesh_networks::update_policy).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/{slug}/snapshots", get(slash_redirect))
         .route("/{slug}/snapshots/", get(snapshots::page))
         .route(

@@ -499,6 +499,7 @@ mod tests {
                         "/ListAccessProfiles",
                         "/ListCredentials",
                         "/ListNetworkPolicies",
+                        "/ListMeshNetworkSummaries",
                         "/ListTailscaleConnections",
                         "/ListSnapshots",
                         // Credit and public gVisor discount, read with the choices for Create.

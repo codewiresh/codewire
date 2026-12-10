@@ -170,6 +170,9 @@ struct EnvironmentSubmission {
     draft_id: String,
     input: CreateInput,
     network_policy: String,
+    mesh_network_selection: String,
+    mesh_network_custom: String,
+    mesh_network_access: String,
     tailscale_selection: String,
     tailscale_control_url: String,
     tailscale_accept_routes: bool,
@@ -298,6 +301,9 @@ impl EnvironmentSubmission {
             csrf: take(&mut values, "_csrf"),
             draft_id: take(&mut values, "creation_draft"),
             network_policy: take(&mut values, "network_policy"),
+            mesh_network_selection: take(&mut values, "mesh_network_selection"),
+            mesh_network_custom: take(&mut values, "mesh_network_custom"),
+            mesh_network_access: take(&mut values, "mesh_network_access"),
             tailscale_selection: take(&mut values, "tailscale_selection"),
             tailscale_control_url: take(&mut values, "tailscale_control_url"),
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
@@ -356,6 +362,10 @@ impl EnvironmentSubmission {
             preset_saved: false,
             network_policy: self.network_policy.trim().to_owned(),
             network_policies: None,
+            mesh_network_selection: self.mesh_network_selection.trim().to_owned(),
+            mesh_network_custom: self.mesh_network_custom.trim().to_owned(),
+            mesh_network_access: self.mesh_network_access.trim().to_owned(),
+            mesh_networks: Vec::new(),
             tailscale_selection: self.tailscale_selection.trim().to_owned(),
             tailscale_control_url: self.tailscale_control_url.trim().to_owned(),
             tailscale_accept_routes: self.tailscale_accept_routes,
@@ -547,6 +557,13 @@ impl EnvironmentSubmission {
         if !self.source_snapshot_id.is_empty() {
             request.source_snapshot_id = self.source_snapshot_id.clone();
         }
+        if let Some(network) = self.selected_mesh_network() {
+            request.network = network.to_owned();
+            if let Some(access) = crate::mesh_connect::parse_access_value(&self.mesh_network_access)
+            {
+                request.network_access = access.into();
+            }
+        }
         request.tailscale = if form.tailscale_available {
             self.tailscale_selection_proto()
         } else {
@@ -559,6 +576,19 @@ impl EnvironmentSubmission {
         }
         .into();
         Some(request)
+    }
+
+    fn selected_mesh_network(&self) -> Option<&str> {
+        let selected = self.mesh_network_selection.trim();
+        if let Some(name) = selected.strip_prefix("net:") {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else if selected == "custom" {
+            let trimmed = self.mesh_network_custom.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        } else {
+            None
+        }
     }
 
     fn tailscale_selection_proto(
@@ -2409,6 +2439,10 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         preset_saved: false,
         network_policy: String::new(),
         network_policies: None,
+        mesh_network_selection: String::new(),
+        mesh_network_custom: String::new(),
+        mesh_network_access: String::new(),
+        mesh_networks: Vec::new(),
         tailscale_selection: String::new(),
         tailscale_control_url: String::new(),
         tailscale_accept_routes: true,
@@ -2464,6 +2498,7 @@ pub(super) fn hydrate_options(
     form.presets = options.presets;
     form.snapshots = options.snapshots;
     form.network_policies = options.network_policies;
+    form.mesh_networks = options.mesh_networks;
     form.tailscale_connections = options.tailscale_connections;
     form.confidential_available = options.confidential_available;
     form.credit_refusal = options.credit_refusal;
@@ -3051,6 +3086,7 @@ mod tests {
                 &mut form,
                 EnvironmentCreateOptions {
                     network_policies: None,
+                    mesh_networks: Vec::new(),
                     tailscale_connections: None,
                     presets: vec![],
                     snapshots: vec![],
@@ -5192,6 +5228,7 @@ mod tests {
         let mut form = submission.form_view("token".into());
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
             snapshots: vec![],
@@ -5247,6 +5284,7 @@ mod tests {
         let id = "6bf8d155-e84c-4fc5-b479-b17022fe41dd";
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
             snapshots: vec![],
@@ -5330,6 +5368,7 @@ mod tests {
         let other_id = "315dd4c2-6bf2-4c3b-9d8f-68fc97654a76";
         let options = || EnvironmentCreateOptions {
             network_policies: None,
+            mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
             snapshots: vec![],
@@ -5606,6 +5645,7 @@ mod tests {
             }],
             sources: Default::default(),
             network_policies: None,
+            mesh_networks: Vec::new(),
             tailscale_connections: None,
         };
 
@@ -6599,6 +6639,7 @@ mod tests {
             &mut payg_form,
             EnvironmentCreateOptions {
                 network_policies: None,
+                mesh_networks: Vec::new(),
                 tailscale_connections: None,
                 presets: vec![],
                 snapshots: vec![],
@@ -6644,6 +6685,7 @@ mod tests {
             &mut max_form,
             EnvironmentCreateOptions {
                 network_policies: None,
+                mesh_networks: Vec::new(),
                 tailscale_connections: None,
                 presets: vec![],
                 snapshots: vec![],

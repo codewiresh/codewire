@@ -60,6 +60,9 @@ const (
 	// MeshPeerServiceUpdateMeshNetworkPolicyProcedure is the fully-qualified name of the
 	// MeshPeerService's UpdateMeshNetworkPolicy RPC.
 	MeshPeerServiceUpdateMeshNetworkPolicyProcedure = "/codewire.v1.MeshPeerService/UpdateMeshNetworkPolicy"
+	// MeshPeerServiceListMeshNetworkSummariesProcedure is the fully-qualified name of the
+	// MeshPeerService's ListMeshNetworkSummaries RPC.
+	MeshPeerServiceListMeshNetworkSummariesProcedure = "/codewire.v1.MeshPeerService/ListMeshNetworkSummaries"
 )
 
 // MeshPeerServiceClient is a client for the codewire.v1.MeshPeerService service.
@@ -89,6 +92,10 @@ type MeshPeerServiceClient interface {
 	GetMeshNetworkPolicy(context.Context, *connect.Request[v1.GetMeshNetworkPolicyRequest]) (*connect.Response[v1.GetMeshNetworkPolicyResponse], error)
 	// Updates the peer access policy for a Mesh network (#7478).
 	UpdateMeshNetworkPolicy(context.Context, *connect.Request[v1.UpdateMeshNetworkPolicyRequest]) (*connect.Response[v1.UpdateMeshNetworkPolicyResponse], error)
+	// Lists Mesh networks known to the organization's control plane (from
+	// configured policies and active environment attachments) with their access
+	// policy and attached/online peer counts (#7478).
+	ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error)
 }
 
 // NewMeshPeerServiceClient constructs a client for the codewire.v1.MeshPeerService service. By
@@ -161,20 +168,28 @@ func NewMeshPeerServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(meshPeerServiceMethods.ByName("UpdateMeshNetworkPolicy")),
 			connect.WithClientOptions(opts...),
 		),
+		listMeshNetworkSummaries: connect.NewClient[v1.ListMeshNetworkSummariesRequest, v1.ListMeshNetworkSummariesResponse](
+			httpClient,
+			baseURL+MeshPeerServiceListMeshNetworkSummariesProcedure,
+			connect.WithSchema(meshPeerServiceMethods.ByName("ListMeshNetworkSummaries")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // meshPeerServiceClient implements MeshPeerServiceClient.
 type meshPeerServiceClient struct {
-	listMeshPeers           *connect.Client[v1.ListMeshPeersRequest, v1.ListMeshPeersResponse]
-	sendMeshMessage         *connect.Client[v1.SendMeshMessageRequest, v1.SendMeshMessageResponse]
-	getMeshMessage          *connect.Client[v1.GetMeshMessageRequest, v1.GetMeshMessageResponse]
-	listSelfSessions        *connect.Client[v1.ListSelfSessionsRequest, v1.ListSelfSessionsResponse]
-	readSelfInbox           *connect.Client[v1.ReadSelfInboxRequest, v1.ReadSelfInboxResponse]
-	execMeshPeerCommand     *connect.Client[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse]
-	launchMeshPeerSession   *connect.Client[v1.LaunchMeshPeerSessionRequest, v1.LaunchMeshPeerSessionResponse]
-	getMeshNetworkPolicy    *connect.Client[v1.GetMeshNetworkPolicyRequest, v1.GetMeshNetworkPolicyResponse]
-	updateMeshNetworkPolicy *connect.Client[v1.UpdateMeshNetworkPolicyRequest, v1.UpdateMeshNetworkPolicyResponse]
+	listMeshPeers            *connect.Client[v1.ListMeshPeersRequest, v1.ListMeshPeersResponse]
+	sendMeshMessage          *connect.Client[v1.SendMeshMessageRequest, v1.SendMeshMessageResponse]
+	getMeshMessage           *connect.Client[v1.GetMeshMessageRequest, v1.GetMeshMessageResponse]
+	listSelfSessions         *connect.Client[v1.ListSelfSessionsRequest, v1.ListSelfSessionsResponse]
+	readSelfInbox            *connect.Client[v1.ReadSelfInboxRequest, v1.ReadSelfInboxResponse]
+	execMeshPeerCommand      *connect.Client[v1.ExecMeshPeerCommandRequest, v1.ExecMeshPeerCommandResponse]
+	launchMeshPeerSession    *connect.Client[v1.LaunchMeshPeerSessionRequest, v1.LaunchMeshPeerSessionResponse]
+	getMeshNetworkPolicy     *connect.Client[v1.GetMeshNetworkPolicyRequest, v1.GetMeshNetworkPolicyResponse]
+	updateMeshNetworkPolicy  *connect.Client[v1.UpdateMeshNetworkPolicyRequest, v1.UpdateMeshNetworkPolicyResponse]
+	listMeshNetworkSummaries *connect.Client[v1.ListMeshNetworkSummariesRequest, v1.ListMeshNetworkSummariesResponse]
 }
 
 // ListMeshPeers calls codewire.v1.MeshPeerService.ListMeshPeers.
@@ -222,6 +237,11 @@ func (c *meshPeerServiceClient) UpdateMeshNetworkPolicy(ctx context.Context, req
 	return c.updateMeshNetworkPolicy.CallUnary(ctx, req)
 }
 
+// ListMeshNetworkSummaries calls codewire.v1.MeshPeerService.ListMeshNetworkSummaries.
+func (c *meshPeerServiceClient) ListMeshNetworkSummaries(ctx context.Context, req *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error) {
+	return c.listMeshNetworkSummaries.CallUnary(ctx, req)
+}
+
 // MeshPeerServiceHandler is an implementation of the codewire.v1.MeshPeerService service.
 type MeshPeerServiceHandler interface {
 	// Lists peers on the caller's active Mesh network that the caller is
@@ -249,6 +269,10 @@ type MeshPeerServiceHandler interface {
 	GetMeshNetworkPolicy(context.Context, *connect.Request[v1.GetMeshNetworkPolicyRequest]) (*connect.Response[v1.GetMeshNetworkPolicyResponse], error)
 	// Updates the peer access policy for a Mesh network (#7478).
 	UpdateMeshNetworkPolicy(context.Context, *connect.Request[v1.UpdateMeshNetworkPolicyRequest]) (*connect.Response[v1.UpdateMeshNetworkPolicyResponse], error)
+	// Lists Mesh networks known to the organization's control plane (from
+	// configured policies and active environment attachments) with their access
+	// policy and attached/online peer counts (#7478).
+	ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error)
 }
 
 // NewMeshPeerServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -317,6 +341,13 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 		connect.WithSchema(meshPeerServiceMethods.ByName("UpdateMeshNetworkPolicy")),
 		connect.WithHandlerOptions(opts...),
 	)
+	meshPeerServiceListMeshNetworkSummariesHandler := connect.NewUnaryHandler(
+		MeshPeerServiceListMeshNetworkSummariesProcedure,
+		svc.ListMeshNetworkSummaries,
+		connect.WithSchema(meshPeerServiceMethods.ByName("ListMeshNetworkSummaries")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.v1.MeshPeerService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case MeshPeerServiceListMeshPeersProcedure:
@@ -337,6 +368,8 @@ func NewMeshPeerServiceHandler(svc MeshPeerServiceHandler, opts ...connect.Handl
 			meshPeerServiceGetMeshNetworkPolicyHandler.ServeHTTP(w, r)
 		case MeshPeerServiceUpdateMeshNetworkPolicyProcedure:
 			meshPeerServiceUpdateMeshNetworkPolicyHandler.ServeHTTP(w, r)
+		case MeshPeerServiceListMeshNetworkSummariesProcedure:
+			meshPeerServiceListMeshNetworkSummariesHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -380,4 +413,8 @@ func (UnimplementedMeshPeerServiceHandler) GetMeshNetworkPolicy(context.Context,
 
 func (UnimplementedMeshPeerServiceHandler) UpdateMeshNetworkPolicy(context.Context, *connect.Request[v1.UpdateMeshNetworkPolicyRequest]) (*connect.Response[v1.UpdateMeshNetworkPolicyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.UpdateMeshNetworkPolicy is not implemented"))
+}
+
+func (UnimplementedMeshPeerServiceHandler) ListMeshNetworkSummaries(context.Context, *connect.Request[v1.ListMeshNetworkSummariesRequest]) (*connect.Response[v1.ListMeshNetworkSummariesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.v1.MeshPeerService.ListMeshNetworkSummaries is not implemented"))
 }

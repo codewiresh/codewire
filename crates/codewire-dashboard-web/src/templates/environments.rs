@@ -82,6 +82,28 @@ pub(crate) struct HostsTemplate<'a> {
 }
 
 #[derive(Template)]
+#[template(path = "mesh-networks.html")]
+pub(crate) struct MeshNetworksTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) networks: Vec<crate::mesh_connect::MeshNetworkSummaryRow>,
+    pub(crate) notice: String,
+    pub(crate) error: String,
+    pub(crate) csrf_token: String,
+}
+
+#[derive(Template)]
+#[template(path = "mesh-network-detail.html")]
+pub(crate) struct MeshNetworkDetailTemplate<'a> {
+    pub(crate) view: &'a DashboardView,
+    pub(crate) organization: &'a OrganizationContext,
+    pub(crate) detail: crate::mesh_connect::MeshNetworkDetail,
+    pub(crate) notice: String,
+    pub(crate) error: String,
+    pub(crate) csrf_token: String,
+}
+
+#[derive(Template)]
 #[template(path = "snapshots.html")]
 pub(crate) struct SnapshotsTemplate<'a> {
     pub(crate) view: &'a DashboardView,

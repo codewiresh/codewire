@@ -168,6 +168,10 @@
             <span class="cw-sandbox-section-name">Network policy</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Hosted default</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
           </button>
+          <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="mesh">
+            <span class="cw-sandbox-section-name">Mesh Network</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{{ form.mesh_network_summary() }}</span>
+            <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
+          </button>
           <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="ports">
             <span class="cw-sandbox-section-name">Ports</span> <span class="cw-sandbox-section-value" data-sandbox-summary>{% if form.app_ports.is_empty() %}No preview ports{% else if form.app_ports.len() == 1 %}1 preview port{% else %}{{ form.app_ports.len() }} preview ports{% endif %}</span>
             <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-right"/></svg>
@@ -213,6 +217,9 @@
         {% let network_default = "" %}
         {% let network_form_id = "" %}
         {% include "sandbox-network-policy-options.html" %}
+      </section>
+      <section class="cw-sandbox-inline" data-sandbox-detail="mesh" aria-label="Mesh Network">
+        {% include "sandbox-mesh-options.html" %}
       </section>
       {% if form.tailscale_available %}
       <section class="cw-sandbox-inline" data-sandbox-detail="tailscale" aria-label="Tailscale">
