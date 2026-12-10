@@ -1606,6 +1606,8 @@ mod tests {
                 disk_image: disk_img.clone(),
                 verity_root_hash: root_hash.clone(),
                 verity_salt: salt.clone(),
+                dm_verity_root_hash: None,
+                dm_verity_data_blocks: None,
             }],
         )
         .unwrap();
@@ -1616,6 +1618,8 @@ mod tests {
                 disk_image: disk_img,
                 verity_root_hash: root_hash.clone(),
                 verity_salt: salt.clone(),
+                dm_verity_root_hash: None,
+                dm_verity_data_blocks: None,
             }],
         )
         .unwrap();

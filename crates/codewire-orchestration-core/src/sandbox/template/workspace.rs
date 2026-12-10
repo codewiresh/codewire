@@ -81,6 +81,9 @@ pub(super) fn render_sandbox_blueprint(opts: &TemplateOpts) -> Value {
     if let Some((runtime, egress)) = opts.standard_pod() {
         return build_template_spec(opts, super::standard::pod_spec(opts, runtime, egress));
     }
+    if let Some((runtime, egress, _catalog_sha)) = opts.confidential_pod() {
+        return build_template_spec(opts, super::confidential::pod_spec(opts, runtime, egress));
+    }
     if let Some(egress) = opts.gvisor_pod() {
         return build_template_spec(opts, super::gvisor::pod_spec(opts, egress));
     }
@@ -301,47 +304,57 @@ pub(super) fn build_template_spec(opts: &TemplateOpts, pod_spec: Value) -> Value
             format!("{}", opts.disk_gib).into(),
         );
     }
-    if uses_kata_policy_init_data(opts, &runtime_spec) {
-        annotations.insert(
-            KATA_COCO_INIT_DATA_ANNOTATION_KEY.into(),
-            kata_policy_init_data_annotation(opts, true).into(),
-        );
-    }
-    if let Some(kernel_params) = kata_coco_kernel_params_annotation(opts, &runtime_spec) {
-        annotations.insert(
-            KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY.into(),
-            kernel_params.into(),
-        );
-    }
-    if runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL
-        && opts.disk_gib > 0
-        && crate::confidential_storage::validate_manifest_uri(
-            &opts.confidential_storage_manifest_uri,
-        )
-    {
-        let mut mounts = Map::new();
-        mounts.insert("workspace".into(), json!(["/home/codewire", "/workspace"]));
-        if matches!(
-            runtime_spec.docker_mode.as_str(),
-            DOCKER_MODE_LOCAL_DIND_DIRECT | DOCKER_MODE_GUEST_DIND
-        ) {
-            mounts.insert("dind".into(), json!(["/workspace"]));
+    if let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod() {
+        if let Ok(init_data) = super::confidential::build_init_data_toml(opts, runtime, catalog_sha)
+        {
+            annotations.insert(
+                super::confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY.into(),
+                init_data.into(),
+            );
         }
-        annotations.insert(
-            KATA_CONFIDENTIAL_VOLUME_ANNOTATION.into(),
-            serde_json::json!({
-                "workspace": {
-                    "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
-                    "manifestUri": opts.confidential_storage_manifest_uri,
-                    "access": "readWrite",
-                    "fsGroup": 1000,
-                    "fsGroupChangePolicy": "OnRootMismatch",
-                    "mounts": mounts,
-                }
-            })
-            .to_string()
-            .into(),
-        );
+    } else {
+        if uses_kata_policy_init_data(opts, &runtime_spec) {
+            annotations.insert(
+                KATA_COCO_INIT_DATA_ANNOTATION_KEY.into(),
+                kata_policy_init_data_annotation(opts, true).into(),
+            );
+        }
+        if let Some(kernel_params) = kata_coco_kernel_params_annotation(opts, &runtime_spec) {
+            annotations.insert(
+                KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY.into(),
+                kernel_params.into(),
+            );
+        }
+        if runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL
+            && opts.disk_gib > 0
+            && crate::confidential_storage::validate_manifest_uri(
+                &opts.confidential_storage_manifest_uri,
+            )
+        {
+            let mut mounts = Map::new();
+            mounts.insert("workspace".into(), json!(["/home/codewire", "/workspace"]));
+            if matches!(
+                runtime_spec.docker_mode.as_str(),
+                DOCKER_MODE_LOCAL_DIND_DIRECT | DOCKER_MODE_GUEST_DIND
+            ) {
+                mounts.insert("dind".into(), json!(["/workspace"]));
+            }
+            annotations.insert(
+                KATA_CONFIDENTIAL_VOLUME_ANNOTATION.into(),
+                serde_json::json!({
+                    "workspace": {
+                        "devicePath": KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH,
+                        "manifestUri": opts.confidential_storage_manifest_uri,
+                        "access": "readWrite",
+                        "fsGroup": 1000,
+                        "fsGroupChangePolicy": "OnRootMismatch",
+                        "mounts": mounts,
+                    }
+                })
+                .to_string()
+                .into(),
+            );
+        }
     }
 
     if let Some(egress) = &opts.hosted_egress {

@@ -59,6 +59,9 @@ pub struct KubernetesRenderConfig {
     pub hosted_egress: HostedEgress,
     /// What a `standard` workspace runs; `None` where none is configured.
     pub standard_runtime: Option<StandardRuntime>,
+    /// Measured `CWRUNTM1` catalog SHA-256 enabling confidential SEV-SNP
+    /// `pod-runtime` sandboxes (`For #76`); `None` keeps legacy Kata CoCo.
+    pub confidential_cw_runtime_catalog_sha256: Option<String>,
     pub derp_port: i64,
     pub stun_host: String,
     pub stun_port: i64,
@@ -307,6 +310,7 @@ impl KubernetesRenderConfig {
             "confidential workspaces need the workspace binding listener to measure"
         );
         opts.validate_standard_runtime()?;
+        opts.validate_confidential_pod_runtime()?;
         Ok(opts)
     }
 
@@ -595,6 +599,7 @@ impl KubernetesRenderConfig {
         );
         // A pool never renders what a create would refuse.
         opts.validate_standard_runtime()?;
+        opts.validate_confidential_pod_runtime()?;
         Ok(opts)
     }
 
@@ -641,10 +646,15 @@ impl KubernetesRenderConfig {
             // Hosted egress (#4000): with the switch on, every template a
             // create renders on a VM runtime profile is broker-mode.
             hosted_egress: on_vm(&runtime_spec.profile, self.hosted_egress.create()),
-            standard_runtime: self
-                .standard_runtime
-                .clone()
-                .filter(|_| runtime_spec.profile == RUNTIME_PROFILE_STANDARD),
+            standard_runtime: self.standard_runtime.clone().filter(|_| {
+                runtime_spec.profile == RUNTIME_PROFILE_STANDARD
+                    || (confidential && self.confidential_cw_runtime_catalog_sha256.is_some())
+            }),
+            confidential_cw_runtime_catalog_sha256: if confidential {
+                self.confidential_cw_runtime_catalog_sha256.clone()
+            } else {
+                None
+            },
             runtime_profile: runtime_spec.profile.clone(),
             docker_mode: runtime_spec.docker_mode.clone(),
             credential_runtime: self.credential_runtime.clone(),

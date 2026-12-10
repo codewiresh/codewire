@@ -468,6 +468,15 @@ spec:
         variables.pod.runtimeClassName == 'gvisor'
     - name: gvisorTemplate
       expression: variables.gvisorEnvironment || variables.gvisorPool
+    # codewire#76: a confidential SEV-SNP `pod-runtime` Pod runs on
+    # `runtimeClassName: confidential` with `codewire.sh/sev-snp: "1"`,
+    # never `hosted-egress-tun`, `egress-devnet`, or `codewire.sh/kvm`.
+    - name: confidentialPodRuntime
+      expression: >-
+        variables.environmentTemplate && has(variables.pod.runtimeClassName) &&
+        variables.pod.runtimeClassName == 'confidential' &&
+        variables.pod.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits)
     # The VM settings a standard pool's workspace container sets, each as a
     # literal (crates/codewire-orchestration/src/sandbox/template/standard.rs).
     - name: standardPoolEnvironment
@@ -528,6 +537,9 @@ spec:
         'codewire.sh/egress-fence-revision' in object.spec.podTemplate.metadata.annotations &&
         has(object.spec.podTemplate.spec) &&
         (has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        object.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(object.spec.podTemplate.spec.initContainers) &&
         object.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||
@@ -540,6 +552,9 @@ spec:
         'codewire.sh/egress-fence-revision' in oldObject.spec.podTemplate.metadata.annotations &&
         has(oldObject.spec.podTemplate.spec) &&
         (has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        oldObject.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(oldObject.spec.podTemplate.spec.initContainers) &&
         oldObject.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||
@@ -970,7 +985,7 @@ spec:
         variables.pod.containers.all(c, c.name != 'hosted-egress-tun') &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, c.name != 'hosted-egress-tun' ||
-        (variables.hostedEgress &&
+        (variables.hostedEgress && !variables.confidentialPodRuntime &&
         has(variables.pod.runtimeClassName) &&
         (variables.pod.runtimeClassName in variables.vmRuntimeClasses ||
         variables.environmentTemplate && variables.pod.runtimeClassName == 'confidential') &&
@@ -985,9 +1000,9 @@ spec:
         has(v.image.reference) && v.image.reference == c.image) ||
         variables.environmentTemplate && variables.pod.runtimeClassName == 'confidential' &&
         variables.pod.initContainers.exists(i, i.name == 'codewire-daemon-init' && i.image == c.image))))) &&
-        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || has(variables.pod.initContainers) &&
+        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || has(variables.pod.initContainers) &&
         variables.pod.initContainers.exists(c, c.name == 'hosted-egress-tun'))
-      message: hosted-egress-tun runs only as an init container with hosted egress on, under a VM runtime class (confidential only outside pools), exactly its command with nothing added and the TUN device's volume its one mount, from the deployment's daemon image, the one codewire-bin is filled from; every broker-mode template but a standard one has it
+      message: hosted-egress-tun runs only as an init container with hosted egress on, under a VM runtime class (confidential only outside pools, never confidential pod-runtime), exactly its command with nothing added and the TUN device's volume its one mount, from the deployment's daemon image, the one codewire-bin is filled from; every broker-mode template but standard, gvisor, or confidential pod-runtime has it
     # The TUN device's volume (#4000): a Kata container has no /dev/net/tun,
     # so the TUN init makes the node here. Memory-backed exactly as rendered,
     # since a disk-backed emptyDir is the node's filesystem shared into the
@@ -996,15 +1011,15 @@ spec:
     # template has it. Container names are unique across both lists.
     - expression: >-
         variables.volumes.all(v, v.name != 'egress-devnet' ||
-        variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && !variables.confidentialPodRuntime && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
         dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
         has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
         has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') &&
         variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-devnet' ||
         (c.name == 'workspace' || c.name == 'hosted-egress-tun') &&
         dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) &&
-        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.volumes.exists(v, v.name == 'egress-devnet'))
-      message: the TUN device's volume egress-devnet is an emptyDir with medium Memory and sizeLimit 1Mi, only with hosted egress on, mounted at exactly /dev/net by hosted-egress-tun and the workspace container only; every broker-mode template but a standard or gvisor one has it, and standard/gvisor never
+        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || variables.volumes.exists(v, v.name == 'egress-devnet'))
+      message: the TUN device's volume egress-devnet is an emptyDir with medium Memory and sizeLimit 1Mi, only with hosted egress on, mounted at exactly /dev/net by hosted-egress-tun and the workspace container only; every broker-mode template but standard, gvisor, or confidential pod-runtime has it, and standard/gvisor/confidential pod-runtime never
     # codewire#6935: `egress-trust` is a Memory-backed emptyDir (`1Mi`) only on
     # `gvisor` Templates with hosted egress on, mounted at
     # `/codewire/run/egress-trust` rw by `egress-tunnel` and read-only by
@@ -1100,6 +1115,28 @@ spec:
         c.volumeMounts.exists(m, m.name == 'codewire-bin') &&
         c.volumeMounts.exists(m, m.name == 'codewire-run'))))
       message: on a gvisor Pod, codewire-daemon-init uses the same digest-pinned daemon image as egress-tunnel, adds no args/env/capabilities/escalation, and mounts only codewire-bin and codewire-run
+    # codewire#76: a confidential SEV-SNP `pod-runtime` Pod runs with hosted
+    # egress on, a single workspace container, zero initContainers, one
+    # codewire.sh/sev-snp device, no codewire.sh/kvm device, one workspace
+    # block device at /dev/codewire-workspace, and literal SEV-SNP env vars.
+    - expression: >-
+        !variables.confidentialPodRuntime || (variables.hostedEgress &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+        variables.pod.containers.all(c,
+        !has(c.command) && !has(c.args) &&
+        has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits && string(c.resources.limits['codewire.sh/sev-snp']) == '1' &&
+        !('codewire.sh/kvm' in c.resources.limits) &&
+        has(c.volumeDevices) && size(c.volumeDevices) == 1 &&
+        c.volumeDevices[0].name == 'workspace' &&
+        c.volumeDevices[0].devicePath == '/dev/codewire-workspace' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_CONFIDENTIAL' && !has(e.valueFrom) && has(e.value) && e.value == 'sev-snp') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_INIT_DATA_PATH' && !has(e.valueFrom) && has(e.value) && e.value == '/etc/codewire/init-data/init_data.toml') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE' && !has(e.valueFrom) && has(e.value) && e.value == '/dev/codewire-workspace') &&
+        !c.env.exists(e, e.name in ['CODEWIRE_IMAGE_SOURCE', 'CODEWIRE_TAILNET_HOST_TERMINATED', 'CODEWIRE_SANDBOX_API_PROXY'])))
+      message: a confidential pod-runtime Pod runs with hosted egress on, a single workspace container with no init containers, no command/args, one codewire.sh/sev-snp device, no codewire.sh/kvm device, one workspace block device at /dev/codewire-workspace, and literal SEV-SNP confidential env vars
     # The broker arm's host isolation (codewire#4000): a broker-mode Pod,
     # per-environment or pooled, or a Sandbox moved to broker mode at its
     # start, shares no host namespace and mounts no host path. The privilege
@@ -1130,10 +1167,12 @@ spec:
     - expression: >-
         variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_VM_EGRESS_MODE' ||
         c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
-        variables.standardTemplate && e.value in ['guest-carried', 'broker'])) &&
-        (!variables.standardTemplate || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        (variables.standardTemplate && e.value in ['guest-carried', 'broker'] ||
+        variables.confidentialPodRuntime && e.value == 'broker'))) &&
+        (!(variables.standardTemplate || variables.confidentialPodRuntime) ||
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))
-      message: CODEWIRE_VM_EGRESS_MODE is set only on a standard template's workspace container, once, to guest-carried or broker, and every standard template sets it
+      message: CODEWIRE_VM_EGRESS_MODE is set only on a standard or confidential pod-runtime template's workspace container, once, to guest-carried or broker (broker only for confidential pod-runtime), and every such template sets it
     # The tier label is the Pod's real tier (#5002, cw-security): infra's
     # trustee deny reads codewire.sh/isolation-tier from the Pod, so a Pod
     # carries it, always as confidential, exactly when it runs under the
@@ -1241,6 +1280,9 @@ spec:
         'codewire.sh/egress-fence-revision' in object.spec.podTemplate.metadata.annotations &&
         has(object.spec.podTemplate.spec) &&
         (has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        object.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(object.spec.podTemplate.spec.initContainers) &&
         object.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||
@@ -1253,6 +1295,9 @@ spec:
         'codewire.sh/egress-fence-revision' in oldObject.spec.podTemplate.metadata.annotations &&
         has(oldObject.spec.podTemplate.spec) &&
         (has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        oldObject.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(oldObject.spec.podTemplate.spec.initContainers) &&
         oldObject.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||
@@ -1314,6 +1359,15 @@ spec:
         variables.pod.runtimeClassName == 'gvisor'
     - name: gvisorTemplate
       expression: variables.gvisorEnvironment || variables.gvisorPool
+    # codewire#76: a confidential SEV-SNP `pod-runtime` Pod runs on
+    # `runtimeClassName: confidential` with `codewire.sh/sev-snp: "1"`,
+    # never `hosted-egress-tun`, `egress-devnet`, or `codewire.sh/kvm`.
+    - name: confidentialPodRuntime
+      expression: >-
+        variables.environmentTemplate && has(variables.pod.runtimeClassName) &&
+        variables.pod.runtimeClassName == 'confidential' &&
+        variables.pod.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits)
     # codewire#5602, #6735: the workspace disk a `standard` Pod may mount, by
     # exact reference: the disk_image in SANDBOX_RUNTIME_CONFIG_JSON (or the
     # first field of legacy SANDBOX_STANDARD_IMAGE_DISK), from this policy's
@@ -1540,7 +1594,7 @@ spec:
         variables.pod.containers.all(c, c.name != 'hosted-egress-tun') &&
         (!has(variables.pod.initContainers) ||
         variables.pod.initContainers.all(c, c.name != 'hosted-egress-tun' ||
-        (variables.hostedEgress &&
+        (variables.hostedEgress && !variables.confidentialPodRuntime &&
         has(variables.pod.runtimeClassName) &&
         (variables.pod.runtimeClassName in variables.vmRuntimeClasses ||
         variables.environmentTemplate && variables.pod.runtimeClassName == 'confidential') &&
@@ -1555,23 +1609,23 @@ spec:
         has(v.image.reference) && v.image.reference == c.image) ||
         variables.environmentTemplate && variables.pod.runtimeClassName == 'confidential' &&
         variables.pod.initContainers.exists(i, i.name == 'codewire-daemon-init' && i.image == c.image))))) &&
-        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || has(variables.pod.initContainers) &&
+        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || has(variables.pod.initContainers) &&
         variables.pod.initContainers.exists(c, c.name == 'hosted-egress-tun'))
         )
-      message: hosted-egress-tun runs only as an init container with hosted egress on, under a VM runtime class (confidential only outside pools), exactly its command with nothing added and the TUN device's volume its one mount, from the deployment's daemon image, the one codewire-bin is filled from; every broker-mode template but a standard one has it
+      message: hosted-egress-tun runs only as an init container with hosted egress on, under a VM runtime class (confidential only outside pools, never confidential pod-runtime), exactly its command with nothing added and the TUN device's volume its one mount, from the deployment's daemon image, the one codewire-bin is filled from; every broker-mode template but standard, gvisor, or confidential pod-runtime has it
     - expression: >-
         !variables.addsBroker || (
         variables.volumes.all(v, v.name != 'egress-devnet' ||
-        variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
+        variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && !variables.confidentialPodRuntime && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) &&
         dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) &&
         has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' &&
         has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') &&
         variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-devnet' ||
         (c.name == 'workspace' || c.name == 'hosted-egress-tun') &&
         dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) &&
-        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.volumes.exists(v, v.name == 'egress-devnet'))
+        (!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || variables.volumes.exists(v, v.name == 'egress-devnet'))
         )
-      message: the TUN device's volume egress-devnet is an emptyDir with medium Memory and sizeLimit 1Mi, only with hosted egress on, mounted at exactly /dev/net by hosted-egress-tun and the workspace container only; every broker-mode template but a standard or gvisor one has it, and standard/gvisor never
+      message: the TUN device's volume egress-devnet is an emptyDir with medium Memory and sizeLimit 1Mi, only with hosted egress on, mounted at exactly /dev/net by hosted-egress-tun and the workspace container only; every broker-mode template but standard, gvisor, or confidential pod-runtime has it, and standard/gvisor/confidential pod-runtime never
     - expression: >-
         !variables.addsBroker || (
         variables.volumes.all(v, v.name != 'egress-trust' ||
@@ -1661,6 +1715,26 @@ spec:
       message: on a gvisor Pod, codewire-daemon-init uses the same digest-pinned daemon image as egress-tunnel, adds no args/env/capabilities/escalation, and mounts only codewire-bin and codewire-run
     - expression: >-
         !variables.addsBroker || (
+        !variables.confidentialPodRuntime || (variables.hostedEgress &&
+        size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' &&
+        (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) &&
+        variables.pod.containers.all(c,
+        !has(c.command) && !has(c.args) &&
+        has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits && string(c.resources.limits['codewire.sh/sev-snp']) == '1' &&
+        !('codewire.sh/kvm' in c.resources.limits) &&
+        has(c.volumeDevices) && size(c.volumeDevices) == 1 &&
+        c.volumeDevices[0].name == 'workspace' &&
+        c.volumeDevices[0].devicePath == '/dev/codewire-workspace' &&
+        has(c.env) &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_VM_CONFIDENTIAL' && !has(e.valueFrom) && has(e.value) && e.value == 'sev-snp') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_INIT_DATA_PATH' && !has(e.valueFrom) && has(e.value) && e.value == '/etc/codewire/init-data/init_data.toml') &&
+        c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE' && !has(e.valueFrom) && has(e.value) && e.value == '/dev/codewire-workspace') &&
+        !c.env.exists(e, e.name in ['CODEWIRE_IMAGE_SOURCE', 'CODEWIRE_TAILNET_HOST_TERMINATED', 'CODEWIRE_SANDBOX_API_PROXY'])))
+        )
+      message: a confidential pod-runtime Pod runs with hosted egress on, a single workspace container with no init containers, no command/args, one codewire.sh/sev-snp device, no codewire.sh/kvm device, one workspace block device at /dev/codewire-workspace, and literal SEV-SNP confidential env vars
+    - expression: >-
+        !variables.addsBroker || (
         !variables.hostedEgress || !variables.broker ||
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
         (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
@@ -1685,11 +1759,13 @@ spec:
         !variables.addsBroker || (
         variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_VM_EGRESS_MODE' ||
         c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
-        variables.standardTemplate && e.value in ['guest-carried', 'broker'])) &&
-        (!variables.standardTemplate || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
+        (variables.standardTemplate && e.value in ['guest-carried', 'broker'] ||
+        variables.confidentialPodRuntime && e.value == 'broker'))) &&
+        (!(variables.standardTemplate || variables.confidentialPodRuntime) ||
+        variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) &&
         c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))
         )
-      message: CODEWIRE_VM_EGRESS_MODE is set only on a standard template's workspace container, once, to guest-carried or broker, and every standard template sets it
+      message: CODEWIRE_VM_EGRESS_MODE is set only on a standard or confidential pod-runtime template's workspace container, once, to guest-carried or broker (broker only for confidential pod-runtime), and every such template sets it
     # codewire#5602, #6893: a `standard` Pod, per-environment or pooled, mounts
     # exactly the deployment's workspace disk as image-disk and no other image
     # (failing closed while the parameter names no disk), OR is a
@@ -1798,6 +1874,9 @@ spec:
         'codewire.sh/egress-fence-revision' in object.spec.podTemplate.metadata.annotations &&
         has(object.spec.podTemplate.spec) &&
         (has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        object.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(object.spec.podTemplate.spec.runtimeClassName) && object.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(object.spec.podTemplate.spec.initContainers) &&
         object.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||
@@ -1810,6 +1889,9 @@ spec:
         'codewire.sh/egress-fence-revision' in oldObject.spec.podTemplate.metadata.annotations &&
         has(oldObject.spec.podTemplate.spec) &&
         (has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'standard' ||
+        has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'confidential' &&
+        oldObject.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) &&
+        'codewire.sh/sev-snp' in c.resources.limits) ||
         has(oldObject.spec.podTemplate.spec.runtimeClassName) && oldObject.spec.podTemplate.spec.runtimeClassName == 'gvisor' &&
         has(oldObject.spec.podTemplate.spec.initContainers) &&
         oldObject.spec.podTemplate.spec.initContainers.exists(c, c.name == 'egress-tunnel') ||

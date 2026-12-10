@@ -639,6 +639,8 @@ fn standard_cold_opts(
             disk_image: "ghcr.io/codewiresh/disk@sha256:4444444444444444444444444444444444444444444444444444444444444444".to_owned(),
             verity_root_hash: "a".repeat(64),
             verity_salt: "b".repeat(32),
+            dm_verity_root_hash: None,
+            dm_verity_data_blocks: None,
         }],
     )
     .unwrap()

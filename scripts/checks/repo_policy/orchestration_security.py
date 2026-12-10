@@ -414,16 +414,21 @@ SANDBOX_BROKER_WRITER_VARIABLES = ("broker", "wasBroker", "wholeBroker", "wasWho
 # but for these, which a Sandbox decides for itself; its `broker` reads the
 # same label (SANDBOX_PRE_SWITCH).
 MEMBER_BROKER_SHAPE_GATE = "!variables.addsBroker || ( "
-MEMBER_BROKER_SHAPE_RULES = 12
+MEMBER_BROKER_SHAPE_RULES = 13
 # The whole broker shape: the label, the fence revision annotation, and the
-# TUN init, a standard VM, or a gVisor Pod with egress-tunnel. It must match
-# hollow_broker_mode (crates/codewire-orchestration/src/sandbox/client/
-# egress_migration.rs), whose test pins the same text.
+# TUN init, a standard VM, a confidential SEV-SNP pod-runtime VM, or a gVisor
+# Pod with egress-tunnel. It must match hollow_broker_mode
+# (crates/codewire-orchestration-core/src/egress/pre_switch.rs), whose test
+# pins the same text.
 def whole_broker(side: str, label: str) -> str:
     return (f"variables.{label} && has({side}.spec.podTemplate.metadata.annotations) && "
             f"'codewire.sh/egress-fence-revision' in {side}.spec.podTemplate.metadata.annotations && "
             f"has({side}.spec.podTemplate.spec) && (has({side}.spec.podTemplate.spec.runtimeClassName) && "
             f"{side}.spec.podTemplate.spec.runtimeClassName == 'standard' || "
+            f"has({side}.spec.podTemplate.spec.runtimeClassName) && "
+            f"{side}.spec.podTemplate.spec.runtimeClassName == 'confidential' && "
+            f"{side}.spec.podTemplate.spec.containers.exists(c, has(c.resources) && has(c.resources.limits) && "
+            f"'codewire.sh/sev-snp' in c.resources.limits) || "
             f"has({side}.spec.podTemplate.spec.runtimeClassName) && "
             f"{side}.spec.podTemplate.spec.runtimeClassName == 'gvisor' && "
             f"has({side}.spec.podTemplate.spec.initContainers) && "
@@ -684,7 +689,7 @@ HOSTED_EGRESS_FRAGMENTS = [
     # The TUN init: an init container only, switch on, a VM class, exactly
     # its command with nothing added, from the deployment's daemon image.
     "variables.pod.containers.all(c, c.name != 'hosted-egress-tun')",
-    "(variables.hostedEgress && has(variables.pod.runtimeClassName) && "
+    "(variables.hostedEgress && !variables.confidentialPodRuntime && has(variables.pod.runtimeClassName) && "
     "(variables.pod.runtimeClassName in variables.vmRuntimeClasses || "
     "variables.environmentTemplate && variables.pod.runtimeClassName == 'confidential') && "
     f"has(c.command) && c.command == {HOSTED_EGRESS_TUN_COMMAND} && "
@@ -702,14 +707,14 @@ HOSTED_EGRESS_FRAGMENTS = [
     # the switch on and always then, mounted at exactly /dev/net by the TUN
     # init and the workspace container only.
     "variables.volumes.all(v, v.name != 'egress-devnet' || "
-    "variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) && "
+    "variables.hostedEgress && !variables.standardTemplate && !variables.gvisorTemplate && !variables.confidentialPodRuntime && dyn(v).all(k, k in ['name', 'emptyDir']) && has(v.emptyDir) && "
     "dyn(v.emptyDir).all(k, k in ['medium', 'sizeLimit']) && "
     "has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && "
     "has(v.emptyDir.sizeLimit) && string(v.emptyDir.sizeLimit) == '1Mi') && "
     "variables.containers.all(c, !has(c.volumeMounts) || c.volumeMounts.all(m, m.name != 'egress-devnet' || "
     "(c.name == 'workspace' || c.name == 'hosted-egress-tun') && "
     "dyn(m).all(k, k in ['name', 'mountPath']) && m.mountPath == '/dev/net')) && "
-    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.volumes.exists(v, v.name == 'egress-devnet'))",
+    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || variables.volumes.exists(v, v.name == 'egress-devnet'))",
     # The broker arm's privilege: root only for the TUN init, mount-workspace
     # ordered before it, dind from the official DinD image, and gvisor's pinned
     # egress-tunnel / codewire-daemon-init; no added capability (except
@@ -719,7 +724,7 @@ HOSTED_EGRESS_FRAGMENTS = [
     "size(c.securityContext.capabilities.add) == 0",
     # Neither root init container is a sidecar, and a broker template has the TUN init.
     "c.name == 'hosted-egress-tun' && !has(c.restartPolicy) || c.name == 'mount-workspace' && !has(c.restartPolicy) &&",
-    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || has(variables.pod.initContainers) && "
+    "(!variables.hostedEgress || variables.clearing || variables.standardTemplate || variables.gvisorTemplate || variables.confidentialPodRuntime || has(variables.pod.initContainers) && "
     "variables.pod.initContainers.exists(c, c.name == 'hosted-egress-tun'))",
     # codewire#5602, #6935: standard and gvisor go without hosted-egress-tun
     # and egress-devnet; gvisor requires its pinned CAP_NET_ADMIN-only
@@ -730,6 +735,28 @@ HOSTED_EGRESS_FRAGMENTS = [
     "variables.pod.runtimeClassName == 'standard'' name: standardPool",
     "expression: variables.standardEnvironment || variables.standardPool name: standardTemplate",
     "expression: variables.gvisorEnvironment || variables.gvisorPool name: gvisorTemplate",
+    # codewire#76: confidential SEV-SNP `pod-runtime` runs with hosted egress
+    # on, a single workspace container, zero initContainers, one
+    # codewire.sh/sev-snp device, no codewire.sh/kvm device, one workspace
+    # block device at /dev/codewire-workspace, and literal SEV-SNP env vars.
+    "expression: variables.environmentTemplate && has(variables.pod.runtimeClassName) && "
+    "variables.pod.runtimeClassName == 'confidential' && "
+    "variables.pod.containers.exists(c, has(c.resources) && has(c.resources.limits) && "
+    "'codewire.sh/sev-snp' in c.resources.limits) name: confidentialPodRuntime",
+    "!variables.confidentialPodRuntime || (variables.hostedEgress && "
+    "size(variables.pod.containers) == 1 && variables.pod.containers[0].name == 'workspace' && "
+    "(!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0) && "
+    "variables.pod.containers.all(c, !has(c.command) && !has(c.args) && "
+    "has(c.resources) && has(c.resources.limits) && "
+    "'codewire.sh/sev-snp' in c.resources.limits && string(c.resources.limits['codewire.sh/sev-snp']) == '1' && "
+    "!('codewire.sh/kvm' in c.resources.limits) && "
+    "has(c.volumeDevices) && size(c.volumeDevices) == 1 && "
+    "c.volumeDevices[0].name == 'workspace' && c.volumeDevices[0].devicePath == '/dev/codewire-workspace' && "
+    "has(c.env) && "
+    "c.env.exists_one(e, e.name == 'CODEWIRE_VM_CONFIDENTIAL' && !has(e.valueFrom) && has(e.value) && e.value == 'sev-snp') && "
+    "c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_INIT_DATA_PATH' && !has(e.valueFrom) && has(e.value) && e.value == '/etc/codewire/init-data/init_data.toml') && "
+    "c.env.exists_one(e, e.name == 'CODEWIRE_CONFIDENTIAL_WORKSPACE_BLOCK_DEVICE' && !has(e.valueFrom) && has(e.value) && e.value == '/dev/codewire-workspace') && "
+    "!c.env.exists(e, e.name in ['CODEWIRE_IMAGE_SOURCE', 'CODEWIRE_TAILNET_HOST_TERMINATED', 'CODEWIRE_SANDBOX_API_PROXY'])))",
     # codewire#6935: `egress-trust` is a Memory-backed emptyDir (`1Mi`) only on
     # `gvisor` templates with hosted egress on, mounted at `/codewire/run/egress-trust`
     # rw by `egress-tunnel` and readOnly by `workspace` only.
@@ -776,12 +803,15 @@ HOSTED_EGRESS_FRAGMENTS = [
     "m.name == 'codewire-run' && m.mountPath == '/codewire/run')) && "
     "c.volumeMounts.exists(m, m.name == 'codewire-bin') && "
     "c.volumeMounts.exists(m, m.name == 'codewire-run')))",
-    # codewire#5602: the egress mode is a standard template's own, literal,
-    # one of two values (guest-carried or broker), and always present on one.
+    # codewire#5602, #76: the egress mode is a standard or confidential
+    # pod-runtime template's own, literal (broker only for confidential
+    # pod-runtime), and always present on one.
     "variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_VM_EGRESS_MODE' || "
     "c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && "
-    "variables.standardTemplate && e.value in ['guest-carried', 'broker'])) && "
-    "(!variables.standardTemplate || variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) && "
+    "(variables.standardTemplate && e.value in ['guest-carried', 'broker'] || "
+    "variables.confidentialPodRuntime && e.value == 'broker'))) && "
+    "(!(variables.standardTemplate || variables.confidentialPodRuntime) || "
+    "variables.pod.containers.exists(c, c.name == 'workspace' && has(c.env) && "
     "c.env.exists_one(e, e.name == 'CODEWIRE_VM_EGRESS_MODE')))",
     # codewire#5602, #6935: a standard or gvisor pool is admitted only in its shape.
     "variables.environmentTemplate || variables.standardPool || variables.gvisorPool || "
@@ -2693,6 +2723,11 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             # ... and standardOciPull / CODEWIRE_IMAGE_SOURCE stay locked down (#6893).
             (WARM_POOL_MEMBER_POLICY, "variables.standardOciPull && e.value == 'oci-pull'", "true"),
             (WARM_POOL_TEMPLATE_POLICY, "variables.standardOciPull && e.value == 'oci-pull'", "true"),
+            # ... and confidentialPodRuntime stays locked down (#76).
+            (WARM_POOL_TEMPLATE_POLICY, "!('codewire.sh/kvm' in c.resources.limits)", "true"),
+            (WARM_POOL_TEMPLATE_POLICY, "variables.confidentialPodRuntime && e.value == 'broker'", "variables.confidentialPodRuntime"),
+            (WARM_POOL_MEMBER_POLICY, "!('codewire.sh/kvm' in c.resources.limits)", "true"),
+            (WARM_POOL_MEMBER_POLICY, "variables.confidentialPodRuntime && e.value == 'broker'", "variables.confidentialPodRuntime"),
             (WARM_POOL_MEMBER_POLICY, "variables.pod.dnsConfig.nameservers == ['192.0.2.1']", "true"),
             (WARM_POOL_MEMBER_POLICY, "variables.pod.runtimeClassName == 'standard'", "true"),
             (WARM_POOL_MEMBER_POLICY, "expression: \"false\"", "expression: \"true\""),

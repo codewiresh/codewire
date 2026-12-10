@@ -959,6 +959,7 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
     cfg.runtime_config = Some(SandboxRuntimeConfig {
         default_profile: RUNTIME_PROFILE_COMMODITY.into(),
         standard: None,
+        confidential: None,
         warm_pool: Some(WarmPoolJsonConfig {
             max_node_percent: Some(50),
             pools: vec![

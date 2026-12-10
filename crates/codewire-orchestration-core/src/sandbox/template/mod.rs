@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 
 use super::{EXTENSIONS_API_VERSION, LABEL_ENV_ID, LABEL_TYPE};
 
+mod confidential;
+pub use confidential::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY;
+#[cfg(test)]
+mod confidential_tests;
 mod credentials;
 mod dind;
 mod encoding;
@@ -117,15 +121,24 @@ pub use workspace::{
 #[cfg(test)]
 pub(crate) use workspace_flush::{WORKSPACE_FLUSH_CONTAINER, WORKSPACE_FLUSH_SCRIPT};
 
-/// Return the exact raw TOML bytes that the hypervisor annotation compresses
-/// and the SNP verifier hashes into HOST_DATA. Callers use this single source
-/// of truth when preauthorizing a confidential environment in Trustee.
+/// Return the exact raw TOML bytes whose SHA-256 the AMD SEV-SNP verifier
+/// binds into `HOST_DATA`. Callers use this single source of truth when
+/// preauthorizing a confidential environment in Trustee.
 pub(crate) fn confidential_init_data(opts: &TemplateOpts) -> anyhow::Result<String> {
     let runtime_spec = opts.runtime_profile_spec();
     anyhow::ensure!(
         runtime_spec.profile == RUNTIME_PROFILE_CONFIDENTIAL && opts.disk_gib > 0,
         "init-data authorization requires confidential persistent storage"
     );
+    if let Some((runtime, _egress, catalog_sha)) = opts.confidential_pod() {
+        opts.validate_confidential_storage_manifest()?;
+        crate::confidential_storage::validate_environment_id(&opts.environment_id)?;
+        anyhow::ensure!(
+            opts.measured_workspace_environment().is_some(),
+            "confidential init-data requires a binding URL and measured binding roots"
+        );
+        return confidential::build_init_data_toml(opts, runtime, catalog_sha);
+    }
     anyhow::ensure!(
         runtime_policy::uses_kata_policy_init_data(opts, &runtime_spec),
         "confidential runtime does not emit measured Kata init-data"
@@ -380,8 +393,11 @@ pub struct TemplateOpts {
     /// netstack resolver.
     pub hosted_egress: Option<HostedEgressTemplate>,
     /// The runtime image and the published workspace image disk a `standard`
-    /// workspace runs (#5602); `None` on every other profile.
+    /// or confidential `pod-runtime` workspace runs (#5602, #76).
     pub standard_runtime: Option<StandardRuntime>,
+    /// Measured 64-hex `CWRUNTM1` catalog SHA-256 enabling confidential
+    /// SEV-SNP `pod-runtime` sandboxes (`For #76`); `None` keeps legacy Kata.
+    pub confidential_cw_runtime_catalog_sha256: Option<String>,
 }
 
 /// What a broker-mode workspace needs to reach cw-egress and its binding
@@ -534,6 +550,10 @@ impl fmt::Debug for TemplateOpts {
             )
             .field("debug_tailnet", &self.debug_tailnet)
             .field("standard_runtime", &self.standard_runtime)
+            .field(
+                "confidential_cw_runtime_catalog_sha256",
+                &self.confidential_cw_runtime_catalog_sha256,
+            )
             .finish()
     }
 }
@@ -644,6 +664,26 @@ impl TemplateOpts {
         ))
     }
 
+    /// A confidential SEV-SNP `pod-runtime` workspace's runtime, hosted
+    /// egress, and measured `CWRUNTM1` catalog SHA-256 (`For #76`).
+    pub(crate) fn confidential_pod(
+        &self,
+    ) -> Option<(&StandardRuntime, &HostedEgressTemplate, &str)> {
+        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_CONFIDENTIAL {
+            return None;
+        }
+        let catalog_sha = self
+            .confidential_cw_runtime_catalog_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty())?;
+        Some((
+            self.standard_runtime.as_ref()?,
+            self.hosted_egress.as_ref()?,
+            catalog_sha,
+        ))
+    }
+
     /// A `gvisor` workspace's hosted egress configuration, `None` on any other
     /// profile (#6935).
     pub(crate) fn gvisor_pod(&self) -> Option<&HostedEgressTemplate> {
@@ -658,7 +698,19 @@ impl TemplateOpts {
         self.validate_confidential_storage_manifest()?;
         self.validate_hosted_egress()?;
         self.validate_standard_runtime()?;
+        self.validate_confidential_pod_runtime()?;
         self.validate_gvisor_runtime()
+    }
+
+    /// A confidential SEV-SNP `pod-runtime` workspace validates its measured
+    /// catalog hash, published workspace disk, literal KBS peer, and VM size.
+    pub fn validate_confidential_pod_runtime(&self) -> anyhow::Result<()> {
+        if self.runtime_profile_spec().profile != RUNTIME_PROFILE_CONFIDENTIAL
+            || self.confidential_cw_runtime_catalog_sha256.is_none()
+        {
+            return Ok(());
+        }
+        confidential::validate(self)
     }
 
     /// A `gvisor` workspace requires hosted egress and forbids Docker and systemd (#6935).

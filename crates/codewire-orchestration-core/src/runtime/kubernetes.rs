@@ -53,8 +53,8 @@ use crate::sandbox::snapshots::{
 use crate::sandbox::snapshots::{clearing_volume_name, kept_snapshot_name, raw_snapshot_name};
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::template::{
-    KATA_COCO_INIT_DATA_ANNOTATION_KEY, RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts,
-    confidential_init_data,
+    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, KATA_COCO_INIT_DATA_ANNOTATION_KEY,
+    RUNTIME_PROFILE_CONFIDENTIAL, TemplateOpts, confidential_init_data,
 };
 use crate::sandbox::warm_pool::pool_revision;
 use crate::sandbox::{ClaimOpts, shadow_warm_pool_name};
@@ -1313,11 +1313,20 @@ impl RuntimeLifecycle for KubernetesDriver {
         measured: &str,
         timeout: Duration,
     ) -> anyhow::Result<()> {
+        let annotation_key = if self
+            .rendering
+            .confidential_cw_runtime_catalog_sha256
+            .is_some()
+        {
+            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
+        } else {
+            KATA_COCO_INIT_DATA_ANNOTATION_KEY
+        };
         self.sandbox_client(placement)
             .wait_for_workspace_pod_annotation(
                 &member.name,
                 &member.uid,
-                KATA_COCO_INIT_DATA_ANNOTATION_KEY,
+                annotation_key,
                 measured,
                 timeout,
             )

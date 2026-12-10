@@ -65,7 +65,7 @@ pub(crate) const KVM_DEVICE_RESOURCE: &str = "codewire.sh/kvm";
 /// `standard` memory range (up to 64 GiB: 306 s hibernate budget plus kubelet
 /// teardown margin).
 pub const TERMINATION_GRACE_SECONDS: i64 = 360;
-const IMAGE_DISK_VOLUME: &str = "image-disk";
+pub(super) const IMAGE_DISK_VOLUME: &str = "image-disk";
 /// The share of the Sandbox's volume its filesystem keeps for itself, which
 /// the VM process cannot use: it is not root, so ext4's reserved blocks are
 /// not its. The disks are sparse files of the rest, so the guest can never
@@ -108,6 +108,8 @@ pub struct StandardWorkspaceDisk {
     disk_image: String,
     verity_root_hash: String,
     verity_salt: String,
+    dm_verity_root_hash: Option<String>,
+    dm_verity_data_blocks: Option<u64>,
     /// Whether this disk's workspace image boots systemd as its container's
     /// first process ([`StandardRuntime::with_systemd_repository`]).
     boots_systemd: bool,
@@ -141,6 +143,18 @@ impl StandardWorkspaceDisk {
     /// The 32-hex dm-verity salt (`CODEWIRE_IMAGE_DISK_BUILD_ID`).
     pub fn verity_salt(&self) -> &str {
         &self.verity_salt
+    }
+
+    /// Optional 64-hex Linux `dm-verity` v1 SHA-256 Merkle root hash for
+    /// confidential SEV-SNP verification.
+    pub fn dm_verity_root_hash(&self) -> Option<&str> {
+        self.dm_verity_root_hash.as_deref()
+    }
+
+    /// Optional 4 KiB ext4 data block count preceding the appended `dm-verity`
+    /// Merkle tree.
+    pub fn dm_verity_data_blocks(&self) -> Option<u64> {
+        self.dm_verity_data_blocks
     }
 
     /// Whether this disk boots systemd as its container's first process.
@@ -227,11 +241,37 @@ impl StandardRuntime {
                     "standard.workspace_disks[{entry_num}] duplicates workspace_image digest sha256:{digest}"
                 ));
             }
+            let (dm_verity_root_hash, dm_verity_data_blocks) = match (
+                entry.dm_verity_root_hash.as_deref().map(str::trim),
+                entry.dm_verity_data_blocks,
+            ) {
+                (None, None) => (None, None),
+                (Some(root), Some(blocks)) => {
+                    if !lowercase_hex(root, 64) {
+                        return Err(format!(
+                            "standard.workspace_disks[{entry_num}].dm_verity_root_hash must be 64 lowercase hex characters"
+                        ));
+                    }
+                    if blocks < 2 {
+                        return Err(format!(
+                            "standard.workspace_disks[{entry_num}].dm_verity_data_blocks must be at least 2"
+                        ));
+                    }
+                    (Some(root.to_owned()), Some(blocks))
+                }
+                _ => {
+                    return Err(format!(
+                        "standard.workspace_disks[{entry_num}] must set dm_verity_root_hash and dm_verity_data_blocks together"
+                    ));
+                }
+            };
             parsed_disks.push(StandardWorkspaceDisk {
                 workspace_image: workspace_image.to_owned(),
                 disk_image: disk_image.to_owned(),
                 verity_root_hash: verity_root_hash.to_owned(),
                 verity_salt: verity_salt.to_owned(),
+                dm_verity_root_hash,
+                dm_verity_data_blocks,
                 boots_systemd: false,
             });
         }
@@ -276,6 +316,8 @@ impl StandardRuntime {
                 disk_image: reference.to_owned(),
                 verity_root_hash: image_disk_id.to_owned(),
                 verity_salt: build_id.to_owned(),
+                dm_verity_root_hash: None,
+                dm_verity_data_blocks: None,
                 boots_systemd: false,
             }],
             allow_arbitrary_images: false,
@@ -948,7 +990,7 @@ fn grow_env_i64(env: &mut [Value], name: &str, desired: i64, required: bool) -> 
 /// The platform peers the guest's daemon may reach: cw-egress, the binding
 /// Service, the public gateway and DERP. DERP's TLS name stays in
 /// `CODEWIRE_DERP_ADDR`, which the daemon reads as on `commodity`.
-fn platform_peers(egress: &HostedEgressTemplate) -> [&str; 4] {
+pub(super) fn platform_peers(egress: &HostedEgressTemplate) -> [&str; 4] {
     let derp = egress
         .derp_addr
         .split_once('=')

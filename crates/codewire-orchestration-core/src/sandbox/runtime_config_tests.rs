@@ -761,3 +761,151 @@ fn unified_workspace_disk_boots_systemd_without_legacy_systemd_repository_env() 
     assert_eq!(runtime.workspace_init(), "systemd");
     assert_eq!(runtime.workspace_image(), unified_workspace);
 }
+
+#[test]
+fn confidential_pod_runtime_and_dm_verity_config_validate_cleanly() {
+    let catalog_sha = "1".repeat(64);
+    let dm_root_hash = "c".repeat(64);
+    let valid = SandboxRuntimeConfig::parse_json(
+        &json!({
+            "default_profile": "standard",
+            "standard": {
+                "runtime_image": RUNTIME_IMAGE,
+                "workspace_disks": [{
+                    "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                    "disk_image": SYSTEMD_DISK_IMAGE,
+                    "verity_root_hash": ROOT_HASH_A,
+                    "verity_salt": SALT_A,
+                    "dm_verity_root_hash": dm_root_hash,
+                    "dm_verity_data_blocks": 524288
+                }]
+            },
+            "confidential": {
+                "cw_runtime_catalog_sha256": catalog_sha
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        valid.confidential_cw_runtime_catalog_sha256(),
+        Some(catalog_sha.as_str())
+    );
+    let runtime = valid.standard_runtime(&test_images()).unwrap().unwrap();
+    let disk = runtime.disk_for(SYSTEMD_WORKSPACE_IMAGE).unwrap();
+    assert_eq!(disk.dm_verity_root_hash(), Some(dm_root_hash.as_str()));
+    assert_eq!(disk.dm_verity_data_blocks(), Some(524288));
+
+    let invalid_cases = [
+        (
+            "confidential unknown field",
+            json!({
+                "default_profile": "commodity",
+                "confidential": {
+                    "cw_runtime_catalog_sha256": catalog_sha,
+                    "extra": 1
+                }
+            }),
+        ),
+        (
+            "confidential without standard section",
+            json!({
+                "default_profile": "commodity",
+                "confidential": {
+                    "cw_runtime_catalog_sha256": catalog_sha
+                }
+            }),
+        ),
+        (
+            "confidential uppercase digest",
+            json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": RUNTIME_IMAGE,
+                    "workspace_disks": [{
+                        "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                        "disk_image": SYSTEMD_DISK_IMAGE,
+                        "verity_root_hash": ROOT_HASH_A,
+                        "verity_salt": SALT_A
+                    }]
+                },
+                "confidential": {
+                    "cw_runtime_catalog_sha256": "A".repeat(64)
+                }
+            }),
+        ),
+        (
+            "dm_verity_root_hash without dm_verity_data_blocks",
+            json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": RUNTIME_IMAGE,
+                    "workspace_disks": [{
+                        "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                        "disk_image": SYSTEMD_DISK_IMAGE,
+                        "verity_root_hash": ROOT_HASH_A,
+                        "verity_salt": SALT_A,
+                        "dm_verity_root_hash": dm_root_hash
+                    }]
+                }
+            }),
+        ),
+        (
+            "dm_verity_data_blocks without dm_verity_root_hash",
+            json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": RUNTIME_IMAGE,
+                    "workspace_disks": [{
+                        "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                        "disk_image": SYSTEMD_DISK_IMAGE,
+                        "verity_root_hash": ROOT_HASH_A,
+                        "verity_salt": SALT_A,
+                        "dm_verity_data_blocks": 524288
+                    }]
+                }
+            }),
+        ),
+        (
+            "dm_verity_data_blocks below 2",
+            json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": RUNTIME_IMAGE,
+                    "workspace_disks": [{
+                        "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                        "disk_image": SYSTEMD_DISK_IMAGE,
+                        "verity_root_hash": ROOT_HASH_A,
+                        "verity_salt": SALT_A,
+                        "dm_verity_root_hash": dm_root_hash,
+                        "dm_verity_data_blocks": 1
+                    }]
+                }
+            }),
+        ),
+        (
+            "dm_verity_root_hash wrong length",
+            json!({
+                "default_profile": "standard",
+                "standard": {
+                    "runtime_image": RUNTIME_IMAGE,
+                    "workspace_disks": [{
+                        "workspace_image": SYSTEMD_WORKSPACE_IMAGE,
+                        "disk_image": SYSTEMD_DISK_IMAGE,
+                        "verity_root_hash": ROOT_HASH_A,
+                        "verity_salt": SALT_A,
+                        "dm_verity_root_hash": "abcd",
+                        "dm_verity_data_blocks": 524288
+                    }]
+                }
+            }),
+        ),
+    ];
+
+    for (label, value) in invalid_cases {
+        assert!(
+            SandboxRuntimeConfig::parse_json(&value.to_string()).is_err(),
+            "{label}: expected error"
+        );
+    }
+}

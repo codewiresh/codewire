@@ -2524,6 +2524,8 @@ async fn db_checkpoint_restore_commits_staged_incarnation_and_rolls_back_without
             disk_image: disk_img,
             verity_root_hash: root_hash.clone(),
             verity_salt: salt.clone(),
+            dm_verity_root_hash: None,
+            dm_verity_data_blocks: None,
         }],
     )
     .unwrap();
@@ -3055,6 +3057,8 @@ async fn db_ephemeral_fork_capture_keep_intent_finalize_and_gc() {
             disk_image: disk_img,
             verity_root_hash: root_hash.clone(),
             verity_salt: salt.clone(),
+            dm_verity_root_hash: None,
+            dm_verity_data_blocks: None,
         }],
     )
     .unwrap();

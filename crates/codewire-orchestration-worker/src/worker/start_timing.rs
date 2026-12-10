@@ -891,6 +891,7 @@ mod tests {
             runtime_config: Some(SandboxRuntimeConfig {
                 default_profile: "standard".into(),
                 standard: None,
+                confidential: None,
                 warm_pool: None,
             }),
             ..Default::default()
@@ -904,6 +905,7 @@ mod tests {
         cfg.runtime_config = Some(SandboxRuntimeConfig {
             default_profile: "standard".into(),
             standard: None,
+            confidential: None,
             warm_pool: Some(WarmPoolJsonConfig {
                 max_node_percent: None,
                 pools: vec![WarmPoolEntryConfig {
@@ -924,6 +926,7 @@ mod tests {
         cfg.runtime_config = Some(SandboxRuntimeConfig {
             default_profile: "standard".into(),
             standard: None,
+            confidential: None,
             warm_pool: Some(WarmPoolJsonConfig {
                 max_node_percent: None,
                 pools: vec![WarmPoolEntryConfig {

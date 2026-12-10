@@ -24,7 +24,8 @@ use serde_json::Value;
 use super::admission::{EGRESS_MODE_BROKER, EGRESS_MODE_LABEL};
 use crate::sandbox::template::{
     GVISOR_EGRESS_TUNNEL_CONTAINER, HOSTED_EGRESS_FENCE_REVISION_ANNOTATION,
-    HOSTED_EGRESS_TUN_CONTAINER, RUNTIME_CLASS_GVISOR, RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
+    HOSTED_EGRESS_TUN_CONTAINER, RUNTIME_CLASS_CONFIDENTIAL, RUNTIME_CLASS_GVISOR,
+    RUNTIME_CLASS_RUNC, RUNTIME_CLASS_STANDARD,
 };
 
 /// A repair or replacement refused because the Sandbox was made before
@@ -107,7 +108,19 @@ fn whole_broker(labelled: bool, fenced: bool, spec: Option<&Value>) -> bool {
             .and_then(Value::as_array)
             .is_some_and(|inits| inits.iter().any(|init| init["name"] == name))
     };
+    let confidential_pod_runtime = runtime_class == Some(RUNTIME_CLASS_CONFIDENTIAL)
+        && spec
+            .and_then(|spec| spec.get("containers"))
+            .and_then(Value::as_array)
+            .is_some_and(|containers| {
+                containers.iter().any(|c| {
+                    c.pointer("/resources/limits")
+                        .and_then(Value::as_object)
+                        .is_some_and(|limits| limits.contains_key("codewire.sh/sev-snp"))
+                })
+            });
     let tun = runtime_class == Some(RUNTIME_CLASS_STANDARD)
+        || confidential_pod_runtime
         || (runtime_class == Some(RUNTIME_CLASS_GVISOR)
             && init_has(GVISOR_EGRESS_TUNNEL_CONTAINER))
         || init_has(HOSTED_EGRESS_TUN_CONTAINER);

@@ -1,0 +1,12 @@
+# cw-kvm-device-plugin --sev-snp, the node's /dev/kvm + /dev/sev device plugin
+# for confidential AMD SEV-SNP pod-runtime sandboxes (codewire#76). A
+# Component, not part of base: an overlay opts in.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - daemonset.yaml
+
+images:
+  - name: git.example.com/codewire/kvm-device-plugin
+    digest: sha256:10cfe53a1a8df775e7c3fb54d84b3cb29346e1a9bc2ddb6695edfa65d707019d

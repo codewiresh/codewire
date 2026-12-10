@@ -295,6 +295,8 @@ mod tests {
                 disk_image: DISK_IMAGE.to_owned(),
                 verity_root_hash: root_hash.to_owned(),
                 verity_salt: salt.to_owned(),
+                dm_verity_root_hash: None,
+                dm_verity_data_blocks: None,
             }],
         )
         .unwrap()

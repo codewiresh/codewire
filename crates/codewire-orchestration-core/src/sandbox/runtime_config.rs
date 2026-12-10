@@ -58,9 +58,22 @@ pub struct SandboxRuntimeConfig {
     /// `standard` VM runtime image and dm-verity workspace disk catalog.
     #[serde(default)]
     pub standard: Option<StandardRuntimeConfig>,
+    /// Optional configuration enabling Codewire's own `pod-runtime` Cloud
+    /// Hypervisor AMD SEV-SNP confidential sandbox path (`For #76`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidential: Option<ConfidentialPodRuntimeConfig>,
     /// Shared warm-pool budget and configured pool entries.
     #[serde(default)]
     pub warm_pool: Option<WarmPoolJsonConfig>,
+}
+
+/// Configuration for the `confidential` SEV-SNP `pod-runtime` path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfidentialPodRuntimeConfig {
+    /// 64-character lowercase hex SHA-256 of the sealed `CWRUNTM1` runtime
+    /// catalog baked into `standard.runtime_image`, measured into `init_data`.
+    pub cw_runtime_catalog_sha256: String,
 }
 
 /// Configuration for the `standard` VM runtime profile.
@@ -86,10 +99,20 @@ pub struct WorkspaceDiskConfig {
     pub workspace_image: String,
     /// Digest-pinned OCI image carrying the published dm-verity disk.
     pub disk_image: String,
-    /// 64-character lowercase hex dm-verity root hash (`CODEWIRE_IMAGE_DISK_ID`).
+    /// 64-character lowercase hex image disk identifier (`CODEWIRE_IMAGE_DISK_ID`).
     pub verity_root_hash: String,
-    /// 32-character lowercase hex dm-verity salt (`CODEWIRE_IMAGE_DISK_BUILD_ID`).
+    /// 32-character lowercase hex build id / dm-verity salt (`CODEWIRE_IMAGE_DISK_BUILD_ID`).
     pub verity_salt: String,
+    /// Optional 64-character lowercase hex Linux `dm-verity` v1 SHA-256 Merkle
+    /// root hash emitted by `workspace-disk.sh append-verity` for measured
+    /// confidential guest verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_verity_root_hash: Option<String>,
+    /// Optional count of 4 KiB ext4 data blocks preceding the appended
+    /// `dm-verity` hash tree (`>= 2`), required whenever `dm_verity_root_hash`
+    /// is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_verity_data_blocks: Option<u64>,
 }
 
 /// Warm-pool budget and pool list.
@@ -229,6 +252,15 @@ impl SandboxRuntimeConfig {
         Ok(Some(parsed.with_systemd_repository(images)))
     }
 
+    /// Measured `CWRUNTM1` catalog SHA-256 for confidential SEV-SNP
+    /// `pod-runtime` sandboxes, or `None` when the legacy Kata path is active.
+    pub fn confidential_cw_runtime_catalog_sha256(&self) -> Option<&str> {
+        self.confidential
+            .as_ref()
+            .map(|cfg| cfg.cw_runtime_catalog_sha256.trim())
+            .filter(|sha| !sha.is_empty())
+    }
+
     /// Whether any warm-pool entry is configured.
     pub fn has_warm_pools(&self) -> bool {
         self.warm_pool
@@ -286,6 +318,25 @@ impl SandboxRuntimeConfig {
                 "default_profile is \"standard\" but \"standard\" configuration is missing"
                     .to_owned(),
             ));
+        }
+        if let Some(confidential) = &self.confidential {
+            if self.standard.is_none() {
+                return Err(RuntimeConfigError::Validation(
+                    "\"confidential\" pod-runtime configuration requires \"standard\" configuration"
+                        .to_owned(),
+                ));
+            }
+            let sha = confidential.cw_runtime_catalog_sha256.trim();
+            if sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(RuntimeConfigError::Validation(
+                    "confidential.cw_runtime_catalog_sha256 must be 64 lowercase hex characters"
+                        .to_owned(),
+                ));
+            }
         }
         if let Some(warm_pool) = &self.warm_pool {
             if let Some(percent) = warm_pool.max_node_percent

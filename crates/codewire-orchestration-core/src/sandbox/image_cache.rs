@@ -838,13 +838,17 @@ mod tests {
                     disk_image: disk_a.into(),
                     verity_root_hash: "6".repeat(64),
                     verity_salt: "7".repeat(32),
-                },
+    dm_verity_root_hash: None,
+    dm_verity_data_blocks: None,
+},
                 crate::sandbox::runtime_config::WorkspaceDiskConfig {
                     workspace_image: "registry.example.invalid/codewire/workspace@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
                     disk_image: disk_b.into(),
                     verity_root_hash: "b".repeat(64),
                     verity_salt: "c".repeat(32),
-                },
+    dm_verity_root_hash: None,
+    dm_verity_data_blocks: None,
+},
             ],
         )
         .unwrap();

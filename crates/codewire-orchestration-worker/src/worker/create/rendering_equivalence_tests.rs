@@ -191,6 +191,7 @@ fn before_shape_template_opts(
         // Services' cluster addresses are read; off until then.
         hosted_egress: None,
         standard_runtime: None,
+        confidential_cw_runtime_catalog_sha256: cfg.confidential_cw_runtime_catalog_sha256.clone(),
         runtime_profile: runtime_spec.profile.clone(),
         docker_mode: runtime_spec.docker_mode.clone(),
         credential_runtime: cfg.credential_runtime.clone(),

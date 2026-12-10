@@ -246,6 +246,9 @@ pub struct SandboxWorkerCfg {
     /// What a `standard` workspace runs, read at startup; `None` where none
     /// is configured (#5602).
     pub standard_runtime: Option<crate::sandbox::template::StandardRuntime>,
+    /// Measured `CWRUNTM1` catalog SHA-256 enabling confidential SEV-SNP
+    /// `pod-runtime` sandboxes (`For #76`); `None` keeps legacy Kata CoCo.
+    pub confidential_cw_runtime_catalog_sha256: Option<String>,
     pub derp_port: String,
     pub stun_host: String,
     pub stun_port: String,
@@ -422,6 +425,10 @@ impl SandboxWorkerCfg {
                 .unwrap_or_else(|error| panic!("{error}")),
             None => None,
         };
+        let confidential_cw_runtime_catalog_sha256 = runtime_config
+            .as_ref()
+            .and_then(|config| config.confidential_cw_runtime_catalog_sha256())
+            .map(str::to_owned);
         let (warm_pool_shapes, warm_pool_max_node_percent, warm_pool_runtime_profile) =
             if runtime_config.is_some() {
                 (String::new(), String::new(), String::new())
@@ -497,6 +504,7 @@ impl SandboxWorkerCfg {
             // Read by main, which can fail startup on a malformed value.
             hosted_egress: Default::default(),
             standard_runtime,
+            confidential_cw_runtime_catalog_sha256,
             derp_port: getenv("DERP_PORT", ""),
             stun_host: getenv("STUN_HOST", ""),
             stun_port: getenv("STUN_PORT", "3478"),
@@ -555,8 +563,12 @@ impl SandboxWorkerCfg {
     ) -> Result<(), crate::sandbox::runtime_config::RuntimeConfigError> {
         config.validate()?;
         let standard_runtime = config.standard_runtime(images)?;
+        let confidential_cw_runtime_catalog_sha256 = config
+            .confidential_cw_runtime_catalog_sha256()
+            .map(str::to_owned);
         self.runtime_profile = config.default_profile.clone();
         self.standard_runtime = standard_runtime;
+        self.confidential_cw_runtime_catalog_sha256 = confidential_cw_runtime_catalog_sha256;
         self.warm_pool_shapes.clear();
         self.warm_pool_max_node_percent.clear();
         self.warm_pool_runtime_profile.clear();
@@ -714,6 +726,9 @@ impl From<&SandboxWorkerCfg> for KubernetesRenderConfig {
             derp_host: cfg.derp_host.clone(),
             hosted_egress: cfg.hosted_egress.clone(),
             standard_runtime: cfg.standard_runtime.clone(),
+            confidential_cw_runtime_catalog_sha256: cfg
+                .confidential_cw_runtime_catalog_sha256
+                .clone(),
             derp_port: parse_derp_port(&cfg.derp_port),
             stun_host: cfg.stun_host.clone(),
             stun_port: parse_stun_port(&cfg.stun_port),

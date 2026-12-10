@@ -202,7 +202,9 @@ mod tests {
                 disk_image: "registry.example.test/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
                 verity_root_hash: "a".repeat(64),
                 verity_salt: "b".repeat(32),
-            }],
+    dm_verity_root_hash: None,
+    dm_verity_data_blocks: None,
+}],
         )
         .expect("standard runtime");
 

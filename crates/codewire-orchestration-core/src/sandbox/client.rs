@@ -27,8 +27,8 @@ use prometheus::{IntCounterVec, Opts, register_int_counter_vec};
 use serde_json::Value;
 
 use super::template::{
-    CpuSharingRatio, DOCKER_DATA_INIT_CONTAINER, DOCKER_DATA_INIT_ENV,
-    KATA_COCO_INIT_DATA_ANNOTATION_KEY, KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
+    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY, CpuSharingRatio, DOCKER_DATA_INIT_CONTAINER,
+    DOCKER_DATA_INIT_ENV, KATA_COCO_INIT_DATA_ANNOTATION_KEY, KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
     KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY, LEGACY_DIND_BOOTSTRAP_SCRIPT,
     LEGACY_WORKSPACE_MOUNT_VOLUME, MOUNT_WORKSPACE_CONTAINER, RUNTIME_CLASS_RUNC, TemplateOpts,
     WORKSPACE_MOUNT_VOLUME, WorkspaceVolume, commodity_dind_bootstrap_script,
@@ -5289,8 +5289,10 @@ fn failed_live_resize_outcome(
 }
 
 /// The Pod-template annotations a confidential workspace's measured runtime
-/// owns: its init-data, its kernel parameters and its confidential volume.
-const MEASURED_POD_ANNOTATIONS: [&str; 3] = [
+/// owns: its init-data (`pod-runtime` or legacy Kata), its kernel parameters
+/// and its confidential volume.
+const MEASURED_POD_ANNOTATIONS: [&str; 4] = [
+    CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY,
     KATA_COCO_INIT_DATA_ANNOTATION_KEY,
     KATA_HYPERVISOR_KERNEL_PARAMS_ANNOTATION_KEY,
     KATA_CONFIDENTIAL_VOLUME_ANNOTATION,
@@ -5318,6 +5320,7 @@ impl MeasuredPodTemplate {
         );
         opts.validate_confidential_storage_manifest()?;
         opts.validate_hosted_egress()?;
+        opts.validate_confidential_pod_runtime()?;
         let rendered = render_sandbox_template(namespace, opts);
         let spec = rendered
             .pointer("/spec/podTemplate/spec")
@@ -5336,10 +5339,15 @@ impl MeasuredPodTemplate {
                 (key, value)
             })
             .collect::<Vec<_>>();
+        let expected_init_data_key = if opts.confidential_pod().is_some() {
+            CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
+        } else {
+            KATA_COCO_INIT_DATA_ANNOTATION_KEY
+        };
         anyhow::ensure!(
             annotations
                 .iter()
-                .any(|(key, value)| *key == KATA_COCO_INIT_DATA_ANNOTATION_KEY && value.is_some()),
+                .any(|(key, value)| *key == expected_init_data_key && value.is_some()),
             "confidential rendering has no measured init-data"
         );
         let network_policy = rendered.pointer("/spec/networkPolicy").cloned();
@@ -5354,7 +5362,11 @@ impl MeasuredPodTemplate {
     pub(crate) fn init_data(&self) -> &str {
         self.annotations
             .iter()
-            .find(|(key, _)| *key == KATA_COCO_INIT_DATA_ANNOTATION_KEY)
+            .find(|(key, value)| {
+                (*key == CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY
+                    || *key == KATA_COCO_INIT_DATA_ANNOTATION_KEY)
+                    && value.is_some()
+            })
             .and_then(|(_, value)| value.as_deref())
             .expect("a measured Pod template has init-data")
     }
