@@ -87,7 +87,12 @@ export async function runSandboxTests(): Promise<void> {
     timeoutSec?: number;
     connectTimeoutMs?: string | null;
   }> = [];
-  const streamExecCalls: Array<{ command: string[]; workingDir: string; env: Record<string, string> }> = [];
+  const streamExecCalls: Array<{
+    command: string[];
+    workingDir: string;
+    env: Record<string, string>;
+    connectTimeoutMs: string | null;
+  }> = [];
   const runStdinSeen: string[] = [];
   let runCloseStdinSeen = false;
 
@@ -239,12 +244,14 @@ export async function runSandboxTests(): Promise<void> {
           stderr: new Uint8Array(),
         });
       },
-      async *streamExec(req) {
+      async *streamExec(req, ctx) {
         streamExecCalls.push({
           command: [...req.command],
           workingDir: req.workingDir,
           env: { ...req.env },
+          connectTimeoutMs: ctx.requestHeader.get("connect-timeout-ms"),
         });
+        yield { event: { case: undefined } };
         yield { event: { case: "stdout", value: enc.encode("line1\n") } };
         yield { event: { case: "stderr", value: enc.encode("warn1\n") } };
         yield { event: { case: "stdout", value: enc.encode("line2\n") } };
@@ -647,6 +654,13 @@ export async function runSandboxTests(): Promise<void> {
     assert.deepEqual(outChunks, ["line1\n", "line2\n"]);
     assert.deepEqual(errChunks, ["warn1\n"]);
     assert.equal(streamExecCalls.length, 1);
+
+    const longRes = await sb.commands.run("long-task", { timeout: 120 });
+    assert.equal(longRes.exitCode, 0);
+    assert.equal(longRes.stdout, "line1\nline2\n");
+    assert.equal(longRes.stderr, "warn1\n");
+    assert.equal(streamExecCalls.length, 2);
+    assert.equal(streamExecCalls.at(-1)?.connectTimeoutMs, "120000");
 
     // 6. Commands: stdin via ExecService.Run over HTTP/2 (h2c).
     // Node's global fetch speaks HTTP/1.1 on plaintext http://, so route unary

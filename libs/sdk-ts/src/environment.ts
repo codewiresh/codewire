@@ -1,6 +1,7 @@
 import { Files } from "./files.js";
 import { CwRuntime } from "./cw-runtime.js";
 import { Desktop } from "./desktop.js";
+import { execEnvironment } from "./exec.js";
 import { PlatformAgents } from "./platform-agents.js";
 import { EnvironmentResizeDisruptionPolicy } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import {
@@ -10,10 +11,8 @@ import {
   fromProtoEnvironmentResizeOperation,
   fromProtoEnvironmentResizePlan,
   fromProtoEnvironmentPort,
-  fromProtoExecResult,
   pollIntervalMs,
   toProtoCreatePortRequest,
-  toProtoExecRequest,
   toProtoUpdateEnvironmentSourcesRequest,
 } from "./convert.js";
 import type { CodewireClients } from "./transport.js";
@@ -161,15 +160,7 @@ export class Environment implements EnvironmentData {
 
   /** Execute a command in the environment. */
   async exec(request: ExecRequest): Promise<ExecResult> {
-    try {
-      return fromProtoExecResult(
-        await this.clients.exec.exec(
-          toProtoExecRequest(this.orgId, this.id, request),
-        ),
-      );
-    } catch (error) {
-      throw mapConnectError(error);
-    }
+    return execEnvironment(this.clients.exec, this.orgId, this.id, request);
   }
 
   /** Start the environment. */

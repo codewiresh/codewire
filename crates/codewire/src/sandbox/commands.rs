@@ -588,12 +588,16 @@ pub struct SandboxCommands {
     pub(crate) environment_id: String,
 }
 
+/// Cloudflare's proxy aborts silent unary HTTP responses after 100s with
+/// HTTP 524; route commands with timeouts above 60s over `StreamExec` instead.
+const UNARY_EXEC_MAX_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl SandboxCommands {
     /// Execute a command and wait for it to finish.
     ///
     /// Routes to `ExecService.Run` when `stdin` is supplied, `StreamExec` when
-    /// `on_stdout` or `on_stderr` callbacks are registered, and unary `Exec`
-    /// otherwise.
+    /// `on_stdout` or `on_stderr` callbacks are registered or `timeout` exceeds
+    /// 60 seconds, and unary `Exec` otherwise.
     pub async fn run(
         &self,
         cmd: impl Into<CommandInput>,
@@ -605,7 +609,10 @@ impl SandboxCommands {
         if opts.stdin.is_some() {
             return self.run_with_stdin(argv, opts).await;
         }
-        if opts.on_stdout.is_some() || opts.on_stderr.is_some() {
+        if opts.on_stdout.is_some()
+            || opts.on_stderr.is_some()
+            || opts.timeout.is_some_and(|t| t > UNARY_EXEC_MAX_TIMEOUT)
+        {
             return self.run_streaming(argv, opts).await;
         }
         self.run_unary(argv, opts).await

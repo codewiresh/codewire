@@ -117,7 +117,8 @@ async fn run_connect(
                 exit_code: Some(exit_code),
                 arrived: started.elapsed(),
             },
-            None => anyhow::bail!("StreamExec emitted an empty event"),
+            // Empty events are silence keepalive frames for reverse proxies.
+            None => continue,
         };
         observations.push(observation);
     }

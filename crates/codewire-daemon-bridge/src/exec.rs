@@ -28,6 +28,10 @@ const STREAM_BUFFER: usize = 32;
 const COMMAND_RESTARTED: &str =
     "Codewire restarted the server running this command, which stopped it; run it again";
 const DEFAULT_EXEC_TIMEOUT: StdDuration = StdDuration::from_secs(600);
+// Emit an empty keepalive frame after this much silence so reverse proxies
+// with fixed idle read timeouts (e.g. Cloudflare's 100s origin timeout) do
+// not abort silent long-running commands with HTTP 524.
+const STREAM_KEEPALIVE_INTERVAL: StdDuration = StdDuration::from_secs(30);
 // Keep the base64-expanded ProtoJSON response below Connect's default 4 MiB
 // message ceiling as well as keeping the protobuf response bounded.
 const MAX_UNARY_EXEC_OUTPUT_BYTES: usize = 3 * 1024 * 1024 - 64 * 1024;
@@ -234,6 +238,7 @@ where
             session,
             self.backend.clone(),
             request_id,
+            STREAM_KEEPALIVE_INTERVAL,
             tx,
         ));
         connectrpc::Response::stream_ok(crate::drain::end_on(
@@ -324,6 +329,7 @@ where
             timeout,
             self.backend.clone(),
             request_id,
+            STREAM_KEEPALIVE_INTERVAL,
             tx,
         ));
         connectrpc::Response::stream_ok(crate::drain::end_on(
@@ -342,15 +348,30 @@ async fn relay_stream_exec<B: ExecBackend>(
     mut session: DaemonRunSession,
     backend: B,
     request_id: Option<String>,
+    keepalive_interval: StdDuration,
     tx: mpsc::Sender<Result<proto::StreamExecResponse, connectrpc::ConnectError>>,
 ) {
+    let keepalive = tokio::time::sleep(keepalive_interval);
+    tokio::pin!(keepalive);
     loop {
         let output = tokio::select! {
             // Nobody reads the output any more: dropping the daemon session
             // ends the command, as relay_run does.
             () = tx.closed() => return,
+            () = &mut keepalive => {
+                keepalive
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + keepalive_interval);
+                if tx.send(Ok(proto::StreamExecResponse::default())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             output = session.next_output() => output,
         };
+        keepalive
+            .as_mut()
+            .reset(tokio::time::Instant::now() + keepalive_interval);
         let message = match output {
             Ok(Some(output)) => stream_output(output),
             Ok(None) => Err(backend.invalid_daemon_frame(request_id.as_deref())),
@@ -375,9 +396,12 @@ async fn relay_run<B: ExecBackend>(
     timeout: Option<StdDuration>,
     backend: B,
     request_id: Option<String>,
+    keepalive_interval: StdDuration,
     tx: mpsc::Sender<Result<proto::RunResponse, connectrpc::ConnectError>>,
 ) {
     let mut deadline = timeout.map(|timeout| Box::pin(tokio::time::sleep(timeout)));
+    let keepalive = tokio::time::sleep(keepalive_interval);
+    tokio::pin!(keepalive);
     let mut requests_open = true;
     loop {
         tokio::select! {
@@ -386,6 +410,14 @@ async fn relay_run<B: ExecBackend>(
             // session without CloseStdin ends the command, as it would have
             // the first time the command wrote anything.
             () = tx.closed() => return,
+            () = &mut keepalive => {
+                keepalive
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + keepalive_interval);
+                if tx.send(Ok(proto::RunResponse::default())).await.is_err() {
+                    return;
+                }
+            }
             _ = async {
                 match deadline.as_mut() {
                     Some(deadline) => deadline.as_mut().await,
@@ -426,6 +458,9 @@ async fn relay_run<B: ExecBackend>(
                 }
             }
             output = session.next_output() => {
+                keepalive
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + keepalive_interval);
                 let message = match output {
                     Ok(Some(output)) => run_output(output),
                     Ok(None) => Err(backend.invalid_daemon_frame(request_id.as_deref())),
@@ -998,6 +1033,77 @@ mod tests {
         })
         .await
         .expect("the command stopped when its stream was revoked");
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stream_exec_emits_keepalives_during_silence_and_completes() {
+        let harness = DaemonHarness::spawn().await;
+        let backend = TestBackend {
+            daemon: harness.client().await,
+            deny_authorization: false,
+            revoke: None,
+        };
+        let session = backend
+            .daemon
+            .start_run(daemon_start(
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "sleep 0.25; printf ok".into(),
+                ],
+                harness.workspace_root().to_string_lossy().into_owned(),
+                std::iter::empty(),
+                false,
+                String::new(),
+                0,
+                0,
+            ))
+            .await
+            .expect("start quiet command");
+        session
+            .send_input(DaemonRunInput::CloseStdin)
+            .await
+            .expect("close stdin");
+
+        let (tx, mut rx) = mpsc::channel(STREAM_BUFFER);
+        tokio::spawn(relay_stream_exec(
+            session,
+            backend,
+            None,
+            Duration::from_millis(50),
+            tx,
+        ));
+
+        let (keepalives, stdout, exit_code) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut keepalives = 0usize;
+                let mut stdout = Vec::new();
+                let mut exit_code = None;
+                while let Some(item) = rx.recv().await {
+                    let response = item.expect("stream frame");
+                    match response.event {
+                        None => keepalives += 1,
+                        Some(proto::stream_exec_response::Event::Stdout(data)) => {
+                            stdout.extend_from_slice(&data);
+                        }
+                        Some(proto::stream_exec_response::Event::Stderr(_)) => {}
+                        Some(proto::stream_exec_response::Event::ExitCode(code)) => {
+                            exit_code = Some(code);
+                        }
+                    }
+                }
+                (keepalives, stdout, exit_code)
+            })
+            .await
+            .expect("quiet stream finished");
+
+        assert!(
+            keepalives >= 1,
+            "expected at least one silence keepalive frame, got {keepalives}"
+        );
+        assert_eq!(stdout, b"ok");
+        assert_eq!(exit_code, Some(0));
         harness.shutdown().await;
     }
 }

@@ -1206,6 +1206,54 @@ async fn streaming_exec_does_not_inherit_unary_timeout() {
 }
 
 #[tokio::test]
+async fn long_timeout_routes_to_stream_exec_and_ignores_keepalive() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(GET_ENV_PATH))
+        .respond_with(unary(&get_env_resp("sb_long", EnvironmentState::Running)))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(STREAM_EXEC_PATH))
+        .respond_with(stream(&[
+            StreamExecResponse {
+                event: None,
+                ..Default::default()
+            },
+            StreamExecResponse {
+                event: Some(stream_exec_response::Event::Stdout(b"done\n".to_vec())),
+                ..Default::default()
+            },
+            StreamExecResponse {
+                event: Some(stream_exec_response::Event::ExitCode(0)),
+                ..Default::default()
+            },
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = CodewireClient::new(
+        ClientConfig::new(server.uri()).expect("server URL"),
+        StaticTokenProvider::new("cw_test_key").expect("token"),
+    )
+    .expect("client");
+    let cw = Codewire::new(client, "org_test").expect("codewire");
+    let sb = cw.sandboxes().get("sb_long").await.expect("get");
+
+    let res = sb
+        .commands()
+        .run(
+            "long-task",
+            CommandRunOptions::new().timeout(Duration::from_secs(120)),
+        )
+        .await
+        .expect("long timeout command should route over StreamExec");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "done\n");
+}
+
+#[tokio::test]
 async fn wait_zero_timeout_max_duration_cursor_guard_and_error_source() {
     use std::error::Error as _;
 

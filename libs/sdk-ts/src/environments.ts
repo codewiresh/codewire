@@ -1,4 +1,5 @@
 import { Environment } from "./environment.js";
+import { execEnvironment } from "./exec.js";
 import { Files } from "./files.js";
 import { EnvironmentResizeDisruptionPolicy } from "@codewire/proto-ts/gen/codewire/v1/environment_pb";
 import {
@@ -10,11 +11,9 @@ import {
   fromProtoEnvironmentResizeOperation,
   fromProtoEnvironmentResizePlan,
   fromProtoEnvironmentPort,
-  fromProtoExecResult,
   pollIntervalMs,
   toProtoCreateEnvironmentRequest,
   toProtoCreatePortRequest,
-  toProtoExecRequest,
   toProtoListEnvironmentsRequest,
   toProtoUpdateEnvironmentSourcesRequest,
 } from "./convert.js";
@@ -403,15 +402,12 @@ export class Environments {
 
   /** Execute a command in the environment. */
   async exec(envId: string, request: ExecRequest): Promise<ExecResult> {
-    try {
-      return fromProtoExecResult(
-        await this.clients.exec.exec(
-          toProtoExecRequest(resolveOrgId(this.orgId), envId, request),
-        ),
-      );
-    } catch (error) {
-      throw mapConnectError(error);
-    }
+    return execEnvironment(
+      this.clients.exec,
+      resolveOrgId(this.orgId),
+      envId,
+      request,
+    );
   }
 
   /** List files in the environment at the given path. */

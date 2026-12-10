@@ -10,6 +10,11 @@ import { SnapshotState, type Snapshot } from "@codewire/proto-ts/gen/codewire/v1
 import { Environment } from "./environment.js";
 import { Environments } from "./environments.js";
 import {
+  runStreamExec,
+  SERVER_TIMEOUT_BUFFER_MS,
+  shouldStreamExec,
+} from "./exec.js";
+import {
   SandboxCodeInterpreter,
   type CodeContext,
   type CodeContextOptions,
@@ -40,9 +45,6 @@ import {
 const WRITE_MANY_LIMIT_BYTES = 16 * 1024 * 1024;
 const STDIN_CHUNK_BYTES = 32 * 1024;
 const DEFAULT_POLL_INTERVAL_MS = 200;
-// Give server-enforced Exec/Run timeouts a 5s transport buffer so the server's
-// structured DEADLINE_EXCEEDED arrives before the client cancels the HTTP call.
-const SERVER_TIMEOUT_BUFFER_MS = 5_000;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -650,7 +652,7 @@ export class SandboxCommands {
     if (opts.stdin !== undefined) {
       return this.runWithStdin(cmd, argv, opts);
     }
-    if (opts.onStdout || opts.onStderr) {
+    if (opts.onStdout || opts.onStderr || shouldStreamExec(opts.timeout)) {
       return this.runStreaming(cmd, argv, opts);
     }
     return this.runUnary(cmd, argv, opts);
@@ -728,37 +730,19 @@ export class SandboxCommands {
     opts: CommandRunOptions,
   ): Promise<CommandResult> {
     try {
-      const stdoutChunks: Uint8Array[] = [];
-      const stderrChunks: Uint8Array[] = [];
-      let exitCode = 0;
-      const callOptions = opts.timeout !== undefined
-        ? { timeoutMs: Math.ceil(opts.timeout * 1000) }
-        : undefined;
-      for await (const response of this.clients.exec.streamExec(
+      const result = await runStreamExec(
+        this.clients.exec,
+        this.orgId,
+        this.environmentId,
+        argv,
         {
-          orgId: this.orgId,
-          environmentId: this.environmentId,
-          command: argv,
-          workingDir: opts.cwd ?? "",
-          env: opts.env ? { ...opts.env } : {},
+          cwd: opts.cwd,
+          env: opts.env,
+          timeoutSeconds: opts.timeout,
+          onStdout: opts.onStdout,
+          onStderr: opts.onStderr,
         },
-        callOptions,
-      )) {
-        if (response.event.case === "stdout") {
-          stdoutChunks.push(response.event.value);
-          opts.onStdout?.(textDecoder.decode(response.event.value));
-        } else if (response.event.case === "stderr") {
-          stderrChunks.push(response.event.value);
-          opts.onStderr?.(textDecoder.decode(response.event.value));
-        } else if (response.event.case === "exitCode") {
-          exitCode = response.event.value;
-        }
-      }
-      const result: CommandResult = {
-        exitCode,
-        stdout: concatText(stdoutChunks),
-        stderr: concatText(stderrChunks),
-      };
+      );
       return checkCommandResult(result, originalCmd, opts.check);
     } catch (error) {
       throw mapConnectError(error);

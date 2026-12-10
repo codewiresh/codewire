@@ -490,14 +490,28 @@ async function runTests() {
     },
   });
 
+  let lastUnaryExecTimeoutHeader: string | null = null;
+  let lastStreamExecTimeoutHeader: string | null = null;
+  let streamExecCount = 0;
+
   router.service(ExecService, {
     exec: (_request, context) => {
       requireTestKey(context);
+      lastUnaryExecTimeoutHeader = context.requestHeader.get("connect-timeout-ms");
       return {
         exitCode: 0,
         stdout: new TextEncoder().encode("hello\n"),
         stderr: new Uint8Array(),
       };
+    },
+    async *streamExec(_request, context) {
+      requireTestKey(context);
+      streamExecCount += 1;
+      lastStreamExecTimeoutHeader = context.requestHeader.get("connect-timeout-ms");
+      yield { event: { case: undefined } };
+      yield { event: { case: "stdout", value: new TextEncoder().encode("streamed\n") } };
+      yield { event: { case: "stderr", value: new TextEncoder().encode("warn\n") } };
+      yield { event: { case: "exitCode", value: 0 } };
     },
   });
 
@@ -1451,6 +1465,25 @@ async function runTests() {
       command: ["echo", "hello"],
     });
     assert(directExec.exit_code === 0, "direct exec exit code 0");
+    const shortTimedExec = await cw.environments.exec("env_123", {
+      command: ["echo", "short"],
+      timeout: 45,
+    });
+    assert(shortTimedExec.exit_code === 0, "short timed exec stays unary");
+    assert(
+      lastUnaryExecTimeoutHeader === "50000",
+      "short timed exec forwards Connect-Timeout-Ms with server buffer",
+    );
+    const streamCountBefore = streamExecCount;
+    const longDirectExec = await cw.environments.exec("env_123", {
+      command: ["long-build"],
+      timeout: 120,
+    });
+    assert(streamExecCount === streamCountBefore + 1, "timeout > 60s routes direct exec to StreamExec");
+    assert(lastStreamExecTimeoutHeader === "120000", "long direct exec forwards Connect-Timeout-Ms");
+    assert(longDirectExec.exit_code === 0, "long direct exec exit code 0");
+    assert(longDirectExec.stdout === "streamed\n", "long direct exec collects stdout and ignores keepalive");
+    assert(longDirectExec.stderr === "warn\n", "long direct exec collects stderr");
     await cw.environments.start("env_123");
     await cw.environments.stop("env_123");
     const directPlan = await cw.environments.planResize("env_123", {
@@ -1642,6 +1675,14 @@ async function runTests() {
     const result = await env.exec({ command: ["echo", "hello"] });
     assert(result.exit_code === 0, "exec exit code 0");
     assert(result.stdout === "hello\n", "exec stdout matches");
+    const longWrapperStreamBefore = streamExecCount;
+    const longWrapperResult = await env.exec({ command: ["long-build"], timeout: 300 });
+    assert(
+      streamExecCount === longWrapperStreamBefore + 1,
+      "wrapper env.exec timeout > 60s routes to StreamExec",
+    );
+    assert(lastStreamExecTimeoutHeader === "300000", "wrapper long exec forwards Connect-Timeout-Ms");
+    assert(longWrapperResult.stdout === "streamed\n", "wrapper long exec stdout matches");
 
     // Test: Stop via wrapper
     console.log("Test: Environment start/stop/remove");
@@ -2061,7 +2102,7 @@ async function runTests() {
     server.close();
   }
 
-  const expectedAssertions = 246;
+  const expectedAssertions = 256;
   if (passed !== expectedAssertions) {
     failed++;
     console.error(
