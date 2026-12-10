@@ -62,6 +62,7 @@ pub enum TunnelError {
 /// A tunnel the host was asked for and has not opened yet.
 pub(crate) struct Pending {
     pub(crate) host_id: String,
+    pub(crate) kind: HostTunnelKind,
     pub(crate) nonce: [u8; NONCE_BYTES],
     pub(crate) expires: Instant,
     /// Ends with the session that asked.
@@ -163,8 +164,18 @@ impl HostTunnels {
         }
     }
 
-    /// Opens a tunnel to the daemon of `target`'s environment.
+    /// Opens a daemon gRPC tunnel to `target`'s environment.
     pub async fn open(&self, target: &TunnelTarget) -> Result<OpenedTunnel, TunnelError> {
+        self.open_kind(target, HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC)
+            .await
+    }
+
+    /// Opens a tunnel of `kind` to `target`'s environment.
+    pub async fn open_kind(
+        &self,
+        target: &TunnelTarget,
+        kind: HostTunnelKind,
+    ) -> Result<OpenedTunnel, TunnelError> {
         let tunnel_id = uuid::Uuid::new_v4().to_string();
         let nonce = new_nonce();
         let (opened, waiting) = oneshot::channel();
@@ -179,6 +190,7 @@ impl HostTunnels {
                 tunnel_id.clone(),
                 Pending {
                     host_id: target.host_id.clone(),
+                    kind,
                     nonce,
                     expires: Instant::now() + Duration::from_secs(TUNNEL_OPEN_SECS),
                     session: ended,
@@ -196,7 +208,7 @@ impl HostTunnels {
             environment_id: target.environment_id.clone(),
             local_environment_id: target.local_environment_id.clone(),
             generation: target.generation,
-            kind: HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC.into(),
+            kind: kind.into(),
             nonce: nonce.to_vec(),
             ..Default::default()
         };

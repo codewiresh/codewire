@@ -91,10 +91,26 @@ async fn tunnel(
     let daemon_capability = match next_input(requests, deadline).await? {
         Some(open_host_tunnel_request::Input::Ready(ready)) => {
             let capability = Zeroizing::new(ready.daemon_capability);
-            if capability.is_empty() || capability.len() > MAX_CAPABILITY_BYTES {
-                return Err(ConnectError::invalid_argument(
-                    "the daemon capability is malformed",
-                ));
+            match pending.kind {
+                codewire_proto::codewire::v1::HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC => {
+                    if capability.is_empty() || capability.len() > MAX_CAPABILITY_BYTES {
+                        return Err(ConnectError::invalid_argument(
+                            "the daemon capability is malformed",
+                        ));
+                    }
+                }
+                codewire_proto::codewire::v1::HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE => {
+                    if !capability.is_empty() {
+                        return Err(ConnectError::invalid_argument(
+                            "a credential-bridge tunnel carries no daemon capability",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(ConnectError::invalid_argument(
+                        "unsupported host tunnel kind",
+                    ));
+                }
             }
             capability
         }

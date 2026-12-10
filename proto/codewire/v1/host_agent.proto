@@ -29,6 +29,13 @@ import "codewire/v1/host.proto";
 // host last reported RUNNING with the same local ID and generation. A session
 // whose hello declared a lower version is ended with INVALID_ARGUMENT if it
 // sends one.
+//
+// From capability version 4 the control plane may ask the host to open a
+// `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel (`OpenHostTunnel`) for an
+// environment placed on this host at its current operation generation
+// (Slice 3b, #3609): the tunnel carries the typed `CredentialBridge` stream
+// between the host's local VM front door / guest daemon and the platform
+// credential service.
 service HostAgentService {
   // AttachHost runs one host session:
   //
@@ -267,6 +274,10 @@ enum HostTunnelKind {
   HOST_TUNNEL_KIND_UNSPECIFIED = 0;
   // The environment daemon's gRPC, as `cw --local` reaches it.
   HOST_TUNNEL_KIND_DAEMON_GRPC = 1;
+  // The environment's typed CredentialBridge stream, relayed between the
+  // host's local VM front door / guest daemon and the platform credential
+  // service (capability version 4, #3609).
+  HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE = 2;
 }
 
 // Asks the host to open a tunnel with `OpenHostTunnel`.

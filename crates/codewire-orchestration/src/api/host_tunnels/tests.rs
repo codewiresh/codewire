@@ -51,6 +51,7 @@ async fn a_tunnel_is_asked_of_the_session_and_claimed_once() {
 
     let pending = tunnels.take_pending(&request.tunnel_id).unwrap();
     assert_eq!(pending.host_id, HOST);
+    assert_eq!(pending.kind, HostTunnelKind::HOST_TUNNEL_KIND_DAEMON_GRPC);
     assert_eq!(pending.nonce.as_slice(), request.nonce.as_slice());
     assert!(
         tunnels.take_pending(&request.tunnel_id).is_none(),
@@ -161,4 +162,43 @@ async fn reading_a_pending_proof_leaves_the_tunnel() {
     assert_eq!(host, HOST);
     assert_eq!(nonce.as_slice(), request.nonce.as_slice());
     assert!(tunnels.take_pending(&request.tunnel_id).is_some());
+}
+
+#[tokio::test]
+async fn a_credential_bridge_tunnel_carries_its_kind_on_request_and_pending() {
+    let tunnels = HostTunnels::new();
+    let mut session = tunnels.register(HOST, 1);
+    let opening = tokio::spawn({
+        let tunnels = Arc::clone(&tunnels);
+        async move {
+            tunnels
+                .open_kind(
+                    &target(),
+                    HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE,
+                )
+                .await
+        }
+    });
+    let request = asked(&mut session).await;
+    assert_eq!(
+        request.kind.as_known(),
+        Some(HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE)
+    );
+    let pending = tunnels.take_pending(&request.tunnel_id).unwrap();
+    assert_eq!(
+        pending.kind,
+        HostTunnelKind::HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE
+    );
+    let (_ours, theirs) = tokio::io::duplex(8);
+    assert!(
+        pending
+            .opened
+            .send(Ok(OpenedTunnel {
+                stream: theirs,
+                daemon_capability: Zeroizing::new(String::new()),
+            }))
+            .is_ok()
+    );
+    let opened = opening.await.unwrap().unwrap();
+    assert!(opened.daemon_capability.is_empty());
 }

@@ -21,6 +21,7 @@ class HostTunnelKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     HOST_TUNNEL_KIND_UNSPECIFIED: _ClassVar[HostTunnelKind]
     HOST_TUNNEL_KIND_DAEMON_GRPC: _ClassVar[HostTunnelKind]
+    HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE: _ClassVar[HostTunnelKind]
 HOST_ENVIRONMENT_STATE_UNSPECIFIED: HostEnvironmentState
 HOST_ENVIRONMENT_STATE_STOPPED: HostEnvironmentState
 HOST_ENVIRONMENT_STATE_STARTING: HostEnvironmentState
@@ -29,6 +30,7 @@ HOST_ENVIRONMENT_STATE_ERROR: HostEnvironmentState
 HOST_ENVIRONMENT_STATE_ABSENT: HostEnvironmentState
 HOST_TUNNEL_KIND_UNSPECIFIED: HostTunnelKind
 HOST_TUNNEL_KIND_DAEMON_GRPC: HostTunnelKind
+HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE: HostTunnelKind
 
 class AttachHostRequest(_message.Message):
     __slots__ = ("open", "proof", "hello", "ping", "operation_progress", "operation_result", "environment_observed", "access_refresh", "host_key_record", "peer_relay_allocate")
