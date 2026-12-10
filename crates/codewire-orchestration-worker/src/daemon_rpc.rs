@@ -395,14 +395,8 @@ async fn verify_live_pod_ip(
         .then_some(probe.pod_ip)
 }
 
-async fn load_verified_runtime_pod_ip(
-    pool: &PgPool,
-    runtime: Option<&dyn RuntimeDriver>,
-    namespace: &str,
-    environment_id: &str,
-) -> Option<String> {
-    let runtime = runtime?;
-    let record: RuntimePodRecord = sqlx::query_as(
+async fn load_runtime_pod_record(pool: &PgPool, environment_id: &str) -> Option<RuntimePodRecord> {
+    sqlx::query_as(
         "SELECT COALESCE(b.sandbox_claim_name, '') AS claim_name, \
                 COALESCE(b.pod_name, '') AS pod_name, \
                 COALESCE(b.pod_ip, '') AS pod_ip, \
@@ -416,8 +410,67 @@ async fn load_verified_runtime_pod_ip(
     .bind(environment_id)
     .fetch_optional(pool)
     .await
-    .ok()??;
+    .ok()
+    .flatten()
+}
+
+async fn verify_live_pod_ip_for_uid(
+    runtime: Option<&dyn RuntimeDriver>,
+    namespace: &str,
+    environment_id: &str,
+    expected_pod_uid: &str,
+    record: &RuntimePodRecord,
+) -> Option<String> {
+    if expected_pod_uid.is_empty() || record.pod_uid != expected_pod_uid {
+        return None;
+    }
+    verify_live_pod_ip(runtime, namespace, environment_id, record).await
+}
+
+async fn load_verified_runtime_pod_ip(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    namespace: &str,
+    environment_id: &str,
+) -> Option<String> {
+    let runtime = runtime?;
+    let record = load_runtime_pod_record(pool, environment_id).await?;
     verify_live_pod_ip(Some(runtime), namespace, environment_id, &record).await
+}
+
+/// Resolves the daemon endpoint for a specific bound Pod (`expected_pod_uid`),
+/// preferring its live-verified Pod IP over the cluster Service so newly bound
+/// direct warm/cold Sandboxes do not race deferred `cw-daemon-<env>` Service
+/// creation and EndpointSlice propagation. Falls back to the cluster Service
+/// when no runtime driver is configured, verification fails, or the recorded
+/// binding no longer names `expected_pod_uid`.
+pub(crate) async fn verified_pod_daemon_endpoint(
+    pool: &PgPool,
+    runtime: Option<&dyn RuntimeDriver>,
+    namespace: &str,
+    environment_id: &str,
+    expected_pod_uid: &str,
+) -> String {
+    let verified_pod_ip = match (runtime, expected_pod_uid.is_empty()) {
+        (Some(runtime), false) => match load_runtime_pod_record(pool, environment_id).await {
+            Some(record) => {
+                verify_live_pod_ip_for_uid(
+                    Some(runtime),
+                    namespace,
+                    environment_id,
+                    expected_pod_uid,
+                    &record,
+                )
+                .await
+            }
+            None => None,
+        },
+        _ => None,
+    };
+    verified_pod_ip
+        .as_deref()
+        .and_then(pod_daemon_endpoint)
+        .unwrap_or_else(|| cluster_daemon_endpoint(namespace, environment_id))
 }
 
 pub async fn daemon_channel_for_runtime(
@@ -962,5 +1015,40 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[tokio::test]
+    async fn verify_live_pod_ip_for_uid_requires_exact_expected_pod_uid() {
+        let record = current_direct_record();
+        let valid = FakeRuntimeDriver {
+            member_facts: std::sync::Mutex::new(Some(current_direct_member())),
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            verify_live_pod_ip_for_uid(
+                Some(&valid),
+                "dev-sandboxes",
+                "env-123",
+                "uid-live-1",
+                &record,
+            )
+            .await,
+            Some("10.92.2.45".to_owned())
+        );
+        assert_eq!(
+            verify_live_pod_ip_for_uid(
+                Some(&valid),
+                "dev-sandboxes",
+                "env-123",
+                "uid-older-relay",
+                &record,
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            verify_live_pod_ip_for_uid(Some(&valid), "dev-sandboxes", "env-123", "", &record).await,
+            None
+        );
     }
 }

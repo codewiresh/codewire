@@ -124,6 +124,7 @@ fn config() -> Arc<RelayConfig> {
         ),
         limits: Limits::DEFAULT,
         front_doors: None,
+        pod_lookup: None,
     })
 }
 
@@ -287,4 +288,25 @@ fn the_deployment_mounts_the_relay_identity_and_broker_trust() {
     for name in ["credential-relay-identity", "credential-broker-roots"] {
         assert_eq!(mount(name)["readOnly"], true);
     }
+}
+
+#[tokio::test]
+async fn daemon_target_uses_cluster_service_when_pod_lookup_is_absent() {
+    let cfg = RelayConfig {
+        namespace: "dev-sandboxes".into(),
+        session_secret: Zeroizing::new("synthetic-relay-session-secret".into()),
+        relay_token: PathBuf::from("/nonexistent/relay-token"),
+        broker: BrokerEndpoint::Preconfigured(
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy(),
+        ),
+        limits: Limits::DEFAULT,
+        front_doors: None,
+        pod_lookup: None,
+    };
+    let t = target(1, "pod-a", 3);
+    let resolved = daemon_target(&cfg, &t).unwrap().endpoint.resolve().await;
+    assert_eq!(
+        resolved,
+        crate::daemon_rpc::cluster_daemon_endpoint("dev-sandboxes", &t.environment_id.to_string())
+    );
 }

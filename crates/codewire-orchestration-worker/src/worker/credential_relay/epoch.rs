@@ -583,8 +583,17 @@ async fn run_epoch_with_lifetime(
     start: EpochStart,
     lifetime: Duration,
 ) -> Result<(), DrainFailure> {
+    let endpoint = tokio::select! {
+        biased;
+        _ = start.cancellation.cancelled() => return Ok(()),
+        endpoint = config.daemon.endpoint.resolve() => endpoint,
+    };
     let severed = CancellationToken::new();
-    let Ok(daemon) = connection::connect(&config.daemon, severed.clone()) else {
+    let Ok(daemon) = connection::connect_endpoint(
+        &endpoint,
+        config.daemon.credential.as_str(),
+        severed.clone(),
+    ) else {
         Unadmitted::DaemonEndpoint.log(config.environment_id, start.succeeds);
         return Ok(());
     };

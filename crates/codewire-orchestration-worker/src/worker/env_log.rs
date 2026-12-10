@@ -373,6 +373,12 @@ pub(crate) async fn emit_environment_logs_batch_in_transaction(
         }
     }
 
+    // All rows in this batch share the transaction's `now()` `created_at`, so
+    // readers sorting by `(created_at ASC, id ASC)` rely on `id` preserving the
+    // caller's entry order.
+    ids.sort();
+    journal_ids.sort();
+
     if journal_ids.is_empty() {
         sqlx::query(
             r#"WITH ins AS (

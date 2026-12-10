@@ -8,37 +8,89 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use codewire_daemon::client::SessionClient;
 use hyper_util::rt::TokioIo;
+use sqlx::PgPool;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tonic::transport::{Endpoint, Uri};
 use zeroize::Zeroizing;
 
+use crate::runtime::RuntimeDriver;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 pub use crate::credential_relay_client::inject_broker_trace_metadata;
 
+/// How a credential-relay epoch resolves the bound Pod's daemon endpoint.
+#[derive(Clone)]
+pub(super) enum DaemonEndpoint {
+    /// Fixed endpoint, used by unit tests and fallback-only relays.
+    Static(String),
+    /// Live-verified Pod IP resolved before each epoch dial so newly created
+    /// direct warm/cold Sandboxes bypass deferred `cw-daemon-<env>` Service
+    /// creation and EndpointSlice convergence, falling back to the cluster
+    /// Service whenever live verification is unavailable or mismatches.
+    LiveVerifiedPod {
+        pool: PgPool,
+        runtime: Arc<dyn RuntimeDriver>,
+        namespace: String,
+        environment_id: String,
+        pod_uid: String,
+    },
+}
+
+impl DaemonEndpoint {
+    pub(super) async fn resolve(&self) -> String {
+        match self {
+            Self::Static(endpoint) => endpoint.clone(),
+            Self::LiveVerifiedPod {
+                pool,
+                runtime,
+                namespace,
+                environment_id,
+                pod_uid,
+            } => match tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                crate::daemon_rpc::verified_pod_daemon_endpoint(
+                    pool,
+                    Some(runtime.as_ref()),
+                    namespace,
+                    environment_id,
+                    pod_uid,
+                ),
+            )
+            .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(_) => crate::daemon_rpc::cluster_daemon_endpoint(namespace, environment_id),
+            },
+        }
+    }
+}
+
 /// The bound Pod's daemon and the credential of exactly that Pod.
 #[derive(Clone)]
 pub(super) struct DaemonTarget {
-    pub(super) endpoint: String,
+    pub(super) endpoint: DaemonEndpoint,
     pub(super) credential: Zeroizing<String>,
 }
 
 /// A client for one epoch. Its connection is opened on first use, closes in
 /// order once the client is dropped, and closes at once, whatever the daemon
 /// does, when `severed` is cancelled.
-pub(super) fn connect(
-    target: &DaemonTarget,
+pub(super) fn connect_endpoint(
+    endpoint: &str,
+    credential: &str,
     severed: CancellationToken,
 ) -> Result<SessionClient, ()> {
-    let endpoint = Endpoint::from_shared(target.endpoint.clone())
+    let endpoint = Endpoint::from_shared(endpoint.to_owned())
         .map_err(|_| ())?
         .connect_timeout(CONNECT_TIMEOUT)
         .executor(codewire_server_core::span_free::DetachedExecutor)
@@ -60,7 +112,7 @@ pub(super) fn connect(
             }))
         }
     }));
-    SessionClient::from_channel(channel, target.credential.as_str()).map_err(|_| ())
+    SessionClient::from_channel(channel, credential).map_err(|_| ())
 }
 
 fn severed_error() -> io::Error {

@@ -11,7 +11,7 @@ mod streamed_push;
 
 use super::*;
 use crate::worker::credential_relay::budget::Limits;
-use crate::worker::credential_relay::connection::DaemonTarget;
+use crate::worker::credential_relay::connection::{DaemonEndpoint, DaemonTarget};
 use codewire_daemon_proto::broker::v1::credential_broker_service_server::{
     CredentialBrokerService, CredentialBrokerServiceServer,
 };
@@ -418,7 +418,7 @@ impl Fixture {
                 environment_id,
                 generation: 7,
                 daemon: DaemonTarget {
-                    endpoint: daemon_endpoint,
+                    endpoint: DaemonEndpoint::Static(daemon_endpoint),
                     credential: Zeroizing::new(DAEMON_TOKEN.into()),
                 },
                 relay_token,
@@ -1147,7 +1147,7 @@ async fn a_daemon_refusing_the_credential_ends_the_epoch_before_the_broker() {
         environment_id: Uuid::new_v4(),
         generation: 7,
         daemon: DaemonTarget {
-            endpoint,
+            endpoint: DaemonEndpoint::Static(endpoint),
             credential: Zeroizing::new("synthetic.stale.capability".into()),
         },
         relay_token,

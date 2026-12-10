@@ -43,6 +43,7 @@ use super::WorkerContext;
 use super::environment_auth::{WorkspaceCredentialScope, daemon_credential_for};
 use super::loops::{LeaderPass, Leadership};
 use crate::log_notifications::ENVIRONMENT_LOGS_CHANNEL;
+use crate::runtime::RuntimeDriver;
 
 mod budget;
 mod connection;
@@ -50,8 +51,8 @@ mod epoch;
 mod front_door;
 
 use budget::{EnvironmentBudget, Limits};
-use connection::DaemonTarget;
 pub use connection::inject_broker_trace_metadata;
+use connection::{DaemonEndpoint, DaemonTarget};
 pub use epoch::read_relay_token;
 use epoch::{BrokerEndpoint, EpochConfig};
 
@@ -68,6 +69,12 @@ const NOTIFICATION_BUFFER: usize = 1024;
 const LISTENER_RETRY: Duration = Duration::from_secs(1);
 pub use crate::credential_relay_client::CREDENTIAL_RELAY_BROKER_ROOTS_FILE;
 
+/// Live Pod IP verification inputs for production relays.
+struct PodLookup {
+    pool: PgPool,
+    runtime: Arc<dyn RuntimeDriver>,
+}
+
 /// What every relay of this orchestration process presents.
 struct RelayConfig {
     namespace: String,
@@ -76,6 +83,7 @@ struct RelayConfig {
     broker: BrokerEndpoint,
     limits: Limits,
     front_doors: Option<Arc<crate::front_door::FrontDoorEpochs>>,
+    pod_lookup: Option<PodLookup>,
 }
 
 /// One live binding to relay. Any change is a different relay.
@@ -450,12 +458,26 @@ async fn relay_environment(
     );
 }
 
-/// The bound Pod's daemon over the cluster Service, with the credential of
-/// exactly that Pod. Each epoch opens its own connection to it.
+/// The bound Pod's daemon, preferring its live-verified Pod IP over the
+/// cluster Service, with the credential of exactly that Pod. Each epoch opens
+/// its own connection to it.
 fn daemon_target(config: &RelayConfig, target: &Target) -> anyhow::Result<DaemonTarget> {
     let environment = target.environment_id.to_string();
+    let endpoint = match &config.pod_lookup {
+        Some(lookup) => DaemonEndpoint::LiveVerifiedPod {
+            pool: lookup.pool.clone(),
+            runtime: Arc::clone(&lookup.runtime),
+            namespace: config.namespace.clone(),
+            environment_id: environment.clone(),
+            pod_uid: target.pod_uid.clone(),
+        },
+        None => DaemonEndpoint::Static(crate::daemon_rpc::cluster_daemon_endpoint(
+            &config.namespace,
+            &environment,
+        )),
+    };
     Ok(DaemonTarget {
-        endpoint: crate::daemon_rpc::cluster_daemon_endpoint(&config.namespace, &environment),
+        endpoint,
         credential: Zeroizing::new(daemon_credential_for(
             &config.session_secret,
             &environment,
@@ -489,6 +511,10 @@ pub(crate) async fn credential_relay_loop(ctx: Arc<WorkerContext>, leadership: A
         broker: BrokerEndpoint::Tls(broker),
         limits: Limits::DEFAULT,
         front_doors: ctx.front_doors.clone(),
+        pod_lookup: ctx.runtime.as_ref().map(|runtime| PodLookup {
+            pool: ctx.pool.clone(),
+            runtime: Arc::clone(runtime),
+        }),
     });
     let mut relays = Relays::default();
     let mut _serving: Option<LeaderPass> = None;
