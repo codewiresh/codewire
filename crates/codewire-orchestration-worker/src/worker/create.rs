@@ -827,7 +827,7 @@ async fn run_environment_create(
     loop {
         let mut active_inline_seed = inline_seed.take();
         let mut inline_claim_started = false;
-        let (env, backend, probe) = if let Some(seed) = active_inline_seed.as_ref()
+        let (env, backend, mut probe) = if let Some(seed) = active_inline_seed.as_ref()
             && matches!(seed.env.state.as_str(), "pending" | "creating")
             && !create_command_cancelled(&seed.env.state, &seed.env.desired_state)
         {
@@ -902,6 +902,19 @@ async fn run_environment_create(
                 StartPath::from_launch_type(Some(probe.launch_type.as_str())),
             )
         };
+        // When `direct_cold` already attested, bound, and proved SSH + SFTP
+        // against this exact running Pod UID, do not block `MarkRunning`
+        // waiting for kubelet's 1s/2s `exec` readiness probe to catch up.
+        if direct_cold_created
+            && !probe.claim_ready
+            && probe.pod_exists
+            && probe.pod_phase == "Running"
+            && !probe.pod_ip.is_empty()
+            && !probe.pod_uid.is_empty()
+            && proven_pod_uid.as_deref() == Some(probe.pod_uid.as_str())
+        {
+            probe.claim_ready = true;
+        }
         let mut action = next_create_action(&env.state, backend.as_ref(), setup_complete, &probe);
         match direct_warm::direct_create_recovery_action(&env, backend.as_ref(), &probe) {
             direct_warm::DirectCreateRecovery::RecreatePod

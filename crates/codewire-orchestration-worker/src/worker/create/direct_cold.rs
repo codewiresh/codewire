@@ -15,8 +15,9 @@
 
 use std::time::Duration;
 
+use futures::StreamExt;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
-use kube::api::{Api, DeleteParams, PostParams, Preconditions};
+use kube::api::{Api, DeleteParams, PostParams, Preconditions, WatchEvent, WatchParams};
 use tokio::sync::watch;
 
 use super::super::activity_authority::{
@@ -66,7 +67,10 @@ use crate::start_metrics::{CreateMilestone, StartPath, StartStage};
 use crate::worker::WorkerContext;
 use crate::worker::workspace_binding::checks::volume_matches;
 
-const POD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Fallback timeout for the Kubernetes Pod watch in
+/// [`wait_direct_cold_pod_ready`]. Watch events wake immediately; this bound
+/// only fires if the watch stream stalls or closes without delivering a change.
+const POD_WATCH_FALLBACK: Duration = Duration::from_secs(2);
 
 /// Outcome of a completed direct cold create (ready, attested, bound, and
 /// SSH-access proven). The outer `run_environment_create` loop follows with
@@ -802,6 +806,102 @@ impl ColdPodStageTracker {
     }
 }
 
+/// Whether a direct cold Pod has reached a bindable state: live `pod_ip` plus
+/// either Kubernetes `Ready == "True"` or `phase == "Running"` with every
+/// declared container running from a resolved `imageID` (and every init
+/// container completed with exit 0 or started as a sidecar).
+///
+/// Binding as soon as the container is running with resolved digests lets
+/// `attest_and_bind_direct_cold_pod` and `prove_access_fast` overlap with VM
+/// boot and skips waiting on kubelet's 1s/2s `exec sh -ec` probe cadence,
+/// while preserving every immutable security attestation check.
+fn pod_bindable_direct_cold(pod: &Pod) -> bool {
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    if !status
+        .pod_ip
+        .as_deref()
+        .is_some_and(|ip| !ip.trim().is_empty())
+    {
+        return false;
+    }
+    if pod_is_ready(pod) {
+        return true;
+    }
+    if status.phase.as_deref() != Some("Running") {
+        return false;
+    }
+    let Some(spec) = pod.spec.as_ref() else {
+        return false;
+    };
+    let statuses = status.container_statuses.as_deref().unwrap_or_default();
+    if statuses.len() != spec.containers.len() {
+        return false;
+    }
+    let containers_running = spec.containers.iter().all(|container| {
+        statuses.iter().any(|cs| {
+            cs.name == container.name
+                && !cs.image_id.trim().is_empty()
+                && cs.state.as_ref().and_then(|s| s.running.as_ref()).is_some()
+        })
+    });
+    if !containers_running {
+        return false;
+    }
+    let init_specs = spec.init_containers.as_deref().unwrap_or_default();
+    let init_statuses = status
+        .init_container_statuses
+        .as_deref()
+        .unwrap_or_default();
+    init_statuses.len() == init_specs.len()
+        && init_specs.iter().all(|container| {
+            init_statuses.iter().any(|cs| {
+                cs.name == container.name
+                    && !cs.image_id.trim().is_empty()
+                    && (cs.started == Some(true)
+                        || cs
+                            .state
+                            .as_ref()
+                            .and_then(|s| s.terminated.as_ref())
+                            .is_some_and(|t| t.exit_code == 0))
+            })
+        })
+}
+
+/// Waits for a Kubernetes watch event on `pod_name` starting from `observed`'s
+/// `resourceVersion`, bounded by `fallback` so a dropped watch still recovers.
+async fn wait_for_pod_change(
+    pods_api: &Api<Pod>,
+    pod_name: &str,
+    observed: &Pod,
+    fallback: Duration,
+) {
+    let changed = async {
+        let Some(version) = observed.metadata.resource_version.as_deref() else {
+            return std::future::pending::<()>().await;
+        };
+        let params = WatchParams::default()
+            .fields(&format!("metadata.name={pod_name}"))
+            .timeout(fallback.as_secs().clamp(1, 290) as u32)
+            .disable_bookmarks();
+        let Ok(events) = pods_api.watch(&params, version).await else {
+            return std::future::pending::<()>().await;
+        };
+        let mut events = std::pin::pin!(events);
+        while let Some(event) = events.next().await {
+            if matches!(
+                event,
+                Ok(WatchEvent::Added(_) | WatchEvent::Modified(_) | WatchEvent::Deleted(_))
+            ) {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    let _ = tokio::time::timeout(fallback, changed).await;
+}
+
 async fn wait_direct_cold_pod_ready(
     pods_api: &Api<Pod>,
     authority: &ActivityAuthority,
@@ -846,25 +946,21 @@ async fn wait_direct_cold_pod_ready(
                     );
                 }
             }
-            if pod_is_ready(&pod)
-                && pod
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.pod_ip.as_deref())
-                    .is_some_and(|ip| !ip.trim().is_empty())
-            {
+            if pod_bindable_direct_cold(&pod) {
                 return Ok(pod);
             }
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 if let Some(no_capacity) = pod_unschedulable(&pod) {
                     return Err(no_capacity.into());
                 }
                 anyhow::bail!("timed out waiting for direct cold Pod {pod_name} to become ready");
             }
+            let wait = POD_WATCH_FALLBACK.min(deadline.saturating_duration_since(now));
+            wait_for_pod_change(pods_api, pod_name, &pod, wait).await;
         } else {
             anyhow::bail!("direct cold Pod {pod_name} disappeared during startup");
         }
-        tokio::time::sleep(POD_POLL_INTERVAL).await;
     }
 }
 
@@ -1199,5 +1295,98 @@ mod tests {
                 .observe(&booting, t2 + Duration::from_millis(250))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pod_bindable_direct_cold_allows_running_resolved_containers_before_kubelet_probe() {
+        use k8s_openapi::api::core::v1::{
+            Container, ContainerState, ContainerStateRunning, ContainerStateTerminated,
+            ContainerStatus, PodSpec, PodStatus,
+        };
+
+        let make_pod = |phase: &str, pod_ip: Option<&str>, image_id: &str, running: bool| Pod {
+            spec: Some(PodSpec {
+                containers: vec![Container {
+                    name: "workspace".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                phase: Some(phase.to_owned()),
+                pod_ip: pod_ip.map(str::to_owned),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "workspace".to_owned(),
+                    image_id: image_id.to_owned(),
+                    state: Some(ContainerState {
+                        running: running.then(ContainerStateRunning::default),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Missing pod_ip or unresolved image_id or Pending phase is not bindable.
+        assert!(!pod_bindable_direct_cold(&make_pod(
+            "Running",
+            None,
+            "sha256:abc",
+            true
+        )));
+        assert!(!pod_bindable_direct_cold(&make_pod(
+            "Pending",
+            Some("10.0.0.5"),
+            "sha256:abc",
+            true
+        )));
+        assert!(!pod_bindable_direct_cold(&make_pod(
+            "Running",
+            Some("10.0.0.5"),
+            "",
+            true
+        )));
+        assert!(!pod_bindable_direct_cold(&make_pod(
+            "Running",
+            Some("10.0.0.5"),
+            "sha256:abc",
+            false
+        )));
+
+        // Running + pod_ip + resolved image_id is bindable even before Ready=True.
+        assert!(pod_bindable_direct_cold(&make_pod(
+            "Running",
+            Some("10.0.0.5"),
+            "registry.example/pod-runtime@sha256:abc",
+            true
+        )));
+
+        // Unfinished init container blocks binding; exit_code 0 allows it.
+        let mut with_init = make_pod(
+            "Running",
+            Some("10.0.0.5"),
+            "registry.example/pod-runtime@sha256:abc",
+            true,
+        );
+        with_init.spec.as_mut().unwrap().init_containers = Some(vec![Container {
+            name: "init".to_owned(),
+            ..Default::default()
+        }]);
+        assert!(!pod_bindable_direct_cold(&with_init));
+        with_init.status.as_mut().unwrap().init_container_statuses = Some(vec![ContainerStatus {
+            name: "init".to_owned(),
+            image_id: "registry.example/init@sha256:def".to_owned(),
+            state: Some(ContainerState {
+                terminated: Some(ContainerStateTerminated {
+                    exit_code: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert!(pod_bindable_direct_cold(&with_init));
     }
 }
