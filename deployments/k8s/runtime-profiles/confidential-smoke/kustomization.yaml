@@ -1,17 +1,11 @@
-# This activation template is not the active Kustomization. A reviewed source
-# PR copies it to kustomization.yaml with the confidential runtime profile
-# template. Its confidential Jobs need nodes on AMD SEV-SNP hosts.
-# The release-bound Flux child prunes these Jobs on reversion.
+# Activation template for the confidential SNP phase. A reviewed source PR
+# copies it to kustomization.yaml with the confidential runtime profile
+# template. Legacy Kata QEMU-SNP probe Jobs were removed when
+# RuntimeClass/confidential transitioned to Codewire's pod-runtime (`runc`).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - confidential-smoke-control.yaml
-  - confidential-smoke-job.yaml
-  - confidential-attestation-job.yaml
-images:
-  - name: ghcr.io/codewiresh/confidential-probe
-    newName: ghcr.io/codewiresh/confidential-probe
-    digest: sha256:8a4a55dbbcaaef4f34c5b35a20b667d99328db77e3e14bedd5718703d7530517
 patches:
   - target:
       version: v1

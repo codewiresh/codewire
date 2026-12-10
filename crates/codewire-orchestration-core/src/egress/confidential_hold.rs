@@ -46,22 +46,40 @@ impl From<ConfidentialHeld> for AppError {
     }
 }
 
-/// Refuses a confidential environment while `cfg` has hosted egress on.
+/// Whether `cfg` enables confidential AMD SEV-SNP `pod-runtime` workspaces
+/// (`For #76`), which route Trustee KBS traffic over the fixed-IP broker-mode
+/// peer rule instead of in-guest Kata DNS resolution.
+fn confidential_pod_runtime_enabled(cfg: &SandboxWorkerCfg) -> bool {
+    cfg.standard_runtime.is_some()
+        && cfg
+            .confidential_cw_runtime_catalog_sha256
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|sha| !sha.is_empty())
+}
+
+/// Refuses a confidential environment while `cfg` has hosted egress on unless
+/// confidential `pod-runtime` is configured.
 pub fn check(cfg: &SandboxWorkerCfg, isolation: Isolation) -> Result<(), ConfidentialHeld> {
-    if cfg.hosted_egress.enabled && isolation == Isolation::Confidential {
+    if cfg.hosted_egress.enabled
+        && isolation == Isolation::Confidential
+        && !confidential_pod_runtime_enabled(cfg)
+    {
         return Err(ConfidentialHeld);
     }
     Ok(())
 }
 
 /// [`check`] for a tier as an environment's row or a create names it. With
-/// hosted egress on, a value that is no tier is held too, so the hold never
-/// depends on another check refusing it; with it off, the tier's own parse
-/// decides, as before.
+/// hosted egress on and confidential `pod-runtime` unconfigured, a value that
+/// is no tier is held too, so the hold never depends on another check refusing
+/// it; otherwise, the tier's own parse decides.
 pub fn check_tier(cfg: &SandboxWorkerCfg, tier: &str) -> Result<(), ConfidentialHeld> {
     match Isolation::of_tier(tier) {
         Ok(isolation) => check(cfg, isolation),
-        Err(_) if cfg.hosted_egress.enabled => Err(ConfidentialHeld),
+        Err(_) if cfg.hosted_egress.enabled && !confidential_pod_runtime_enabled(cfg) => {
+            Err(ConfidentialHeld)
+        }
         Err(_) => Ok(()),
     }
 }
@@ -115,6 +133,46 @@ mod tests {
             assert_eq!(check_tier(&on, unknown), Err(ConfidentialHeld));
             assert_eq!(check_tier(&off, unknown), Ok(()));
         }
+    }
+
+    #[test]
+    fn confidential_pod_runtime_lifts_the_hold_with_hosted_egress_on() {
+        use crate::sandbox::runtime_config::WorkspaceDiskConfig;
+        use crate::sandbox::template::StandardRuntime;
+
+        let mut cfg = test_cfg(true);
+        cfg.confidential_cw_runtime_catalog_sha256 = Some("a".repeat(64));
+        // Missing standard_runtime still keeps the hold active.
+        assert_eq!(check(&cfg, Isolation::Confidential), Err(ConfidentialHeld));
+
+        let runtime = StandardRuntime::from_config(
+            &format!(
+                "registry.example.test/codewire/pod-runtime@sha256:{}",
+                "b".repeat(64)
+            ),
+            &[WorkspaceDiskConfig {
+                workspace_image: format!(
+                    "registry.example.test/codewire/workspace@sha256:{}",
+                    "c".repeat(64)
+                ),
+                disk_image: format!(
+                    "registry.example.test/codewire/workspace-disk@sha256:{}",
+                    "d".repeat(64)
+                ),
+                verity_root_hash: "e".repeat(64),
+                verity_salt: "f".repeat(32),
+                dm_verity_root_hash: None,
+                dm_verity_data_blocks: None,
+            }],
+        )
+        .expect("valid standard runtime fixture");
+        cfg.standard_runtime = Some(runtime);
+        assert_eq!(check(&cfg, Isolation::Confidential), Ok(()));
+        assert_eq!(check_tier(&cfg, "confidential"), Ok(()));
+        assert_eq!(check_tier(&cfg, "standard"), Ok(()));
+
+        cfg.confidential_cw_runtime_catalog_sha256 = None;
+        assert_eq!(check(&cfg, Isolation::Confidential), Err(ConfidentialHeld));
     }
 
     #[test]

@@ -19,10 +19,10 @@ defense-in-depth runtime classes used by the Codewire Guard umbrella:
   differ only in overhead, because the margin a VM needs grows with its size
   (#3718). Orchestration picks the class from the workspace's memory
   (`commodity_runtime_class`).
-- `confidential`: SNP-capable KVM nodes running Kata + QEMU-SNP through the
-  `kata-qemu-snp` CRI handler. This class is for the confidential runtime proof
-  path and schedules only onto nodes labelled
-  `node.codewire.sh/confidential-snp=true`.
+- `confidential`: Codewire's confidential AMD SEV-SNP VM runtime inside the Pod,
+  on the node's ordinary `runc` handler (For #76). Schedules only onto nodes
+  labelled `node.codewire.sh/confidential-snp=true`, where the SEV-SNP device
+  plugin advertises `codewire.sh/sev-snp`.
 - `standard`: Codewire's own VM runtime inside the Pod, on the node's ordinary
   `runc` handler (#5602). It lives in `../standard`, so Kind can apply it alone,
   and is not a Kata class: the Kata accounting below does not apply to it. A

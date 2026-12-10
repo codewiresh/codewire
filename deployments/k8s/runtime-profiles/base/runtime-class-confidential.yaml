@@ -6,29 +6,19 @@ metadata:
     app.kubernetes.io/name: codewire-runtime-profile
     app.kubernetes.io/part-of: codewire
     codewire.sh/runtime-tier: confidential
-    codewire.sh/runtime-handler: kata-qemu-snp
-handler: kata-qemu-snp
-# Kata runtime-rs sizes the guest as workload memory plus 2048 MiB of guest
-# overhead. Preserve upstream qemu-snp's 1920 MiB host-side margin (its 2048
-# MiB RuntimeClass budget minus the upstream 128 MiB guest overhead), because
-# QEMU runs inside the pod cgroup: 2048 + (2048 - 128) = 3968 MiB.
-#
-# Measured on 2026-11-11 (#3723): a 16 GB environment holding guest RAM full
-# while writing 45 GiB to /workspace peaked at 851-853 MiB of host memory
-# beyond the guest, in 3 of 3 runs, so the 1920 MiB margin holds. It holds
-# because QEMU opens every writable disk with O_DIRECT (read from its fdinfo),
-# so disk writes leave no host page cache in the pod cgroup. The Kata
-# configuration says block_device_cache_direct = false, so nothing here
-# guarantees that; the ConfidentialSandboxHostPageCache alert (infra#2436)
-# fires if a build goes back to buffered I/O.
+    codewire.sh/runtime-handler: runc
+handler: runc
+# Codewire's confidential AMD SEV-SNP VM runtime inside the Pod (For #76): the
+# node's ordinary handler starts one unprivileged `pod-runtime` container that
+# boots Cloud Hypervisor with KVM SEV-SNP and measured IGVM firmware. Matches
+# `standard`'s host-side VM process overhead while pinning placement to
+# SEV-SNP nodes (`node.codewire.sh/confidential-snp: "true"`).
 overhead:
   podFixed:
-    cpu: "1"
-    memory: 3968Mi
+    cpu: 250m
+    memory: 256Mi
 scheduling:
   nodeSelector:
-    katacontainers.io/kata-runtime: "true"
-    node.codewire.sh/runtime-candidate: "true"
     node.codewire.sh/confidential-snp: "true"
   tolerations:
     - key: node.codewire.sh/runtime-candidate

@@ -234,8 +234,9 @@ rg -F 'SANDBOX_NAMESPACE="$SANDBOX_NAMESPACE"' "$SMOKE" >/dev/null
 rg -F 'EXPECTED_KATA_COCO_IMAGE_REGISTRY_AUTH_URI="$COCO_IMAGE_REGISTRY_AUTH_URI"' "$SMOKE" >/dev/null
 [[ "$(yq -er '.overhead.podFixed.cpu' "$RUNTIME_PROFILE_DIR/runtime-class-commodity.yaml")" == "250m" ]]
 [[ "$(yq -er '.overhead.podFixed.memory' "$RUNTIME_PROFILE_DIR/runtime-class-commodity.yaml")" == "1536Mi" ]]
-[[ "$(yq -er '.overhead.podFixed.cpu' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "1" ]]
-[[ "$(yq -er '.overhead.podFixed.memory' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "3968Mi" ]]
+[[ "$(yq -er '.overhead.podFixed.cpu' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "250m" ]]
+[[ "$(yq -er '.overhead.podFixed.memory' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "256Mi" ]]
+[[ "$(yq -er '.handler' "$RUNTIME_PROFILE_DIR/runtime-class-confidential.yaml")" == "runc" ]]
 rg -F 'COCO_KBS_URL="${COCO_KBS_URL:-https://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080}"' \
   "$SMOKE" >/dev/null
 if rg -F 'http://codewire-trustee-kbs.codewire-trustee.svc.cluster.local:8080' \
@@ -250,8 +251,12 @@ if rg -F 'commodity-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.y
   printf 'retired commodity-smoke-job.yaml is still referenced in confidential-snp kustomization\n' >&2
   exit 1
 fi
-rg -F 'confidential-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
-rg -F 'confidential-attestation-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
+if rg -F 'confidential-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null ||
+   rg -F 'confidential-attestation-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null; then
+  printf 'legacy Kata confidential smoke Jobs are still referenced in confidential-snp kustomization\n' >&2
+  exit 1
+fi
+rg -F 'phase: confidential-snp' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
 
 for manifest in "$SMOKE_DIR"/*-job.yaml; do
   rg -F 'kind: Job' "$manifest" >/dev/null
@@ -305,16 +310,7 @@ fi
 rg -F '/usr/local/bin/snpguest report' "$SMOKE_DIR/confidential-attestation-job.yaml" >/dev/null
 rg -F '/usr/local/bin/snpguest display report' "$SMOKE_DIR/confidential-attestation-job.yaml" >/dev/null
 
-probe_digest_count="$(rg -c '^    digest: sha256:[0-9a-f]{64}$' "$SMOKE_DIR/kustomization.confidential-snp.yaml" || true)"
-[[ "$probe_digest_count" == "1" ]] || {
-  printf 'confidential activation must declare one immutable probe digest\n' >&2
-  exit 1
-}
-probe_digest="$(awk '$1 == "digest:" { print $2 }' "$SMOKE_DIR/kustomization.confidential-snp.yaml")"
-[[ "$probe_digest" != 'sha256:0000000000000000000000000000000000000000000000000000000000000000' ]] || {
-  printf 'confidential activation still contains the local digest sentinel\n' >&2
-  exit 1
-}
+probe_digest="sha256:8a4a55dbbcaaef4f34c5b35a20b667d99328db77e3e14bedd5718703d7530517"
 
 annotation_key='io.katacontainers.config.hypervisor.cc_init_data'
 [[ "$(jq -er '.schemaVersion' "$GENPOLICY_RUNTIME_CONTRACT")" == 2 ]]
@@ -557,18 +553,14 @@ trap 'rm -rf "$activation_dir"' EXIT
 cp "$SMOKE_DIR"/*.yaml "$activation_dir/"
 cp "$SMOKE_DIR/kustomization.confidential-snp.yaml" "$activation_dir/kustomization.yaml"
 kustomize build "$activation_dir" >"$activation_dir/rendered.yaml"
-mapfile -t rendered_probe_images < <(
-  awk '$1 == "image:" && $2 ~ /^ghcr\.io\/codewiresh\/confidential-probe@sha256:/ { print $2 }' \
-    "$activation_dir/rendered.yaml"
-)
-[[ "${#rendered_probe_images[@]}" == "2" ]] || {
-  printf 'confidential activation did not render exactly two pinned probe images\n' >&2
+rg -F 'phase: confidential-snp' "$activation_dir/rendered.yaml" >/dev/null || {
+  printf 'confidential activation did not render phase: confidential-snp\n' >&2
   exit 1
 }
-[[ "${rendered_probe_images[0]}" == "${rendered_probe_images[1]}" ]] || {
-  printf 'confidential activation rendered different runtime and attestation probes\n' >&2
+if rg -F 'kind: Job' "$activation_dir/rendered.yaml" >/dev/null; then
+  printf 'confidential activation still renders legacy Kata smoke Jobs\n' >&2
   exit 1
-}
+fi
 rm -rf "$activation_dir"
 trap - EXIT
 
@@ -586,16 +578,16 @@ case "$*" in
     if [[ "${RUNTIMECLASS_OVERHEAD_FIXTURE:-valid}" == "missing" ]]; then
       jq -n '{items: [
         {metadata: {name: "commodity"}, handler: "kata-clh"},
-        {metadata: {name: "confidential"}, handler: "kata-qemu-snp", scheduling: {nodeSelector: {"node.codewire.sh/confidential-snp": "true"}}}
+        {metadata: {name: "confidential"}, handler: "runc", scheduling: {nodeSelector: {"node.codewire.sh/confidential-snp": "true"}}}
       ]}'
     else
-      confidential_memory=3968Mi
+      confidential_memory=256Mi
       if [[ "${RUNTIMECLASS_OVERHEAD_FIXTURE:-valid}" == "legacy-confidential" ]]; then
-        confidential_memory=2Gi
+        confidential_memory=3968Mi
       fi
       jq -n --arg confidential_memory "$confidential_memory" '{items: [
         {metadata: {name: "commodity"}, handler: "kata-clh", overhead: {podFixed: {cpu: "250m", memory: "1536Mi"}}},
-        {metadata: {name: "confidential"}, handler: "kata-qemu-snp", overhead: {podFixed: {cpu: "1", memory: $confidential_memory}}, scheduling: {nodeSelector: {"node.codewire.sh/confidential-snp": "true"}}}
+        {metadata: {name: "confidential"}, handler: "runc", overhead: {podFixed: {cpu: "250m", memory: $confidential_memory}}, scheduling: {nodeSelector: {"node.codewire.sh/confidential-snp": "true"}}}
       ]}'
     fi
     ;;
@@ -789,7 +781,7 @@ if PATH="$bootstrap_dir/bin:$PATH" \
   printf 'bootstrap-only smoke accepted the legacy confidential RuntimeClass overhead\n' >&2
   exit 1
 fi
-rg -F 'RuntimeClass/confidential pod overhead is not the kata-qemu-snp contract' \
+rg -F 'RuntimeClass/confidential pod overhead is not the pod-runtime contract' \
   "$bootstrap_dir/legacy-confidential-overhead.stderr" >/dev/null
 rm -rf "$bootstrap_dir"
 trap - EXIT

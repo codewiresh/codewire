@@ -315,11 +315,10 @@ fn runtime_from_class(runtime_class: &str) -> TrustReportRuntime {
         spec.runtime_class_name
     };
     let handler = match runtime_class.as_str() {
-        RUNTIME_CLASS_CONFIDENTIAL => "kata-qemu-snp",
         class if is_commodity_runtime_class(class) => "kata-clh",
         RUNTIME_CLASS_GVISOR => "runsc",
         // The node's ordinary handler; Codewire's runtime starts the VM.
-        RUNTIME_CLASS_RUNC | RUNTIME_CLASS_STANDARD => "runc",
+        RUNTIME_CLASS_RUNC | RUNTIME_CLASS_STANDARD | RUNTIME_CLASS_CONFIDENTIAL => "runc",
         "" => "unknown",
         other => other,
     }
@@ -559,7 +558,7 @@ mod tests {
         let confidential = runtime_from_class("confidential");
         assert_eq!(confidential.profile, "confidential");
         assert_eq!(confidential.runtime_class, "confidential");
-        assert_eq!(confidential.handler, "kata-qemu-snp");
+        assert_eq!(confidential.handler, "runc");
         assert!(confidential.confidential);
 
         let commodity = runtime_from_class("commodity");

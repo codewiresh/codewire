@@ -297,11 +297,11 @@ check_runtime_contract() {
   assert_jq "RuntimeClass/commodity pod overhead is not the measured contract" \
     '.items[] | select(.metadata.name == "commodity") | .overhead.podFixed == {"cpu":"250m","memory":"1536Mi"}' \
     "$runtimeclasses_json"
-  assert_jq "RuntimeClass/confidential handler is not kata-qemu-snp" \
-    '.items[] | select(.metadata.name == "confidential") | .handler == "kata-qemu-snp"' \
+  assert_jq "RuntimeClass/confidential handler is not runc" \
+    '.items[] | select(.metadata.name == "confidential") | .handler == "runc"' \
     "$runtimeclasses_json"
-  assert_jq "RuntimeClass/confidential pod overhead is not the kata-qemu-snp contract" \
-    '.items[] | select(.metadata.name == "confidential") | .overhead.podFixed == {"cpu":"1","memory":"3968Mi"}' \
+  assert_jq "RuntimeClass/confidential pod overhead is not the pod-runtime contract" \
+    '.items[] | select(.metadata.name == "confidential") | .overhead.podFixed == {"cpu":"250m","memory":"256Mi"}' \
     "$runtimeclasses_json"
   assert_jq "RuntimeClass/confidential does not require confidential-snp label" \
     '.items[] | select(.metadata.name == "confidential") | .scheduling.nodeSelector["node.codewire.sh/confidential-snp"] == "true"' \

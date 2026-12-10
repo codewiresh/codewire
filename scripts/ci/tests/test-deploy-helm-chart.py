@@ -614,13 +614,6 @@ class ChartEquivalence(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'confidentialSmoke.phase is "snp": it is inactive or confidential-snp'):
             helm("prod", [SOURCE_VALUES], ("--set", "confidentialSmoke.enabled=true", "--set", "confidentialSmoke.phase=snp"))
 
-    def test_the_confidential_smoke_runs_only_its_pinned_probe(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "images.confidentialProbe.digest is required in the confidential-snp phase"):
-            helm("prod", [SOURCE_VALUES], (
-                "--set", "confidentialSmoke.enabled=true", "--set", "confidentialSmoke.phase=confidential-snp",
-                "--set", "images.confidentialProbe.digest=", "--set", "images.confidentialProbe.tag=latest",
-            ))
-
     def test_a_non_string_hosted_egress_value_is_refused(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "codewire-hosted-egress: CODEWIRE_HOSTED_EGRESS_ENABLED must be a string"):
             helm("prod", [SOURCE_VALUES], ("--set", "hostedEgress.CODEWIRE_HOSTED_EGRESS_ENABLED=false"))
