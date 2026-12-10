@@ -956,20 +956,21 @@ class ChartEquivalence(unittest.TestCase):
                 self.assertNotEqual(ns, "kube-system")
         self.assertEqual(len(np["spec"]["egress"]), 5)
 
-        # Broker mode on commodity keeps world UDP 31000 closed even when LB IP is set.
-        commodity_lb_docs = objects(helm(
+        # Broker mode on a non-standard profile keeps world UDP 31000 closed even when LB IP is set.
+        gvisor_lb_docs = objects(helm(
             "dev",
             [SOURCE_VALUES],
             broker_args + (
+                "--set-string", "config.SANDBOX_RUNTIME_PROFILE=gvisor",
                 "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_ENABLED=true",
                 "--set-string", "config.CODEWIRE_DIRECT_UDP_LB_IP=203.0.113.11",
             ),
         ))
-        commodity_np = next(
-            d for d in commodity_lb_docs
+        gvisor_np = next(
+            d for d in gvisor_lb_docs
             if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "cw-direct-warm-claimed"
         )
-        self.assertEqual(len(commodity_np["spec"]["ingress"]), 1)
+        self.assertEqual(len(gvisor_np["spec"]["ingress"]), 1)
 
         # Broker mode on standard with direct-UDP LB opens world UDP 31000 only.
         with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as cfg_file:
@@ -977,8 +978,9 @@ class ChartEquivalence(unittest.TestCase):
             cfg_values = Path(cfg_file.name)
         try:
             for values_files, profile_arg in (
+                ([SOURCE_VALUES], ()),
                 ([SOURCE_VALUES], ("--set-string", "config.SANDBOX_RUNTIME_PROFILE=standard")),
-                ([SOURCE_VALUES, cfg_values], ()),
+                ([SOURCE_VALUES, cfg_values], ("--set-string", "config.SANDBOX_RUNTIME_PROFILE=gvisor")),
             ):
                 standard_docs = objects(helm(
                     "dev",
