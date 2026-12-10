@@ -52,13 +52,13 @@ deranged = { version = "0.5.8", features = ["powerfmt", "serde"] }
 derive_more = { version = "2.1.1", features = ["constructor", "debug", "display", "from", "into", "try_into"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11.3", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
-ecdsa = { version = "0.17.0", features = ["algorithm", "getrandom", "pem", "std"] }
+ecdsa = { version = "0.17.1", features = ["algorithm", "getrandom", "pem", "std"] }
 ed25519-7b89eefb6aaa9bf3 = { package = "ed25519", version = "3.0.0", default-features = false, features = ["alloc", "pkcs8"] }
 ed25519-dalek-7b89eefb6aaa9bf3 = { package = "ed25519-dalek", version = "3.0.0", features = ["alloc", "pkcs8", "rand_core"] }
 ed25519-dalek-f595c2ba2a3f28df = { package = "ed25519-dalek", version = "2.2.0", features = ["digest", "rand_core"] }
 ed25519-f595c2ba2a3f28df = { package = "ed25519", version = "2.2.3", default-features = false, features = ["alloc", "std"] }
 either = { version = "1.16.0", features = ["serde", "use_std"] }
-elliptic-curve = { version = "0.14.1", features = ["ecdh", "getrandom", "pem", "std"] }
+elliptic-curve = { version = "0.14.3", features = ["ecdh", "getrandom", "pem", "std"] }
 fastrand = { version = "2.4.1" }
 ff = { version = "0.14.0", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.9", features = ["zlib-rs"] }
@@ -99,7 +99,7 @@ num-traits = { version = "0.2.19", features = ["i128"] }
 once_cell = { version = "1.21.4", features = ["critical-section"] }
 p256 = { version = "0.14.0", features = ["ecdh"] }
 p384 = { version = "0.14.0", features = ["ecdh"] }
-p521 = { version = "0.14.0", features = ["ecdh"] }
+p521 = { version = "0.14.1", features = ["ecdh"] }
 pbkdf2 = { version = "0.13.0" }
 percent-encoding = { version = "2.3.2" }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem", "std"] }
@@ -202,13 +202,13 @@ derive_more-impl = { version = "2.1.1", features = ["constructor", "debug", "dis
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10.7", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11.3", features = ["alloc", "mac", "oid", "rand_core", "zeroize"] }
 displaydoc = { version = "0.2.6" }
-ecdsa = { version = "0.17.0", features = ["algorithm", "getrandom", "pem", "std"] }
+ecdsa = { version = "0.17.1", features = ["algorithm", "getrandom", "pem", "std"] }
 ed25519-7b89eefb6aaa9bf3 = { package = "ed25519", version = "3.0.0", default-features = false, features = ["alloc", "pkcs8"] }
 ed25519-dalek-7b89eefb6aaa9bf3 = { package = "ed25519-dalek", version = "3.0.0", features = ["alloc", "pkcs8", "rand_core"] }
 ed25519-dalek-f595c2ba2a3f28df = { package = "ed25519-dalek", version = "2.2.0", features = ["digest", "rand_core"] }
 ed25519-f595c2ba2a3f28df = { package = "ed25519", version = "2.2.3", default-features = false, features = ["alloc", "std"] }
 either = { version = "1.16.0", features = ["serde", "use_std"] }
-elliptic-curve = { version = "0.14.1", features = ["ecdh", "getrandom", "pem", "std"] }
+elliptic-curve = { version = "0.14.3", features = ["ecdh", "getrandom", "pem", "std"] }
 fastrand = { version = "2.4.1" }
 ff = { version = "0.14.0", default-features = false, features = ["alloc"] }
 flate2 = { version = "1.1.9", features = ["zlib-rs"] }
@@ -249,7 +249,7 @@ num-traits = { version = "0.2.19", features = ["i128"] }
 once_cell = { version = "1.21.4", features = ["critical-section"] }
 p256 = { version = "0.14.0", features = ["ecdh"] }
 p384 = { version = "0.14.0", features = ["ecdh"] }
-p521 = { version = "0.14.0", features = ["ecdh"] }
+p521 = { version = "0.14.1", features = ["ecdh"] }
 pbkdf2 = { version = "0.13.0" }
 percent-encoding = { version = "2.3.2" }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem", "std"] }
