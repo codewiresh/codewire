@@ -307,7 +307,7 @@ fn canonical_uid(value: &str) -> Option<Uuid> {
 pub(super) fn workspace_pod_uid(session: &PlatformRuntimeSession) -> Option<Uuid> {
     match &session.identity {
         RuntimeIdentity::Hosted { workspace, .. } => Some(workspace.uid),
-        RuntimeIdentity::OwnerLocal { .. } => None,
+        RuntimeIdentity::Host { .. } | RuntimeIdentity::OwnerLocal { .. } => None,
     }
 }
 

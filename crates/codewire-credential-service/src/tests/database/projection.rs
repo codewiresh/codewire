@@ -117,9 +117,9 @@ fn request(
 )> {
     let recipient = ProjectionRecipient::new();
     let context = ProjectionContext {
-        environment_id: *Uuid::parse_str(&authority.initial.scope.environment_id)?.as_bytes(),
-        operation_generation: authority.initial.scope.generation as u64,
-        selection_sha256: authority.initial.selection.sha256()?,
+        environment_id: *Uuid::parse_str(authority.environment_id())?.as_bytes(),
+        operation_generation: authority.generation() as u64,
+        selection_sha256: authority.selection().sha256()?,
         deadline_unix_ms: now_ms() + 15_000,
     };
     Ok((

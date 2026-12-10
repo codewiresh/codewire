@@ -25,7 +25,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::authority::{KubernetesPlatformRuntimeAuthority, SCOPE_QUERY, Scope};
+use crate::authority::{
+    KubernetesPlatformRuntimeAuthority, RuntimeAuthorityMode, SCOPE_QUERY, Scope, host,
+};
 
 #[cfg(feature = "enrollment")]
 mod boot_record;
@@ -54,6 +56,23 @@ impl ProjectionMetadata {
         scope: &Scope,
         reserved_keys: BTreeSet<String>,
     ) -> Result<PlatformProjectionSelection, Error> {
+        self.selection_for(
+            &scope.creator,
+            &scope.organization,
+            scope.profile_id.as_deref(),
+            scope.profile_revision,
+            reserved_keys,
+        )
+    }
+
+    pub(crate) fn selection_for(
+        &self,
+        creator: &str,
+        organization: &str,
+        profile_id: Option<&str>,
+        profile_revision: Option<i64>,
+        reserved_keys: BTreeSet<String>,
+    ) -> Result<PlatformProjectionSelection, Error> {
         if !self.selection_valid
             || self
                 .user_placement
@@ -63,17 +82,13 @@ impl ProjectionMetadata {
         {
             return Err(Error::Denied);
         }
-        let profile = match (
-            &self.credential_reference,
-            &scope.profile_id,
-            scope.profile_revision,
-        ) {
+        let profile = match (&self.credential_reference, profile_id, profile_revision) {
             (None, None, None) => None,
             (Some(reference), Some(id), Some(revision)) if revision > 0 => {
-                if exact_id(reference)? != *id {
+                if exact_id(reference)? != id {
                     return Err(Error::Denied);
                 }
-                Some((id.clone(), revision as u64))
+                Some((id.to_owned(), revision as u64))
             }
             _ => return Err(Error::Denied),
         };
@@ -88,8 +103,8 @@ impl ProjectionMetadata {
             },
         };
         let selection = PlatformProjectionSelection {
-            creator: scope.creator.clone(),
-            organization: scope.organization.clone(),
+            creator: creator.to_owned(),
+            organization: organization.to_owned(),
             organization_selected: self.organization_selected,
             project_id,
             project_environment_id,
@@ -303,6 +318,59 @@ async fn capture<'a>(
         .map_err(|_| Error::Unavailable)?
         .ok_or(Error::Denied)?;
     let first_bind = bound::FirstBind::hosted(&scope.environment_id, recorded.as_deref())?;
+    let captured = capture_with(&mut tx, selection, first_bind).await?;
+    Ok((tx, captured))
+}
+
+async fn capture_host<'a>(
+    pool: &'a PgPool,
+    target: &host::HostTarget,
+    scope: &host::HostScope,
+    expected_metadata: &ProjectionMetadata,
+    selection: &PlatformProjectionSelection,
+) -> Result<(Transaction<'a, Postgres>, Capture), Error> {
+    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
+    let lock_project = project_lock_arg(selection);
+    let locked: bool = sqlx::query_scalar(
+        "SELECT public.codewire_platform_lock_projection_authority($1,$2,$3,$4)",
+    )
+    .bind(&scope.environment_id)
+    .bind(&scope.creator)
+    .bind(&scope.organization)
+    .bind(lock_project.as_deref())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    if !locked {
+        return Err(Error::Denied);
+    }
+    let admitted: bool = sqlx::query_scalar(
+        "SELECT public.codewire_platform_lock_owner('host_environment:admit', $1)",
+    )
+    .bind(target.admit_arg())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    if !admitted {
+        return Err(Error::Denied);
+    }
+    let current_scope: host::HostScope = sqlx::query_as(host::HOST_SCOPE_QUERY)
+        .bind(&scope.environment_id)
+        .bind(scope.generation)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::Denied)?;
+    let current_metadata: ProjectionMetadata = sqlx::query_as(METADATA_QUERY)
+        .bind(&scope.environment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .ok_or(Error::Denied)?;
+    if current_scope != *scope || current_metadata != *expected_metadata {
+        return Err(Error::Denied);
+    }
+    let first_bind = bound::FirstBind::hosted(&scope.environment_id, None)?;
     let captured = capture_with(&mut tx, selection, first_bind).await?;
     Ok((tx, captured))
 }
@@ -565,17 +633,20 @@ impl KubernetesPlatformRuntimeAuthority {
             .try_into()
             .map_err(|_| Error::Denied)?;
         validate_projection_recipient(recipient).map_err(|_| Error::Denied)?;
-        let selection_sha256 = self.initial.selection.sha256().map_err(|_| Error::Denied)?;
+        let selection_sha256 = self.selection().sha256().map_err(|_| Error::Denied)?;
         if request.selection_sha256.as_slice() != selection_sha256 {
             return Err(Error::Denied);
         }
-        let environment =
-            Uuid::parse_str(&self.initial.scope.environment_id).map_err(|_| Error::Denied)?;
-        let environment_id = EnvironmentId::parse(self.initial.scope.environment_id.clone())
-            .map_err(|_| Error::Denied)?;
+        let environment = Uuid::parse_str(self.environment_id()).map_err(|_| Error::Denied)?;
+        let environment_id =
+            EnvironmentId::parse(self.environment_id().to_owned()).map_err(|_| Error::Denied)?;
+        let operation_generation = u64::try_from(self.generation())
+            .ok()
+            .filter(|generation| *generation > 0)
+            .ok_or(Error::Denied)?;
         let context = ProjectionContext {
             environment_id: *environment.as_bytes(),
-            operation_generation: self.initial.scope.generation as u64,
+            operation_generation,
             selection_sha256,
             deadline_unix_ms: request.deadline_unix_ms,
         };
@@ -586,53 +657,85 @@ impl KubernetesPlatformRuntimeAuthority {
             .deadline_unix_ms
             .checked_sub(unix_millis()?)
             .ok_or(Error::Denied)?;
-        tokio::time::timeout(
-            std::time::Duration::from_millis(remaining),
-            self.identities.bounded(async {
-                self.current_session().await?;
-                let (tx, captured) = capture(
-                    &self.authority.pool,
-                    &self.initial.scope,
-                    &self.initial.metadata,
-                    &self.initial.selection,
+        let work = async {
+            self.current_session().await?;
+            let (tx, captured) = self.capture_projection().await?;
+            ensure_deadline(&context)?;
+            tx.commit().await.map_err(|_| Error::Unavailable)?;
+            let values = captured
+                .decrypt(
+                    self.authority.provider.as_ref(),
+                    &context,
+                    application_key.as_ref(),
+                    &environment_id,
                 )
                 .await?;
-                ensure_deadline(&context)?;
-                tx.commit().await.map_err(|_| Error::Unavailable)?;
-                let values = captured
-                    .decrypt(
-                        self.authority.provider.as_ref(),
-                        &context,
-                        application_key.as_ref(),
-                        &environment_id,
-                    )
-                    .await?;
-                // Token rotation never extends this channel; both live Pod/controller
-                // identity and canonical provider/source selection are checked again.
-                self.current_session().await?;
-                let (tx, current) = capture(
-                    &self.authority.pool,
-                    &self.initial.scope,
-                    &self.initial.metadata,
-                    &self.initial.selection,
+            // Token rotation never extends this channel; both live identity
+            // and canonical provider/source selection are checked again.
+            self.current_session().await?;
+            let (tx, current) = self.capture_projection().await?;
+            if captured != current {
+                return Err(Error::Denied);
+            }
+            self.ensure_live()?;
+            ensure_deadline(&context)?;
+            let sealed = seal_environment_projection(values, &context, recipient, unix_millis()?)
+                .map_err(|_| Error::Denied)?;
+            tx.commit().await.map_err(|_| Error::Unavailable)?;
+            self.ensure_live()?;
+            ensure_deadline(&context)?;
+            Ok(sealed)
+        };
+        let bounded = match &self.mode {
+            RuntimeAuthorityMode::Pod { identities, .. } => {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(remaining),
+                    identities.bounded(work),
                 )
-                .await?;
-                if captured != current {
-                    return Err(Error::Denied);
-                }
-                self.identities.ensure_live()?;
-                ensure_deadline(&context)?;
-                let sealed =
-                    seal_environment_projection(values, &context, recipient, unix_millis()?)
-                        .map_err(|_| Error::Denied)?;
-                tx.commit().await.map_err(|_| Error::Unavailable)?;
-                self.identities.ensure_live()?;
-                ensure_deadline(&context)?;
-                Ok(sealed)
-            }),
-        )
-        .await
-        .map_err(|_| Error::Denied)?
+                .await
+            }
+            RuntimeAuthorityMode::Host { identity, .. } => {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(remaining),
+                    identity.bounded(work),
+                )
+                .await
+            }
+        };
+        bounded.map_err(|_| Error::Denied)?
+    }
+
+    async fn capture_projection(&self) -> Result<(Transaction<'_, Postgres>, Capture), Error> {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => {
+                capture(
+                    &self.authority.pool,
+                    &initial.scope,
+                    &initial.metadata,
+                    &initial.selection,
+                )
+                .await
+            }
+            RuntimeAuthorityMode::Host {
+                identity, initial, ..
+            } => {
+                capture_host(
+                    &self.authority.pool,
+                    &identity.target,
+                    &initial.scope,
+                    &initial.metadata,
+                    &initial.selection,
+                )
+                .await
+            }
+        }
+    }
+
+    fn ensure_live(&self) -> Result<(), Error> {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { identities, .. } => identities.ensure_live(),
+            RuntimeAuthorityMode::Host { identity, .. } => identity.ensure_live(),
+        }
     }
 }
 

@@ -815,16 +815,22 @@ where
             .await
             .map_err(runtime_status)?
         };
-        // A hosted epoch reuses one authority decision for at most a minute;
-        // an owner-local delegation epoch keeps full per-request checks.
-        let hosted = matches!(provider.session.identity, RuntimeIdentity::Hosted { .. });
+        // A hosted Pod epoch reuses one authority decision for at most a minute;
+        // host-placed and owner-local epochs keep full per-request checks so
+        // host revocation takes effect on the very next lease (#3609).
+        let hosted_pod = matches!(provider.session.identity, RuntimeIdentity::Hosted { .. });
+        let environment_placeholders = matches!(
+            provider.session.identity,
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
+        );
         #[cfg(test)]
         let hosted_placeholders = !self.state.skip_hosted_placeholders;
         #[cfg(not(test))]
         let hosted_placeholders = true;
         let provider = PlatformBrokerLeaseProvider {
-            decision: hosted.then(EpochDecision::new),
-            placeholders: ((hosted && hosted_placeholders) || delegated_front_door)
+            decision: hosted_pod.then(EpochDecision::new),
+            placeholders: ((environment_placeholders && hosted_placeholders)
+                || delegated_front_door)
                 .then(EpochPlaceholders::default),
             uses: epoch_uses(self.state.credential_uses.as_ref(), &provider.session),
             ..provider

@@ -898,3 +898,76 @@ fn lease_authority_is_the_same_response_apart_from_expiry() {
         [CredentialId::parse(Uuid::new_v4().to_string()).unwrap()].into();
     assert!(!local.same_except_expiry(&replaced));
 }
+
+#[test]
+fn host_session_validates_relay_and_host_id_and_follows_authorized_credentials() {
+    let (relay, _workspace) = hosted_pods();
+    let host_id = Uuid::new_v4();
+    let expiry = unix_now().unwrap() + 600;
+    let user = OwnerId::parse("host-user").unwrap();
+    let context = GrantContext {
+        environment_id: EnvironmentId::parse(Uuid::new_v4().to_string()).unwrap(),
+        environment_generation: 2,
+        placement: GrantPlacement::Platform,
+        user_id: user.clone(),
+        organization_id: Some(OwnerId::parse("host-org").unwrap()),
+        allow_personal_credentials: true,
+        authorized_credentials: [CredentialId::parse(Uuid::new_v4().to_string()).unwrap()].into(),
+    };
+    let owner = Owner::User(user);
+    let session = PlatformRuntimeSession::host(
+        relay.clone(),
+        host_id,
+        context.clone(),
+        owner.clone(),
+        true,
+        expiry,
+    )
+    .expect("valid host session");
+
+    // Nil host_id or non-Platform placement is refused.
+    assert_eq!(
+        PlatformRuntimeSession::host(
+            relay.clone(),
+            Uuid::nil(),
+            context.clone(),
+            owner.clone(),
+            true,
+            expiry,
+        ),
+        Err(PlatformRuntimeError::Denied)
+    );
+    let mut local_placement = context.clone();
+    local_placement.placement = GrantPlacement::PlatformToLocal;
+    assert_eq!(
+        PlatformRuntimeSession::host(
+            relay.clone(),
+            host_id,
+            local_placement,
+            owner.clone(),
+            true,
+            expiry,
+        ),
+        Err(PlatformRuntimeError::Denied)
+    );
+
+    // Changing host_id breaks authority; updating authorized_credentials stays within the binding.
+    let other_host = PlatformRuntimeSession::host(
+        relay.clone(),
+        Uuid::new_v4(),
+        context.clone(),
+        owner.clone(),
+        true,
+        expiry,
+    )
+    .unwrap();
+    assert!(!session.same_authority(&other_host));
+
+    let mut updated_creds = context;
+    updated_creds.authorized_credentials =
+        [CredentialId::parse(Uuid::new_v4().to_string()).unwrap()].into();
+    let reauthorized =
+        PlatformRuntimeSession::host(relay, host_id, updated_creds, owner, true, expiry).unwrap();
+    assert!(session.same_authority(&reauthorized));
+    assert!(!session.same_except_expiry(&reauthorized));
+}

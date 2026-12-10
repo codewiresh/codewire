@@ -27,7 +27,9 @@ use std::future::Future;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::authority::{KubernetesPlatformRuntimeAuthority, SCOPE_QUERY, Scope};
+use crate::authority::{
+    KubernetesPlatformRuntimeAuthority, RuntimeAuthorityMode, SCOPE_QUERY, Scope,
+};
 use crate::projection::{FIRST_BIND_QUERY, METADATA_QUERY, ProjectionMetadata, paths};
 
 /// The largest ciphertext a bound value has: 8 KiB and its tag.
@@ -146,8 +148,15 @@ impl KubernetesPlatformRuntimeAuthority {
         &self,
     ) -> Result<Vec<FirstBindSecret>, PlatformRuntimeError> {
         self.current_session().await?;
-        let recorded = self
-            .identities
+        let RuntimeAuthorityMode::Pod {
+            identities,
+            initial,
+        } = &self.mode
+        else {
+            // Host-placed environments have no Pod first-bind record yet.
+            return Ok(Vec::new());
+        };
+        let recorded = identities
             .bounded(async {
                 let mut tx = self
                     .authority
@@ -155,12 +164,12 @@ impl KubernetesPlatformRuntimeAuthority {
                     .begin()
                     .await
                     .map_err(|_| PlatformRuntimeError::Unavailable)?;
-                self.same_scope(&mut tx)
+                self.same_pod_scope(&mut tx, initial)
                     .await
                     .map_err(|_| PlatformRuntimeError::Denied)?;
                 let recorded: Option<Option<String>> = sqlx::query_scalar(FIRST_BIND_QUERY)
-                    .bind(&self.initial.scope.pod_uid)
-                    .bind(&self.initial.scope.environment_id)
+                    .bind(&initial.scope.pod_uid)
+                    .bind(&initial.scope.environment_id)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|_| PlatformRuntimeError::Unavailable)?;
@@ -175,25 +184,27 @@ impl KubernetesPlatformRuntimeAuthority {
         };
         let recorded: Vec<FirstBindSecret> =
             serde_json::from_str(&recorded).map_err(|_| PlatformRuntimeError::Denied)?;
-        Ok(selected_grants(recorded, &self.initial.selection))
+        Ok(selected_grants(recorded, &initial.selection))
     }
 
     /// The scope and the selection's metadata now, exactly as the epoch
     /// was admitted with them; anything else is denied.
-    async fn same_scope(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), ()> {
+    async fn same_pod_scope(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        initial: &crate::authority::Resolved,
+    ) -> Result<(), ()> {
         let scope: Option<Scope> = sqlx::query_as(SCOPE_QUERY)
-            .bind(&self.initial.scope.environment_id)
+            .bind(&initial.scope.environment_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(drop)?;
         let metadata: Option<ProjectionMetadata> = sqlx::query_as(METADATA_QUERY)
-            .bind(&self.initial.scope.environment_id)
+            .bind(&initial.scope.environment_id)
             .fetch_optional(&mut **tx)
             .await
             .map_err(drop)?;
-        if scope.as_ref() == Some(&self.initial.scope)
-            && metadata.as_ref() == Some(&self.initial.metadata)
-        {
+        if scope.as_ref() == Some(&initial.scope) && metadata.as_ref() == Some(&initial.metadata) {
             Ok(())
         } else {
             Err(())
@@ -347,13 +358,17 @@ pub(crate) async fn lease_value(
 }
 
 impl KubernetesPlatformRuntimeAuthority {
-    /// Where this Pod's leases read.
+    /// Where this runtime's leases read.
     pub(crate) fn lease_source(&self) -> LeaseSource<'_> {
+        let bounds: &(dyn LeaseBounds + Sync) = match &self.mode {
+            RuntimeAuthorityMode::Pod { identities, .. } => identities,
+            RuntimeAuthorityMode::Host { identity, .. } => identity,
+        };
         LeaseSource {
             pool: &self.authority.pool,
             provider: self.authority.provider.as_ref(),
-            selection: &self.initial.selection,
-            bounds: &self.identities,
+            selection: self.selection(),
+            bounds,
         }
     }
 }

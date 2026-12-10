@@ -154,7 +154,7 @@ mod tests {
     use super::*;
 
     // Measured on disposable PostgreSQL from the full history: the baseline
-    // (which equals the 41-migration history it replaced), 0002 to 0109.
+    // (which equals the 41-migration history it replaced), 0002 to 0110.
     const ACCEPTED_APPLICATION_SCHEMA_FINGERPRINT: &str =
         "7787369153e97978cbd08b407c4d7ff05d60a05f92b4cca7782a5586249894b0";
     // SHA-384 of 0001_baseline.sql. A change to the baseline is a change to
@@ -396,6 +396,8 @@ mod tests {
     const APPLIED_MESH_PEER_MESSAGING_CHECKSUM: &str = "96f6990e0283f5aa48c195b412b4ee136974a8c26e484341dfb38eb603adffc46e0e4c1c0afb3a583a68bb755edf3594";
     // SHA-384 of 0109_billing_rate_card_gvisor_multiplier.sql.
     const APPLIED_BILLING_RATE_CARD_GVISOR_MULTIPLIER_CHECKSUM: &str = "09af43a442c68c5d12381d413dc0d02dfdb1cb93297e7348bfee0389c3bfac0771b291392864c8af066769018176fca1";
+    // SHA-384 of 0110_host_credential_bridge_admission.sql (#3609).
+    const APPLIED_HOST_CREDENTIAL_BRIDGE_ADMISSION_CHECKSUM: &str = "37370da273a2e4bad272d40bf179b67394ea4cb7342ea6ec630a777442d3f15ed6c3ef7254028c3caa993cb34aead944";
 
     async fn startup(database_url: String) -> anyhow::Result<()> {
         ensure_schema(&database_url).await
@@ -1588,6 +1590,7 @@ mod tests {
             (107, APPLIED_BILLING_PLAN_PAYG_PRO_DISK_120_CHECKSUM),
             (108, APPLIED_MESH_PEER_MESSAGING_CHECKSUM),
             (109, APPLIED_BILLING_RATE_CARD_GVISOR_MULTIPLIER_CHECKSUM),
+            (110, APPLIED_HOST_CREDENTIAL_BRIDGE_ADMISSION_CHECKSUM),
         ];
         anyhow::ensure!(
             migrations.len() == pinned.len(),
@@ -1744,6 +1747,104 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires TEST_DATABASE_URL"]
+    async fn host_environment_platform_lock_owner_admits_only_live_providing_cap4_hosts()
+    -> anyhow::Result<()> {
+        let admin_url = std::env::var("TEST_DATABASE_URL")
+            .context("TEST_DATABASE_URL is required for migration tests")?;
+        let test_db = TestDatabase::create(&admin_url).await?;
+        let result = async {
+            ensure_schema(&test_db.url).await?;
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .connect(&test_db.url)
+                .await?;
+
+            let env_id = "11111111-1111-4111-8111-111111111111";
+            let host_id = "22222222-2222-4222-8222-222222222222";
+            sqlx::query("INSERT INTO users (id, email) VALUES ('h-user', 'h@example.test')")
+                .execute(&pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO organizations (id, name, slug, created_by) \
+                 VALUES ('h-org', 'Host Org', 'host-org', 'h-user')",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO org_members (id, org_id, user_id, role) \
+                 VALUES ('h-mem', 'h-org', 'h-user', 'owner')",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO hosts \
+                    (id, org_id, owner_user_id, name, platform, capability_version, public_key, provide, max_vms) \
+                 VALUES ($1, 'h-org', 'h-user', 'build-box', 'linux-x86_64-kvm', 4, $2, TRUE, 4)",
+            )
+            .bind(host_id)
+            .bind([7u8; 32].as_slice())
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO environments \
+                    (id, org_id, name, type, state, desired_state, created_by, runtime_backend, host_id, \
+                     environment_operation_generation, project_spec) \
+                 VALUES ($1, 'h-org', 'app', 'sandbox', 'running', 'started', 'h-user', 'host', $2, 2, \
+                         '{\"repositories\":[{\"source\":\"https://github.com/org/repo\"}]}'::jsonb)",
+            )
+            .bind(env_id)
+            .bind(host_id)
+            .execute(&pool)
+            .await?;
+
+            let admit = |arg: String| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, bool>(
+                        "SELECT public.codewire_platform_lock_owner('host_environment:admit', $1)",
+                    )
+                    .bind(arg)
+                    .fetch_one(&pool)
+                    .await
+                }
+            };
+
+            anyhow::ensure!(admit(format!("{env_id}|{host_id}|2")).await?);
+            anyhow::ensure!(!admit(format!("{env_id}|{host_id}|1")).await?);
+            anyhow::ensure!(!admit(format!("{env_id}|{host_id}|0")).await?);
+            anyhow::ensure!(!admit(format!("{env_id}|{host_id}|2|extra")).await?);
+
+            let managed_github: bool = sqlx::query_scalar(
+                "SELECT public.codewire_platform_lock_owner('host_environment:managed_github', $1)",
+            )
+            .bind(env_id)
+            .fetch_one(&pool)
+            .await?;
+            anyhow::ensure!(managed_github);
+
+            // Capability < 4 is refused.
+            sqlx::query("UPDATE hosts SET capability_version = 3 WHERE id = $1")
+                .bind(host_id)
+                .execute(&pool)
+                .await?;
+            anyhow::ensure!(!admit(format!("{env_id}|{host_id}|2")).await?);
+
+            // Restoring capability 4, then revoking the host refuses immediately.
+            sqlx::query("UPDATE hosts SET capability_version = 4, revoked_at = NOW() WHERE id = $1")
+                .bind(host_id)
+                .execute(&pool)
+                .await?;
+            anyhow::ensure!(!admit(format!("{env_id}|{host_id}|2")).await?);
+
+            Ok(())
+        }
+        .await;
+        test_db.drop().await?;
+        result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL"]
     async fn the_baseline_builds_the_accepted_schema_and_a_second_run_is_a_noop()
     -> anyhow::Result<()> {
         let admin_url = std::env::var("TEST_DATABASE_URL")
@@ -1757,8 +1858,8 @@ mod tests {
                 .await?;
             let first = applied_migrations(&pool).await?;
             anyhow::ensure!(
-                first.len() == 109
-                    && first.iter().map(|migration| migration.0).eq(1..=109)
+                first.len() == 110
+                    && first.iter().map(|migration| migration.0).eq(1..=110)
                     && first.iter().all(|migration| migration.2)
             );
             let fingerprint: String = sqlx::query_scalar(include_str!(

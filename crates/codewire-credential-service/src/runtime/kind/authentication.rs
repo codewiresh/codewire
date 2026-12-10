@@ -54,8 +54,8 @@ impl PlatformBridgeAuthenticator for KindBridgeAuthenticator {
         // unchanged before fixture metadata is inspected or any event exists.
         let authority = self.inner.authenticate(metadata).await?;
         let tokens = PresentedTokens::from_metadata(metadata)?;
-        let scope = &authority.initial.scope;
-        let generation = u64::try_from(scope.generation)
+        let environment_id = authority.environment_id();
+        let generation = u64::try_from(authority.generation())
             .ok()
             .filter(|generation| *generation > 0)
             .ok_or(PlatformBridgeAuthenticationError::Unavailable)?;
@@ -64,7 +64,7 @@ impl PlatformBridgeAuthenticator for KindBridgeAuthenticator {
             .lock()
             .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?;
         let (auth_sequence, workspace_token_changed) = evidence.record(
-            &scope.environment_id,
+            environment_id,
             generation,
             &tokens.workspace_pod_uid,
             &tokens.relay_pod_uid,
@@ -73,7 +73,7 @@ impl PlatformBridgeAuthenticator for KindBridgeAuthenticator {
         tracing::info!(
             target: TARGET,
             event = "bridge_authenticated",
-            environment_id = scope.environment_id.as_str(),
+            environment_id,
             generation,
             workspace_pod_uid = tokens.workspace_pod_uid.as_str(),
             relay_pod_uid = tokens.relay_pod_uid.as_str(),

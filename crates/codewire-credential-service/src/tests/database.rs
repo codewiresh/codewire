@@ -408,14 +408,14 @@ async fn a_running_pod_is_admitted_with_the_reserved_names_its_binding_captured(
             ReservedNamesVersion::CURRENT,
         )?;
         ensure!(earlier.sha256()? != current.sha256()?);
-        ensure!(fixture.admitted().await?.initial.selection == current);
+        ensure!(fixture.admitted().await?.selection() == &current);
         set_binding_digest(
             &fixture.db.pool,
             &fixture.scope.pod_uid,
             Some(&hex(earlier.sha256()?)),
         )
         .await?;
-        ensure!(fixture.admitted().await?.initial.selection == earlier);
+        ensure!(fixture.admitted().await?.selection() == &earlier);
         // The column admits only 64 lowercase hexadecimal digits or none.
         for digest in [None, Some("44".repeat(32))] {
             set_binding_digest(&fixture.db.pool, &fixture.scope.pod_uid, digest.as_deref()).await?;

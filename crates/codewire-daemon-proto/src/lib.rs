@@ -624,6 +624,20 @@ pub const CREDENTIAL_BRIDGE_MANAGED_CLIENTS_HEADER: &str =
 /// revision without restarting the sandbox.
 pub const CREDENTIAL_BRIDGE_SELECTION_SHA256_HEADER: &str =
     "x-codewire-credential-bridge-selection-sha256";
+/// Request header sent by orchestration's credential relay when opening a
+/// `CredentialBridge` or `FrontDoorBridge` for a host-placed environment
+/// (`environments.runtime_backend = 'host'`, #3609 slice 3b). Mutually
+/// exclusive with the workspace Pod authorization header; must be paired with
+/// [`CREDENTIAL_BRIDGE_HOST_ID_HEADER`] and
+/// [`CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER`].
+pub const CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER: &str = "x-codewire-host-environment-id";
+/// Request header naming the enrolled host (`hosts.id`) running the
+/// host-placed environment (#3609 slice 3b).
+pub const CREDENTIAL_BRIDGE_HOST_ID_HEADER: &str = "x-codewire-host-id";
+/// Request header naming the host-placed environment's current operation
+/// generation (`environments.environment_operation_generation`, #3609 slice
+/// 3b).
+pub const CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER: &str = "x-codewire-host-generation";
 /// Bytes in a front-door epoch handle.
 pub const CREDENTIAL_BRIDGE_EPOCH_HANDLE_BYTES: usize = 32;
 /// The broker serves `CodexLoginRequest` on this epoch. A daemon sends that

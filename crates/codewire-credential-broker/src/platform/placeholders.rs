@@ -35,7 +35,9 @@ type PlaceholderInputs = (String, String);
 pub(super) fn leases_carry_placeholders(identity: &RuntimeIdentity) -> bool {
     matches!(
         identity,
-        RuntimeIdentity::Hosted { .. } | RuntimeIdentity::OwnerLocal { .. }
+        RuntimeIdentity::Hosted { .. }
+            | RuntimeIdentity::Host { .. }
+            | RuntimeIdentity::OwnerLocal { .. }
     )
 }
 
@@ -110,7 +112,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             return Ok(placeholder);
         }
         let key = match &self.session.identity {
-            RuntimeIdentity::Hosted { .. } => {
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => {
                 self.credentials
                     .environment_placeholder_key(&grant.environment_id)
                     .await
@@ -168,7 +170,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         self.placeholders.as_ref()?;
         let context = &self.session.context;
         let key = match &self.session.identity {
-            RuntimeIdentity::Hosted { .. } => {
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => {
                 self.credentials
                     .environment_placeholder_key(&context.environment_id)
                     .await
@@ -208,7 +210,10 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
             return Ok(ProjectedPlaceholders::default());
         };
         let session = self.session().await?;
-        if !matches!(session.identity, RuntimeIdentity::Hosted { .. }) {
+        if !matches!(
+            session.identity,
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
+        ) {
             return Err(BrokerLeaseError::Denied);
         }
         let available = self.available_grants(&session).await?;

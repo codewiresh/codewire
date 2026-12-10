@@ -37,6 +37,8 @@ use zeroize::Zeroizing;
 use crate::objects::{Lineage, LineageNames, valid_name, validate_lineage, verified_shape};
 use crate::projection::ProjectionMetadata;
 
+pub(crate) mod host;
+
 pub(crate) const WORKSPACE_AUTHORIZATION: &str = "x-codewire-workspace-authorization-bin";
 const ASCII_WORKSPACE_AUTHORIZATION: &str = "x-codewire-workspace-authorization";
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
@@ -205,6 +207,17 @@ impl KubernetesPlatformBridgeAuthenticator {
             provider,
         }
     }
+    fn authority_source(&self) -> AuthoritySource {
+        AuthoritySource {
+            client: self.client.clone(),
+            pool: self.pool.clone(),
+            provider: self.provider.clone(),
+            profiles: PlatformAccessProfileStore::new(
+                self.pool.clone(),
+                builtin_provider_catalog(),
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -215,42 +228,69 @@ impl PlatformBridgeAuthenticator for KubernetesPlatformBridgeAuthenticator {
         &self,
         metadata: &MetadataMap,
     ) -> Result<Arc<Self::Authority>, PlatformBridgeAuthenticationError> {
-        // Validate both complete inputs before either verifier/network call.
-        let (relay_headers, workspace_headers) = authentication_headers(metadata)?;
-        tokio::time::timeout(AUTHORITY_TIMEOUT, async {
-            // Two concurrent TokenReviews; the epoch line records their wall time.
-            let (relay, workspace) = timing::timed_count(Phase::TokenReview, 2, async {
-                tokio::try_join!(
-                    self.relay_verifier.authenticate(&relay_headers),
-                    self.workspace_verifier.authenticate(&workspace_headers),
-                )
+        // Validate complete inputs before any verifier/network call; Pod and
+        // host-placed metadata are strictly mutually exclusive.
+        match authentication_mode(metadata)? {
+            AuthenticationHeaders::Pod {
+                relay: relay_headers,
+                workspace: workspace_headers,
+            } => tokio::time::timeout(AUTHORITY_TIMEOUT, async {
+                // Two concurrent TokenReviews; the epoch line records their wall time.
+                let (relay, workspace) = timing::timed_count(Phase::TokenReview, 2, async {
+                    tokio::try_join!(
+                        self.relay_verifier.authenticate(&relay_headers),
+                        self.workspace_verifier.authenticate(&workspace_headers),
+                    )
+                })
+                .await
+                .map_err(authentication_error)?;
+                // Only these metadata-only opaque verifier results are retained.
+                let identities = Identities::new(relay, workspace, &self.relay_namespace)
+                    .map_err(runtime_auth_error)?;
+                let authority = self.authority_source();
+                let initial = identities
+                    .bounded(authority.resolve(&identities, None))
+                    .await
+                    .map_err(runtime_auth_error)?;
+                Ok(Arc::new(KubernetesPlatformRuntimeAuthority {
+                    authority,
+                    mode: RuntimeAuthorityMode::Pod {
+                        identities,
+                        initial: Box::new(initial),
+                    },
+                }))
             })
             .await
-            .map_err(authentication_error)?;
-            // Only these metadata-only opaque verifier results are retained.
-            let identities = Identities::new(relay, workspace, &self.relay_namespace)
-                .map_err(runtime_auth_error)?;
-            let authority = AuthoritySource {
-                client: self.client.clone(),
-                pool: self.pool.clone(),
-                provider: self.provider.clone(),
-                profiles: PlatformAccessProfileStore::new(
-                    self.pool.clone(),
-                    builtin_provider_catalog(),
-                ),
-            };
-            let initial = identities
-                .bounded(authority.resolve(&identities, None))
+            .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?,
+            AuthenticationHeaders::Host {
+                relay: relay_headers,
+                target,
+            } => tokio::time::timeout(AUTHORITY_TIMEOUT, async {
+                let relay = timing::timed_count(
+                    Phase::TokenReview,
+                    1,
+                    self.relay_verifier.authenticate(&relay_headers),
+                )
                 .await
-                .map_err(runtime_auth_error)?;
-            Ok(Arc::new(KubernetesPlatformRuntimeAuthority {
-                authority,
-                identities,
-                initial,
-            }))
-        })
-        .await
-        .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?
+                .map_err(authentication_error)?;
+                let identity = host::HostIdentity::new(relay, target, &self.relay_namespace)
+                    .map_err(runtime_auth_error)?;
+                let authority = self.authority_source();
+                let initial = identity
+                    .bounded(host::resolve(&authority, &identity))
+                    .await
+                    .map_err(runtime_auth_error)?;
+                Ok(Arc::new(KubernetesPlatformRuntimeAuthority {
+                    authority,
+                    mode: RuntimeAuthorityMode::Host {
+                        identity,
+                        initial: Box::new(initial),
+                    },
+                }))
+            })
+            .await
+            .map_err(|_| PlatformBridgeAuthenticationError::Unavailable)?,
+        }
     }
 
     /// The relay TokenReview alone: orchestration's service account, in the
@@ -290,15 +330,46 @@ fn relay_caller(relay: &VerifiedPodIdentity, relay_namespace: &str) -> Result<Re
     })
 }
 
-/// Captures the original verified Pod identities, finite deadline and exact
+/// Captures the original verified identities, finite deadline and exact
 /// initial database/profile/controller selection. No public constructor, wire
-/// deserializer, credential value or protected-material cache exists. Each
-/// later resolve reads every Kubernetes object again; from the initial one it
-/// takes only the environment and the Sandbox name to read under.
+/// deserializer, credential value or protected-material cache exists.
 pub struct KubernetesPlatformRuntimeAuthority {
     pub(crate) authority: AuthoritySource,
-    pub(crate) identities: Identities,
-    pub(crate) initial: Resolved,
+    pub(crate) mode: RuntimeAuthorityMode,
+}
+
+pub(crate) enum RuntimeAuthorityMode {
+    Pod {
+        identities: Identities,
+        initial: Box<Resolved>,
+    },
+    Host {
+        identity: host::HostIdentity,
+        initial: Box<host::HostResolved>,
+    },
+}
+
+impl KubernetesPlatformRuntimeAuthority {
+    pub(crate) fn environment_id(&self) -> &str {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => &initial.scope.environment_id,
+            RuntimeAuthorityMode::Host { initial, .. } => &initial.scope.environment_id,
+        }
+    }
+
+    pub(crate) fn generation(&self) -> i64 {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => initial.scope.generation,
+            RuntimeAuthorityMode::Host { initial, .. } => initial.scope.generation,
+        }
+    }
+
+    pub(crate) fn selection(&self) -> &PlatformProjectionSelection {
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => &initial.selection,
+            RuntimeAuthorityMode::Host { initial, .. } => &initial.selection,
+        }
+    }
 }
 
 #[async_trait]
@@ -332,36 +403,71 @@ impl PlatformRuntimeAuthority for KubernetesPlatformRuntimeAuthority {
     }
 
     async fn current_session(&self) -> Result<PlatformRuntimeSession, Error> {
-        let current = self
-            .identities
-            .bounded(
-                self.authority
-                    .resolve(&self.identities, Some(&self.initial)),
-            )
-            .await?;
-        if !self.initial.same_authority(&current) {
-            return Err(Error::Denied);
+        match &self.mode {
+            RuntimeAuthorityMode::Pod {
+                identities,
+                initial,
+            } => {
+                let current = identities
+                    .bounded(self.authority.resolve(identities, Some(initial)))
+                    .await?;
+                if !initial.same_authority(&current) {
+                    return Err(Error::Denied);
+                }
+                identities.ensure_live()?;
+                Ok(current.session)
+            }
+            RuntimeAuthorityMode::Host { identity, initial } => {
+                let current = identity
+                    .bounded(host::resolve(&self.authority, identity))
+                    .await?;
+                if !initial.same_authority(&current) {
+                    return Err(Error::Denied);
+                }
+                identity.ensure_live()?;
+                Ok(current.session)
+            }
         }
-        self.identities.ensure_live()?;
-        Ok(current.session)
     }
 
     async fn epoch_projection_config(
         &self,
     ) -> Result<Option<codewire_credential_broker::platform::EpochProjectionConfig>, Error> {
-        let clients = codewire_access::WorkspaceBindingClients::decode(
-            &self.initial.scope.managed_credential_clients,
-        )
-        .map_err(|_| Error::Denied)?;
-        let projection_selection_sha256 =
-            self.initial.selection.sha256().map_err(|_| Error::Denied)?;
-        Ok(Some(
-            codewire_credential_broker::platform::EpochProjectionConfig {
-                managed_credential_clients: clients.active,
-                intercepted_credential_clients: clients.intercepted,
-                projection_selection_sha256,
-            },
-        ))
+        match &self.mode {
+            RuntimeAuthorityMode::Pod { initial, .. } => {
+                let clients = codewire_access::WorkspaceBindingClients::decode(
+                    &initial.scope.managed_credential_clients,
+                )
+                .map_err(|_| Error::Denied)?;
+                let projection_selection_sha256 =
+                    initial.selection.sha256().map_err(|_| Error::Denied)?;
+                Ok(Some(
+                    codewire_credential_broker::platform::EpochProjectionConfig {
+                        managed_credential_clients: clients.active,
+                        intercepted_credential_clients: clients.intercepted,
+                        projection_selection_sha256,
+                    },
+                ))
+            }
+            RuntimeAuthorityMode::Host { initial, .. } => {
+                let projection_selection_sha256 =
+                    initial.selection.sha256().map_err(|_| Error::Denied)?;
+                let clients = match initial.profile.as_ref() {
+                    None => codewire_access::ManagedCredentialClients::default(),
+                    Some(profile) => codewire_access::ManagedCredentialClients::from_profile_slots(
+                        profile.reserved_slots(),
+                    )
+                    .map_err(|_| Error::Denied)?,
+                };
+                Ok(Some(
+                    codewire_credential_broker::platform::EpochProjectionConfig {
+                        managed_credential_clients: clients,
+                        intercepted_credential_clients: clients,
+                        projection_selection_sha256,
+                    },
+                ))
+            }
+        }
     }
 }
 
@@ -910,6 +1016,39 @@ fn platform_pod(identity: &VerifiedPodIdentity) -> Result<PlatformPodIdentity, E
     })
 }
 
+enum AuthenticationHeaders {
+    Pod {
+        relay: HeaderMap,
+        workspace: HeaderMap,
+    },
+    Host {
+        relay: HeaderMap,
+        target: host::HostTarget,
+    },
+}
+
+fn authentication_mode(
+    metadata: &MetadataMap,
+) -> Result<AuthenticationHeaders, PlatformBridgeAuthenticationError> {
+    let denied = PlatformBridgeAuthenticationError::Unauthenticated;
+    if metadata.contains_key(ASCII_WORKSPACE_AUTHORIZATION) {
+        return Err(denied);
+    }
+    let has_workspace = metadata.get_bin(WORKSPACE_AUTHORIZATION).is_some();
+    let has_host = host::has_any_host_header(metadata);
+    match (has_workspace, has_host) {
+        (true, false) => {
+            let (relay, workspace) = authentication_headers(metadata)?;
+            Ok(AuthenticationHeaders::Pod { relay, workspace })
+        }
+        (false, true) => {
+            let (relay, target) = host::host_authentication_headers(metadata)?;
+            Ok(AuthenticationHeaders::Host { relay, target })
+        }
+        _ => Err(denied),
+    }
+}
+
 fn authentication_headers(
     metadata: &MetadataMap,
 ) -> Result<(HeaderMap, HeaderMap), PlatformBridgeAuthenticationError> {
@@ -937,13 +1076,14 @@ fn authentication_headers(
     ))
 }
 
-/// Exactly one relay bearer, and no workspace authorization in either form.
+/// Exactly one relay bearer, and no workspace or host target metadata.
 fn relay_authentication_headers(
     metadata: &MetadataMap,
 ) -> Result<HeaderMap, PlatformBridgeAuthenticationError> {
     let denied = PlatformBridgeAuthenticationError::Unauthenticated;
     if metadata.contains_key(ASCII_WORKSPACE_AUTHORIZATION)
         || metadata.get_bin(WORKSPACE_AUTHORIZATION).is_some()
+        || host::has_any_host_header(metadata)
     {
         return Err(denied);
     }
@@ -1086,6 +1226,52 @@ mod relay_only_tests {
                 "{name}"
             );
         }
+
+        let mut with_host = relay_metadata();
+        with_host.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        assert!(matches!(
+            relay_authentication_headers(&with_host),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
+    }
+
+    #[test]
+    fn authentication_mode_separates_pod_and_host_headers_and_refuses_mixed() {
+        let mut host_only = relay_metadata();
+        host_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ENVIRONMENT_ID_HEADER,
+            MetadataValue::from_static("11111111-1111-4111-8111-111111111111"),
+        );
+        host_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_ID_HEADER,
+            MetadataValue::from_static("22222222-2222-4222-8222-222222222222"),
+        );
+        host_only.insert(
+            codewire_daemon_proto::CREDENTIAL_BRIDGE_HOST_GENERATION_HEADER,
+            MetadataValue::from_static("1"),
+        );
+        assert!(matches!(
+            authentication_mode(&host_only),
+            Ok(AuthenticationHeaders::Host { .. })
+        ));
+
+        let mut mixed = host_only.clone();
+        mixed.insert_bin(
+            WORKSPACE_AUTHORIZATION,
+            BinaryMetadataValue::from_bytes(b"Bearer dddd.eeee.ffff"),
+        );
+        assert!(matches!(
+            authentication_mode(&mixed),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
+
+        assert!(matches!(
+            authentication_mode(&relay_metadata()),
+            Err(PlatformBridgeAuthenticationError::Unauthenticated)
+        ));
     }
 }
 

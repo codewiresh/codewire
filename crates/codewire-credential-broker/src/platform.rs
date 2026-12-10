@@ -109,6 +109,14 @@ enum RuntimeIdentity {
         relay: PlatformPodIdentity,
         workspace: PlatformPodIdentity,
     },
+    /// The credential relay (orchestration) Pod that carries a host-placed
+    /// environment's bridge over the enrolled host's authenticated session
+    /// (#3609 slice 3b). No Kubernetes workspace Pod exists; `host_id` is the
+    /// enrolled `hosts.id` that owns the VM.
+    Host {
+        relay: PlatformPodIdentity,
+        host_id: Uuid,
+    },
     OwnerLocal {
         profile: Option<EnvironmentAccessBinding>,
         selection_sha256: [u8; 32],
@@ -130,6 +138,29 @@ impl PlatformRuntimeSession {
     ) -> Result<Self, PlatformRuntimeError> {
         let session = Self {
             identity: RuntimeIdentity::Hosted { relay, workspace },
+            context,
+            credential_owner,
+            direct_delivery,
+            identity_expires_at_unix,
+        };
+        session.validate()?;
+        Ok(session)
+    }
+
+    /// Bind current server-authorized scope to an authenticated orchestration
+    /// relay Pod and an enrolled host running a host-placed environment (#3609
+    /// slice 3b). The finite deadline comes from the verified relay token; no
+    /// workspace Pod exists.
+    pub fn host(
+        relay: PlatformPodIdentity,
+        host_id: Uuid,
+        context: GrantContext,
+        credential_owner: Owner,
+        direct_delivery: bool,
+        identity_expires_at_unix: u64,
+    ) -> Result<Self, PlatformRuntimeError> {
+        let session = Self {
+            identity: RuntimeIdentity::Host { relay, host_id },
             context,
             credential_owner,
             direct_delivery,
@@ -174,20 +205,14 @@ impl PlatformRuntimeSession {
                     return Err(PlatformRuntimeError::Denied);
                 }
                 for pod in [relay, workspace] {
-                    for value in [&pod.namespace, &pod.name] {
-                        if value.is_empty()
-                            || value.len() > 253
-                            || !value
-                                .bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
-                        {
-                            return Err(PlatformRuntimeError::Denied);
-                        }
-                    }
-                    if pod.uid.is_nil() {
-                        return Err(PlatformRuntimeError::Denied);
-                    }
+                    validate_pod_identity(pod)?;
                 }
+            }
+            RuntimeIdentity::Host { relay, host_id } => {
+                if host_id.is_nil() || self.context.placement != GrantPlacement::Platform {
+                    return Err(PlatformRuntimeError::Denied);
+                }
+                validate_pod_identity(relay)?;
             }
             RuntimeIdentity::OwnerLocal {
                 profile,
@@ -227,7 +252,26 @@ impl PlatformRuntimeSession {
         }
         Ok(())
     }
+}
 
+fn validate_pod_identity(pod: &PlatformPodIdentity) -> Result<(), PlatformRuntimeError> {
+    for value in [&pod.namespace, &pod.name] {
+        if value.is_empty()
+            || value.len() > 253
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+        {
+            return Err(PlatformRuntimeError::Denied);
+        }
+    }
+    if pod.uid.is_nil() {
+        return Err(PlatformRuntimeError::Denied);
+    }
+    Ok(())
+}
+
+impl PlatformRuntimeSession {
     /// Every coordinate of the admitted binding is fixed. For a hosted
     /// environment the authorized credentials are not: launch authority
     /// recomputes them from current state on every admission, so deleting or
@@ -244,7 +288,10 @@ impl PlatformRuntimeSession {
             allow_personal_credentials,
             authorized_credentials,
         } = &self.context;
-        let hosted = matches!(self.identity, RuntimeIdentity::Hosted { .. });
+        let hosted = matches!(
+            self.identity,
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. }
+        );
         self.identity == other.identity
             && *environment_id == other.context.environment_id
             && *environment_generation == other.context.environment_generation
@@ -605,7 +652,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
     ) -> Result<AvailableGrants, BrokerLeaseError> {
         let available = async {
             match &session.identity {
-                RuntimeIdentity::Hosted { .. } => timing::timed(
+                RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => timing::timed(
                     Phase::Grants,
                     self.profiles.evaluate_grants(&session.context),
                 )

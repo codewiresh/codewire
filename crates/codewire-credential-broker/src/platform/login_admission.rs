@@ -125,7 +125,7 @@ fn personal_login_admissible(
     // one placement; a delegation without a profile leases no provider
     // credential.
     let placement = match &session.identity {
-        RuntimeIdentity::Hosted { .. } => GrantPlacement::Platform,
+        RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => GrantPlacement::Platform,
         RuntimeIdentity::OwnerLocal {
             profile: Some(_), ..
         } => GrantPlacement::PlatformToLocal,

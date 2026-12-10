@@ -129,7 +129,7 @@ impl<A: PlatformRuntimeAuthority> PlatformBrokerLeaseProvider<A> {
         &self,
     ) -> Result<Vec<DerivedRegistryGrant>, BrokerLeaseError> {
         match &self.session.identity {
-            RuntimeIdentity::Hosted { .. } => {
+            RuntimeIdentity::Hosted { .. } | RuntimeIdentity::Host { .. } => {
                 let available = timing::timed(
                     Phase::Grants,
                     self.profiles
