@@ -36,11 +36,14 @@ radius), fit both viewports, and closed cleanly without mutating data. Full
 
 At desktop and phone widths, check that the main screen reads Name, Preset,
 Repositories, then the Resources, Credentials &amp; secrets, Privacy, Network
-policy, Ports, Tailscale, Workspace image and Runtime commands drill-in rows,
+policy, Ports, Tailscale, Workspace image, Runtime commands, Inbound channels
+(when enabled), and Isolation (at the bottom, when isolation choices are
+available, with or without a preset) drill-in rows,
 matching Edit Sandbox's modal width, row cadence, and fixed header layout.
-Opening Resources or Credentials &amp; secrets moves those fields onto a
+Opening Resources, Credentials &amp; secrets, or Isolation moves those fields onto a
 secondary screen with a fixed dialog header, Back button, and top-right close
-button. With a password manager such as 1Password or Bitwarden installed, focus
+button. Changing Isolation tier and clicking Back updates the Isolation row
+summary and keeps the selected tier on submit. With a password manager such as 1Password or Bitwarden installed, focus
 Name and check that the manager shows no fill icon or menu on it. The Ports row
 reads "No preview ports" with no ports. Open it: the screen has only Back and
 Close in the fixed header, its title is Ports, and Add adds a preview port row.

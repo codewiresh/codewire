@@ -2581,6 +2581,14 @@ impl EnvironmentCreateFormView {
         self.show_confidential_controls || self.gvisor_available
     }
 
+    pub(crate) fn isolation_summary(&self) -> String {
+        match self.isolation_tier.as_str() {
+            "gvisor" if self.gvisor_available => self.gvisor_option_label(),
+            "confidential" if self.show_confidential_controls => "Confidential".to_owned(),
+            _ => "Standard".to_owned(),
+        }
+    }
+
     pub(crate) fn visibility_selected(&self, value: &str) -> bool {
         let current = if self.visibility == "organization" {
             "organization"

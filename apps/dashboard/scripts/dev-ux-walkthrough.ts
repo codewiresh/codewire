@@ -572,7 +572,7 @@ const SANDBOX_SECTIONS = [
   "Workspace image",
   "Runtime commands",
 ] as const;
-type SandboxSection = (typeof SANDBOX_SECTIONS)[number] | "Tailscale";
+type SandboxSection = (typeof SANDBOX_SECTIONS)[number] | "Tailscale" | "Isolation";
 const sandboxSection = (page: Page, name: string) =>
   page.locator("#environment-create-card").getByRole("button", { name: new RegExp(`^${name}`) });
 const sandboxBack = (page: Page) => button(page.locator("#environment-create-card"), "Back to Sandbox settings");
@@ -580,6 +580,7 @@ async function createSectionsInOrder(page: Page): Promise<SandboxSection[]> {
   const sections: SandboxSection[] = ["Resources", "Credentials & secrets", "Privacy", "Network policy", "Ports"];
   if (await sandboxSection(page, "Tailscale").count()) sections.push("Tailscale");
   sections.push("Workspace image", "Runtime commands");
+  if (await sandboxSection(page, "Isolation").count()) sections.push("Isolation");
   return sections;
 }
 async function openSandboxSection(page: Page, name: SandboxSection): Promise<void> {

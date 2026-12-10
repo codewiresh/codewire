@@ -860,8 +860,10 @@ Target, not shipped (#6799): Create Sandbox opens a centered modal. Name is edit
 and can be regenerated. A user can choose a preset or enter settings and
 save them as a named preset. The main screen shows, in order, Name,
 Preset, resources, repositories, credentials and application secrets, then
-a Privacy summary row (shown with or without a preset) and one summary row
-each for Workspace image, Runtime commands, Network policy and Ports. Each row
+a Privacy summary row (shown with or without a preset), summary rows
+for Workspace image, Runtime commands, Network policy, Ports, and (when enabled)
+Inbound channels, and a bottom Isolation summary row (shown when isolation
+choices are available, with or without a preset). Each row
 opens its own screen with only a Back control; Back returns to the main screen
 and preserves entries. The Ports row says how many preview ports are configured,
 or that none are. Password managers do not offer to fill the Name field. The

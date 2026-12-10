@@ -1173,6 +1173,8 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
     const resourcesBtn = document.querySelector('[data-sandbox-open="resources"]')!.getBoundingClientRect();
     const privacyRow = document.querySelector('[data-sandbox-open="privacy"]')!;
     const networkRow = document.querySelector('[data-sandbox-open="network"]')!;
+    const runtimeRow = document.querySelector('[data-sandbox-open="runtime"]')!;
+    const isolationRow = document.querySelector('[data-sandbox-open="isolation"]')!;
     const gapOf = (row: Element) => {
       const name = row.querySelector(".cw-sandbox-section-name")!.getBoundingClientRect();
       const value = row.querySelector(".cw-sandbox-section-value")!.getBoundingClientRect();
@@ -1183,14 +1185,18 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
     return {
       width: card.getBoundingClientRect().width,
       reposAboveResources: repos.bottom < resourcesBtn.top,
+      isolationBelowRuntime: runtimeRow.getBoundingClientRect().bottom < isolationRow.getBoundingClientRect().top,
       privacyGapDelta: Math.abs(gapOf(privacyRow) - gapOf(networkRow)),
+      isolationGapDelta: Math.abs(gapOf(isolationRow) - gapOf(networkRow)),
       privacyIconHref: privacyUse?.getAttribute("href") || "",
       privacyIconSize: Math.min(privacySvg.width, privacySvg.height),
     };
   });
   expect(Math.abs(createChecks.width - editRowGapDelta.width)).toBeLessThanOrEqual(1);
   expect(createChecks.reposAboveResources).toBe(true);
+  expect(createChecks.isolationBelowRuntime).toBe(true);
   expect(createChecks.privacyGapDelta).toBeLessThanOrEqual(0.5);
+  expect(createChecks.isolationGapDelta).toBeLessThanOrEqual(0.5);
   expect(createChecks.privacyIconHref).toBe("../../assets/icons.svg#icon-eye-off");
   expect(createChecks.privacyIconSize).toBeGreaterThanOrEqual(11);
 
@@ -1210,6 +1216,67 @@ test("tailscale popover aligns columns without overflow or blue border, and Edit
   await expect(page.locator('[data-sandbox-detail="sources"]')).toBeVisible();
   await page.locator("[data-sandbox-back]").click();
   await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+
+  const isolationBtn = page.locator('[data-sandbox-open="isolation"]');
+  await expect(isolationBtn).toBeVisible();
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("Standard");
+  await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeHidden();
+  await isolationBtn.click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Isolation");
+  await expect(page.locator('[data-sandbox-detail="isolation"]')).toBeVisible();
+  await expect(page.locator('[data-sandbox-detail="isolation"] [data-sandbox-detail-heading]')).toBeHidden();
+  await page.locator("#environment-isolation-tier").selectOption("gvisor");
+  await page.locator("[data-sandbox-back]").click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Create Sandbox");
+  await expect(isolationBtn).toBeFocused();
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+  const submittedIsolation = await page.locator("[data-environment-form]").evaluate(
+    (form: HTMLFormElement) => new FormData(form).get("isolation_tier"),
+  );
+  expect(submittedIsolation).toBe("gvisor");
+});
+
+test("Create Sandbox Isolation secondary screen stays active under presets and updates on snapshot/host constraints", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  await page.goto(`${origin}/reference/fixtures/create-sandbox-snapshot.html`);
+
+  const runtimeBtn = page.locator('[data-sandbox-open="runtime"]');
+  const isolationBtn = page.locator('[data-sandbox-open="isolation"]');
+  await expect(runtimeBtn).toBeVisible();
+  await expect(isolationBtn).toBeVisible();
+  const order = await page.evaluate(() => {
+    const runtime = document.querySelector('[data-sandbox-open="runtime"]')!.getBoundingClientRect();
+    const isolation = document.querySelector('[data-sandbox-open="isolation"]')!.getBoundingClientRect();
+    return isolation.top > runtime.bottom;
+  });
+  expect(order).toBe(true);
+
+  // Snapshot selected by default disables Confidential while allowing gVisor.
+  await isolationBtn.click();
+  await expect(page.locator("[data-sandbox-settings-title]")).toHaveText("Isolation");
+  await expect(page.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
+  await page.locator("#environment-isolation-tier").selectOption("gvisor");
+  await page.locator("[data-sandbox-back]").click();
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+
+  // Selecting a preset hides manual fieldsets while keeping Isolation visible and active.
+  await page.locator("#environment-preset").selectOption("preset-compute");
+  await expect(runtimeBtn).toBeHidden();
+  await expect(isolationBtn).toBeVisible();
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("gVisor (50% off compute)");
+
+  // Switching placement to an enrolled host resets isolation to Standard and updates the summary.
+  await page.locator("#environment-placement").selectOption("host:host-1");
+  await expect(isolationBtn.locator("[data-sandbox-summary]")).toHaveText("Standard");
+  await isolationBtn.click();
+  await expect(page.locator('#environment-isolation-tier option[value="gvisor"]')).toBeDisabled();
+  await expect(page.locator('#environment-isolation-tier option[value="confidential"]')).toBeDisabled();
+  await page.locator("[data-sandbox-back]").click();
+  const submitted = await page.locator("[data-environment-form]").evaluate(
+    (form: HTMLFormElement) => new FormData(form).get("isolation_tier"),
+  );
+  expect(submitted).toBe("standard");
 });
 
 test("sidebar VM metadata keeps equal spacing and ellipsis indicators render unsquished", async ({ page }) => {

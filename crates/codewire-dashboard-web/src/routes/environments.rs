@@ -3809,6 +3809,9 @@ mod tests {
         .render()
         .unwrap();
         assert!(!hidden.contains("environment-isolation-tier"));
+        assert!(!hidden.contains("data-sandbox-open=\"isolation\""));
+        assert!(hidden.contains("data-create-isolation hidden"));
+        assert!(hidden.contains(r#"<input type="hidden" name="isolation_tier" value="standard">"#));
 
         form.show_confidential_controls = true;
         let visible = EnvironmentCreateFormTemplate {
@@ -3818,10 +3821,14 @@ mod tests {
         .render()
         .unwrap();
         assert!(visible.contains("environment-isolation-tier"));
+        assert!(visible.contains("data-sandbox-open=\"isolation\""));
+        assert!(visible.contains("data-sandbox-detail=\"isolation\""));
+        assert!(!visible.contains("data-create-isolation hidden"));
         assert!(!visible.contains(r#"value="gvisor""#));
 
         form.show_confidential_controls = false;
         form.gvisor_available = true;
+        form.isolation_tier = "gvisor".to_owned();
         let gvisor_only = EnvironmentCreateFormTemplate {
             organization: &organization,
             form: &form,
@@ -3829,8 +3836,23 @@ mod tests {
         .render()
         .unwrap();
         assert!(gvisor_only.contains("environment-isolation-tier"));
+        assert!(gvisor_only.contains("data-sandbox-open=\"isolation\""));
         assert!(gvisor_only.contains(r#"value="gvisor""#));
+        assert!(gvisor_only.contains(
+            "<span class=\"cw-sandbox-section-name\">Isolation</span> <span class=\"cw-sandbox-section-value\" data-sandbox-summary>gVisor (50% off compute)</span>"
+        ));
         assert!(!gvisor_only.contains(r#"value="confidential""#));
+
+        form.options_loading = true;
+        let loading = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &form,
+        }
+        .render()
+        .unwrap();
+        assert!(loading.contains("data-create-isolation hidden"));
+        assert!(!loading.contains("data-sandbox-open=\"isolation\""));
+        assert_eq!(loading.matches("name=\"isolation_tier\"").count(), 1);
     }
 
     #[test]
@@ -6135,7 +6157,8 @@ mod tests {
 
     #[test]
     fn create_form_places_optional_options_outside_manual_fieldset_as_primary() {
-        let form = default_create_form("csrf-token".to_owned(), true);
+        let mut form = default_create_form("csrf-token".to_owned(), true);
+        form.gvisor_available = true;
         let organization = OrganizationContext {
             id: "organization-id".to_owned(),
             name: "Organization".to_owned(),
@@ -6143,7 +6166,7 @@ mod tests {
             can_admin: true,
             agent_chat: false,
             automations: false,
-            gvisor_environments: false,
+            gvisor_environments: true,
             tailscale: false,
             cloud_activation_pending: false,
             assistant_channels: false,
@@ -6164,8 +6187,8 @@ mod tests {
 
         // Main screen order (docs/journeys/sandbox-settings.md): Name, Preset,
         // Repositories, Resources drill-in, Credentials & secrets drill-in,
-        // Privacy, then Network policy, Ports, Workspace image and Runtime
-        // commands.
+        // Privacy, Network policy, Ports, Workspace image, Runtime commands,
+        // then Isolation at the bottom outside both manual fieldsets.
         let at = |marker: &str| {
             html.find(marker)
                 .unwrap_or_else(|| panic!("missing {marker}"))
@@ -6176,6 +6199,7 @@ mod tests {
         let optional = at("<div class=\"cw-create-stack\" data-create-optional-options>");
         let second_manual = optional + html[optional..].find(manual).expect("second fieldset");
         let second_close = second_manual + html[second_manual..].find("</fieldset>").unwrap();
+        let isolation = at("<div class=\"cw-create-stack\" data-create-isolation>");
         let order = [
             at("id=\"environment-name\""),
             at("id=\"environment-preset\""),
@@ -6197,6 +6221,11 @@ mod tests {
             at("data-sandbox-detail=\"image\""),
             at("data-sandbox-detail=\"ports\""),
             second_close,
+            isolation,
+            at("data-sandbox-open=\"isolation\""),
+            at("data-sandbox-detail=\"isolation\""),
+            at("id=\"isolation-tier-title\""),
+            at("id=\"environment-isolation-tier\""),
         ];
         assert!(
             order.windows(2).all(|pair| pair[0] < pair[1]),
@@ -6212,6 +6241,7 @@ mod tests {
             ("Runtime commands", "Not set"),
             ("Network policy", "Hosted default"),
             ("Ports", "No preview ports"),
+            ("Isolation", "Standard"),
         ] {
             assert!(
                 html.contains(&format!(
@@ -6221,6 +6251,7 @@ mod tests {
             );
         }
         assert!(html.contains("<h3 id=\"ports-title\" data-sandbox-detail-heading>Ports</h3>"));
+        assert!(html.contains("<div class=\"cw-create-panel-heading\" data-sandbox-detail-heading><h3 id=\"isolation-tier-title\">Isolation</h3></div>"));
     }
 
     #[test]

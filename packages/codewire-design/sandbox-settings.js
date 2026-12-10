@@ -145,6 +145,10 @@
           const choice = form.querySelector('[name="tailscale_selection"]:checked');
           summary.textContent = choice?.closest("label")?.querySelector("[data-tailscale-option-name]")?.textContent || "Off";
         }
+        if (opener.dataset.sandboxOpen === "isolation") {
+          const select = form.elements.namedItem("isolation_tier");
+          summary.textContent = (select instanceof HTMLSelectElement && select.selectedOptions[0]?.textContent?.trim()) || "Standard";
+        }
         if (opener.dataset.sandboxOpen === "privacy") {
           const choice = form.querySelector('[name="visibility"]:checked');
           const isOrg = choice?.value === "organization";
@@ -190,6 +194,9 @@
       const isolationSelect = form.elements.namedItem("isolation_tier");
       if (isolationSelect instanceof HTMLSelectElement) {
         for (const option of isolationSelect.options) {
+          if (option.value === "confidential" && !option.dataset.baseDisabled) {
+            option.dataset.baseDisabled = String(option.disabled);
+          }
           if (option.value === "gvisor" || option.value === "confidential") {
             if (isHost) {
               option.disabled = true;
@@ -206,7 +213,7 @@
       return isHost;
     }
 
-    function syncSnapshotConstraints() {
+    function syncSnapshotConstraints(isHost) {
       const snapshotSelect = form.elements.namedItem("source_snapshot_id");
       const selectedOption = snapshotSelect instanceof HTMLSelectElement
         ? snapshotSelect.options[snapshotSelect.selectedIndex]
@@ -257,7 +264,7 @@
           if (!confidentialOption.dataset.baseDisabled) {
             confidentialOption.dataset.baseDisabled = String(confidentialOption.disabled);
           }
-          confidentialOption.disabled = hasSnapshot || confidentialOption.dataset.baseDisabled === "true";
+          confidentialOption.disabled = isHost || hasSnapshot || confidentialOption.dataset.baseDisabled === "true";
           if (hasSnapshot && isolationSelect.value === "confidential") {
             isolationSelect.value = "standard";
           }
@@ -287,13 +294,17 @@
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
       const isHost = syncPlacementConstraints();
-      const hasSnapshot = syncSnapshotConstraints();
+      const hasSnapshot = syncSnapshotConstraints(isHost);
       const screens = getScreens();
       const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
       for (const custom of customs) {
         custom.disabled = chosen;
         // A fieldset with only overview rows has nothing to show on a detail screen.
         custom.hidden = chosen || Boolean(current && !custom.contains(active));
+      }
+      const isolationWrap = form.querySelector("[data-create-isolation]");
+      if (isolationWrap && isolationWrap.querySelector("[data-sandbox-detail]")) {
+        isolationWrap.hidden = Boolean(current && !isolationWrap.contains(active));
       }
       form.dataset.sandboxDetailActive = current;
       for (const primary of form.querySelectorAll("[data-sandbox-primary]")) primary.hidden = Boolean(current);
@@ -442,7 +453,7 @@
     form.addEventListener("input", refreshDescriptions);
     form.addEventListener("codewire:form-structure-edited", refreshDescriptions);
     form.addEventListener("change", (event) => {
-      if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id") render();
+      if (event.target.name === "preset_id" || event.target.name === "source_snapshot_id" || event.target.name === "placement") render();
       else refreshDescriptions();
     });
     form.addEventListener("invalid", (event) => {

@@ -387,6 +387,7 @@
       if (form.querySelector("[data-create-snapshot]")) regions.push("[data-create-snapshot]");
       if (form.querySelector("[data-sandbox-network-options]")) regions.push("[data-sandbox-network-options]");
       if (form.querySelector("[data-sandbox-tailscale-options]")) regions.push("[data-sandbox-tailscale-options]");
+      if (form.querySelector("[data-create-isolation]")) regions.push("[data-create-isolation]");
       const updates = regions.map((selector) => {
         const current = form.querySelectorAll(selector);
         const next = replacement.querySelectorAll(selector);

@@ -136,7 +136,6 @@
                   </fieldset>
                 </section>
               </section>
-              <input type="hidden" name="isolation_tier" value="standard">
             </div>
             <div class="cw-sandbox-overview" data-sandbox-overview>
               <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="privacy">
@@ -202,6 +201,25 @@
                 <ul class="cw-port-rows cw-sandbox-list-box" data-app-port-rows><li class="cw-empty-inline" data-empty-app-ports>No preview ports configured</li></ul>
               </section>
             </fieldset>
+            <div class="cw-create-stack" data-create-isolation>
+              <div class="cw-sandbox-overview" data-sandbox-overview>
+                <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="isolation">
+                  <span class="cw-sandbox-section-name">Isolation</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Standard</span>
+                  <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+                </button>
+              </div>
+              <section class="cw-sandbox-inline" data-sandbox-detail="isolation" aria-labelledby="isolation-tier-title">
+                <div class="cw-create-panel-heading" data-sandbox-detail-heading><h3 id="isolation-tier-title">Isolation</h3></div>
+                <div class="cw-field">
+                  <label class="cw-label" for="environment-isolation-tier">Isolation tier</label>
+                  <select class="cw-select" id="environment-isolation-tier" name="isolation_tier">
+                    <option value="standard" selected>Standard</option>
+                    <option value="gvisor">gVisor (50% off compute)</option>
+                    <option value="confidential">Confidential</option>
+                  </select>
+                </div>
+              </section>
+            </div>
             <div class="cw-create-draft-tools" data-sandbox-primary><button class="cw-button cw-button--outline" type="button" data-restore-create-draft hidden>Restore saved draft</button><p class="cw-field-help" data-create-draft-status></p></div>
           </div>
           <footer class="cw-drawer-footer" data-create-footer><button class="cw-button cw-button--accent cw-button--pill" type="submit"><span class="cw-submit-idle">Create Sandbox</span><span class="cw-submit-busy">Creating…</span></button></footer>

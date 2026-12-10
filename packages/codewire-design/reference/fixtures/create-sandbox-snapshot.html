@@ -93,19 +93,6 @@
           </div>
         </fieldset>
 
-        <div class="cw-create-stack" data-create-optional-options data-sandbox-primary>
-          <section class="cw-create-panel" aria-labelledby="isolation-tier-title">
-            <div class="cw-create-panel-heading"><h3 id="isolation-tier-title">Isolation</h3></div>
-            <div class="cw-field">
-              <select class="cw-select" id="environment-isolation-tier" name="isolation_tier" aria-label="Isolation tier">
-                <option value="standard" selected>Standard</option>
-                <option value="gvisor">gVisor (50% off compute)</option>
-                <option value="confidential">Confidential</option>
-              </select>
-            </div>
-          </section>
-        </div>
-
         <fieldset class="cw-sandbox-manual" data-sandbox-manual aria-label="Custom image and runtime">
           <div class="cw-sandbox-overview" data-sandbox-overview>
             <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="image">
@@ -132,6 +119,26 @@
             </div>
           </details>
         </fieldset>
+
+        <div class="cw-create-stack" data-create-isolation>
+          <div class="cw-sandbox-overview" data-sandbox-overview>
+            <button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="isolation">
+              <span class="cw-sandbox-section-name">Isolation</span> <span class="cw-sandbox-section-value" data-sandbox-summary>Standard</span>
+              <svg class="cw-icon cw-sandbox-section-chevron" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-right"/></svg>
+            </button>
+          </div>
+          <section class="cw-sandbox-inline" data-sandbox-detail="isolation" aria-labelledby="isolation-tier-title">
+            <div class="cw-create-panel-heading" data-sandbox-detail-heading><h3 id="isolation-tier-title">Isolation</h3></div>
+            <div class="cw-field">
+              <label class="cw-label" for="environment-isolation-tier">Isolation tier</label>
+              <select class="cw-select" id="environment-isolation-tier" name="isolation_tier">
+                <option value="standard" selected>Standard</option>
+                <option value="gvisor">gVisor (50% off compute)</option>
+                <option value="confidential">Confidential</option>
+              </select>
+            </div>
+          </section>
+        </div>
       </div>
 
       <footer class="cw-drawer-footer" data-create-footer>
