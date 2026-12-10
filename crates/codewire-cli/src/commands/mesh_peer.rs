@@ -721,4 +721,20 @@ mod tests {
         assert!(rendered.contains("host-vm"));
         assert!(rendered.contains("ports"));
     }
+
+    #[test]
+    fn network_nodes_parses_without_org_for_in_sandbox_use() {
+        use clap::Parser;
+        let cli = crate::commands::Cli::try_parse_from(["cw", "network", "nodes"])
+            .expect("cw network nodes must parse without --org inside a Sandbox");
+        match cli.command {
+            crate::commands::Command::Network { command } => match command {
+                crate::commands::NetworkCommand::Nodes(args) => {
+                    assert!(args.org.is_none());
+                }
+                other => panic!("unexpected network subcommand: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

@@ -1573,8 +1573,12 @@ pub(crate) struct NetworkUseArgs {
 pub(crate) struct NetworkNodesArgs {
     #[arg(long = "mesh-url", help = "Mesh base URL override")]
     mesh_url: Option<String>,
-    #[arg(long, value_name = "ORG_ID", help = "Exact organization ID to inspect")]
-    org: String,
+    #[arg(
+        long,
+        value_name = "ORG_ID",
+        help = "Exact organization ID to inspect (inferred automatically inside a Sandbox)"
+    )]
+    org: Option<String>,
     #[arg(long, help = "Network to list")]
     network: Option<String>,
     #[arg(long, help = "List nodes across all visible networks")]

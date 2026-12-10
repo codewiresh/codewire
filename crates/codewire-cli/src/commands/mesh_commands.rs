@@ -400,7 +400,12 @@ pub(crate) async fn handle_network_command(
             {
                 return Ok(());
             }
-            let org_id = trimmed_required(&args.org, "organization ID")?;
+            let org_id = trimmed_required(
+                args.org
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("--org <ORG_ID> is required"))?,
+                "organization ID",
+            )?;
             if args.all
                 && args
                     .network

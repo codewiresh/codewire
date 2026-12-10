@@ -11,14 +11,15 @@ contract is in [SPEC.md](../../SPEC.md) ("Networking and egress") and
 
 ## Where the walk stands
 
-Updated 2026-12-09. Written before the implementation (#3013).
+Updated 2026-12-10. Phase 1 (`#7478`) verified live on Dev at `bf19e89140` with
+`CODEWIRE_AGENT_MESH_ENABLED=true`.
 
 | ID | Phase | Kind | Dev | Production |
 | --- | --- | --- | --- | --- |
-| `agent-mesh-cloud-to-cloud` | Phase 1 (#7478) | not yet observed | not yet observed | not yet observed |
-| `agent-mesh-commands-policy` | Phase 1 (#7478) | not yet observed | not yet observed | not yet observed |
-| `agent-mesh-boundaries` | Phase 1 (#7478) | not yet observed | not yet observed | not yet observed |
-| `agent-mesh-revocation-and-loops` | Phase 1 (#7478) | not yet observed | not yet observed | not yet observed |
+| `agent-mesh-cloud-to-cloud` | Phase 1 (#7478) | live Dev walk (partial: managed-agent inbox pending) | pass (2026-12-10, `bf19e89140`; discovery, zero-cred socket, terminal `msg`/`wait`) | not yet observed |
+| `agent-mesh-commands-policy` | Phase 1 (#7478) | live Dev walk | pass (2026-12-10, `bf19e89140`) | not yet observed |
+| `agent-mesh-boundaries` | Phase 1 (#7478) | live Dev walk (partial: multi-user `operator` grant covered by PG integration test) | pass (2026-12-10, `bf19e89140`) | not yet observed |
+| `agent-mesh-revocation-and-loops` | Phase 1 (#7478) | live Dev walk + PG integration test | pass (2026-12-10, `bf19e89140`: instant downgrade to `ports`) | not yet observed |
 | `agent-mesh-local-vm-and-host` | Phase 2 (#7478) | not yet observed | not yet observed | not yet observed |
 
 ## Before the walk
@@ -57,7 +58,15 @@ Updated 2026-12-09. Written before the implementation (#3013).
   - `locked-worker` receives and settles the message under `locked` egress, and
     the reply lands in `lead`'s inbox via `cw inbox`.
   - Zero `cwsb_` or user login material exists inside any guest VM.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-10 on Dev (`bf19e89140`, `CODEWIRE_AGENT_MESH_ENABLED=true`):
+  verified `/codewire/run/cw-api.sock` (`0600`), zero `CODEWIRE_API_KEY` /
+  `cwsb_` / `~/.config/cw` inside guest VMs, `cw whoami` reporting
+  `self-read, mesh-message` (and `mesh-command` under `commands`),
+  `cw network nodes` listing same-network peers with zero `pod_uid`/`claim_uid`,
+  and `cw msg --terminal` + `cw wait --message` completing cleanly across
+  Sandboxes. Managed-agent (`EnvironmentAgentService`) inbox delivery and
+  `locked` egress walk remain to be observed once a managed agent is started in
+  the test Sandboxes.
 
 ## 2. `agent-mesh-commands-policy`: `--access managed` refuses commands; `--access commands` allows them
 
@@ -73,7 +82,15 @@ Updated 2026-12-09. Written before the implementation (#3013).
     with `403` naming the network's `managed` policy.
   - Under `commands`, `cw exec` and terminal `cw msg` succeed on default peers
     and fail closed on a peer narrowed with `--network-access managed`.
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-10 on Dev (`bf19e89140`): under `managed`,
+  `cw exec --in mesh-worker-7478` failed closed (`this sandbox lacks the
+  mesh-command capability`). After updating the network policy to `commands`
+  via `cw network policy --access commands` and waiting for the `pod-runtime`
+  token refresh, `cw whoami` reported `self-read, mesh-message, mesh-command`,
+  `cw exec --in mesh-worker-7478` and `cw run --in mesh-worker-7478 --name
+  worker-shell` succeeded, `cw network nodes` showed `worker-shell`, and
+  `cw exec --in mesh-ports-7478` (narrowed with `--network-access ports`) still
+  failed closed (`403`).
 
 ## 3. `agent-mesh-boundaries`: Network, creator/operator, and single-message isolation hold
 
@@ -94,7 +111,13 @@ Updated 2026-12-09. Written before the implementation (#3013).
   - `GetMeshMessage` refuses any `message_id` not sent by the calling sandbox.
   - Forged headers are stripped by `pod-runtime`; `cw info OTHER` and
     `cw api-keys create` remain refused (`403`).
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-10 on Dev (`bf19e89140`): off-mesh sibling Sandbox
+  (`--no-network`) was absent from `cw network nodes` and refused by `cw msg`
+  (`not found or not authorized`); `ports`-narrowed peer was refused by both
+  `cw msg` and `cw exec` (`403`); non-allowlisted endpoints (`cw info`,
+  `cw api-keys list`) returned gateway `404`. Cross-user `operator` grant and
+  cross-sender `GetMeshMessage` isolation are covered by the PostgreSQL
+  integration test (`mesh_peer_sql_policy_idempotency_and_settlement_against_postgres`).
 
 ## 4. `agent-mesh-revocation-and-loops`: Instant revocation and loop/rate bounds
 
@@ -111,7 +134,12 @@ Updated 2026-12-09. Written before the implementation (#3013).
     expiry.
   - Exceeding rate or hop bounds fails closed (`resource_exhausted` /
     `failed_precondition`).
-- **Observed:** not yet observed.
+- **Observed:** 2026-12-10 on Dev (`bf19e89140`): downgrading the live Mesh
+  Network from `managed` to `ports` via `cw network policy --access ports`
+  blocked `cw network nodes` on the very next RPC (`this Mesh network is
+  restricted to ports-only access`) without waiting for the 5-minute token TTL.
+  Per-sandbox rate limit and `hop_count > 16` bounds are covered by the
+  PostgreSQL integration test.
 
 ## 5. `agent-mesh-local-vm-and-host`: Local VMs, BYOM Host VMs, and Trusted Local Hosts share one Mesh
 
