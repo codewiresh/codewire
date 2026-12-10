@@ -37,6 +37,16 @@
         {% if !form.name_error.is_empty() %}<p class="cw-field-error" id="environment-name-error" role="alert">{{ form.name_error }}</p>{% endif %}
       </div>
 
+      <div class="cw-field" data-create-placement data-sandbox-primary>
+        <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-placement">Placement</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="/{{ organization.slug }}/hosts/">Manage hosts</a></div>
+        <select class="cw-select" id="environment-placement" name="placement"{% if form.options_loading %} disabled{% endif %}{% if !form.placement_error.is_empty() %} aria-invalid="true" aria-describedby="environment-placement-error"{% endif %}>
+          <option value=""{% if form.placement.is_empty() %} selected{% endif %}>Cloud (Codewire)</option>
+          {% for host in form.hosts %}<option value="host:{{ host.id }}"{% if form.placement_is_host(host.id) %} selected{% endif %}{% if !host.selectable %} disabled{% endif %}>{{ host.label() }}</option>{% endfor %}
+        </select>
+        <p class="cw-field-help" data-placement-host-help{% if !form.has_selected_host_placement() %} hidden{% endif %}>Runs on your enrolled host via the local VM runtime (no cloud compute credit used). Uses the host's default image and network; public HTTPS repositories are supported.</p>
+        {% if !form.placement_error.is_empty() %}<p class="cw-field-error" id="environment-placement-error" role="alert">{{ form.placement_error }}</p>{% endif %}
+      </div>
+
       <div class="cw-field" data-create-preset data-sandbox-primary>
         <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="{{ organization.presets_url }}">Manage presets</a></div>
         <select class="cw-select" id="environment-preset" name="preset_id"{% if form.options_loading %} disabled{% endif %}>

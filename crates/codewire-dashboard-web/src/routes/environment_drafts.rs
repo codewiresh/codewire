@@ -502,6 +502,7 @@ mod tests {
                         "/ListMeshNetworkSummaries",
                         "/ListTailscaleConnections",
                         "/ListSnapshots",
+                        "/ListHosts",
                         // Credit and public gVisor discount, read with the choices for Create.
                         "/GetBillingOverview",
                         "/GetPublicRates"

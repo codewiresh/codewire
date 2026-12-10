@@ -2308,6 +2308,7 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) options_loading: bool,
     pub(crate) expanded: bool,
     pub(crate) name: String,
+    pub(crate) placement: String,
     pub(crate) preset_id: String,
     pub(crate) source_snapshot_id: String,
     pub(crate) snapshot_query: String,
@@ -2345,7 +2346,9 @@ pub(crate) struct EnvironmentCreateFormView {
     pub(crate) app_ports: Vec<EnvironmentAppPortFormRow>,
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
+    pub(crate) hosts: Vec<crate::hosts_connect::PlacementHostOption>,
     pub(crate) sources: EnvironmentSourceFieldsView,
+    pub(crate) placement_error: String,
     pub(crate) snapshot_error: String,
     pub(crate) repo_error: String,
     pub(crate) image_error: String,
@@ -2619,8 +2622,17 @@ impl EnvironmentCreateFormView {
             .unwrap_or(0)
     }
 
+    pub(crate) fn has_selected_host_placement(&self) -> bool {
+        self.placement.starts_with("host:")
+    }
+
+    pub(crate) fn placement_is_host(&self, id: &str) -> bool {
+        self.placement.strip_prefix("host:") == Some(id)
+    }
+
     pub(crate) fn has_non_source_errors(&self) -> bool {
-        !self.snapshot_error.is_empty()
+        !self.placement_error.is_empty()
+            || !self.snapshot_error.is_empty()
             || !self.repo_error.is_empty()
             || !self.image_error.is_empty()
             || !self.name_error.is_empty()

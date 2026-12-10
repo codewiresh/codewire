@@ -41,6 +41,15 @@
               <label class="cw-label" for="environment-name">Name</label>
               <div class="cw-input-group"><input class="cw-input" id="environment-name" name="name" value="amber-cedar" maxlength="128" placeholder="Sandbox name" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-refresh"/></svg></button></div>
             </div>
+            <div class="cw-field" data-create-placement data-sandbox-primary>
+              <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-placement">Placement</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="hosts.html">Manage hosts</a></div>
+              <select class="cw-select" id="environment-placement" name="placement">
+                <option value="" selected>Cloud (Codewire)</option>
+                <option value="host:host-1">nj (Linux x86-64 · Online)</option>
+                <option value="host:host-2" disabled>studio-mac (macOS Apple silicon · Offline)</option>
+              </select>
+              <p class="cw-field-help" data-placement-host-help hidden>Runs on your enrolled host via the local VM runtime (no cloud compute credit used). Uses the host's default image and network; public HTTPS repositories are supported.</p>
+            </div>
             <div class="cw-field" data-create-preset data-sandbox-primary>
               <div class="cw-sandbox-preset-label"><label class="cw-label" for="environment-preset">Preset</label><a class="cw-button cw-button--outline cw-button--pill cw-button--small" href="index.html">Manage presets</a></div>
               <select class="cw-select" id="environment-preset" name="preset_id"><option value="">No preset</option></select>

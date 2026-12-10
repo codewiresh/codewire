@@ -34,6 +34,7 @@ const UNARY_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) struct EnvironmentCreateOptions {
     pub(crate) presets: Vec<EnvironmentPresetOption>,
     pub(crate) snapshots: Vec<crate::snapshot_connect::SnapshotRow>,
+    pub(crate) hosts: Vec<crate::hosts_connect::PlacementHostOption>,
     pub(crate) network_policies: Option<crate::network_policies_connect::PolicyList>,
     pub(crate) mesh_networks: Vec<crate::mesh_connect::MeshNetworkSummaryRow>,
     pub(crate) tailscale_connections: Option<crate::tailscale_connect::TailscaleConnectionsList>,
@@ -352,7 +353,8 @@ pub(crate) async fn create_options(
     // own short budget and never fails the choices.
     let tailscale_cookie = cookie.clone();
     let mesh_cookie = cookie.clone();
-    let snapshot_cookie = cookie;
+    let snapshot_cookie = cookie.clone();
+    let host_cookie = cookie;
     let (
         setup,
         sources,
@@ -362,6 +364,7 @@ pub(crate) async fn create_options(
         mesh_networks,
         tailscale_connections,
         snapshots,
+        hosts,
     ) = tokio::join!(
         setup_client.get_environment_create_options(GetEnvironmentCreateOptionsRequest {
             org_id: org_id.to_owned(),
@@ -392,6 +395,11 @@ pub(crate) async fn create_options(
                 .into_iter()
                 .filter(|snapshot| snapshot.is_ready)
                 .collect::<Vec<_>>()
+        },
+        async move {
+            crate::hosts_connect::placement_options(state, host_cookie, org_id)
+                .await
+                .unwrap_or_default()
         },
     );
     let setup = setup?.into_owned();
@@ -456,6 +464,7 @@ pub(crate) async fn create_options(
     Ok(EnvironmentCreateOptions {
         presets,
         snapshots,
+        hosts,
         network_policies: network_policies.ok(),
         mesh_networks,
         tailscale_connections,

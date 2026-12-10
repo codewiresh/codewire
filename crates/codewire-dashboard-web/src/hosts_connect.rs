@@ -9,6 +9,72 @@ use connectrpc::{ConnectError, client::ClientConfig};
 
 use crate::{organization_connect::past_time, state::AppState, transport::BrowserTransport};
 
+/// One host as the Create Sandbox placement selector shows it (#3609).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacementHostOption {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) platform: &'static str,
+    /// Online, Offline, Not offering VMs, or Update host agent.
+    pub(crate) status_label: &'static str,
+    pub(crate) selectable: bool,
+}
+
+impl PlacementHostOption {
+    pub(crate) fn label(&self) -> String {
+        format!("{} ({} · {})", self.name, self.platform, self.status_label)
+    }
+}
+
+/// Non-revoked hosts of the organization, ready for the Create Sandbox
+/// placement picker. Selectable hosts appear first, then by name.
+pub(crate) async fn placement_options(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+) -> Result<Vec<PlacementHostOption>, ConnectError> {
+    let response = HostServiceClient::new(transport(state, cookie), client_config(state))
+        .list_hosts(ListHostsRequest {
+            org_id: org_id.to_owned(),
+            ..Default::default()
+        })
+        .await?
+        .into_owned();
+    let mut options: Vec<PlacementHostOption> = response
+        .hosts
+        .iter()
+        .filter(|host| host.state.as_known() != Some(HostState::HOST_STATE_REVOKED))
+        .map(placement_host_option)
+        .collect();
+    options.sort_by(|a, b| (!a.selectable, &a.name).cmp(&(!b.selectable, &b.name)));
+    Ok(options)
+}
+
+fn placement_host_option(host: &Host) -> PlacementHostOption {
+    let online = host.state.as_known() == Some(HostState::HOST_STATE_ONLINE);
+    let platform = match host.platform.as_known() {
+        Some(HostPlatform::HOST_PLATFORM_LINUX_X86_64_KVM) => "Linux x86-64",
+        Some(HostPlatform::HOST_PLATFORM_DARWIN_ARM64_VZ) => "macOS Apple silicon",
+        _ => "Unknown",
+    };
+    let (status_label, selectable) = if !online {
+        ("Offline", false)
+    } else if !host.provide {
+        ("Not offering VMs", false)
+    } else if host.capability_version < 2 {
+        ("Update host agent", false)
+    } else {
+        ("Online", true)
+    };
+    PlacementHostOption {
+        id: host.id.clone(),
+        name: host.name.clone(),
+        platform,
+        status_label,
+        selectable,
+    }
+}
+
 /// One host as the page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostRow {

@@ -142,6 +142,41 @@
       }
     }
 
+    function syncPlacementConstraints() {
+      const placementSelect = form.elements.namedItem("placement");
+      const isHost = Boolean(
+        placementSelect instanceof HTMLSelectElement && placementSelect.value.startsWith("host:")
+      );
+      const placementHelp = form.querySelector("[data-placement-host-help]");
+      if (placementHelp instanceof HTMLElement) placementHelp.hidden = !isHost;
+
+      const snapshotSelect = form.elements.namedItem("source_snapshot_id");
+      if (snapshotSelect instanceof HTMLSelectElement) {
+        if (isHost && snapshotSelect.value) snapshotSelect.value = "";
+        if (form.dataset.createOptionsLoading !== "true") {
+          snapshotSelect.disabled = isHost;
+        }
+      }
+
+      const isolationSelect = form.elements.namedItem("isolation_tier");
+      if (isolationSelect instanceof HTMLSelectElement) {
+        for (const option of isolationSelect.options) {
+          if (option.value === "gvisor" || option.value === "confidential") {
+            if (isHost) {
+              option.disabled = true;
+            } else if (option.value === "gvisor") {
+              option.disabled = false;
+            }
+          }
+        }
+        if (isHost && isolationSelect.value !== "standard") {
+          isolationSelect.value = "standard";
+        }
+      }
+
+      return isHost;
+    }
+
     function syncSnapshotConstraints() {
       const snapshotSelect = form.elements.namedItem("source_snapshot_id");
       const selectedOption = snapshotSelect instanceof HTMLSelectElement
@@ -222,6 +257,7 @@
       prepareDynamic();
       const preset = form.elements.namedItem("preset_id");
       const chosen = Boolean(preset?.value);
+      const isHost = syncPlacementConstraints();
       const hasSnapshot = syncSnapshotConstraints();
       const screens = getScreens();
       const active = screens.find((screen) => screen.dataset.sandboxDetail === current);
@@ -238,7 +274,7 @@
       const footer = form.querySelector("[data-create-footer]");
       footer.toggleAttribute("data-sandbox-detail-active", Boolean(current));
       const save = footer.querySelector("[data-sandbox-preset-open]");
-      if (save) save.hidden = chosen || hasSnapshot || form.dataset.createOptionsLoading === "true";
+      if (save) save.hidden = chosen || hasSnapshot || isHost || form.dataset.createOptionsLoading === "true";
       if (saveFooter) saveFooter.hidden = current !== "preset";
       refreshDescriptions();
     }

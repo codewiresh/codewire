@@ -177,6 +177,7 @@ struct EnvironmentSubmission {
     tailscale_control_url: String,
     tailscale_accept_routes: bool,
     visibility: String,
+    placement: String,
     source_snapshot_id: String,
     preset_name: String,
     save_preset: bool,
@@ -308,6 +309,7 @@ impl EnvironmentSubmission {
             tailscale_control_url: take(&mut values, "tailscale_control_url"),
             tailscale_accept_routes: !take(&mut values, "tailscale_accept_routes").is_empty(),
             visibility: normalize_visibility(&take(&mut values, "visibility")).to_owned(),
+            placement: take(&mut values, "placement").trim().to_owned(),
             source_snapshot_id: take(&mut values, "source_snapshot_id").trim().to_owned(),
             preset_name: take(&mut values, "preset_name"),
             save_preset: take(&mut values, "save_preset") == "true",
@@ -354,6 +356,7 @@ impl EnvironmentSubmission {
             options_loading: false,
             expanded: true,
             name: input.name.trim().to_owned(),
+            placement: self.placement.clone(),
             preset_id: input.preset_id.trim().to_owned(),
             source_snapshot_id: self.source_snapshot_id.clone(),
             snapshot_query: String::new(),
@@ -394,7 +397,9 @@ impl EnvironmentSubmission {
             app_ports: app_port_rows(&input.app_ports),
             presets: Vec::new(),
             snapshots: Vec::new(),
+            hosts: Vec::new(),
             sources,
+            placement_error: String::new(),
             snapshot_error: String::new(),
             repo_error: String::new(),
             image_error: String::new(),
@@ -488,6 +493,27 @@ impl EnvironmentSubmission {
         if require_sources && (self.agent_secret_supplied || self.sources.is_err()) {
             form.form_error = PROTECTED_SECRET_ACCESS_UNAVAILABLE.to_owned();
         }
+        let selected_host = if self.placement.is_empty() {
+            None
+        } else if let Some(host) = self.placement.strip_prefix("host:") {
+            if host.is_empty() || !valid_identifier(host) {
+                form.placement_error = "Choose Cloud or an enrolled host.".to_owned();
+                None
+            } else {
+                if !require_sources {
+                    form.preset_error =
+                        "Presets cannot pin a host placement. Choose Cloud first.".to_owned();
+                }
+                if !self.source_snapshot_id.is_empty() {
+                    form.placement_error =
+                        "Environments on a host cannot start from a hosted snapshot.".to_owned();
+                }
+                Some(host.to_owned())
+            }
+        } else {
+            form.placement_error = "Choose Cloud or an enrolled host.".to_owned();
+            None
+        };
         if !self.source_snapshot_id.is_empty() {
             if !valid_identifier(&self.source_snapshot_id) {
                 form.snapshot_error = "Choose a valid snapshot.".to_owned();
@@ -556,6 +582,14 @@ impl EnvironmentSubmission {
         let mut request = codewire_project_proto::create_request(org_id, draft?, selection);
         if !self.source_snapshot_id.is_empty() {
             request.source_snapshot_id = self.source_snapshot_id.clone();
+        }
+        if let Some(host) = selected_host {
+            request.placement = Some(codewire_proto::codewire::v1::EnvironmentPlacement {
+                host,
+                ..Default::default()
+            })
+            .into();
+            request.request_id = uuid::Uuid::new_v4().to_string();
         }
         if let Some(network) = self.selected_mesh_network() {
             request.network = network.to_owned();
@@ -2431,6 +2465,7 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         options_loading: false,
         expanded,
         name: String::new(),
+        placement: String::new(),
         preset_id: String::new(),
         source_snapshot_id: String::new(),
         snapshot_query: String::new(),
@@ -2473,7 +2508,9 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         app_ports: Vec::new(),
         presets: Vec::new(),
         snapshots: Vec::new(),
+        hosts: Vec::new(),
         sources: Default::default(),
+        placement_error: String::new(),
         snapshot_error: String::new(),
         repo_error: String::new(),
         image_error: String::new(),
@@ -2497,6 +2534,7 @@ pub(super) fn hydrate_options(
     form.preview_base_domain = options.preview_base_domain;
     form.presets = options.presets;
     form.snapshots = options.snapshots;
+    form.hosts = options.hosts;
     form.network_policies = options.network_policies;
     form.mesh_networks = options.mesh_networks;
     form.tailscale_connections = options.tailscale_connections;
@@ -3089,6 +3127,7 @@ mod tests {
                     mesh_networks: Vec::new(),
                     tailscale_connections: None,
                     presets: vec![],
+                    hosts: vec![],
                     snapshots: vec![],
                     sources: Default::default(),
                     preview_base_domain: String::new(),
@@ -5231,6 +5270,7 @@ mod tests {
             mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
+            hosts: vec![],
             snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -5287,6 +5327,7 @@ mod tests {
             mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
+            hosts: vec![],
             snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -5371,6 +5412,7 @@ mod tests {
             mesh_networks: Vec::new(),
             tailscale_connections: None,
             presets: vec![],
+            hosts: vec![],
             snapshots: vec![],
             preview_base_domain: String::new(),
             confidential_available: false,
@@ -5615,6 +5657,7 @@ mod tests {
             EnvironmentSubmission::parse(b"preset_id=preset-id&cpu=750").expect("submission");
         let options = EnvironmentCreateOptions {
             preview_base_domain: String::new(),
+            hosts: vec![],
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
@@ -6642,6 +6685,7 @@ mod tests {
                 mesh_networks: Vec::new(),
                 tailscale_connections: None,
                 presets: vec![],
+                hosts: vec![],
                 snapshots: vec![],
                 sources: Default::default(),
                 preview_base_domain: String::new(),
@@ -6688,6 +6732,7 @@ mod tests {
                 mesh_networks: Vec::new(),
                 tailscale_connections: None,
                 presets: vec![],
+                hosts: vec![],
                 snapshots: vec![],
                 sources: Default::default(),
                 preview_base_domain: String::new(),
@@ -6715,6 +6760,60 @@ mod tests {
         assert!(!max_html.contains("(Requires upgrade)"));
         assert!(max_html.contains("<option value=\"gvisor\">gVisor</option>"));
         assert!(!max_html.contains("off compute"));
+    }
+
+    #[test]
+    fn host_placement_submission_sets_proto_placement_and_refuses_invalid_or_snapshot() {
+        let host_id = "22222222-2222-4222-8222-222222222222";
+        let host_submission = EnvironmentSubmission::parse(
+            format!("_csrf=tok&name=app&image=example.test/workspace&cpu=2000&memory=4096&disk=20&isolation_tier=standard&placement=host:{host_id}")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut form = host_submission.form_view("tok".into());
+        let request = host_submission
+            .validate_and_draft("org-1", &mut form)
+            .expect("host placement builds CreateEnvironmentRequest");
+        assert_eq!(
+            request.placement.as_option().map(|p| p.host.as_str()),
+            Some(host_id)
+        );
+        assert!(!request.request_id.is_empty());
+
+        let cloud_submission = EnvironmentSubmission::parse(
+            b"_csrf=tok&name=app&image=example.test/workspace&cpu=2000&memory=4096&disk=20&isolation_tier=standard&placement=",
+        )
+        .unwrap();
+        let mut cloud_form = cloud_submission.form_view("tok".into());
+        let cloud_request = cloud_submission
+            .validate_and_draft("org-1", &mut cloud_form)
+            .expect("cloud placement builds CreateEnvironmentRequest");
+        assert!(cloud_request.placement.as_option().is_none());
+
+        let bad_submission = EnvironmentSubmission::parse(
+            b"_csrf=tok&name=app&image=example.test/workspace&cpu=2000&memory=4096&disk=20&isolation_tier=standard&placement=invalid",
+        )
+        .unwrap();
+        let mut bad_form = bad_submission.form_view("tok".into());
+        assert!(
+            bad_submission
+                .validate_and_draft("org-1", &mut bad_form)
+                .is_none()
+        );
+        assert!(!bad_form.placement_error.is_empty());
+
+        let snapshot_conflict = EnvironmentSubmission::parse(
+            format!("_csrf=tok&name=app&image=example.test/workspace&cpu=2000&memory=4096&disk=20&isolation_tier=standard&placement=host:{host_id}&source_snapshot_id=snap-1")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut conflict_form = snapshot_conflict.form_view("tok".into());
+        assert!(
+            snapshot_conflict
+                .validate_and_draft("org-1", &mut conflict_form)
+                .is_none()
+        );
+        assert!(!conflict_form.placement_error.is_empty());
     }
 }
 
