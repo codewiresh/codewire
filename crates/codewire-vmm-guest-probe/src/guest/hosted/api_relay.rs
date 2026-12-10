@@ -33,21 +33,42 @@ pub(super) const HOSTED_API_DIR: &str = "/run/codewire/hosted/api";
 /// Guest-side socket path bind-mounted read-only at
 /// [`codewire_daemon_proto::HOSTED_API_PROXY_SOCKET`].
 pub(super) const HOSTED_API_SOCKET_PATH: &str = "/run/codewire/hosted/api/cw-api.sock";
+/// Guest-side socket path for Local VMs and BYOM Host VMs inside
+/// [`crate::guest::LOCAL_IDENTITY_RUN_PATH`], which is already `rbind,ro`
+/// mounted onto `/codewire/run` inside the workspace container (#7193, #7478).
+pub(crate) const LOCAL_API_SOCKET_PATH: &str = "/run/codewire/identity-run/cw-api.sock";
 /// Mountpoint placeholder file created inside [`HOSTED_RUN_PATH`] so runc can
 /// bind-mount [`HOSTED_API_SOCKET_PATH`] read-only onto `/codewire/run/cw-api.sock`.
 const CONTAINER_RUN_MOUNTPOINT_NAME: &str = "cw-api.sock";
 
-/// Starts the API proxy relay thread for the workspace user and waits until
-/// the socket exists with `0600` ownership before the container starts.
+/// Starts the API proxy relay thread for a hosted Sandbox workspace user and
+/// waits until the socket exists with `0600` ownership before the container starts.
 pub(super) fn start(uid: u32, gid: u32) -> Result<()> {
     create_owned_dir(Path::new(HOSTED_API_DIR), uid, gid)?;
-    match fs::remove_file(HOSTED_API_SOCKET_PATH) {
+    ensure_mountpoint_file(Path::new(HOSTED_RUN_PATH).join(CONTAINER_RUN_MOUNTPOINT_NAME))?;
+    start_relay_at(HOSTED_API_SOCKET_PATH, uid, gid)
+}
+
+/// Starts the API proxy relay thread for a Local VM or BYOM Host VM inside
+/// `/run/codewire/identity-run/cw-api.sock` (exposed read-only at
+/// `/codewire/run/cw-api.sock` inside the workspace container, #7193, #7478).
+pub(crate) fn start_local(uid: u32, gid: u32) -> Result<()> {
+    let local_dir = Path::new(crate::guest::LOCAL_IDENTITY_RUN_PATH);
+    fs::create_dir_all(local_dir)
+        .with_context(|| format!("create local API relay dir {}", local_dir.display()))?;
+    fs::set_permissions(local_dir, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("set local API relay dir mode {}", local_dir.display()))?;
+    start_relay_at(LOCAL_API_SOCKET_PATH, uid, gid)
+}
+
+fn start_relay_at(socket_path: &'static str, uid: u32, gid: u32) -> Result<()> {
+    match fs::remove_file(socket_path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            return Err(error).context("remove stale hosted API proxy socket");
+            return Err(error)
+                .with_context(|| format!("remove stale API proxy socket {socket_path}"));
         }
         _ => {}
     }
-    ensure_mountpoint_file(Path::new(HOSTED_RUN_PATH).join(CONTAINER_RUN_MOUNTPOINT_NAME))?;
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     std::thread::Builder::new()
         .name("codewire-hosted-api-relay".to_owned())
@@ -64,8 +85,7 @@ pub(super) fn start(uid: u32, gid: u32) -> Result<()> {
                 }
             };
             runtime.block_on(async move {
-                let listener = match bind_owned_socket(Path::new(HOSTED_API_SOCKET_PATH), uid, gid)
-                {
+                let listener = match bind_owned_socket(Path::new(socket_path), uid, gid) {
                     Ok(listener) => listener,
                     Err(error) => {
                         // As above.
@@ -78,10 +98,10 @@ pub(super) fn start(uid: u32, gid: u32) -> Result<()> {
                 serve(listener, HOSTED_API_PROXY_MAX_CONNS, dial_host_api_proxy).await;
             });
         })
-        .context("spawn the hosted API proxy relay")?;
+        .context("spawn the API proxy relay")?;
     ready_rx
         .recv_timeout(Duration::from_secs(2))
-        .context("wait for the hosted API proxy relay")??;
+        .context("wait for the API proxy relay")??;
     Ok(())
 }
 
@@ -192,5 +212,18 @@ mod tests {
 
         echo_task.await.expect("echo task");
         relay_task.abort();
+    }
+
+    #[test]
+    fn local_api_socket_lives_inside_local_identity_run_dir() {
+        let local_path = Path::new(LOCAL_API_SOCKET_PATH);
+        assert_eq!(
+            local_path.parent(),
+            Some(Path::new(crate::guest::LOCAL_IDENTITY_RUN_PATH))
+        );
+        assert_eq!(
+            local_path.file_name().and_then(|n| n.to_str()),
+            Some("cw-api.sock")
+        );
     }
 }

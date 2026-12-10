@@ -22,6 +22,22 @@ pub(crate) async fn connect_environment_daemon_bridge_client(
         .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
 }
 
+/// Connects a `DaemonClient` to any running environment, whether hosted in a
+/// Kubernetes Sandbox or on a BYOM Metal Host VM (`RunningTarget::Host`, #7478).
+pub(crate) async fn connect_running_environment_daemon_bridge_client(
+    state: &ApiState,
+    user: &AuthUser,
+    org_id: &str,
+    environment_id: &str,
+) -> AppResult<DaemonClient> {
+    let target = super::super::proxy::resolve_running_target(state, user, org_id, environment_id)
+        .await
+        .map_err(|(status, message)| huma_error(status, message))?;
+    let (channel, token) = daemon_channel(state, target, DaemonRequestBudget::Control).await?;
+    DaemonClient::from_channel(channel, token)
+        .map_err(|_| AppError::InternalMsg("failed to authorize environment daemon".into()))
+}
+
 pub(super) async fn session_client_for_target(
     state: &ApiState,
     user: &AuthUser,

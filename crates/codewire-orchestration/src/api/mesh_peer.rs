@@ -32,9 +32,8 @@ use uuid::Uuid;
 
 use super::ApiState;
 use super::environment_daemon::{
-    connect_environment_daemon_bridge_client, launch_environment_daemon_session_core,
-    list_environment_daemon_sessions_core, resolve_environment_daemon_target,
-    send_environment_daemon_session_input_core,
+    connect_running_environment_daemon_bridge_client, launch_environment_daemon_session_core,
+    list_environment_daemon_sessions_core, send_environment_daemon_session_input_core,
 };
 use super::environments::{coded, require_environment_access, require_org_member};
 use super::platform_agents;
@@ -1599,14 +1598,13 @@ pub async fn exec_mesh_peer_command(
     }
 
     let caller_user = sandbox_as_creator_user(sandbox);
-    let daemon_target = resolve_environment_daemon_target(
+    let daemon = connect_running_environment_daemon_bridge_client(
         state,
         &caller_user,
         &sandbox.org_id,
         &target.environment_id,
     )
     .await?;
-    let daemon = connect_environment_daemon_bridge_client(state, &daemon_target).await?;
 
     let timeout_secs = if request.timeout_seconds == 0 {
         DEFAULT_EXEC_TIMEOUT_SECONDS

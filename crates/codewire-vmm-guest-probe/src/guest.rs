@@ -561,6 +561,8 @@ pub fn run_init() -> Result<()> {
     // all of that startup and the durable install acknowledgement.
     if let Some(hosted) = &hosted {
         hosted.prepare(&plan)?;
+    } else {
+        hosted::api_relay::start_local(plan.identity.uid, plan.identity.gid)?;
     }
     systemd_init::prepare_for_boot(hosted.is_some())?;
     let mut daemon = DaemonStartGuard(Some(spawn_daemon()?));
