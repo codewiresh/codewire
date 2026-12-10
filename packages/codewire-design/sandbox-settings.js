@@ -441,11 +441,12 @@
       if (headerTitle) {
         const activeOpener = key ? opener(key) : null;
         const activeDetail = key ? details.find((detail) => detail.dataset.workspaceDetail === key) : null;
+        const fallbackTitle = headerTitle.dataset.defaultTitle || defaultTitle;
         headerTitle.textContent = key
           ? activeOpener?.querySelector(".cw-sandbox-section-name")?.textContent?.trim()
             || activeDetail?.querySelector("h3")?.textContent?.trim()
-            || defaultTitle
-          : defaultTitle;
+            || fallbackTitle
+          : fallbackTitle;
       }
       content.scrollTop = 0;
     };
@@ -548,8 +549,53 @@
     document.querySelectorAll(".cw-sandbox-settings").forEach(mount);
     document.querySelectorAll("#sandbox-settings-content").forEach(mountWorkspace);
   };
+  const openInventorySettings = (trigger, { detail = "" } = {}) => {
+    const dialog = document.getElementById("sandbox-ports");
+    if (!(dialog instanceof HTMLDialogElement) || dialog.open) return false;
+    const settingsUrl = trigger.dataset.settingsUrl || "";
+    const name = (trigger.dataset.environmentName || "").trim();
+    const openMenu = trigger.closest("details.cw-menu[open]");
+    if (openMenu instanceof HTMLDetailsElement) openMenu.open = false;
+
+    const headerTitle = dialog.querySelector("[data-workspace-settings-title]");
+    const headerBack = dialog.querySelector("[data-workspace-back]");
+    const baseTitle = name ? `Edit ${name}` : "Edit Sandbox";
+    if (headerTitle) {
+      headerTitle.dataset.defaultTitle = baseTitle;
+      headerTitle.textContent = detail === "ports" ? "Ports" : baseTitle;
+    }
+    if (headerBack) headerBack.hidden = true;
+    if (detail) dialog.dataset.pendingWorkspaceDetail = detail;
+    else delete dialog.dataset.pendingWorkspaceDetail;
+
+    if (settingsUrl && /^\/[a-z0-9][a-z0-9-]*\/[0-9a-f-]{36}\/_fragments\/sandbox-settings$/.test(settingsUrl)) {
+      dialog.setAttribute("hx-get", settingsUrl);
+      const content = dialog.querySelector("#sandbox-settings-content");
+      if (content) {
+        const loading = document.createElement("p");
+        loading.setAttribute("role", "status");
+        loading.textContent = detail === "ports" ? "Loading preview ports…" : "Loading Sandbox settings…";
+        content.replaceChildren(loading);
+      }
+      window.htmx?.process(dialog);
+    }
+
+    document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: trigger } }));
+    return true;
+  };
+
   document.addEventListener("click", (event) => {
-    const trigger = event.target.closest("[data-open-workspace-detail]");
+    const inventoryTrigger = event.target instanceof Element
+      ? event.target.closest("[data-inventory-edit], [data-inventory-ports]")
+      : null;
+    if (inventoryTrigger instanceof HTMLButtonElement) {
+      const detail = inventoryTrigger.hasAttribute("data-inventory-ports") ? "ports" : "";
+      if (openInventorySettings(inventoryTrigger, { detail })) {
+        event.preventDefault();
+        return;
+      }
+    }
+    const trigger = event.target instanceof Element ? event.target.closest("[data-open-workspace-detail]") : null;
     if (!trigger) return;
     const dialogId = trigger.dataset.dialogOpen;
     const dialog = dialogId ? document.getElementById(dialogId) : null;

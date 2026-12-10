@@ -704,3 +704,39 @@ test("sandbox list shows compact TTL column without Name automatic-deletion sub-
     await expect(quietMesaRow.locator(".cw-sandbox-event-time")).toHaveText("just now");
   }
 });
+
+test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)", { tag: "@mobile" }, async ({ page }) => {
+  await openInventory(page);
+  const viewportWidth = page.viewportSize()!.width;
+  const assertFitsViewport = async (locator: import("@playwright/test").Locator) => {
+    const box = await locator.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(-1);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(viewportWidth + 1);
+  };
+  const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  const menu = row.locator("details.cw-row-menu");
+  const dialog = page.locator("#sandbox-ports");
+
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await expect(menu).toHaveJSProperty("open", true);
+  await row.getByRole("button", { name: "Ports", exact: true }).click();
+  await expect(menu).toHaveJSProperty("open", false);
+  await expect(dialog).toBeVisible();
+  await assertFitsViewport(dialog);
+  await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Ports");
+  await expect(dialog.locator('[data-workspace-detail="ports"]')).toBeVisible();
+  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
+  await expect(dialog).toBeHidden();
+
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await expect(menu).toHaveJSProperty("open", true);
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(menu).toHaveJSProperty("open", false);
+  await expect(dialog).toBeVisible();
+  await assertFitsViewport(dialog);
+  await expect(dialog.locator("[data-workspace-settings-title]")).toHaveText("Edit quiet-mesa");
+  await expect(dialog.locator("[data-workspace-settings-overview]")).toBeVisible();
+  await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
+  await expect(dialog).toBeHidden();
+});

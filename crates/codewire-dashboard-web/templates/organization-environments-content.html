@@ -35,6 +35,12 @@
     </form>
   </dialog>
 
+  <dialog class="cw-dialog cw-port-dialog cw-sandbox-workspace-settings" data-dialog data-inventory-settings-dialog id="sandbox-ports" aria-labelledby="sandbox-ports-title" hx-trigger="codewire:dialog-open" hx-request='{"timeout":30000}' hx-target="#sandbox-settings-content">
+    <header class="cw-dialog-header"><button class="cw-icon-button" type="button" hidden data-workspace-back aria-label="Back to Sandbox settings"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-arrow-left"/></svg></button><h2 id="sandbox-ports-title" tabindex="-1" data-workspace-settings-title>Edit Sandbox</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close Edit Sandbox"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></header>
+    <p class="cw-dialog-body cw-alert cw-alert--error" data-dialog-load-error role="alert" hidden>The Sandbox settings could not be refreshed. Reopen this dialog to check the current state before trying again.</p>
+    <div class="cw-dialog-body cw-sandbox-inline" id="sandbox-settings-content"><p>Loading Sandbox settings…</p></div>
+  </dialog>
+
   {% match page.resize_confirmation %}{% when Some with (resize) %}
   <section class="cw-section" aria-labelledby="resize-confirmation-title">
     <div class="cw-section-header"><div><h2 id="resize-confirmation-title" class="cw-section-title">Confirm resize · {{ resize.environment_name }}</h2><p class="cw-section-description">{{ resize.previous_resources }} → {{ resize.desired_resources }}</p></div><a class="cw-text-action" href="{{ organization.environments_url }}">Cancel</a></div>

@@ -2248,8 +2248,30 @@ if (app) {
       if (!ctx.item.dispatchEvent(custom)) return;
       const dialog = document.getElementById("sandbox-ports");
       const onDetailPage = Boolean(ctx.org && ctx.id) && window.location.pathname === `/${ctx.org}/${ctx.id}/`;
+      const isInventoryDialog = dialog instanceof HTMLDialogElement && dialog.hasAttribute("data-inventory-settings-dialog");
       const isFixture = window.location.pathname.includes("/reference/fixtures/");
-      if (dialog instanceof HTMLDialogElement && (onDetailPage || isFixture || !ctx.org || !ctx.id)) {
+      if (dialog instanceof HTMLDialogElement && isInventoryDialog && ctx.org && ctx.id) {
+        const settingsUrl = `/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/_fragments/sandbox-settings`;
+        const headerTitle = dialog.querySelector("[data-workspace-settings-title]");
+        const headerBack = dialog.querySelector("[data-workspace-back]");
+        const baseTitle = ctx.name ? `Edit ${ctx.name}` : "Edit Sandbox";
+        if (headerTitle) {
+          headerTitle.dataset.defaultTitle = baseTitle;
+          headerTitle.textContent = baseTitle;
+        }
+        if (headerBack) headerBack.hidden = true;
+        delete dialog.dataset.pendingWorkspaceDetail;
+        dialog.setAttribute("hx-get", settingsUrl);
+        const content = dialog.querySelector("#sandbox-settings-content");
+        if (content) {
+          const loading = document.createElement("p");
+          loading.setAttribute("role", "status");
+          loading.textContent = "Loading Sandbox settings…";
+          content.replaceChildren(loading);
+        }
+        window.htmx?.process(dialog);
+        document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: ctx.trigger } }));
+      } else if (dialog instanceof HTMLDialogElement && (onDetailPage || isFixture || !ctx.org || !ctx.id)) {
         document.dispatchEvent(new CustomEvent("codewire:open-dialog", { detail: { dialog, opener: ctx.trigger } }));
       } else if (ctx.org && ctx.id) {
         window.location.assign(`/${encodeURIComponent(ctx.org)}/${encodeURIComponent(ctx.id)}/?edit=1`);
