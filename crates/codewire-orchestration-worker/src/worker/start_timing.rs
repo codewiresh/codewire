@@ -24,6 +24,10 @@ pub(super) enum ColdStartReason {
     ImageNotWarm,
     /// Warm pools are not configured or have zero active members.
     WarmPoolDisabled,
+    /// The environment starts from a hosted snapshot or ephemeral fork.
+    SourceSnapshot,
+    /// Confidential environments are never pooled.
+    ConfidentialTier,
 }
 
 impl ColdStartReason {
@@ -32,6 +36,8 @@ impl ColdStartReason {
             Self::NoReadySandbox => "no_ready_sandbox",
             Self::ImageNotWarm => "image_not_warm",
             Self::WarmPoolDisabled => "warm_pool_disabled",
+            Self::SourceSnapshot => "source_snapshot",
+            Self::ConfidentialTier => "confidential_tier",
         }
     }
 }
@@ -71,15 +77,62 @@ pub(super) fn cold_start_reason_for_route(
             | ColdReason::Unavailable
             | ColdReason::Reclaimed,
         ) => Some(ColdStartReason::NoReadySandbox),
+        Route::Cold(ColdReason::SourceSnapshot) => Some(ColdStartReason::SourceSnapshot),
+        Route::Cold(ColdReason::Tier) => Some(ColdStartReason::ConfidentialTier),
         Route::Cold(
-            ColdReason::Tier
-            | ColdReason::DedicatedCpu
+            ColdReason::DedicatedCpu
             | ColdReason::Identity
             | ColdReason::Rendering
-            | ColdReason::Controller
-            | ColdReason::SourceSnapshot,
+            | ColdReason::Controller,
         ) => None,
     }
+}
+
+/// Builds metadata carrying `start_path` (and `cold_reason` on cold starts)
+/// so clients know immediately when a create misses the warm pool.
+pub(super) fn start_path_meta(
+    path: StartPath,
+    cold_reason: Option<ColdStartReason>,
+) -> serde_json::Value {
+    let mut metadata = serde_json::json!({
+        "start_path": path.as_str(),
+    });
+    if path == StartPath::Cold
+        && let Some(reason) = cold_reason
+        && let Some(object) = metadata.as_object_mut()
+    {
+        object.insert("cold_reason".to_owned(), reason.as_str().into());
+    }
+    metadata
+}
+
+/// Builds `create_claim` completion metadata with `duration_ms`, `start_path`,
+/// and (on cold creates) `cold_reason`.
+pub(super) fn claim_start_meta(
+    elapsed: Duration,
+    path: StartPath,
+    cold_reason: Option<ColdStartReason>,
+) -> serde_json::Value {
+    let mut metadata = start_path_meta(path, cold_reason);
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("duration_ms".to_owned(), duration_ms(elapsed).into());
+    }
+    metadata
+}
+
+/// Builds live `wait_for_ready` progress metadata for a cold-create milestone
+/// observed while waiting for the Pod to become ready.
+pub(super) fn cold_progress_meta(
+    stage: &str,
+    elapsed: Duration,
+    cold_reason: Option<ColdStartReason>,
+) -> serde_json::Value {
+    let mut metadata = start_path_meta(StartPath::Cold, cold_reason);
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("stage".to_owned(), stage.into());
+        object.insert("duration_ms".to_owned(), duration_ms(elapsed).into());
+    }
+    metadata
 }
 
 /// Resolves the cold-start reason at `mark_running`: uses the reason captured
@@ -742,6 +795,8 @@ mod tests {
             (ColdStartReason::NoReadySandbox, "no_ready_sandbox"),
             (ColdStartReason::ImageNotWarm, "image_not_warm"),
             (ColdStartReason::WarmPoolDisabled, "warm_pool_disabled"),
+            (ColdStartReason::SourceSnapshot, "source_snapshot"),
+            (ColdStartReason::ConfidentialTier, "confidential_tier"),
         ] {
             let cold = stage.metadata("pod-uid-1", StartPath::Cold, Some(reason));
             assert_eq!(cold["start_path"], "cold");
@@ -833,14 +888,22 @@ mod tests {
             );
         }
 
-        // Non-pooled tiers/snapshots/cluster-internal reasons fall back cleanly to None.
+        // Snapshot restores and confidential tier map to dedicated cold reasons.
+        assert_eq!(
+            cold_start_reason_for_route(&enabled, &Route::Cold(ColdReason::SourceSnapshot), false),
+            Some(ColdStartReason::SourceSnapshot)
+        );
+        assert_eq!(
+            cold_start_reason_for_route(&enabled, &Route::Cold(ColdReason::Tier), false),
+            Some(ColdStartReason::ConfidentialTier)
+        );
+
+        // Cluster-internal reasons fall back cleanly to None.
         for reason in [
-            ColdReason::Tier,
             ColdReason::DedicatedCpu,
             ColdReason::Identity,
             ColdReason::Rendering,
             ColdReason::Controller,
-            ColdReason::SourceSnapshot,
         ] {
             assert_eq!(
                 cold_start_reason_for_route(&enabled, &Route::Cold(reason), false),

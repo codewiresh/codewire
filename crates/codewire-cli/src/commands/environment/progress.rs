@@ -1132,6 +1132,8 @@ fn cold_start_reason(metadata: Option<&Value>) -> Option<&'static str> {
         Some("no_ready_sandbox") => Some("no ready sandbox of this size"),
         Some("image_not_warm") => Some("this image isn't kept warm"),
         Some("warm_pool_disabled") => Some("warm pool turned off"),
+        Some("source_snapshot") => Some("restoring from snapshot"),
+        Some("confidential_tier") => Some("confidential sandboxes start fresh"),
         _ => None,
     }
 }

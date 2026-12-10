@@ -76,6 +76,31 @@ fn stage_events_carry_only_validated_fields() {
 }
 
 #[test]
+fn stage_events_forward_only_closed_start_path_and_cold_reason_tokens() {
+    let mut cold = row(1, "wait_for_ready", "progress");
+    cold.metadata = Some(serde_json::json!({
+        "stage": "pod_scheduled",
+        "duration_ms": 4200,
+        "start_path": "cold",
+        "cold_reason": "no_ready_sandbox",
+    }));
+    let json = serde_json::to_value(stage_event(&cold).unwrap()).unwrap();
+    assert_eq!(json["startPath"], "cold");
+    assert_eq!(json["coldReason"], "no_ready_sandbox");
+    assert_eq!(json["stage"], "pod_scheduled");
+    assert_eq!(json["durationMs"], 4200);
+
+    let mut hostile = row(2, "wait_for_ready", "started");
+    hostile.metadata = Some(serde_json::json!({
+        "start_path": "unknown_path",
+        "cold_reason": "injected reason <script>",
+    }));
+    let hostile_json = serde_json::to_value(stage_event(&hostile).unwrap()).unwrap();
+    assert!(hostile_json.get("startPath").is_none());
+    assert!(hostile_json.get("coldReason").is_none());
+}
+
+#[test]
 fn malformed_values_are_dropped_and_malformed_rows_are_skipped() {
     let mut hostile = row(1, "git_clone", "progress");
     hostile.metadata = Some(serde_json::json!({

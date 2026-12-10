@@ -26,15 +26,16 @@ use super::super::env_data::{BackendRow, EnvironmentRow};
 use super::super::env_log::emit_authoritative_environment_log_for_states;
 use super::super::environment_auth::WorkspaceCredentialScope;
 use super::super::start_timing::{
-    duration_ms, record_create_milestone, since_accepted, start_profile, with_since_accepted,
+    ColdStartReason, claim_start_meta, cold_progress_meta, duration_ms, record_create_milestone,
+    since_accepted, start_path_meta, start_profile, with_since_accepted,
 };
 use super::super::workspace_binding::{
     BindingRecord, WriteOutcome, fast_bind::record_bind_log_in_tx, pod_scope_capture, write_binding,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, DaemonRead, SandboxWorkerCfg,
-    duration_meta, elapsed_meta, emit_create_log, front_door_hosts, observe_create_stage,
-    readiness_wait, ready_timeout_for_environment, validate_template_metadata,
+    duration_meta, emit_create_log, front_door_hosts, observe_create_stage, readiness_wait,
+    ready_timeout_for_environment, validate_template_metadata,
 };
 use crate::runtime::kubernetes::observation::member_facts;
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
@@ -153,6 +154,7 @@ pub(super) async fn create_or_resume_direct_cold(
     env: &EnvironmentRow,
     backend: &BackendRow,
     intent: &RenderingIntent,
+    cold_reason: Option<ColdStartReason>,
     started: std::time::Instant,
 ) -> anyhow::Result<DirectColdOutcome> {
     let env_id = env.id.as_str();
@@ -203,6 +205,7 @@ pub(super) async fn create_or_resume_direct_cold(
             revision,
             expected_runtime,
             profile,
+            cold_reason,
             started,
         )
         .await?
@@ -215,8 +218,10 @@ pub(super) async fn create_or_resume_direct_cold(
             CREATE_MUTATION_STATES,
             wait_direct_cold_pod_ready(
                 &pods_api,
+                authority,
                 &active.slot_name,
                 &active.pod_uid,
+                cold_reason,
                 ready_timeout,
             ),
         )
@@ -245,7 +250,11 @@ pub(super) async fn create_or_resume_direct_cold(
         "wait_for_ready",
         "completed",
         "",
-        elapsed_meta(ready_elapsed),
+        Some(claim_start_meta(
+            ready_elapsed,
+            StartPath::Cold,
+            cold_reason,
+        )),
     )
     .await?;
     observe_create_stage(
@@ -265,7 +274,7 @@ pub(super) async fn create_or_resume_direct_cold(
         "access_ready",
         "started",
         ACCESS_READY_STARTED_MESSAGE,
-        None,
+        Some(start_path_meta(StartPath::Cold, cold_reason)),
     )
     .await?;
 
@@ -420,6 +429,7 @@ async fn create_fresh_direct_cold_slot(
     revision: String,
     expected_runtime: crate::runtime::RuntimeFacts,
     profile: crate::start_metrics::StartProfile,
+    cold_reason: Option<ColdStartReason>,
     started: std::time::Instant,
 ) -> anyhow::Result<ActiveDirectColdSlot> {
     let env_id = env.id.as_str();
@@ -488,7 +498,12 @@ async fn create_fresh_direct_cold_slot(
 
     let claim_name = direct_claim_name(env_id);
     let claim_elapsed = started.elapsed();
-    let claim_meta = elapsed_meta(claim_elapsed);
+    let claim_meta = Some(claim_start_meta(
+        claim_elapsed,
+        StartPath::Cold,
+        cold_reason,
+    ));
+    let wait_started_meta = Some(start_path_meta(StartPath::Cold, cold_reason));
     let mut tx = authority.pool().begin().await?;
     let lock_res = authority
         .lock_transaction_for_states_with_env(&mut tx, CREATE_MUTATION_STATES)
@@ -525,7 +540,7 @@ async fn create_fresh_direct_cold_slot(
                  FROM backend_upd b
                  CROSS JOIN (VALUES
                      ($7, 'create_claim', 'completed', '', $8::jsonb),
-                     ($9, 'wait_for_ready', 'started', '', NULL::jsonb)
+                     ($9, 'wait_for_ready', 'started', '', $10::jsonb)
                  ) AS l(id, phase, status, message, metadata)
            ),
            notified AS (
@@ -543,6 +558,7 @@ async fn create_fresh_direct_cold_slot(
     .bind(uuid::Uuid::new_v4().simple().to_string())
     .bind(claim_meta)
     .bind(uuid::Uuid::new_v4().simple().to_string())
+    .bind(wait_started_meta)
     .fetch_one(&mut *tx)
     .await?;
     anyhow::ensure!(
@@ -723,13 +739,79 @@ async fn attest_and_bind_direct_cold_pod(
     Ok((pod_uid, pod_ip))
 }
 
+/// Tracks live Kubernetes Pod condition transitions during a direct cold
+/// create so each real milestone is emitted once as a `wait_for_ready`
+/// `progress` row while the user is waiting.
+struct ColdPodStageTracker {
+    stage_started: std::time::Instant,
+    scheduled_emitted: bool,
+    booting_vm_emitted: bool,
+}
+
+impl ColdPodStageTracker {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            stage_started: now,
+            scheduled_emitted: false,
+            booting_vm_emitted: false,
+        }
+    }
+
+    /// Inspects the latest Pod status and returns any newly crossed stage
+    /// tokens together with the elapsed duration of the completed phase.
+    fn observe(&mut self, pod: &Pod, now: std::time::Instant) -> Vec<(&'static str, Duration)> {
+        let mut emitted = Vec::new();
+        let conditions = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.conditions.as_deref())
+            .unwrap_or(&[]);
+        let cond_true = |kind: &str| {
+            conditions
+                .iter()
+                .any(|c| c.type_ == kind && c.status == "True")
+        };
+
+        if !self.scheduled_emitted && cond_true("PodScheduled") {
+            let elapsed = now.saturating_duration_since(self.stage_started);
+            self.stage_started = now;
+            self.scheduled_emitted = true;
+            emitted.push(("pod_scheduled", elapsed));
+        }
+
+        if self.scheduled_emitted && !self.booting_vm_emitted {
+            let workspace_running = pod
+                .status
+                .as_ref()
+                .and_then(|s| s.container_statuses.as_deref())
+                .unwrap_or(&[])
+                .iter()
+                .any(|c| {
+                    c.name == "workspace"
+                        && c.state.as_ref().and_then(|s| s.running.as_ref()).is_some()
+                });
+            if cond_true("PodReadyToStartContainers") || workspace_running {
+                let elapsed = now.saturating_duration_since(self.stage_started);
+                self.stage_started = now;
+                self.booting_vm_emitted = true;
+                emitted.push(("booting_vm", elapsed));
+            }
+        }
+
+        emitted
+    }
+}
+
 async fn wait_direct_cold_pod_ready(
     pods_api: &Api<Pod>,
+    authority: &ActivityAuthority,
     pod_name: &str,
     expected_uid: &str,
+    cold_reason: Option<ColdStartReason>,
     timeout: Duration,
 ) -> anyhow::Result<Pod> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut tracker = ColdPodStageTracker::new(std::time::Instant::now());
     loop {
         if let Some(pod) = pods_api.get_opt(pod_name).await? {
             if pod.metadata.uid.as_deref() != Some(expected_uid) {
@@ -740,6 +822,29 @@ async fn wait_direct_cold_pod_ready(
             }
             if pod_terminally_failed(&pod) {
                 anyhow::bail!("direct cold Pod {pod_name} failed to start");
+            }
+            for (stage, elapsed) in tracker.observe(&pod, std::time::Instant::now()) {
+                let meta = cold_progress_meta(stage, elapsed, cold_reason);
+                if let Err(err) = emit_authoritative_environment_log_for_states(
+                    authority,
+                    CREATE_MUTATION_STATES,
+                    "wait_for_ready",
+                    "progress",
+                    "",
+                    Some(meta),
+                )
+                .await
+                {
+                    if is_authority_lost(&err) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        pod = pod_name,
+                        stage,
+                        error = %err,
+                        "direct cold: failed to emit live stage progress"
+                    );
+                }
             }
             if pod_is_ready(&pod)
                 && pod
@@ -1025,5 +1130,74 @@ mod tests {
 
         // SAFETY: unit test cleans up its own env var override before returning.
         unsafe { std::env::remove_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV) };
+    }
+
+    #[test]
+    fn cold_pod_stage_tracker_emits_scheduled_then_booting_vm_once() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateRunning, ContainerStatus, PodCondition, PodStatus,
+        };
+
+        let t0 = std::time::Instant::now();
+        let mut tracker = ColdPodStageTracker::new(t0);
+
+        let unscheduled = Pod::default();
+        assert!(tracker.observe(&unscheduled, t0).is_empty());
+
+        let scheduled = Pod {
+            status: Some(PodStatus {
+                conditions: Some(vec![PodCondition {
+                    type_: "PodScheduled".to_owned(),
+                    status: "True".to_owned(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t1 = t0 + Duration::from_secs(4);
+        let first = tracker.observe(&scheduled, t1);
+        assert_eq!(first, vec![("pod_scheduled", Duration::from_secs(4))]);
+        // Repeated poll at the same condition emits nothing.
+        assert!(
+            tracker
+                .observe(&scheduled, t1 + Duration::from_millis(250))
+                .is_empty()
+        );
+
+        let booting = Pod {
+            status: Some(PodStatus {
+                conditions: Some(vec![
+                    PodCondition {
+                        type_: "PodScheduled".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    },
+                    PodCondition {
+                        type_: "PodReadyToStartContainers".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    },
+                ]),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "workspace".to_owned(),
+                    state: Some(ContainerState {
+                        running: Some(ContainerStateRunning::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let t2 = t1 + Duration::from_millis(800);
+        let second = tracker.observe(&booting, t2);
+        assert_eq!(second, vec![("booting_vm", Duration::from_millis(800))]);
+        assert!(
+            tracker
+                .observe(&booting, t2 + Duration::from_millis(250))
+                .is_empty()
+        );
     }
 }

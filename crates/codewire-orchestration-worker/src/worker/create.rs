@@ -11,11 +11,15 @@ use super::activity_authority::{ActivityAuthority, AuthorityLost, await_external
 use super::env_data::{
     BackendRow, EnvironmentRow, load_backend_row, load_environment, load_environment_in,
 };
-use super::env_log::emit_authoritative_environment_log_for_states;
+use super::env_log::{
+    PendingEnvironmentLog, emit_authoritative_environment_log_for_states,
+    emit_environment_logs_batch_in_transaction,
+};
 use super::start_timing::{
-    ColdStartReason, POD_STAGE_PHASES, bind_stage_path, cold_start_reason_for_route,
-    create_milestone_path, duration_ms, pod_stage_timings, record_create_milestone,
-    resolve_cold_start_reason, since_accepted, start_profile, with_since_accepted,
+    ColdStartReason, POD_STAGE_PHASES, bind_stage_path, claim_start_meta,
+    cold_start_reason_for_route, create_milestone_path, duration_ms, pod_stage_timings,
+    record_create_milestone, resolve_cold_start_reason, since_accepted, start_path_meta,
+    start_profile, with_since_accepted,
 };
 use super::workspace_binding::{
     EarlyBind, FastBindContext, bind_before_ready_with, bind_workspace_runtime, claim_of,
@@ -1513,7 +1517,15 @@ async fn run_environment_create(
                     && let Some(kube) = ctx.kube.as_ref()
                 {
                     match direct_cold::create_or_resume_direct_cold(
-                        ctx, kube, runtime, authority, &env, backend, &intent, started,
+                        ctx,
+                        kube,
+                        runtime,
+                        authority,
+                        &env,
+                        backend,
+                        &intent,
+                        cold_reason,
+                        started,
                     )
                     .await
                     {
@@ -1720,7 +1732,7 @@ async fn run_environment_create(
                         "create_claim",
                         "completed",
                         "",
-                        elapsed_meta(elapsed),
+                        Some(claim_start_meta(elapsed, StartPath::Cold, cold_reason)),
                     )
                     .await?;
                     elapsed
@@ -1745,7 +1757,7 @@ async fn run_environment_create(
                         "access_ready",
                         "started",
                         ACCESS_READY_STARTED_MESSAGE,
-                        None,
+                        Some(start_path_meta(StartPath::Cold, cold_reason)),
                     )
                     .await?;
                 }
@@ -2483,16 +2495,27 @@ pub(super) async fn record_pod_start_marks(
             ),
         }
     }
-    for timing in pod_stage_timings(&timeline, path) {
-        emit_running_log(
-            authority,
-            timing.stage.as_str(),
-            "completed",
-            "",
-            Some(timing.metadata(&probe.pod_uid, path, cold_reason)),
-        )
-        .await?;
-        observe_create_stage(timing.stage, path, profile, timing.duration);
+    let timings = pod_stage_timings(&timeline, path);
+    if !timings.is_empty() {
+        let entries: Vec<PendingEnvironmentLog<'_>> = timings
+            .iter()
+            .map(|timing| PendingEnvironmentLog {
+                phase: timing.stage.as_str(),
+                status: "completed",
+                message: "",
+                metadata: Some(timing.metadata(&probe.pod_uid, path, cold_reason)),
+            })
+            .collect();
+        let mut tx = authority.pool().begin().await?;
+        authority
+            .lock_transaction_for_states(&mut tx, &["running"])
+            .await?;
+        emit_environment_logs_batch_in_transaction(&mut tx, authority.environment_id(), &entries)
+            .await?;
+        tx.commit().await?;
+        for timing in &timings {
+            observe_create_stage(timing.stage, path, profile, timing.duration);
+        }
     }
     Ok(())
 }

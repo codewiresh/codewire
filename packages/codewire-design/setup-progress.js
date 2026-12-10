@@ -121,6 +121,44 @@
   const STARTING = "Starting the Sandbox";
   const WAKING = "Restoring memory and processes";
   const SETUP_GROUP = "Setting up your project";
+  // Closed cold-start reason tokens emitted by orchestration when a create
+  // misses the warm pool, mapped to calm, plain-text explanations.
+  const COLD_REASON_COPY = new Map([
+    ["no_ready_sandbox", "Cold start — no pre-warmed sandbox available for this size, provisioning a fresh VM"],
+    ["image_not_warm", "Cold start — custom images build and boot on demand"],
+    ["source_snapshot", "Cold start — restoring disk from snapshot"],
+    ["confidential_tier", "Cold start — confidential sandboxes boot a fresh isolated VM"],
+    ["warm_pool_disabled", "Cold start — provisioning a fresh VM"],
+  ]);
+  const COLD_DEFAULT_COPY = "Cold start — provisioning a fresh VM";
+  // Real, ordered creation stages shown when a create misses the warm pool.
+  // Weights reflect measured Dev/Prod cold-create shares (volume ~45%, host ~10%,
+  // VM & daemon boot ~30%, SSH/network binding ~15%) for honest bar progress.
+  const COLD_STAGES = [
+    { key: "volume", label: "Creating workspace volume", weight: 0.45, typicalMs: 5_000 },
+    { key: "host", label: "Placing on a host", weight: 0.10, typicalMs: 1_000 },
+    { key: "vm", label: "Booting VM & workspace daemon", weight: 0.30, typicalMs: 3_500 },
+    { key: "access", label: "Securing SSH & network access", weight: 0.15, typicalMs: 1_200 },
+  ];
+  const COLD_START_PHASES = new Set([
+    "create_claim",
+    "wait_for_ready",
+    "workspace_bind",
+    "access_ready",
+    "daemon_ready",
+    "mark_running",
+    "pod_created",
+    "pod_volume_provisioned",
+    "pod_volume_bound",
+    "pod_scheduled",
+    "pod_initialized",
+    "pod_sandbox_ready",
+    "pod_workspace_started",
+    "pod_dind_started",
+    "pod_running",
+    "pod_containers_ready",
+  ]);
+  const VALID_START_PATHS = new Set(["warm", "cold", "resume"]);
   // The running step sits on the third of the window's five rows.
   const RUNNING_ROW = 2;
   // Until the stages' measured medians reach the page, the bar estimates:
@@ -133,6 +171,10 @@
   const sentence = (value) => words(value).replace(/^./, (first) => first.toUpperCase());
   const seconds = (milliseconds) => milliseconds < 10_000 ? `${(milliseconds / 1000).toFixed(1)} s` : `${Math.round(milliseconds / 1000)} s`;
   const stages = new Map();
+  const coldStages = new Map();
+  let isColdStart = false;
+  let coldReason = null;
+  let maxBarFraction = 0;
   let ended = false;
   let source = null;
   let timer = null;
@@ -169,6 +211,8 @@
       && (event.stage === undefined || token(event.stage, 40))
       && (event.percent === undefined || count(event.percent, 100))
       && (event.durationMs === undefined || count(event.durationMs, 86_400_000))
+      && (event.startPath === undefined || VALID_START_PATHS.has(event.startPath))
+      && (event.coldReason === undefined || token(event.coldReason, 40))
       && (event.createdAt === undefined || (typeof event.createdAt === "string" && Number.isFinite(Date.parse(event.createdAt))));
   }
 
@@ -221,7 +265,7 @@
     let stage = stages.get(event.phase);
     if (stage) return stage;
     if (stages.size >= MAX_STAGES) return null;
-    if (startRow && !list.querySelector(".cw-setup-group")) {
+    if ((startRow || coldStages.size > 0) && !list.querySelector(".cw-setup-group")) {
       const group = document.createElement("li");
       group.className = "cw-setup-group";
       group.textContent = SETUP_GROUP;
@@ -285,7 +329,7 @@
   // and ends with its last step on the window's bottom row.
   function follow() {
     if (!(view instanceof HTMLElement)) return;
-    const all = [startRow, ...stages.values()].filter(Boolean);
+    const all = [startRow, ...coldStages.values(), ...stages.values()].filter(Boolean);
     const target = all.find((stage) => stage.item.dataset.state === "running") ?? all.at(-1);
     if (!target) return;
     const line = target.item.querySelector(".cw-setup-row");
@@ -297,9 +341,35 @@
     if (Math.abs(view.scrollTop - top) > 1) view.scrollTo({ top, behavior: reducedMotion?.matches ? "auto" : "smooth" });
   }
 
+  function coldProgressFraction() {
+    let total = 0;
+    for (const def of COLD_STAGES) {
+      const row = coldStages.get(def.key);
+      if (!row) continue;
+      if (row.item.dataset.state === "completed") {
+        total += def.weight;
+      } else if (row.item.dataset.state === "running") {
+        const spent = Math.max(0, Date.now() - row.local);
+        total += def.weight * 0.85 * (1 - Math.exp(-spent / def.typicalMs));
+      }
+    }
+    return Math.min(0.95, total);
+  }
+
   function progress() {
     if (!(bar instanceof HTMLElement) || (timer === null && !done)) return;
-    const fraction = done ? 1 : firstSeen === null ? 0 : Math.min(0.95, 1 - Math.exp(-(Date.now() - firstSeen) / TYPICAL_MS));
+    let fraction;
+    if (done) {
+      fraction = 1;
+    } else if (isColdStart && stages.size === 0 && coldStages.size > 0) {
+      fraction = coldProgressFraction();
+    } else {
+      fraction = firstSeen === null ? 0 : Math.min(0.95, 1 - Math.exp(-(Date.now() - firstSeen) / TYPICAL_MS));
+    }
+    if (!done) {
+      fraction = Math.max(maxBarFraction, fraction);
+      maxBarFraction = fraction;
+    }
     const fill = bar.firstElementChild;
     if (fill instanceof HTMLElement) fill.style.transform = `scaleX(${fraction.toFixed(4)})`;
     bar.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
@@ -312,16 +382,130 @@
   }
 
   function tick() {
-    for (const stage of [startRow, ...stages.values()]) {
+    for (const stage of [startRow, ...coldStages.values(), ...stages.values()]) {
       if (stage?.item.dataset.state === "running") stage.detail.textContent = seconds(Math.max(0, Date.now() - stage.local));
     }
     progress();
   }
 
+  function enterColdStart(reason) {
+    if (reason && !coldReason) coldReason = reason;
+    if (status instanceof HTMLElement && !ended && (status.textContent === "" || status.textContent === COLD_DEFAULT_COPY || [...COLD_REASON_COPY.values()].includes(status.textContent))) {
+      status.textContent = (coldReason && COLD_REASON_COPY.get(coldReason)) || COLD_DEFAULT_COPY;
+    }
+    if (isColdStart) return;
+    isColdStart = true;
+    const inheritedLocal = startRow?.local ?? firstSeen ?? Date.now();
+    if (startRow) {
+      startRow.item.remove();
+      startRow = null;
+    }
+    const firstChild = list.firstChild;
+    for (let i = 0; i < COLD_STAGES.length; i += 1) {
+      const def = COLD_STAGES[i];
+      const stage = item(def.label);
+      if (firstChild) list.insertBefore(stage.item, firstChild);
+      if (i === 0) {
+        stage.local = inheritedLocal;
+        stage.item.dataset.state = "running";
+        say(`${def.label}…`);
+      }
+      coldStages.set(def.key, stage);
+    }
+    progress();
+    follow();
+  }
+
+  function completeColdStage(key, durationMs) {
+    const stage = coldStages.get(key);
+    if (!stage || stage.item.dataset.state === "completed") return;
+    const wasRunning = stage.item.dataset.state === "running";
+    stage.item.dataset.state = "completed";
+    if (durationMs !== undefined) {
+      stage.detail.textContent = seconds(durationMs);
+    } else if (wasRunning || stage.detail.textContent) {
+      stage.detail.textContent = seconds(Math.max(0, Date.now() - stage.local));
+    }
+  }
+
+  function activateColdStage(key) {
+    const stage = coldStages.get(key);
+    if (!stage || stage.item.dataset.state === "completed" || stage.item.dataset.state === "running") return;
+    stage.local = Date.now();
+    stage.item.dataset.state = "running";
+    say(`${stage.label.textContent}…`);
+  }
+
+  function settleColdStagesUpTo(targetKey, durationMs) {
+    for (const def of COLD_STAGES) {
+      if (def.key === targetKey) {
+        completeColdStage(def.key, durationMs);
+        break;
+      }
+      completeColdStage(def.key, undefined);
+    }
+  }
+
+  function handleColdEvent(event) {
+    if (event.startPath === "cold") {
+      enterColdStart(event.coldReason);
+    }
+    if (!isColdStart) return;
+    if (event.status === "failed" && (event.phase === "create_claim" || event.phase === "wait_for_ready" || event.phase === "access_ready")) {
+      const active = [...coldStages.values()].find((s) => s.item.dataset.state === "running") ?? coldStages.get("volume");
+      if (active) {
+        active.item.dataset.state = "failed";
+        active.detail.textContent = "Failed";
+      }
+      status.textContent = "Sandbox startup stopped.";
+      halt();
+      if (failure instanceof HTMLElement && event.label) {
+        failure.textContent = event.label;
+        failure.hidden = false;
+      }
+      return;
+    }
+    if (event.phase === "wait_for_ready" && event.status === "progress") {
+      if (event.stage === "pod_scheduled") {
+        settleColdStagesUpTo("volume", event.durationMs);
+        activateColdStage("host");
+      } else if (event.stage === "booting_vm") {
+        settleColdStagesUpTo("host", event.durationMs);
+        activateColdStage("vm");
+      }
+    } else if (event.phase === "pod_volume_bound" && event.status === "completed") {
+      settleColdStagesUpTo("volume", event.durationMs);
+      activateColdStage("host");
+    } else if (event.phase === "pod_scheduled" && event.status === "completed") {
+      settleColdStagesUpTo("host", event.durationMs);
+      activateColdStage("vm");
+    } else if (
+      (event.phase === "wait_for_ready" && event.status === "completed")
+      || (event.phase === "pod_containers_ready" && event.status === "completed")
+      || (event.phase === "workspace_bind" && event.status === "completed")
+      || (event.phase === "access_ready" && event.status === "started")
+    ) {
+      settleColdStagesUpTo("vm", event.phase === "pod_containers_ready" ? event.durationMs : undefined);
+      activateColdStage("access");
+    } else if (
+      (event.phase === "access_ready" && event.status === "completed")
+      || (event.phase === "mark_running" && event.status === "completed")
+      || (event.phase === "daemon_ready" && event.status === "completed")
+    ) {
+      settleColdStagesUpTo("access", event.phase === "access_ready" ? event.durationMs : undefined);
+    }
+    progress();
+    follow();
+  }
+
   function settleStart() {
-    if (!startRow || startRow.item.dataset.state !== "running") return;
-    startRow.item.dataset.state = "completed";
-    startRow.detail.textContent = seconds(Math.max(0, Date.now() - startRow.local));
+    if (startRow && startRow.item.dataset.state === "running") {
+      startRow.item.dataset.state = "completed";
+      startRow.detail.textContent = seconds(Math.max(0, Date.now() - startRow.local));
+    }
+    if (isColdStart) {
+      settleColdStagesUpTo("access", undefined);
+    }
   }
 
   function show(event) {
@@ -338,6 +522,10 @@
       }
       progress();
       follow();
+      return;
+    }
+    if (COLD_START_PHASES.has(event.phase)) {
+      handleColdEvent(event);
       return;
     }
     if (!SETUP_PHASES.has(event.phase)) return;
@@ -481,6 +669,10 @@
     source?.close();
     source = null;
     stages.clear();
+    coldStages.clear();
+    isColdStart = false;
+    coldReason = null;
+    maxBarFraction = 0;
     list.replaceChildren();
     if (failure instanceof HTMLElement) { failure.hidden = true; failure.textContent = ""; }
     status.textContent = "";

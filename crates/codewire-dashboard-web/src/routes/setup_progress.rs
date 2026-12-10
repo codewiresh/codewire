@@ -123,7 +123,27 @@ pub(super) struct StageEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    start_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cold_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<String>,
+}
+
+fn closed_start_path(value: &str) -> Option<String> {
+    matches!(value, "warm" | "cold" | "resume").then(|| value.to_owned())
+}
+
+fn closed_cold_reason(value: &str) -> Option<String> {
+    matches!(
+        value,
+        "no_ready_sandbox"
+            | "image_not_warm"
+            | "warm_pool_disabled"
+            | "source_snapshot"
+            | "confidential_tier"
+    )
+    .then(|| value.to_owned())
 }
 
 fn token(value: &str, max: usize) -> bool {
@@ -200,6 +220,14 @@ pub(super) fn stage_event(row: &LogRow) -> Option<StageEvent> {
             .map(str::to_owned),
         percent: field("percent", 100),
         duration_ms: field("duration_ms", 86_400_000),
+        start_path: metadata
+            .and_then(|metadata| metadata.get("start_path"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(closed_start_path),
+        cold_reason: metadata
+            .and_then(|metadata| metadata.get("cold_reason"))
+            .and_then(serde_json::Value::as_str)
+            .and_then(closed_cold_reason),
         created_at: DateTime::parse_from_rfc3339(&row.created_at)
             .ok()
             .map(|time| {
