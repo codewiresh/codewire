@@ -732,6 +732,150 @@ test("create sandbox modal transitions immediately into active creating state on
   await expect(page.getByLabel("Name", { exact: true })).toBeHidden();
 });
 
+test("create sandbox sends exactly one create request on double-click and does not save a stale submit draft (#7549)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/create-sandbox.html`;
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text())
+      .replace(
+        'class="cw-environment-form"',
+        'class="cw-environment-form" method="post" action="/example-org/_actions/sandboxes/create" target="create-submit-sink"',
+      )
+      .replace("</body>", '<iframe name="create-submit-sink" hidden></iframe></body>');
+    await route.fulfill({ response, body: html });
+  });
+
+  let createPosts = 0;
+  let releaseCreate!: () => void;
+  const createHeld = new Promise<void>((resolve) => { releaseCreate = resolve; });
+  let createResponseSeen!: () => void;
+  const createArrived = new Promise<void>((resolve) => { createResponseSeen = resolve; });
+  await page.route("**/example-org/_actions/sandboxes/create", async (route) => {
+    createPosts += 1;
+    createResponseSeen();
+    await createHeld;
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html; charset=utf-8",
+      body: "<!doctype html><title>Created</title><main>Sandbox created</main>",
+    });
+  });
+
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  const form = page.locator("[data-environment-form]");
+  const submit = form.locator('[type="submit"]');
+  await page.evaluate(() => window.sessionStorage.clear());
+
+  await submit.click();
+  await createArrived;
+  await expect(submit).toHaveAttribute("aria-busy", "true");
+  await expect(submit).toHaveAttribute("aria-disabled", "true");
+  await expect(form.locator("[data-create-progress]")).toBeVisible();
+
+  // Rapid second click and programmatic requestSubmit while in flight must be ignored.
+  await submit.click({ force: true });
+  await form.evaluate((node) => {
+    if (node instanceof HTMLFormElement) node.requestSubmit();
+  });
+
+  const savedDraftKeys = await page.evaluate(() => {
+    const keys: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key?.startsWith("codewire.create-selections.v1:") && key !== "codewire.create-selections.v1:pending-create") {
+        keys.push(key);
+      }
+    }
+    return keys;
+  });
+  expect(savedDraftKeys).toEqual([]);
+
+  releaseCreate();
+  await expect(page.frameLocator('iframe[name="create-submit-sink"]').locator("main")).toHaveText("Sandbox created");
+  expect(createPosts).toBe(1);
+  await expect(page.locator("body")).not.toContainText("A Sandbox with that name already exists.");
+});
+
+test("create sandbox auto-generated name avoids existing live sandboxes on mount, rail swap, and regenerate (#7549)", async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+  const fixtureUrl = `${origin}/reference/fixtures/create-sandbox.html`;
+  await page.addInitScript(() => {
+    Math.random = () => 0;
+  });
+  await page.route(fixtureUrl, async (route) => {
+    const response = await route.fetch();
+    const html = (await response.text())
+      .replace(
+        '<script src="../../environments.js" defer></script>',
+        '<script src="../../environments.js" defer></script><script src="../../sandbox-settings.js" defer></script>',
+      )
+      .replace(
+        "<main>",
+        '<aside data-sandbox-rail><ul class="cw-rail-list"><li class="cw-rail-item" data-rail-sandbox-name="amber-alder" data-rail-sandbox-state="running" data-rail-sandbox-deleting="false"></li></ul></aside><main>',
+      )
+      .replace(
+        'class="cw-drawer cw-environment-create"',
+        'class="cw-drawer cw-environment-create cw-sandbox-settings"',
+      )
+      .replace(
+        '<h2 id="environment-create-title">Create Sandbox</h2>',
+        '<button class="cw-icon-button" type="button" hidden data-sandbox-back aria-label="Back to Sandbox settings"></button><h2 id="environment-create-title" tabindex="-1" data-sandbox-settings-title>Create Sandbox</h2>',
+      )
+      .replace(
+        'data-form-type="other">',
+        'data-form-type="other"><button class="cw-icon-button" type="button" hidden data-sandbox-name aria-label="Generate a new Sandbox name"></button>',
+      )
+      .replace(
+        '<section class="cw-create-panel" data-create-resources',
+        '<div data-sandbox-overview><button class="cw-row-button cw-sandbox-section-toggle" type="button" hidden data-sandbox-open="resources"><span class="cw-sandbox-section-name">Resources</span> <span data-sandbox-summary></span></button></div><section class="cw-create-panel" data-sandbox-detail="resources" data-create-resources',
+      )
+      .replace(
+        '<datalist id="workspace-image-options"',
+        '<ul data-sandbox-image-choices hidden></ul><datalist id="workspace-image-options"',
+      )
+      .replace(
+        '<button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository>',
+        '<button class="cw-button cw-button--ghost cw-button--small" type="button" hidden data-sandbox-repository-open>Add repository</button><button class="cw-button cw-button--ghost cw-button--small" type="button" data-add-repository data-sandbox-repository-manual>',
+      )
+      .replace('<section class="cw-github-browser"', '<div data-sandbox-repository-picker><section class="cw-github-browser"')
+      .replace('<div class="cw-manual-repositories"', '</div><div class="cw-manual-repositories"');
+    await route.fulfill({ response, body: html });
+  });
+
+  await page.goto(fixtureUrl, { waitUntil: "domcontentloaded" });
+  const nameInput = page.getByLabel("Name", { exact: true });
+  // Initial mount must skip the live "amber-alder" sandbox in the rail.
+  await expect(nameInput).toHaveValue("amber-aspen");
+
+  // When a cold-tab rail swap later reveals that the untouched default name is taken,
+  // reconcile it automatically to a free name.
+  await page.evaluate(() => {
+    const rail = document.querySelector("[data-sandbox-rail]")!;
+    const item = document.createElement("li");
+    item.className = "cw-rail-item";
+    item.dataset.railSandboxName = "amber-aspen";
+    item.dataset.railSandboxState = "running";
+    item.dataset.railSandboxDeleting = "false";
+    rail.querySelector(".cw-rail-list")!.append(item);
+    rail.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+  });
+  await expect(nameInput).toHaveValue("amber-birch");
+
+  // Manual regenerate also skips all live rail names and the current value.
+  await page.getByRole("button", { name: "Generate a new Sandbox name", exact: true }).click();
+  await expect(nameInput).toHaveValue("amber-brook");
+
+  // User-typed names are never overwritten by later rail swaps.
+  await nameInput.fill("amber-alder");
+  await page.evaluate(() => {
+    document.querySelector("[data-sandbox-rail]")!.dispatchEvent(new CustomEvent("htmx:afterSwap", { bubbles: true }));
+  });
+  await expect(nameInput).toHaveValue("amber-alder");
+});
+
 test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)", { tag: "@mobile" }, async ({ page }) => {
   await openInventory(page);
   const viewportWidth = page.viewportSize()!.width;

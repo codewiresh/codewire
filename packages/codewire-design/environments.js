@@ -370,7 +370,7 @@
         throw Object.assign(new Error("options unavailable"), { transient: response.status >= 500 || response.status === 429 });
       }
       const html = await readDraftHtml(response);
-      if (controller.signal.aborted || state.sequence !== sequence || state.suspended || !form.isConnected) return;
+      if (controller.signal.aborted || state.sequence !== sequence || state.suspended || !form.isConnected || form.dataset.createSubmitting === "true") return;
       const parsed = new DOMParser().parseFromString(html, "text/html");
       const replacement = parsed.querySelector("#environment-create-card [data-environment-form]");
       if (!replacement || parsed.querySelector("script") || replacement.dataset.createOptionsLoading !== "false" ||
@@ -393,7 +393,7 @@
         if (current.length !== 1 || next.length !== 1) throw new Error("invalid options region");
         return [current[0], next[0]];
       });
-      if (controller.signal.aborted || state.sequence !== sequence || state.suspended || !form.isConnected) return;
+      if (controller.signal.aborted || state.sequence !== sequence || state.suspended || !form.isConnected || form.dataset.createSubmitting === "true") return;
       updates.forEach(([current, next]) => current.replaceWith(next));
       form.dataset.createOptionsLoading = "false";
       form.querySelector('[type="submit"]')?.removeAttribute("disabled");
@@ -483,7 +483,9 @@
     const button = form.querySelector("[data-restore-create-draft]");
     if (button) button.disabled = true;
     const sequence = state.sequence;
-    queueMicrotask(() => { if (state.sequence === sequence) saveDraft(form, state); });
+    queueMicrotask(() => {
+      if (state.sequence === sequence && form.dataset.createSubmitting !== "true") saveDraft(form, state);
+    });
   };
   document.addEventListener("codewire:discard-edits", (event) => {
     if (!(event.target instanceof Element)) return;
@@ -508,7 +510,7 @@
   });
   document.addEventListener("submit", (event) => {
     const form = event.target;
-    if (!(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
+    if (event.defaultPrevented || !(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
     if (form.dataset.sandboxDetailActive && event.submitter?.name !== "save_preset") {
       event.preventDefault();
       return;
@@ -531,10 +533,16 @@
     const card = event.target.closest("#environment-create-card");
     const form = card?.querySelector("[data-environment-form]");
     if (!(form instanceof HTMLFormElement)) return;
+    const submitButton = event.target.closest('[type="submit"]');
+    if (submitButton && form.dataset.createSubmitting === "true") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     if (event.target.closest("[data-retry-create-options]")) { void loadCreateOptions(form, optionStates.get(form)); return; }
     const restore = event.target.closest("[data-restore-create-draft]");
     if (restore) { if (restore.getAttribute("aria-disabled") !== "true") void restoreDraft(form, draftStates.get(form)); return; }
-    if (event.target.closest("[data-field-help-trigger], [data-github-browser], [data-sandbox-open], [data-sandbox-repository-open], [data-sandbox-preset-open]")) return;
+    if (submitButton || event.target.closest("[data-field-help-trigger], [data-github-browser], [data-sandbox-open], [data-sandbox-repository-open], [data-sandbox-preset-open]")) return;
     if (event.target.closest("button")) editDraft(form);
   }, true);
   document.addEventListener("htmx:beforeSwap", (event) => {
@@ -1513,19 +1521,24 @@
 
   const resetCreateSubmission = (form) => {
     form.removeAttribute("data-create-submitting");
-    form.querySelectorAll('[type="submit"][aria-busy]').forEach((button) => button.removeAttribute("aria-busy"));
+    form.querySelectorAll('[type="submit"][aria-busy], [type="submit"][aria-disabled="true"]').forEach((button) => {
+      button.removeAttribute("aria-busy");
+      button.removeAttribute("aria-disabled");
+    });
     const progress = form.querySelector("[data-create-progress]");
     if (progress instanceof HTMLElement) progress.hidden = true;
   };
   document.addEventListener("submit", (event) => {
     const form = event.target;
-    if (!(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
+    if (event.defaultPrevented || !(form instanceof HTMLFormElement) || !form.matches("[data-environment-form]")) return;
     if ((form.dataset.sandboxDetailActive && event.submitter?.name !== "save_preset") || form.dataset.createSubmitting === "true") {
       event.preventDefault();
       return;
     }
     form.dataset.createSubmitting = "true";
-    (event.submitter || form.querySelector('[type="submit"]'))?.setAttribute("aria-busy", "true");
+    const submitter = event.submitter || form.querySelector('[type="submit"]');
+    submitter?.setAttribute("aria-busy", "true");
+    submitter?.setAttribute("aria-disabled", "true");
     if (event.submitter?.name !== "save_preset") {
       const progress = form.querySelector("[data-create-progress]");
       if (progress instanceof HTMLElement) {
