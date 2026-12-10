@@ -1360,6 +1360,11 @@ export async function runDevUxWalkthrough(page: Page, options: {
     });
   };
   if (slice === "lifecycle") {
+    await stage("terminal-attach", async () => {
+      await attachedTerminal(page, 60_000);
+    });
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: ORIGIN });
+    await desktop(page, detailPath, rows, send);
     await runLifecycleLiveState();
     return;
   }
@@ -1834,8 +1839,8 @@ export async function runDevUxWalkthrough(page: Page, options: {
     if (deletions.length && await retryHolds("setup-retry-delete", deletions)) passed("setup-retry-delete", started);
     await failing.close();
   };
-  await desktop(page, detailPath, rows, send);
   if (slice !== "core") {
+    await desktop(page, detailPath, rows, send);
     await runLifecycleLiveState();
   }
   // Keep the setup-retry tab visible before visiting failing Sandboxes so

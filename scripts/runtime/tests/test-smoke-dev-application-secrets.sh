@@ -638,7 +638,7 @@ BROWSER_STUB
   chmod 0700 "$DEV_SMOKE_BROWSER_AUTH_BUN_BIN"
 }
 
-for phase in application-secrets-all-scopes ux-walkthrough-core application-secrets-all-scopes-lifecycle provider-ssh; do
+for phase in application-secrets-all-scopes ux-walkthrough-core ux-walkthrough-lifecycle application-secrets-all-scopes-lifecycle application-secrets-all-scopes-only provider-ssh; do
   browser_login_fixture
   SMOKE_ONLY_PHASES=("$phase")
   if [[ "$phase" == provider-ssh ]]; then APP_SECRET_ALL_SCOPES=0; fi
@@ -661,9 +661,16 @@ for phase in application-secrets-all-scopes ux-walkthrough-core application-secr
       grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'ux-walkthrough-core did not select UX walkthrough'
       grep -qx core "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'ux-walkthrough-core did not select core slice'
       ;;
+    ux-walkthrough-lifecycle)
+      grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'ux-walkthrough-lifecycle did not select UX walkthrough'
+      grep -qx lifecycle "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'ux-walkthrough-lifecycle did not select lifecycle slice'
+      ;;
     application-secrets-all-scopes-lifecycle)
       grep -qx -- --ux-walkthrough "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'all-scope-lifecycle did not select UX walkthrough'
       grep -qx lifecycle "$APP_TEST_ROOT/fresh-login-state/ux-slice" || fail 'all-scope-lifecycle did not select lifecycle slice'
+      ;;
+    application-secrets-all-scopes-only)
+      grep -qx none "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'all-scope-only unexpectedly ran UX walkthrough'
       ;;
     *)
       grep -qx none "$APP_TEST_ROOT/fresh-login-state/ux-mode" || fail 'provider SSH gained UX mutation'
@@ -1379,14 +1386,14 @@ declared_stages="$(awk '/^smoke_stage\(\) \{/,/^}/' "$SMOKE_SOURCE" | sed -n 's/
 [[ "$declared_stages" == "$expected_stages" ]] || fail 'acceptance stage set changed without its relay contract'
 # Every literal stage, every selectable phase and each source phase is declared.
 selectable_phases="$(sed -n '/^    --only)$/,/;;/p' "$SMOKE_SOURCE" | sed -n 's/^ *\([a-z][a-z|-]*\))$/\1/p' | tr '|' ' ')"
-[[ "$(wc -w <<<"$selectable_phases")" == 19 ]] || fail 'selectable smoke phases were not read'
+[[ "$(wc -w <<<"$selectable_phases")" == 21 ]] || fail 'selectable smoke phases were not read'
 for stage in $(grep -oE 'smoke_stage [a-z][a-z-]*' "$SMOKE_SOURCE" | cut -d ' ' -f 2 | sort -u) \
     $selectable_phases app-source-a app-source-b app-source-clear; do
   # The disk lifecycle journey reports through the existing Docker stage;
-  # split all-scope halves report through their existing OAuth / all-scope stages.
+  # split all-scope slices report through their existing OAuth / all-scope stages.
   [[ "$stage" != docker-store ]] || stage=docker
-  [[ "$stage" != ux-walkthrough-core ]] || stage=oauth-login
-  [[ "$stage" != application-secrets-all-scopes-lifecycle ]] || stage=application-secrets-all-scopes
+  [[ "$stage" != ux-walkthrough-core && "$stage" != ux-walkthrough-lifecycle ]] || stage=oauth-login
+  [[ "$stage" != application-secrets-all-scopes-lifecycle && "$stage" != application-secrets-all-scopes-only ]] || stage=application-secrets-all-scopes
   [[ " $expected_stages " == *" $stage "* ]] || fail "stage or phase $stage is outside the closed stage set"
 done
 expect_failure unknown-stage smoke_stage not-a-stage
