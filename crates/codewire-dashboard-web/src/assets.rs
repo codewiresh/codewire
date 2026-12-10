@@ -53,6 +53,7 @@ pub(crate) const DEMO_MODAL_SCRIPT_PATH: &str = "/assets/codewire/demo-modal-v1.
 /// Umami's tracker, copied from the Umami image Production runs (infra#2677).
 pub(crate) const ANALYTICS_SCRIPT_PATH: &str = "/assets/codewire/analytics-v1.js";
 pub(crate) const UMAMI_TRACKER_SCRIPT_PATH: &str = "/assets/codewire/umami-tracker-3.5.0.js";
+pub(crate) const GTM_INIT_SCRIPT_PATH: &str = "/assets/codewire/gtm-init-v1.js";
 pub(crate) const THEME_SCRIPT_PATH: &str = "/assets/codewire/theme-v1.js";
 pub(crate) const ORGANIZATIONS_SCRIPT_PATH: &str = "/assets/codewire/organizations-v1.js";
 pub(crate) const ENVIRONMENTS_SCRIPT_PATH: &str = "/assets/codewire/environments-v2.js";
@@ -152,6 +153,7 @@ const PUBLIC_SCRIPT: &str = include_str!("../../../packages/codewire-design/publ
 const PRICING_SCRIPT: &str = include_str!("../../../packages/codewire-design/pricing.js");
 const DEMO_MODAL_SCRIPT: &str = include_str!("../../../packages/codewire-design/demo-modal.js");
 const ANALYTICS_SCRIPT: &str = include_str!("../../../packages/codewire-design/analytics.js");
+const GTM_INIT_SCRIPT: &str = include_str!("../../../packages/codewire-design/gtm-init.js");
 const THEME_SCRIPT: &str = include_str!("../../../packages/codewire-design/theme.js");
 const ORGANIZATIONS_SCRIPT: &str =
     include_str!("../../../packages/codewire-design/organizations.js");
@@ -292,6 +294,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     (DEMO_MODAL_SCRIPT_PATH, JS, DEMO_MODAL_SCRIPT.as_bytes()),
     (ANALYTICS_SCRIPT_PATH, JS, ANALYTICS_SCRIPT.as_bytes()),
     (UMAMI_TRACKER_SCRIPT_PATH, JS, UMAMI_TRACKER.as_bytes()),
+    (GTM_INIT_SCRIPT_PATH, JS, GTM_INIT_SCRIPT.as_bytes()),
     (THEME_SCRIPT_PATH, JS, THEME_SCRIPT.as_bytes()),
     (
         ORGANIZATIONS_SCRIPT_PATH,

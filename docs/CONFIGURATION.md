@@ -580,12 +580,15 @@ The dashboard can count page views and CTA clicks on every page it serves with a
 
 Every whole HTML page is tagged, signed in or not: the public pages, the docs, the console, and the sign-in, sign-up, reset, verification, invitation and device pages. The dashboard adds the tag as it sends each page, at the end of its head. An htmx fragment is not tagged, since the page it lands in already is. Neither is a page whose policy doesn't already allow its own scripts and connections, nor a page streamed as it is made, which tagging would hold back. A page that also states its policy in a meta tag, as each docs page does, has that policy gain the same one connection. A docs redirect page states no connection and stays untagged.
 
-No URL path holds a secret, so sending the path is safe. Invitation, password reset, verification and device codes travel in the query or the fragment, which the tag never sends. A test lists every path parameter the router names; each is a name or an ID. Without both values, no page is tagged and every page and policy is served as built.
+No URL path holds a secret, so sending the path is safe. Invitation, password reset, verification and device codes travel in the query or the fragment, which the tag never sends. A test lists every path parameter the router names; each is a name or an ID. Without both Umami values, no Umami tag is added.
+
+A deployment may also configure Google Tag Manager with `CODEWIRE_GTM_ID` (format `GTM-` followed by 1 to 32 uppercase ASCII letters or digits). GTM is injected only on public marketing pages (`/`, `/pricing`, `/privacy`, `/terms`, `/updates`) and documentation pages (`/docs`, `/docs/...`), never on sign-in, sign-up, onboarding, dashboard, settings, terminal or admin pages. Those non-public pages keep `script-src 'self'`. On GTM-tagged public and docs pages, the dashboard adds `https://www.googletagmanager.com/gtm.js?id=<id>` alongside a first-party init script (`/assets/codewire/gtm-init-v1.js`) that initializes `window.dataLayer` and `gtag('js', new Date())` without inline scripts, and extends `script-src`, `connect-src` and `img-src` (in both the response header and the docs page's meta policy) to admit `https://www.googletagmanager.com` and Google Analytics beacon origins (`https://*.google-analytics.com`, `https://*.analytics.google.com`). When `CODEWIRE_GTM_ID` is unset, no page carries GTM and no policy is widened.
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
 | `CODEWIRE_ANALYTICS_ORIGIN` | No | The Umami origin the tracker sends to, `https://` with no path. Set together with `CODEWIRE_ANALYTICS_WEBSITE_ID`; one without the other stops the dashboard at startup. From the `codewire-dashboard-public-config` ConfigMap. | `https://analytics.example.com` |
 | `CODEWIRE_ANALYTICS_WEBSITE_ID` | No | The Umami website's ID, a UUID. It isn't a secret: every tagged page shows it. From the same ConfigMap. | `00000000-0000-4000-8000-000000000000` |
+| `CODEWIRE_GTM_ID` | No | Optional Google Tag Manager container ID (`GTM-...`) loaded on public marketing pages and `/docs` only; unset leaves every page without GTM. From the same ConfigMap. | `GTM-P9D3X6XG` |
 
 ## Operator notices
 

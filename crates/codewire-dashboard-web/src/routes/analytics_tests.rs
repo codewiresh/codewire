@@ -7,6 +7,8 @@ use codewire_server_core::auth::SESSION_COOKIE_NAME;
 const PARTIAL: &str = include_str!("../../templates/analytics.html");
 const TRACKER: &str = "/assets/codewire/umami-tracker-3.5.0.js";
 const HOOK: &str = "/assets/codewire/analytics-v1.js";
+const GTM_INIT: &str = "/assets/codewire/gtm-init-v1.js";
+const GTM_ID: &str = "GTM-P9D3X6XG";
 
 /// The response layer adds the tag, so no template names its scripts: a page
 /// can't carry it twice.
@@ -21,7 +23,11 @@ fn no_template_names_the_tag_scripts_but_the_partial() {
         }
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
-            !text.contains(TRACKER) && !text.contains(HOOK) && !text.contains("analytics.html"),
+            !text.contains(TRACKER)
+                && !text.contains(HOOK)
+                && !text.contains(GTM_INIT)
+                && !text.contains("googletagmanager.com")
+                && !text.contains("analytics.html"),
             "{name} names the analytics tag"
         );
     }
@@ -101,18 +107,30 @@ async fn serve_docs(
     analytics: bool,
     docs_root: std::path::PathBuf,
 ) -> (String, tokio::task::JoinHandle<()>) {
+    serve_with(analytics, None, docs_root).await
+}
+
+async fn serve_with(
+    umami: bool,
+    gtm_id: Option<&str>,
+    docs_root: std::path::PathBuf,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let mut config = crate::test_support::unreachable_config();
     config.docs_root = docs_root;
-    if analytics {
-        config.analytics = crate::analytics::parse(
-            Some(ORIGIN.into()),
-            Some(WEBSITE.into()),
-            &config.public_origin,
-        )
-        .unwrap();
-    }
+    let (umami_origin, umami_website) = if umami {
+        (Some(ORIGIN.into()), Some(WEBSITE.into()))
+    } else {
+        (None, None)
+    };
+    config.analytics = crate::analytics::parse(
+        umami_origin,
+        umami_website,
+        gtm_id.map(str::to_owned),
+        &config.public_origin,
+    )
+    .unwrap();
     let server =
         tokio::spawn(async move { axum::serve(listener, crate::app(config)).await.unwrap() });
     (origin, server)
@@ -334,6 +352,8 @@ fn every_docs_page_head_holds_the_one_connection_the_tag_extends() {
     let base = std::fs::read_to_string(base).unwrap();
     let (head, _) = base.split_once("</head>").unwrap();
     assert_eq!(head.matches("connect-src 'self'").count(), 1);
+    assert_eq!(head.matches("script-src 'self'").count(), 1);
+    assert_eq!(head.matches("img-src 'self' data:").count(), 1);
     assert_eq!(base.matches("</head>").count(), 1);
 }
 
@@ -411,6 +431,7 @@ async fn a_streamed_page_is_sent_as_it_is_made() {
     config.analytics = crate::analytics::parse(
         Some(ORIGIN.into()),
         Some(WEBSITE.into()),
+        None,
         &config.public_origin,
     )
     .unwrap();
@@ -518,6 +539,7 @@ async fn signed_in_pages_carry_the_account_user_id_while_public_pages_stay_anony
     config.analytics = crate::analytics::parse(
         Some(ORIGIN.into()),
         Some(WEBSITE.into()),
+        None,
         &config.public_origin,
     )
     .unwrap();
@@ -592,4 +614,160 @@ async fn signed_in_pages_carry_the_account_user_id_while_public_pages_stay_anony
 
     server.abort();
     idp_server.abort();
+}
+
+#[tokio::test]
+async fn gtm_tags_only_public_pages_and_docs_and_keeps_auth_and_dashboard_strict() {
+    let docs = DocsRoot::new();
+    let (origin, server) = serve_with(true, Some(GTM_ID), docs.0.clone()).await;
+    let client = client();
+    let gtm_script = format!(
+        r#"<script async src="https://www.googletagmanager.com/gtm.js?id={GTM_ID}"></script>"#
+    );
+
+    // Public marketing pages and docs receive both Umami and GTM, and widen
+    // CSP without unsafe-inline.
+    for path in [
+        "/",
+        "/pricing",
+        "/privacy",
+        "/terms",
+        "/docs",
+        "/docs/guide",
+    ] {
+        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            policy.contains("script-src 'self' https://www.googletagmanager.com;"),
+            "{path}: {policy}"
+        );
+        assert!(
+            policy.contains(&format!(
+                "connect-src 'self' {ORIGIN} https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com;"
+            )),
+            "{path}: {policy}"
+        );
+        assert!(
+            policy.contains(
+                "img-src 'self' data: https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com;"
+            ),
+            "{path}: {policy}"
+        );
+        assert!(!policy.contains("unsafe-inline"), "{path}: {policy}");
+
+        let body = response.text().await.unwrap();
+        let (head, _) = body.split_once("</head>").unwrap();
+        assert!(head.contains(&gtm_script), "{path}: {head}");
+        assert!(head.contains(GTM_INIT), "{path}: {head}");
+        assert!(head.contains(TRACKER), "{path}: {head}");
+        if path.starts_with("/docs") {
+            assert!(
+                head.contains("script-src 'self' https://www.googletagmanager.com;"),
+                "{path} meta CSP: {head}"
+            );
+            assert!(
+                head.contains(&format!(
+                    "connect-src 'self' {ORIGIN} https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com;"
+                )),
+                "{path} meta CSP: {head}"
+            );
+        }
+    }
+
+    // Auth and non-public pages never load GTM and keep script-src 'self'.
+    for path in [
+        "/login",
+        "/signup",
+        "/forgot-password",
+        "/reset-password?token=synthetic",
+        "/verify-email?token=synthetic",
+        "/accept-invite",
+        "/device",
+        "/two-factor",
+        "/setup-2fa",
+        "/no-such-organization/no-such-sandbox/",
+    ] {
+        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+        let policy = response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("googletagmanager.com"), "{path}");
+        assert!(!body.contains(GTM_INIT), "{path}");
+        if !policy.is_empty() {
+            assert!(policy.contains("script-src 'self';"), "{path}: {policy}");
+            assert!(!policy.contains("googletagmanager.com"), "{path}: {policy}");
+        }
+    }
+
+    // Docs redirect and markdown source remain untouched.
+    for path in ["/docs/moved", "/docs/guide.md"] {
+        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+        let body = response.text().await.unwrap();
+        assert!(!body.contains("googletagmanager.com"), "{path}");
+    }
+
+    // First-party init script is served as a static asset.
+    let init = client
+        .get(format!("{origin}{GTM_INIT}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let init_body = init.text().await.unwrap();
+    assert!(init_body.contains("window.dataLayer"));
+    assert!(init_body.contains("gtag('js', new Date())"));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn gtm_alone_without_umami_tags_public_pages_and_leaves_auth_untouched() {
+    let docs = DocsRoot::new();
+    let (origin, server) = serve_with(false, Some(GTM_ID), docs.0.clone()).await;
+    let client = client();
+
+    for path in ["/", "/docs"] {
+        let response = client.get(format!("{origin}{path}")).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            policy.contains("script-src 'self' https://www.googletagmanager.com;"),
+            "{path}: {policy}"
+        );
+        assert!(
+            policy.contains(
+                "connect-src 'self' https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com;"
+            ),
+            "{path}: {policy}"
+        );
+        let body = response.text().await.unwrap();
+        assert!(body.contains(GTM_ID), "{path}");
+        assert!(body.contains(GTM_INIT), "{path}");
+        assert!(!body.contains(TRACKER), "{path}");
+        assert!(!body.contains(HOOK), "{path}");
+    }
+
+    let login = client.get(format!("{origin}/login")).send().await.unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let policy = login.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(policy.contains("script-src 'self';"), "{policy}");
+    assert!(policy.contains("connect-src 'self';"), "{policy}");
+    let body = login.text().await.unwrap();
+    assert!(!body.contains(GTM_ID));
+    assert!(!body.contains(GTM_INIT));
+
+    server.abort();
 }

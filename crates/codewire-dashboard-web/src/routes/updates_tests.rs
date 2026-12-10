@@ -100,9 +100,12 @@ fn config(updates_origin: Option<&str>, media_origin: Option<&str>) -> crate::Co
             )
         }),
         analytics: Some(crate::analytics::Analytics {
-            origin: "https://umami.codewire.test".into(),
-            website_id: "00000000-0000-4000-8000-0000000000aa".into(),
-            domain: "codewire.test".into(),
+            umami: Some(crate::analytics::Umami {
+                origin: "https://umami.codewire.test".into(),
+                website_id: "00000000-0000-4000-8000-0000000000aa".into(),
+                domain: "codewire.test".into(),
+            }),
+            gtm_id: None,
         }),
     }
 }

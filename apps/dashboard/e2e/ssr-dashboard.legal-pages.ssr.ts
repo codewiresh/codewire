@@ -50,7 +50,7 @@ test("the legal pages read at a measure with no sideways scroll", { tag: "@mobil
           column: element.parentElement!.clientWidth,
         }));
         expect(fits.table, `${colorScheme}: the processor table is wider than its column`).toBeLessThanOrEqual(fits.column);
-        await expect(table.locator("tbody tr")).toHaveCount(7);
+        await expect(table.locator("tbody tr")).toHaveCount(8);
         await expect(page.getByRole("heading", { level: 2, name: "Website analytics" })).toBeVisible();
       } else {
         await expect(table).toHaveCount(0);

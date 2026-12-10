@@ -31,21 +31,33 @@ use axum::{
 };
 use url::Url;
 
-use crate::{response::with_analytics_policy, state::AppState};
+use crate::{
+    response::{extend_analytics_csp, with_analytics_policy},
+    state::AppState,
+};
 
-/// What the tag needs: where it sends, the website it counts for, and the
+/// What the Umami tag needs: where it sends, the website it counts for, and the
 /// one host it may send from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Analytics {
+pub(crate) struct Umami {
     pub(crate) origin: String,
     pub(crate) website_id: String,
     pub(crate) domain: String,
 }
 
+/// Active web analytics tags: optional self-hosted Umami (all pages) and
+/// optional Google Tag Manager container ID (public pages and `/docs` only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Analytics {
+    pub(crate) umami: Option<Umami>,
+    pub(crate) gtm_id: Option<String>,
+}
+
 #[derive(askama::Template)]
 #[template(path = "analytics.html")]
 struct AnalyticsTag<'a> {
-    analytics: &'a Analytics,
+    umami: Option<&'a Umami>,
+    gtm_id: Option<&'a str>,
     /// The route pattern a page outside the public site sends in place of
     /// its address and title.
     route: Option<String>,
@@ -100,10 +112,21 @@ fn route_pattern(matched: Option<&str>) -> Option<String> {
 }
 
 const SELF_CONNECT: &str = "connect-src 'self'";
+const SELF_SCRIPT: &str = "script-src 'self'";
+
+/// Whether the matched route is a public marketing page or documentation page
+/// eligible for Google Tag Manager. Sign-in, dashboard, settings, terminal and
+/// admin routes stay strictly `script-src 'self'`.
+fn is_gtm_page(matched: Option<&str>) -> bool {
+    matched.is_some_and(|matched| {
+        PUBLIC_PAGES.contains(&matched) || matched == "/docs" || matched.starts_with("/docs/")
+    })
+}
 
 /// Tags every whole HTML page the dashboard serves, the docs included, where
-/// the tag is configured. A page's header policy gains the tracker's one
-/// connection; its scripts are the page's own, so nothing else changes. An
+/// analytics are configured. Umami tags every eligible page and extends only
+/// `connect-src`; GTM tags only public marketing pages and `/docs` and extends
+/// `script-src`, `connect-src` and `img-src` (without `'unsafe-inline'`). An
 /// htmx fragment, a response that isn't HTML, a page whose policy doesn't
 /// already allow its own scripts and connections, and a page streamed as it
 /// is made (its size isn't known), which reading whole would hold back, are
@@ -114,14 +137,18 @@ pub(crate) async fn tag_pages(
     next: Next,
 ) -> Response {
     let fragment = request.headers().contains_key("hx-request");
-    let route = route_pattern(
-        request
-            .extensions()
-            .get::<MatchedPath>()
-            .map(MatchedPath::as_str),
-    );
-    let track = state.analytics.is_some() && !fragment;
-    let (response, user_id) = if track && route.is_some() {
+    let matched = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let route = route_pattern(matched);
+    let gtm_eligible = is_gtm_page(matched);
+    let track_umami = state
+        .analytics
+        .as_ref()
+        .is_some_and(|analytics| analytics.umami.is_some())
+        && !fragment;
+    let (response, user_id) = if track_umami && route.is_some() {
         AUTHENTICATED_USER
             .scope(Mutex::new(None), async {
                 let response = next.run(request).await;
@@ -136,11 +163,16 @@ pub(crate) async fn tag_pages(
     let Some(analytics) = state.analytics.as_ref().filter(|_| !fragment) else {
         return response;
     };
+    let umami = analytics.umami.as_ref();
+    let gtm_id = analytics.gtm_id.as_deref().filter(|_| gtm_eligible);
+    if umami.is_none() && gtm_id.is_none() {
+        return response;
+    }
     if !taggable(&response) || response.body().size_hint().exact().is_none() {
         return response;
     }
     // Never embed a user identifier in a publicly cacheable response.
-    let user_id = user_id.filter(|_| !is_publicly_cacheable(&response));
+    let user_id = user_id.filter(|_| umami.is_some() && !is_publicly_cacheable(&response));
     let (mut parts, body) = response.into_parts();
     // Every HTML page is rendered whole in memory before it is sent, so
     // reading it back holds nothing new.
@@ -149,14 +181,15 @@ pub(crate) async fn tag_pages(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         );
     };
-    match tag_page(&body, analytics, route, user_id) {
+    match tag_page(&body, umami, gtm_id, route, user_id) {
         Some(page) => {
             parts.headers.remove(header::CONTENT_LENGTH);
             let status = parts.status;
             with_analytics_policy(
                 Response::from_parts(parts, Body::from(page)),
                 status,
-                &analytics.origin,
+                umami.map(|umami| umami.origin.as_str()),
+                gtm_id.is_some(),
             )
         }
         None => Response::from_parts(parts, Body::from(body)),
@@ -191,32 +224,33 @@ fn taggable(response: &Response) -> bool {
         && policy.contains("script-src 'self'")
 }
 
-/// `body` with the tag at the end of its head. A page that also states its
-/// policy in a meta tag, as each docs page does, has that policy enforced
-/// beside the header, so it gains the connection too; one whose meta policy
-/// doesn't hold exactly one `connect-src 'self'`, such as a docs redirect, is
-/// served as built.
+/// `body` with the active analytics tags at the end of its head. A page that
+/// also states its policy in a meta tag, as each docs page does, has that
+/// policy enforced beside the header, so it gains the same origins; one whose
+/// meta policy doesn't hold the expected `'self'` directives, such as a docs
+/// redirect, is served as built.
 fn tag_page(
     body: &[u8],
-    analytics: &Analytics,
+    umami: Option<&Umami>,
+    gtm_id: Option<&str>,
     route: Option<String>,
     user_id: Option<String>,
 ) -> Option<String> {
     let page = std::str::from_utf8(body).ok()?;
     let (head, rest) = page.split_once("</head>")?;
     let head = if head.contains(r#"http-equiv="Content-Security-Policy""#) {
-        if head.matches(SELF_CONNECT).count() != 1 {
+        if head.matches(SELF_CONNECT).count() != 1
+            || (gtm_id.is_some() && head.matches(SELF_SCRIPT).count() != 1)
+        {
             return None;
         }
-        head.replace(
-            SELF_CONNECT,
-            &format!("{SELF_CONNECT} {}", analytics.origin),
-        )
+        extend_analytics_csp(head, umami.map(|u| u.origin.as_str()), gtm_id.is_some())
     } else {
         head.to_owned()
     };
     let tag = AnalyticsTag {
-        analytics,
+        umami,
+        gtm_id,
         route,
         user_id,
     }
@@ -226,39 +260,64 @@ fn tag_page(
     Some(format!("{head}{tag}\n</head>{rest}"))
 }
 
-/// Both values or neither, like the Updates page's: one without the other
-/// is a half-configured deployment, which refuses to start. The tag sends
-/// only from the public origin's host, so a copy of the configuration on
-/// another deployment counts nothing.
+/// Parses Umami (`CODEWIRE_ANALYTICS_ORIGIN` + `CODEWIRE_ANALYTICS_WEBSITE_ID`,
+/// set together or not at all) and optional Google Tag Manager
+/// (`CODEWIRE_GTM_ID`). When none are set, returns `Ok(None)`.
 pub(crate) fn parse(
     origin: Option<String>,
     website_id: Option<String>,
+    gtm_id: Option<String>,
     public_origin: &str,
 ) -> anyhow::Result<Option<Analytics>> {
-    let (origin, website_id) = match (origin, website_id) {
-        (None, None) => return Ok(None),
-        (Some(origin), Some(website_id)) => (origin, website_id),
+    let umami = match (origin, website_id) {
+        (None, None) => None,
+        (Some(origin), Some(website_id)) => {
+            let (_, origin) = crate::config::parse_origin("CODEWIRE_ANALYTICS_ORIGIN", origin)?;
+            if !origin.starts_with("https://") {
+                bail!("CODEWIRE_ANALYTICS_ORIGIN must be an https:// origin");
+            }
+            let website_id = website_id.trim().to_ascii_lowercase();
+            if !is_uuid(&website_id) {
+                bail!("CODEWIRE_ANALYTICS_WEBSITE_ID must be an Umami website ID, a UUID");
+            }
+            let domain = Url::parse(public_origin)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .context("CODEWIRE_PUBLIC_ORIGIN has no host for the analytics tag")?;
+            Some(Umami {
+                origin,
+                website_id,
+                domain,
+            })
+        }
         _ => bail!(
             "CODEWIRE_ANALYTICS_ORIGIN and CODEWIRE_ANALYTICS_WEBSITE_ID are set together or not at all"
         ),
     };
-    let (_, origin) = crate::config::parse_origin("CODEWIRE_ANALYTICS_ORIGIN", origin)?;
-    if !origin.starts_with("https://") {
-        bail!("CODEWIRE_ANALYTICS_ORIGIN must be an https:// origin");
+    let gtm_id = match gtm_id {
+        None => None,
+        Some(value) => {
+            let value = value.trim().to_owned();
+            if !is_gtm_id(&value) {
+                bail!("CODEWIRE_GTM_ID must be a Google Tag Manager container ID (GTM-...)");
+            }
+            Some(value)
+        }
+    };
+    if umami.is_none() && gtm_id.is_none() {
+        return Ok(None);
     }
-    let website_id = website_id.trim().to_ascii_lowercase();
-    if !is_uuid(&website_id) {
-        bail!("CODEWIRE_ANALYTICS_WEBSITE_ID must be an Umami website ID, a UUID");
-    }
-    let domain = Url::parse(public_origin)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .context("CODEWIRE_PUBLIC_ORIGIN has no host for the analytics tag")?;
-    Ok(Some(Analytics {
-        origin,
-        website_id,
-        domain,
-    }))
+    Ok(Some(Analytics { umami, gtm_id }))
+}
+
+fn is_gtm_id(value: &str) -> bool {
+    value.strip_prefix("GTM-").is_some_and(|suffix| {
+        !suffix.is_empty()
+            && suffix.len() <= 32
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    })
 }
 
 fn is_uuid(value: &str) -> bool {
@@ -277,29 +336,95 @@ mod tests {
 
     #[test]
     fn both_values_or_neither() {
-        assert_eq!(parse(None, None, "https://codewire.test").unwrap(), None);
+        assert_eq!(
+            parse(None, None, None, "https://codewire.test").unwrap(),
+            None
+        );
         assert!(
             parse(
                 Some("https://umami.test".into()),
+                None,
                 None,
                 "https://codewire.test"
             )
             .is_err()
         );
-        assert!(parse(None, Some(ID.into()), "https://codewire.test").is_err());
+        assert!(parse(None, Some(ID.into()), None, "https://codewire.test").is_err());
         assert_eq!(
             parse(
                 Some("https://umami.test/".into()),
                 Some(ID.to_ascii_uppercase()),
+                None,
                 "https://codewire.test"
             )
             .unwrap(),
             Some(Analytics {
-                origin: "https://umami.test".into(),
-                website_id: ID.into(),
-                domain: "codewire.test".into(),
+                umami: Some(Umami {
+                    origin: "https://umami.test".into(),
+                    website_id: ID.into(),
+                    domain: "codewire.test".into(),
+                }),
+                gtm_id: None,
             })
         );
+    }
+
+    #[test]
+    fn gtm_container_id_validation() {
+        assert_eq!(
+            parse(
+                None,
+                None,
+                Some(" GTM-P9D3X6XG ".into()),
+                "https://codewire.test"
+            )
+            .unwrap(),
+            Some(Analytics {
+                umami: None,
+                gtm_id: Some("GTM-P9D3X6XG".into()),
+            })
+        );
+        for invalid in [
+            "",
+            "GTM-",
+            "gtm-p9d3x6xg",
+            "G-P9D3X6XG",
+            "GTM-P9D3X6XG&x=1",
+            "GTM-\"><script>",
+            "GTM-123456789012345678901234567890123",
+        ] {
+            assert!(
+                parse(None, None, Some(invalid.into()), "https://codewire.test").is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn gtm_applies_only_to_public_pages_and_docs() {
+        for allowed in [
+            "/",
+            "/pricing",
+            "/privacy",
+            "/terms",
+            "/updates",
+            "/docs",
+            "/docs/{*path}",
+        ] {
+            assert!(is_gtm_page(Some(allowed)), "{allowed}");
+        }
+        for denied in [
+            "/sdk-go/{*package}",
+            "/login",
+            "/signup",
+            "/settings/",
+            "/dashboard/",
+            "/{slug}/{environment_id}/",
+            "/admin/",
+        ] {
+            assert!(!is_gtm_page(Some(denied)), "{denied}");
+        }
+        assert!(!is_gtm_page(None));
     }
 
     /// A public page keeps its address; every other page names only its
@@ -338,6 +463,7 @@ mod tests {
                 parse(
                     Some(origin.into()),
                     Some(ID.into()),
+                    None,
                     "https://codewire.test"
                 )
                 .is_err(),
@@ -354,6 +480,7 @@ mod tests {
                 parse(
                     Some("https://umami.test".into()),
                     Some(id.into()),
+                    None,
                     "https://codewire.test"
                 )
                 .is_err(),

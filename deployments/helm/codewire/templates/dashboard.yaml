@@ -93,6 +93,12 @@ spec:
                   name: {{ include "codewire.dashboardPublicConfigName" $ }}
                   key: CODEWIRE_ANALYTICS_WEBSITE_ID
                   optional: true
+            - name: CODEWIRE_GTM_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "codewire.dashboardPublicConfigName" $ }}
+                  key: CODEWIRE_GTM_ID
+                  optional: true
           ports:
             - containerPort: 5173
               {{- with .portName }}
