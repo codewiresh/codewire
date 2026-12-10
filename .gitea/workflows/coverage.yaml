@@ -84,7 +84,7 @@ jobs:
           if [ "$COMPONENTS" = rust ]; then
             exit 0
           fi
-          scripts/ci/setup/setup-go.sh 1.27.4
+          scripts/ci/setup/setup-go.sh 1.27.5
           scripts/ci/setup/setup-node.sh 22.23.4
 
       - name: Make Postgres fixture image present

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version="${1:-1.27.4}"
+version="${1:-1.27.5}"
 goos="${GO_OS:-linux}"
 goarch="${GO_ARCH:-amd64}"
 
@@ -11,9 +11,9 @@ if [[ "$goos" != "linux" || "$goarch" != "amd64" ]]; then
 fi
 
 case "$version" in
-  1.27.4)
-    official_url="https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
-    official_sha256="7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840"
+  1.27.5)
+    official_url="https://go.dev/dl/go1.27.5.linux-amd64.tar.gz"
+    official_sha256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
     ;;
   *)
     echo "unsupported Go version: ${version}" >&2
