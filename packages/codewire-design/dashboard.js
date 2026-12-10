@@ -9,7 +9,7 @@ const app = document.querySelector("[data-dashboard-app]");
       const keys = [];
       for (let index = 0; index < storage.length; index += 1) {
         const key = storage.key(index);
-        if (key?.startsWith("codewire.create-selections.v1:")) keys.push(key);
+        if (key?.startsWith("codewire.create-selections.v1:") || key?.startsWith("codewire.swr.v1:")) keys.push(key);
       }
       keys.forEach((key) => storage.removeItem(key));
       storage.removeItem("codewire.create-draft-actor.v1");
@@ -652,8 +652,49 @@ document.addEventListener("htmx:afterSwap", (event) => {
 (() => {
   "use strict";
   const THROTTLE_MS = 1000;
+  const SWR_PREFIX = "codewire.swr.v1:rail:";
+  const SWR_TTL_MS = 5 * 60 * 1000;
+  const SWR_MAX_BYTES = 128 * 1024;
   const rails = () => Array.from(document.querySelectorAll("[data-sandbox-rail]"));
   const stale = (rail) => rail.dataset.railLoading === "true" || rail.dataset.railStale === "true";
+  const railSlug = (rail) => rail.closest(".cw-console-sandboxes")?.dataset.railSlug || "";
+  const parseSafeFragment = (html) => {
+    if (typeof html !== "string" || !html || html.length > SWR_MAX_BYTES) return null;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    if (doc.querySelector("script, iframe, object, embed")) return null;
+    return doc;
+  };
+  const hydrateRailFromCache = (rail) => {
+    if (rail.dataset.railLoading !== "true") return;
+    const slug = railSlug(rail);
+    if (!slug) return;
+    try {
+      const raw = window.sessionStorage.getItem(`${SWR_PREFIX}${slug}`);
+      if (!raw) return;
+      const entry = JSON.parse(raw);
+      if (!entry || typeof entry.html !== "string" || typeof entry.at !== "number") return;
+      if (Date.now() - entry.at > SWR_TTL_MS || entry.at > Date.now() + 5000) return;
+      const doc = parseSafeFragment(entry.html);
+      if (!doc || !doc.body.querySelector(".cw-rail-list")) return;
+      rail.replaceChildren(...doc.body.childNodes);
+      window.htmx?.process(rail);
+    } catch { /* Optional SWR cache. */ }
+  };
+  const saveRailToCache = (rail) => {
+    const slug = railSlug(rail);
+    if (!slug || !rail.querySelector(".cw-rail-list")) return;
+    try {
+      const html = rail.innerHTML;
+      if (html.length <= SWR_MAX_BYTES) {
+        window.sessionStorage.setItem(`${SWR_PREFIX}${slug}`, JSON.stringify({ html, at: Date.now() }));
+      }
+    } catch { /* Storage quota or denial is non-fatal. */ }
+  };
+  for (const rail of rails()) hydrateRailFromCache(rail);
+  document.addEventListener("htmx:afterSwap", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.matches("[data-sandbox-rail]")) saveRailToCache(target);
+  });
   let lastRefresh = -Infinity;
   let trailing = 0;
   const held = (rail) => rail.dataset.railHold === "true";

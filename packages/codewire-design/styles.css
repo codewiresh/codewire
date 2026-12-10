@@ -1847,3 +1847,9 @@ fieldset.cw-field > legend {
     margin-block: auto;
   }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+}

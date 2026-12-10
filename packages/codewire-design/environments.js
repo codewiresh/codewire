@@ -656,8 +656,70 @@
     }
     inventory = next;
   };
+  const swrPrefix = "codewire.swr.v1:list:";
+  const swrTtlMs = 5 * 60 * 1000;
+  const swrMaxBytes = 256 * 1024;
+  const swrKey = (list) => {
+    const orgId = list?.dataset.organizationId || "";
+    if (!orgId) return "";
+    const filters = document.getElementById("environment-filters");
+    const search = filters instanceof HTMLFormElement ? String(filters.elements.namedItem("search")?.value || "") : "";
+    const state = filters instanceof HTMLFormElement ? String(filters.elements.namedItem("state")?.value || "all") : "all";
+    return `${swrPrefix}${orgId}:${search}\n${state}`;
+  };
+  const currentPageCsrf = () =>
+    document.querySelector('[data-environment-form] input[name="_csrf"]')?.value
+    || document.querySelector('dialog[data-inventory-stop-dialog] input[name="_csrf"]')?.value
+    || "";
+  const parseSafeListHtml = (html, csrf) => {
+    if (typeof html !== "string" || !html || html.length > swrMaxBytes) return null;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    if (doc.querySelector("script, iframe, object, embed")) return null;
+    if (csrf) {
+      doc.body.querySelectorAll('input[name="_csrf"]').forEach((input) => {
+        if (input instanceof HTMLInputElement) input.value = csrf;
+      });
+    }
+    return doc;
+  };
+  const hydrateListFromCache = (list) => {
+    if (!list || list.dataset.environmentsLoading !== "true") return false;
+    const key = swrKey(list);
+    if (!key) return false;
+    try {
+      const raw = window.sessionStorage.getItem(key);
+      if (!raw) return false;
+      const entry = JSON.parse(raw);
+      if (!entry || typeof entry.html !== "string" || typeof entry.at !== "number") return false;
+      if (Date.now() - entry.at > swrTtlMs || entry.at > Date.now() + 5000) return false;
+      const doc = parseSafeListHtml(entry.html, currentPageCsrf());
+      if (!doc || !doc.body.querySelector(".cw-sandbox-table-shell")) return false;
+      list.replaceChildren(...doc.body.childNodes);
+      window.htmx?.process(list);
+      list.dispatchEvent(new CustomEvent("codewire:row-replaced", { bubbles: true }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const saveListToCache = (list) => {
+    if (!list || list.dataset.environmentsLoading === "true") return;
+    if (!list.querySelector(".cw-sandbox-table-shell")) return;
+    const key = swrKey(list);
+    if (!key) return;
+    try {
+      const html = list.innerHTML;
+      if (html.length <= swrMaxBytes) {
+        window.sessionStorage.setItem(key, JSON.stringify({ html, at: Date.now() }));
+      }
+    } catch { /* Storage quota or denial is non-fatal. */ }
+  };
   const initialList = document.getElementById("environment-list");
-  if (initialList) inventory = inventorySnapshot(initialList);
+  if (initialList) {
+    hydrateListFromCache(initialList);
+    inventory = inventorySnapshot(initialList);
+    if (initialList.dataset.environmentsLoading !== "true") saveListToCache(initialList);
+  }
   // The server names what became of a just-deleted Sandbox. Setting it again
   // once the page has loaded announces it, and starts its timer.
   const initialStatus = document.querySelector("[data-inventory-status]");
@@ -720,6 +782,7 @@
     const status = document.querySelector("[data-environment-list-error]");
     if (status) status.hidden = true;
     observeInventory(list);
+    saveListToCache(list);
   });
 
   // Live updates (#4762; private-docs designs/live-updates.md §3a). The list
@@ -773,6 +836,7 @@
     // Outside htmx's swap, so the row's menu and dialogs are set up on this.
     next.dispatchEvent(new CustomEvent("codewire:row-replaced", { bubbles: true }));
     observeInventory(list);
+    saveListToCache(list);
   };
   document.body.addEventListener("codewire:live:sandbox", (event) => {
     const list = document.getElementById("environment-list");

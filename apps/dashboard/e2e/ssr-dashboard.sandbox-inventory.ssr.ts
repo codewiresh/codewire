@@ -724,3 +724,43 @@ test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)
   await dialog.getByRole("button", { name: "Close Edit Sandbox", exact: true }).click();
   await expect(dialog).toBeHidden();
 });
+
+test("sandboxes list hydrates immediately from sessionStorage SWR cache with fresh CSRF and clears on sign-out (#7515)", async ({ page }) => {
+  await openInventory(page);
+  const cachedKey = "codewire.swr.v1:list:org_fixture:\nall";
+  const cachedValue = await page.evaluate((key) => window.sessionStorage.getItem(key), cachedKey);
+  expect(cachedValue).not.toBeNull();
+  const parsed = JSON.parse(cachedValue!) as { html: string; at: number };
+  expect(parsed.html).toContain("quiet-mesa");
+
+  // Simulate returning to a shell-first loading page with a fresh CSRF token.
+  await page.evaluate((key) => {
+    const raw = JSON.parse(window.sessionStorage.getItem(key)!);
+    raw.html = raw.html.replaceAll("fixture-csrf", "stale-csrf-token");
+    window.sessionStorage.setItem(key, JSON.stringify(raw));
+  }, cachedKey);
+  await page.route("**/reference/fixtures/sandboxes.html", async (route) => {
+    const response = await route.fetch();
+    let html = await response.text();
+    html = html.replace(
+      '<div id="environment-list" aria-live="off" data-organization-id="org_fixture" data-row-url="sandbox-row/">',
+      '<div id="environment-list" aria-live="off" data-organization-id="org_fixture" data-row-url="sandbox-row/" data-environments-loading="true"><p role="status">Loading Sandboxes…</p></div><div hidden>',
+    );
+    html = html.replace('</div>\n      <p class="cw-field-help" data-environment-list-error', '</div></div>\n      <p class="cw-field-help" data-environment-list-error');
+    html = html.replace('name="_csrf" value="fixture-csrf"', 'name="_csrf" value="fresh-csrf-token"');
+    await route.fulfill({ status: 200, contentType: "text/html", body: html });
+  });
+
+  await page.goto(`${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/sandboxes.html`, { waitUntil: "domcontentloaded" });
+  await expect(page.locator("#environment-list")).toContainText("quiet-mesa");
+  await expect(page.locator("#environment-list")).not.toContainText("Loading Sandboxes…");
+
+  // Sign-out purges all SWR cache entries.
+  await page.evaluate(() => {
+    const form = document.createElement("form");
+    form.dataset.signOut = "";
+    document.body.append(form);
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  expect(await page.evaluate((key) => window.sessionStorage.getItem(key), cachedKey)).toBeNull();
+});
