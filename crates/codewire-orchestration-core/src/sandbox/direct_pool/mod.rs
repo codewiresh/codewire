@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::{Value, json};
 
-use crate::sandbox::template::{
-    HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, MOUNT_WORKSPACE_CONTAINER,
-};
+use crate::sandbox::template::MOUNT_WORKSPACE_CONTAINER;
 use crate::sandbox::warm_pool::{
     MAX_POOL_MEMBERS, POOL_REVISION_ANNOTATION, WARM_POOL_NAME_PREFIX, is_warm_pool_name,
 };
@@ -309,20 +307,20 @@ fn render_direct_slot_objects_inner(
     }
 
     let mut annotations = BTreeMap::new();
+    if let Some(template_annotations) = template
+        .pointer("/spec/podTemplate/metadata/annotations")
+        .and_then(Value::as_object)
+    {
+        for (key, value) in template_annotations {
+            if let Some(value) = value.as_str() {
+                annotations.insert(key.clone(), value.to_owned());
+            }
+        }
+    }
     annotations.insert(
         POOL_REVISION_ANNOTATION.to_owned(),
         pool_revision.to_owned(),
     );
-    if let Some(fence_rev) = template
-        .pointer("/spec/podTemplate/metadata/annotations")
-        .and_then(|m| m.get(HOSTED_EGRESS_FENCE_REVISION_ANNOTATION))
-        .and_then(Value::as_str)
-    {
-        annotations.insert(
-            HOSTED_EGRESS_FENCE_REVISION_ANNOTATION.to_owned(),
-            fence_rev.to_owned(),
-        );
-    }
 
     let pod_json = json!({
         "apiVersion": "v1",

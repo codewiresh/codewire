@@ -106,6 +106,28 @@ fn render_direct_slot_objects_pool_mode_and_start_mode_for_runc_and_gvisor() {
                 Some("broker")
             );
         }
+        let pod_annotations = pool_objs.pod.metadata.annotations.as_ref().unwrap();
+        assert_eq!(
+            pod_annotations
+                .get("codewire.sh/workspace")
+                .map(String::as_str),
+            Some("true"),
+            "direct pool/cold Pods must preserve codewire.sh/workspace=true for Kyverno/VAP admission"
+        );
+        assert_eq!(
+            pod_annotations
+                .get(POOL_REVISION_ANNOTATION)
+                .map(String::as_str),
+            Some(rendered.revision.as_str())
+        );
+        if profile == RUNTIME_PROFILE_GVISOR {
+            assert_eq!(
+                pod_annotations
+                    .get("codewire.sh/egress-fence-revision")
+                    .map(String::as_str),
+                Some("rev-1")
+            );
+        }
 
         let volumes = pool_objs
             .pod
