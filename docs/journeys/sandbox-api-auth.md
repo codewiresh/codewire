@@ -25,6 +25,8 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
 | `sandbox-api-locked-egress` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
 | `sandbox-api-fail-closed` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
 | `sandbox-api-stop-revokes` | #6978 | observed 2026-12-03 | observed 2026-12-05 | observed 2026-12-06 |
+| `sandbox-api-local-vm-self-read` | #7193 | n/a (host local VM) | n/a | not yet observed |
+| `sandbox-api-local-vm-fail-closed` | #7193 | n/a (host local VM) | n/a | not yet observed |
 
 ## Before the walk
 
@@ -224,3 +226,61 @@ Sandboxes, kernel `6.18.48-codewire4`, guest `cw v0.0.0-main.364623533c94`).
   `abb7caea-033f-4f4f-b364-31b487eb1415`; inside restarted `A`, `cw whoami` and
   `cw info` exited `0` on the fresh Pod binding while `cw info "$B_ID"` still
   exited `1` (`A sandbox token can only inspect its own sandbox`).
+
+## 6. `sandbox-api-local-vm-self-read`: `cw whoami`, `cw info`, and `cw ports` work inside a local VM with zero login
+
+- **Entry points:** `cw whoami`, `cw whoami --output json`, `cw info`,
+  `cw info --output json`, `cw ports`, and `cw ports --output json` inside a
+  running local VM `L1` (`cw new --local`) with no cloud login and no
+  `CODEWIRE_API_KEY`.
+- **States to exercise:** Running local Linux Cloud Hypervisor VM with a
+  published host port (e.g. `--port 8080`), no `~/.config/cw/credentials.json`
+  and no `CODEWIRE_API_KEY` inside the guest; `stat` and SSH `-L` check on
+  `/codewire/run/cw-api.sock`.
+- **Driving it:**
+  1. Inside `L1`: `stat -c '%a %u' /codewire/run/cw-api.sock` shows `600 1000`
+     (workspace UID), and `env` / `/codewire/run` hold zero credentials or
+     bearer tokens.
+  2. Inside `L1`: run `cw whoami` and `cw whoami --output json`.
+  3. Inside `L1`: run `cw info` (omitted `ENV`) and `cw info "$L1_ID"`.
+  4. Inside `L1`: run `cw ports` (omitted `ENV`) and `cw ports "$L1_ID"`.
+  5. From the host: attempt SSH `-L` Unix-socket forwarding to
+     `/codewire/run/cw-api.sock`.
+- **Proof:** `cw whoami` exits `0` reporting `L1`'s UUID, name, `org_id: local`,
+  `server_url: local://supervisor`, `Capabilities: self-read`, and
+  `Auth: /codewire/run/cw-api.sock (host supervisor)`. `cw info` exits `0`
+  reporting `State: running` and `L1`'s live metadata. `cw ports` exits `0`
+  listing `L1`'s published host port. SSH `-L` refuses forwarding
+  `/codewire/run/cw-api.sock` as a platform directory path.
+- **Gotchas:** Ensure `~/.config/cw` is absent inside `L1` and the host has no
+  cloud login required (works completely offline).
+- **Observed:** Not yet observed.
+
+## 7. `sandbox-api-local-vm-fail-closed`: local VM socket refuses sibling VMs, privileged RPCs, forged headers, and stops cleanly
+
+- **Entry points:** `cw info "$L2_ID"`, `cw ls`, `cw api-keys create`, direct
+  `curl --unix-socket /codewire/run/cw-api.sock` probes inside `L1`, and
+  `cw stop L1` from the host.
+- **States to exercise:** Two running local VMs (`L1`, `L2`); non-self targets,
+  non-allowlisted paths (`/`, `/oauth/token`, `/codewire.admin.v1.*`,
+  `/codewire.local.v1.*`, `/codewire.v1.ApiKeyService/CreateApiKey`), forged
+  `Authorization` / `Cookie` / `X-Codewire-*` headers, and host-side socket
+  cleanup after `cw stop L1`.
+- **Driving it:**
+  1. Inside `L1`: `cw info "$L2_ID"` exits non-zero (`a sandbox token can only
+     inspect its own sandbox`).
+  2. Inside `L1`: `cw ls` and `cw api-keys create --name bad` exit non-zero
+     with permission denied.
+  3. Inside `L1`: `curl --unix-socket /codewire/run/cw-api.sock` to `GET /`,
+     `POST /codewire.admin.v1.AdminService/GetOverview`,
+     `POST /codewire.local.v1.LocalSupervisorService/ListEnvironments`, and
+     `POST /codewire.v1.EnvironmentService/GetEnvironment` with forged
+     `Authorization` / `Cookie` headers targeting `L2` all return HTTP `403`
+     (`permission_denied`).
+  4. From the host: `cw stop L1` removes `<vsock_socket>_7785` on the host.
+- **Proof:** Every non-self or non-allowlisted call fails closed with `403
+  permission_denied`, `L2`'s metadata is never exposed, and stopping `L1` tears
+  down its host-side vsock listener socket.
+- **Gotchas:** Pass `L2`'s UUID directly to `cw info` to hit `GetEnvironment`
+  rather than `ListEnvironments`.
+- **Observed:** Not yet observed.

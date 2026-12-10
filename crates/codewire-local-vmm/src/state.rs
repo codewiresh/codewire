@@ -25,6 +25,12 @@ pub(crate) const MAXIMUM_ROOT_GENERATIONS: usize = 64;
 pub(crate) const VSOCK_SOCKET_NAME: &str = "vsock.sock";
 #[cfg(target_os = "macos")]
 pub(crate) const VSOCK_SOCKET_NAME: &str = "v";
+/// Host-side hybrid-vsock listener for the local VM sandbox API proxy
+/// (`HOSTED_API_PROXY_VSOCK_PORT` = 7785, #7193).
+#[cfg(target_os = "linux")]
+pub(crate) const VSOCK_API_PROXY_SOCKET_NAME: &str = "vsock.sock_7785";
+#[cfg(target_os = "macos")]
+pub(crate) const VSOCK_API_PROXY_SOCKET_NAME: &str = "v_7785";
 const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
 const EXT4_SUPERBLOCK_BYTES: usize = 0x78;
 const EXT4_MAGIC_OFFSET: usize = 0x38;
@@ -108,9 +114,11 @@ impl VmPaths {
         let api_socket = api_dir.join("api.sock");
         let vsock_socket = vsock_dir.join(VSOCK_SOCKET_NAME);
         let front_door_socket = sockets_dir.join("front-door.sock");
+        let vsock_api_proxy_socket = vsock_dir.join(VSOCK_API_PROXY_SOCKET_NAME);
         for socket in [
             &api_socket,
             &vsock_socket,
+            &vsock_api_proxy_socket,
             &front_door_socket,
             &virtiofs_dir.join(direct_share_pid_file_name(MAX_DIRECT_SHARES - 1)),
         ] {
@@ -616,6 +624,7 @@ pub fn cleanup_trashed_vm(
     }
     if let Some(vsock) = optional_private_directory(&vm, Path::new("vsock"))? {
         vsock.remove_private_socket(Path::new(VSOCK_SOCKET_NAME))?;
+        vsock.remove_private_socket(Path::new(VSOCK_API_PROXY_SOCKET_NAME))?;
         vm.remove_empty_private_directory(Path::new("vsock"))?;
     }
     if let Some(virtiofs) = optional_private_directory(&vm, Path::new("fs"))? {
@@ -700,6 +709,7 @@ fn remove_vm_sockets(state_root: &Path, vm_id: Uuid) -> Result<(), StateError> {
     }
     if let Some(vsock) = optional_private_directory(&sockets, Path::new("vsock"))? {
         vsock.remove_private_socket(Path::new(VSOCK_SOCKET_NAME))?;
+        vsock.remove_private_socket(Path::new(VSOCK_API_PROXY_SOCKET_NAME))?;
         sockets.remove_empty_private_directory(Path::new("vsock"))?;
     }
     if let Some(virtiofs) = optional_private_directory(&sockets, Path::new("fs"))? {
@@ -858,7 +868,13 @@ pub(crate) fn validate_owned_vm_tree(vm: &PrivateRoot) -> Result<(), StateError>
             "api",
             &[(&"api.sock", 0o600, true), (&"api.sock.lock", 0o600, false)][..],
         ),
-        ("vsock", &[(&VSOCK_SOCKET_NAME, 0o600, true)][..]),
+        (
+            "vsock",
+            &[
+                (&VSOCK_SOCKET_NAME, 0o600, true),
+                (&VSOCK_API_PROXY_SOCKET_NAME, 0o600, true),
+            ][..],
+        ),
         (
             "disks",
             &[

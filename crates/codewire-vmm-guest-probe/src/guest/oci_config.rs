@@ -116,10 +116,11 @@ fn apply_hosted_or_local_options(
             configuration["linux"]["seccomp"] = hosted_seccomp_policy();
         }
     } else {
-        // Local VM OIDC sandbox identity (#6755): memory-backed `/codewire/run`
-        // mounted read-only into the workspace container so `cw identity token`
-        // can connect to `/codewire/run/identity.sock` (0600, workload uid) and
-        // read `/codewire/run/identity/<NAME>.jwt` (0600, workload uid) without
+        // Local VM runtime directory (#6755, #7193): memory-backed
+        // `/codewire/run` mounted read-only into the workspace container so
+        // workload tools can connect to `/codewire/run/cw-api.sock` and
+        // `/codewire/run/identity.sock` (0600, workload uid) and read
+        // `/codewire/run/identity/<NAME>.jwt` (0600, workload uid) without
         // the workload being able to tamper with the directory or plant links.
         configuration["mounts"]
             .as_array_mut()

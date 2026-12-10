@@ -5,10 +5,12 @@ Contract for authenticating `cw` and official Codewire SDKs from inside a hosted
 untrusted guest VM (#6978).
 
 > **Status:** Phase 1 (Tier A `SelfRead` on hosted `standard` Sandboxes) is
-> implemented behind `CODEWIRE_SANDBOX_API_AUTH_ENABLED` (default `false` in
-> Production; enabled in local Kind for verification). Phase 2 (opt-in
-> `sandbox:spawn` descendant-only Sandboxes) and Phase 3 (Local VM parity over
-> `vsock:7777`) are follow-up slices.
+> implemented and live in Production. Phase 3 (Local VM `/codewire/run/cw-api.sock`
+> parity via the host supervisor over `vsock:7785`, #7193) is implemented for
+> Linux Cloud Hypervisor local VMs (with guest relay and host supervisor listener
+> shared across Linux and macOS; macOS VZ helper guest-to-host vsock bridging is
+> tracked separately). Phase 2 (opt-in `sandbox:spawn` descendant-only Sandboxes)
+> is a follow-up slice.
 
 ## Threat Model & Trust Boundaries
 
@@ -108,10 +110,75 @@ mint grant (returning `503` if the Sandbox is not yet bound or disabled).
   organization, server, and active capabilities (`self-read`) in text or JSON.
 - **`cw info`:** Inside a sandbox with `/codewire/run/cw-api.sock`, `cw info`
   accepts an omitted `ENV` argument and defaults to the current sandbox.
-- **`cw ports`:** Lists the current sandbox's ports when targeting self.
+- **`cw ports`:** Inside a sandbox with `/codewire/run/cw-api.sock`, `cw ports`
+  accepts an omitted `ENV` argument (or explicit self ID/name) and lists the
+  current sandbox's ports.
 - **Refused actions:** Calling sibling sandboxes (`cw info OTHER`), `cw ls`,
-  `cw api-keys create`, etc. returns a clear refusal from the control plane
-  naming the sandbox scope limit.
+  `cw api-keys create`, etc. returns a clear refusal naming the sandbox scope
+  limit.
+
+## Phase 3: Local VM Parity (`cw-api.sock` via Host Supervisor, #7193)
+
+Local microVMs (`cw new --local`) expose the same `/codewire/run/cw-api.sock`
+contract as hosted `standard` Sandboxes without requiring a cloud login or
+placing any credential inside the guest VM.
+
+### Architecture & Threat Model
+
+1. **Zero credentials in the guest VM.**
+   - No API key, OAuth token, supervisor socket, or `cwsb_` bearer token enters
+     the local VM.
+   - Guest PID 1 (`codewire-vmm-guest-probe`) binds `cw-api.sock` (`0600`,
+     owned by the workspace user) inside the memory-backed tmpfs mounted
+     read-only at `/codewire/run` (`rbind,ro,nosuid,nodev,noexec`). The
+     workload cannot unlink, replace, or plant symlinks in `/codewire/run`.
+   - `/codewire/run/cw-api.sock` sits under `/codewire`, which `codewire-daemon`
+     refuses for SSH Unix-socket forwarding (`PlatformSocket` / platform
+     directory guard).
+   - Guest PID 1 performs a dumb byte-splice from `/codewire/run/cw-api.sock`
+     to `VMADDR_CID_HOST:7785` (`HOSTED_API_PROXY_VSOCK_PORT`) with the same
+     concurrency cap (`32`) and idle timeout (`600s`) as hosted Sandboxes.
+2. **Hypervisor boundary (`vsock:7785`).**
+   - On Linux Cloud Hypervisor, guest dials to `VMADDR_CID_HOST:7785` connect
+     to the host-side hybrid-vsock Unix socket `<vsock_socket>_7785` (`0600`,
+     owner-only) inside the VM's private `vsock/` directory.
+   - On macOS Virtualization.framework (VZ), guest init and the host supervisor
+     expose the same `<vsock_socket>_7785` contract; forwarding guest-initiated
+     vsock connections through `codewire-vz-runner`'s Seatbelt-confined helper
+     is a macOS-verified follow-up.
+3. **Host-side L7 HTTP/2 (`h2c`) supervisor proxy.**
+   - The local VM supervisor (`codewire-local-vmm`) binds one owner-only
+     listener at `<vsock_socket>_7785` per running local VM before boot,
+     re-arms listeners for running VMs on supervisor startup, and closes and
+     unlinks the socket immediately on stop or hibernate.
+   - **Header hygiene & query refusal:** Incoming `authorization`,
+     `proxy-authorization`, `cookie`, `forwarded`, `x-forwarded-*`,
+     `x-codewire-*`, and `x-real-ip` headers are stripped unconditionally, and
+     requests carrying query strings are refused with `403 permission_denied`.
+   - **Offline self-read only (fail-closed):**
+     - `GET /_codewire/sandbox/self` returns `200 OK` JSON
+       `{ "environment_id": "<uuid>", "org_id": "local", "server_url": "local://supervisor", "capabilities": ["self-read"] }`
+       while the VM is starting or running (and `503` if stopped/missing).
+     - `POST /codewire.v1.EnvironmentService/GetEnvironment` (self only: empty
+       `org_id`/`environment_id`, `org_id == "local"` or local namespace UUID,
+       and `environment_id` empty, `"self"`, this VM's UUID, or this VM's name)
+       returns the local VM's live `Environment` from the supervisor without
+       any cloud account or network access.
+     - `POST /codewire.v1.EnvironmentService/GetEnvironmentDaemonStatus` (self
+       only) returns the live daemon status for this VM.
+     - `POST /codewire.v1.PortService/ListPorts` (self only) returns the local
+       VM's published host loopback ports (`http://127.0.0.1:<host_port>`).
+     - Any non-self target returns `403 permission_denied` (`"a sandbox token
+       can only inspect its own sandbox"`).
+     - Every other path or method (`ListEnvironments`, `CreateEnvironment`,
+       `ApiKeyService/*`, `OrganizationService/*`, `/oauth/*`,
+       `/codewire.admin.v1.*`, `/codewire.local.v1.*`, `GET /`, etc.) is refused
+       with `403 permission_denied` (`no-store`).
+4. **Guest CLI parity (`cw`).**
+   - Inside a local VM with zero login and no `CODEWIRE_API_KEY`, `cw whoami`
+     (reporting `Auth: /codewire/run/cw-api.sock (host supervisor)`), `cw info`
+     (with omitted or self `ENV`), and `cw ports` (with omitted or self `ENV`)
+     all work offline over `/codewire/run/cw-api.sock`.
 
 ## Mesh Peer Capabilities (`MeshMessage` & `MeshCommand`, #7478)
 

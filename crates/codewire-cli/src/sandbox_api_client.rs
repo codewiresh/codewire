@@ -115,13 +115,18 @@ pub(crate) fn format_sandbox_whoami_text(
     } else {
         context.capabilities.join(", ")
     };
+    let authority_label = if context.server_url == "local://supervisor" {
+        "host supervisor"
+    } else {
+        "host pod-runtime"
+    };
     format!(
         "Identity:     {identity}\n\
          Sandbox ID:   {}\n\
          Organization: {}\n\
          Server:       {}\n\
          Capabilities: {capabilities}\n\
-         Auth:         {} (host pod-runtime)",
+         Auth:         {} ({authority_label})",
         context.environment_id,
         context.org_id,
         context.server_url,
@@ -150,5 +155,180 @@ mod tests {
         assert!(rendered.contains("Capabilities: self-read"));
         assert!(rendered.contains("Auth:         /codewire/run/cw-api.sock (host pod-runtime)"));
         assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn format_sandbox_whoami_text_labels_local_supervisor_authority() {
+        let ctx = SandboxSelfContext {
+            environment_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            org_id: "local".into(),
+            server_url: "local://supervisor".into(),
+            capabilities: vec!["self-read".into()],
+        };
+        let rendered = format_sandbox_whoami_text(
+            &ctx,
+            Some("local-dev"),
+            Path::new("/codewire/run/cw-api.sock"),
+        );
+        assert!(rendered.contains("Identity:     sandbox local-dev (550e8400-e29)"));
+        assert!(rendered.contains("Organization: local"));
+        assert!(rendered.contains("Server:       local://supervisor"));
+        assert!(rendered.contains("Capabilities: self-read"));
+        assert!(rendered.contains("Auth:         /codewire/run/cw-api.sock (host supervisor)"));
+        assert!(!rendered.contains('\x1b'));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_clients_work_over_local_vm_h2c_sandbox_socket() {
+        use axum::Router;
+        use axum::routing::get;
+        use codewire_proto::codewire::v1 as proto;
+        use connectrpc::{ConnectError, RequestContext, handler_fn};
+        use tokio::net::UnixListener;
+
+        let env_id = "550e8400-e29b-41d4-a716-446655440000".to_owned();
+        let sibling_id = "660e8400-e29b-41d4-a716-446655440000".to_owned();
+        let env_id_for_self = env_id.clone();
+        let env_id_for_get = env_id.clone();
+        let env_id_for_ports = env_id.clone();
+
+        let connect_router = connectrpc::Router::new()
+            .route(
+                "codewire.v1.EnvironmentService",
+                "GetEnvironment",
+                handler_fn(
+                    move |_ctx: RequestContext, req: proto::GetEnvironmentRequest| {
+                        let self_id = env_id_for_get.clone();
+                        async move {
+                            if req.environment_id != self_id && req.environment_id != "self" {
+                                return Err(ConnectError::permission_denied(
+                                    "a sandbox token can only inspect its own sandbox",
+                                ));
+                            }
+                            connectrpc::Response::ok(proto::GetEnvironmentResponse {
+                                environment: Some(proto::Environment {
+                                    id: self_id,
+                                    org_id: "local".into(),
+                                    r#type: "local".into(),
+                                    name: "local-dev".into(),
+                                    state: proto::EnvironmentState::Running.into(),
+                                    isolation_tier: proto::IsolationTier::Standard.into(),
+                                    ..Default::default()
+                                })
+                                .into(),
+                                ..Default::default()
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "codewire.v1.PortService",
+                "ListPorts",
+                handler_fn(move |_ctx: RequestContext, req: proto::ListPortsRequest| {
+                    let self_id = env_id_for_ports.clone();
+                    async move {
+                        if req.environment_id != self_id {
+                            return Err(ConnectError::permission_denied(
+                                "a sandbox token can only inspect its own sandbox",
+                            ));
+                        }
+                        connectrpc::Response::ok(proto::ListPortsResponse {
+                            ports: vec![proto::Port {
+                                id: "local-port-8080-18080".into(),
+                                environment_id: self_id,
+                                port: 8080,
+                                label: "port-8080".into(),
+                                access: proto::PortAccess::Creator.into(),
+                                preview_url: Some("http://127.0.0.1:18080".into()),
+                                ..Default::default()
+                            }],
+                            next_page_token: String::new(),
+                            ..Default::default()
+                        })
+                    }
+                }),
+            );
+        let connect_service = connectrpc::ConnectRpcService::new(connect_router);
+        let app = Router::new()
+            .route(
+                codewire_daemon_proto::SANDBOX_API_SELF_PATH,
+                get(move || {
+                    let id = env_id_for_self.clone();
+                    async move {
+                        axum::Json(SandboxSelfContext {
+                            environment_id: id,
+                            org_id: "local".into(),
+                            server_url: "local://supervisor".into(),
+                            capabilities: vec!["self-read".into()],
+                        })
+                    }
+                }),
+            )
+            .route_service(
+                "/codewire.v1.EnvironmentService/GetEnvironment",
+                connect_service.clone(),
+            )
+            .route_service("/codewire.v1.PortService/ListPorts", connect_service);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("cw-api.sock");
+        let listener = UnixListener::bind(&sock).expect("bind sock");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let self_ctx = fetch_sandbox_self_context(&sock)
+            .await
+            .expect("fetch self context");
+        assert_eq!(self_ctx.environment_id, env_id);
+        assert_eq!(self_ctx.org_id, "local");
+        assert_eq!(self_ctx.server_url, "local://supervisor");
+
+        let sock_str = sock.display().to_string();
+        let config_str = dir.path().join("empty-config").display().to_string();
+        let data_str = dir.path().join("empty-data").display().to_string();
+        let env_map = crate::config::MapEnv::new([
+            (SANDBOX_API_SOCKET_ENV, sock_str.as_str()),
+            ("XDG_CONFIG_HOME", config_str.as_str()),
+            ("XDG_DATA_HOME", data_str.as_str()),
+        ]);
+        let paths = crate::config::ResolvePaths::from_env(&env_map).expect("resolve paths");
+        let platform = crate::config::resolve_platform(
+            crate::config::PlatformResolveOptions::default(),
+            &paths,
+            &env_map,
+        )
+        .expect("resolve platform via sandbox socket");
+        assert_eq!(platform.sandbox_api_socket.as_deref(), Some(sock.as_path()));
+        let env_client = crate::environment_client::EnvironmentClient::new(&platform)
+            .expect("env client over unix socket");
+
+        let env = env_client
+            .get_environment(&self_ctx.org_id, &self_ctx.environment_id)
+            .await
+            .expect("get self environment");
+        assert_eq!(env.id, env_id);
+        assert_eq!(env.name.as_deref(), Some("local-dev"));
+
+        let ports = env_client
+            .list_environment_ports(&self_ctx.org_id, &self_ctx.environment_id)
+            .await
+            .expect("list self ports");
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].port, 8080);
+        assert_eq!(ports[0].preview_url, "http://127.0.0.1:18080");
+
+        let err = env_client
+            .get_environment(&self_ctx.org_id, &sibling_id)
+            .await
+            .expect_err("sibling must be refused");
+        assert!(
+            err.to_string().contains("can only inspect its own sandbox"),
+            "unexpected sibling error: {err:#}"
+        );
+
+        server.abort();
     }
 }

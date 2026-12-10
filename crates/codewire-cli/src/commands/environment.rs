@@ -2749,6 +2749,14 @@ pub(crate) async fn resolve_port_environment_id(
         return resolve_environment_id(client, org_id, env_ref).await;
     }
 
+    if let Some(socket) = crate::sandbox_api_client::discover_sandbox_api_socket(&OsEnv) {
+        return Ok(
+            crate::sandbox_api_client::fetch_sandbox_self_context(&socket)
+                .await?
+                .environment_id,
+        );
+    }
+
     let current = config::current_target(data_dir).map_err(|_| {
         anyhow::anyhow!("no environment named and none selected; pass ENV or run `cw use ENV`")
     })?;

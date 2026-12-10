@@ -38,6 +38,7 @@ mod retained_images;
 mod runner_report;
 mod runtime;
 mod runtime_move;
+mod sandbox_api;
 mod seed_placeholders;
 mod sleep;
 mod snapshots;
@@ -576,6 +577,7 @@ pub async fn serve_supervisor_with_identity(
         .await?;
     supervisor.core().begin_rollback_of_failed_creates()?;
     supervisor.arm_hibernated_port_wakers_for_startup().await;
+    supervisor.arm_sandbox_api_proxies_for_startup().await;
     let (local_https, local_https_task) = local_https::channel();
     let service = SupervisorRpc {
         info: supervisor_info(&config),
@@ -948,6 +950,8 @@ struct Supervisor {
     collection_ended: tokio::sync::Notify,
     /// Wake-stub loopback listeners for published host ports of hibernated VMs (#5529).
     hibernate_port_wakers: hibernate_ports::HibernatePortWakers,
+    /// Host-side hybrid-vsock sandbox API proxy listeners for running local VMs (#7193).
+    sandbox_api_proxies: sandbox_api::SandboxApiProxies,
     /// Environments currently executing a hibernate transition so concurrent
     /// `cw ls` / `cw info` reads never see a stale awake state while the
     /// runner mutex is held (#5529).
@@ -970,6 +974,7 @@ impl Supervisor {
             collection: tokio::sync::Notify::new(),
             collection_ended: tokio::sync::Notify::new(),
             hibernate_port_wakers: hibernate_ports::HibernatePortWakers::default(),
+            sandbox_api_proxies: sandbox_api::SandboxApiProxies::default(),
             hibernating: std::sync::Mutex::default(),
             idle_tracker: Arc::new(idle_sleep::IdleTracker::default()),
         })
@@ -4598,6 +4603,13 @@ impl Supervisor {
         // Release any supervisor wake-stub listeners for this hibernated VM
         // right before the runner reserves its published loopback ports (#5529).
         self.hibernate_port_wakers.release(environment.id).await;
+        // Arm the host-side hybrid-vsock sandbox API proxy (<vsock_socket>_7785)
+        // before the VM starts so guest /codewire/run/cw-api.sock works from boot (#7193).
+        if let Some(supervisor) = self.this.upgrade() {
+            self.sandbox_api_proxies
+                .arm(supervisor, environment.id)
+                .await;
+        }
         let engine_root = self.config.engine_root();
         let mut hibernate_fallback_cold_request: Option<v1::StartVmRequest> = None;
         if start_request.checkpoint.is_some() {
@@ -4936,6 +4948,7 @@ impl Supervisor {
         }
         let environment = self.environment(name)?;
         self.hibernate_port_wakers.release(environment.id).await;
+        self.sandbox_api_proxies.release(environment.id).await;
         self.idle_tracker.forget(environment.id);
         hibernate::clear_all(&self.config.engine_root(), environment.id);
         idle_sleep::clear_skip_reason(&self.config.engine_root(), environment.id);
@@ -5534,6 +5547,7 @@ impl Supervisor {
         // restarting a broker whose runner is gone (#2924).
         let environment = self.environment(name)?;
         self.hibernate_port_wakers.release(environment.id).await;
+        self.sandbox_api_proxies.release(environment.id).await;
         self.idle_tracker.forget(environment.id);
         hibernate::clear_all(&self.config.engine_root(), environment.id);
         idle_sleep::clear_skip_reason(&self.config.engine_root(), environment.id);

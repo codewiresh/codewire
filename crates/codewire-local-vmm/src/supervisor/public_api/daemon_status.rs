@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) fn fixed_daemon_status(
+pub(in crate::supervisor) fn fixed_daemon_status(
     state: proto::EnvironmentDaemonState,
     message: &'static str,
 ) -> proto::EnvironmentDaemonStatus {
@@ -23,7 +23,7 @@ pub(super) fn fixed_daemon_status(
     }
 }
 
-pub(super) fn project_daemon_status(
+pub(in crate::supervisor) fn project_daemon_status(
     capabilities: &daemon_v1::GetCapabilitiesResponse,
     health: &daemon_v1::GetHealthResponse,
 ) -> proto::EnvironmentDaemonStatus {

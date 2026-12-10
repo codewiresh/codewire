@@ -180,6 +180,7 @@ impl Supervisor {
         .map_err(|_| Status::internal("hibernate disk space check failed"))??;
 
         let _hibernating_guard = self.begin_hibernating(environment.id, reason);
+        self.sandbox_api_proxies.release(environment.id).await;
         let operation_id = Uuid::new_v4();
         let mut client = self
             .runner_client_for_artifact(name, &artifact_generation)

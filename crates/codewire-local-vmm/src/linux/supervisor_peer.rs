@@ -22,7 +22,7 @@ use crate::supervisor_config::NativeRuntimeConfig;
 use crate::uds::ArgumentDifference;
 
 const MAX_ARGV_BYTES: usize = 16 * 1024;
-const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]

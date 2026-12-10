@@ -28,7 +28,7 @@ use super::*;
 
 mod connect_only;
 mod daemon_logs;
-mod daemon_status;
+pub(super) mod daemon_status;
 mod desktop;
 mod exec_error;
 mod file_errors;
@@ -50,7 +50,7 @@ const PUBLIC_EXEC_ROUTE: &str = "/codewire.v1.ExecService/{*method}";
 const PUBLIC_FILE_ROUTE: &str = "/codewire.v1.FileService/{*method}";
 const GIB: u64 = 1024 * 1024 * 1024;
 const DAEMON_REPAIR_TIMEOUT: Duration = Duration::from_secs(180);
-const REQUIRED_LOCAL_DAEMON_CAPABILITIES: &[&str] = &[
+pub(super) const REQUIRED_LOCAL_DAEMON_CAPABILITIES: &[&str] = &[
     "attach.v1",
     "credential_bridge.v1",
     "exec.v1",
@@ -772,7 +772,7 @@ fn public_desired_state(state: v1::EnvironmentState) -> proto::DesiredState {
     }
 }
 
-fn public_environment(
+pub(super) fn public_environment(
     namespace: Uuid,
     environment: &v1::Environment,
 ) -> Result<proto::Environment, connectrpc::ConnectError> {
