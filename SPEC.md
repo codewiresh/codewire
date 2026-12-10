@@ -1492,12 +1492,13 @@ A **host** is a computer that a member enrolls to run Codewire VMs for their
 organization, through the same local VM runtime and supervisor as `cw
 --local`. It is not a trusted host: its environments are VMs. Hosts are a
 preview (#3609): a host enrolls, connects and shows its state, and an
-environment can be created, stopped, started and deleted on one. `cw run`
-and `cw attach` reach it through a tunnel from the host's session; direct
-access over its tailnet (`cw shell`, `cw exec`, OpenSSH) is built but not
-yet observed working ([docs/journeys/hosts.md](docs/journeys/hosts.md)). The user guide is
-`apps/docs/zola/content/environments/hosts.md`; the commands are in
-`reference/cli/hosts.md` beside it.
+environment can be created (with an empty workspace or public anonymous HTTPS
+`--repo` repositories), stopped, started and deleted on one. `cw run` and
+`cw attach` reach it through a tunnel from the host's session; direct access
+over its tailnet (`cw shell`, `cw exec`, OpenSSH `cw-host-*`) is built and
+observed on Dev for Linux x86_64 KVM ([docs/journeys/hosts.md](docs/journeys/hosts.md)).
+The user guide is `apps/docs/zola/content/environments/hosts.md`; the
+commands are in `reference/cli/hosts.md` beside it.
 
 - **Record.** `cw host enroll` (`HostService.EnrollHost`, `proto/codewire/v1/host.proto`)
   creates an Ed25519 key on the computer and registers its public key; the
@@ -1531,13 +1532,15 @@ yet observed working ([docs/journeys/hosts.md](docs/journeys/hosts.md)). The use
   to, or any member under an organization grant may place on it; the host
   must be offering VMs, online, running an agent that takes lifecycle
   operations, and have room within its owner's limits. A host environment
-  starts with an empty workspace on the host's own runtime image: another
-  image, repositories, application secrets, a credential profile, a Mesh
-  network, a network policy, a hosted snapshot and the confidential tier are
-  each refused by name. The host's own network applies: a host environment
-  carries no platform network policy, and selecting one later is refused as
-  at create. It counts toward the organization's environment limits and
-  takes no credit and no platform CPU or memory.
+  starts on the host's own runtime image with an empty workspace or public
+  anonymous HTTPS repositories (#7464, #7473); another image, authenticated
+  or SSH repositories, application secrets, a credential profile, a Mesh
+  network, a network policy, a hosted snapshot and the confidential and
+  gVisor tiers are each refused by name until their slices ship. The host's
+  own network applies: a host environment carries no platform network policy,
+  and selecting one later is refused as at create. It counts toward the
+  organization's environment limits and takes no credit and no platform CPU
+  or memory.
 - **Lifecycle on a host.** The environment's row names its backend
   (`environments.runtime_backend` is `host`), and the one lifecycle workflow
   runs each step on the host instead of the cluster. A step is one operation
@@ -1568,6 +1571,32 @@ yet observed working ([docs/journeys/hosts.md](docs/journeys/hosts.md)). The use
   serves no application ports and has no relay: direct UDP found with STUN,
   otherwise DERP. A server without access calls ends a session that sends
   one, and the agent then runs no peers until it restarts.
+- **Credentials, secrets and private repositories (next slice, not yet shipped).**
+  From capability 4, a host-placed environment may select a platform
+  credential profile, platform application secrets, and authenticated HTTPS
+  or SSH `--repo` repositories, enabling managed agents (`cw run --agent …`)
+  on enrolled hosts under the invariants of
+  [docs/dev/SECRETS-AND-CREDENTIALS.md](docs/dev/SECRETS-AND-CREDENTIALS.md):
+  - **No user credential on the host.** The host agent never holds a user
+    OAuth token and never reads the host's local Secret Service or Keychain
+    for remote environments. Local credential profiles are refused for
+    host-placed environments.
+  - **Bridge over the host session.** Orchestration opens a
+    `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel over the host's current
+    authenticated session (`HostAgentService.OpenHostTunnel`) for an
+    environment placed on that host (`environments.host_id`) at its current
+    operation generation, and relays the typed `CredentialBridge` stream to
+    `codewire-credential-service`. No raw provider credential enters the host
+    agent, the host session, Temporal history, control events, or guest disk.
+  - **Placeholders and local TLS front door.** Every host-placed VM with a
+    credential profile or host-bound application secret boots with the local
+    VM supervisor's TLS front door (`egress_intercept`) active; the guest
+    receives placeholders only, swapped at the front door outside the VM.
+    Authenticated `--repo` cloning uses the platform repository executor and
+    signer over the same bridge.
+  - **Prompt revocation.** Revoking the host, changing or revoking the
+    profile or secret sources, stopping, or deleting the environment closes
+    the tunnel and refuses the next epoch immediately.
 - **Running the agent.** `cw host service install` keeps it running as a user
   service: systemd `--user` on Linux, a LaunchAgent on macOS. On Linux it
   names `loginctl enable-linger` when linger is off, which keeps the agent

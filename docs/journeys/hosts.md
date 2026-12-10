@@ -49,6 +49,10 @@ on revoke/agent-stop are not yet observed. Nothing is observed on Production.
 | `host-ssh` | observed 2026-12-10 on bf19e89140 (`cw setup ssh` + `ssh cw-host-…`, #7455); VS Code Remote-SSH stream measurement not yet observed (#3609) | not yet observed |
 | `host-peer-end` | observed 2026-12-10 on bf19e89140 for `cw stop` and `cw rm`; mid-shell disconnect on revoke and agent stop not yet observed (#3609) | not yet observed |
 | `host-key` | observed 2026-12-10 on bf19e89140 across gen 1 and gen 2 (stop + start); forged-key refusal not yet observed (#3609) | not yet observed |
+| `host-credentials` | not yet observed | not yet observed |
+| `host-repo-private` | not yet observed | not yet observed |
+| `host-agent-run` | not yet observed | not yet observed |
+| `host-credentials-revoke` | not yet observed | not yet observed |
 
 ## Before the walk
 
@@ -453,3 +457,61 @@ providing 1 VM, `seed=14` local VM runtime).
     `Workspace daemon ready 189ms`), the peer re-recorded the key for the new
     operation generation, and both `cw --cloud ssh known-hosts` and `ssh -F …`
     succeeded with exit 0 (#3609). Forged-key refusal is not yet observed.
+
+## Slice 3b: credentials, private repositories and managed agents on a host
+
+Not yet shipped: from capability version 4, host-placed environments support
+platform credential profiles, platform application secrets, authenticated
+HTTPS and SSH `--repo` cloning, and managed agents (`cw run --agent …`) over
+a `HOST_TUNNEL_KIND_CREDENTIAL_BRIDGE` tunnel on the host session
+([SPEC.md, section 5, Hosts](../../SPEC.md#hosts);
+[docs/dev/SECRETS-AND-CREDENTIALS.md](../dev/SECRETS-AND-CREDENTIALS.md)).
+
+### `host-credentials`: platform credential profile and application secrets on a host VM
+
+- **Entry points:** `cw create --on host:NAME --profile PROFILE` (and
+  selected platform application secret sources).
+- **States to exercise:** a platform credential profile; a platform
+  application secret (plain and host-bound); a local credential profile
+  (refused).
+- **Proof:** the VM boots with the local supervisor's TLS front door active;
+  the guest holds placeholders only (never raw provider material or
+  host-bound secret values); plain application secrets are projected to child
+  processes under their original names; selecting a local credential profile
+  is refused before any create runs on the host.
+- **Observed:** not yet observed.
+
+### `host-repo-private`: private HTTPS and SSH `--repo` cloning on a host VM
+
+- **Entry points:** `cw create --on host:NAME --profile PROFILE --repo URL`
+  for a private GitHub HTTPS repository and an SSH `git@…` repository.
+- **States to exercise:** private HTTPS with a GitHub-connected profile; SSH
+  repository with a profile SSH key; private repository with no profile
+  (refused cleanly without falling back to the host's own git credentials).
+- **Proof:** the repository is cloned into `/workspace/…` through the
+  platform credential bridge without writing any provider token or SSH
+  private key to the host or guest disk.
+- **Observed:** not yet observed.
+
+### `host-agent-run`: managed agents run on a host VM over the tailnet
+
+- **Entry points:** `cw run --in ENV --agent claude …` (or `codex`), then
+  `cw attach ENV`.
+- **States to exercise:** live streaming turn; disconnect and reconnect with
+  `cw attach`; running without a profile (fails cleanly with no provider
+  material leaked).
+- **Proof:** the managed agent authenticates through its placeholder login
+  and the host's local TLS front door relayed over the credential bridge,
+  completes its turn, and `cw attach` replays the session over the tailnet.
+- **Observed:** not yet observed.
+
+### `host-credentials-revoke`: revocation ends the host credential bridge promptly
+
+- **Entry points:** `cw host revoke NAME`, profile revocation/change, or
+  `cw stop ENV` while a host VM holds an active credential bridge epoch.
+- **States to exercise:** host revoked mid-epoch; profile revoked or changed
+  mid-epoch; VM stopped.
+- **Proof:** the credential-bridge tunnel closes promptly and the next
+  provider request or epoch refresh is refused; no cached provider material
+  remains usable after revocation.
+- **Observed:** not yet observed.
