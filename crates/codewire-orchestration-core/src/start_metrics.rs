@@ -18,6 +18,11 @@
 //! start at half a second, and it carries the same closed labels with the
 //! milestone in place of the stage.
 
+pub use crate::create_failure_metrics::{
+    StartupFailureCode, StartupFailureReason, app_error_reason, record_create_failure,
+    record_startup_failure,
+};
+
 use std::sync::OnceLock;
 use std::time::Duration;
 

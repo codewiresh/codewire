@@ -1034,6 +1034,7 @@ pub(super) async fn recover_direct_warm_pod_in_create(
                 .await?;
             }
             record_error(
+                ctx,
                 svc,
                 authority,
                 env_id,

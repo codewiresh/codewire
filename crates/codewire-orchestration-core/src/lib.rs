@@ -7,6 +7,7 @@
 
 pub mod audit;
 pub mod confidential_storage;
+pub mod create_failure_metrics;
 pub mod credential_relay_client;
 pub mod credentials;
 pub mod drain;

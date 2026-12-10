@@ -769,7 +769,17 @@ enum Routes {
     WarmOnly,
 }
 
-#[tracing::instrument(level = "debug", skip_all, fields(environment_id = %payload.environment_id))]
+#[tracing::instrument(
+    level = "debug",
+    skip_all,
+    fields(
+        environment_id = %payload.environment_id,
+        otel.status_code = tracing::field::Empty,
+        codewire.error.code = tracing::field::Empty,
+        codewire.error.reason = tracing::field::Empty,
+        codewire.synthetic = tracing::field::Empty,
+    )
+)]
 async fn run_environment_create(
     ctx: &WorkerContext,
     payload: &JobPayload,
@@ -994,6 +1004,7 @@ async fn run_environment_create(
                 let backend = backend.as_ref().expect("resume_workspace requires backend");
                 if let Err(e) = resume_suspended_workspace(ctx, &env, backend, authority).await {
                     record_error(
+                        ctx,
                         &svc,
                         authority,
                         env_id,
@@ -1033,6 +1044,7 @@ async fn run_environment_create(
                         )
                         .await?;
                         record_error(
+                            ctx,
                             &svc,
                             authority,
                             env_id,
@@ -1102,6 +1114,7 @@ async fn run_environment_create(
                         return Ok(None);
                     }
                     record_error(
+                        ctx,
                         &svc,
                         authority,
                         env_id,
@@ -1169,6 +1182,7 @@ async fn run_environment_create(
                         )
                         .await?;
                         record_error(
+                            ctx,
                             &svc,
                             authority,
                             env_id,
@@ -1202,6 +1216,7 @@ async fn run_environment_create(
                         )
                         .await?;
                         record_error(
+                            ctx,
                             &svc,
                             authority,
                             env_id,
@@ -1228,6 +1243,7 @@ async fn run_environment_create(
                             )
                             .await?;
                             record_error(
+                                ctx,
                                 &svc,
                                 authority,
                                 env_id,
@@ -1266,6 +1282,7 @@ async fn run_environment_create(
                                     )
                                     .await?;
                                     record_error(
+                                        ctx,
                                         &svc,
                                         authority,
                                         env_id,
@@ -1309,7 +1326,14 @@ async fn run_environment_create(
                         duration_meta(started),
                     )
                     .await?;
-                    record_error(&svc, authority, env_id, &format!("runtime profile: {e}")).await?;
+                    record_error(
+                        ctx,
+                        &svc,
+                        authority,
+                        env_id,
+                        &format!("runtime profile: {e}"),
+                    )
+                    .await?;
                     anyhow::bail!(e);
                 }
                 let authorized = match authorize_confidential_runtime(
@@ -1331,6 +1355,7 @@ async fn run_environment_create(
                         )
                         .await?;
                         record_error(
+                            ctx,
                             &svc,
                             authority,
                             env_id,
@@ -1361,7 +1386,8 @@ async fn run_environment_create(
                             duration_meta(started),
                         )
                         .await?;
-                        record_error(&svc, authority, env_id, &format!("claim: {e:#}")).await?;
+                        record_error(ctx, &svc, authority, env_id, &format!("claim: {e:#}"))
+                            .await?;
                         return Err(e);
                     }
                 };
@@ -1431,6 +1457,7 @@ async fn run_environment_create(
                                 return Ok(None);
                             }
                             record_error(
+                                ctx,
                                 &svc,
                                 authority,
                                 env_id,
@@ -1527,6 +1554,7 @@ async fn run_environment_create(
                                 return Ok(None);
                             }
                             record_error(
+                                ctx,
                                 &svc,
                                 authority,
                                 env_id,
@@ -1562,7 +1590,7 @@ async fn run_environment_create(
                             duration_meta(started),
                         )
                         .await?;
-                        record_error(&svc, authority, env_id, &format!("{e:#}")).await?;
+                        record_error(ctx, &svc, authority, env_id, &format!("{e:#}")).await?;
                         return Err(e);
                     }
                 }
@@ -1638,7 +1666,8 @@ async fn run_environment_create(
                             duration_meta(started),
                         )
                         .await?;
-                        record_error(&svc, authority, env_id, &format!("claim: {e:#}")).await?;
+                        record_error(ctx, &svc, authority, env_id, &format!("claim: {e:#}"))
+                            .await?;
                         return Err(e);
                     }
                 };
@@ -1671,8 +1700,14 @@ async fn run_environment_create(
                                 duration_meta(started),
                             )
                             .await?;
-                            record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
-                                .await?;
+                            record_error(
+                                ctx,
+                                &svc,
+                                authority,
+                                env_id,
+                                &format!("gateway stack: {e:#}"),
+                            )
+                            .await?;
                             return Err(e);
                         }
                     };
@@ -1801,8 +1836,14 @@ async fn run_environment_create(
                         {
                             return Ok(None);
                         }
-                        record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
-                            .await?;
+                        record_error(
+                            ctx,
+                            &svc,
+                            authority,
+                            env_id,
+                            &format!("gateway stack: {e:#}"),
+                        )
+                        .await?;
                         return Err(e);
                     }
                 };
@@ -1830,8 +1871,14 @@ async fn run_environment_create(
                         .map_err(|e| anyhow::anyhow!("concurrent warm-bridge task failed: {e}"))
                         .and_then(|res| res);
                     if let Err(e) = bridge_result {
-                        record_error(&svc, authority, env_id, &format!("gateway stack: {e:#}"))
-                            .await?;
+                        record_error(
+                            ctx,
+                            &svc,
+                            authority,
+                            env_id,
+                            &format!("gateway stack: {e:#}"),
+                        )
+                        .await?;
                         return Err(e);
                     }
                 }
@@ -3177,6 +3224,18 @@ pub(super) async fn refuse_for_no_capacity(
     if !svc.refuse_for_no_capacity(env_id, outcome, states).await? {
         return Ok(());
     }
+    let (failure_code, failure_reason) = match refusal.kind {
+        crate::sandbox::client::SchedulingRefusalKind::NoCapacity => (
+            crate::start_metrics::StartupFailureCode::NoCapacity,
+            crate::start_metrics::StartupFailureReason::NoCapacity,
+        ),
+        crate::sandbox::client::SchedulingRefusalKind::NodeMaintenance => (
+            crate::start_metrics::StartupFailureCode::NodeMaintenance,
+            crate::start_metrics::StartupFailureReason::NodeMaintenance,
+        ),
+    };
+    let synthetic = ctx.is_synthetic_environment(env_id).await;
+    crate::start_metrics::record_startup_failure(failure_code, failure_reason, synthetic);
     if refusal.kind == crate::sandbox::client::SchedulingRefusalKind::NoCapacity {
         crate::start_metrics::record_no_capacity(outcome.desired_state);
     }
@@ -3281,18 +3340,30 @@ async fn try_reclaim_cold(
 }
 
 async fn record_error(
+    ctx: &WorkerContext,
     svc: &Service<PgLifecycleStore>,
     authority: &ActivityAuthority,
     env_id: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
     authority.ensure().await?;
-    if let Err(e) = svc
+    match svc
         .mark_error_for_states(env_id, reason, CREATE_MUTATION_STATES)
         .await
     {
-        authority.ensure().await?;
-        tracing::error!(environment_id = env_id, reason, error = %e, "environment lifecycle: failed to mark error");
+        Ok(true) => {
+            let synthetic = ctx.is_synthetic_environment(env_id).await;
+            crate::start_metrics::record_startup_failure(
+                crate::start_metrics::StartupFailureCode::RuntimeError,
+                crate::start_metrics::StartupFailureReason::from_create_error(reason),
+                synthetic,
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            authority.ensure().await?;
+            tracing::error!(environment_id = env_id, reason, error = %e, "environment lifecycle: failed to mark error");
+        }
     }
     Ok(())
 }

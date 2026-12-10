@@ -154,6 +154,12 @@ struct RpcPrincipalEvidence {
     synthetic: bool,
 }
 
+/// Request extension mirroring [`RpcPrincipalEvidence::synthetic`] so Connect
+/// handlers can tag telemetry with the exact same server-derived synthetic
+/// classification as `connect_rpc`.
+#[derive(Debug, Clone, Copy)]
+struct RpcSyntheticTraffic(bool);
+
 impl RpcPrincipalEvidence {
     fn authenticated(user_id: &str, synthetic_user_ids: &BTreeSet<String>) -> Self {
         Self {
@@ -861,6 +867,8 @@ async fn authorize_and_dispatch(
             req.extensions_mut().insert(auth.credential);
             req.extensions_mut().insert(auth.user);
             req.extensions_mut()
+                .insert(RpcSyntheticTraffic(principal_evidence.synthetic));
+            req.extensions_mut()
                 .insert(admission::AdmissionRecheck::new(
                     Arc::clone(&layer),
                     request_headers,
@@ -875,6 +883,8 @@ async fn authorize_and_dispatch(
                 &layer.synthetic_user_ids,
             );
             req.extensions_mut().insert(principal);
+            req.extensions_mut()
+                .insert(RpcSyntheticTraffic(principal_evidence.synthetic));
             (credential, principal_evidence)
         }
     };
@@ -963,6 +973,15 @@ fn authentication_timeout_error() -> AppError {
         code: "authentication_timeout",
         detail: "authentication deadline exceeded".into(),
     }
+}
+
+/// Whether the authenticated caller is classified as synthetic traffic under
+/// this mount's configured `synthetic_user_ids`, matching the `connect_rpc`
+/// event's `synthetic` field.
+pub fn is_synthetic(ctx: &connectrpc::RequestContext) -> bool {
+    ctx.extensions()
+        .get::<RpcSyntheticTraffic>()
+        .is_some_and(|flag| flag.0)
 }
 
 /// Extracts the [`AuthUser`] that [`ConnectAuthLayer`] attached to this RPC.
@@ -1958,5 +1977,17 @@ mod tests {
         );
         let doc: serde_json::Value = serde_json::from_slice(&wire.to_json()).expect("JSON");
         assert_eq!(extract_error_info_reason(&doc), None);
+    }
+
+    #[test]
+    fn is_synthetic_reads_request_extension() {
+        let mut ctx = connectrpc::RequestContext::default();
+        assert!(!is_synthetic(&ctx));
+
+        ctx.extensions_mut().insert(RpcSyntheticTraffic(false));
+        assert!(!is_synthetic(&ctx));
+
+        ctx.extensions_mut().insert(RpcSyntheticTraffic(true));
+        assert!(is_synthetic(&ctx));
     }
 }

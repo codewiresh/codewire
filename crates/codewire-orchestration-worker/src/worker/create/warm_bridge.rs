@@ -236,6 +236,7 @@ pub(super) async fn prepare_wait_for_ready(
         )
         .await?;
         super::record_error(
+            ctx,
             svc,
             authority,
             env_id,
@@ -263,7 +264,14 @@ pub(super) async fn prepare_wait_for_ready(
             super::duration_meta(started),
         )
         .await?;
-        super::record_error(svc, authority, env_id, &format!("gateway stack: {e:#}")).await?;
+        super::record_error(
+            ctx,
+            svc,
+            authority,
+            env_id,
+            &format!("gateway stack: {e:#}"),
+        )
+        .await?;
         return Err(e);
     }
     Ok(())

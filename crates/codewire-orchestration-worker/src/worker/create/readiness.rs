@@ -64,6 +64,12 @@ pub(in crate::worker) async fn fail_create_for_container_start(
     {
         return Ok(());
     }
+    let synthetic = ctx.is_synthetic_environment(env_id).await;
+    crate::start_metrics::record_startup_failure(
+        crate::start_metrics::StartupFailureCode::ContainerStartFailed,
+        crate::start_metrics::StartupFailureReason::from_container_reason(&failure.reason),
+        synthetic,
+    );
     tracing::warn!(
         environment_id = env_id,
         container = %failure.container,

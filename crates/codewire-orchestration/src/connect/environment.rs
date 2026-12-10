@@ -13,7 +13,7 @@ use buffa_types::{Duration, Struct, Timestamp};
 use chrono::{DateTime, NaiveDateTime};
 use codewire_daemon_bridge::drain::{Restart, end_at, end_on, restart_end};
 use codewire_proto::codewire::v1 as proto;
-use codewire_server_core::connect::{auth_context, auth_user, wire_error};
+use codewire_server_core::connect::{auth_context, auth_user, is_synthetic, wire_error};
 use codewire_server_core::connect_error::ConnectError as RenderedConnectError;
 use codewire_server_core::{AppError, AppResult, ValidationIssue};
 use connectrpc::{RequestContext, ServiceRequest, ServiceResult, ServiceStream};
@@ -142,27 +142,40 @@ impl proto::EnvironmentService for EnvironmentConnectService {
         })
     }
 
+    #[tracing::instrument(
+        level = "debug",
+        name = "create_environment_rpc",
+        skip_all,
+        fields(
+            otel.status_code = tracing::field::Empty,
+            rpc.connect.error_code = tracing::field::Empty,
+            codewire.error.reason = tracing::field::Empty,
+            codewire.synthetic = tracing::field::Empty,
+        )
+    )]
     async fn create_environment(
         &self,
         ctx: RequestContext,
         request: ServiceRequest<'_, proto::CreateEnvironmentRequest>,
     ) -> ServiceResult<proto::CreateEnvironmentResponse> {
+        tracing::Span::current().record("codewire.synthetic", is_synthetic(&ctx));
         let user = auth_user(&ctx)?.clone();
         let request = request.to_owned_message();
         let credential = auth_context(&ctx)?;
         refuse_user_token_personal_secrets(credential, request.confirm_personal_secrets)
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
         let org_id = create_organization(&self.state.pool, &user, &request)
             .await
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
-        let mut body = create_body(request).map_err(|error| environment_rpc_error(&error, &ctx))?;
+            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
+        let mut body =
+            create_body(request).map_err(|error| create_environment_rpc_error(&error, &ctx))?;
         body.confirmed_with = confirmed_with(credential);
         let (pending_audit, audit_done) =
             super::audit::pending_created_audit(Some(credential)).unzip();
         body.inline_created_audit = pending_audit;
         let environment = Box::pin(create_environment_core(&self.state, &user, &org_id, body))
             .await
-            .map_err(|error| environment_rpc_error(&error, &ctx))?;
+            .map_err(|error| create_environment_rpc_error(&error, &ctx))?;
         super::audit::record_created_if_needed(
             &self.state.pool,
             Some(credential),
@@ -179,7 +192,7 @@ impl proto::EnvironmentService for EnvironmentConnectService {
                     self.state.network_policy_flags,
                     self.state.idle_stop,
                 )
-                .map_err(|error| environment_rpc_error(&error, &ctx))?,
+                .map_err(|error| create_environment_rpc_error(&error, &ctx))?,
             )
             .into(),
             ..Default::default()
@@ -1731,6 +1744,19 @@ fn invalid_stored_value<T>(field: &'static str, value: &str) -> AppResult<T> {
     ))
 }
 
+fn create_environment_rpc_error(
+    error: &AppError,
+    ctx: &RequestContext,
+) -> connectrpc::ConnectError {
+    let rendered = render_environment_connect_error(error, request_id(ctx));
+    crate::start_metrics::record_create_failure(
+        rendered.code,
+        crate::start_metrics::app_error_reason(error),
+        is_synthetic(ctx),
+    );
+    wire_error(&rendered)
+}
+
 fn environment_rpc_error(error: &AppError, ctx: &RequestContext) -> connectrpc::ConnectError {
     environment_connect_error(error, request_id(ctx))
 }
@@ -1745,8 +1771,15 @@ fn environment_connect_error(
     error: &AppError,
     request_id: Option<&str>,
 ) -> connectrpc::ConnectError {
+    wire_error(&render_environment_connect_error(error, request_id))
+}
+
+fn render_environment_connect_error(
+    error: &AppError,
+    request_id: Option<&str>,
+) -> RenderedConnectError {
     let rendered = RenderedConnectError::from_app_error(error, request_id);
-    let rendered = if matches!(
+    if matches!(
         error,
         AppError::Coded {
             code: "rate_limited",
@@ -1756,8 +1789,7 @@ fn environment_connect_error(
         rendered.with_retry_delay(StdDuration::from_secs(60))
     } else {
         rendered
-    };
-    wire_error(&rendered)
+    }
 }
 
 mod state;

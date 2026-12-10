@@ -134,9 +134,29 @@ pub struct WorkerContext {
     /// `prove_workspace_access` wakes immediately when a Pod's key lands.
     pub host_key_notifications:
         Option<std::sync::Arc<crate::workspace_binding::HostKeyNotifications>>,
+    /// Exact authenticated user IDs classified as synthetic traffic, shared
+    /// with `ConnectAuthLayer` so async startup failure metrics match
+    /// `connect_rpc`'s `synthetic` flag.
+    pub synthetic_user_ids: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
 
 impl WorkerContext {
+    /// Whether the environment's creator belongs to the configured synthetic
+    /// user set. Returns `false` without querying Postgres when no synthetic
+    /// user IDs are configured.
+    pub async fn is_synthetic_environment(&self, env_id: &str) -> bool {
+        if self.synthetic_user_ids.is_empty() {
+            return false;
+        }
+        sqlx::query_scalar::<_, Option<String>>("SELECT created_by FROM environments WHERE id = $1")
+            .bind(env_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|user_id| self.synthetic_user_ids.contains(&user_id))
+    }
     /// The environment runtime, or the error a worker reports without one.
     fn require_runtime(&self) -> anyhow::Result<&dyn crate::runtime::RuntimeDriver> {
         self.runtime

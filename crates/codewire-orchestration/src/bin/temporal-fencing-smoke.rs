@@ -1552,6 +1552,7 @@ mod enabled {
             front_doors: None,
             binding_notifications: None,
             host_key_notifications: None,
+            synthetic_user_ids: Arc::default(),
         });
         codewire_orchestration::temporal::run_temporal_worker(
             context,

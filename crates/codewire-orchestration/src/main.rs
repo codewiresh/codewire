@@ -836,6 +836,11 @@ async fn main() -> anyhow::Result<()> {
         host_key_notifications.clone(),
         interception_notifications.clone(),
     );
+    let synthetic_user_ids = Arc::new(parse_synthetic_user_ids(
+        std::env::var(CONNECT_SYNTHETIC_USER_IDS_ENV)
+            .ok()
+            .as_deref(),
+    )?);
     let ctx = Arc::new(worker::WorkerContext {
         pool: pool.clone(),
         cloudflare: CloudflareClient::from_env(),
@@ -854,6 +859,7 @@ async fn main() -> anyhow::Result<()> {
         front_doors: front_doors.clone(),
         binding_notifications: Some(workspace_binding_notifications.clone()),
         host_key_notifications: Some(host_key_notifications.clone()),
+        synthetic_user_ids: Arc::clone(&synthetic_user_ids),
     });
     // Before its egress service decides any lockdown, this process applies
     // every bound broker Sandbox's policy again as it now renders it, so a
@@ -916,11 +922,6 @@ async fn main() -> anyhow::Result<()> {
     // stays on Go until the remaining write methods port (path-shared
     // routing).
     let auth = codewire_server_core::auth::AuthState { pool: pool.clone() };
-    let synthetic_user_ids = parse_synthetic_user_ids(
-        std::env::var(CONNECT_SYNTHETIC_USER_IDS_ENV)
-            .ok()
-            .as_deref(),
-    )?;
     let environment_daemon_endpoints =
         codewire_orchestration::api::environment_daemon::EnvironmentDaemonEndpointOverrides::from_testing_config(
             codewire_server_core::connect_testing::enabled(),
@@ -1018,7 +1019,7 @@ async fn main() -> anyhow::Result<()> {
     let mut connect_auth =
         codewire_server_core::connect::ConnectAuthLayer::authenticated(auth.clone())
             .allow_public(PUBLIC_CONNECT_METHODS)
-            .synthetic_user_ids(synthetic_user_ids);
+            .synthetic_user_ids(synthetic_user_ids.iter().cloned());
     if sandbox_api_auth_enabled {
         connect_auth = connect_auth.with_sandbox_api_secret(&cfg.session_secret);
     }

@@ -873,3 +873,72 @@ async fn a_user_token_is_refused_only_the_personal_secrets_confirmation() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_environment_failure_records_otel_span_and_prometheus_counter() {
+    use codewire_server_core::auth::CredentialContext;
+    use prometheus::{Encoder, TextEncoder};
+    use tracing::Instrument as _;
+
+    let capture =
+        codewire_server_core::obs::test_support::SpanCapture::install("codewire-orchestration")
+            .await;
+
+    let read_counter = || -> u64 {
+        let mut rendered = Vec::new();
+        TextEncoder::new()
+            .encode(&prometheus::gather(), &mut rendered)
+            .unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        text.lines()
+            .find_map(|line| {
+                line.strip_prefix(
+                    "codewire_sandbox_create_failures_total{code=\"permission_denied\",reason=\"user_token_not_allowed\",synthetic=\"false\"} ",
+                )
+            })
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
+    let before = read_counter();
+
+    let server_span = tracing::debug_span!(
+        "request",
+        otel.name = "POST /codewire.v1.EnvironmentService/CreateEnvironment",
+        otel.kind = "server",
+    );
+    let (status, reason) = send_as(
+        "CreateEnvironment",
+        r#"{"orgId":"org-1","confirmPersonalSecrets":true}"#,
+        CredentialContext::UserToken {
+            token_id: "synthetic-token".into(),
+            client_id: "codewire-cli".into(),
+            scopes: vec!["codewire.api".into()],
+        },
+    )
+    .instrument(server_span)
+    .await;
+    assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+    assert!(reason.contains("USER_TOKEN_NOT_ALLOWED"), "{reason}");
+
+    assert_eq!(read_counter(), before + 1);
+
+    let spans = capture.spans();
+    let rpc_span = spans
+        .iter()
+        .find(|span| span.name == "create_environment_rpc")
+        .expect("create_environment_rpc span must be exported");
+    assert!(
+        rpc_span.is_error(),
+        "expected OTel Error status, got {}",
+        rpc_span.status
+    );
+    assert_eq!(
+        rpc_span.attr("rpc.connect.error_code"),
+        Some("permission_denied")
+    );
+    assert_eq!(
+        rpc_span.attr("codewire.error.reason"),
+        Some("user_token_not_allowed")
+    );
+    assert_eq!(rpc_span.attr("codewire.synthetic"), Some("false"));
+}

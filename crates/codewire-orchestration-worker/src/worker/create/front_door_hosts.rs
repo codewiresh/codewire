@@ -232,6 +232,12 @@ pub(in crate::worker) async fn fail_create_for_bound_secrets(
     {
         return Ok(());
     }
+    let synthetic = ctx.is_synthetic_environment(env_id).await;
+    crate::start_metrics::record_startup_failure(
+        crate::start_metrics::StartupFailureCode::BoundSecretsRefused,
+        crate::start_metrics::StartupFailureReason::BoundSecretsRefused,
+        synthetic,
+    );
     tracing::warn!(
         environment_id = env_id,
         reason = refusal.end.code(),
@@ -270,6 +276,12 @@ pub(in crate::worker) async fn fail_create_for_front_door_hosts(
     {
         return Ok(());
     }
+    let synthetic = ctx.is_synthetic_environment(env_id).await;
+    crate::start_metrics::record_startup_failure(
+        crate::start_metrics::StartupFailureCode::FrontDoorUnserved,
+        crate::start_metrics::StartupFailureReason::FrontDoorHostsUnserved,
+        synthetic,
+    );
     tracing::warn!(
         environment_id = env_id,
         missing = ?refusal.hosts,

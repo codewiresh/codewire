@@ -22,6 +22,7 @@ pub struct CapturedSpan {
     pub span_id: String,
     pub parent_span_id: String,
     pub kind: String,
+    pub status: String,
     pub attributes: Vec<(String, String)>,
 }
 
@@ -38,8 +39,14 @@ impl CapturedSpan {
             span_id: span.span_context.span_id().to_string(),
             parent_span_id: span.parent_span_id.to_string(),
             kind: format!("{:?}", span.span_kind),
+            status: format!("{:?}", span.status),
             attributes,
         }
+    }
+
+    /// Whether the OpenTelemetry span status was recorded as an error.
+    pub fn is_error(&self) -> bool {
+        self.status.starts_with("Error")
     }
 
     /// Look up an attribute's rendered value by key.
