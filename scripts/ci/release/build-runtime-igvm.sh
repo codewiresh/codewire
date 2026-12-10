@@ -79,13 +79,15 @@ inner='
 set -euo pipefail
 # Resolve the container toolchain sysroot directly and strip /usr/local/cargo/bin
 # from PATH so the rustup proxy never tries to sync a parent directory'\''s
-# rust-toolchain.toml (such as the repo root in CI).
+# rust-toolchain.toml (such as the repo root in CI). Extract buildigvm under
+# /tmp (outside $SCRATCH) so Cargo never walks up into the repository'\''s root
+# Cargo.toml workspace when CI mounts the job container workspace.
 sysroot="$(rustc --print sysroot)"
-mkdir -p "$SCRATCH/src" "$SCRATCH/target" "$SCRATCH/home" "$SCRATCH/cargo-home"
-tar -xzf "$BUILDIGVM_TAR" -C "$SCRATCH/src" --strip-components=1
+mkdir -p /tmp/buildigvm-src "$SCRATCH/target" "$SCRATCH/home" "$SCRATCH/cargo-home"
+tar -xzf "$BUILDIGVM_TAR" -C /tmp/buildigvm-src --strip-components=1
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
 getent passwd "$BUILD_UID" >/dev/null || useradd -u "$BUILD_UID" -g "$BUILD_GID" -M -d /nonexistent builder
-chown -R "$BUILD_UID:$BUILD_GID" "$SCRATCH"
+chown -R "$BUILD_UID:$BUILD_GID" /tmp/buildigvm-src "$SCRATCH"
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" \
   CARGO_TARGET_DIR="$SCRATCH/target" \
@@ -93,7 +95,7 @@ exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   PATH="$sysroot/bin:/usr/bin:/bin" \
   bash -c "
 set -euo pipefail
-cargo build --release --locked --jobs \"\$JOBS\" --manifest-path \"\$SCRATCH/src/Cargo.toml\"
+cargo build --release --locked --jobs \"\$JOBS\" --manifest-path /tmp/buildigvm-src/Cargo.toml
 \"\$SCRATCH/target/release/buildigvm\" \
   --firmware=\"\$STAGE0\" \
   --output=\"\$SCRATCH/stage0.igvm\" \
