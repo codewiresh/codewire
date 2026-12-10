@@ -213,7 +213,7 @@ ARG TARGETARCH
 RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     set -euo pipefail; \
     test "$(dpkg --print-architecture)" = "$TARGETARCH"; \
-    grep -RqsF 'snapshot.ubuntu.com/ubuntu/20261206T000000Z/' /etc/apt/sources.list.d; \
+    grep -RqsF 'snapshot.ubuntu.com/ubuntu/20261210T000000Z/' /etc/apt/sources.list.d; \
     ! grep -RqsE '(archive|security|ports)\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d; \
     apt-get-with-retry -o APT::Update::Error-Mode=any update; \
     install -d -m 0755 /packages /out; \

@@ -178,7 +178,7 @@ if [[ "$probe_images" == true ]]; then
   echo "runtime image audit: $dind_image and $debian_runtime_image provide every tool their containers run"
   exit 0
 fi
-readonly dashboard_runtime='gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea'
+readonly dashboard_runtime='gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd'
 readonly dashboard_dockerfile='apps/dashboard/Dockerfile'
 readonly rust_base_dockerfile='deployments/docker/rust-base.Dockerfile'
 readonly -a runtime_dockerfiles=(

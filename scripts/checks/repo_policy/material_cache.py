@@ -263,7 +263,7 @@ def self_test(sources: dict[str, str]) -> None:
     owner_construction = f"material: Some({TYPE}::new()),"
     if owner_construction not in sources.get(OWNER, ""):
         raise RuntimeError(f"self-test cannot find the epoch construction in {OWNER}")
-    holder_construction = f"decision: hosted.then({HOLDER}::new),"
+    holder_construction = f"decision: hosted_pod.then({HOLDER}::new),"
     if holder_construction not in sources.get(OWNER, ""):
         raise RuntimeError(f"self-test cannot find the epoch decision construction in {OWNER}")
     decision_struct = f"\nstruct {DECISION} {{\n"

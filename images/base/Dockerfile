@@ -37,7 +37,7 @@ RUN --mount=type=secret,id=codewire-apt-mirror,required=false \
     apt-get-with-retry -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/* && \
     apt-get-with-retry update && \
-    grep -RqsF 'snapshot.ubuntu.com/ubuntu/20261206T000000Z/' /etc/apt/sources.list.d && \
+    grep -RqsF 'snapshot.ubuntu.com/ubuntu/20261210T000000Z/' /etc/apt/sources.list.d && \
     ! grep -RqsE '(archive|security|ports)\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d && \
     apt-get-with-retry install -y --no-install-recommends \
       bash build-essential ca-certificates curl file git htop iproute2 iptables jq locales man \
