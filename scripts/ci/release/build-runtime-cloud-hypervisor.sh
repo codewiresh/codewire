@@ -95,16 +95,20 @@ trap cleanup EXIT
 # shellcheck disable=SC2016 # expanded inside the container
 inner='
 set -euo pipefail
+# Resolve the container toolchain sysroot directly and strip /usr/local/cargo/bin
+# from PATH so the rustup proxy never tries to sync a parent directory'\''s
+# rust-toolchain.toml (such as the repo root in CI) inside --network none.
+sysroot="$(rustc --print sysroot)"
 mkdir -p /tmp/rust-std /tmp/zig "$SCRATCH/src" "$SCRATCH/target" "$SCRATCH/home" "$SCRATCH/cargo-home" "$SCRATCH/zig-cache"
 tar -xJf "$RUST_STD" -C /tmp/rust-std
 cp -a "/tmp/rust-std/$RUST_STD_ARCHIVE/rust-std-x86_64-unknown-linux-musl/lib/rustlib/x86_64-unknown-linux-musl" \
-  "$(rustc --print sysroot)/lib/rustlib/"
+  "$sysroot/lib/rustlib/"
 tar -xJf "$ZIG_TAR" -C /tmp/zig --strip-components=1
 if [ -n "$ZIGBUILD_TOOLS" ]; then
   tools_bin="$ZIGBUILD_TOOLS/bin"
 else
   mkdir -p "$SCRATCH/tools"
-  CARGO_HOME="$SCRATCH/cargo-home" cargo install --locked --quiet --jobs "$JOBS" \
+  PATH="$sysroot/bin:/usr/bin:/bin" CARGO_HOME="$SCRATCH/cargo-home" cargo install --locked --quiet --jobs "$JOBS" \
     cargo-zigbuild --version "$ZIGBUILD" --root "$SCRATCH/tools"
   tools_bin="$SCRATCH/tools/bin"
 fi
@@ -117,7 +121,8 @@ exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   CARGO_TARGET_DIR="$SCRATCH/target" \
   XDG_CACHE_HOME="$SCRATCH/zig-cache" \
   ZIG_GLOBAL_CACHE_DIR="$SCRATCH/zig-cache" \
-  PATH="/tmp/zig:$tools_bin:$PATH" \
+  RUSTC="$sysroot/bin/rustc" \
+  PATH="/tmp/zig:$tools_bin:$sysroot/bin:/usr/bin:/bin" \
   bash -c "
 set -euo pipefail
 cd \"\$SCRATCH/src\"

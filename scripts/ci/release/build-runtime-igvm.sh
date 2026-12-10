@@ -77,6 +77,10 @@ trap cleanup EXIT
 # shellcheck disable=SC2016 # expanded inside the container
 inner='
 set -euo pipefail
+# Resolve the container toolchain sysroot directly and strip /usr/local/cargo/bin
+# from PATH so the rustup proxy never tries to sync a parent directory'\''s
+# rust-toolchain.toml (such as the repo root in CI).
+sysroot="$(rustc --print sysroot)"
 mkdir -p "$SCRATCH/src" "$SCRATCH/target" "$SCRATCH/home" "$SCRATCH/cargo-home"
 tar -xzf "$BUILDIGVM_TAR" -C "$SCRATCH/src" --strip-components=1
 groupadd -g "$BUILD_GID" builder 2>/dev/null || true
@@ -85,6 +89,8 @@ chown -R "$BUILD_UID:$BUILD_GID" "$SCRATCH"
 exec setpriv --reuid="$BUILD_UID" --regid="$BUILD_GID" --init-groups \
   env HOME="$SCRATCH/home" CARGO_HOME="$SCRATCH/cargo-home" \
   CARGO_TARGET_DIR="$SCRATCH/target" \
+  RUSTC="$sysroot/bin/rustc" \
+  PATH="$sysroot/bin:/usr/bin:/bin" \
   bash -c "
 set -euo pipefail
 cargo build --release --locked --jobs \"\$JOBS\" --manifest-path \"\$SCRATCH/src/Cargo.toml\"
