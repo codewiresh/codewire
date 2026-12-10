@@ -29,6 +29,12 @@ pub(super) fn proto_create_environment_request(
         confirm_personal_secrets: request.confirm_personal_secrets,
         omit_application_previews: request.omit_application_previews,
         network: request.network.clone().unwrap_or_default(),
+        network_access: match request.network_access.as_deref() {
+            Some("ports") => rpc::MeshNetworkAccess::Ports.into(),
+            Some("managed") => rpc::MeshNetworkAccess::Managed.into(),
+            Some("commands") => rpc::MeshNetworkAccess::Commands.into(),
+            _ => rpc::MeshNetworkAccess::Unspecified.into(),
+        },
         network_policy: request.network_policy.clone().unwrap_or_default(),
         source_snapshot_id: request.source_snapshot_id.clone().unwrap_or_default(),
         placement: request
@@ -73,6 +79,12 @@ pub(super) fn create_environment_request_from_proto(
         confirm_personal_secrets: value.confirm_personal_secrets,
         omit_application_previews: value.omit_application_previews,
         network: empty_to_none(value.network),
+        network_access: match value.network_access.as_known() {
+            Some(rpc::MeshNetworkAccess::Ports) => Some("ports".into()),
+            Some(rpc::MeshNetworkAccess::Managed) => Some("managed".into()),
+            Some(rpc::MeshNetworkAccess::Commands) => Some("commands".into()),
+            Some(rpc::MeshNetworkAccess::Unspecified) | None => None,
+        },
         network_policy: empty_to_none(value.network_policy),
         source_snapshot_id: empty_to_none(value.source_snapshot_id),
         placement_host: value

@@ -40,8 +40,9 @@ const MAX_PATH_BYTES: usize = 256;
 /// Brief negative cache when `CODEWIRE_SANDBOX_API_AUTH_ENABLED=false` so
 /// repeated calls don't spam port 8087.
 const DISABLED_BACKOFF: Duration = Duration::from_secs(5);
-/// Upstream HTTP request timeout for unary/short Connect calls.
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upstream HTTP request timeout for unary/short Connect calls (matches
+/// Envoy's 15s `requestTimeout` so 10s `GetMeshMessage` long-polls never race).
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 type ProxyBody = Full<Bytes>;
 

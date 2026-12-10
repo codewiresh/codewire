@@ -97,6 +97,7 @@ mod provider_login;
 pub(crate) use credential_input::*;
 mod labels;
 pub(crate) use labels::{LabelArgs, handle_label};
+pub(crate) mod mesh_peer;
 mod rex;
 mod run_args;
 pub(crate) use rex::{RexState, RexStatus, handle_setup_rex_command, refresh_rex_selection};
@@ -1393,6 +1394,8 @@ pub(crate) enum NetworkCommand {
     Clear,
     #[command(about = "List registered nodes in Mesh networks")]
     Nodes(NetworkNodesArgs),
+    #[command(about = "Show or update a Mesh network's peer access policy")]
+    Policy(NetworkPolicyArgs),
     #[command(about = "Create an invite for the selected Mesh network")]
     Invite(NetworkInviteArgs),
     #[command(about = "Join a Mesh network with a one-use invitation code")]
@@ -1497,10 +1500,38 @@ pub(crate) struct NetworkCreateArgs {
     org: Option<String>,
     #[arg(long, help = "Create without selecting the network locally")]
     no_use: bool,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "LEVEL",
+        help = "Peer access level for the Mesh network (ports, managed, commands; default: managed)"
+    )]
+    access: Option<mesh_peer::MeshNetworkAccessArg>,
     /// Carries `network use --auto-connect` through its empty-list creation.
     /// A direct `network create` keeps automatic attachment disabled.
     #[arg(skip)]
     auto_connect: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct NetworkPolicyArgs {
+    #[arg(help = "Network name; omit to use the selected Mesh network")]
+    pub(crate) name: Option<String>,
+    #[arg(
+        long,
+        value_name = "ORG_ID",
+        help = "Organization ID that owns the network (defaults to saved default org)"
+    )]
+    pub(crate) org: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        value_name = "LEVEL",
+        help = "Update the network's peer access level (ports, managed, commands); requires org owner or admin"
+    )]
+    pub(crate) access: Option<mesh_peer::MeshNetworkAccessArg>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
+    pub(crate) output: OutputFormat,
 }
 
 #[derive(Debug, Args)]
@@ -1881,6 +1912,13 @@ pub(crate) struct AgentMessageArgs {
     pub(crate) request_id: Option<String>,
     #[arg(long, help = "Expected member session launch generation")]
     pub(crate) expected_launch_generation: Option<u64>,
+    #[arg(
+        long,
+        help = "Target a non-managed terminal session on a Mesh peer (requires commands access)"
+    )]
+    pub(crate) terminal: bool,
+    #[arg(long, help = "Wait for the Mesh message reply before returning")]
+    pub(crate) wait: bool,
     #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text)]
     pub(crate) output: OutputFormat,
 }

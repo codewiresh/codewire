@@ -32,6 +32,7 @@ use std::sync::Arc;
 pub use codewire::*;
 
 use codewire_proto::codewire::console::v1::BillingServiceClient;
+use codewire_proto::codewire::v1::MeshPeerServiceClient;
 
 #[cfg(feature = "desktop-keyring")]
 pub use auth::KeyringCredentialStore;
@@ -52,8 +53,15 @@ pub use codewire_proto::codewire::console::v1::{
 pub use codewire_proto::codewire::v1::{
     EnvironmentBoundSecretsRequest, EnvironmentBoundSecretsResponse,
     EnvironmentCredentialPlaceholder, EnvironmentCredentialPlaceholdersRequest,
-    EnvironmentCredentialPlaceholdersResponse, LocalBootBinding, LocalBootBoundSecret,
-    LocalBootBoundSecrets,
+    EnvironmentCredentialPlaceholdersResponse, ExecMeshPeerCommandRequest,
+    ExecMeshPeerCommandResponse, GetMeshMessageRequest, GetMeshMessageResponse,
+    GetMeshNetworkPolicyRequest, GetMeshNetworkPolicyResponse, LaunchMeshPeerSessionRequest,
+    LaunchMeshPeerSessionResponse, ListMeshPeersRequest, ListMeshPeersResponse,
+    ListSelfSessionsRequest, ListSelfSessionsResponse, LocalBootBinding, LocalBootBoundSecret,
+    LocalBootBoundSecrets, MeshInboxEntry, MeshMessageState, MeshNetworkAccess, MeshPeer,
+    MeshPeerMessage, MeshPeerPlacement, MeshPeerSession, ReadSelfInboxRequest,
+    ReadSelfInboxResponse, SendMeshMessageRequest, SendMeshMessageResponse,
+    UpdateMeshNetworkPolicyRequest, UpdateMeshNetworkPolicyResponse,
 };
 pub use coordinator::{
     COORDINATOR_SETUP_TIMEOUT, CoordinatorPeerSession, Error as CoordinatorError,
@@ -143,6 +151,15 @@ impl CodewireClient {
         Ok(Self { sdk, billing })
     }
 
+    fn mesh_peer_client(
+        &self,
+    ) -> Result<MeshPeerServiceClient<ReqwestConnectTransport>, ClientError> {
+        Ok(MeshPeerServiceClient::new(
+            self.sdk.transport(),
+            self.sdk.config().connect_config()?,
+        ))
+    }
+
     pub fn auth(&self) -> AuthClient {
         AuthClient::authenticated(
             self.config().clone(),
@@ -163,6 +180,105 @@ impl CodewireClient {
     ) -> Result<GetBillingOverviewResponse, ClientError> {
         self.billing
             .get_billing_overview_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn get_mesh_network_policy(
+        &self,
+        request: GetMeshNetworkPolicyRequest,
+    ) -> Result<GetMeshNetworkPolicyResponse, ClientError> {
+        self.mesh_peer_client()?
+            .get_mesh_network_policy_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn update_mesh_network_policy(
+        &self,
+        request: UpdateMeshNetworkPolicyRequest,
+    ) -> Result<UpdateMeshNetworkPolicyResponse, ClientError> {
+        self.mesh_peer_client()?
+            .update_mesh_network_policy_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_mesh_peers(
+        &self,
+        request: ListMeshPeersRequest,
+    ) -> Result<ListMeshPeersResponse, ClientError> {
+        self.mesh_peer_client()?
+            .list_mesh_peers_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn send_mesh_message(
+        &self,
+        request: SendMeshMessageRequest,
+    ) -> Result<SendMeshMessageResponse, ClientError> {
+        self.mesh_peer_client()?
+            .send_mesh_message_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn get_mesh_message(
+        &self,
+        request: GetMeshMessageRequest,
+    ) -> Result<GetMeshMessageResponse, ClientError> {
+        self.mesh_peer_client()?
+            .get_mesh_message_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn list_self_sessions(
+        &self,
+        request: ListSelfSessionsRequest,
+    ) -> Result<ListSelfSessionsResponse, ClientError> {
+        self.mesh_peer_client()?
+            .list_self_sessions_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn read_self_inbox(
+        &self,
+        request: ReadSelfInboxRequest,
+    ) -> Result<ReadSelfInboxResponse, ClientError> {
+        self.mesh_peer_client()?
+            .read_self_inbox_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn exec_mesh_peer_command(
+        &self,
+        request: ExecMeshPeerCommandRequest,
+    ) -> Result<ExecMeshPeerCommandResponse, ClientError> {
+        self.mesh_peer_client()?
+            .exec_mesh_peer_command_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn launch_mesh_peer_session(
+        &self,
+        request: LaunchMeshPeerSessionRequest,
+    ) -> Result<LaunchMeshPeerSessionResponse, ClientError> {
+        self.mesh_peer_client()?
+            .launch_mesh_peer_session_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

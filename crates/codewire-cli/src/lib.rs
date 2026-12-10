@@ -1222,22 +1222,48 @@ where
         Command::Ssh { command } => handle_ssh_command(&globals, command).await,
         Command::Run(args) => {
             let globals = globals.with_org(args.org.clone());
+            if Box::pin(commands::mesh_peer::try_handle_sandbox_run(&globals, &args)).await? {
+                return Ok(());
+            }
             handle_environment_run_command(&globals, args).await
         }
         #[cfg(unix)]
         Command::HostDaemon(args) => run_host_daemon(args).await,
         Command::Send(args) => handle_send_command(&globals, args).await,
-        Command::Wait(args) => handle_wait_command(&globals, args).await,
+        Command::Wait(args) => {
+            if Box::pin(commands::mesh_peer::try_handle_sandbox_wait(
+                &globals, &args,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
+            handle_wait_command(&globals, args).await
+        }
         Command::Stop(args) => flat::handle_stop(&globals, args).await,
         Command::Restart(args) => flat::handle_restart(&globals, args).await,
         #[cfg(unix)]
-        Command::Msg(args) => handle_message_command(&globals, args, false).await,
+        Command::Msg(args) => {
+            if Box::pin(commands::mesh_peer::try_handle_sandbox_msg(&globals, &args)).await? {
+                return Ok(());
+            }
+            handle_message_command(&globals, args, false).await
+        }
         #[cfg(unix)]
         Command::Steer(args) => handle_message_command(&globals, args, true).await,
         #[cfg(unix)]
         Command::Interrupt(args) => handle_agent_interrupt_command(&globals, args).await,
         #[cfg(unix)]
-        Command::Inbox(args) => handle_inbox_command(&globals, args).await,
+        Command::Inbox(args) => {
+            if Box::pin(commands::mesh_peer::try_handle_sandbox_inbox(
+                &globals, &args,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
+            handle_inbox_command(&globals, args).await
+        }
         #[cfg(unix)]
         Command::AgentDriver(args) => run_agent_driver(args).await,
         #[cfg(target_os = "linux")]
@@ -1333,6 +1359,13 @@ where
         }
         Command::Exec(args) => {
             let globals = globals.with_org(args.org.clone());
+            if Box::pin(commands::mesh_peer::try_handle_sandbox_exec(
+                &globals, &args,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
             handle_exec_command(&globals, args).await
         }
         Command::Logs(args) => flat::handle_logs(&globals, args).await,

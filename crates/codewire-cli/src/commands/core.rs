@@ -824,6 +824,7 @@ pub(crate) fn env_create_request_from_init_args(
         user_secrets: None,
         org_secrets: false,
         network: None,
+        network_access: None,
         no_network: false,
         follow: true,
         no_wait: false,

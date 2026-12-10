@@ -214,6 +214,18 @@ pub(crate) async fn handle_network_command(
                     mesh.command(&format!("list --org {}", terminal_text(org_id)))
                 )
             })?;
+            if let Some(access) = args.access {
+                if mesh.kind == Some(MeshKind::Cloud) {
+                    Box::pin(super::mesh_peer::apply_network_policy_on_create(
+                        globals, org_id, network_id, access,
+                    ))
+                    .await?;
+                } else {
+                    eprintln!(
+                        "Note: --access is currently applied on Codewire Cloud Mesh networks only."
+                    );
+                }
+            }
             let (selection, save_error) = if args.no_use {
                 (CreateSelection::Skipped, None)
             } else {
@@ -330,6 +342,7 @@ pub(crate) async fn handle_network_command(
                                 org: Some(org_id.to_owned()),
                                 mesh_url: mesh_override,
                                 no_use: false,
+                                access: None,
                                 auto_connect: args.auto_connect,
                             }),
                         ))
@@ -379,6 +392,14 @@ pub(crate) async fn handle_network_command(
             }
         }
         NetworkCommand::Nodes(args) => {
+            if Box::pin(super::mesh_peer::try_handle_sandbox_network_nodes(
+                globals,
+                args.output,
+            ))
+            .await?
+            {
+                return Ok(());
+            }
             let org_id = trimmed_required(&args.org, "organization ID")?;
             if args.all
                 && args
@@ -414,6 +435,9 @@ pub(crate) async fn handle_network_command(
                     )
                 ),
             }
+        }
+        NetworkCommand::Policy(args) => {
+            Box::pin(super::mesh_peer::handle_network_policy(globals, args)).await?;
         }
         NetworkCommand::Invite(args) => {
             let org_id = trimmed_required(&args.org, "organization ID")?;

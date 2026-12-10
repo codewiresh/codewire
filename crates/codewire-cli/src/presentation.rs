@@ -484,6 +484,9 @@ pub struct CreateEnvironmentRequest {
     /// The hosted Mesh network to join, by name, in the organization.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// Optional per-environment Mesh peer-access cap (`ports`, `managed`, `commands`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<String>,
     /// The network policy to select: a reference such as `platform:team`,
     /// `locked` or `open` (#4000).
     #[serde(skip_serializing_if = "Option::is_none")]
