@@ -389,6 +389,9 @@
   }
 
   function enterColdStart(reason) {
+    // Cold-start VM stages belong only to an active initial start, never to
+    // project-setup retries or a sandbox that is already running.
+    if (retrying || resumed || !starting) return;
     if (reason && !coldReason) coldReason = reason;
     if (status instanceof HTMLElement && !ended && (status.textContent === "" || status.textContent === COLD_DEFAULT_COPY || [...COLD_REASON_COPY.values()].includes(status.textContent))) {
       status.textContent = (coldReason && COLD_REASON_COPY.get(coldReason)) || COLD_DEFAULT_COPY;
@@ -447,6 +450,7 @@
   }
 
   function handleColdEvent(event) {
+    if (retrying || resumed || !starting) return;
     if (event.startPath === "cold") {
       enterColdStart(event.coldReason);
     }
@@ -651,7 +655,7 @@
     if (heading) heading.textContent = "Retrying setup";
     if (failure instanceof HTMLElement) failure.hidden = true;
     status.textContent = "";
-    for (const stage of stages.values()) {
+    for (const stage of [...coldStages.values(), ...stages.values()]) {
       if (stage.item.dataset.state === "completed") stage.item.dataset.instant = "";
     }
     source?.close();

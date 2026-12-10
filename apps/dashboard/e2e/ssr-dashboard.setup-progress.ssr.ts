@@ -16,7 +16,8 @@ const fixtureUrl = (fixture = "setup-progress") => {
 };
 
 type Stage = { phase: string; status: string; label: string; repoIndex?: number; repoCount?: number;
-  stage?: string; percent?: number; durationMs?: number; createdAt?: string };
+  stage?: string; percent?: number; durationMs?: number; startPath?: string; coldReason?: string;
+  createdAt?: string };
 const frame = (n: number, stage: Stage) => `id: ${id(n)}\nevent: stage\ndata: ${JSON.stringify(stage)}\n\n`;
 const end = (outcome: string) => `event: end\ndata: {"outcome":"${outcome}"}\n\n`;
 const fulfill = (route: Route, body: string) => route.fulfill({
@@ -194,6 +195,48 @@ test("a failed setup's list follows a Retry from the failed step (#4767)", async
   // Retry's is the next.
   expect(urls[0]).toContain("run=before&since=2026-10-06T10%3A00%3A00.000Z");
   expect(urls[1]).toContain("run=next&since=2026-10-06T10%3A00%3A00.000Z");
+});
+
+test("retrying setup on a cold-started sandbox omits cold-start rows and marks earlier setup rows instant", async ({ page }) => {
+  await streams(page, [
+    // The failed run started cold, then failed during install.
+    frame(1, { phase: "create_claim", status: "completed", label: "", durationMs: 180, startPath: "cold", coldReason: "no_ready_sandbox" })
+      + frame(2, { phase: "wait_for_ready", status: "started", label: "", startPath: "cold", coldReason: "no_ready_sandbox" })
+      + frame(3, { phase: "wait_for_ready", status: "progress", label: "", stage: "pod_scheduled", durationMs: 4200, startPath: "cold", coldReason: "no_ready_sandbox" })
+      + frame(4, { phase: "wait_for_ready", status: "progress", label: "", stage: "booting_vm", durationMs: 700, startPath: "cold", coldReason: "no_ready_sandbox" })
+      + frame(5, { phase: "wait_for_ready", status: "completed", label: "", durationMs: 8500, startPath: "cold", coldReason: "no_ready_sandbox" })
+      + frame(6, { phase: "access_ready", status: "completed", label: "", durationMs: 500 })
+      + frame(7, { phase: "health_check", status: "completed", label: "Checking sidecar readiness", durationMs: 1100 })
+      + frame(8, { phase: "configure_environment", status: "completed", label: "Configuring environment", durationMs: 400 })
+      + frame(9, { phase: "install", status: "started", label: "Running install command" })
+      + frame(10, { phase: "install", status: "failed", label: "workspace exec exited 1" })
+      + end("failed"),
+    // The Retry's run resumes at install and succeeds.
+    frame(11, { phase: "install", status: "started", label: "Running install command" })
+      + frame(12, { phase: "install", status: "completed", label: "Running install command", durationMs: 900 })
+      + frame(13, { phase: "complete", status: "completed", label: "" })
+      + end("completed"),
+  ]);
+  await page.goto(fixtureUrl("setup-retry"));
+  const setup = page.locator("[data-setup-progress]");
+  const stages = setup.locator("[data-setup-stages] > .cw-setup-stage");
+  await expect(stages).toHaveCount(3);
+  await expect(stages.nth(2)).toHaveAttribute("data-state", "failed");
+  await status(page, { available: true, running: true, setupComplete: false, setupFailed: false, setupRunning: true });
+  await expect(setup.locator("h2")).toHaveText("Retrying setup");
+  await expect(setup.locator("[data-setup-status]")).toHaveText("");
+  await expect(stages).toHaveCount(3);
+  await expect(stages.locator(":scope > .cw-setup-row > .cw-setup-stage-label")).toHaveText([
+    "Checking sidecar readiness",
+    "Configuring environment",
+    "Running install command",
+  ]);
+  await expect(stages.nth(0)).toHaveAttribute("data-state", "completed");
+  await expect(stages.nth(0)).toHaveAttribute("data-instant", "");
+  await expect(stages.nth(1)).toHaveAttribute("data-state", "completed");
+  await expect(stages.nth(1)).toHaveAttribute("data-instant", "");
+  await expect(stages.nth(2)).toHaveAttribute("data-state", "completed");
+  await expect(stages.nth(2)).not.toHaveAttribute("data-instant", "");
 });
 
 test("a page returning from a Retry that already completed shows it after the failed run (#4767)", async ({ page }) => {
