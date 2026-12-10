@@ -32,7 +32,7 @@
             {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
             {% if networks.is_empty() %}
             <section class="cw-card cw-empty" aria-labelledby="mesh-networks-empty-title">
-              <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-globe"/></svg></span>
+              <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></span>
               <h2 id="mesh-networks-empty-title" class="cw-empty-title">No Mesh networks yet</h2>
               <p class="cw-empty-copy">Create a Mesh network with <code>cw network create team-net --access managed</code>, or configure a network policy below before attaching Sandboxes.</p>
             </section>
