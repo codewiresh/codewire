@@ -46,6 +46,8 @@ pub(super) struct SnapshotCreateSubmission {
     environment_id: String,
     name: String,
     #[serde(default)]
+    dialog: bool,
+    #[serde(default)]
     return_to: String,
     #[serde(flatten)]
     list_context: SandboxListContext,
@@ -790,6 +792,28 @@ pub(super) async fn create_snapshot(
     }
     let name = submission.name.trim();
     if !snapshot_connect::valid_snapshot_name(name) {
+        if submission.dialog
+            && headers.contains_key(HTMX_REQUEST)
+            && super::terminal::canonical_environment_id(&submission.environment_id)
+        {
+            let return_to = if submission.return_to == "detail" {
+                "detail"
+            } else {
+                "list"
+            };
+            return render_snapshots_fragment(
+                &state,
+                &headers,
+                &organization,
+                cookie,
+                &submission.environment_id,
+                return_to,
+                &list_context,
+                "",
+                super::environments::page_error("snapshot-name-invalid"),
+            )
+            .await;
+        }
         return mutation_redirect(
             lifecycle_feedback_path(&continuation, "", "snapshot-name-invalid"),
             "",
@@ -797,15 +821,44 @@ pub(super) async fn create_snapshot(
             &headers,
         );
     }
-    match snapshot_connect::create_snapshot(
+    let outcome = snapshot_connect::create_snapshot(
         &state,
-        cookie,
-        organization.id,
-        submission.environment_id,
+        cookie.clone(),
+        organization.id.clone(),
+        submission.environment_id.clone(),
         name.to_owned(),
     )
-    .await
+    .await;
+    if submission.dialog
+        && headers.contains_key(HTMX_REQUEST)
+        && super::terminal::canonical_environment_id(&submission.environment_id)
     {
+        let (message, error) = match outcome {
+            Ok(_) => ("Snapshot capture started.", ""),
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return login_redirect(&continuation, &headers);
+            }
+            Err(error) => ("", super::environments::page_error(snapshot_error(&error))),
+        };
+        let return_to = if submission.return_to == "detail" {
+            "detail"
+        } else {
+            "list"
+        };
+        return render_snapshots_fragment(
+            &state,
+            &headers,
+            &organization,
+            cookie,
+            &submission.environment_id,
+            return_to,
+            &list_context,
+            message,
+            error,
+        )
+        .await;
+    }
+    match outcome {
         Ok(_) => mutation_redirect(
             lifecycle_feedback_path(&continuation, "snapshot-capturing", ""),
             "",

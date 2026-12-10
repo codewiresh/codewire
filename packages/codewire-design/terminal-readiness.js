@@ -467,7 +467,7 @@
           ports: detail.actionsAllowed, connect: value.running && sleepMode === "" && (value.setupComplete || value.setupFailed === true),
           suspend: life?.suspendEligible === true, resume: life?.resumeEligible === true,
           hibernate: life?.hibernateEligible === true, snapshot: life?.snapshotEligible === true,
-          fork: life?.forkEligible === true,
+          fork: life?.forkEligible === true || life?.snapshotEligible === true,
           checkpoint: life?.hibernateEligible === true,
           checkpoints: checkpointRestoreEligible,
           "live-fork": life?.hibernateEligible === true })[action] === true;

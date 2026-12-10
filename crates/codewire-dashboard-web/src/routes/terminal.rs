@@ -378,7 +378,6 @@ mod tests {
             "checkpoint",
             "checkpoints",
             "live-fork",
-            "snapshot",
             "fork",
         ] {
             assert!(template.contains(&format!("data-dialog-open=\"sandbox-{name}\"")));
@@ -391,19 +390,19 @@ mod tests {
             template
                 .matches("data-dialog-close autofocus>Cancel")
                 .count(),
-            7
+            6
         );
         assert_eq!(
             template
                 .matches("name=\"return_to\" value=\"detail\"")
                 .count(),
-            10
+            9
         );
         // Start, the status panel's Start, Stop, Delete, Suspend, Resume,
-        // Hibernate, Checkpoint, Live Fork, Snapshot, Retry setup, and its
-        // reclone confirmation.
+        // Hibernate, Checkpoint, Live Fork, Retry setup, and its reclone
+        // confirmation.
         for name in ["list_search", "list_state"] {
-            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 12);
+            assert_eq!(template.matches(&format!("name=\"{name}\"")).count(), 11);
         }
         assert!(
             template

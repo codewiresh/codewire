@@ -467,7 +467,7 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await assertFitsViewport(menu.locator(":scope > .cw-menu-panel"));
   await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Resume", exact: true })).toBeHidden();
-  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toBeHidden();
+  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toHaveCount(0);
   await menu.getByRole("button", { name: "Hibernate", exact: true }).click();
   const hibernateDialog = page.getByRole("dialog", { name: "Hibernate Fixture Sandbox?", exact: true });
   await expect(hibernateDialog).toBeVisible();
@@ -532,16 +532,16 @@ test("More actions exposes Suspend, Resume, Hibernate, Snapshot, and Fork accord
   await expect(page.locator("[data-sleep-wake]")).toBeVisible();
   await expect(page.locator("[data-suspend-meta]")).toContainText("Processes and files saved");
   menu = await openMenu(page, "More actions");
-  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Create snapshot", exact: true })).toHaveCount(0);
   await expect(menu.getByRole("button", { name: "Snapshots", exact: true })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Suspend", exact: true })).toBeHidden();
   await expect(menu.getByRole("button", { name: "Hibernate", exact: true })).toBeHidden();
-  await menu.getByRole("button", { name: "Create snapshot", exact: true }).click();
-  const snapshotDialog = page.getByRole("dialog", { name: "Snapshot Fixture Sandbox", exact: true });
+  await menu.getByRole("button", { name: "Snapshots", exact: true }).click();
+  const snapshotDialog = page.getByRole("dialog", { name: "Snapshots of Fixture Sandbox", exact: true });
   await expect(snapshotDialog).toBeVisible();
-  await expect(snapshotDialog.getByLabel("Snapshot name", { exact: true })).toHaveValue("fixture-sandbox-snapshot");
+  await expect(snapshotDialog.getByLabel("Create snapshot", { exact: true })).toHaveValue("fixture-sandbox-snapshot");
   await expect(snapshotDialog.getByRole("button", { name: "Create snapshot", exact: true })).toBeEnabled();
-  await snapshotDialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await snapshotDialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(snapshotDialog).toBeHidden();
 });
 

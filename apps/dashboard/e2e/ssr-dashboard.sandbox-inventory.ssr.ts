@@ -507,47 +507,31 @@ test("row overflow menus offer Suspend, Hibernate, Snapshot, and Fork with nativ
   if (!(await runningMenu.evaluate((node) => (node as HTMLDetailsElement).open))) {
     await runningRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
   }
-  await runningRow.getByRole("button", { name: "Create snapshot", exact: true }).click();
-  const runningSnapshot = page.getByRole("dialog", { name: "Snapshot quiet-mesa", exact: true });
-  await expect(runningSnapshot).toBeVisible();
-  await assertFitsViewport(runningSnapshot);
-  await expect(runningSnapshot.getByLabel("Snapshot name", { exact: true })).toHaveValue("quiet-mesa-snapshot");
-  await runningSnapshot.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(runningSnapshot).toBeHidden();
-
-  if (!(await runningMenu.evaluate((node) => (node as HTMLDetailsElement).open))) {
-    await runningRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
-  }
+  await expect(runningRow.getByRole("button", { name: "Create snapshot", exact: true })).toHaveCount(0);
   await runningRow.getByRole("button", { name: "Snapshots", exact: true }).click();
   const runningFork = page.getByRole("dialog", { name: "Snapshots of quiet-mesa", exact: true });
   await expect(runningFork).toBeVisible();
   await assertFitsViewport(runningFork);
   await expect(runningFork).toContainText("No snapshots of quiet-mesa yet.");
+  await expect(runningFork.getByLabel("Create snapshot", { exact: true })).toHaveValue("quiet-mesa-snapshot");
   await runningFork.getByRole("button", { name: "Close", exact: true }).click();
   await expect(runningFork).toBeHidden();
   await runningRow.getByLabel("Actions for quiet-mesa", { exact: true }).click();
   await expect(runningMenu).toHaveJSProperty("open", false);
 
-  // Stopped Sandbox: Create snapshot dialog and Snapshots dialog with ready snapshot.
+  // Stopped Sandbox: unified Snapshots dialog with inline create form and ready snapshot.
   const stoppedRow = page.locator(`tr[data-environment-id="${dryHarbor}"]`);
-  await stoppedRow.getByLabel("Actions for dry-harbor", { exact: true }).click();
-  await stoppedRow.getByRole("button", { name: "Create snapshot", exact: true }).click();
-  const snapshot = page.getByRole("dialog", { name: "Snapshot dry-harbor", exact: true });
-  await expect(snapshot).toBeVisible();
-  await assertFitsViewport(snapshot);
-  await expect(snapshot.getByLabel("Snapshot name", { exact: true })).toHaveValue("dry-harbor-snapshot");
-  await snapshot.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(snapshot).toBeHidden();
-
   const stoppedMenu = stoppedRow.locator("details.cw-row-menu");
   if (!(await stoppedMenu.evaluate((node) => (node as HTMLDetailsElement).open))) {
     await stoppedRow.getByLabel("Actions for dry-harbor", { exact: true }).click();
   }
+  await expect(stoppedRow.getByRole("button", { name: "Create snapshot", exact: true })).toHaveCount(0);
   await stoppedRow.getByRole("button", { name: "Snapshots", exact: true }).click();
   const stoppedFork = page.getByRole("dialog", { name: "Snapshots of dry-harbor", exact: true });
   await expect(stoppedFork).toBeVisible();
   await assertFitsViewport(stoppedFork);
   await expect(stoppedFork).toContainText("dry-harbor-snap");
+  await expect(stoppedFork.getByLabel("Create snapshot", { exact: true })).toHaveValue("dry-harbor-snapshot");
   await expect(stoppedFork.getByRole("link", { name: "Create Sandbox from dry-harbor-snap", exact: true })).toBeVisible();
   await stoppedFork.getByRole("button", { name: "Close", exact: true }).click();
   await expect(stoppedFork).toBeHidden();

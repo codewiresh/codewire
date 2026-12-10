@@ -67,8 +67,7 @@
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-checkpoint" data-sandbox-action="checkpoint"{% if !page.environment.can_checkpoint() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Save checkpoint…</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-checkpoints" data-sandbox-action="checkpoints"{% if !page.environment.can_restore_checkpoint() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Restore checkpoint…</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-live-fork" data-sandbox-action="live-fork"{% if !page.environment.can_live_fork() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Fork</button>
-                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-snapshot" data-sandbox-action="snapshot"{% if !page.environment.can_snapshot() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Create snapshot</button>
-                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-fork" data-sandbox-action="fork"{% if !page.environment.can_fork() || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Snapshots</button>
+                <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-fork" data-sandbox-action="fork"{% if (!page.environment.can_fork() && !page.environment.can_snapshot()) || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Snapshots</button>
                 <button class="cw-menu-item" type="button" aria-haspopup="dialog" data-dialog-open="sandbox-resize" data-resize-open{% if page.environment.setup_running %} aria-describedby="sandbox-resize-setup-note"{% endif %} hidden>Resize</button>
                 <p class="cw-row-menu-note" id="sandbox-resize-setup-note" data-resize-setup-note{% if !page.environment.setup_running || !page.environment.interactive_actions_allowed() %} hidden{% endif %}>Resize is available when setup finishes.</p>
                 <noscript><details class="cw-disclosure cw-menu-resize" data-sandbox-resize{% if !page.environment.interactive_actions_allowed() %} hidden{% endif %}><summary>Resize</summary><form method="post" action="/{{ organization.slug }}/_actions/sandboxes/resize/plan"><input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ page.environment.id }}">{% let resize_fields_id = "resize-fallback" %}{% let resize_sandbox = page.environment %}{% include "environment-resize-fields.html" %}<button class="cw-button cw-button--small" type="submit" data-sandbox-action="resize" data-sandbox-confirm{% if page.environment.setup_running %} disabled aria-describedby="sandbox-resize-setup-note"{% endif %}>Review resize</button></form></details></noscript>
@@ -144,25 +143,6 @@
             <footer class="cw-dialog-actions">
               <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
               <button class="cw-button" type="submit" form="sandbox-live-fork-form" data-sandbox-action="live-fork" data-sandbox-confirm{% if !page.environment.can_live_fork() %} disabled{% endif %}>Fork Sandbox</button>
-            </footer>
-          </dialog>
-          <dialog class="cw-dialog" data-dialog id="sandbox-snapshot" aria-labelledby="sandbox-snapshot-title" aria-describedby="sandbox-snapshot-description">
-            <header class="cw-dialog-header"><h2 id="sandbox-snapshot-title">Snapshot {{ page.environment.name }}</h2><button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button></header>
-            <div class="cw-dialog-body">
-              <p id="sandbox-snapshot-description">{% if page.environment.is_live_snapshot_source() %}Captures a private snapshot of this running Sandbox's workspace disk without stopping processes. Delivered sign-ins are cleared; other workspace files are kept.{% else %}Saves this stopped Sandbox's workspace disk as a private snapshot you can launch new Sandboxes from. Delivered sign-ins are cleared; other workspace files are kept.{% endif %}</p>
-              <form data-dirty-guard id="sandbox-snapshot-form" class="cw-form" method="post" action="/{{ organization.slug }}/_actions/sandboxes/snapshot">
-                <input type="hidden" name="_csrf" value="{{ csrf_token }}"><input type="hidden" name="environment_id" value="{{ page.environment.id }}"><input type="hidden" name="return_to" value="detail">
-                <input type="hidden" name="list_search" value="{{ page.list_context.list_search }}"><input type="hidden" name="list_state" value="{{ page.list_context.list_state }}">
-                <div class="cw-field">
-                  <label class="cw-label" for="sandbox-snapshot-name">Snapshot name</label>
-                  <input class="cw-input" id="sandbox-snapshot-name" name="name" value="{{ page.environment.suggested_snapshot_name() }}" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" maxlength="128" required autocomplete="off" spellcheck="false">
-                  <p class="cw-field-help">Starts with a letter or digit; up to 128 letters, digits, dots, underscores, or hyphens.</p>
-                </div>
-              </form>
-            </div>
-            <footer class="cw-dialog-actions">
-              <button class="cw-button cw-button--outline" type="button" data-dialog-close autofocus>Cancel</button>
-              <button class="cw-button" type="submit" form="sandbox-snapshot-form" data-sandbox-action="snapshot" data-sandbox-confirm{% if !page.environment.can_snapshot() %} disabled{% endif %}>Create snapshot</button>
             </footer>
           </dialog>
           <dialog class="cw-dialog cw-port-dialog" data-dialog id="sandbox-fork" aria-labelledby="sandbox-fork-title" hx-get="{{ page.list_context.snapshots_fragment_url(organization.slug, page.environment.id, "detail") }}" hx-trigger="codewire:dialog-open" hx-request='{"timeout":30000}' hx-target="#sandbox-fork-content">

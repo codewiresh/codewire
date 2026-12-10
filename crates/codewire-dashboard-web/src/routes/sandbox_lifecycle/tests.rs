@@ -681,7 +681,7 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
         assert!(list_html.contains(">Resume</button>"));
         assert!(!list_html.contains(">Suspend</button>"));
         assert!(list_html.contains(">Hibernate</button>"));
-        assert!(list_html.contains(">Create snapshot</button>"));
+        assert!(!list_html.contains(">Create snapshot</button>"));
         assert!(list_html.contains(">Snapshots</button>"));
 
         let detail_html = client
@@ -721,7 +721,7 @@ async fn ssr_inventory_and_workspace_gate_overflow_actions_by_sandbox_state() {
         assert!(list_html.contains("hibernated</span>"));
         assert!(list_html.contains("Restores on Start"));
         assert!(list_html.contains(">Start</button>"));
-        assert!(list_html.contains(">Create snapshot</button>"));
+        assert!(!list_html.contains(">Create snapshot</button>"));
         assert!(list_html.contains(">Snapshots</button>"));
         assert!(!list_html.contains(">Suspend</button>"));
         assert!(!list_html.contains(">Hibernate</button>"));

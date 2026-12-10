@@ -81,9 +81,10 @@
 <p class="cw-empty-inline">{% if can_snapshot %}No snapshots of {{ environment_name }} yet. Capture one below, then create new Sandboxes from it.{% else %}No snapshots of {{ environment_name }} yet. Stop {{ environment_name }} to capture a disk snapshot.{% endif %}</p>
 {% endif %}
 {% if can_snapshot %}
-<form class="cw-form cw-snapshot-inline-create" method="post" action="/{{ organization.slug }}/_actions/sandboxes/snapshot" data-dirty-guard>
+<form class="cw-form cw-snapshot-inline-create" method="post" action="/{{ organization.slug }}/_actions/sandboxes/snapshot" hx-post="/{{ organization.slug }}/_actions/sandboxes/snapshot" hx-target="#{{ target_id }}" data-dirty-guard>
   <input type="hidden" name="_csrf" value="{{ csrf_token }}">
   <input type="hidden" name="environment_id" value="{{ environment_id }}">
+  <input type="hidden" name="dialog" value="true">
   <input type="hidden" name="return_to" value="{{ return_to }}">
   <input type="hidden" name="list_search" value="{{ list_context.list_search }}">
   <input type="hidden" name="list_state" value="{{ list_context.list_state }}">

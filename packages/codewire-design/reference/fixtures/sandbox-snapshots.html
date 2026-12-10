@@ -15,9 +15,10 @@
     </li>
   </ul>
 </section>
-<form class="cw-form cw-snapshot-inline-create" method="post" action="/fixture-org/_actions/sandboxes/snapshot" data-dirty-guard>
+<form class="cw-form cw-snapshot-inline-create" method="post" action="/fixture-org/_actions/sandboxes/snapshot" hx-post="/fixture-org/_actions/sandboxes/snapshot" hx-target="#sandbox-fork-content" data-dirty-guard>
   <input type="hidden" name="_csrf" value="synthetic-fixture-csrf">
   <input type="hidden" name="environment_id" value="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb">
+  <input type="hidden" name="dialog" value="true">
   <div class="cw-field-row cw-snapshot-quick-row">
     <div class="cw-field">
       <label class="cw-label" for="sandbox-fork-content-create-name">Create snapshot</label>
