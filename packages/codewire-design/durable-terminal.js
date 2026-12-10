@@ -643,6 +643,8 @@
               : "No tab is open. Choose New tab to start an agent, terminal, or desktop.";
       // Unchanged text is not rewritten, so the live region speaks only on change.
       if (empty.textContent !== text) empty.textContent = text;
+      const loading = runtimeChecking || pending || (ready && !failure && !needsReload && autoOpen !== "off");
+      emptyState.dataset.loading = String(loading);
       emptyState.hidden = tabs.size > 0;
       if (!retryButton) return;
       retryButton.hidden = !ready || !failure?.retry;
@@ -3796,7 +3798,7 @@
       showSessions(false);
       for (const tab of terminalTabs()) pauseForIdentity(tab);
       updateControls();
-      announce("Refreshing terminal sessions…");
+      announce(tabs.size > 0 ? "Refreshing terminal sessions…" : "");
       try {
         const data = await request("list");
         if (current !== epoch || suspended || document.hidden || foregroundCheck) return;

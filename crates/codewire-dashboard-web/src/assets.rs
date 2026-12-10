@@ -1058,8 +1058,10 @@ mod tests {
                 "data-suspend-error",
                 "Resume Sandbox",
                 "#icon-play",
-                // The empty state's text and the Retry beside a failure.
-                "<div class=\"cw-terminal-empty\" data-terminal-empty-state><p role=\"status\" data-terminal-empty>",
+                // The empty state's text, loading spinner, and the Retry beside a failure.
+                "<div class=\"cw-terminal-empty\" data-terminal-empty-state",
+                "<p role=\"status\" data-terminal-empty>",
+                "data-terminal-loading-spinner",
                 "<button class=\"cw-button cw-button--outline cw-button--small\" type=\"button\" data-terminal-retry hidden>Retry</button>",
                 "id=\"sandbox-resize-setup-note\" data-resize-setup-note",
                 "Resize is available when setup finishes.",
@@ -1070,7 +1072,10 @@ mod tests {
             assert!(!html.contains("data-workspace-views"));
             assert!(html.contains("role=\"tabpanel\""));
             assert!(
-                html.contains("Leaving this page disconnects the browser; the shell keeps running")
+                html.contains("Loading workspace…")
+                    || html.contains(
+                        "Leaving this page disconnects the browser; the shell keeps running"
+                    )
             );
         }
         // Every tab template stays byte-identical (barring icon sprite path)

@@ -131,6 +131,8 @@ button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid
 /* With no tab open: what happens next, or why it failed with Retry beneath. */
 .cw-terminal-empty { display: grid; place-content: center; justify-items: center; gap: var(--space-3); margin: 0; padding: var(--space-8) max(var(--space-4), calc((100% - var(--measure)) / 2)); color: var(--fg-tertiary); font-size: var(--text-secondary); line-height: var(--leading-body); text-align: center; }
 .cw-terminal-empty > p { margin: 0; }
+.cw-terminal-empty [data-terminal-loading-spinner] { order: -1; }
+.cw-terminal-empty:not([data-loading="true"]) [data-terminal-loading-spinner] { display: none; }
 
 .cw-sandbox-notice[hidden] { display: none; }
 .cw-sandbox-notice-text { margin: 0; max-inline-size: var(--measure); color: var(--fg-primary); font-size: var(--text-body); line-height: var(--leading-body); }

@@ -316,7 +316,9 @@ test("the back arrow, the notices and the plus start on one left line", async ({
   let release!: () => void;
   state.listGate = new Promise<void>((resolve) => { release = resolve; });
   await gotoFixture(page);
-  await expect(page.locator("[data-terminal-message]")).toHaveText("Refreshing terminal sessions…");
+  await expect(page.locator("[data-terminal-message]")).toBeHidden();
+  await expect(page.locator("[data-terminal-empty-state]")).toHaveAttribute("data-loading", "true");
+  await expect(page.locator("[data-terminal-loading-spinner]")).toBeVisible();
   await page.locator("#fixture-lifecycle-message").evaluate((node) => { (node as HTMLElement).hidden = false; });
   const glyph = "var(--icon-glyph-inset)";
   for (const width of [1440, 390]) {
