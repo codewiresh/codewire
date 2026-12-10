@@ -689,6 +689,49 @@ test("sandbox list shows compact TTL column without Name automatic-deletion sub-
   }
 });
 
+test("delete closes modal immediately and shows optimistic Deleting state while request is in flight (#7515)", async ({ page }) => {
+  await openInventory(page);
+  let releaseDelete!: () => void;
+  const deleteHeld = new Promise<void>((resolve) => { releaseDelete = resolve; });
+  await page.route("**/example-org/_actions/sandboxes/delete", async (route) => {
+    await deleteHeld;
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ status: "destroying" }),
+    });
+  });
+
+  const row = page.locator(`tr[data-environment-id="${quietMesa}"]`);
+  await row.getByLabel("Actions for quiet-mesa", { exact: true }).click();
+  await row.getByRole("button", { name: "Delete", exact: true }).click();
+  const dialog = page.locator(`#sandbox-${quietMesa}-delete`);
+  await expect(dialog).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Delete permanently", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(row).toHaveAttribute("data-environment-state", "destroying");
+  await expect(row.locator(".cw-status")).toHaveText("Deleting…");
+  await expect(page.locator("[data-inventory-status]")).toHaveText("Deleting quiet-mesa…");
+  await expect(page.locator(`.cw-rail-item[data-rail-sandbox-id="${quietMesa}"]`).first()).toHaveAttribute("data-rail-sandbox-deleting", "true");
+
+  releaseDelete();
+});
+
+test("create sandbox modal transitions immediately into active creating state on submit (#7515)", async ({ page }) => {
+  await page.goto(`${process.env.CODEWIRE_DESIGN_ORIGIN}/reference/fixtures/create-sandbox.html`, { waitUntil: "domcontentloaded" });
+  const form = page.locator("[data-environment-form]");
+  await form.evaluate((node) => {
+    node.addEventListener("submit", (event) => event.preventDefault());
+  });
+  await page.getByLabel("Name", { exact: true }).fill("neon-meadow");
+  await form.locator('[type="submit"]').click();
+  const progress = form.locator("[data-create-progress]");
+  await expect(progress).toBeVisible();
+  await expect(progress.locator("[data-create-progress-title]")).toHaveText("Creating neon-meadow…");
+  await expect(page.getByLabel("Name", { exact: true })).toBeHidden();
+});
+
 test("row overflow menu opens Edit and Ports cleanly in the shared modal (#7515)", { tag: "@mobile" }, async ({ page }) => {
   await openInventory(page);
   const viewportWidth = page.viewportSize()!.width;

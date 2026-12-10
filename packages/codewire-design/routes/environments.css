@@ -65,6 +65,10 @@
 .cw-environment-form[data-create-submitting="true"] .cw-submit-idle { display: none; }
 .cw-environment-form:not([data-create-submitting="true"]) .cw-submit-busy { display: none; }
 .cw-environment-form[data-create-submitting="true"] .cw-submit-busy { display: inline; }
+.cw-environment-form[data-create-submitting="true"]:has([data-create-progress]:not([hidden])) .cw-drawer-body > :not([data-create-progress]) { display: none; }
+.cw-create-progress { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); min-height: 100%; padding: var(--space-8) var(--space-4); text-align: center; }
+.cw-create-progress-title { margin: 0; color: var(--fg-primary); font-size: var(--text-title); font-weight: var(--weight-semibold); line-height: var(--leading-tight); }
+.cw-create-progress-copy { margin: 0; max-width: var(--measure); color: var(--fg-secondary); font-size: var(--text-small); line-height: var(--leading-body); }
 
 /* Create sections and panels. */
 .cw-create-resources { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }

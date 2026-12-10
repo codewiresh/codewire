@@ -474,6 +474,7 @@
     });
   };
   const editDraft = (form) => {
+    if (form.dataset.createSubmitting === "true") return;
     const state = draftStates.get(form);
     if (!state) return;
     state.edited = true;
@@ -724,15 +725,59 @@
   // once the page has loaded announces it, and starts its timer.
   const initialStatus = document.querySelector("[data-inventory-status]");
   if (initialStatus?.textContent) showInventoryStatus(initialStatus, initialStatus.textContent);
+  const applyOptimisticDeleting = (list, envId) => {
+    const row = liveRow(list, envId);
+    const name = row?.dataset.environmentName || "";
+    if (row) {
+      row.dataset.environmentState = "destroying";
+      row.dataset.environmentStateLabel = "deleting…";
+      const badge = row.querySelector(".cw-status");
+      if (badge instanceof HTMLElement) {
+        badge.dataset.tone = "warning";
+        badge.textContent = "Deleting…";
+      }
+      const menuPanel = row.querySelector(".cw-row-menu > .cw-menu-panel");
+      if (menuPanel) {
+        menuPanel.querySelectorAll("button, form, section, a:not(:first-child)").forEach((el) => el.remove());
+        if (!menuPanel.querySelector(".cw-row-menu-note")) {
+          const note = document.createElement("p");
+          note.className = "cw-row-menu-note";
+          note.textContent = "Deletion in progress. No other actions are available.";
+          menuPanel.append(note);
+        }
+      }
+      if (inventory?.rows.has(envId)) {
+        inventory.rows.set(envId, { name: name || inventory.rows.get(envId).name, state: "deleting…" });
+      }
+    }
+    document.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${CSS.escape(envId)}"]`).forEach((item) => {
+      if (!(item instanceof HTMLElement)) return;
+      item.dataset.railSandboxDeleting = "true";
+      item.dataset.railSandboxState = "destroying";
+      item.dataset.railSandboxStateLabel = "deleting…";
+      const dot = item.querySelector(".cw-rail-dot");
+      if (dot instanceof HTMLElement) dot.dataset.tone = "warning";
+      const meta = item.querySelector(".cw-rail-meta");
+      if (meta && !meta.querySelector(".cw-rail-deleting-label")) {
+        const label = document.createElement("span");
+        label.className = "cw-rail-deleting-label";
+        label.textContent = "Deleting…";
+        meta.insertBefore(label, dot || null);
+      }
+    });
+    const status = document.querySelector("[data-inventory-status]");
+    if (status && name) showInventoryStatus(status, `Deleting ${name}…`);
+  };
   // Submit list-page lifecycle actions in-place via JSON so rows update live
   // and toasts come solely from observed row transitions without a redirect (#7010).
-  const listLifecyclePath = /\/_actions\/sandboxes\/(start|stop|suspend|resume|hibernate)$/;
+  const listLifecyclePath = /\/_actions\/sandboxes\/(start|stop|suspend|resume|hibernate|delete)$/;
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement) || !document.getElementById("environment-list")) return;
-    if (!form.closest("#organization-content")) return;
+    if (!form.closest("#organization-content, .cw-org-content")) return;
     const match = listLifecyclePath.exec(new URL(form.action, window.location.origin).pathname);
     if (!match) return;
+    const action = match[1];
     const list = document.getElementById("environment-list");
     const envId = form.elements.namedItem("environment_id")?.value || "";
     if (!list || !canonicalId(envId)) return;
@@ -742,6 +787,7 @@
     if (openDialog instanceof HTMLDialogElement) openDialog.close();
     const openMenu = form.closest("details[open]");
     if (openMenu instanceof HTMLDetailsElement) openMenu.open = false;
+    if (action === "delete") applyOptimisticDeleting(list, envId);
     const body = new URLSearchParams();
     for (const [key, val] of new FormData(form).entries()) {
       if (typeof val === "string") body.append(key, val);
@@ -766,12 +812,23 @@
             showInventoryStatus(status, typeof payload.message === "string" && payload.message
               ? payload.message : "Could not complete Sandbox action. Try again.");
           }
+          if (action === "delete") {
+            await refreshRow(list, envId);
+            document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
+          }
           return;
         }
         await refreshRow(list, envId);
+        if (action === "delete") {
+          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
+        }
       } catch {
         const status = document.querySelector("[data-inventory-status]");
         if (status) showInventoryStatus(status, "Could not reach the Sandbox service. Try again.");
+        if (action === "delete") {
+          await refreshRow(list, envId);
+          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
+        }
       }
     })();
   }, true);
@@ -1456,6 +1513,8 @@
   const resetCreateSubmission = (form) => {
     form.removeAttribute("data-create-submitting");
     form.querySelectorAll('[type="submit"][aria-busy]').forEach((button) => button.removeAttribute("aria-busy"));
+    const progress = form.querySelector("[data-create-progress]");
+    if (progress instanceof HTMLElement) progress.hidden = true;
   };
   document.addEventListener("submit", (event) => {
     const form = event.target;
@@ -1466,6 +1525,19 @@
     }
     form.dataset.createSubmitting = "true";
     (event.submitter || form.querySelector('[type="submit"]'))?.setAttribute("aria-busy", "true");
+    if (event.submitter?.name !== "save_preset") {
+      const progress = form.querySelector("[data-create-progress]");
+      if (progress instanceof HTMLElement) {
+        const nameField = form.elements.namedItem("name");
+        const sandboxName = nameField instanceof HTMLInputElement ? nameField.value.trim() : "";
+        const title = progress.querySelector("[data-create-progress-title]");
+        if (title) title.textContent = sandboxName ? `Creating ${sandboxName}…` : "Creating Sandbox…";
+        progress.hidden = false;
+        window.requestAnimationFrame(() => {
+          if (!progress.hidden) progress.focus({ preventScroll: true });
+        });
+      }
+    }
   }, true);
   window.addEventListener("pageshow", () => {
     document.querySelectorAll("[data-environment-form]").forEach(resetCreateSubmission);

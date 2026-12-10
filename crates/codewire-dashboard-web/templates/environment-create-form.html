@@ -24,6 +24,11 @@
     <input type="hidden" name="creation_draft" value="{{ form.draft_id }}">
 
     <div class="cw-drawer-body">
+      <div class="cw-create-progress" data-create-progress hidden role="status" aria-live="polite" tabindex="-1">
+        <span class="cw-spinner" aria-hidden="true"></span>
+        <h3 class="cw-create-progress-title" data-create-progress-title>Creating Sandbox…</h3>
+        <p class="cw-create-progress-copy">Provisioning your workspace. You’ll be taken straight to it as soon as it’s ready.</p>
+      </div>
       <div data-create-credit{% if form.credit_refusal.is_none() %} hidden{% endif %}>{% if let Some(refusal) = form.credit_refusal %}<p class="cw-alert cw-alert--info" role="status">{% if refusal.top_up_charging %}{{ organization.name }} is out of credit until its automatic top-up charge comes through, usually within seconds; reload this page then. This draft is kept.{% else %}{% if refusal.has_card %}{{ organization.name }} is out of credit, so it can't run cloud sandboxes.{% else %}{{ organization.name }} has no card yet, so it can't run cloud sandboxes.{% endif %} {% if organization.can_admin %}<a href="{{ organization.billing_url }}" data-create-draft-setup>{% if refusal.has_card %}Add credit{% else %}Add a card{% endif %} on its Billing page</a>; this draft is kept.{% else %}An organization owner or admin adds {% if refusal.has_card %}credit{% else %}one{% endif %} on its Billing page.{% endif %}{% endif %} Local sandboxes stay free: <code>cw create --local</code>.</p>{% endif %}</div>
       {% if !form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ form.form_error }}</div>{% endif %}
       <div class="cw-field" data-sandbox-primary>

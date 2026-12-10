@@ -225,7 +225,7 @@ where
         Box<dyn std::future::Future<Output = Result<(), ConnectError>> + Send + 'a>,
     >,
 {
-    let as_json = wants_json(headers) && message != "environment-destroying";
+    let as_json = wants_json(headers);
     let list_context = submission.list_context.normalized();
     let continuation = lifecycle_return_path(
         slug,
@@ -265,6 +265,7 @@ where
         let status_name = match message {
             "environment-started" => "starting",
             "environment-stopping" => "stopping",
+            "environment-destroying" => "destroying",
             _ => "ok",
         };
         return lifecycle_json_outcome(outcome, status_name);

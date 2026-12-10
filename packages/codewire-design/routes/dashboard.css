@@ -105,6 +105,8 @@
 .cw-console-rail { min-height: var(--space-12); flex: 1; overflow-y: auto; }
 .cw-rail-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .cw-rail-item { position: relative; display: grid; gap: var(--space-0-5); }
+.cw-rail-item[data-rail-sandbox-deleting="true"] .cw-rail-name { color: var(--fg-tertiary); }
+.cw-rail-deleting-label { color: var(--fg-tertiary); font-size: var(--text-micro); line-height: var(--leading-tight); }
 .cw-rail-sandbox-head { position: relative; }
 .cw-rail-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--cw-sidebar-gap); min-height: var(--sidebar-row-height); padding: var(--space-1) var(--cw-sidebar-row-padding); border-radius: var(--radius-pill); color: var(--fg-primary); text-decoration: none; transition: background-color 120ms ease, color 120ms ease; }
 .cw-rail-row:hover,

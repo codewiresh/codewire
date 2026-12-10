@@ -2001,16 +2001,80 @@ if (app) {
         opener.focus({ preventScroll: true });
       }
     });
+    const markOptimisticDeleting = (envId) => {
+      if (!envId) return;
+      document.querySelectorAll(`.cw-rail-item[data-rail-sandbox-id="${CSS.escape(envId)}"]`).forEach((item) => {
+        if (!(item instanceof HTMLElement)) return;
+        item.dataset.railSandboxDeleting = "true";
+        item.dataset.railSandboxState = "destroying";
+        item.dataset.railSandboxStateLabel = "deleting…";
+        const dot = item.querySelector(".cw-rail-dot");
+        if (dot instanceof HTMLElement) dot.dataset.tone = "warning";
+        const meta = item.querySelector(".cw-rail-meta");
+        if (meta && !meta.querySelector(".cw-rail-deleting-label")) {
+          const label = document.createElement("span");
+          label.className = "cw-rail-deleting-label";
+          label.textContent = "Deleting…";
+          meta.insertBefore(label, dot || null);
+        }
+      });
+      const row = document.querySelector(`#environment-list tr[data-environment-id="${CSS.escape(envId)}"]`);
+      if (row instanceof HTMLElement) {
+        row.dataset.environmentState = "destroying";
+        row.dataset.environmentStateLabel = "deleting…";
+        const badge = row.querySelector(".cw-status");
+        if (badge instanceof HTMLElement) {
+          badge.dataset.tone = "warning";
+          badge.textContent = "Deleting…";
+        }
+      }
+    };
+
     form.addEventListener("submit", (event) => {
       if (!pendingContext) return;
+      const ctx = pendingContext;
       const custom = new CustomEvent("codewire:rail-action", {
         bubbles: true,
         cancelable: true,
-        detail: pendingContext,
+        detail: ctx,
       });
-      if (!pendingContext.item.dispatchEvent(custom)) {
+      if (!ctx.item.dispatchEvent(custom)) {
         event.preventDefault();
         dialog.close();
+        return;
+      }
+      if (ctx.action === "delete" && ctx.org && ctx.id) {
+        event.preventDefault();
+        const actionUrl = form.action;
+        const body = new URLSearchParams();
+        for (const [key, val] of new FormData(form).entries()) {
+          if (typeof val === "string") body.append(key, val);
+        }
+        dialog.close();
+        markOptimisticDeleting(ctx.id);
+        const onDeletedDetail = window.location.pathname === `/${ctx.org}/${ctx.id}/`;
+        void (async () => {
+          try {
+            const response = await fetch(actionUrl, {
+              method: "POST",
+              credentials: "same-origin",
+              cache: "no-store",
+              redirect: "error",
+              headers: {
+                Accept: "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+              },
+              body: body.toString(),
+            });
+            if (response.ok && onDeletedDetail) {
+              window.location.assign(`/${encodeURIComponent(ctx.org)}/`);
+              return;
+            }
+          } catch { /* Refresh reconciles server state below. */ }
+          document.body.dispatchEvent(new CustomEvent("codewire:live:sandbox", { detail: {} }));
+          const list = document.getElementById("environment-list");
+          if (list) list.dispatchEvent(new CustomEvent("codewire:sandbox-list-refresh"));
+        })();
       }
     });
 

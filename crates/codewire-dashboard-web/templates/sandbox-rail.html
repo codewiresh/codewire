@@ -15,6 +15,7 @@
           <span class="cw-rail-unread" data-rail-rollup-unread hidden aria-hidden="true"></span>
           <span class="cw-rail-count" data-rail-session-count hidden></span>
           <span class="cw-rail-visibility" title="{{ sandbox.visibility_tooltip() }}"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#{{ sandbox.visibility_icon() }}"/></svg><span class="cw-sr-only">{{ sandbox.visibility_label() }}</span></span>
+          {% if sandbox.deletion_started() %}<span class="cw-rail-deleting-label">Deleting…</span>{% endif %}
           <span class="cw-rail-dot" data-tone="{{ sandbox.state_tone }}" aria-hidden="true"></span>
         </span>
       </a>
