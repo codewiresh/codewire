@@ -77,16 +77,26 @@ pub(crate) fn rendered_workspace_error(
     error: &AppError,
     request_id: Option<&str>,
 ) -> RenderedConnectError {
+    rendered_workspace_error_with_reason(error, request_id).0
+}
+
+pub(crate) fn rendered_workspace_error_with_reason(
+    error: &AppError,
+    request_id: Option<&str>,
+) -> (RenderedConnectError, &'static str) {
     if let AppError::BadRequest(detail) = error
         && detail.as_ref() == "environment must be running"
     {
-        return RenderedConnectError::from_app_error(
-            &AppError::Coded {
-                status: StatusCode::BAD_REQUEST,
-                code: "invalid_state",
-                detail: detail.clone(),
-            },
-            request_id,
+        return (
+            RenderedConnectError::from_app_error(
+                &AppError::Coded {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_state",
+                    detail: detail.clone(),
+                },
+                request_id,
+            ),
+            "invalid_state",
         );
     }
 
@@ -99,21 +109,25 @@ pub(crate) fn rendered_workspace_error(
         && code.is_empty()
         && detail.as_ref() == "access denied"
     {
-        return RenderedConnectError::from_app_error(
-            &AppError::Coded {
-                status: *status,
-                code: "access_denied",
-                detail: detail.clone(),
-            },
-            request_id,
+        return (
+            RenderedConnectError::from_app_error(
+                &AppError::Coded {
+                    status: *status,
+                    code: "access_denied",
+                    detail: detail.clone(),
+                },
+                request_id,
+            ),
+            "access_denied",
         );
     }
 
+    let reason = crate::create_failure_metrics::app_error_reason(error);
     let rendered = RenderedConnectError::from_app_error(error, request_id);
     if matches!(error, AppError::Upstream(_)) {
-        rendered.with_retry_delay(Duration::from_secs(1))
+        (rendered.with_retry_delay(Duration::from_secs(1)), reason)
     } else {
-        rendered
+        (rendered, reason)
     }
 }
 

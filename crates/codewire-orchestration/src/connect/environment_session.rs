@@ -6,13 +6,14 @@
 //! resolution, and environment-scoped daemon credential issuance.
 
 use std::borrow::Cow;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use codewire_daemon_bridge::session::{
     EnvironmentSessionAttachment as BridgeAttachment, EnvironmentSessionBackend, FieldViolation,
 };
 use codewire_daemon_proto::daemon::v1;
-use codewire_server_core::connect::{auth_user, wire_error};
+use codewire_server_core::connect::{auth_user, is_synthetic, wire_error};
 use codewire_server_core::{AppError, ValidationIssue};
 use connectrpc::RequestContext;
 
@@ -24,7 +25,9 @@ use crate::api::environment_daemon::{
     restart_environment_daemon_session_core, send_environment_daemon_session_input_core,
     stop_environment_daemon_session_core,
 };
-use crate::connect::{rendered_workspace_error, workspace_rpc_error};
+use crate::connect::{
+    rendered_workspace_error, rendered_workspace_error_with_reason, workspace_rpc_error,
+};
 
 /// Registers the public durable-session service. This has no REST sibling:
 /// sessions use one generated RPC contract. The direct h2c leg speaks Connect;
@@ -37,6 +40,104 @@ pub fn router(state: ApiState) -> connectrpc::Router {
 #[derive(Clone)]
 struct PlatformSessionBackend {
     state: ApiState,
+}
+
+impl PlatformSessionBackend {
+    #[tracing::instrument(
+        level = "debug",
+        name = "launch_session_rpc",
+        skip_all,
+        fields(
+            otel.status_code = tracing::field::Empty,
+            rpc.connect.error_code = tracing::field::Empty,
+            codewire.error.reason = tracing::field::Empty,
+            codewire.synthetic = tracing::field::Empty,
+        )
+    )]
+    async fn launch_session_rpc(
+        &self,
+        ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+        request: v1::LaunchSessionRequest,
+    ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
+        let synthetic = is_synthetic(ctx);
+        tracing::Span::current().record("codewire.synthetic", synthetic);
+        let started = Instant::now();
+        let user = auth_user(ctx)?.clone();
+        match launch_environment_daemon_session_core(
+            &self.state,
+            &user,
+            org_id,
+            environment_id,
+            request,
+        )
+        .await
+        {
+            Ok(record) => {
+                crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id)
+                    .await;
+                crate::terminal_session_metrics::record_launch_success(
+                    started.elapsed(),
+                    synthetic,
+                );
+                Ok(record)
+            }
+            Err(error) => {
+                let (rendered, reason) =
+                    rendered_workspace_error_with_reason(&error, request_id(ctx));
+                crate::terminal_session_metrics::record_launch_failure(
+                    started.elapsed(),
+                    rendered.code,
+                    reason,
+                    synthetic,
+                );
+                Err(wire_error(&rendered))
+            }
+        }
+    }
+
+    #[tracing::instrument(
+        level = "debug",
+        name = "list_sessions_rpc",
+        skip_all,
+        fields(
+            otel.status_code = tracing::field::Empty,
+            rpc.connect.error_code = tracing::field::Empty,
+            codewire.error.reason = tracing::field::Empty,
+            codewire.synthetic = tracing::field::Empty,
+        )
+    )]
+    async fn list_sessions_rpc(
+        &self,
+        ctx: &RequestContext,
+        org_id: &str,
+        environment_id: &str,
+    ) -> Result<Vec<v1::SessionRecord>, connectrpc::ConnectError> {
+        let synthetic = is_synthetic(ctx);
+        tracing::Span::current().record("codewire.synthetic", synthetic);
+        let started = Instant::now();
+        let user = auth_user(ctx)?.clone();
+        match list_environment_daemon_sessions_core(&self.state, &user, org_id, environment_id)
+            .await
+        {
+            Ok(records) => {
+                crate::terminal_session_metrics::record_list_success(started.elapsed(), synthetic);
+                Ok(records)
+            }
+            Err(error) => {
+                let (rendered, reason) =
+                    rendered_workspace_error_with_reason(&error, request_id(ctx));
+                crate::terminal_session_metrics::record_list_failure(
+                    started.elapsed(),
+                    rendered.code,
+                    reason,
+                    synthetic,
+                );
+                Err(wire_error(&rendered))
+            }
+        }
+    }
 }
 
 const AGENT_STREAM_EVENT_PREFIX: &str = "\x1eCW_AGENT_V1 ";
@@ -240,18 +341,8 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         environment_id: &str,
         request: v1::LaunchSessionRequest,
     ) -> Result<v1::SessionRecord, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
-        let record = launch_environment_daemon_session_core(
-            &self.state,
-            &user,
-            org_id,
-            environment_id,
-            request,
-        )
-        .await
-        .map_err(|error| workspace_rpc_error(&error, ctx))?;
-        crate::api::live::notify_session_changed(&self.state.pool, org_id, environment_id).await;
-        Ok(record)
+        self.launch_session_rpc(ctx, org_id, environment_id, request)
+            .await
     }
 
     async fn list(
@@ -260,10 +351,7 @@ impl EnvironmentSessionBackend for PlatformSessionBackend {
         org_id: &str,
         environment_id: &str,
     ) -> Result<Vec<v1::SessionRecord>, connectrpc::ConnectError> {
-        let user = auth_user(ctx)?.clone();
-        list_environment_daemon_sessions_core(&self.state, &user, org_id, environment_id)
-            .await
-            .map_err(|error| workspace_rpc_error(&error, ctx))
+        self.list_sessions_rpc(ctx, org_id, environment_id).await
     }
 
     async fn get(

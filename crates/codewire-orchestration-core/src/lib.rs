@@ -36,6 +36,7 @@ pub mod sleep_lock;
 pub mod snapshot_records;
 pub mod start_metrics;
 pub mod tailscale_connections;
+pub mod terminal_session_metrics;
 /// Isolated-database fixtures shared by the crate's ignored database tests.
 #[cfg(test)]
 #[allow(dead_code)]

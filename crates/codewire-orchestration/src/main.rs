@@ -697,6 +697,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (pool, lease_owner) = database(&cfg.database_url).await?;
     codewire_orchestration::resize_metrics::start_active_refresh(pool.clone());
+    codewire_orchestration::terminal_session_metrics::init();
     let confidential_storage_flags = FeatureFlags::from_env()?;
     let network_policy_flags = NetworkPolicyFlags::from_env()?;
 

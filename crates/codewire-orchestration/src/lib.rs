@@ -18,7 +18,8 @@ pub use codewire_orchestration_core::{
     drain, egress, env_data, environment_auth, environment_mesh, errors, front_door,
     hibernate_records, host_operations, identity, lease_owner, log_notifications, network_policies,
     pause_records, quota, resize_metrics, resize_model, runtime, runtime_transport, sandbox,
-    sleep_lock, start_metrics, tailscale_connections, worker_config, workspace_binding,
+    sleep_lock, start_metrics, tailscale_connections, terminal_session_metrics, worker_config,
+    workspace_binding,
 };
 pub use codewire_orchestration_worker::{daemon_rpc, lifecycle, temporal, worker};
 

@@ -135,3 +135,132 @@ fn session_status_observer_notifies_on_osc7501_transitions_and_ignores_duplicate
     // Process exit fires.
     assert!(observer.observe(&make_status(v1::SessionLifecycleState::Exited, None)));
 }
+
+#[tokio::test]
+async fn launch_and_list_session_failures_record_otel_spans_and_prometheus_metrics() {
+    use axum::body::Body;
+    use codewire_server_core::connect::connect_router;
+    use prometheus::{Encoder, TextEncoder};
+    use tower::ServiceExt as _;
+    use tracing::Instrument as _;
+
+    let capture =
+        codewire_server_core::obs::test_support::SpanCapture::install("codewire-orchestration")
+            .await;
+
+    let read_metric = |prefix: &str| -> u64 {
+        let mut rendered = Vec::new();
+        TextEncoder::new()
+            .encode(&prometheus::gather(), &mut rendered)
+            .unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        text.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    };
+
+    let launch_fail_prefix = "codewire_terminal_session_failures_total{code=\"not_found\",method=\"launch_session\",reason=\"not_found\",synthetic=\"false\"} ";
+    let list_fail_prefix = "codewire_terminal_session_failures_total{code=\"not_found\",method=\"list_sessions\",reason=\"not_found\",synthetic=\"false\"} ";
+    let launch_hist_prefix = "codewire_terminal_session_launch_duration_seconds_count{outcome=\"error\",synthetic=\"false\"} ";
+    let list_hist_prefix = "codewire_terminal_session_list_duration_seconds_count{outcome=\"error\",synthetic=\"false\"} ";
+
+    let launch_fail_before = read_metric(launch_fail_prefix);
+    let list_fail_before = read_metric(list_fail_prefix);
+    let launch_hist_before = read_metric(launch_hist_prefix);
+    let list_hist_before = read_metric(list_hist_prefix);
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://synthetic@127.0.0.1:1/synthetic")
+        .unwrap();
+    let state = crate::api::test_state::offline(pool).await;
+    let service = connect_router(router(state));
+
+    let send = |method: &str, body: &'static str| {
+        let mut request =
+            axum::http::Request::post(format!("/codewire.v1.EnvironmentSessionService/{method}"))
+                .header("content-type", "application/json")
+                .header("connect-protocol-version", "1")
+                .body(Body::from(body))
+                .unwrap();
+        request
+            .extensions_mut()
+            .insert(codewire_server_core::auth::AuthUser {
+                user_id: "test-user".into(),
+                org_id: None,
+                is_admin: false,
+                via_api_key: false,
+            });
+        request
+    };
+
+    let launch_response = service
+        .clone()
+        .oneshot(send(
+            "LaunchSession",
+            r#"{"orgId":"org-1","environmentId":"env-1","command":["/bin/bash"]}"#,
+        ))
+        .instrument(tracing::debug_span!(
+            "request",
+            otel.name = "POST /codewire.v1.EnvironmentSessionService/LaunchSession",
+            otel.kind = "server",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(launch_response.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let list_response = service
+        .oneshot(send(
+            "ListSessions",
+            r#"{"orgId":"org-1","environmentId":"env-1"}"#,
+        ))
+        .instrument(tracing::debug_span!(
+            "request",
+            otel.name = "POST /codewire.v1.EnvironmentSessionService/ListSessions",
+            otel.kind = "server",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(list_response.status(), axum::http::StatusCode::NOT_FOUND);
+
+    assert_eq!(read_metric(launch_fail_prefix), launch_fail_before + 1);
+    assert_eq!(read_metric(list_fail_prefix), list_fail_before + 1);
+    assert_eq!(read_metric(launch_hist_prefix), launch_hist_before + 1);
+    assert_eq!(read_metric(list_hist_prefix), list_hist_before + 1);
+
+    let spans = capture.spans();
+    for (span_name, expected_reason) in [
+        ("launch_session_rpc", "not_found"),
+        ("list_sessions_rpc", "not_found"),
+    ] {
+        let rpc_span = spans
+            .iter()
+            .find(|span| span.name == span_name)
+            .unwrap_or_else(|| panic!("{span_name} span must be exported"));
+        assert!(
+            rpc_span.is_error(),
+            "expected OTel Error status on {span_name}, got {}",
+            rpc_span.status
+        );
+        assert_eq!(rpc_span.attr("rpc.connect.error_code"), Some("not_found"));
+        assert_eq!(
+            rpc_span.attr("codewire.error.reason"),
+            Some(expected_reason)
+        );
+        assert_eq!(rpc_span.attr("codewire.synthetic"), Some("false"));
+    }
+}
+
+#[test]
+fn rendered_workspace_error_with_reason_normalizes_invalid_state() {
+    let (rendered, reason) = rendered_workspace_error_with_reason(
+        &AppError::BadRequest("environment must be running".into()),
+        None,
+    );
+    assert_eq!(
+        rendered.code,
+        codewire_server_core::connect_error::ConnectCode::FailedPrecondition
+    );
+    assert_eq!(reason, "invalid_state");
+}
