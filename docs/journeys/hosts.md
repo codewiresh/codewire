@@ -12,16 +12,22 @@ in [README.md](README.md).
 
 ## Where the journey stands
 
-Updated 2026-11-25. Slice 1's CLI and agent are observed on Dev: enroll with
+Updated 2026-12-10. Slice 1's CLI and agent are observed on Dev: enroll with
 either key store, the agent's connection directly and through a proxy, the
 user service across logout and reboot, and leave. The Hosts page waits for
 the owner's browser walk. Slice 2's lifecycle is observed on Dev on a Linux
-host: create, `cw run` and `cw attach` over the API tunnel, stop, start and
-delete, each returning with exit 0 (#6397), a stop across an agent restart
-and a delete on a revoked host. The host's generation, the platform's own
-refusals (offline, not granted, out of capacity, a request the host can't
-take) and the 25-minute bound are not yet observed. Slice 3 is not shipped.
-Nothing is observed on Production.
+host: create (empty workspace and public HTTPS `--repo` without `--image`),
+`cw run` and `cw attach` over the API tunnel, stop, start and delete, each
+returning with exit 0 (#6397, #7464, #7473, #7498), a stop across an agent
+restart and a delete on a revoked host. The host's generation, the platform's
+own refusals (offline, not granted, out of capacity, a request the host can't
+take) and the 25-minute bound are not yet observed. Slice 3 (direct tailnet
+access) is shipped and partially observed on Dev on a Linux x86_64 KVM host
+on `bf19e89140`: `cw shell` via DERP, `cw exec`, `cw setup ssh` + `ssh
+cw-host-…`, `cw --cloud ssh known-hosts` across generation 1 and 2 (stop +
+start), and peer/VM cleanup on `cw rm`; same-LAN `via direct UDP`, forged-key
+refusal, VS Code Remote-SSH peak-stream measurement, and mid-shell disconnect
+on revoke/agent-stop are not yet observed. Nothing is observed on Production.
 
 | ID | Dev | Production |
 | --- | --- | --- |
@@ -31,18 +37,18 @@ Nothing is observed on Production.
 | `host-service` | observed 2026-11-13 on 37ea121f5 and 154d23a40 (#3609, #4432) | not yet observed |
 | `host-leave` | observed 2026-11-13 on 37ea121f5 and 154d23a40 (#3609, #4432) | not yet observed |
 | `host-page` | not yet observed | not yet observed |
-| `host-create` | observed 2026-11-25 on 3541c5c3e8 for an online host; the generation, the platform's refusals and the 25-minute bound are not yet observed (#3609, #6397) | not yet observed |
+| `host-create` | observed 2026-11-25 on 3541c5c3e8 (empty workspace) and 2026-12-10 on bf19e89140 (public HTTPS `--repo` without `--image`, #7464/#7473/#7498); the platform's refusals and the 25-minute bound are not yet observed (#3609, #6397) | not yet observed |
 | `host-attach` | observed 2026-11-25 on 3541c5c3e8, without `--agent` (#3609, #6397) | not yet observed |
 | `host-stop` | observed 2026-11-25 on 3541c5c3e8 (#3609, #6397) | not yet observed |
 | `host-start` | observed 2026-11-25 on 3541c5c3e8, its workspace kept on 2026-11-24 (#3609, #6397) | not yet observed |
 | `host-delete` | observed 2026-11-25 on 3541c5c3e8 (#3609, #6397) | not yet observed |
 | `host-agent-restart` | observed 2026-11-24 on 013f98d865 to 4d9d003f3 (#3609, #6397) | not yet observed |
 | `host-revoked-delete` | observed 2026-11-24 on 013f98d865 to 4d9d003f3 (#3609, #6397) | not yet observed |
-| `host-direct` | not yet observed | not yet observed |
-| `host-exec` | not yet observed | not yet observed |
-| `host-ssh` | not yet observed | not yet observed |
-| `host-peer-end` | not yet observed | not yet observed |
-| `host-key` | not yet observed | not yet observed |
+| `host-direct` | observed 2026-12-10 on bf19e89140 via DERP (`cw shell`); same-LAN `via direct UDP` not yet observed (#3609) | not yet observed |
+| `host-exec` | observed 2026-12-10 on bf19e89140 (#3609) | not yet observed |
+| `host-ssh` | observed 2026-12-10 on bf19e89140 (`cw setup ssh` + `ssh cw-host-…`, #7455); VS Code Remote-SSH stream measurement not yet observed (#3609) | not yet observed |
+| `host-peer-end` | observed 2026-12-10 on bf19e89140 for `cw stop` and `cw rm`; mid-shell disconnect on revoke and agent stop not yet observed (#3609) | not yet observed |
+| `host-key` | observed 2026-12-10 on bf19e89140 across gen 1 and gen 2 (stop + start); forged-key refusal not yet observed (#3609) | not yet observed |
 
 ## Before the walk
 
@@ -223,6 +229,14 @@ source.
 - **Gotchas:** the host refuses every operation while any directory above its
   native state root is not mode 0700, retrying every 5 s until it is.
 - **Observed:**
+  - Dev, 2026-12-10 11:59–12:03Z, on `bf19e89140` with `cw` built from
+    `89697ae3f0` (Linux x86_64 KVM host `cw-s3-walk-115944` with scratch HOME
+    and `seed=14` local VM runtime, providing 1 VM): `cw create --on
+    host:cw-s3-walk-115944 --name s3-env-115944 --repo
+    https://github.com/octocat/Hello-World.git` (without `--image`) returned
+    exit 0 in 200 s (`Running on its host`, `Workspace daemon ready 194ms`,
+    `State: running`), and `cw exec` verified `/workspace/Hello-World` was
+    cloned with `.git` and `README` (#3609, #7464, #7473, #7498).
   - Dev, 2026-11-25, on 3541c5c3e8 with `cw` built from the same commit, on
     the Linux host `cw-hosts-h4` providing one VM. Two creates returned with
     exit 0 after 97 s and 88 s, each ending `Running on its host`, then
@@ -342,15 +356,22 @@ source.
 
 ## Slice 3: direct access to environments on a host
 
-Not yet observed: the contract is in `proto/codewire/v1/host_agent.proto`
-(from capability version 3), with the supervisor's remote SSH streams and the
-agent's per-VM peers (#3609; the design is private-docs
-`designs/2026-11-13-host-direct-access.md`).
-`cw shell`, `cw exec`, OpenSSH and VS Code reach an environment on a host over
-its own tailnet: the host agent runs one tailnet peer per running VM, direct
-UDP when it can, DERP otherwise. Codewire's servers carry no bytes except as
+The contract is in `proto/codewire/v1/host_agent.proto` (from capability
+version 3, #6412), with server access handlers and `host_environment_ssh_host_keys`
+(#6441), the supervisor's remote SSH streams (#6456), the agent's per-VM
+peers (#6515) and `cw-host-*` managed SSH/VS Code aliases (#7455; the design
+is private-docs `designs/2026-11-13-host-direct-access.md`). `cw shell`,
+`cw exec`, OpenSSH and VS Code reach an environment on a host over its own
+tailnet: the host agent runs one tailnet peer per running VM, direct UDP
+when it can, DERP otherwise. Codewire's servers carry no bytes except as
 DERP. The walk is on Dev, from this workstation to a Linux host, then to a
 Mac in slice 4.
+
+The first slice-3 walk ran on Dev on 2026-12-10, 11:59–12:03Z, as the Dev
+smoke identity on source `bf19e89140` (after #7455, #7464, #7473 and #7498
+promoted to Dev), with `cw` built from `89697ae3f0` on a Linux x86_64 KVM
+workstation enrolled in a scratch HOME (`cw-s3-walk-115944`, key in a file,
+providing 1 VM, `seed=14` local VM runtime).
 
 ### `host-direct`: `cw shell` reaches the VM directly
 
@@ -359,13 +380,25 @@ Mac in slice 4.
   host's network; UDP blocked for the agent, for example by a firewall deny.
 - **Proof:** on the same LAN, `cw shell` says `via direct UDP`; from outside,
   `direct UDP` or `DERP`; with UDP blocked, `DERP`, and the shell works.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-10 12:03Z, on `bf19e89140` (walk above): the host agent
+    logged `workspace tailnet peer up`, `direct UDP enabled`, and `connecting
+    DERP relay derp_host=derp.codewire-dev.sh`. `cw shell s3-env-115944`
+    printed `via DERP · direct UDP unavailable: the environment's direct UDP
+    endpoint did not answer from this network (UDP may be blocked)`, opened a
+    shell, ran `echo S3_SHELL_OK; exit`, printed `S3_SHELL_OK` and exited 0
+    (#3609). Same-LAN `via direct UDP` is not yet observed.
 
 ### `host-exec`: `cw exec` on a host environment
 
 - **Entry points:** `cw exec ENV -- uname -a`.
 - **Proof:** the command's output and exit status come back.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-10 12:03Z, on `bf19e89140` (walk above): `cw exec
+    s3-env-115944 -- sh -c 'uname -a && id && ls -la /workspace/Hello-World'`
+    printed `Linux localhost.localdomain 6.18.48-codewire4 … x86_64
+    GNU/Linux`, `uid=1000(codewire) …`, and the cloned `/workspace/Hello-World`
+    tree (`.git` and `README`), exiting 0 (#3609).
 
 ### `host-ssh`: OpenSSH and VS Code open the VM
 
@@ -373,7 +406,13 @@ Mac in slice 4.
   Remote-SSH.
 - **Proof:** both open a shell in the host's VM; VS Code's several channels
   and windows don't exhaust the host owner's local SSH.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-10 12:03Z, on `bf19e89140` (walk above): `cw setup ssh
+    --ssh-config-file …` wrote the managed `cw-local-*`, `cw-cloud-*` and
+    `cw-host-*` blocks (#7455). `ssh -F … -o BatchMode=yes
+    cw-host-cw-s3-walk-115944-s3-env-115944 -- sh -c 'echo SSH_OK && uname
+    -srm'` returned `Linux 6.18.48-codewire4 x86_64` with exit 0 (#3609).
+    VS Code Remote-SSH and its peak-stream count are not yet observed.
 
 ### `host-peer-end`: what ends a VM's tailnet peer
 
@@ -388,7 +427,14 @@ Mac in slice 4.
   gone; the token's 10 minutes are only the outer bound. With a server that
   has no access calls, the agent says so once, runs no peers, and stays
   attached.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-10 12:03Z, on `bf19e89140` (walk above): `cw stop
+    s3-env-115944` stopped the VM (`stop_vm 3486ms`) and its generation-1
+    peer; `cw start` started a fresh peer on a new ephemeral UDP port; `cw rm
+    --yes s3-env-115944` removed the environment and VM (`cw --local ls`
+    showed `No local environments yet.`), and `cw host leave --yes` unenrolled
+    the host cleanly (#3609). Mid-shell disconnect on revoke, agent stop, and
+    an older server without access calls are not yet observed.
 
 ### `host-key`: the VM's host key is verified, and a new generation's key too
 
@@ -399,4 +445,11 @@ Mac in slice 4.
   one; after the stop and start it verifies the new generation's key, and
   until that key is recorded the lookup answers not ready, never an older
   generation's key.
-- **Observed:** not yet observed.
+- **Observed:**
+  - Dev, 2026-12-10 12:03Z, on `bf19e89140` (walk above): `cw --cloud ssh
+    known-hosts cw-host-cw-s3-walk-115944-s3-env-115944` returned the VM's
+    recorded `ssh-ed25519` key at generation 1, and `ssh -F …` verified it.
+    After `cw stop` and `cw start` (generation 2, `start_vm 11021ms`,
+    `Workspace daemon ready 189ms`), the peer re-recorded the key for the new
+    operation generation, and both `cw --cloud ssh known-hosts` and `ssh -F …`
+    succeeded with exit 0 (#3609). Forged-key refusal is not yet observed.
