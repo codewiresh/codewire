@@ -274,6 +274,17 @@
     paintElement(rootEl);
   }
 
+  function backingSize(width, height, maxDim) {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const limit = maxDim > 0 ? maxDim : 4096;
+    const scale = Math.min(dpr, limit / Math.max(width, 1), limit / Math.max(height, 1));
+    return {
+      scale,
+      width: Math.max(1, Math.round(width * scale)),
+      height: Math.max(1, Math.round(height * scale)),
+    };
+  }
+
   function createGlRenderer(canvas) {
     let gl;
     try {
@@ -314,36 +325,73 @@
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const posLoc = gl.getAttribLocation(prog, "a_pos");
     const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
+    const uTex = gl.getUniformLocation(prog, "u_tex");
     const uProgress = gl.getUniformLocation(prog, "u_progress");
     const uBg = gl.getUniformLocation(prog, "u_bg");
     const uAccent = gl.getUniformLocation(prog, "u_accent");
     const uRes = gl.getUniformLocation(prog, "u_res");
 
+    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+    const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    const maxDim = Math.max(1, Math.min(maxTex, maxVp ? maxVp[0] : maxTex, maxVp ? maxVp[1] : maxTex));
+
+    // Keep the drawing buffer matched to the visible CSS box at current DPR
+    // so WebGL never clips to a stale or default 300x150 sub-rectangle.
+    const syncBuffer = (fallbackWidth, fallbackHeight) => {
+      const rect = canvas.getBoundingClientRect();
+      let targetW;
+      let targetH;
+      if (rect.width >= 2 && rect.height >= 2) {
+        const sized = backingSize(rect.width, rect.height, maxDim);
+        targetW = sized.width;
+        targetH = sized.height;
+      } else {
+        targetW = Math.min(maxDim, Math.max(1, fallbackWidth || canvas.width || 1));
+        targetH = Math.min(maxDim, Math.max(1, fallbackHeight || canvas.height || 1));
+      }
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    };
+
     return {
+      maxDimension: () => maxDim,
+      isLost: () => typeof gl.isContextLost === "function" && gl.isContextLost(),
       upload(sourceCanvas) {
-        canvas.width = sourceCanvas.width;
-        canvas.height = sourceCanvas.height;
-        gl.viewport(0, 0, canvas.width, canvas.height);
+        syncBuffer(sourceCanvas.width, sourceCanvas.height);
+        gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
       },
       draw(progress) {
+        if (typeof gl.isContextLost === "function" && gl.isContextLost()) return;
+        syncBuffer(canvas.width, canvas.height);
+        const w = gl.drawingBufferWidth;
+        const h = gl.drawingBufferHeight;
+        if (w < 1 || h < 1) return;
+        gl.viewport(0, 0, w, h);
         const bg = parseCssColor(cssVar("--bg-base", "#191919"), "#191919");
         const accent = parseCssColor(cssVar("--accent", "#dbd1ad"), "#dbd1ad");
         gl.useProgram(prog);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.uniform1i(uTex, 0);
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.enableVertexAttribArray(posLoc);
         gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
         gl.uniform1f(uProgress, progress);
         gl.uniform3f(uBg, bg[0], bg[1], bg[2]);
         gl.uniform3f(uAccent, accent[0], accent[1], accent[2]);
-        gl.uniform2f(uRes, canvas.width, canvas.height);
+        gl.uniform2f(uRes, w, h);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       },
     };
@@ -360,6 +408,7 @@
     let rafId = null;
     let progress = 0;
     let pendingOnSettled = null;
+    let resizeObserver = null;
 
     function stopAnimation() {
       if (rafId !== null) {
@@ -367,6 +416,32 @@
         rafId = null;
       }
     }
+
+    function stopResizeObserver() {
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+    }
+
+    function startResizeObserver() {
+      stopResizeObserver();
+      if (typeof ResizeObserver !== "function") return;
+      resizeObserver = new ResizeObserver(() => {
+        if (hasSnapshot && glRenderer && !fxLayer.hidden) {
+          glRenderer.draw(progress);
+        }
+      });
+      resizeObserver.observe(fxLayer);
+    }
+
+    fxCanvas.addEventListener("webglcontextlost", (event) => {
+      event.preventDefault();
+      glRenderer = null;
+      hasSnapshot = false;
+      fxLayer.hidden = true;
+      stopResizeObserver();
+    });
 
     function activePane() {
       const desktop = root.querySelector("[data-desktop-panel]");
@@ -376,17 +451,17 @@
       return root.querySelector("[data-terminal-empty-state]") || panels || root;
     }
 
-    function capturePane() {
+    function capturePane(maxDim) {
       const target = activePane();
       const rect = target.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) return null;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const sized = backingSize(rect.width, rect.height, maxDim);
       const off = document.createElement("canvas");
-      off.width = Math.max(1, Math.round(rect.width * dpr));
-      off.height = Math.max(1, Math.round(rect.height * dpr));
+      off.width = sized.width;
+      off.height = sized.height;
       const ctx = off.getContext("2d");
       if (!ctx) return null;
-      ctx.scale(dpr, dpr);
+      ctx.scale(sized.scale, sized.scale);
       ctx.fillStyle = cssVar("--bg-base", "#191919");
       ctx.fillRect(0, 0, rect.width, rect.height);
       paintSubtree(ctx, target, rect);
@@ -444,14 +519,21 @@
       }
       stopAnimation();
       pendingOnSettled = onSettled || null;
-      const snap = capturePane();
+      const maxDim = glRenderer && !glRenderer.isLost() ? glRenderer.maxDimension() : 4096;
+      const snap = capturePane(maxDim);
       if (snap) {
-        if (!glRenderer) glRenderer = createGlRenderer(fxCanvas);
+        // Reveal the layer before creating/sizing the WebGL context so the
+        // canvas has a non-zero layout box and never allocates a 0x0 or 300x150
+        // backing store in Safari/Chrome while display:none (#7512).
+        fxLayer.hidden = false;
+        if (!glRenderer || glRenderer.isLost()) glRenderer = createGlRenderer(fxCanvas);
         if (glRenderer) {
           glRenderer.upload(snap);
           hasSnapshot = true;
-          fxLayer.hidden = false;
           glRenderer.draw(0);
+          startResizeObserver();
+        } else {
+          fxLayer.hidden = true;
         }
       }
       root.dataset.suspendStage = "frosting";
@@ -468,6 +550,7 @@
 
     function showColdSuspended() {
       stopAnimation();
+      stopResizeObserver();
       pendingOnSettled = null;
       hasSnapshot = false;
       progress = 1;
@@ -509,6 +592,7 @@
 
     function clear() {
       stopAnimation();
+      stopResizeObserver();
       pendingOnSettled = null;
       hasSnapshot = false;
       progress = 0;

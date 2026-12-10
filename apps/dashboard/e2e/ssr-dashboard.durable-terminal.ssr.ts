@@ -782,6 +782,125 @@ test("Suspend freezes the viewport without auto-resuming, and Resume keeps keybo
   await expect.poll(() => state.connections.length).toBe(2);
 });
 
+test("Suspend frost canvas covers the full terminal viewport across DPRs and resizes without clipping (#7512)", async ({ browser }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system and set CODEWIRE_DESIGN_ORIGIN for fixture checks");
+
+  for (const dpr of [1, 2]) {
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor: dpr,
+      colorScheme: "dark",
+    });
+    const page = await context.newPage();
+    try {
+      const state = await transport(page);
+      state.sessions = [{ sessionId: sessionId(1), state: "running" }];
+      await page.route("**/_fragments/desktop", async (route) => {
+        await route.fulfill({ status: 200, json: { accountId: state.accountId, state: "stopped" } });
+      });
+      await page.route("**/_actions/sandboxes/suspend", async (route) => {
+        state.lifecycle = {
+          stateLabel: "suspended", suspended: true, hibernated: false,
+          suspendEligible: false, resumeEligible: true, hibernateEligible: true,
+          snapshotEligible: false, forkEligible: true,
+        };
+        state.notice = { kind: "none", tone: "neutral", action: "", label: "", dismissible: false, graphic: "", text: "" };
+        await route.fulfill({ status: 200, json: { status: "suspended" } });
+      });
+
+      await openFixture(page);
+      await expect.poll(() => state.connections.length).toBe(1);
+      const lines = Array.from({ length: 60 }, (_, idx) =>
+        `${(idx + 1) * 16}K\t/usr/lib/python3/dist-packages/pip/_internal/operations/build/item_${idx}.py 0123456789abcdef\r\n`,
+      ).join("");
+      output(state.connections[0], lines);
+      await expect(page.locator(".xterm-rows")).toContainText("item_59.py");
+
+      const menu = await openMenu(page, "More actions");
+      await menu.getByRole("button", { name: "Suspend", exact: true }).click();
+      await expect(page.locator("[data-suspend-overlay]")).toBeVisible();
+      await expect(page.locator("[data-suspend-fx]")).toBeVisible();
+
+      const inspectCanvas = () => page.evaluate(() => {
+        const panels = document.querySelector("[data-terminal-panels]") as HTMLElement;
+        const fxLayer = document.querySelector("[data-suspend-fx]") as HTMLElement;
+        const fxCanvas = document.querySelector("[data-suspend-fx-canvas]") as HTMLCanvasElement;
+        const gl = fxCanvas.getContext("webgl");
+        const panelsRect = panels.getBoundingClientRect();
+        const layerRect = fxLayer.getBoundingClientRect();
+        const canvasRect = fxCanvas.getBoundingClientRect();
+        const w = gl?.drawingBufferWidth ?? 0;
+        const h = gl?.drawingBufferHeight ?? 0;
+        const viewport = gl ? Array.from(gl.getParameter(gl.VIEWPORT) as Int32Array) : [];
+        const read = (x: number, y: number) => {
+          if (!gl || w < 1 || h < 1) return [0, 0, 0, 0];
+          const px = new Uint8Array(4);
+          gl.readPixels(Math.min(w - 1, Math.max(0, x)), Math.min(h - 1, Math.max(0, y)), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+          return Array.from(px);
+        };
+        return {
+          dpr: window.devicePixelRatio,
+          panelsRect: { width: panelsRect.width, height: panelsRect.height },
+          layerRect: { width: layerRect.width, height: layerRect.height },
+          canvasRect: { width: canvasRect.width, height: canvasRect.height },
+          attr: { width: fxCanvas.width, height: fxCanvas.height },
+          gl: {
+            available: Boolean(gl),
+            drawingBufferWidth: w,
+            drawingBufferHeight: h,
+            viewport,
+            corners: {
+              tl: read(8, h - 8),
+              tr: read(w - 8, h - 8),
+              bl: read(8, 8),
+              br: read(w - 8, 8),
+            },
+          },
+        };
+      });
+
+      const expectFullViewport = async () => {
+        await expect.poll(async () => {
+          const info = await inspectCanvas();
+          const expectedW = Math.round(info.layerRect.width * Math.min(info.dpr, 2));
+          const expectedH = Math.round(info.layerRect.height * Math.min(info.dpr, 2));
+          return {
+            layerMatchesPane: Math.abs(info.layerRect.width - info.panelsRect.width) <= 1
+              && Math.abs(info.layerRect.height - info.panelsRect.height) <= 1,
+            canvasMatchesLayer: Math.abs(info.canvasRect.width - info.layerRect.width) <= 1
+              && Math.abs(info.canvasRect.height - info.layerRect.height) <= 1,
+            bufferMatchesExpected: !info.gl.available
+              || (Math.abs(info.attr.width - expectedW) <= 2
+                && Math.abs(info.attr.height - expectedH) <= 2
+                && info.gl.drawingBufferWidth === info.attr.width
+                && info.gl.drawingBufferHeight === info.attr.height
+                && info.gl.viewport[0] === 0 && info.gl.viewport[1] === 0
+                && info.gl.viewport[2] === info.gl.drawingBufferWidth
+                && info.gl.viewport[3] === info.gl.drawingBufferHeight),
+            cornersPainted: !info.gl.available
+              || Object.values(info.gl.corners).every(([r, g, b, a]) => a === 255 && (r + g + b) > 0),
+          };
+        }).toEqual({
+          layerMatchesPane: true,
+          canvasMatchesLayer: true,
+          bufferMatchesExpected: true,
+          cornersPainted: true,
+        });
+      };
+
+      await expectFullViewport();
+
+      // Growing the viewport while suspended must keep the WebGL drawing buffer
+      // and viewport covering 100% of the terminal without black cutoff.
+      await page.setViewportSize({ width: 1520, height: 960 });
+      await expectFullViewport();
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 test("Suspend followed immediately by Resume without page refresh stays Resuming until live state clears suspended", async ({ page }) => {
   const state = await transport(page);
   state.sessions = [{ sessionId: sessionId(1), state: "running" }];
