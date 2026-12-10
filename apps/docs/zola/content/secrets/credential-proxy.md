@@ -1,11 +1,11 @@
 ---
 title: Credential proxy
 description: How Codewire's credential proxy swaps per-environment placeholders on bound HTTPS hosts, redacts responses, and keeps real keys outside the VM.
-updated: 2026-12-07
+updated: 2026-12-10
 weight: 4
 ---
 
-Codewire's credential proxy keeps provider credentials and host-bound secrets outside the VM. Inside the VM, tools hold a per-environment `cwp1_` placeholder (or `SSH_AUTH_SOCK` for SSH). When the VM makes an HTTPS request to a bound host, the proxy swaps in the real key and redacts it from the response.
+If an agent or compromised dependency reads environment variables inside your VM, it should never walk away with your real Anthropic, OpenAI, GitHub, or Stripe keys. Codewire's credential proxy keeps provider credentials and host-bound secrets outside the VM. Inside the VM, tools hold only a per-environment `cwp1_` placeholder (or `SSH_AUTH_SOCK` for SSH). When your VM makes an HTTPS request to a bound host, the proxy swaps in the real key and redacts it from the response.
 
 {% figure(source="credential-proxy", alt="Inside the VM, agents, apps, and Git hold only cwp1_ placeholders, host-bound placeholders, or SSH_AUTH_SOCK, while plain application secrets like DATABASE_URL are readable by VM processes. Outside the VM, the Credential proxy reads real API keys, tokens, and SSH keys from the Protected store (platform store, Keychain, or keyring), which never cross into the VM. Outbound HTTPS requests to bound providers like api.anthropic.com, api.github.com, or api.stripe.com swap the placeholder for the real key and redact the real key from responses. Requests to any unbound host bypass the proxy without swapping, so a leaked placeholder grants nothing.") %}
   Real credentials and host-bound secrets stay in the protected store outside the VM. The proxy swaps placeholders only on HTTPS requests to bound hosts and redacts real keys from responses.
@@ -48,7 +48,7 @@ Unbound hosts bypass the proxy untouched. Plain HTTP, non-443 ports, conflicting
 Rotating an API key (`cw credentials --cloud rotate NAME`) or revoking a credential (`cw credentials --cloud revoke NAME`) takes effect on the next request without restarting running environments.
 
 {% details(title="Limits, CA trust, OAuth refresh, and refusal codes") %}
-- **CA trust:** Codewire installs a per-boot (local VM) or per-Pod (cloud) CA cert—never its private key—via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_DIR`, `CODEX_CA_CERTIFICATE`, and Git's `http.https://github.com/.sslCAInfo`.
+- **CA trust:** Codewire installs a per-boot (local VM) or per-Pod (cloud) CA cert (never its private key) via `NODE_EXTRA_CA_CERTS`, `SSL_CERT_DIR`, `CODEX_CA_CERTIFICATE`, and Git's `http.https://github.com/.sslCAInfo`.
 - **Managed OAuth refresh:** token refresh calls to `platform.claude.com/v1/oauth/token`, `auth.openai.com/oauth/token`, or `oauth2.googleapis.com/token` are answered locally with the placeholder while the broker refreshes the real login outside the VM.
 - **Size limits:** 4 MiB HTTP request body (16 KiB for OAuth refresh; Git smart-HTTP push/fetch streamed with no 4 MiB cap), 256 MiB streamed response body with byte-bounded redaction, 2,048-byte URL path / 4,096-byte query, methods `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`.
 - **Your own key on a bound host:** local VMs forward requests with your own key untouched under the egress policy; cloud sandboxes refuse them (`selected_credential_only`) while the managed slot is selected.

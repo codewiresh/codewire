@@ -1,12 +1,16 @@
 ---
 title: Lifecycle
 description: Stop, start, resize, protect, expire, and remove cloud sandboxes and local VMs.
-updated: 2026-12-05
+updated: 2026-12-10
 weight: 5
 aliases: ["/guides/lifecycle"]
 ---
 
-Stopping an environment ends its processes and releases compute (stopping cloud billing) while keeping its disk. Removing an environment deletes both the VM and its disk.
+Stop a sandbox when you step away so you stop paying for compute, and pick up right where you left off with `/workspace` and `/home/codewire` intact. When you are done with an environment, remove it to delete both the VM and its disk.
+
+{% figure(source="environment-lifecycle", alt="State diagram of an environment lifecycle: cw create transitions into Running; cw stop transitions from Running to Stopped while keeping the disk; cw start boots a Stopped environment back to Running; cw rm or TTL expiry transitions Running or Stopped to Removed, deleting both VM and disk.") %}
+  `cw stop` releases compute while keeping `/workspace` and `/home/codewire` intact so `cw start` resumes with the same disk and ports. `cw rm` or TTL expiry removes both VM and disk.
+{% end %}
 
 ```sh
 cw stop app                        # keeps disk, releases compute

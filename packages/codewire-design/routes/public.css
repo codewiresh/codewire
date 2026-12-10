@@ -46,6 +46,10 @@
   --syn-kw: var(--light-syn-kw); --syn-str: var(--light-syn-str); --syn-num: var(--light-syn-num); --syn-fn: var(--light-syn-fn); --syn-type: var(--light-syn-type); --syn-arg: var(--light-syn-arg); --syn-com: var(--light-syn-com);
   --rule: color-mix(in srgb, var(--ink) 16%, transparent);
   --bar-fill: color-mix(in srgb, var(--paper) 88%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--ink) 14%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--ink) 28%, transparent);
+  --scrollbar-thumb-ff: color-mix(in srgb, var(--ink) 16%, transparent);
+  --scrollbar-inset: 2px;
   color-scheme: light;
 
   --f-sans: "Schibsted Grotesk", "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -158,6 +162,26 @@
 img { max-width: 100%; }
 html { scroll-behavior: smooth; }
 body { margin: 0; background: var(--paper); color: var(--ink); font: 400 var(--fs-body)/var(--lh-body) var(--f-sans); line-height: calc(var(--base) * 3); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+@media (min-width: 48rem) {
+  html::-webkit-scrollbar,
+  body::-webkit-scrollbar,
+  body *::-webkit-scrollbar { width: var(--base); height: var(--base); }
+  html::-webkit-scrollbar-track,
+  html::-webkit-scrollbar-corner,
+  body::-webkit-scrollbar-track,
+  body::-webkit-scrollbar-corner,
+  body *::-webkit-scrollbar-track,
+  body *::-webkit-scrollbar-corner { background: transparent; }
+  html::-webkit-scrollbar-thumb,
+  body::-webkit-scrollbar-thumb,
+  body *::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: var(--radius-pill); border: var(--scrollbar-inset) solid transparent; background-clip: padding-box; }
+  html::-webkit-scrollbar-thumb:hover,
+  body::-webkit-scrollbar-thumb:hover,
+  body *::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); border: var(--scrollbar-inset) solid transparent; background-clip: padding-box; }
+  @supports not selector(::-webkit-scrollbar) {
+    html, body, body * { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb-ff) transparent; }
+  }
+}
 ::selection { background: var(--ink); color: var(--paper); }
 a { color: inherit; }
 .skip { position: fixed; left: var(--gap); top: var(--base); z-index: 30; padding: var(--base) var(--space-m); background: var(--ink); color: var(--paper); font: 500 var(--fs-label)/var(--lh-none) var(--f-mono); letter-spacing: var(--track-label); text-transform: uppercase; text-decoration: none; transform: translateY(-200%); }

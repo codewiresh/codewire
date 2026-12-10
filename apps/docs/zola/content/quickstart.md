@@ -1,7 +1,7 @@
 ---
 title: Quickstart
 description: Install cw, create a cloud sandbox or local VM, run a Vite app inside it, and open it in your browser.
-updated: 2026-12-05
+updated: 2026-12-10
 weight: 5
 aliases: ["/getting-started", "/getting-started/install", "/getting-started/local-vm", "/getting-started/hosted-sandbox", "/reference/faq"]
 ---
@@ -62,7 +62,7 @@ Using a private repository later? Add an SSH key and profile in [Credentials](@/
 
 ## 3. Build and start the dev server
 
-Node.js and npm are already inside the workspace image—you don't need them on your host.
+Node.js and npm are already inside the workspace image, so you do not need them installed on your host.
 
 {% tabs(labels=["Cloud sandbox", "Local VM (no account)"]) %}
 ```sh
@@ -100,7 +100,23 @@ cw ports --local hello --publish 3000
 Open `http://127.0.0.1:3000`. If port `3000` is busy on your machine, add `--host-port 3001`. Edit `src/main.tsx` locally to see Vite hot-reload.
 {% end %}
 
-## 5. Stop or remove
+## 5. Run a coding agent in it (optional)
+
+Claude Code and Codex are preinstalled inside the `workspace` image. Once you add a [credential profile](@/secrets/credentials.md) (`--profile work`), you can run an interactive or headless agent right inside the same sandbox:
+
+```sh
+# Interactive: attach to the agent's TUI (Ctrl-B, d detaches without stopping it)
+cw run claude --in hello
+
+# Headless: send one task and read the reply later
+cw run --in hello --name review --agent codex --detach \
+  --prompt 'Summarize this app and suggest one test to add.'
+cw inbox hello --session review
+```
+
+See [Agents & skills](@/agents/_index.md) for lead/worker orchestration and steering.
+
+## 6. Stop or remove
 
 {% tabs(labels=["Cloud sandbox", "Local VM (no account)"]) %}
 ```sh

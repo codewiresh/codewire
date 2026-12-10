@@ -104,6 +104,22 @@ docker run --rm -p 5173:5173 \
 The generated site is mounted at `/docs` using `routes.toml`. The production
 image contains only that output and the Rust server, never Zola or a compiler.
 
+## Writing voice
+
+User documentation speaks directly to the reader:
+
+- **Address the reader as "you".** Start from the situation the reader is in
+  today ("If you are running a coding agent on your laptop..."), not an abstract
+  gerund or internal system noun.
+- **Use concrete artifacts.** Name `.env` files, SSH keys, `port 3000`, Docker,
+  and `npm install` rather than vague categories like "sensitive values" or
+  "untrusted workloads".
+- **Lead with utility, then mechanism.** Open each page with what the reader can
+  safely do now, followed by a plain one-sentence explanation of how Codewire
+  enforces it. Introduce Codewire terms after the job they do.
+- **Avoid unnecessary em dashes.** Prefer periods, commas, colons, or
+  parentheses so prose reads plainly and directly.
+
 The browser verification uses the repository's already-locked Playwright
 dependency directly. It rejects requests to any host outside the configured
 preview origin and writes desktop/mobile evidence only to the selected

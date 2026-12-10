@@ -1,0 +1,91 @@
+<svg viewBox="0 0 872 288" aria-hidden="true" focusable="false">
+  <!-- Row 1: Browser or script -> Preview gateway (focus) -> Access ok? (hexagon) -> VM port :3000 -->
+  <!-- Col 1: Browser or script (pill) -->
+  <rect class="fig-pill" x="16" y="42" width="168" height="88" rx="44"/>
+  <g class="fig-icon" transform="translate(92,57)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M1.8 8h12.4"/>
+    <path d="M8 1.8c1.8 1.8 2.6 3.9 2.6 6.2s-.8 4.4-2.6 6.2c-1.8-1.8-2.6-3.9-2.6-6.2s.8-4.4 2.6-6.2Z"/>
+  </g>
+  <text class="fig-title" x="100" y="94" text-anchor="middle">Browser or script</text>
+  <text class="fig-sub" x="100" y="112" text-anchor="middle">sign-in · Bearer cw_</text>
+
+  <!-- Col 2: Preview gateway (focus) -->
+  <rect class="fig-node-focus" x="240" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon-focus" transform="translate(316,57)">
+    <path d="M8 1.8L13.5 4v4c0 3.3-2.3 5.6-5.5 6.5C4.8 13.6 2.5 11.3 2.5 8V4L8 1.8Z"/>
+    <path d="M6 8.2l1.4 1.4L10.3 6.7"/>
+  </g>
+  <text class="fig-title" x="324" y="94" text-anchor="middle">Preview gateway</text>
+  <text class="fig-sub" x="324" y="112" text-anchor="middle">strips Codewire auth</text>
+
+  <!-- Col 3: Access ok? (decision hexagon) -->
+  <polygon class="fig-decision" points="484,42 612,42 632,86 612,130 484,130 464,86"/>
+  <g class="fig-icon" transform="translate(540,57)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M6.2 6.3a1.9 1.9 0 0 1 3.6.7c0 1.2-1.8 1.6-1.8 2.6"/>
+    <path d="M8 12h.01"/>
+  </g>
+  <text class="fig-title" x="548" y="94" text-anchor="middle">Access ok?</text>
+  <text class="fig-sub" x="548" y="112" text-anchor="middle">creator · org · public</text>
+
+  <!-- Col 4: VM port :3000 -->
+  <rect class="fig-node" x="688" y="42" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(764,57)">
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+    <path d="M4.5 6.5L7 8.5L4.5 10.5"/>
+    <path d="M8.5 10.5h3"/>
+  </g>
+  <text class="fig-title" x="772" y="94" text-anchor="middle">VM port :3000</text>
+  <text class="fig-sub" x="772" y="112" text-anchor="middle">app cookies preserved</text>
+
+  <!-- Row 2: Local VM proxy | Denied / sign-in -->
+  <!-- Col 2: Local VM proxy -->
+  <rect class="fig-node" x="240" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(316,195)">
+    <rect x="2" y="3" width="12" height="8" rx="1.5"/>
+    <path d="M5 13.5h6"/>
+    <path d="M8 11v2.5"/>
+  </g>
+  <text class="fig-title" x="324" y="232" text-anchor="middle">Local VM</text>
+  <text class="fig-sub" x="324" y="250" text-anchor="middle">127.0.0.1 · *.cw.localhost</text>
+
+  <!-- Col 3: Sign in or 401 -->
+  <rect class="fig-node" x="464" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(540,195)">
+    <rect x="3" y="7.5" width="10" height="6.5" rx="1.5"/>
+    <path d="M5.2 7.5V5.3a2.8 2.8 0 0 1 5.6 0v2.2"/>
+  </g>
+  <text class="fig-title" x="548" y="232" text-anchor="middle">Sign in or 401</text>
+  <text class="fig-sub" x="548" y="250" text-anchor="middle">blocked before VM</text>
+
+  <!-- Connectors -->
+  <!-- Browser -> Preview gateway -->
+  <path class="fig-edge" d="M184,86 H232"/>
+  <polygon class="fig-edge-head" points="238,86 231,82.5 231,89.5"/>
+  <text class="fig-edge-label" x="211" y="75" text-anchor="middle">HTTPS</text>
+
+  <!-- Preview gateway -> Access ok? -->
+  <path class="fig-edge" d="M408,86 H456"/>
+  <polygon class="fig-edge-head" points="462,86 455,82.5 455,89.5"/>
+  <text class="fig-edge-label" x="435" y="75" text-anchor="middle">check</text>
+
+  <!-- Access ok? -> VM port :3000 -->
+  <path class="fig-edge" d="M632,86 H680"/>
+  <polygon class="fig-edge-head" points="686,86 679,82.5 679,89.5"/>
+  <text class="fig-edge-label" x="659" y="75" text-anchor="middle">forward</text>
+
+  <!-- Access ok? -> Sign in or 401 (dashed down) -->
+  <path class="fig-edge-dashed" d="M548,130 V172"/>
+  <polygon class="fig-edge-head" points="548,178 544.5,171 551.5,171"/>
+  <text class="fig-edge-label" x="557" y="159">denied</text>
+
+  <!-- Browser -> Local VM (dashed rounded elbow down-right) -->
+  <path class="fig-edge-dashed" d="M100,130 V214 Q100,224 110,224 H232"/>
+  <polygon class="fig-edge-head" points="238,224 231,220.5 231,227.5"/>
+  <text class="fig-edge-label" x="166" y="213" text-anchor="middle">local only</text>
+
+  <!-- Local VM -> VM port :3000 (dashed rounded elbow right-up-right along bottom? Actually clean top arc or right-up! Wait: col 3 row 2 is Sign in or 401, so let's route Local VM -> bottom-under -> VM port!) -->
+  <path class="fig-edge-dashed" d="M324,268 V276 Q324,282 334,282 H762 Q772,282 772,272 V138"/>
+  <polygon class="fig-edge-head" points="772,132 768.5,139 775.5,139"/>
+</svg>

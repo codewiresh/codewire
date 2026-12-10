@@ -5,8 +5,25 @@
 {% block head_description %}{{ page.description | default(value="Codewire documentation") }}{% endblock head_description %}
 {% block canonical_url %}{{ page.permalink | trim_end_matches(pat="/") | safe }}{% endblock canonical_url %}
 {% block document %}
+  {% set docs_root = config.base_url | trim_end_matches(pat="/") %}
   {{ header::render(title=page.title, description=page.description | default(value=""), ancestors=page.ancestors, current_path=current_path, kind="page", updated=page.updated) }}
   {{ toc::jump(items=page.toc) }}
   <div class="docs-prose">{{ page.content | safe }}</div>
+  {% if page.lower or page.higher %}
+  <nav class="docs-pager" aria-label="Pagination">
+    {% if page.lower %}
+    <a class="docs-pager-link docs-pager-prev" href="{{ page.lower.permalink | replace(from=docs_root, to="/docs") | trim_end_matches(pat="/") | safe }}">
+      <span class="docs-pager-dir">← Previous</span>
+      <span class="docs-pager-title">{{ page.lower.title }}</span>
+    </a>
+    {% endif %}
+    {% if page.higher %}
+    <a class="docs-pager-link docs-pager-next" href="{{ page.higher.permalink | replace(from=docs_root, to="/docs") | trim_end_matches(pat="/") | safe }}">
+      <span class="docs-pager-dir">Next →</span>
+      <span class="docs-pager-title">{{ page.higher.title }}</span>
+    </a>
+    {% endif %}
+  </nav>
+  {% endif %}
 {% endblock document %}
 {% block table_of_contents %}{{ toc::render(items=page.toc) }}{% endblock table_of_contents %}

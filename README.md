@@ -88,10 +88,10 @@ cw rm hello                                    # your folder is not touched
 - **What runs inside can't reach your machine.** An agent runs whatever it
   writes and whatever its dependencies pull in. Each environment has its own
   kernel, so the boundary is the hypervisor, not your user account.
-- **Your keys stay out.** Model API keys, Git access and SSH keys stay with
-  Codewire. The environment gets a local route or a signing socket that uses
-  them on its behalf. The [security model](https://codewire.sh/docs/reference/security)
-  names the two sign-in tokens that are the exception.
+- **Your keys stay out.** Model API keys, sign-in tokens, Git access, and SSH
+  keys stay with Codewire. The environment receives only per-environment
+  placeholders or a signing socket; see the
+  [security model](https://codewire.sh/docs/reference/security).
 - **Application secrets are just environment variables.** Values such as
   `DATABASE_URL` reach the processes you start, and only in the environments
   you select them for.

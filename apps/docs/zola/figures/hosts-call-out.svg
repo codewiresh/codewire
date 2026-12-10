@@ -1,45 +1,70 @@
-<svg viewBox="0 0 720 392" aria-hidden="true" focusable="false">
-  <rect class="fig-node" x="234" y="20" width="220" height="76" rx="8"/>
-  <text class="fig-strong" x="344" y="53" text-anchor="middle">Codewire</text>
-  <text class="fig-note" x="344" y="76" text-anchor="middle">its API, over HTTPS</text>
+<svg viewBox="0 0 872 288" aria-hidden="true" focusable="false">
+  <!-- Row 1: Your machines (Mac, Linux, Cloud server) -> outbound HTTPS -> Codewire (focus) -->
+  <!-- Col 1: Mac -->
+  <rect class="fig-node" x="16" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(92,195)">
+    <rect x="2" y="3" width="12" height="8" rx="1.5"/>
+    <path d="M5 13.5h6"/>
+    <path d="M8 11v2.5"/>
+  </g>
+  <text class="fig-title" x="100" y="232" text-anchor="middle">Mac</text>
+  <text class="fig-sub" x="100" y="250" text-anchor="middle">Apple silicon · Keychain</text>
 
-  <rect class="fig-zone" x="16" y="192" width="440" height="184" rx="10"/>
-  <text class="fig-note" x="30" y="362">Home or office network. No port forwarding.</text>
-  <rect class="fig-zone" x="472" y="192" width="232" height="184" rx="10"/>
-  <text class="fig-note" x="488" y="362">Cloud account. No inbound rule.</text>
+  <!-- Col 2: Linux workstation -->
+  <rect class="fig-node" x="240" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(316,195)">
+    <rect x="1.5" y="2.5" width="13" height="11" rx="2"/>
+    <path d="M4.5 6.5L7 8.5L4.5 10.5"/>
+    <path d="M8.5 10.5h3"/>
+  </g>
+  <text class="fig-title" x="324" y="232" text-anchor="middle">Linux workstation</text>
+  <text class="fig-sub" x="324" y="250" text-anchor="middle">x86_64 KVM · keyring</text>
 
-  <rect class="fig-node" x="30" y="214" width="196" height="124" rx="8"/>
-  <rect class="fig-part" x="46" y="228" width="164" height="32" rx="6"/>
-  <text class="fig-text" x="128" y="249" text-anchor="middle">host agent</text>
-  <text class="fig-strong" x="46" y="286">Mac</text>
-  <text class="fig-note" x="46" y="305">macOS on Apple silicon</text>
-  <text class="fig-note" x="46" y="323">host key in the Keychain</text>
+  <!-- Col 3: Cloud server -->
+  <rect class="fig-node" x="464" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(540,195)">
+    <rect x="2" y="2.5" width="12" height="4.5" rx="1"/>
+    <rect x="2" y="9" width="12" height="4.5" rx="1"/>
+    <path d="M4.5 4.75h.01M4.5 11.25h.01"/>
+  </g>
+  <text class="fig-title" x="548" y="232" text-anchor="middle">Cloud server</text>
+  <text class="fig-sub" x="548" y="250" text-anchor="middle">no inbound rule · key file</text>
 
-  <rect class="fig-node" x="246" y="214" width="196" height="124" rx="8"/>
-  <rect class="fig-part" x="262" y="228" width="164" height="32" rx="6"/>
-  <text class="fig-text" x="344" y="249" text-anchor="middle">host agent</text>
-  <text class="fig-strong" x="262" y="286">Linux workstation</text>
-  <text class="fig-note" x="262" y="305">x86_64 with KVM</text>
-  <text class="fig-note" x="262" y="323">host key in the keyring</text>
+  <!-- Top Row Col 2 (centered above the 3 hosts): Codewire (focus) -->
+  <rect class="fig-node-focus" x="240" y="24" width="168" height="88" rx="10"/>
+  <g class="fig-icon-focus" transform="translate(316,39)">
+    <circle cx="8" cy="8" r="6.5"/>
+    <path d="M8 4.2L9.1 6.9L11.8 8L9.1 9.1L8 11.8L6.9 9.1L4.2 8L6.9 6.9Z"/>
+  </g>
+  <text class="fig-title" x="324" y="76" text-anchor="middle">Codewire</text>
+  <text class="fig-sub" x="324" y="94" text-anchor="middle">API &amp; relay over HTTPS</text>
 
-  <rect class="fig-node" x="488" y="214" width="200" height="124" rx="8"/>
-  <rect class="fig-part" x="504" y="228" width="168" height="32" rx="6"/>
-  <text class="fig-text" x="588" y="249" text-anchor="middle">host agent</text>
-  <text class="fig-strong" x="504" y="286">Cloud server</text>
-  <text class="fig-note" x="504" y="305">Linux on x86_64 with KVM</text>
-  <text class="fig-note" x="504" y="323">host key in a file</text>
+  <!-- Top Row Col 4: Inbound blocked (pill/node) -->
+  <rect class="fig-node" x="688" y="180" width="168" height="88" rx="10"/>
+  <g class="fig-icon" transform="translate(764,195)">
+    <circle cx="8" cy="8" r="6.2"/>
+    <path d="M3.7 3.7l8.6 8.6"/>
+  </g>
+  <text class="fig-title" x="772" y="232" text-anchor="middle">No inbound ports</text>
+  <text class="fig-sub" x="772" y="250" text-anchor="middle">firewall stays closed</text>
 
-  <path class="fig-flow" d="M128,228 V150 H294 V106"/>
-  <polygon class="fig-flow-head" points="294,97 288.5,108 299.5,108"/>
-  <path class="fig-flow" d="M344,228 V106"/>
-  <polygon class="fig-flow-head" points="344,97 338.5,108 349.5,108"/>
-  <path class="fig-flow" d="M588,228 V150 H394 V106"/>
-  <polygon class="fig-flow-head" points="394,97 388.5,108 399.5,108"/>
-  <text class="fig-flow-text" x="282" y="122" text-anchor="end">one outbound HTTPS connection</text>
-  <text class="fig-flow-text" x="282" y="139" text-anchor="end">from each host</text>
+  <!-- Outbound HTTPS arrows from all 3 hosts up to Codewire -->
+  <!-- Mac -> Codewire -->
+  <path class="fig-edge" d="M100,180 V152 Q100,142 110,142 H284 Q294,142 294,132 V120"/>
+  <polygon class="fig-edge-head" points="294,114 290.5,121 297.5,121"/>
 
-  <path class="fig-blocked" d="M454,58 H660 V180"/>
-  <circle class="fig-cross-ground" cx="660" cy="192" r="10"/>
-  <path class="fig-cross" d="M654.5,186.5 L665.5,197.5 M665.5,186.5 L654.5,197.5"/>
-  <text class="fig-note" x="557" y="46" text-anchor="middle">nothing connects in</text>
+  <!-- Linux -> Codewire -->
+  <path class="fig-edge" d="M324,180 V120"/>
+  <polygon class="fig-edge-head" points="324,114 320.5,121 327.5,121"/>
+
+  <!-- Cloud server -> Codewire -->
+  <path class="fig-edge" d="M548,180 V152 Q548,142 538,142 H364 Q354,142 354,132 V120"/>
+  <polygon class="fig-edge-head" points="354,114 350.5,121 357.5,121"/>
+
+  <text class="fig-edge-label" x="284" y="133" text-anchor="end">outbound HTTPS</text>
+
+  <!-- Dashed line from Codewire right-down to No inbound ports -->
+  <path class="fig-edge-dashed" d="M408,68 H762 Q772,68 772,78 V172"/>
+  <polygon class="fig-edge-head" points="772,178 768.5,171 775.5,171"/>
+  <text class="fig-edge-label" x="590" y="57" text-anchor="middle">nothing connects in</text>
 </svg>

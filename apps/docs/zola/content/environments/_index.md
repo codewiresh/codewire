@@ -1,12 +1,12 @@
 ---
 title: Environments
-description: Isolated Linux VMs on your machine or on the Codewire platform, plus trusted host sessions—all driven by one CLI.
+description: Isolated Linux VMs on your machine or on the Codewire platform, plus trusted host sessions, all driven by one CLI.
 weight: 20
 aliases: ["/concepts/placements", "/concepts/environments"]
 sort_by: weight
 ---
 
-An environment is a dedicated machine for your project and agents. The same `cw` commands work whether it runs on the Codewire platform, in a local VM on your laptop, or directly on your host:
+Give every branch, PR, or agent its own clean Linux machine so toolchains, Docker containers, and `port 3000` never collide, and nothing touches your host. The same `cw` commands work whether that environment runs locally for free on your laptop, on the Codewire platform, or directly on your host:
 
 ```sh
 cw create --name app --image workspace            # hosted sandbox
@@ -18,9 +18,9 @@ cw create --local --type host --name app --path . # trusted host session
 
 **Which one should I pick?**
 
-- **Hosted sandbox** — untrusted code, parallel agents, always-on work, or HTTPS previews for a team.
-- **Local VM** — free on your laptop with no account and fast live-mounted edits to a local checkout.
-- **Trusted host** — when work must use your machine's own hardware, logins, or tools (no isolation).
+- **Hosted sandbox:** untrusted code, parallel agents, always-on work, or HTTPS previews for a team.
+- **Local VM:** free on your laptop with no account and fast live-mounted edits to a local checkout.
+- **Trusted host:** when work must use your machine's own hardware, logins, or tools (no isolation).
 
 | | Hosted sandbox | Local VM | Trusted host |
 | --- | --- | --- | --- |
@@ -35,11 +35,11 @@ cw create --local --type host --name app --path . # trusted host session
 | Docker inside | Yes | Yes | Your host Docker |
 | `systemd` (PID 1) | Yes | Yes (default image) | Host |
 | Resize | Yes | Yes | n/a |
-| Codewire Mesh | n/a | Opt-in (`--network`) | As a member |
+| Codewire Mesh | Opt-in (`--network cloud:NAME`) | Opt-in (`--network`) | As a member |
 
 ### Hosted sandbox
 
-Each hosted sandbox runs in its own VM (Kata Containers + Cloud Hypervisor) with persistent `/workspace` and `/home/codewire` storage, an isolated Docker daemon, and a platform credential broker. Compute is [billed per second](@/organizations/usage.md) while running and stops when you run `cw stop`.
+Each hosted sandbox runs in its own VM (Cloud Hypervisor on KVM) with persistent `/workspace` and `/home/codewire` storage, an isolated Docker daemon, and a platform credential broker. Compute is [billed per second](@/organizations/usage.md) while running and stops when you run `cw stop`.
 
 Hosted-only extras: auto-expiry with `--ttl` / `cw extend`, deletion protection with `cw protect`, and the web dashboard terminal and **Open in VS Code** button.
 
@@ -59,7 +59,7 @@ A trusted host session has no isolation. An agent running there can read and mod
 
 ## What's inside an environment
 
-- **Image:** the Codewire workspace image (`workspace`) by default—with `systemd`, Docker, common toolchains, Claude Code, and Codex—or any OCI image.
+- **Image:** the Codewire workspace image (`workspace`) by default (with `systemd`, Docker, common toolchains, Claude Code, and Codex), or any OCI image.
 - **Persistent storage:** `/workspace` and `/home/codewire` survive `cw stop` and `cw start`.
 - **Sessions & ports:** durable terminals, background commands, managed agent conversations, and published ports.
 - **Daemon:** a `cw` daemon runs inside every environment to serve sessions, SSH/SFTP/SCP (port 2222), and file transfer. Inspect or fix it with `cw daemon status ENV` and `cw daemon repair ENV`.

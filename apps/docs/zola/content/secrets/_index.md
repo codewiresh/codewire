@@ -6,12 +6,12 @@ sort_by: weight
 aliases: ["/concepts/secrets-and-credentials"]
 ---
 
-Codewire separates sensitive values into **two buckets**, depending on whether your VM should ever see the raw value:
+Your agent needs to call Anthropic, push to GitHub, and query APIs like Stripe without ever being able to `cat` or exfiltrate those keys. Codewire splits sensitive values into **two buckets**, depending on whether code inside the VM needs to read the raw value:
 
-- **[Provider credentials](@/secrets/credentials.md)** *(Anthropic, Codex/OpenAI, GitHub, SSH)* — **stay outside the VM.** Codewire gives the VM a placeholder (or SSH agent socket) and swaps in the real key at the proxy. Group credentials into a **profile** and attach it with `--profile work`.
-- **[Application secrets](@/secrets/application-secrets.md)** *(`DATABASE_URL`, app tokens)* — **env vars your app reads.** Plain secrets are injected into VM processes; pass `--host` to make one host-bound so it stays behind the proxy too.
+- **[Provider credentials](@/secrets/credentials.md)** *(Anthropic, Codex/OpenAI, GitHub, SSH):* **stay outside the VM.** Your VM gets a `cwp1_` placeholder (or sign-only SSH socket), and the proxy swaps in the real key on the outside. Bundle them into a **profile** and attach it with `--profile work`.
+- **[Application secrets](@/secrets/application-secrets.md)** *(`DATABASE_URL`, app tokens):* **env vars your app reads.** Plain secrets are injected into VM processes. Pass `--host` to make any secret host-bound so it stays behind the proxy too.
 
-Storing a secret or credential does nothing by itself—an environment only gets what you explicitly select (`--profile`, `--secrets`, `--user-secrets`, `--org-secrets`).
+Storing a secret or credential does nothing on its own. An environment only gets what you explicitly select (`--profile`, `--secrets`, `--user-secrets`, `--org-secrets`).
 
 {% figure(source="credential-proxy", alt="Inside the VM, agents, apps, and Git hold only cwp1_ placeholders, host-bound placeholders, or SSH_AUTH_SOCK, while plain application secrets like DATABASE_URL are readable by VM processes. Outside the VM, the Credential proxy reads real API keys, tokens, and SSH keys from the Protected store (platform store, Keychain, or keyring), which never cross into the VM. Outbound HTTPS requests to bound providers like api.anthropic.com, api.github.com, or api.stripe.com swap the placeholder for the real key and redact the real key from responses. Requests to any unbound host bypass the proxy without swapping, so a leaked placeholder grants nothing.") %}
   Credentials and host-bound secrets stay outside the VM and are swapped in by the proxy only on bound HTTPS hosts. Plain application secrets are injected directly into VM processes.
@@ -45,4 +45,4 @@ Every `cw secrets` and `cw credentials` command targets either `--cloud` (Codewi
 
 ## FAQ
 
-**What can an agent inside the VM actually see?** Your project files, any plain application secrets you selected, and placeholders/routes for the providers in its profile—not the raw provider keys (see the [security model](@/reference/security.md) for the two sign-in token exceptions when front-door interception is off).
+**What can an agent inside the VM actually see?** Your project files, any plain application secrets you selected, and `cwp1_` placeholders or signing sockets for the providers in its profile. It never sees your raw provider keys or sign-in tokens (see the [security model](@/reference/security.md)).

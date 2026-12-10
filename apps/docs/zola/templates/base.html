@@ -199,7 +199,15 @@
           </div>
           <footer class="docs-footer">
             <span>Codewire documentation</span>
-            <a href="/dashboard">Back to dashboard</a>
+            <div class="docs-footer-links">
+              {% if page is defined %}
+              <a href="https://github.com/codewiresh/codewire/edit/main/apps/docs/zola/content/{{ page.relative_path | safe }}">Edit this page on GitHub</a>
+              {% elif section is defined %}
+              <a href="https://github.com/codewiresh/codewire/edit/main/apps/docs/zola/content/{{ section.relative_path | safe }}">Edit this page on GitHub</a>
+              {% endif %}
+              <a href="https://github.com/codewiresh/codewire/issues/new">Report an issue</a>
+              <a href="/dashboard">Back to dashboard</a>
+            </div>
           </footer>
         </main>
       </div>

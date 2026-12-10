@@ -3,8 +3,8 @@
 :root {
   --docs-topbar-height: 4rem;
   --docs-sidebar-width: 18.5rem;
-  --docs-toc-width: 15rem;
-  --docs-content-width: 46rem;
+  --docs-toc-width: 14rem;
+  --docs-content-width: 56rem;
 }
 
 html {
@@ -15,6 +15,45 @@ html {
 .docs-body {
   min-width: 20rem;
   background: var(--bg-base);
+}
+
+// Minimal, transparent-track scrollbars on desktop (both dark and light themes).
+@media (min-width: 48rem) {
+  html,
+  .docs-body,
+  .docs-body * {
+    &::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+
+    &::-webkit-scrollbar-track,
+    &::-webkit-scrollbar-corner {
+      background: transparent;
+    }
+
+    &::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--fg-primary) 12%, transparent);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+
+    &::-webkit-scrollbar-thumb:hover {
+      background: color-mix(in srgb, var(--fg-primary) 26%, transparent);
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    html,
+    .docs-body,
+    .docs-body * {
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in srgb, var(--fg-primary) 14%, transparent) transparent;
+    }
+  }
 }
 
 .docs-body button,
@@ -527,15 +566,17 @@ html {
 
 .docs-document-grid {
   display: grid;
-  max-width: calc(var(--docs-content-width) + var(--docs-toc-width) + 7rem);
-  grid-template-columns: minmax(0, var(--docs-content-width)) var(--docs-toc-width);
-  gap: 4rem;
-  margin: 0 auto;
-  padding: 3.5rem 2.5rem 5rem;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr) var(--docs-toc-width);
+  gap: 2.5rem;
+  padding: 3rem 1.5rem 4.5rem 2.5rem;
 }
 
 .docs-document {
   min-width: 0;
+  width: 100%;
+  max-width: var(--docs-content-width);
+  margin: 0 auto;
 }
 
 .docs-document-header {
@@ -816,20 +857,26 @@ html {
 }
 
 .docs-figure {
-  margin: 1.5rem 0;
+  margin: 1.75rem 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--bg-secondary);
 }
 
 .docs-figure-frame {
   overflow-x: auto;
-  padding: 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-secondary);
+  padding: 1.5rem 1.25rem;
+  background-color: var(--bg-base);
+  background-image:
+    radial-gradient(64% 92% at 14% 12%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 72%),
+    radial-gradient(58% 86% at 86% 18%, color-mix(in srgb, var(--info) 9%, transparent) 0%, transparent 70%),
+    radial-gradient(70% 88% at 50% 108%, color-mix(in srgb, var(--fg-secondary) 7%, transparent) 0%, transparent 74%);
 }
 
 .docs-figure-frame:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 
 // A figure is drawn at the content width. Below 38rem it scrolls sideways,
@@ -843,7 +890,10 @@ html {
 }
 
 .docs-figure figcaption {
-  margin-top: 0.625rem;
+  margin: 0;
+  padding: 1rem 1.375rem;
+  border-top: 1px solid var(--border);
+  background: var(--bg-secondary);
   color: var(--fg-secondary);
   font-size: 0.875rem;
   line-height: 1.6;
@@ -852,9 +902,126 @@ html {
 // The drawing vocabulary. A figure's SVG carries these classes and no colours
 // of its own, so it follows the theme, and no inline style, which the CSP
 // forbids.
-.docs-figure .fig-node {
-  fill: var(--bg-surface);
+.docs-figure .fig-node,
+.docs-figure .fig-pill {
+  fill: var(--bg-secondary);
   stroke: var(--border-hover);
+  stroke-width: 1.25;
+}
+
+.docs-figure .fig-node-focus {
+  fill: var(--bg-surface);
+  stroke: var(--fg-primary);
+  stroke-width: 1.75;
+}
+
+.docs-figure .fig-decision {
+  fill: var(--bg-surface-hover);
+  stroke: var(--border-hover);
+  stroke-width: 1.25;
+}
+
+.docs-figure .fig-icon {
+  fill: none;
+  stroke: var(--fg-secondary);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.docs-figure .fig-icon-focus {
+  fill: none;
+  stroke: var(--fg-primary);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.docs-figure .fig-title {
+  fill: var(--fg-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.docs-figure .fig-sub {
+  fill: var(--fg-secondary);
+  font-size: 11.5px;
+}
+
+.docs-figure .fig-edge {
+  fill: none;
+  stroke: var(--fg-tertiary);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.docs-figure .fig-edge-dashed {
+  fill: none;
+  stroke: var(--fg-tertiary);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.docs-figure .fig-edge-head {
+  fill: var(--fg-tertiary);
+}
+
+.docs-figure .fig-edge-label {
+  fill: var(--fg-secondary);
+  font-size: 11.5px;
+}
+
+// Pele (Mermaid -> SVG) diagrams share the exact same card, diffused mesh
+// backdrop, and token palette as hand-authored figures so both look native.
+.docs-figure svg.pele {
+  --_bg: var(--bg-base);
+  --_fg: var(--fg-primary);
+  --_m: var(--fg-secondary);
+  --_l: var(--fg-tertiary);
+  --_s: var(--bg-secondary);
+  --_a: var(--bg-surface);
+  --_b: var(--border-hover);
+  --_c: var(--accent);
+  --_fm: var(--font-mono);
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+}
+
+.docs-figure .pele .pele-node > rect {
+  stroke-width: 1.25;
+}
+
+.docs-figure .pele .pele-node[data-id="Running"] > rect {
+  fill: var(--bg-surface);
+  stroke: var(--fg-primary);
+  stroke-width: 1.75;
+}
+
+.docs-figure .pele .pele-label {
+  fill: var(--fg-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.docs-figure .pele .pele-edges path:not(.pele-marker) {
+  stroke-width: 1.5;
+}
+
+.docs-figure .pele .pele-edge-label rect {
+  fill: var(--bg-base);
+  fill-opacity: 0.85;
+  rx: 4;
+}
+
+.docs-figure .pele .pele-edge-label text {
+  fill: var(--fg-secondary);
+  font-size: 11.5px;
 }
 
 .docs-figure .fig-part {
@@ -1481,16 +1648,64 @@ html {
   color: var(--fg-primary);
 }
 
+.docs-pager {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.docs-pager-link {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.625rem;
+  background: var(--bg-secondary);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.docs-pager-link:hover,
+.docs-pager-link:focus-visible {
+  border-color: var(--border-hover);
+  background: var(--bg-surface);
+}
+
+.docs-pager-next {
+  grid-column: 2;
+  text-align: right;
+}
+
+.docs-pager-dir {
+  color: var(--fg-tertiary);
+  font-size: 0.75rem;
+}
+
+.docs-pager-title {
+  color: var(--fg-primary);
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
 .docs-footer {
   display: flex;
-  max-width: calc(var(--docs-content-width) + var(--docs-toc-width) + 7rem);
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  margin: 0 auto;
   padding: 1.25rem 2.5rem 2.5rem;
   border-top: 1px solid var(--border-subtle);
   color: var(--fg-tertiary);
   font-size: 0.75rem;
+}
+
+.docs-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
 }
 
 .docs-footer a:hover {

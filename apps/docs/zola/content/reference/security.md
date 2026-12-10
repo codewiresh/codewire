@@ -1,15 +1,33 @@
 ---
 title: Security model
 description: What isolates an environment, where secrets and credentials live, and what each placement does not protect.
-updated: 2026-12-06
+updated: 2026-12-10
 weight: 4
 aliases: ["/security", "/environments/isolation-evidence"]
 ---
 
-This page describes the boundaries Codewire enforces and the ones it does not.
-Read it before you give an agent access to something that matters. For the
-source repository's independent supply-chain assessments, see the
-[OpenSSF security posture](@/reference/openssf.md).
+If an agent installs a compromised package or falls for a prompt injection inside a Codewire VM, this page shows the exact blast radius: what it can reach, what stays completely outside the VM, and where the boundary stops. Read it before you give an agent access to something that matters. For independent supply-chain assessments of the repository, see the [OpenSSF security posture](@/reference/openssf.md).
+
+## At a glance: what an agent inside can and cannot see
+
+| Boundary | Hosted sandbox | Local VM | Trusted host |
+| --- | --- | --- | --- |
+| **Host kernel & filesystem** | Isolated (own VM kernel) | Isolated (own VM kernel; mounted project only) | Shared (your user account) |
+| **Provider keys & OAuth logins** | Outside VM (`cwp1_` placeholders) | Outside VM (host Keychain / keyring) | Your host logins |
+| **SSH private keys** | Outside VM (`SSH_AUTH_SOCK` sign-only) | Outside VM (`SSH_AUTH_SOCK` sign-only) | Your host keys |
+| **Host-bound app secrets (`--host`)** | Outside VM (swapped on bound HTTPS host) | Outside VM (swapped on bound HTTPS host) | Plain env vars |
+| **Plain app secrets** | Readable by processes in VM | Readable by processes in VM | Readable by processes |
+| **Outbound network** | Controlled by [egress policy](@/secrets/egress.md) | Controlled by host / egress policy | Full host network |
+
+## Who can access what
+
+| Caller | Scope | Personal profiles? | How access is revoked |
+| --- | --- | --- | --- |
+| **Org owner / admin** | Manage org members, presets, org secrets, and org sandboxes | Own profiles only | Change role or remove member |
+| **Org member** | View org sandboxes; create and operate own sandboxes | Own profiles only | Remove member or revoke `cw share` |
+| **Sandbox share (`cw share`)** | `viewer`, `operator`, or `owner` on one named sandbox | No (uses sandbox's attached profile) | `cw share revoke ENV --user ID` |
+| **Org API key (`cw_…`)** | Automation / CI in one organization | Never (refused before send) | `cw api-keys revoke` |
+| **Process inside the VM** | Project workspace, plain app secrets, and bound proxy placeholders | Never sees raw keys | `cw credentials revoke` (next request) |
 
 ## A VM per environment
 
@@ -18,9 +36,9 @@ environment on the node. Codewire runs each environment in its own
 hardware-virtualized VM with its own kernel.
 
 - **Hosted sandbox**: one VM per environment on the platform. The default
-  runtime profile is Kata Containers with Cloud Hypervisor. A `confidential`
-  profile (AMD SEV-SNP) exists for eligible hosts; it is not available on every
-  plan.
+  `standard` runtime profile runs Codewire's Cloud Hypervisor KVM VM runtime
+  inside the Pod. A `confidential` profile (AMD SEV-SNP) exists for eligible
+  hosts; it is not available on every plan.
 - **Local VM**: Cloud Hypervisor on KVM on Linux, Virtualization.framework on
   an Apple Silicon Mac. The host tools `cw` runs are confined with Landlock on
   Linux and run under Seatbelt on macOS.
@@ -57,7 +75,7 @@ through the platform to the daemon.
 Preview URLs forward HTTPS requests to one application port. A private preview
 requires the viewer's Codewire sign-in; Codewire cookies and headers never
 reach the application, and the proxy strips the credential it authenticated
-with. See [Networking and previews](@/agents/mesh.md).
+with. See [Ports and preview URLs](@/access/ports.md).
 
 ## Application secrets and provider credentials
 
@@ -128,7 +146,7 @@ feedback; it is never shown to other users. See
 
 ## Inspecting isolation evidence (`cw report`)
 
-Run `cw report ENV` (or `--output json`) on any cloud sandbox to inspect its runtime handler (`kata-clh` Kata Containers + Cloud Hypervisor), isolation tier (`standard`), pinned image digests, and explicit warnings about what is and is not attested. Local VMs and trusted hosts do not emit a report.
+Run `cw report ENV` (or `--output json`) on any cloud sandbox to inspect its runtime handler, isolation tier (`standard` or `confidential`), pinned image digests, and explicit warnings about what is and is not attested. Local VMs and trusted hosts do not emit a report.
 
 ## What you still own
 
