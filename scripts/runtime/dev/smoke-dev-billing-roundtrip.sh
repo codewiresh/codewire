@@ -57,6 +57,8 @@ SCRATCH_ENV_ID=""
 SCRATCH_ENV_NAME=""
 CALL_STATUS=""
 CALL_BODY=""
+FAILURE_STAGE=""
+FAILURE_CLASS=""
 
 usage() {
   cat <<'USAGE'
@@ -78,6 +80,10 @@ USAGE
 
 log() { printf '%s billing-roundtrip: %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 die() {
+  if [[ -n "$FAILURE_STAGE" && -n "$FAILURE_CLASS" ]]; then
+    printf '[runtime-smoke] acceptance-failure stage=%s class=%s\n' \
+      "$FAILURE_STAGE" "$FAILURE_CLASS" >&2
+  fi
   printf 'billing-roundtrip: %s\n' "$*" >&2
   exit 1
 }
@@ -166,8 +172,8 @@ org_delete_wait_seconds="${BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS:-60}"
 [[ "$org_delete_wait_seconds" =~ ^[0-9]+$ && "$org_delete_wait_seconds" -ge 1 && "$org_delete_wait_seconds" -le 300 ]] ||
   die 'BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS must be 1 to 300'
 
-required=(curl find grep head id jq mktemp rm stat tr)
-[[ "$DOCUMENT_STDIN" == true ]] || required+=(bao cmp dirname sed timeout wc)
+required=(curl find grep head id jq mktemp rm sed stat tr)
+[[ "$DOCUMENT_STDIN" == true ]] || required+=(bao cmp dirname timeout wc)
 for cmd in "${required[@]}"; do
   command -v "$cmd" >/dev/null 2>&1 || die "$cmd is required"
 done
@@ -266,9 +272,21 @@ call_status() {
 }
 
 call() {
-  local method="$1" body="$2"
-  call_status "$method" "$body" || die "$method: request failed"
-  [[ "$CALL_STATUS" == 200 ]] || die "$method: HTTP $CALL_STATUS $(jq -c '{code, message}' <<<"$CALL_BODY" 2>/dev/null || true)"
+  local method="$1" body="$2" stage="${3:-setup}"
+  if ! call_status "$method" "$body"; then
+    FAILURE_STAGE="$stage"
+    FAILURE_CLASS="connect"
+    die "$method: request failed"
+  fi
+  if [[ "$CALL_STATUS" != 200 ]]; then
+    FAILURE_STAGE="$stage"
+    if [[ "$CALL_STATUS" =~ ^[1-5][0-9]{2}$ ]]; then
+      FAILURE_CLASS="http_${CALL_STATUS}"
+    else
+      FAILURE_CLASS="assertion"
+    fi
+    die "$method: HTTP $CALL_STATUS $(jq -c '{code, message}' <<<"$CALL_BODY" 2>/dev/null || true)"
+  fi
   printf '%s' "$CALL_BODY"
 }
 
@@ -332,7 +350,7 @@ cleanup_scratch_organization() {
   done
 }
 
-orgs="$(call codewire.v1.OrganizationService/ListOrganizations '{}')"
+orgs="$(call codewire.v1.OrganizationService/ListOrganizations '{}' principal)"
 [[ "$(jq '.organizations | length' <<<"$orgs")" == 1 ]] ||
   die 'the identity must belong to exactly one organization'
 org_id="$(jq -r '.organizations[0].organization.id' <<<"$orgs")"
@@ -423,6 +441,12 @@ elif [[ "$CALL_STATUS" == 429 ]] &&
     jq -e '.code == "resource_exhausted"' <<<"$CALL_BODY" >/dev/null 2>&1; then
   log "CreateOrganization reached daily per-user org_create limit (HTTP 429 resource_exhausted)"
 else
+  FAILURE_STAGE="setup"
+  if [[ "$CALL_STATUS" =~ ^[1-5][0-9]{2}$ ]]; then
+    FAILURE_CLASS="http_${CALL_STATUS}"
+  else
+    FAILURE_CLASS="assertion"
+  fi
   die "codewire.v1.OrganizationService/CreateOrganization: HTTP $CALL_STATUS $(jq -c '{code, message}' <<<"$CALL_BODY" 2>/dev/null || true)"
 fi
 
@@ -447,11 +471,19 @@ payg_max_disk_gib="$(jq -r '.maxDiskGib // 0' <<<"$payg_overview")"
 [[ "$payg_max_disk_gib" =~ ^[0-9]+$ && "$payg_max_disk_gib" -gt 0 ]] ||
   die "PAYG plan definition reported invalid maxDiskGib=${payg_max_disk_gib}"
 
+workspace_image="$(sed -n 's/^pub const PUBLIC_IMAGE: &str = "\(.*\)";$/\1/p' \
+  "$ROOT/crates/codewire-workspace-image/src/pin.rs")"
+if [[ "$workspace_image" != ghcr.io/codewiresh/workspace@sha256:* ]]; then
+  FAILURE_STAGE="create-environment"
+  FAILURE_CLASS="assertion"
+  die 'cannot resolve canonical workspace image from crates/codewire-workspace-image/src/pin.rs'
+fi
+
 scratch_env_name="payg-smoke-${scratch_suffix}"
 create_env_body="$(jq -nc --arg org "$org_id" --arg name "$scratch_env_name" \
-  --argjson ttl "$SANDBOX_TTL_SECONDS" \
-  '{orgId: $org, name: $name, ttlSeconds: $ttl, projectSpec: {schemaVersion: 1, workingDirectory: "/workspace"}}')"
-created_env="$(call codewire.v1.EnvironmentService/CreateEnvironment "$create_env_body")"
+  --arg image "$workspace_image" --argjson ttl "$SANDBOX_TTL_SECONDS" \
+  '{orgId: $org, name: $name, ttlSeconds: $ttl, projectSpec: {schemaVersion: 1, image: $image, workingDirectory: "/workspace"}}')"
+created_env="$(call codewire.v1.EnvironmentService/CreateEnvironment "$create_env_body" create-environment)"
 SCRATCH_ENV_ID="$(jq -r '.environment.id // ""' <<<"$created_env")"
 SCRATCH_ENV_ORG_ID="$org_id"
 SCRATCH_ENV_NAME="$scratch_env_name"

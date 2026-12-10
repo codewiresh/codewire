@@ -6,6 +6,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SCRIPT="$ROOT/scripts/runtime/dev/smoke-dev-billing-roundtrip.sh"
 
 readonly REHEARSAL_EMAIL="codewire-dev-billing-rehearsal@codewire-dev.sh"
+WORKSPACE_IMAGE_FIXTURE="$(sed -n 's/^pub const PUBLIC_IMAGE: &str = "\(.*\)";$/\1/p' "$ROOT/crates/codewire-workspace-image/src/pin.rs")"
+readonly WORKSPACE_IMAGE_FIXTURE
+[[ "$WORKSPACE_IMAGE_FIXTURE" == ghcr.io/codewiresh/workspace@sha256:* ]] || {
+  printf 'smoke-dev-billing-roundtrip tests: cannot resolve PUBLIC_IMAGE\n' >&2
+  exit 1
+}
 readonly PASSWORD_FIXTURE="AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-AbCdE"
 readonly SESSION_TOKEN_FIXTURE="synthetic-session-token-billing-roundtrip-5688"
 readonly API_KEY_FIXTURE="cw_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -207,8 +213,10 @@ case "$path" in
     ;;
   /codewire.v1.EnvironmentService/CreateEnvironment)
     grep -q 'synthetic-session-token-billing-roundtrip-5688' "$cookie_in" || { emit 401 '{}'; exit 0; }
-    # Must use default sandbox resources (no explicit cpu/memory/disk overrides).
-    jq -e '.orgId == "org_rehearsal_1" and .ttlSeconds == 3600 and .projectSpec == {schemaVersion: 1, workingDirectory: "/workspace"} and (.name | test("^payg-smoke-[0-9a-f]{12}$"))' \
+    # Must use default sandbox resources (no explicit cpu/memory/disk overrides)
+    # with the pinned canonical workspace image.
+    jq -e --arg image "$EXPECTED_WORKSPACE_IMAGE" \
+      '.orgId == "org_rehearsal_1" and .ttlSeconds == 3600 and .projectSpec == {schemaVersion: 1, image: $image, workingDirectory: "/workspace"} and (.name | test("^payg-smoke-[0-9a-f]{12}$"))' \
       <<<"$data" >/dev/null || { emit 400 '{"code":"invalid_argument","message":"unexpected CreateEnvironment payload"}'; exit 0; }
     if [[ "$MOCK_MODE" == create_env_disk_exceeded ]]; then
       emit 403 '{"code":"permission_denied","message":"Pay as you go allows up to 100 GiB disk per sandbox"}'
@@ -291,6 +299,7 @@ run_case() {
   set +e
   if [[ -n "$stdin_payload" ]]; then
     PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" \
+      EXPECTED_WORKSPACE_IMAGE="$WORKSPACE_IMAGE_FIXTURE" \
       XDG_RUNTIME_DIR="$runtime" \
       BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS=2 \
       CODEWIRE_ACCESS_CLIENT="$dir/access" \
@@ -298,6 +307,7 @@ run_case() {
       "$SCRIPT" "$@" <<<"$stdin_payload" >"$dir/out" 2>"$dir/err"
   else
     PATH="$dir/bin" MOCK_MODE="$mode" MOCK_STATE="$dir/state" \
+      EXPECTED_WORKSPACE_IMAGE="$WORKSPACE_IMAGE_FIXTURE" \
       XDG_RUNTIME_DIR="$runtime" \
       BILLING_ROUNDTRIP_ORG_DELETE_WAIT_SECONDS=2 \
       CODEWIRE_ACCESS_CLIENT="$dir/access" \
@@ -364,12 +374,16 @@ grep -Fx 'POST /codewire.v1.EnvironmentService/CreateEnvironment' "$TEST_TMP/cre
 # Regressions caught before Production:
 # - CreateOrganization HTTP 503 (e.g. broken rate-limit query or DB failure)
 run_case create_org_503 create_org_503 failure 'CreateOrganization: HTTP 503' "$VALID_DOC" --document-stdin
+grep -Fx '[runtime-smoke] acceptance-failure stage=setup class=http_503' "$TEST_TMP/create_org_503/err" >/dev/null ||
+  fail 'create_org_503 did not emit value-blind acceptance-failure line'
 # - Newly created organization accidentally exempt/unmetered (cleaned up on failure)
 run_case scratch_org_unmetered scratch_org_unmetered failure 'newly created organization must not be unmetered' "$VALID_DOC" --document-stdin
 grep -Fx 'POST /codewire.v1.OrganizationService/DeleteOrganization' "$TEST_TMP/scratch_org_unmetered/state/events" >/dev/null ||
   fail 'scratch_org_unmetered did not clean up scratch organization on failure'
 # - Default sandbox config rejected by PAYG plan limits (e.g. DEFAULT_DISK_GIB 120 > payg max_disk_gib 100)
 run_case create_env_disk_exceeded create_env_disk_exceeded failure 'CreateEnvironment: HTTP 403' "$VALID_DOC" --document-stdin
+grep -Fx '[runtime-smoke] acceptance-failure stage=create-environment class=http_403' "$TEST_TMP/create_env_disk_exceeded/err" >/dev/null ||
+  fail 'create_env_disk_exceeded did not emit value-blind acceptance-failure line'
 # - Leftover scratch org or sandbox cleanup failures fail the run
 run_case scratch_org_delete_stuck scratch_org_delete_stuck failure 'scratch organization cleanup failed' "$VALID_DOC" --document-stdin
 run_case delete_env_fail delete_env_fail failure 'scratch PAYG sandbox cleanup failed' "$VALID_DOC" --document-stdin
