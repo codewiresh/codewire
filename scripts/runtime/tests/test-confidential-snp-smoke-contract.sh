@@ -76,8 +76,6 @@ if rg -q 'check-node1|node1-codewire-dev|node1\.codewire-dev\.sh|ssh_host\(' "$S
   printf 'confidential smoke contains a nonexistent Ubuntu/SSH host gate\n' >&2
   exit 1
 fi
-rg -F 'COMMODITY_JOB_SELECTOR="app.kubernetes.io/name=codewire-commodity-runtime-smoke"' "$SMOKE" >/dev/null
-rg -F 'record_job "$commodity_job" commodity "$NODE" linstor-local' "$SMOKE" >/dev/null
 rg -F 'CONFIDENTIAL_JOB_SELECTOR="app.kubernetes.io/name=codewire-confidential-runtime-smoke"' "$SMOKE" >/dev/null
 rg -F 'ATTESTATION_JOB_SELECTOR="app.kubernetes.io/name=codewire-confidential-snp-attestation"' "$SMOKE" >/dev/null
 rg -F 'umask 077' "$SMOKE" >/dev/null
@@ -248,7 +246,10 @@ fi
 
 rg -F 'confidential-smoke-control.yaml' "$SMOKE_DIR/kustomization.yaml" >/dev/null
 rg -F 'confidential-smoke-control.yaml' "$SMOKE_DIR/kustomization.baseline.yaml" >/dev/null
-rg -F 'commodity-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
+if rg -F 'commodity-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null; then
+  printf 'retired commodity-smoke-job.yaml is still referenced in confidential-snp kustomization\n' >&2
+  exit 1
+fi
 rg -F 'confidential-smoke-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
 rg -F 'confidential-attestation-job.yaml' "$SMOKE_DIR/kustomization.confidential-snp.yaml" >/dev/null
 
@@ -264,15 +265,6 @@ done
 
 rg -F 'node.codewire.sh/confidential-snp: "true"' "$SMOKE_DIR/confidential-smoke-job.yaml" >/dev/null
 rg -F 'node.codewire.sh/confidential-snp: "true"' "$SMOKE_DIR/confidential-attestation-job.yaml" >/dev/null
-rg -F 'kubernetes.io/hostname: example-node-1' "$SMOKE_DIR/commodity-smoke-job.yaml" >/dev/null
-rg -F 'storageClassName: linstor-local' "$SMOKE_DIR/commodity-smoke-job.yaml" >/dev/null
-# The marker is what smoke-dev-confidential-snp.sh greps for the commodity class,
-# the probe fails when its write fails, and the fresh volume is the probe user's.
-rg -F 'marker="linstor-local-workspace-ok"' "$SMOKE_DIR/commodity-smoke-job.yaml" >/dev/null
-rg -F 'record_job "$commodity_job" commodity "$NODE" linstor-local' "$ROOT/scripts/runtime/confidential/smoke-dev-confidential-snp.sh" >/dev/null
-[[ "$(yq -r '.spec.template.spec.containers[0].command[2]' "$SMOKE_DIR/commodity-smoke-job.yaml" | head -1)" == "set -eu" ]]
-[[ "$(yq -r '.spec.template.spec.securityContext.fsGroup' "$SMOKE_DIR/commodity-smoke-job.yaml")" == \
-  "$(yq -r '.spec.template.spec.containers[0].securityContext.runAsGroup' "$SMOKE_DIR/commodity-smoke-job.yaml")" ]]
 rg -F '.data.SANDBOX_CONFIDENTIAL_WORKSPACE_STORAGE_CLASS == "linstor-confidential"' "$SMOKE" >/dev/null
 rg -F 'privileged: true' "$SMOKE_DIR/confidential-attestation-job.yaml" >/dev/null
 [[ "$(yq -er '.spec.template.spec.securityContext.supplementalGroups' "$SMOKE_DIR/confidential-smoke-job.yaml" -o=json -I=0)" == '[0]' ]] || {
@@ -283,20 +275,15 @@ rg -F 'privileged: true' "$SMOKE_DIR/confidential-attestation-job.yaml" >/dev/nu
   printf 'confidential attestation probe does not declare its measured guest-pull groups\n' >&2
   exit 1
 }
-commodity_job_name="$(yq -er '.metadata.name' "$SMOKE_DIR/commodity-smoke-job.yaml")"
-[[ "$commodity_job_name" =~ ^codewire-commodity-runtime-smoke-(v[1-9][0-9]*)$ ]] || {
-  printf 'commodity runtime probe name has an invalid generation\n' >&2
+confidential_job_name="$(yq -er '.metadata.name' "$SMOKE_DIR/confidential-smoke-job.yaml")"
+[[ "$confidential_job_name" =~ ^codewire-confidential-runtime-smoke-(v[1-9][0-9]*)$ ]] || {
+  printf 'confidential runtime probe name has an invalid generation\n' >&2
   exit 1
 }
 probe_generation="${BASH_REMATCH[1]}"
-[[ "$(yq -er '.metadata.name' "$SMOKE_DIR/confidential-smoke-job.yaml")" == \
-  "codewire-confidential-runtime-smoke-$probe_generation" ]] || {
-  printf 'confidential runtime probe generation does not match the commodity probe\n' >&2
-  exit 1
-}
 [[ "$(yq -er '.metadata.name' "$SMOKE_DIR/confidential-attestation-job.yaml")" == \
   "codewire-confidential-snp-attestation-$probe_generation" ]] || {
-  printf 'confidential attestation probe generation does not match the commodity probe\n' >&2
+  printf 'confidential attestation probe generation does not match the confidential runtime probe\n' >&2
   exit 1
 }
 

@@ -27,7 +27,7 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
 | `standard-closed-egress` | not yet observed | not yet observed | not yet observed |
 | `standard-stop-start` | not yet observed | steps 1 to 3 observed 2026-11-24 and 2026-11-26 (`#5602`); step 4 not yet | not yet observed |
 | `standard-admission` | not yet observed | observed 2026-11-26 (all 12 refusal cases vs passing baseline via live `--dry-run=server`, `#5602`) | not yet observed |
-| `standard-beside-commodity` | not yet observed | step 2 observed 2026-11-26 (custom `--image` fallback to `commodity`, `#5602`); step 1 not yet | not yet observed |
+| `commodity-retired` | not yet observed | not yet observed (#7506) | not yet observed |
 | `standard-all-orgs-default` | not yet observed | not yet observed | not yet observed |
 | `standard-suspend` | not yet observed | not yet observed | not yet observed |
 | `standard-systemd` | not yet observed | not yet observed | not yet observed |
@@ -323,31 +323,40 @@ Updated 2026-12-06. `standard-admission` is observed on Dev,
   read-only`), and a `commodity` Pod requesting `codewire.sh/kvm: 1`
   (`kvm-device-only-on-standard`).
 
-## `standard-beside-commodity`: the other profiles do not change
+## `commodity-retired`: the legacy `commodity` runtime is retired (#7506)
 
-- **Entry points:** `cw --cloud create` from an organization on `commodity`,
-  and from one on `standard` with a user's own image.
-- **States to exercise:** a sandbox created before its organization moved to
-  `standard`; a create that names an image other than the workspace image.
+Target, not yet observed (#7506): `commodity` (legacy Kata + Cloud Hypervisor)
+is retired; managed runtimes are `standard`, `gvisor`, and `confidential` only.
+
+- **Entry points:** orchestration startup (`SANDBOX_RUNTIME_CONFIG_JSON` /
+  `SANDBOX_RUNTIME_PROFILE`), `cw --cloud create`, `cw ls` / `cw inspect` /
+  `cw stop` / `cw start` / `cw rm` on any legacy `commodity` environment, and
+  Dev confidential smoke Kustomization.
+- **States to exercise:**
+  - configuring `default_profile: "commodity"` or `SANDBOX_RUNTIME_PROFILE=commodity`
+    is refused at orchestration startup;
+  - `cw --cloud create` (default or custom OCI image) never creates or falls
+    back to `commodity`;
+  - any legacy `commodity` environment still in storage can be listed,
+    inspected, stopped, and destroyed cleanly, while `cw start` is refused with
+    a clear retired-runtime error;
+  - `codewire-commodity-runtime-smoke` is no longer rendered by the
+    confidential-smoke Kustomization or Helm chart.
 - **Driving it:**
-  1. A sandbox created on `commodity` is stopped and started after its
-     organization moves to `standard`; the operator reads its Pod's
-     RuntimeClass, which is still `commodity`.
-  2. On `standard`, `cw --cloud create --name std-c --image IMAGE` with a
-     user's own image; the operator reads its Pod's RuntimeClass, which is
-     `commodity`.
-- **Proof:** the two RuntimeClass names, and that the user sees no
-  difference in either case: the create and the start print no warning,
-  and `cw exec --in NAME -- true` exits 0.
-- **Observed:** step 2 on Dev, 2026-11-26 (`cw v0.4.26`, source
-  `e06341033f`, runtime digest
-  `sha256:e4f91de6b6d50c720fe8da5fd1a914d3f6c0da2a03361fee0d83f3d8982e2995`,
-  `#5602`): creating a sandbox with `--image ubuntu:24.04` in a
-  `standard`-enabled organization printed no warning, ran on RuntimeClass
-  `commodity` (guest kernel `7.2.15`, `codewire.sh/egress: broker`), and
-  `cw exec -- true` exited 0. Step 1 (a pre-move `commodity` sandbox
-  stopping and starting after its organization moves to `standard`) is not
-  yet observed.
+  1. Start orchestration with `default_profile: "commodity"` and confirm it
+     exits non-zero naming `commodity` as retired/unsupported.
+  2. Create a sandbox with default and custom OCI images and confirm both run
+     on `standard`.
+  3. On a legacy `commodity` row, confirm list/inspect/stop/destroy succeed and
+     start is refused cleanly without deserialization failure.
+  4. Render `deployments/k8s/runtime-profiles/confidential-smoke` and the Helm
+     chart with `confidentialSmoke.enabled=true,phase=confidential-snp` and
+     confirm no `codewire-commodity-runtime-smoke` Job is emitted.
+- **Proof:** startup refusal message, `standard` RuntimeClass on new creates,
+  clean read/delete and start-refusal on legacy `commodity` rows, and absence
+  of `codewire-commodity-runtime-smoke` in rendered manifests and Dev
+  `codewire-runtime-probes`.
+- **Observed:** not yet observed.
 
 ## `standard-all-orgs-default`: every organization defaults to `standard` with no per-org checkbox
 

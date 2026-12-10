@@ -106,7 +106,7 @@ Updated 2026-12-09. Written first; every step is not yet observed.
 - **States to exercise:** tampered `init_data` or unregistered measurement;
   revoked RVPS `codewire_cpv_init_data/<env_id>` record after `cw stop`;
   insufficient `codewire.sh/sev-snp` capacity (must never fall back to
-  `standard` or `commodity`).
+  `standard` or `gvisor`).
 - **Driving it:**
   1. Boot a probe with a wrong KBS resource URI or unmeasured `init_data` and
      confirm Trustee refuses key release and the sandbox fails closed.

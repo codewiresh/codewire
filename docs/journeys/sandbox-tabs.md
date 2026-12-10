@@ -190,7 +190,7 @@ Updated 2026-12-09. `sandbox-tabs-lifecycle-transitions` partly observed on Dev 
   - **Resume Sandbox** uses a bare play icon (`#icon-play`) with symmetric horizontal spacing and `capitalsOffset` within 0.75 px at 1440 px and 390 px, and no surrounding card box;
   - focus remains on **Resume Sandbox** during held Resume requests (success and error) and moves to the resumed terminal once ready;
   - zero CSP violations under `style-src-attr 'none'`.
-- **Gotchas:** non-`standard` Sandboxes (`commodity`, `confidential`) do not offer Suspend or Resume.
+- **Gotchas:** non-`standard` Sandboxes (`confidential`, `gvisor`) do not offer Suspend or Resume.
 - **Observed:** not yet observed.
 
 ## `sandbox-tabs-usage-metrics`: Live footer meters, hover charts, and floating usage window (#7012)

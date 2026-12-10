@@ -148,29 +148,23 @@ probe_repository="$(yq -er '.images[] | select(.name == "ghcr.io/codewiresh/conf
 [[ "$probe_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die 'confidential probe digest is not immutable'
 probe_image="$probe_repository@$probe_digest"
 
-commodity_manifest="$SMOKE_DIR/commodity-smoke-job.yaml"
 runtime_manifest="$SMOKE_DIR/confidential-smoke-job.yaml"
 attestation_manifest="$SMOKE_DIR/confidential-attestation-job.yaml"
-current_commodity_job_name="$(yq -er '.metadata.name' "$commodity_manifest")"
 current_runtime_job_name="$(yq -er '.metadata.name' "$runtime_manifest")"
 current_attestation_job_name="$(yq -er '.metadata.name' "$attestation_manifest")"
-[[ "$current_commodity_job_name" =~ ^codewire-commodity-runtime-smoke-(v[1-9][0-9]*)$ ]] || \
-  die 'commodity probe Job name has an invalid generation'
+[[ "$current_runtime_job_name" =~ ^codewire-confidential-runtime-smoke-(v[1-9][0-9]*)$ ]] || \
+  die 'confidential runtime probe Job name has an invalid generation'
 current_generation="${BASH_REMATCH[1]}"
-[[ "$current_runtime_job_name" == "codewire-confidential-runtime-smoke-$current_generation" ]] || \
-  die 'confidential runtime probe generation does not match the commodity probe'
 [[ "$current_attestation_job_name" == "codewire-confidential-snp-attestation-$current_generation" ]] || \
-  die 'confidential attestation probe generation does not match the commodity probe'
+  die 'confidential attestation probe generation does not match the confidential runtime probe'
 if [[ "$mode" == verify ]]; then
   generation="$current_generation"
-  commodity_job_name="$current_commodity_job_name"
   runtime_job_name="$current_runtime_job_name"
   attestation_job_name="$current_attestation_job_name"
 else
   expected_generation="v$((10#${current_generation#v} + 1))"
   [[ "$generation" == "$expected_generation" ]] || \
     die "update generation must be the exact successor $expected_generation"
-  commodity_job_name="codewire-commodity-runtime-smoke-$generation"
   runtime_job_name="codewire-confidential-runtime-smoke-$generation"
   attestation_job_name="codewire-confidential-snp-attestation-$generation"
 fi
@@ -301,7 +295,6 @@ attestation_initdata=''
 generate_one "$runtime_manifest" smoke true "$runtime_job_name" runtime_initdata
 generate_one "$attestation_manifest" attest false "$attestation_job_name" attestation_initdata
 if [[ "$mode" == update ]]; then
-  JOB_NAME="$commodity_job_name" yq -i '.metadata.name = strenv(JOB_NAME)' "$commodity_manifest"
   JOB_NAME="$runtime_job_name" CC_INIT_DATA="$runtime_initdata" yq -i \
     ".metadata.name = strenv(JOB_NAME) |
      .spec.template.metadata.annotations.\"$ANNOTATION\" = strenv(CC_INIT_DATA)" \

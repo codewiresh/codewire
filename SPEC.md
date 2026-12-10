@@ -231,7 +231,7 @@ all three.
 
 | Placement | Create | Runs on | Isolation | Daemon |
 | --- | --- | --- | --- | --- |
-| Hosted sandbox | `cw create --name app --image workspace` | the platform, on Kubernetes | one VM per environment (`standard` Cloud Hypervisor VM; legacy `commodity` Kata) | `cw __hosted-daemon` in the workspace container |
+| Hosted sandbox | `cw create --name app --image workspace` | the platform, on Kubernetes | one VM per environment (`standard` Cloud Hypervisor VM, `confidential` SEV-SNP VM, or `gvisor` `runsc` user-space kernel) | `cw __hosted-daemon` in the workspace container |
 | Local VM | `cw create --local --name app --path .` | an x86_64 Linux machine (Cloud Hypervisor on KVM) or an Apple Silicon Mac (Virtualization.framework) | one VM per environment | the same guest daemon from the pinned runtime |
 | Trusted host | `cw create --local --type host --name app --path .` | the user's machine, as their own user | none: process ownership only | a host daemon owned by the user |
 
@@ -526,13 +526,13 @@ detail; this section states the contract.
   Cloud Hypervisor VM runtime inside the Pod, no Kata) is the default runtime
   profile for all organizations in Dev and Production (#6817); `gvisor`
   (target, not shipped, #6935) is an organization opt-in, discounted user-space
-  kernel tier (`runsc`) with no Docker and no `/dev/kvm`; legacy `commodity`
-  (Kata Containers with Cloud Hypervisor) remains supported for existing
-  Sandboxes and custom user images whose disk is not yet built for `standard`;
-  `confidential` is currently Kata with QEMU-SNP on eligible nodes and is
-  migrating to Codewire's own Cloud Hypervisor SEV-SNP `pod-runtime` attested
-  by Trustee (no Kata Containers or CoCo `guest-components`,
-  `docs/journeys/confidential-runtime.md`, #76, #2321); `runc` and `none` are
+  kernel tier (`runsc`) with no Docker and no `/dev/kvm`; `confidential` is
+  migrating from Kata with QEMU-SNP to Codewire's own Cloud Hypervisor SEV-SNP
+  `pod-runtime` attested by Trustee (no Kata Containers or CoCo
+  `guest-components`, `docs/journeys/confidential-runtime.md`, #76, #2321).
+  The legacy `commodity` (Kata + Cloud Hypervisor) runtime profile is retired
+  (#7506): no new `commodity` Sandboxes are created, and `default_profile` /
+  `SANDBOX_RUNTIME_PROFILE` refuses `commodity`. `runc` and `none` are
   diagnostic only and refused for managed creation unless
   `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`
   ([docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md](docs/dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md)).
@@ -619,14 +619,13 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
   not run as root, has no capabilities and no privilege escalation, and gets
   `/dev/kvm` from the node and nothing else. There is no `dind` container
   and no init container.
-- **Inside the VM** run the user's image, Docker and the same daemon as on
-  `commodity`. The daemon binds before it listens, holds the Sandbox's
-  tokens, and serves 7777, 2222 and the tailnet. The workspace container has
-  the runtime's `cw` read-only at `/codewire/bin/cw`, as a `commodity` Pod
-  does: the daemon starts every process of a sandbox with application
-  secrets through it. The root disk is named by the image build and holds
-  setup's install state, so a stop and start keep it, and setup does not run
-  again; a new image build starts a fresh root.
+- **Inside the VM** run the user's image, Docker and the hosted daemon. The
+  daemon binds before it listens, holds the Sandbox's tokens, and serves 7777,
+  2222 and the tailnet. The workspace container has the runtime's `cw`
+  read-only at `/codewire/bin/cw`: the daemon starts every process of a sandbox
+  with application secrets through it. The root disk is named by the image build
+  and holds setup's install state, so a stop and start keep it, and setup does
+  not run again; a new image build starts a fresh root.
 - **The supervisor** in the container boots the VM, hands it the Pod's
   settings, keeps the VM's copies of the projected tokens fresh, forwards
   7777 and 2222 from the Pod's address to the daemon, and powers the guest
@@ -707,16 +706,17 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
 - **The workspace image** reaches the VM as a read-only disk that the node
   pulls and caches like any image and every Sandbox on the node shares. Each
   VM adds a small writable root that is rebuilt at every start. The home and
-  the workspace persist on the Sandbox's volume, as on `commodity`. Once the
+  the workspace persist on the Sandbox's volume. Once the
   daemon's first bind is answered, the volume is marked as used, and a later
   Pod that finds its disk missing fails instead of starting an empty
   workspace. Docker's data has a disk of its own on the volume, half the room
   the VM's disks share; a missing one is made afresh, since its data is
   disposable. The disks together never exceed the volume.
-- **Beside the other profiles.** Legacy `commodity` and `confidential`
-  Sandboxes do not change. An environment keeps the profile it was created on,
-  and nothing is converted. Until `standard` can run a user's own image, an
-  environment that names one is created on `commodity`.
+- **Beside the other profiles.** `standard`, `gvisor`, and `confidential` are
+  the only supported managed runtime profiles; `commodity` is retired (#7506).
+  An environment keeps the profile it was created on, and nothing is converted.
+  Custom OCI images run on `standard` (via `allow_arbitrary_images`), never
+  falling back to `commodity`.
 - **Deployment-wide default (all organizations, #6817).** When a deployment's
   `default_profile` (`SANDBOX_RUNTIME_CONFIG_JSON` or legacy
   `SANDBOX_RUNTIME_PROFILE`) is `standard`, every organization — existing and
@@ -726,15 +726,16 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
   deprecated `SetOrganizationStandardRuntime` RPC refuses mutations with
   `failed_precondition`. A create decides its profile once, in this order:
   1. the confidential tier is `confidential`;
-  2. any other create from the workspace image gets the deployment's
-     `default_profile` (`standard` in Dev and Production);
-  3. an image not booted by the `standard` disk falls back to `commodity`.
+  2. the gVisor tier is `gvisor`;
+  3. any other create gets the deployment's `default_profile` (`standard` in
+     Dev and Production).
 
   The environment records that profile, and a database trigger keeps the
   record from changing. Every later render, start, stop, destroy, restore and
   warm-pool claim reads the record, never the current default or disk.
-  - Existing legacy `commodity` Sandboxes continue to list, inspect, stop,
-    start and destroy on `commodity`.
+  - Any legacy `commodity` Sandbox still in storage may be listed, inspected,
+    stopped, and destroyed, while start/resume is refused with a retired-runtime
+    error until retired (#7506).
   - Clone, fork and restore into a new environment decide again under the
     deployment's current default profile.
   - An environment whose recorded profile the deployment no longer offers is
@@ -769,8 +770,8 @@ Pod: the supervisor, Cloud Hypervisor and guest that run a local VM
     reseeded, new Pod tokens are delivered and the old credential is deleted
     before thaw; the coordinator drops the old tailnet node key in the same
     bind), and the memory file is restored at most once, excluded from product
-    snapshots and forks, and deleted after re-bind. Kata profiles
-    (`commodity`, `confidential`) never suspend or hibernate and refuse by
+    snapshots and forks, and deleted after re-bind. Non-`standard` profiles
+    (`confidential`, `gvisor`) never suspend or hibernate and refuse by
     name. The contract is
     [docs/dev/SANDBOX-SLEEP.md](docs/dev/SANDBOX-SLEEP.md).
   - **Dashboard Sandbox overflow menu** (`#6818`): each Sandbox's `...` menu
@@ -1911,8 +1912,8 @@ pin.
 
 | Boundary | Enforced by | What it means |
 | --- | --- | --- |
-| VM per environment | `standard` Cloud Hypervisor VM RuntimeClass (hosted default; legacy Kata RuntimeClass for `commodity`/`confidential`); Cloud Hypervisor or Virtualization.framework (local) | A workload's kernel is its own. Docker runs inside the same VM. The node's or host's container runtime never reaches an environment. |
-| Daemon admission | NetworkPolicy and the daemon credential (hosted); the owner-only socket (local) | Only orchestration reaches 7777 and 2222 in a hosted Pod; outside broker mode, and on `standard` broker-mode Sandboxes when direct-UDP LB is enabled (where `pod-runtime` terminates the tailnet outside the VM, binds Pod `0.0.0.0:31000` exclusively without `SO_REUSEADDR`/`SO_REUSEPORT`, keeps WireGuard/disco keys in host memory, silently drops unauthenticated UDP, and splices authenticated tailnet TCP `:22` into guest SSH vsock), only the world reaches UDP 31000; on `commodity` and `confidential` in broker mode nothing outside the platform reaches the Pod. Every daemon RPC carries the bound Pod's credential. |
+| VM per environment | `standard` Cloud Hypervisor VM RuntimeClass (hosted default; `confidential` SEV-SNP VM; `gvisor` `runsc` user-space kernel); Cloud Hypervisor or Virtualization.framework (local) | A workload's kernel is its own. Docker runs inside the same VM (no Docker on `gvisor`). The node's or host's container runtime never reaches an environment. |
+| Daemon admission | NetworkPolicy and the daemon credential (hosted); the owner-only socket (local) | Only orchestration reaches 7777 and 2222 in a hosted Pod; outside broker mode, and on `standard` broker-mode Sandboxes when direct-UDP LB is enabled (where `pod-runtime` terminates the tailnet outside the VM, binds Pod `0.0.0.0:31000` exclusively without `SO_REUSEADDR`/`SO_REUSEPORT`, keeps WireGuard/disco keys in host memory, silently drops unauthenticated UDP, and splices authenticated tailnet TCP `:22` into guest SSH vsock), only the world reaches UDP 31000; on `confidential` in broker mode nothing outside the platform reaches the Pod. Every daemon RPC carries the bound Pod's credential. |
 | Identity-free Pod | The template renderer and the `identity-free-workspace` policy guard | A workspace Pod carries no daemon token, environment ID or secret, only a Pod-bound binding token (600 s) that grants its own binding and nothing else; `automountServiceAccountToken` is false. |
 | Credential non-disclosure | The credential service's broker (hosted), the host authority (local) | Provider material stays outside the environment behind a transparent HTTP proxy that injects and redacts the credential, an SSH signer that returns only signatures, and a repository executor. The relay legs carry typed requests and ciphertext. |
 | Application secrets | The launch projection | Selected values reach the workload's processes for one launch, under their original names; they are not written to durable configuration, Temporal history, session metadata or VM seeds. |

@@ -48,7 +48,6 @@ COCO_TEST_RESOURCE_URI="${COCO_TEST_RESOURCE_URI:-kbs:///default/codewire/runtim
 COCO_TEST_RESOURCE_PATH="${COCO_TEST_RESOURCE_PATH:-}"
 COCO_TEST_RESOURCE_CONTENT="${COCO_TEST_RESOURCE_CONTENT:-codewire confidential trustee test resource}"
 
-COMMODITY_JOB_SELECTOR="app.kubernetes.io/name=codewire-commodity-runtime-smoke"
 CONFIDENTIAL_JOB_SELECTOR="app.kubernetes.io/name=codewire-confidential-runtime-smoke"
 ATTESTATION_JOB_SELECTOR="app.kubernetes.io/name=codewire-confidential-snp-attestation"
 SMOKE_CONTROL_CONFIGMAP="codewire-confidential-snp-smoke-control"
@@ -497,14 +496,12 @@ resolve_job_name() {
 }
 
 run_raw_jobs() {
-  local commodity_job confidential_job
+  local confidential_job
 
   [[ "$RUN_RAW_JOBS" == "1" ]] || {
     log "skipping Flux-owned raw runtime Jobs"
     return 0
   }
-  commodity_job="$(resolve_job_name commodity "$COMMODITY_JOB_SELECTOR")"
-  record_job "$commodity_job" commodity "$NODE" linstor-local
   confidential_job="$(resolve_job_name confidential "$CONFIDENTIAL_JOB_SELECTOR")"
   record_job "$confidential_job" confidential "$NODE"
 }

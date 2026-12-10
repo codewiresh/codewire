@@ -1,13 +1,11 @@
 # This activation template is not the active Kustomization. A reviewed source
 # PR copies it to kustomization.yaml with the confidential runtime profile
-# template. Its confidential Jobs need nodes on AMD SEV-SNP hosts; the
-# commodity Job runs on any runtime node.
+# template. Its confidential Jobs need nodes on AMD SEV-SNP hosts.
 # The release-bound Flux child prunes these Jobs on reversion.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - confidential-smoke-control.yaml
-  - commodity-smoke-job.yaml
   - confidential-smoke-job.yaml
   - confidential-attestation-job.yaml
 images:

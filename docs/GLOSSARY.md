@@ -143,11 +143,11 @@ environment's tailnet peer. See `dev/SANDBOX-DAEMON.md`.
 
 The in-repo defense-in-depth layer around sandbox runtime profiles. Managed
 runtime profiles are `standard` (Codewire's own Cloud Hypervisor VM runtime
-inside the Pod; default hosted runtime, `#6817`), `commodity` (legacy Kata +
-Cloud Hypervisor), `confidential` (Kata + QEMU-SNP), and `gvisor` (target, not
-shipped, `#6935`: organization opt-in, discounted `runsc` user-space kernel
-tier with no Docker and no `/dev/kvm`). `runc` and `none` are diagnostic or
-bootstrap only for managed sandboxes.
+inside the Pod; default hosted runtime, `#6817`), `confidential` (SEV-SNP TEE
+runtime), and `gvisor` (target, not shipped, `#6935`: organization opt-in,
+discounted `runsc` user-space kernel tier with no Docker and no `/dev/kvm`).
+The legacy `commodity` (Kata + Cloud Hypervisor) runtime is retired (`#7506`).
+`runc` and `none` are diagnostic or bootstrap only for managed sandboxes.
 
 ## Codewire Mesh
 

@@ -32,9 +32,9 @@ orchestration, which this document describes for the hosted platform.
    agent-sandbox controller (kubernetes-sigs) -> Pod
             |
    RuntimeClass from the runtime profile
-     standard: Codewire VM (Cloud Hypervisor)   legacy commodity: Kata + CLH   confidential: Kata + QEMU-SNP
+     standard: Codewire VM (Cloud Hypervisor)   gvisor: runsc   confidential: SEV-SNP VM
             |
-   Pod: workspace container (standard: pod-runtime VM; legacy commodity: workspace + dind)
+   Pod: workspace container (standard: pod-runtime VM; gvisor: runsc container)
 ```
 
 Services, all in `crates/` (see `crates/README.md` for the full map):
@@ -102,13 +102,13 @@ defaults (`SANDBOX_RUNTIME_CONFIG_JSON` `default_profile`, or legacy
 - `standard`: Codewire's own Cloud Hypervisor VM runtime inside a non-root
   container; the default profile for all organizations in Dev and Production
   (#6817).
-- `commodity`: legacy Kata Containers with Cloud Hypervisor (`kata-clh`), kept
-  for existing `commodity` Sandboxes and custom images without a `standard`
-  disk.
-- `confidential`: Kata with QEMU-SNP on SNP-capable nodes; attestation and
-  secret release are separate gates.
+- `gvisor`: gVisor (`runsc`) user-space kernel tier (organization opt-in,
+  #6935); no Docker and no `/dev/kvm`.
+- `confidential`: SEV-SNP confidential runtime on SNP-capable nodes;
+  attestation and secret release are separate gates.
 - `runc` / `none`: diagnostics only; managed creation refuses them unless
   `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`.
+- (`commodity`, the legacy Kata + Cloud Hypervisor profile, is retired; #7506.)
 
 See [dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md](dev/CODEWIRE-GUARD-RUNTIME-PROFILES.md).
 

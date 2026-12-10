@@ -15,15 +15,16 @@ itself a runtime or a CRI handler.
 | `runc` | `runc` | containerd runc | diagnostic/bootstrap only | baseline Kubernetes container isolation only |
 | `standard` | `standard` | Codewire's own VM runtime (Cloud Hypervisor inside a non-root container) | default hosted runtime (Dev and Production, #6817) | VM boundary whose VM process is itself confined to a container with no capabilities; claims no secrecy from the host's root |
 | `gvisor` | `gvisor` | gVisor (`runsc` user-space Sentry kernel, `systrap` platform) | target, organization opt-in (#6935) | user-space syscall-interception boundary without a hardware VM or `/dev/kvm`; no Docker; claims no secrecy from the host's root |
-| `commodity` | `commodity` | Kata + Cloud Hypervisor through `kata-clh` | legacy compatibility (existing Sandboxes and custom images) | VM boundary and defense in depth; no CoCo/SNP/TDX host-root secrecy |
 | `confidential` | `confidential` | Kata + QEMU-SNP (`kata-qemu-snp`); migrating to Codewire's own Cloud Hypervisor SEV-SNP `pod-runtime` + Trustee (#76, #2321) | host/SNP proof in progress | hardware TEE boundary; untrusted-host `pod-runtime` + Trustee attestation and secret-release gates |
+
+The legacy `commodity` (Kata + Cloud Hypervisor) profile is retired (#7506).
 
 ["The `standard` profile"](#the-standard-profile) below has `standard`'s rules,
 and ["The `gvisor` profile"](#the-gvisor-profile) has `gvisor`'s rules.
 
 There are no accepted alias profile names. Backend choices such as Cloud
 Hypervisor, SNP, TDX, CoCo guest-components, Trustee, and KBS are
-implementation details under `commodity` or `confidential`, not
+implementation details under `standard` or `confidential`, not
 `SANDBOX_RUNTIME_PROFILE` values.
 
 ## Configuration
@@ -36,18 +37,17 @@ SANDBOX_RUNTIME_PROFILE=standard
 SANDBOX_DOCKER_MODE=profile-default
 ```
 
-Managed environment creation accepts `standard`, `commodity` or `confidential`.
+Managed environment creation accepts `standard`, `gvisor`, or `confidential`
+(`commodity` is retired, #7506).
 It accepts `none` or `runc` only with `SANDBOX_ALLOW_DIAGNOSTIC_RUNTIME=true`.
 `standard` (#5602, #6817) also needs its runtime image, workspace image disk(s)
 (via `SANDBOX_RUNTIME_CONFIG_JSON` or legacy `SANDBOX_STANDARD_*`), and hosted
 egress on; without them orchestration stops at startup
-([docs/CONFIGURATION.md](../CONFIGURATION.md)). On `standard`, an environment
-whose image does not have the digest of the workspace image the disk was
-built from (a user's own image, or a workspace image whose disk has not been
-published) is created on `commodity`. Empty and
-unknown profiles are always rejected. The diagnostic override flag is for
-local-kind and explicit diagnostics only; it must not be enabled in the normal
-managed sandbox path.
+([docs/CONFIGURATION.md](../CONFIGURATION.md)). Arbitrary OCI images run on
+`standard` via `standard.allow_arbitrary_images` and never fall back to
+`commodity`. Empty, retired (`commodity`), and unknown profiles are rejected.
+The diagnostic override flag is for local-kind and explicit diagnostics only;
+it must not be enabled in the normal managed sandbox path.
 
 `SANDBOX_RUNTIME_PROFILE` is the sole runtime selector. The renderer derives
 the Kubernetes RuntimeClass from it; there is no separate runtime-class input
