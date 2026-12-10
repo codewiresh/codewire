@@ -2059,7 +2059,7 @@ run_paths_case cli_deploy_assets pull_request refs/pull/1515/head false \
 run_paths_case runtime_dev_tooling pull_request refs/pull/1516/head false \
   'policy dev_smoke_script_tests security security_js' \
   scripts/runtime/dev/measure-dev-commodity-overhead.sh \
-  scripts/runtime/dev/smoke-dev-commodity.sh \
+  scripts/runtime/dev/smoke-dev.sh \
   scripts/runtime/kata/kata-genpolicy.sh
 run_paths_case runtime_docker_store_journey pull_request refs/pull/3960/head false \
   'policy dev_smoke_script_tests security security_js' \
@@ -2074,7 +2074,7 @@ run_paths_case runtime_dind_storage_probe pull_request refs/pull/3960/head false
 # smoke script family (codewire#3827).
 run_paths_case runtime_transport_smokes pull_request refs/pull/3827/head false \
   'confidential_script_tests dev_smoke_script_tests go_consumer_interop go_support policy release security security_js' \
-  scripts/ci/verify/runtime-dev-commodity-smoke.sh \
+  scripts/ci/verify/runtime-dev-smoke.sh \
   scripts/runtime/dev/smoke-dev-transport-matrix.sh \
   scripts/runtime/dev/smoke-dev-candidate.sh \
   scripts/runtime/tests/test-smoke-dev-transport-matrix.sh
@@ -2559,7 +2559,7 @@ run_paths_case ws17_wi_c3 pull_request refs/pull/173/head false \
   scripts/ci/tests/test-retired-local-sdk-contract.sh \
   scripts/ci/verify/smoke-prod.sh \
   scripts/runtime/dev/measure-dev-commodity-overhead.sh \
-  scripts/runtime/dev/smoke-dev-commodity.sh
+  scripts/runtime/dev/smoke-dev.sh
 run_paths_case tag push refs/tags/v1.2.3 false \
   'deploy go_consumer_interop go_support release confidential_script_tests' docs/tag-path-is-ignored.md
 

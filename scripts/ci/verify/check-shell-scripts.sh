@@ -114,7 +114,7 @@ readonly SHELLCHECK_MEASURED_COST_MS='
 4600 scripts/runtime/tests/test-provider-anthropic-smoke.sh
 4300 scripts/runtime/tests/test-provider-ssh-smoke.sh
 3800 scripts/ci/verify/smoke-native-local-environment.sh
-3800 scripts/runtime/dev/smoke-dev-commodity.sh
+3800 scripts/runtime/dev/smoke-dev.sh
 3000 scripts/ci/tests/test-workspace-cache.sh
 2100 scripts/dev/kind/deploy-service.sh
 1700 scripts/dev/kind/trust-roots.sh

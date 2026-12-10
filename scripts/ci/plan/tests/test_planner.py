@@ -2186,7 +2186,7 @@ class PlannerFixtureTests(unittest.TestCase):
             "scripts/ci/images/run-rust-build.sh": runtime_cw,
             "scripts/dev/build-cw.py": runtime_cw,
             "scripts/ci/verify/verify-workspace-image.sh": {"workspace_image_verification"},
-            "scripts/runtime/dev/smoke-dev-commodity.sh": {"dev_acceptance_harness"},
+            "scripts/runtime/dev/smoke-dev.sh": {"dev_acceptance_harness"},
             "scripts/ci/release/package-cli.sh": {"cw_cli_release_assets"},
         }
         for path, expected in cases.items():

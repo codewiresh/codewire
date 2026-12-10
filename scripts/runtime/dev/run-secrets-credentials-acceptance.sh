@@ -408,7 +408,7 @@ start_fixed_child() {
         EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
         SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
-        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
           --only application-secrets-all-scopes
       ;;
@@ -421,7 +421,7 @@ start_fixed_child() {
         EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
         SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
-        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
           --only ux-walkthrough-core
       ;;
@@ -434,7 +434,7 @@ start_fixed_child() {
         EXPECTED_CODEWIRE_ORGANIZATION_ID="${EXPECTED_CODEWIRE_ORGANIZATION_ID:-}" \
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
         SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
-        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" \
           --only application-secrets-all-scopes-lifecycle
       ;;
@@ -460,7 +460,7 @@ start_fixed_child() {
         XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
         SMOKE_TMP_PARENT="${SMOKE_TMP_PARENT:-}" \
         CODEWIRE_ADMIN_OAUTH_CONFIG_DIR="$ACCEPTANCE_PROVIDER_SSH_FRESH_OAUTH_CONFIG_DIR" \
-        "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+        "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
           --admin-oidc --cw-bin "$ACCEPTANCE_NORMAL_CW_BIN" --only provider-ssh
       ;;
     dev-initial-private-checkout)

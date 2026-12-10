@@ -4,7 +4,7 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck disable=SC1091 # The tested script is sourced without its main entrypoint.
-source "$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
 REAL_CW="$(declare -f cw)"
 REAL_CW_WITH_TIMEOUT="$(declare -f cw_with_timeout)"
 mkdir -p "$REPO_ROOT/.tmp"
@@ -524,7 +524,7 @@ bash -c '
   set -- --admin-oidc --only application-secrets-all-scopes
   source "$smoke"
   [[ "$SMOKE_AUTH_MODE" == admin-oidc && "${SMOKE_ONLY_PHASES[*]}" == application-secrets-all-scopes ]]
-' _ "$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh" ||
+' _ "$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh" ||
   fail 'all-scope phase was not accepted by the public option parser'
 pass
 SMOKE_ONLY_PHASES=(application-secrets-all-scopes exec)
@@ -1373,7 +1373,7 @@ pass
 # one EXIT-handler line. The deploy relay repeats only this closed stage set,
 # so a new stage lands in codewire/deploy's acceptance_stages first
 # (udp-relay: codewire#3827).
-SMOKE_SOURCE="$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+SMOKE_SOURCE="$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
 expected_stages='setup principal oauth-login oauth-principal oauth-cleanup app-prepare app-create app-source-a app-source-b app-source-clear app-cleanup provider-ssh-prepare provider-ssh-cleanup create-environment wait-environment kube-assertions cw-run kube exec coco docker doctor ssh direct-udp udp-relay tailnet-ssh derp-ssh websocket-ssh host-key ssh-burst app-preview resize-guest application-secrets application-secrets-all-scopes provider-ssh'
 declared_stages="$(awk '/^smoke_stage\(\) \{/,/^}/' "$SMOKE_SOURCE" | sed -n 's/^ *\([a-z][a-z|-]*\))$/\1/p' | tr '|' ' ')"
 [[ "$declared_stages" == "$expected_stages" ]] || fail 'acceptance stage set changed without its relay contract'

@@ -4,7 +4,7 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck disable=SC1091 # The guarded product script is sourced without running main.
-source "$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cw-provider-ssh-tests.XXXXXXXX")"
 TEST_OWNER="$BASHPID"
 trap 'if [[ "$BASHPID" == "$TEST_OWNER" ]]; then rm -rf -- "$TEST_ROOT"; fi' EXIT

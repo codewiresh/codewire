@@ -120,7 +120,7 @@ rg -F -- '--source-sha' "$RESOLVER" >/dev/null
 
 forward_dir="$(mktemp -d "$ROOT/.tmp/confidential-smoke-forwarding.XXXXXX")"
 mkdir -p "$forward_dir/root/scripts/runtime/dev"
-cat >"$forward_dir/root/scripts/runtime/dev/smoke-dev-commodity.sh" <<'EOF'
+cat >"$forward_dir/root/scripts/runtime/dev/smoke-dev.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 {
@@ -135,7 +135,7 @@ set -euo pipefail
   printf 'args=%s\n' "$*"
 } >"${FORWARD_CAPTURE:?}"
 EOF
-chmod 0755 "$forward_dir/root/scripts/runtime/dev/smoke-dev-commodity.sh"
+chmod 0755 "$forward_dir/root/scripts/runtime/dev/smoke-dev.sh"
 # The smoke identity wrapper: records that it ran, then execs its command.
 cat >"$forward_dir/root/scripts/runtime/dev/with-dev-smoke-auth.sh" <<'EOF'
 #!/usr/bin/env bash

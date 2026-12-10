@@ -6299,7 +6299,7 @@ The full matrix additionally requires separate explicit
 Actual Dev children require `CODEWIRE_SERVER_URL` and
 `EXPECTED_CODEWIRE_DEV_SERVER_URL`. The Dev provider-SSH child also uses the
 existing topology variables required by
-`scripts/ci/verify/runtime-dev-commodity-smoke.sh`: `KUBECONFIG`, `KUBE_CONTEXT`,
+`scripts/ci/verify/runtime-dev-smoke.sh`: `KUBECONFIG`, `KUBE_CONTEXT`,
 `CODEWIRE_SERVER_NAMESPACE`, `SANDBOX_NAMESPACE`, `EXPECTED_NODE`,
 `EXPECTED_TAILNET_PATH_TRANSPORT`,
 `EXPECTED_TAILNET_PEER_RELAY_ENDPOINT`, `EXPECTED_UDP_RELAY_BIND_ADDRS`,

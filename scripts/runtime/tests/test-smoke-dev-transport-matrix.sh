@@ -470,8 +470,8 @@ TOOLS="$TEST_TMP/tools"
 mkdir -p "$REAL_ROOT/scripts/runtime/dev" "$REAL_ROOT/scripts/ci/verify" "$TOOLS"
 cp "$MATRIX" "$REAL_ROOT/scripts/runtime/dev/smoke-dev-transport-matrix.sh"
 cp "$ROOT/scripts/runtime/dev/smoke-dev-candidate.sh" "$REAL_ROOT/scripts/runtime/dev/smoke-dev-candidate.sh"
-cp "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" "$REAL_ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh"
-cat >"$REAL_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh" <<'EOF'
+cp "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" "$REAL_ROOT/scripts/ci/verify/runtime-dev-smoke.sh"
+cat >"$REAL_ROOT/scripts/runtime/dev/smoke-dev.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state="${FAKE_STATE:?}"
@@ -493,7 +493,7 @@ printf 'websocket-ssh-ok\n' >"$evidence/ssh-websocket.out"
 printf '[runtime-smoke] environment id env-0123\n' >&2
 printf '[runtime-smoke] kept evidence directory %s\n' "$evidence" >&2
 EOF
-chmod 0755 "$REAL_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+chmod 0755 "$REAL_ROOT/scripts/runtime/dev/smoke-dev.sh"
 for tool in bash env timeout jq awk sed grep date mktemp basename dirname tr cut cat \
     chmod mkdir rm cp sleep head tail sort seq id stat wc find; do
   ln -s "$(command -v "$tool")" "$TOOLS/$tool"

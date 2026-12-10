@@ -219,7 +219,7 @@ for arg in "$@"; do
   fi
 done
 
-cmd=("$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh")
+cmd=("$ROOT/scripts/runtime/dev/smoke-dev.sh")
 if [[ "$timeout_arg_seen" == "0" ]]; then
   cmd+=(--timeout-seconds "$SMOKE_TIMEOUT_SECONDS")
 fi

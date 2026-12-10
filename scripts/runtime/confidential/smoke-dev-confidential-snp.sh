@@ -545,7 +545,7 @@ run_product_command() {
   if [[ "$COCO_FULL_PRODUCT" == "1" ]]; then
     [[ -z "${SMOKE_IMAGE:-}" || "$SMOKE_IMAGE" == "$COCO_WORKSPACE_IMAGE" ]] || \
       die "full-product CoCo proof requires the workspace image derived from the active source SHA"
-    # smoke-dev-commodity.sh consumes the image through SMOKE_IMAGE; it has no
+    # smoke-dev.sh consumes the image through SMOKE_IMAGE; it has no
     # --image option.
   else
     smoke_args=(--skip-docker --skip-ssh --only kube --only exec --only coco)
@@ -592,7 +592,7 @@ run_product_command() {
     EXPECTED_KATA_COCO_TEST_RESOURCE_PATH="$COCO_TEST_RESOURCE_PATH" \
     EXPECTED_KATA_COCO_TEST_RESOURCE_CONTENT="$COCO_TEST_RESOURCE_CONTENT" \
     "$ROOT/scripts/runtime/dev/with-dev-smoke-auth.sh" -- \
-      "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh" "${smoke_args[@]}"
+      "$ROOT/scripts/runtime/dev/smoke-dev.sh" "${smoke_args[@]}"
 }
 
 run_coco_product() {

@@ -1034,7 +1034,6 @@ if [ "$event_selected" = false ]; then
       .gitea/workflows/policy-drift.yml|\
       .gitea/workflows/dev-deployment-smoke-receipt.yaml|\
       .gitea/workflows/prod-readonly-smoke.yaml|\
-      .gitea/workflows/runtime-dev-commodity-smoke.yaml|\
       .gitea/workflows/merge-check.yaml|\
       .githooks/pre-push|Makefile|scripts/dev/install-hooks.sh|scripts/dev/merge-pr.sh|\
       .config/nextest.toml|\
@@ -2370,7 +2369,7 @@ if [ "$event_selected" = false ]; then
       scripts/docs/record-readme-walkthrough.sh|\
       scripts/runtime/dev/make-dev-acceptance-unlimited.sh|\
       scripts/runtime/dev/grant-dev-walk-org-credit.sh|\
-      scripts/runtime/dev/smoke-dev-commodity.sh|\
+      scripts/runtime/dev/smoke-dev.sh|\
       scripts/runtime/dev/smoke-dev-dind-storage.sh|\
       scripts/runtime/dev/docker-store-guest.sh|\
       scripts/runtime/dev/docker-store-journey.sh|\
@@ -2427,9 +2426,9 @@ if [ "$event_selected" = false ]; then
       scripts/runtime/tests/test-secrets-credentials-acceptance-runner.sh|\
       scripts/runtime/tests/test-native-mesh-listener.py|\
       scripts/runtime/tests/fixtures/local-platform/__local-credential-authority|\
-      scripts/runtime/tests/test-smoke-dev-commodity.sh|\
+      scripts/runtime/tests/test-smoke-dev.sh|\
       scripts/runtime/tests/test-smoke-dev-application-secrets.sh|\
-      scripts/ci/verify/runtime-dev-commodity-smoke.sh|\
+      scripts/ci/verify/runtime-dev-smoke.sh|\
       scripts/ci/verify/smoke-prod.sh|scripts/runtime/tests/test-smoke-prod.sh|\
       scripts/runtime/dev/smoke-dev-transport-matrix.sh|\
       scripts/runtime/dev/smoke-dev-candidate.sh|\

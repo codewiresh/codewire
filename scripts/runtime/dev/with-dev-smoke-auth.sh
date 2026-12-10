@@ -30,7 +30,7 @@ exist, so a cw the command runs never uses the owner's saved login. The
 caller's cw profile settings (CODEWIRE_ORG, CW_*_DIR, mesh and daemon tokens)
 are removed. With no command, runs:
 
-  scripts/runtime/dev/smoke-dev-commodity.sh
+  scripts/runtime/dev/smoke-dev.sh
 
 The wrapper is intentionally non-interactive. It takes a short-lived OpenBao
 token from the workstation access client (CODEWIRE_ACCESS_CLIENT, an absolute
@@ -157,7 +157,7 @@ unset CODEWIRE_API_KEY CODEWIRE_ORG CW_HOST_DATA_DIR CW_LOCAL_MESH_STATE_DIR CW_
 export CODEWIRE_DEV_SMOKE_API_KEY EXPECTED_CODEWIRE_SMOKE_USER_EMAIL CODEWIRE_NATIVE_STATE_ROOT CW_CONFIG_DIR
 
 if [[ "${1:-}" == '--' ]]; then shift; fi
-if [[ "$#" -eq 0 ]]; then set -- "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"; fi
+if [[ "$#" -eq 0 ]]; then set -- "$ROOT/scripts/runtime/dev/smoke-dev.sh"; fi
 
 log "loaded the two Dev identity values from canonical OpenBao $OPENBAO_PATH"
 exec "$@"

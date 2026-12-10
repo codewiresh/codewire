@@ -9,7 +9,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 LP_ARGUMENTS=("$@")
 set --
 # shellcheck disable=SC1091 # Guarded entrypoint; its arguments are intentionally empty.
-source "$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
 set -- "${LP_ARGUMENTS[@]}"
 unset LP_ARGUMENTS
 

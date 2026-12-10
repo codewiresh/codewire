@@ -301,7 +301,7 @@ if [[ "${FAKE_SHELLCHECK_REPOSITORY_BASELINE:-0}" == 1 ]]; then
   select_named=false
   smoke_named=false
   named scripts/ci/select/select-verification.sh && select_named=true
-  named scripts/runtime/tests/test-smoke-dev-commodity.sh && smoke_named=true
+  named scripts/runtime/tests/test-smoke-dev.sh && smoke_named=true
   repository_findings="$(jq -cn \
     --argjson select "$select_named" --argjson smoke "$smoke_named" '
       def findings($count; $file; $code):
@@ -311,8 +311,8 @@ if [[ "${FAKE_SHELLCHECK_REPOSITORY_BASELINE:-0}" == 1 ]]; then
         findings(2; "scripts/ci/select/select-verification.sh"; 2222)
       else [] end) +
       (if $smoke then
-        findings(9; "scripts/runtime/tests/test-smoke-dev-commodity.sh"; 1090) +
-        findings(11; "scripts/runtime/tests/test-smoke-dev-commodity.sh"; 2034)
+        findings(9; "scripts/runtime/tests/test-smoke-dev.sh"; 1090) +
+        findings(11; "scripts/runtime/tests/test-smoke-dev.sh"; 2034)
       else [] end)
     ')"
 fi

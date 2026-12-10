@@ -29,4 +29,4 @@ export SMOKE_DOCKER_EGRESS_LARGE_URL
 export SMOKE_DOCKER_OOM_STRESS
 export SMOKE_APP_PREVIEW
 
-exec "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh" "$@"
+exec "$ROOT/scripts/runtime/dev/smoke-dev.sh" "$@"

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-SMOKE="$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
-WRAPPER="$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh"
+SMOKE="$ROOT/scripts/runtime/dev/smoke-dev.sh"
+WRAPPER="$ROOT/scripts/ci/verify/runtime-dev-smoke.sh"
 CANDIDATE="$ROOT/scripts/runtime/dev/smoke-dev-candidate.sh"
 mkdir -p "$ROOT/.tmp"
 TEST_TMP="$(mktemp -d "$ROOT/.tmp/codewire-dev-commodity-smoke-tests.XXXXXX")"
@@ -787,13 +787,13 @@ run_wrapper_transport_defaults_cases() {
   local out err
 
   mkdir -p "$root/scripts/ci/verify" "$root/scripts/runtime/dev" "$fake_bin"
-  cp "$WRAPPER" "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh"
-  cat >"$root/scripts/runtime/dev/smoke-dev-commodity.sh" <<'EOF'
+  cp "$WRAPPER" "$root/scripts/ci/verify/runtime-dev-smoke.sh"
+  cat >"$root/scripts/runtime/dev/smoke-dev.sh" <<'EOF'
 #!/usr/bin/env bash
 printf 'transport=%s relay_matrix=%s derp=%s\n' \
   "$EXPECTED_TAILNET_PATH_TRANSPORT" "$SMOKE_PEER_RELAY_MATRIX" "$SMOKE_DERP_FALLBACK"
 EOF
-  chmod 0755 "$root/scripts/runtime/dev/smoke-dev-commodity.sh"
+  chmod 0755 "$root/scripts/runtime/dev/smoke-dev.sh"
   cat >"$fake_bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -811,23 +811,23 @@ EOF
     SMOKE_SKIP_KUBE=1
   )
   out="$(env -u EXPECTED_TAILNET_PATH_TRANSPORT -u SMOKE_PEER_RELAY_MATRIX -u SMOKE_DERP_FALLBACK \
-    "${app_env[@]}" "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh" 2>/dev/null)" ||
+    "${app_env[@]}" "$root/scripts/ci/verify/runtime-dev-smoke.sh" 2>/dev/null)" ||
     fail "wrapper with default transport inputs failed"
   [[ "$out" == 'transport=direct_udp relay_matrix=1 derp=1' ]] ||
     fail "wrapper defaults do not assert direct UDP, the UDP relay and DERP: $out"
   out="$(env "${app_env[@]}" EXPECTED_TAILNET_PATH_TRANSPORT=peer_relay SMOKE_PEER_RELAY_MATRIX=0 \
-    "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh" 2>/dev/null)" ||
+    "$root/scripts/ci/verify/runtime-dev-smoke.sh" 2>/dev/null)" ||
     fail "wrapper refused the relay-only assertion"
   [[ "$out" == 'transport=peer_relay relay_matrix=0 derp=1' ]] ||
     fail "wrapper did not keep the relay-only assertion selectable: $out"
   err="$TEST_TMP/wrapper-invalid.err"
   if env "${app_env[@]}" SMOKE_PEER_RELAY_MATRIX=yes \
-    "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh" >/dev/null 2>"$err"; then
+    "$root/scripts/ci/verify/runtime-dev-smoke.sh" >/dev/null 2>"$err"; then
     fail "wrapper accepted SMOKE_PEER_RELAY_MATRIX=yes"
   fi
   grep -Fq 'SMOKE_PEER_RELAY_MATRIX must be 0 or 1' "$err" || fail "wrapper did not name the bad relay switch"
   if env "${app_env[@]}" EXPECTED_TAILNET_PATH_TRANSPORT=relay \
-    "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh" >/dev/null 2>"$err"; then
+    "$root/scripts/ci/verify/runtime-dev-smoke.sh" >/dev/null 2>"$err"; then
     fail "wrapper accepted EXPECTED_TAILNET_PATH_TRANSPORT=relay"
   fi
 
@@ -861,7 +861,7 @@ EOF
       EXPECTED_TAILNET_DIRECT_UDP_LB_IP=192.0.2.10 \
       EXPECTED_TAILNET_DIRECT_UDP_TRANSPORT_ZONE=zone-a \
       EXPECTED_RUNTIME_TRANSPORT_REGION=region-a \
-      "$root/scripts/ci/verify/runtime-dev-commodity-smoke.sh" >/dev/null 2>"$err"; then
+      "$root/scripts/ci/verify/runtime-dev-smoke.sh" >/dev/null 2>"$err"; then
       [[ "$vip" == 192.0.2.10 ]] || fail "direct_udp wrapper accepted a transport zone without the direct-UDP VIP"
     else
       [[ "$vip" == 192.0.2.11 ]] || {

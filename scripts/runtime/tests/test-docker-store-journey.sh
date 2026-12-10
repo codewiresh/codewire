@@ -14,7 +14,7 @@ fail() { printf 'docker-store journey tests: %s\n' "$*" >&2; exit 1; }
 cat >"$TEST_TMP/host-fixture.sh" <<'FIXTURE'
 set -euo pipefail
 set --
-source "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$ROOT/scripts/runtime/dev/smoke-dev.sh"
 ENV_ID=source123
 DOCKER_STORE_SOURCE_ID=source123
 SMOKE_EXISTING_ENV_ID=''
@@ -381,7 +381,7 @@ if [[ -n "${EXPLICIT_RUNTIME:-}" ]]; then
 else
   unset EXPECTED_RUNTIME_CLASS
 fi
-source "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$ROOT/scripts/runtime/dev/smoke-dev.sh"
 ENV_ID=source123
 if [[ -n "${RUNTIME:-}" ]]; then
   EXPECTED_RUNTIME_CLASS="$RUNTIME"
@@ -435,7 +435,7 @@ printf 'docker-store test: normal commodity, standard, confidential, auto-detect
 rc=0
 bash -ec '
   set --
-  source "$ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+  source "$ROOT/scripts/runtime/dev/smoke-dev.sh"
   TMPDIR_SMOKE="$TEST_TMP/work"
   mkdir -p "$TMPDIR_SMOKE"
   ENV_ID=source123

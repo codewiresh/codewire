@@ -7,7 +7,7 @@ CHECKOUT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 checkout_load_definitions() {
   # No positional arguments: do not run the commodity parser/main journey.
   # shellcheck disable=SC1091
-  source "$CHECKOUT_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+  source "$CHECKOUT_ROOT/scripts/runtime/dev/smoke-dev.sh"
 }
 checkout_load_definitions
 CHECKOUT_ATTEMPTED=0

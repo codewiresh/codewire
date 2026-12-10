@@ -168,10 +168,10 @@ source "$ROOT/scripts/runtime/dev/docker-store-journey.sh"
 usage() {
   cat <<'USAGE'
 Usage:
-  CODEWIRE_DEV_SMOKE_API_KEY=... scripts/runtime/dev/smoke-dev-commodity.sh [options]
+  CODEWIRE_DEV_SMOKE_API_KEY=... scripts/runtime/dev/smoke-dev.sh [options]
 
 For local runs, prefer:
-  scripts/runtime/dev/with-dev-smoke-auth.sh scripts/runtime/dev/smoke-dev-commodity.sh [options]
+  scripts/runtime/dev/with-dev-smoke-auth.sh scripts/runtime/dev/smoke-dev.sh [options]
 
 Options:
   --name NAME              Environment name (default: commodity-<utc timestamp>)

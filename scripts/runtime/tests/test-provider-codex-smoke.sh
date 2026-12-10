@@ -3,7 +3,7 @@
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 # shellcheck disable=SC1091 # Guarded parent supplies public helper definitions.
-source "$REPO_ROOT/scripts/runtime/dev/smoke-dev-commodity.sh"
+source "$REPO_ROOT/scripts/runtime/dev/smoke-dev.sh"
 # shellcheck disable=SC1091 # This test owns the dedicated new helper surface.
 source "$REPO_ROOT/scripts/runtime/dev/provider-codex-smoke.sh"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cw-provider-codex-tests.XXXXXXXX")"

@@ -215,7 +215,7 @@ before the command runs, and need no browser login:
 
 ```bash
 scripts/runtime/dev/with-dev-smoke-auth.sh \
-  scripts/runtime/dev/smoke-dev-commodity.sh --only docker-store --skip-kube
+  scripts/runtime/dev/smoke-dev.sh --only docker-store --skip-kube
 ```
 
 This creates a fresh disposable environment, proves Docker state across a

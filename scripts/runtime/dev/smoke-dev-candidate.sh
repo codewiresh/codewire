@@ -1208,7 +1208,7 @@ run_smoke() {
   fi
 
   log "running commodity smoke in sandbox namespace $namespace"
-  "$ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" "${SMOKE_ARGS[@]}"
+  "$ROOT/scripts/ci/verify/runtime-dev-smoke.sh" "${SMOKE_ARGS[@]}"
 }
 
 main() {

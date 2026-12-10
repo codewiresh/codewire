@@ -45,7 +45,7 @@ case "$0" in
       label=local-platform
     fi
     ;;
-  */runtime-dev-commodity-smoke.sh)
+  */runtime-dev-smoke.sh)
     case " $* " in
       *' --only application-secrets-all-scopes '*) label=dev-application-all-scopes ;;
       *' --only provider-ssh '*) label=dev-provider-ssh ;;
@@ -156,7 +156,7 @@ chmod 0755 "$FAKE_ROOT/child-stub"
 for child in \
     "$FAKE_ROOT/scripts/runtime/dev/smoke-local-platform-sources.sh" \
     "$FAKE_ROOT/scripts/runtime/dev/smoke-dev-initial-private-checkout.sh" \
-    "$FAKE_ROOT/scripts/ci/verify/runtime-dev-commodity-smoke.sh" \
+    "$FAKE_ROOT/scripts/ci/verify/runtime-dev-smoke.sh" \
     "$FAKE_ROOT/scripts/ci/verify/smoke-native-local-environment.sh"; do
   cp "$FAKE_ROOT/child-stub" "$child"
 done
