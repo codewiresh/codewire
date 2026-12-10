@@ -13,7 +13,7 @@ use super::RunnerError;
 use super::egress_status::EgressStatusCell;
 use super::mesh_ingress_pass::MeshIngressPass;
 use crate::mesh_ingress_ack::{MESH_INGRESS_ACK_LEN, acknowledged_sequence};
-use crate::network_worker::{LATE_STATUS_FRAME_LEN, LateStatusFrame};
+use crate::network_worker::{LATE_STATUS_FRAME_LEN, LateStatusFrame, WorkerDropFrame};
 
 const WORKER_FRAME_LEN: usize = LATE_STATUS_FRAME_LEN;
 const _: () = assert!(MESH_INGRESS_ACK_LEN == WORKER_FRAME_LEN);
@@ -51,6 +51,10 @@ impl WorkerFrames {
             self.filled = 0;
             if let Some(status) = LateStatusFrame::decode(&self.frame) {
                 egress.record(status);
+            } else if let Some(drop) = WorkerDropFrame::decode(&self.frame) {
+                egress
+                    .record_drop(drop)
+                    .map_err(|()| RunnerError::IngressControl)?;
             } else if let Some(sequence) = acknowledged_sequence(&self.frame) {
                 mesh.held(sequence)?;
             } else {
@@ -83,7 +87,9 @@ mod tests {
         KEY, closes, connection, control, ended, pass, received,
     };
     use super::*;
+    use crate::broker_control::RefusalTransport;
     use crate::mesh_ingress_ack::mesh_ingress_ack;
+    use crate::network_session::{WorkerDropReason, WorkerDropTotal};
 
     fn late_status(
         late_answers: u64,
@@ -309,6 +315,52 @@ mod tests {
             runner
                 .frames
                 .read(&runner.control, readable, &runner.egress, &mut runner.mesh),
+            Err(RunnerError::IngressControl)
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_drop_frames_accumulate_across_split_reads_and_refuse_shrinking_counts() {
+        let (runner, mut worker) = control();
+        let mut runner = Runner::new(runner);
+        let first = WorkerDropFrame {
+            reason: WorkerDropReason::SpoofedSource,
+            transport: RefusalTransport::Udp,
+            count: 4,
+        }
+        .encode();
+        runner.said(&mut worker, &first[..9]).await.unwrap();
+        assert!(runner.egress.drop_totals().is_empty());
+        runner.said(&mut worker, &first[9..]).await.unwrap();
+        assert_eq!(
+            runner.egress.drop_totals(),
+            vec![WorkerDropTotal {
+                reason: WorkerDropReason::SpoofedSource,
+                transport: RefusalTransport::Udp,
+                count: 4,
+            }]
+        );
+
+        let shrunk = WorkerDropFrame {
+            reason: WorkerDropReason::SpoofedSource,
+            transport: RefusalTransport::Udp,
+            count: 3,
+        }
+        .encode();
+        assert!(matches!(
+            runner.said(&mut worker, &shrunk).await,
+            Err(RunnerError::IngressControl)
+        ));
+
+        let mut invalid_pair = WorkerDropFrame {
+            reason: WorkerDropReason::DnsLimit,
+            transport: RefusalTransport::Dns,
+            count: 5,
+        }
+        .encode();
+        invalid_pair[9] = 1; // Tcp is invalid for DnsLimit
+        assert!(matches!(
+            runner.said(&mut worker, &invalid_pair).await,
             Err(RunnerError::IngressControl)
         ));
     }

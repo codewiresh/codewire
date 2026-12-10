@@ -31,13 +31,17 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
+pub mod drops;
 mod udp;
 pub mod udp_bridge;
 
+pub use drops::{WorkerDropReason, WorkerDropTotal, WorkerDropTotals, WorkerDropWatch};
 pub use udp_bridge::{
     MAX_UDP_BRIDGE_PAYLOAD, MAX_UDP_BRIDGE_PEERS, TAILNET_UDP_PORT, UdpBridgeAttachment,
     read_udp_bridge_frame, write_udp_bridge_frame,
 };
+
+use crate::broker_control::RefusalTransport;
 
 pub const PACKET_QUEUE: usize = 256;
 pub const MAX_INBOUND_STREAM_FLOWS: usize = 64;
@@ -234,6 +238,7 @@ where
         None,
         None,
         Some(checks),
+        None,
         ready,
     )
     .await
@@ -294,6 +299,7 @@ where
         inbound,
         None,
         None,
+        None,
         ready,
     )
     .await
@@ -326,12 +332,46 @@ where
         inbound,
         udp_bridge,
         None,
+        None,
         ready,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)] // The local entry point's plus the hosted checks.
+/// [`run_network_session_with_channels`] with monotonic worker-drop counters.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_network_session_with_drops<S, B, R>(
+    stream: S,
+    key: NetworkKey,
+    (vm_id, generation): (Uuid, u64),
+    (limits, addresses): (SessionLimits, SessionAddresses),
+    broker: Arc<B>,
+    inbound: Option<mpsc::Receiver<InboundGuestStream>>,
+    udp_bridge: Option<UdpBridgeAttachment>,
+    drops: Arc<WorkerDropTotals>,
+    ready: R,
+) -> Result<(), NetworkSessionError>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    B: EgressBroker,
+    R: FnOnce() -> io::Result<()> + Send,
+{
+    run_session(
+        stream,
+        key,
+        (vm_id, generation),
+        (limits, addresses),
+        broker,
+        inbound,
+        udp_bridge,
+        None,
+        Some(drops),
+        ready,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // The local entry point's plus the hosted checks and drop counters.
 async fn run_session<S, B, R>(
     mut stream: S,
     key: NetworkKey,
@@ -341,6 +381,7 @@ async fn run_session<S, B, R>(
     inbound: Option<mpsc::Receiver<InboundGuestStream>>,
     udp_bridge: Option<UdpBridgeAttachment>,
     hosted: Option<HostedChecks>,
+    drops: Option<Arc<WorkerDropTotals>>,
     ready: R,
 ) -> Result<(), NetworkSessionError>
 where
@@ -434,6 +475,7 @@ where
             from_stack.clone(),
         )
     });
+    let drops = drops.unwrap_or_default();
     let dispatcher = dispatch_packets(
         guest_packets,
         (stack, addresses),
@@ -443,6 +485,7 @@ where
         inbound,
         udp_bridge,
         drain,
+        drops,
     );
     tokio::pin!(reader, writer, dispatcher);
     tokio::select! {
@@ -635,6 +678,7 @@ async fn dispatch_packets<B: EgressBroker>(
     mut inbound: Option<mpsc::Receiver<InboundGuestStream>>,
     udp_bridge: Option<udp_bridge::UdpBridgeHandle>,
     mut drain: Option<oneshot::Receiver<()>>,
+    drops: Arc<WorkerDropTotals>,
 ) -> Result<(), NetworkSessionError> {
     // One catch-all listener accepts every guest connection, whatever its
     // destination; only the netstack's connection limit bounds them (#2993).
@@ -752,6 +796,7 @@ async fn dispatch_packets<B: EgressBroker>(
         };
         if let Ok(question) = parse_ipv4_dns_question(&packet, worker, DNS_MESSAGE_LIMIT) {
             if question.source.ip() != IpAddr::V4(guest) {
+                drops.record_spoofed_source(RefusalTransport::Dns);
                 continue;
             }
             // Count only questions still in flight.
@@ -763,6 +808,7 @@ async fn dispatch_packets<B: EgressBroker>(
                 }
             }
             if dns_questions.len() >= MAX_DNS_IN_FLIGHT {
+                drops.record_dns_limit();
                 let response =
                     build_ipv4_dns_response(&question, DnsAnswer::ServerFailure, 0, NETWORK_MTU)
                         .map_err(|_| NetworkSessionError::Engine)?;
@@ -785,11 +831,12 @@ async fn dispatch_packets<B: EgressBroker>(
                 .as_ref()
                 .is_some_and(|bridge| bridge.try_forward_from_guest(&packet))
             {
-                udp_refusals.refuse(&packet, &broker);
+                udp_refusals.refuse(&packet, guest, &broker, &drops);
             }
             continue;
         };
         if tcp.source.ip() != IpAddr::V4(guest) {
+            drops.record_spoofed_source(RefusalTransport::Tcp);
             continue;
         }
         if tcp.destination.ip() == IpAddr::V4(worker) {
@@ -834,6 +881,7 @@ async fn dispatch_packets<B: EgressBroker>(
             continue;
         }
         if dials.len() >= MAX_TCP_DIALS_IN_FLIGHT {
+            drops.record_dial_limit();
             continue;
         }
         dialing.insert(flow);

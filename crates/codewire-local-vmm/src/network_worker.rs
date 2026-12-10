@@ -6,6 +6,7 @@ pub use codewire_egress_worker::worker::*;
 
 use codewire_egress_worker::session::{
     InboundGuestStream, MAX_INBOUND_STREAM_FLOWS, MAX_UDP_BRIDGE_PEERS, UdpBridgeAttachment,
+    WorkerDropTotals, run_network_session_with_drops,
 };
 use std::io::{self, Read as _};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -30,9 +31,11 @@ use crate::mesh_ingress::{
 };
 
 mod control;
+mod drops;
 
 use control::run_ingress_control;
 pub(crate) use control::{LATE_STATUS_FRAME_LEN, LateStatusFrame};
+pub(crate) use drops::WorkerDropFrame;
 
 const WORKER_MESH_INGRESS_DESCRIPTOR_MARKER: u8 = b'M';
 const WORKER_UDP_BRIDGE_DESCRIPTOR_MARKER: u8 = b'U';
@@ -311,6 +314,7 @@ async fn run_prepared_product_worker<B: EgressBroker>(
     let (status_tx, status_rx) = oneshot::channel::<&'static [u8]>();
     let status = Arc::new(StdMutex::new(Some(status_tx)));
     let ready_status = Arc::clone(&status);
+    let worker_drops = WorkerDropTotals::new();
     let mut control_task = tokio::spawn(run_ingress_control(
         control,
         status_rx,
@@ -319,19 +323,26 @@ async fn run_prepared_product_worker<B: EgressBroker>(
         session.mesh_ingress_ports,
         vm_id,
         generation,
-        broker.late_answer_watch(),
+        (broker.late_answer_watch(), Some(worker_drops.watch())),
     ));
-    let session = run_host_session_with_channels(
-        network,
-        session.network_key,
-        vm_id,
-        generation,
-        session.addresses,
-        broker,
-        Some(inbound_rx),
-        session.udp_bridge,
-        move || publish_product_worker_status(&ready_status, WORKER_READY_MESSAGE),
-    );
+    let session = async move {
+        run_network_session_with_drops(
+            network,
+            session.network_key,
+            (vm_id, generation),
+            (
+                codewire_network_session::SessionLimits::LOCAL,
+                session.addresses,
+            ),
+            broker,
+            Some(inbound_rx),
+            session.udp_bridge,
+            worker_drops,
+            move || publish_product_worker_status(&ready_status, WORKER_READY_MESSAGE),
+        )
+        .await
+        .map_err(NetworkWorkerError::from)
+    };
     tokio::pin!(session);
     tokio::select! {
         result = &mut session => {
@@ -546,7 +557,7 @@ mod tests {
             Vec::new(),
             vm_id,
             generation,
-            None,
+            (None, None),
         ));
         status_tx.send(WORKER_READY_MESSAGE).unwrap();
         let mut ready = [0_u8; WORKER_READY_MESSAGE.len()];
@@ -584,7 +595,7 @@ mod tests {
             vec![guest_port],
             vm_id,
             generation,
-            None,
+            (None, None),
         ));
         status_tx.send(WORKER_READY_MESSAGE).unwrap();
         let mut ready = [0_u8; WORKER_READY_MESSAGE.len()];

@@ -9,13 +9,16 @@
 //! record: recording them is outside what the refusal log promises.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use codewire_netstack::parse_canonical_ipv4_udp_datagram;
 use tokio::task::{Id, JoinSet};
 
-use super::{EgressBroker, GUEST_IP};
+use crate::broker_control::RefusalTransport;
+
+use super::EgressBroker;
+use super::drops::WorkerDropTotals;
 
 /// Reports in flight at once, so a datagram flood spawns no more tasks than
 /// this. A report shares the broker's admission session with every TCP
@@ -36,8 +39,14 @@ pub(super) struct UdpRefusals {
 
 impl UdpRefusals {
     /// Drops `packet`, which is neither admitted DNS nor TCP, and reports it
-    /// when it is a guest datagram.
-    pub(super) fn refuse<B: EgressBroker>(&mut self, packet: &[u8], broker: &Arc<B>) {
+    /// when it is a guest datagram from `guest` (or counts a spoofed source).
+    pub(super) fn refuse<B: EgressBroker>(
+        &mut self,
+        packet: &[u8],
+        guest: Ipv4Addr,
+        broker: &Arc<B>,
+        drops: &WorkerDropTotals,
+    ) {
         while let Some(reported) = self.reports.try_join_next_with_id() {
             let id = match reported {
                 Ok((id, ())) => id,
@@ -48,9 +57,12 @@ impl UdpRefusals {
         let Ok(datagram) = parse_canonical_ipv4_udp_datagram(packet) else {
             return;
         };
+        if datagram.source.ip() != IpAddr::V4(guest) {
+            drops.record_spoofed_source(RefusalTransport::Udp);
+            return;
+        }
         let destination = datagram.destination;
-        if datagram.source.ip() != IpAddr::V4(GUEST_IP)
-            || self.destinations.len() >= MAX_UDP_REFUSALS_IN_FLIGHT
+        if self.destinations.len() >= MAX_UDP_REFUSALS_IN_FLIGHT
             || self
                 .destinations
                 .values()

@@ -9,8 +9,10 @@ use std::time::Duration;
 use codewire_egress_broker::ipc::{LateAnswerStatus, LateAnswerWatch};
 use tokio::time::Instant;
 
+use super::drops::DropReport;
 use super::*;
 use crate::mesh_ingress_ack::mesh_ingress_ack;
+use crate::network_session::WorkerDropWatch;
 
 /// The least time between two late-answer frames. The worker wakes when the
 /// broker's late answers change, and a frame goes out only when the count
@@ -23,6 +25,7 @@ const LATE_STATUS_MAGIC: &[u8; 8] = b"CWNETWL1";
 /// The broker's late answers, with a wake when they change; `None` for a
 /// broker with no deadline of its own.
 pub(super) type LateStatus = Option<LateAnswerWatch>;
+pub(super) type DropStatus = Option<WorkerDropWatch>;
 
 /// One late-answer frame: the magic, the count, and how long the broker has
 /// been refusing in milliseconds plus one, or 0 once requests are answered
@@ -106,6 +109,65 @@ async fn late_changed(late: &LateStatus) {
     }
 }
 
+/// Completes when `drops` changes; never when drop watching is absent.
+async fn drops_changed(drops: &DropStatus) {
+    match drops {
+        Some(watch) => watch.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[derive(Default)]
+struct ControlReports {
+    late: LateReport,
+    late_due: Option<Instant>,
+    drops: DropReport,
+    drops_due: Option<Instant>,
+}
+
+impl ControlReports {
+    fn next_due(&self) -> Option<Instant> {
+        match (self.late_due, self.drops_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn schedule_late(&mut self, now: Instant) {
+        self.late_due = Some(self.late.due(now));
+    }
+
+    fn schedule_drops(&mut self, now: Instant) {
+        self.drops_due = Some(self.drops.due(now));
+    }
+
+    fn take_due_frames(
+        &mut self,
+        late: &LateStatus,
+        drops: &DropStatus,
+        now: Instant,
+    ) -> Vec<[u8; LATE_STATUS_FRAME_LEN]> {
+        let mut out = Vec::new();
+        if self.late_due.is_some_and(|due| due <= now) {
+            self.late_due = None;
+            let status = late.as_ref().map(LateAnswerWatch::status);
+            if let Some(frame) = self.late.next(status, now) {
+                out.push(frame.encode());
+            }
+        }
+        if self.drops_due.is_some_and(|due| due <= now) {
+            self.drops_due = None;
+            if let Some(watch) = drops {
+                for frame in self.drops.next(&watch.totals(), now) {
+                    out.push(frame.encode());
+                }
+            }
+        }
+        out
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_ingress_control(
     control: tokio::net::UnixStream,
@@ -115,7 +177,7 @@ pub(super) async fn run_ingress_control(
     mesh_ingress_ports: Vec<u16>,
     vm_id: Uuid,
     generation: u64,
-    late: LateStatus,
+    (late, drops): (LateStatus, DropStatus),
 ) -> Result<(), NetworkWorkerError> {
     let status = status.await.map_err(|_| NetworkWorkerError::StatusIo)?;
     write_worker_control_descriptor(control.as_raw_fd(), status)
@@ -126,32 +188,32 @@ pub(super) async fn run_ingress_control(
 
     let mut mesh_receiver = MeshIngressControlReceiver::new(vm_id, generation, &mesh_ingress_ports)
         .map_err(|_| NetworkWorkerError::Protocol)?;
-    let mut reported = LateReport::default();
-    // A change seen and not yet reported: its frame waits for `due`.
-    let mut changed: Option<Instant> = None;
+    let mut reports = ControlReports::default();
     let mut frame = [0_u8; MESH_INGRESS_CONTROL_FRAME_LEN];
     let mut filled = 0;
     loop {
-        // Readiness, the watch and the sleep are all cancel-safe (a wait that
-        // doesn't finish keeps the watch's wake), and a Mesh frame's bytes
-        // are kept across wakes, so a frame is always read whole.
-        let due = changed.unwrap_or_else(Instant::now);
+        // Readiness, the watches and the sleep are all cancel-safe (a wait
+        // that doesn't finish keeps the watch's wake), and a Mesh frame's
+        // bytes are kept across wakes, so a frame is always read whole.
+        let due = reports.next_due().unwrap_or_else(Instant::now);
         let report = tokio::select! {
             readable = control.readable() => {
                 readable.map_err(|_| NetworkWorkerError::FrameIo)?;
                 false
             }
-            () = late_changed(&late), if changed.is_none() => {
-                changed = Some(reported.due(Instant::now()));
+            () = late_changed(&late), if reports.late_due.is_none() => {
+                reports.schedule_late(Instant::now());
                 continue;
             }
-            () = tokio::time::sleep_until(due), if changed.is_some() => true,
+            () = drops_changed(&drops), if reports.drops_due.is_none() => {
+                reports.schedule_drops(Instant::now());
+                continue;
+            }
+            () = tokio::time::sleep_until(due), if reports.next_due().is_some() => true,
         };
         if report {
-            changed = None;
-            let status = late.as_ref().map(LateAnswerWatch::status);
-            if let Some(status) = reported.next(status, Instant::now()) {
-                write_control_bytes(&control, &status.encode()).await?;
+            for encoded in reports.take_due_frames(&late, &drops, Instant::now()) {
+                write_control_bytes(&control, &encoded).await?;
             }
             continue;
         }

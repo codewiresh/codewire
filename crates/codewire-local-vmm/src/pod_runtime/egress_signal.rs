@@ -1,8 +1,9 @@
-//! What the Pod's own egress broker refused, told to the operator (SPEC.md
-//! "Boundary signals", #7479). The broker allows only the Pod's platform
-//! peers; a guest connection that bypasses the daemon's stream to cw-egress
-//! is refused there, into the runner's refusal log, which nothing else in a
-//! hosted Pod reads.
+//! What the Pod's own egress broker and network worker refused, told to the
+//! operator (SPEC.md "Boundary signals", #7479). The broker allows only the
+//! Pod's platform peers, behind a confined network worker that enforces the
+//! guest's source address and per-session in-flight bounds; a guest connection
+//! that bypasses the daemon's stream to cw-egress is dropped by that worker or
+//! refused into the runner's refusal log.
 //!
 //! At most every [`INTERVAL`], for each reason and transport whose total
 //! grew, one line goes to standard error:
@@ -18,16 +19,32 @@ use std::time::{Duration, Instant};
 use codewire_egress_policy::lease::RefusalReason;
 
 use crate::broker_control::{RefusalTotal, RefusalTransport};
+use crate::network_session::{WorkerDropReason, WorkerDropTotal};
 use crate::runner::RunningVm;
 
 pub(super) const MARKER: &str = "standard runtime: egress-refusal ";
 pub(super) const INTERVAL: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SignalReason {
+    Broker(RefusalReason),
+    Worker(WorkerDropReason),
+}
+
+impl SignalReason {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Broker(reason) => reason.code(),
+            Self::Worker(reason) => reason.code(),
+        }
+    }
+}
+
 /// One boot's lines: what it last wrote for each reason and transport, and
 /// when it may write again.
 pub(super) struct RefusalSignal {
     generation: u64,
-    written: BTreeMap<(RefusalReason, RefusalTransport), u64>,
+    written: BTreeMap<(SignalReason, RefusalTransport), u64>,
     next: Instant,
 }
 
@@ -46,41 +63,67 @@ impl RefusalSignal {
         if now < self.next {
             return;
         }
-        let totals = running
+        let broker_totals = running
             .egress_refusals()
             .map(|log| log.network_totals())
             .unwrap_or_default();
-        for line in self.lines(now, &totals) {
+        let worker_totals = running.worker_drop_totals();
+        for line in self.lines(now, &broker_totals, &worker_totals) {
             eprintln!("{line}");
         }
     }
 
     /// The lines for the totals that grew since the last were written, or
     /// none before [`INTERVAL`] has passed since then.
-    fn lines(&mut self, now: Instant, totals: &[RefusalTotal]) -> Vec<String> {
+    fn lines(
+        &mut self,
+        now: Instant,
+        broker_totals: &[RefusalTotal],
+        worker_totals: &[WorkerDropTotal],
+    ) -> Vec<String> {
         if now < self.next {
             return Vec::new();
         }
         self.next = now + INTERVAL;
         let mut lines = Vec::new();
-        for total in totals {
-            let written = self
-                .written
-                .entry((total.reason, total.transport))
-                .or_default();
-            let count = total.count.saturating_sub(*written);
-            if count == 0 {
-                continue;
-            }
-            *written = total.count;
-            lines.push(format!(
-                "{MARKER}{{\"generation\":{},\"reason\":\"{}\",\"transport\":\"{}\",\"count\":{count}}}",
-                self.generation,
-                total.reason.code(),
-                total.transport.code(),
-            ));
+        for total in broker_totals {
+            self.push_if_grown(
+                &mut lines,
+                SignalReason::Broker(total.reason),
+                total.transport,
+                total.count,
+            );
+        }
+        for total in worker_totals {
+            self.push_if_grown(
+                &mut lines,
+                SignalReason::Worker(total.reason),
+                total.transport,
+                total.count,
+            );
         }
         lines
+    }
+
+    fn push_if_grown(
+        &mut self,
+        lines: &mut Vec<String>,
+        reason: SignalReason,
+        transport: RefusalTransport,
+        total_count: u64,
+    ) {
+        let written = self.written.entry((reason, transport)).or_default();
+        let count = total_count.saturating_sub(*written);
+        if count == 0 {
+            return;
+        }
+        *written = total_count;
+        lines.push(format!(
+            "{MARKER}{{\"generation\":{},\"reason\":\"{}\",\"transport\":\"{}\",\"count\":{count}}}",
+            self.generation,
+            reason.code(),
+            transport.code(),
+        ));
     }
 }
 
@@ -96,8 +139,20 @@ mod tests {
         }
     }
 
+    fn worker_total(
+        reason: WorkerDropReason,
+        transport: RefusalTransport,
+        count: u64,
+    ) -> WorkerDropTotal {
+        WorkerDropTotal {
+            reason,
+            transport,
+            count,
+        }
+    }
+
     #[test]
-    fn writes_what_grew_once_per_interval_and_nothing_else() {
+    fn writes_what_grew_once_per_interval_across_broker_and_worker_totals() {
         let start = Instant::now();
         let mut signal = RefusalSignal::new(7, start);
         let protected = |count| {
@@ -108,30 +163,61 @@ mod tests {
             )
         };
         let udp = |count| total(RefusalReason::UdpNotCarried, RefusalTransport::Udp, count);
+        let spoofed = |count| {
+            worker_total(
+                WorkerDropReason::SpoofedSource,
+                RefusalTransport::Udp,
+                count,
+            )
+        };
+        let dial_limit =
+            |count| worker_total(WorkerDropReason::DialLimit, RefusalTransport::Tcp, count);
 
-        assert_eq!(signal.lines(start, &[protected(3)]), Vec::<String>::new());
         assert_eq!(
-            signal.lines(start + INTERVAL, &[protected(3), udp(1)]),
+            signal.lines(start, &[protected(3)], &[spoofed(2)]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            signal.lines(
+                start + INTERVAL,
+                &[protected(3), udp(1)],
+                &[spoofed(2), dial_limit(5)],
+            ),
             vec![
                 "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"protected_address\",\"transport\":\"tcp\",\"count\":3}",
                 "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"udp_not_carried\",\"transport\":\"udp\",\"count\":1}",
+                "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"spoofed_source\",\"transport\":\"udp\",\"count\":2}",
+                "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"dial_limit\",\"transport\":\"tcp\",\"count\":5}",
             ]
         );
-        // Not due again yet, however much was refused.
+        // Not due again yet, however much was refused or dropped.
         assert_eq!(
-            signal.lines(start + INTERVAL + Duration::from_secs(9), &[protected(500)]),
+            signal.lines(
+                start + INTERVAL + Duration::from_secs(9),
+                &[protected(500)],
+                &[spoofed(99)],
+            ),
             Vec::<String>::new()
         );
         // Due: only what grew, by how much.
         assert_eq!(
-            signal.lines(start + INTERVAL * 2, &[protected(500), udp(1)]),
+            signal.lines(
+                start + INTERVAL * 2,
+                &[protected(500), udp(1)],
+                &[spoofed(2), dial_limit(8)],
+            ),
             vec![
                 "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"protected_address\",\"transport\":\"tcp\",\"count\":497}",
+                "standard runtime: egress-refusal {\"generation\":7,\"reason\":\"dial_limit\",\"transport\":\"tcp\",\"count\":3}",
             ]
         );
         // Nothing grew: no line.
         assert_eq!(
-            signal.lines(start + INTERVAL * 3, &[protected(500), udp(1)]),
+            signal.lines(
+                start + INTERVAL * 3,
+                &[protected(500), udp(1)],
+                &[spoofed(2), dial_limit(8)],
+            ),
             Vec::<String>::new()
         );
     }
@@ -147,20 +233,30 @@ mod tests {
                 RefusalTransport::Dns,
                 4,
             )],
+            &[worker_total(
+                WorkerDropReason::DnsLimit,
+                RefusalTransport::Dns,
+                6,
+            )],
         );
-        assert_eq!(lines.len(), 1);
-        let object = lines[0]
-            .strip_prefix(MARKER)
-            .expect("the line starts with the marker");
-        let value: serde_json::Value = serde_json::from_str(object).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "generation": 2,
-                "reason": "name_not_allowed",
-                "transport": "dns",
-                "count": 4,
-            })
-        );
+        assert_eq!(lines.len(), 2);
+        for (line, expected_reason, expected_count) in [
+            (&lines[0], "name_not_allowed", 4),
+            (&lines[1], "dns_limit", 6),
+        ] {
+            let object = line
+                .strip_prefix(MARKER)
+                .expect("the line starts with the marker");
+            let value: serde_json::Value = serde_json::from_str(object).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({
+                    "generation": 2,
+                    "reason": expected_reason,
+                    "transport": "dns",
+                    "count": expected_count,
+                })
+            );
+        }
     }
 }
