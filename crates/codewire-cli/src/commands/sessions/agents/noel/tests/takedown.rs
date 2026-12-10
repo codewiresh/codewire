@@ -40,6 +40,8 @@ pub(super) fn host(agent: AgentKind) -> Harness {
         path: root.clone(),
         created_at: created_at.clone(),
         state: "stopped".into(),
+        network: None,
+        network_access: None,
         runtime_root: Some(root),
     });
     let config = AgentConfig {

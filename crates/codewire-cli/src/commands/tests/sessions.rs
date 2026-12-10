@@ -944,6 +944,79 @@ fn host_creation_is_explicit_and_rejects_vm_or_provider_projection_options() {
         };
         assert!(validate_host_create(&create, placement).is_err());
     }
+
+    // Bare --type host attaching to a Mesh network requires explicit --access / --network-access (#7478).
+    let cli = Cli::try_parse_from([
+        "cw",
+        "create",
+        "--local",
+        "--type",
+        "host",
+        "--name",
+        "team",
+        "--network",
+        "cloud:team-net",
+    ])
+    .unwrap();
+    let placement = cli.placement().unwrap();
+    let (_, _, EnvCommand::Create(create)) = env_operation(cli) else {
+        panic!("create expected");
+    };
+    assert!(
+        validate_host_create(&create, placement)
+            .unwrap_err()
+            .to_string()
+            .contains("explicit --access")
+    );
+
+    let cli = Cli::try_parse_from([
+        "cw",
+        "create",
+        "--local",
+        "--type",
+        "host",
+        "--name",
+        "team",
+        "--access",
+        "managed",
+    ])
+    .unwrap();
+    let placement = cli.placement().unwrap();
+    let (_, _, EnvCommand::Create(create)) = env_operation(cli) else {
+        panic!("create expected");
+    };
+    assert!(
+        validate_host_create(&create, placement)
+            .unwrap_err()
+            .to_string()
+            .contains("requires --network")
+    );
+
+    for (flag, level) in [
+        ("--access", "managed"),
+        ("--network-access", "commands"),
+        ("--access", "ports"),
+    ] {
+        let cli = Cli::try_parse_from([
+            "cw",
+            "create",
+            "--local",
+            "--type",
+            "host",
+            "--name",
+            "team",
+            "--network",
+            "cloud:team-net",
+            flag,
+            level,
+        ])
+        .unwrap();
+        let placement = cli.placement().unwrap();
+        let (_, _, EnvCommand::Create(create)) = env_operation(cli) else {
+            panic!("create expected");
+        };
+        validate_host_create(&create, placement).unwrap();
+    }
 }
 
 #[test]

@@ -502,6 +502,8 @@ async fn member_missing_owner_does_not_start_daemon() {
         path: temp.path().to_owned(),
         created_at: String::new(),
         state: "running".into(),
+        network: None,
+        network_access: None,
         runtime_root: Some(root.clone()),
     };
     assert!(custody::OwnerPin::admit(&env).await.is_err());
@@ -519,6 +521,8 @@ fn member_exact_host_uuid_never_rebinds_to_uuid_shaped_name() {
         path: PathBuf::from("/not-opened-by-selector"),
         created_at: String::new(),
         state: "running".into(),
+        network: None,
+        network_access: None,
         runtime_root: None,
     };
     let decoy = host(uuid::Uuid::new_v4().to_string(), id.clone());

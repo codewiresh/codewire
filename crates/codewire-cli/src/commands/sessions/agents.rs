@@ -5702,6 +5702,8 @@ mod tests {
                 path: temp.path().join("work"),
                 created_at: now(),
                 state: "running".into(),
+                network: None,
+                network_access: None,
                 runtime_root: Some(temp.path().to_path_buf()),
             });
             let raw_dir = agents_root.join(&driver_id);
@@ -6030,6 +6032,8 @@ for raw in sys.stdin:
             path: root.clone(),
             created_at: now(),
             state: "stopped".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(root),
         };
         let mut record =
@@ -6149,6 +6153,8 @@ for raw in sys.stdin:
             path: PathBuf::from("/workspace"),
             created_at: now(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(PathBuf::from(
                 "/state/hosts/c0ffee00-0000-4000-8000-000000000001",
             )),
@@ -6577,6 +6583,8 @@ for raw in sys.stdin:
                 path: PathBuf::from("/synthetic/project"),
                 created_at: now(),
                 state: "running".into(),
+                network: None,
+                network_access: None,
                 runtime_root,
             });
             assert!(!host.sandbox());

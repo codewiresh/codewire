@@ -372,6 +372,8 @@ mod kernel_tests {
             path: temp.path().into(),
             created_at: String::new(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(temp.path().into()),
         };
         assert!(OwnerPin::admit(&environment).await.is_err());

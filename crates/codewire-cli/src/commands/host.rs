@@ -30,6 +30,10 @@ pub(crate) struct HostEnvironment {
     pub path: PathBuf,
     pub created_at: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<String>,
     #[serde(skip)]
     pub runtime_root: Option<PathBuf>,
 }
@@ -372,7 +376,6 @@ pub(crate) fn validate_host_create(
         || args.secrets.is_some()
         || args.user_secrets.is_some()
         || args.org_secrets
-        || args.network.is_some()
         || args.no_network
         || args.write_preset
         || args.save_preset.is_some()
@@ -381,8 +384,24 @@ pub(crate) fn validate_host_create(
         || !args.labels.is_empty()
     {
         anyhow::bail!(
-            "host creation accepts --name and --path; VM, image, project, network and projection options require --type sandbox"
+            "host creation accepts --name, --path, and --network with explicit --access; VM, image, project, and projection options require --type sandbox"
         );
+    }
+    match (args.network.as_deref(), args.network_access) {
+        (Some(network), Some(_)) => {
+            if network.trim().is_empty() {
+                anyhow::bail!("--network cannot be empty");
+            }
+        }
+        (Some(_), None) => {
+            anyhow::bail!(
+                "trusted host environments attaching to a Mesh network require an explicit --access (ports, managed, or commands)"
+            );
+        }
+        (None, Some(_)) => {
+            anyhow::bail!("--network-access / --access requires --network");
+        }
+        (None, None) => {}
     }
     validate_host_name(
         args.name
@@ -409,6 +428,13 @@ pub(crate) async fn create_host_environment(args: &EnvCreateArgs) -> anyhow::Res
         path,
         created_at: Utc::now().to_rfc3339(),
         state: "running".into(),
+        network: args
+            .network
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        network_access: args.network_access.map(|access| access.as_str().to_owned()),
         runtime_root: None,
     };
     check_socket_path(&environment.root().join("daemon.sock"))?;
@@ -454,6 +480,12 @@ fn print_host_environment_info(
                 "id":environment.id,"name":environment.name,"type":"host","placement":"local",
                 "state":environment.state,"path":environment.path,"created_at":environment.created_at
             });
+            if let Some(network) = &environment.network {
+                value["network"] = serde_json::json!(network);
+            }
+            if let Some(access) = &environment.network_access {
+                value["network_access"] = serde_json::json!(access);
+            }
             if let Some(entries) =
                 attention.and_then(super::sessions::agents::managed_attention_json)
             {
@@ -468,6 +500,10 @@ fn print_host_environment_info(
                 environment.state,
                 environment.path.display()
             );
+            if let Some(network) = &environment.network {
+                let access = environment.network_access.as_deref().unwrap_or("ports");
+                println!("Mesh:        {network} ({access})");
+            }
             for row in attention
                 .map(super::sessions::agents::managed_attention_rows)
                 .unwrap_or_default()

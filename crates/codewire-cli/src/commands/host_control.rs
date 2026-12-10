@@ -271,6 +271,8 @@ mod tests {
             path: "/tmp".into(),
             created_at: String::new(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: None,
         };
         assert!(select_control_host(vec![env.clone()], &requested).is_err());
@@ -400,6 +402,8 @@ mod tests {
             path: workspace.clone(),
             created_at: String::new(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(root.clone()),
         };
         let token = "synthetic-owner-uds-host-control";
@@ -527,6 +531,8 @@ mod tests {
             path: workspace.clone(),
             created_at: String::new(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(root.clone()),
         };
         let token = "synthetic-owner-uds-host-control";

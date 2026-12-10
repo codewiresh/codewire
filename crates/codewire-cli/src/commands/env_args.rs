@@ -173,9 +173,10 @@ pub(crate) struct EnvCreateArgs {
     pub(crate) network: Option<String>,
     #[arg(
         long = "network-access",
+        visible_alias = "access",
         value_enum,
         value_name = "LEVEL",
-        help = "Narrow inbound Mesh peer access for this environment (ports, managed, commands); cannot widen above the network policy"
+        help = "Narrow inbound Mesh peer access for this environment (ports, managed, commands); required when attaching --type host to a Mesh network"
     )]
     pub(crate) network_access: Option<super::mesh_peer::MeshNetworkAccessArg>,
     #[arg(long, help = "Do not join the selected private mesh network")]

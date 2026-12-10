@@ -582,6 +582,8 @@ async fn member_helper_parent_outbox_stays_queued_without_a_stopped_or_absent_ho
             path: root.clone(),
             created_at: now(),
             state: state.into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(root.clone()),
         };
         if state == "stopped" {
@@ -1287,6 +1289,8 @@ impl Fixture {
             path: root.clone(),
             created_at: now(),
             state: "running".into(),
+            network: None,
+            network_access: None,
             runtime_root: Some(root),
         });
         fixture
