@@ -44,6 +44,10 @@ pub(crate) struct EnvironmentCreateOptions {
     pub(crate) credit_refusal: Option<crate::billing_banner::CreditRefusal>,
     /// Billing reports the organization is still waiting for cloud activation.
     pub(crate) cloud_activation_pending: bool,
+    /// Active plan resource limits for the organization, when metered.
+    pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
+    /// Cached gVisor compute discount percentage (`0..=100`).
+    pub(crate) gvisor_discount_percent: Option<u32>,
 }
 
 fn transport(state: &AppState, cookie: HeaderValue) -> BrowserTransport {
@@ -347,13 +351,22 @@ pub(crate) async fn create_options(
     // own short budget and never fails the choices.
     let tailscale_cookie = cookie.clone();
     let snapshot_cookie = cookie;
-    let (setup, sources, credit, network_policies, tailscale_connections, snapshots) = tokio::join!(
+    let (
+        setup,
+        sources,
+        billing_context,
+        gvisor_discount_percent,
+        network_policies,
+        tailscale_connections,
+        snapshots,
+    ) = tokio::join!(
         setup_client.get_environment_create_options(GetEnvironmentCreateOptionsRequest {
             org_id: org_id.to_owned(),
             ..Default::default()
         }),
         crate::environment_sources::options(state, tailscale_cookie.clone(), org_id),
-        crate::billing_connect::credit_facts(state, tailscale_cookie.clone(), org_id),
+        crate::billing_connect::create_billing_context(state, tailscale_cookie.clone(), org_id),
+        crate::public_rates::gvisor_discount_percent(state),
         crate::network_policies_connect::list(state, tailscale_cookie.clone(), org_id),
         async move {
             if tailscale_enabled {
@@ -424,9 +437,14 @@ pub(crate) async fn create_options(
         })
         .collect::<Result<Vec<_>, ConnectError>>()?;
 
-    let cloud_activation_pending = credit
-        .as_ref()
-        .is_some_and(|facts| facts.cloud_activation_pending);
+    let (credit_refusal, cloud_activation_pending, plan_limits) = match billing_context {
+        Some(ctx) => (
+            ctx.credit.create_refusal(),
+            ctx.credit.cloud_activation_pending,
+            ctx.plan_limits,
+        ),
+        None => (None, false, None),
+    };
     Ok(EnvironmentCreateOptions {
         presets,
         snapshots,
@@ -435,8 +453,10 @@ pub(crate) async fn create_options(
         preview_base_domain: validated_preview_domain(&setup.preview_base_domain),
         confidential_available,
         sources,
-        credit_refusal: credit.and_then(|facts| facts.create_refusal()),
+        credit_refusal,
         cloud_activation_pending,
+        plan_limits,
+        gvisor_discount_percent: Some(gvisor_discount_percent),
     })
 }
 

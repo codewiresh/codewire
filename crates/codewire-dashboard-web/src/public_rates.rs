@@ -20,18 +20,118 @@ const PUBLIC_RATES_TIMEOUT: Duration = Duration::from_secs(1);
 const NANO_EUR_PER_EURO: u64 = 1_000_000_000;
 const NANO_EUR_PER_CENT: u64 = 10_000_000;
 
-/// The calculator's default size, which the page prices per hour before its
-/// script runs: 2 vCPU, 8 GB of memory and 100 GB of disk.
-const DEFAULT_CPU: u64 = 2;
-const DEFAULT_MEMORY_GB: u64 = 8;
-const DEFAULT_DISK_GB: u64 = 100;
+/// The calculator's default size, matching hosted Sandbox compute defaults
+/// (`2 vCPU · 8 GiB RAM · 120 GiB disk`).
+const DEFAULT_CPU: u64 =
+    (codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES / 1_000) as u64;
+const DEFAULT_MEMORY_GB: u64 = codewire_project::compute_defaults::CLOUD_DEFAULT_MEMORY_MIB / 1_024;
+const DEFAULT_DISK_GB: u64 = codewire_project::compute_defaults::CLOUD_DEFAULT_DISK_GIB;
+const DEFAULT_GVISOR_MULTIPLIER_BPS: u32 = 5_000;
 
-/// Regular's running rates, in nano-euros per unit-hour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Public resource limits for one self-serve cloud plan (`payg`, `pro`, `max`,
+/// `ultra`), shown on `/pricing` and kept live via `GetPublicRates`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicPlanLimits {
+    pub(crate) plan_key: String,
+    pub(crate) max_concurrent_sandboxes: Option<i32>,
+    pub(crate) max_vcpu: i32,
+    pub(crate) max_memory_gib: i32,
+    pub(crate) max_disk_gib: i32,
+    pub(crate) max_team_members: Option<i32>,
+}
+
+impl PublicPlanLimits {
+    pub(crate) fn fallback_for(plan_key: &str) -> Self {
+        match plan_key {
+            "payg" => Self {
+                plan_key: "payg".to_owned(),
+                max_concurrent_sandboxes: Some(10),
+                max_vcpu: 8,
+                max_memory_gib: 16,
+                max_disk_gib: DEFAULT_DISK_GB as i32,
+                max_team_members: Some(1),
+            },
+            "pro" => Self {
+                plan_key: "pro".to_owned(),
+                max_concurrent_sandboxes: Some(50),
+                max_vcpu: 8,
+                max_memory_gib: 16,
+                max_disk_gib: DEFAULT_DISK_GB as i32,
+                max_team_members: Some(5),
+            },
+            "ultra" => Self {
+                plan_key: "ultra".to_owned(),
+                max_concurrent_sandboxes: None,
+                max_vcpu: codewire_project::compute_defaults::HOSTED_MAX_VCPU as i32,
+                max_memory_gib: codewire_project::compute_defaults::HOSTED_MAX_MEMORY_GIB as i32,
+                max_disk_gib: codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB as i32,
+                max_team_members: None,
+            },
+            _ => Self {
+                plan_key: "max".to_owned(),
+                max_concurrent_sandboxes: None,
+                max_vcpu: codewire_project::compute_defaults::HOSTED_MAX_VCPU as i32,
+                max_memory_gib: codewire_project::compute_defaults::HOSTED_MAX_MEMORY_GIB as i32,
+                max_disk_gib: codewire_project::compute_defaults::HOSTED_MAX_DISK_GIB as i32,
+                max_team_members: None,
+            },
+        }
+    }
+
+    pub(crate) fn sandboxes_card_line(&self) -> String {
+        match self.max_concurrent_sandboxes {
+            Some(limit) => format!("Up to {limit} concurrent sandboxes"),
+            None => "Unlimited concurrent sandboxes".to_owned(),
+        }
+    }
+
+    pub(crate) fn sandboxes_table_cell(&self) -> String {
+        match self.max_concurrent_sandboxes {
+            Some(limit) => format!("Up to {limit}"),
+            None => "Unlimited".to_owned(),
+        }
+    }
+
+    pub(crate) fn machine_card_line(&self) -> String {
+        format!(
+            "Up to {} vCPU · {} GB RAM · {} GB disk",
+            self.max_vcpu, self.max_memory_gib, self.max_disk_gib
+        )
+    }
+
+    pub(crate) fn machine_table_cell(&self) -> String {
+        format!(
+            "{} vCPU · {} GB · {} GB",
+            self.max_vcpu, self.max_memory_gib, self.max_disk_gib
+        )
+    }
+
+    pub(crate) fn teammates_card_line(&self) -> String {
+        match self.max_team_members {
+            Some(1) => "1 member".to_owned(),
+            Some(limit) => format!("Up to {limit} teammates"),
+            None => "Unlimited teammates".to_owned(),
+        }
+    }
+
+    pub(crate) fn teammates_table_cell(&self) -> String {
+        match self.max_team_members {
+            Some(1) => "1".to_owned(),
+            Some(limit) => format!("Up to {limit}"),
+            None => "Unlimited".to_owned(),
+        }
+    }
+}
+
+/// Regular's running rates, in nano-euros per unit-hour, plus live gVisor
+/// compute multiplier and self-serve plan limits.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rates {
     cpu: u64,
     memory: u64,
     disk: u64,
+    gvisor_compute_multiplier_bps: u32,
+    plans: Vec<PublicPlanLimits>,
 }
 
 /// The one entry the pricing page keeps: when it last asked billing, and the
@@ -47,15 +147,15 @@ impl PublicRatesCache {
         F: Future<Output = Option<Rates>>,
     {
         let mut cached = self.0.lock().await;
-        let last = match *cached {
-            Some((asked_at, rates)) if now.duration_since(asked_at) < PUBLIC_RATES_TTL => {
-                return rates;
+        let last = match cached.as_ref() {
+            Some((asked_at, rates)) if now.duration_since(*asked_at) < PUBLIC_RATES_TTL => {
+                return rates.clone();
             }
-            Some((_, rates)) => rates,
+            Some((_, rates)) => rates.clone(),
             None => None,
         };
         let rates = read().await.or(last);
-        *cached = Some((now, rates));
+        *cached = Some((now, rates.clone()));
         rates
     }
 }
@@ -68,6 +168,21 @@ pub(crate) async fn public_rates(state: &AppState) -> Option<PricingRatesView> {
         .rates(Instant::now(), || read(state))
         .await
         .map(PricingRatesView::of)
+}
+
+/// Cached gVisor compute discount percentage (`0..=100`, defaulting to `50`
+/// when billing has not answered yet), for the Create Sandbox isolation label.
+pub(crate) async fn gvisor_discount_percent(state: &AppState) -> u32 {
+    state
+        .public_rates
+        .rates(Instant::now(), || read(state))
+        .await
+        .map(|rates| discount_percent(rates.gvisor_compute_multiplier_bps))
+        .unwrap_or_else(|| discount_percent(DEFAULT_GVISOR_MULTIPLIER_BPS))
+}
+
+pub(crate) fn discount_percent(multiplier_bps: u32) -> u32 {
+    10_000_u32.saturating_sub(multiplier_bps.min(10_000)) / 100
 }
 
 async fn read(state: &AppState) -> Option<Rates> {
@@ -84,10 +199,33 @@ async fn read(state: &AppState) -> Option<Rates> {
         .await
         .ok()?
         .into_owned();
+    let gvisor_compute_multiplier_bps =
+        if response.gvisor_compute_multiplier_bps == 0 && response.plans.is_empty() {
+            DEFAULT_GVISOR_MULTIPLIER_BPS
+        } else {
+            u32::try_from(response.gvisor_compute_multiplier_bps)
+                .ok()
+                .filter(|&bps| bps <= 10_000)
+                .unwrap_or(DEFAULT_GVISOR_MULTIPLIER_BPS)
+        };
+    let plans = response
+        .plans
+        .into_iter()
+        .map(|plan| PublicPlanLimits {
+            plan_key: plan.plan_key,
+            max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
+            max_vcpu: plan.max_vcpu,
+            max_memory_gib: plan.max_memory_gib,
+            max_disk_gib: plan.max_disk_gib,
+            max_team_members: plan.max_team_members,
+        })
+        .collect();
     Some(Rates {
         cpu: u64::try_from(response.cpu_nano_eur_per_vcpu_hour).ok()?,
         memory: u64::try_from(response.memory_nano_eur_per_gib_hour).ok()?,
         disk: u64::try_from(response.disk_nano_eur_per_gib_hour).ok()?,
+        gvisor_compute_multiplier_bps,
+        plans,
     })
 }
 
@@ -105,6 +243,8 @@ pub(crate) struct PricingRatesView {
     pub(crate) memory_cost: String,
     pub(crate) disk_cost: String,
     pub(crate) total: String,
+    pub(crate) gvisor_compute_multiplier_bps: u32,
+    pub(crate) plans: Vec<PublicPlanLimits>,
 }
 
 impl PricingRatesView {
@@ -120,7 +260,17 @@ impl PricingRatesView {
             memory_cost: cost_text(memory_cost),
             disk_cost: cost_text(disk_cost),
             total: cost_text(cpu_cost + memory_cost + disk_cost),
+            gvisor_compute_multiplier_bps: rates.gvisor_compute_multiplier_bps,
+            plans: rates.plans,
         }
+    }
+
+    pub(crate) fn plan_limits(&self, plan_key: &str) -> PublicPlanLimits {
+        self.plans
+            .iter()
+            .find(|plan| plan.plan_key == plan_key)
+            .cloned()
+            .unwrap_or_else(|| PublicPlanLimits::fallback_for(plan_key))
     }
 }
 
@@ -165,6 +315,8 @@ pub(crate) fn fixture_rates() -> PricingRatesView {
         cpu: 43_800_000,
         memory: 14_100_000,
         disk: 87_000,
+        gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
+        plans: Vec::new(),
     })
 }
 
@@ -175,20 +327,29 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use codewire_proto::codewire::console::v1::GetPublicRatesResponse;
+    use codewire_proto::codewire::console::v1::{GetPublicRatesResponse, PublicPlanDefinition};
 
     use super::*;
 
-    const REGULAR: Rates = Rates {
-        cpu: 43_800_000,
-        memory: 14_100_000,
-        disk: 87_000,
-    };
-    const RAISED: Rates = Rates {
-        cpu: 50_000_000,
-        memory: 14_100_000,
-        disk: 87_000,
-    };
+    fn regular_rates() -> Rates {
+        Rates {
+            cpu: 43_800_000,
+            memory: 14_100_000,
+            disk: 87_000,
+            gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
+            plans: Vec::new(),
+        }
+    }
+
+    fn raised_rates() -> Rates {
+        Rates {
+            cpu: 50_000_000,
+            memory: 14_100_000,
+            disk: 87_000,
+            gvisor_compute_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
+            plans: Vec::new(),
+        }
+    }
 
     #[test]
     fn rates_read_exactly_in_euros() {
@@ -223,7 +384,7 @@ mod tests {
         );
         assert_eq!(
             [view.cpu_cost, view.memory_cost, view.disk_cost, view.total],
-            ["$0.0876", "$0.1128", "$0.0087", "$0.2091"]
+            ["$0.0876", "$0.1128", "$0.01044", "$0.2108"]
         );
     }
 
@@ -252,7 +413,7 @@ mod tests {
             cache
                 .rates(
                     start + Duration::from_secs(59),
-                    reader(&calls, Some(REGULAR))
+                    reader(&calls, Some(regular_rates()))
                 )
                 .await,
             None
@@ -260,9 +421,12 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             cache
-                .rates(start + PUBLIC_RATES_TTL, reader(&calls, Some(REGULAR)))
+                .rates(
+                    start + PUBLIC_RATES_TTL,
+                    reader(&calls, Some(regular_rates()))
+                )
                 .await,
-            Some(REGULAR)
+            Some(regular_rates())
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
@@ -275,28 +439,32 @@ mod tests {
         let minute = |n: u32| start + PUBLIC_RATES_TTL * n;
 
         assert_eq!(
-            cache.rates(start, reader(&calls, Some(REGULAR))).await,
-            Some(REGULAR)
+            cache
+                .rates(start, reader(&calls, Some(regular_rates())))
+                .await,
+            Some(regular_rates())
         );
         assert_eq!(
             cache
                 .rates(
                     start + Duration::from_secs(30),
-                    reader(&calls, Some(RAISED))
+                    reader(&calls, Some(raised_rates()))
                 )
                 .await,
-            Some(REGULAR)
+            Some(regular_rates())
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         for n in 1..=3 {
             assert_eq!(
                 cache.rates(minute(n), reader(&calls, None)).await,
-                Some(REGULAR)
+                Some(regular_rates())
             );
         }
         assert_eq!(
-            cache.rates(minute(4), reader(&calls, Some(RAISED))).await,
-            Some(RAISED)
+            cache
+                .rates(minute(4), reader(&calls, Some(raised_rates())))
+                .await,
+            Some(raised_rates())
         );
         assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
@@ -353,6 +521,19 @@ mod tests {
             cpu_nano_eur_per_vcpu_hour: 50_000_000,
             memory_nano_eur_per_gib_hour: 14_100_000,
             disk_nano_eur_per_gib_hour: 87_000,
+            gvisor_compute_multiplier_bps: 6_000,
+            plans: vec![PublicPlanDefinition {
+                plan_key: "pro".into(),
+                display_name: "Pro".into(),
+                monthly_price_cents: 4_000,
+                included_compute_nano_usd: 100_000_000_000,
+                max_concurrent_sandboxes: Some(75),
+                max_vcpu: 12,
+                max_memory_gib: 24,
+                max_disk_gib: 160,
+                max_team_members: Some(8),
+                ..Default::default()
+            }],
             ..Default::default()
         }))
         .await;
@@ -360,7 +541,10 @@ mod tests {
             r#"data-rate-cpu="0.05" data-rate-memory="0.0141" data-rate-disk="0.000087""#
         ));
         assert!(html.contains("$0.05 per vCPU-hour"));
-        assert!(html.contains(r#"data-pricing-cost="total">$0.2215</output>"#));
+        assert!(html.contains(r#"data-pricing-cost="total">$0.2232</output>"#));
+        assert!(html.contains("Up to 75 concurrent sandboxes"));
+        assert!(html.contains("Up to 12 vCPU · 24 GB RAM · 160 GB disk"));
+        assert!(html.contains("Up to 8 teammates"));
         assert!(!html.contains("Prices can’t be shown right now."));
 
         let html = pricing_page(None).await;

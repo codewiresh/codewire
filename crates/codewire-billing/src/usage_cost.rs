@@ -17,7 +17,7 @@ use codewire_server_core::{AppError, AppResult};
 use sqlx::PgPool;
 
 use crate::credit::{
-    BASIS_POINTS_FULL, Rates, SessionWindow, UNLIMITED_RATE_CARD, compute_multiplier_bps,
+    BASIS_POINTS_FULL, Rates, SessionWindow, UNLIMITED_RATE_CARD, compute_multiplier_bps_for,
     usage_nano_eur,
 };
 
@@ -48,25 +48,33 @@ pub struct HourCost {
 
 /// The rates the organization is charged now; zero on Unlimited.
 pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
-    let (rate_card, cpu, memory, disk, parked_storage): (String, i64, i64, i64, i64) =
-        sqlx::query_as(
-            r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
+    let (rate_card, cpu, memory, disk, parked_storage, gvisor_compute_multiplier_bps): (
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        i32,
+    ) = sqlx::query_as(
+        r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
-                  r.parked_storage_nano_eur_per_gib_hour
+                  r.parked_storage_nano_eur_per_gib_hour,
+                  r.gvisor_compute_multiplier_bps
            FROM organizations o
            JOIN billing_rate_cards r ON r.rate_card = o.rate_card
            WHERE o.id = $1"#,
-        )
-        .bind(org_id)
-        .fetch_optional(pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
+    )
+    .bind(org_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| AppError::NotFound("organization not found".into()))?;
     if rate_card == UNLIMITED_RATE_CARD {
         return Ok(Rates {
             cpu_per_vcpu_hour: 0,
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
+            gvisor_compute_multiplier_bps,
         });
     }
     Ok(Rates {
@@ -74,6 +82,7 @@ pub async fn charged_rates(pool: &PgPool, org_id: &str) -> AppResult<Rates> {
         memory_per_gib_hour: memory,
         disk_per_gib_hour: disk,
         parked_storage_per_gib_hour: parked_storage,
+        gvisor_compute_multiplier_bps,
     })
 }
 
@@ -146,7 +155,10 @@ pub async fn sandbox_costs(
             disk_gib,
             microseconds,
             paused,
-            compute_multiplier_bps: compute_multiplier_bps(&runtime_tier),
+            compute_multiplier_bps: compute_multiplier_bps_for(
+                &runtime_tier,
+                rates.gvisor_compute_multiplier_bps,
+            ),
         });
     }
     let mut costs: Vec<SandboxCost> = order
@@ -240,7 +252,10 @@ pub async fn hourly_costs(
             disk_gib,
             microseconds,
             paused,
-            compute_multiplier_bps: compute_multiplier_bps(&runtime_tier),
+            compute_multiplier_bps: compute_multiplier_bps_for(
+                &runtime_tier,
+                rates.gvisor_compute_multiplier_bps,
+            ),
         };
         match hours.last_mut() {
             Some((last, windows)) if *last == hour => windows.push(window),

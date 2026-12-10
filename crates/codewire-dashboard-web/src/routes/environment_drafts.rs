@@ -368,7 +368,9 @@ mod tests {
             async move {
                 let path = request.uri().path().to_owned();
                 calls.lock().unwrap().push(path.clone());
-                assert_eq!(request.headers()[header::COOKIE], "codewire.session_token=synthetic-session");
+                if !path.ends_with("/GetPublicRates") {
+                    assert_eq!(request.headers()[header::COOKIE], "codewire.session_token=synthetic-session");
+                }
                 assert!(!request.headers().contains_key(header::AUTHORIZATION));
                 if path == "/api/auth/get-session" {
                     if mode == "unauthenticated" { return StatusCode::UNAUTHORIZED.into_response(); }
@@ -499,8 +501,9 @@ mod tests {
                         "/ListNetworkPolicies",
                         "/ListTailscaleConnections",
                         "/ListSnapshots",
-                        // Credit, read with the choices for Create's refusal.
-                        "/GetBillingOverview"
+                        // Credit and public gVisor discount, read with the choices for Create.
+                        "/GetBillingOverview",
+                        "/GetPublicRates"
                     ]
                     .iter()
                     .any(|suffix| path.ends_with(suffix)),

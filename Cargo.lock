@@ -1489,6 +1489,7 @@ dependencies = [
  "codewire-admin-proto",
  "codewire-billing",
  "codewire-email",
+ "codewire-project",
  "codewire-proto",
  "codewire-server-core",
  "codewire-workspace-hack",

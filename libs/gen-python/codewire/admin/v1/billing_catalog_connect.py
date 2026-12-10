@@ -18,7 +18,7 @@ from connectrpc.protocol import ProtocolType
 from connectrpc.server import ConnectASGIApplication, ConnectWSGIApplication, Endpoint, EndpointSync
 from pyqwest import Client, SyncClient
 
-from .billing_catalog_pb2 import CreatePlanRequest, CreatePlanResponse, CreatePriceRequest, CreatePriceResponse, GetCatalogRequest, GetCatalogResponse, GetOrganizationDefaultCardRequest, GetOrganizationDefaultCardResponse, ListConfidentialOrganizationsRequest, ListConfidentialOrganizationsResponse, ListRateCardsRequest, ListRateCardsResponse, ListSubscriptionMigrationsRequest, ListSubscriptionMigrationsResponse, ListSystemdOrganizationsRequest, ListSystemdOrganizationsResponse, PreviewSubscriptionMigrationRequest, PreviewSubscriptionMigrationResponse, RunSubscriptionMigrationRequest, RunSubscriptionMigrationResponse, SetOrganizationBillingExemptionRequest, SetOrganizationBillingExemptionResponse, SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationConfidentialEnvironmentsResponse, SetOrganizationSystemdEnvironmentsRequest, SetOrganizationSystemdEnvironmentsResponse, SetPlanArchivedRequest, SetPlanArchivedResponse, SetPriceArchivedRequest, SetPriceArchivedResponse, UpdatePlanRequest, UpdatePlanResponse, UpdatePriceRequest, UpdatePriceResponse, UpdateRateCardRequest, UpdateRateCardResponse, UpdateSettingRequest, UpdateSettingResponse
+from .billing_catalog_pb2 import CreatePlanRequest, CreatePlanResponse, CreatePriceRequest, CreatePriceResponse, GetCatalogRequest, GetCatalogResponse, GetOrganizationDefaultCardRequest, GetOrganizationDefaultCardResponse, ListConfidentialOrganizationsRequest, ListConfidentialOrganizationsResponse, ListPlanDefinitionsRequest, ListPlanDefinitionsResponse, ListRateCardsRequest, ListRateCardsResponse, ListSubscriptionMigrationsRequest, ListSubscriptionMigrationsResponse, ListSystemdOrganizationsRequest, ListSystemdOrganizationsResponse, PreviewSubscriptionMigrationRequest, PreviewSubscriptionMigrationResponse, RunSubscriptionMigrationRequest, RunSubscriptionMigrationResponse, SetOrganizationBillingExemptionRequest, SetOrganizationBillingExemptionResponse, SetOrganizationConfidentialEnvironmentsRequest, SetOrganizationConfidentialEnvironmentsResponse, SetOrganizationSystemdEnvironmentsRequest, SetOrganizationSystemdEnvironmentsResponse, SetPlanArchivedRequest, SetPlanArchivedResponse, SetPriceArchivedRequest, SetPriceArchivedResponse, UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse, UpdatePlanRequest, UpdatePlanResponse, UpdatePriceRequest, UpdatePriceResponse, UpdateRateCardRequest, UpdateRateCardResponse, UpdateSettingRequest, UpdateSettingResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterable, Mapping
@@ -90,6 +90,12 @@ class BillingCatalogService(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     async def update_rate_card(self, request: UpdateRateCardRequest, ctx: RequestContext[UpdateRateCardRequest, UpdateRateCardResponse]) -> UpdateRateCardResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def list_plan_definitions(self, request: ListPlanDefinitionsRequest, ctx: RequestContext[ListPlanDefinitionsRequest, ListPlanDefinitionsResponse]) -> ListPlanDefinitionsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    async def update_plan_definition(self, request: UpdatePlanDefinitionRequest, ctx: RequestContext[UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse]) -> UpdatePlanDefinitionResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -295,6 +301,26 @@ class BillingCatalogServiceASGIApplication(ConnectASGIApplication[BillingCatalog
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=svc.update_rate_card,
+                ),
+                "/codewire.admin.v1.BillingCatalogService/ListPlanDefinitions": Endpoint.unary(
+                    method=MethodInfo(
+                        name="ListPlanDefinitions",
+                        service_name="codewire.admin.v1.BillingCatalogService",
+                        input=ListPlanDefinitionsRequest,
+                        output=ListPlanDefinitionsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=svc.list_plan_definitions,
+                ),
+                "/codewire.admin.v1.BillingCatalogService/UpdatePlanDefinition": Endpoint.unary(
+                    method=MethodInfo(
+                        name="UpdatePlanDefinition",
+                        service_name="codewire.admin.v1.BillingCatalogService",
+                        input=UpdatePlanDefinitionRequest,
+                        output=UpdatePlanDefinitionResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=svc.update_plan_definition,
                 ),
             },
             interceptors=interceptors,
@@ -726,6 +752,48 @@ class BillingCatalogServiceClient(ConnectClient):
             timeout_ms=timeout_ms,
         )
 
+    async def list_plan_definitions(
+        self,
+        request: ListPlanDefinitionsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListPlanDefinitionsResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListPlanDefinitions",
+                service_name="codewire.admin.v1.BillingCatalogService",
+                input=ListPlanDefinitionsRequest,
+                output=ListPlanDefinitionsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+
+    async def update_plan_definition(
+        self,
+        request: UpdatePlanDefinitionRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdatePlanDefinitionResponse:
+        return await self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdatePlanDefinition",
+                service_name="codewire.admin.v1.BillingCatalogService",
+                input=UpdatePlanDefinitionRequest,
+                output=UpdatePlanDefinitionResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+
 class BillingCatalogServiceSync(Protocol):
     def get_catalog(self, request: GetCatalogRequest, ctx: RequestContext[GetCatalogRequest, GetCatalogResponse]) -> GetCatalogResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
@@ -782,6 +850,12 @@ class BillingCatalogServiceSync(Protocol):
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
     def update_rate_card(self, request: UpdateRateCardRequest, ctx: RequestContext[UpdateRateCardRequest, UpdateRateCardResponse]) -> UpdateRateCardResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def list_plan_definitions(self, request: ListPlanDefinitionsRequest, ctx: RequestContext[ListPlanDefinitionsRequest, ListPlanDefinitionsResponse]) -> ListPlanDefinitionsResponse:
+        raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
+
+    def update_plan_definition(self, request: UpdatePlanDefinitionRequest, ctx: RequestContext[UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse]) -> UpdatePlanDefinitionResponse:
         raise ConnectError(Code.UNIMPLEMENTED, 'Not implemented')
 
 
@@ -985,6 +1059,26 @@ class BillingCatalogServiceWSGIApplication(ConnectWSGIApplication):
                         idempotency_level=IdempotencyLevel.UNKNOWN,
                     ),
                     function=service.update_rate_card,
+                ),
+                "/codewire.admin.v1.BillingCatalogService/ListPlanDefinitions": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="ListPlanDefinitions",
+                        service_name="codewire.admin.v1.BillingCatalogService",
+                        input=ListPlanDefinitionsRequest,
+                        output=ListPlanDefinitionsResponse,
+                        idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+                    ),
+                    function=service.list_plan_definitions,
+                ),
+                "/codewire.admin.v1.BillingCatalogService/UpdatePlanDefinition": EndpointSync.unary(
+                    method=MethodInfo(
+                        name="UpdatePlanDefinition",
+                        service_name="codewire.admin.v1.BillingCatalogService",
+                        input=UpdatePlanDefinitionRequest,
+                        output=UpdatePlanDefinitionResponse,
+                        idempotency_level=IdempotencyLevel.UNKNOWN,
+                    ),
+                    function=service.update_plan_definition,
                 ),
             },
             interceptors=interceptors,
@@ -1392,6 +1486,46 @@ class BillingCatalogServiceClientSync(ConnectClientSync):
                 service_name="codewire.admin.v1.BillingCatalogService",
                 input=UpdateRateCardRequest,
                 output=UpdateRateCardResponse,
+                idempotency_level=IdempotencyLevel.UNKNOWN,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+        )
+    def list_plan_definitions(
+        self,
+        request: ListPlanDefinitionsRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+        use_get: bool = False,
+    ) -> ListPlanDefinitionsResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="ListPlanDefinitions",
+                service_name="codewire.admin.v1.BillingCatalogService",
+                input=ListPlanDefinitionsRequest,
+                output=ListPlanDefinitionsResponse,
+                idempotency_level=IdempotencyLevel.NO_SIDE_EFFECTS,
+            ),
+            headers=headers,
+            timeout_ms=timeout_ms,
+            use_get=use_get,
+        )
+    def update_plan_definition(
+        self,
+        request: UpdatePlanDefinitionRequest,
+        *,
+        headers: Headers | Mapping[str, str] | None = None, 
+        timeout_ms: int | None = None,
+    ) -> UpdatePlanDefinitionResponse:
+        return self.execute_unary(
+            request=request,
+            method=MethodInfo(
+                name="UpdatePlanDefinition",
+                service_name="codewire.admin.v1.BillingCatalogService",
+                input=UpdatePlanDefinitionRequest,
+                output=UpdatePlanDefinitionResponse,
                 idempotency_level=IdempotencyLevel.UNKNOWN,
             ),
             headers=headers,

@@ -23,6 +23,15 @@ pub(crate) struct PricingTemplate {
     pub(crate) rates: Option<crate::public_rates::PricingRatesView>,
 }
 
+impl PricingTemplate {
+    pub(crate) fn plan_limits(&self, plan_key: &str) -> crate::public_rates::PublicPlanLimits {
+        match &self.rates {
+            Some(rates) => rates.plan_limits(plan_key),
+            None => crate::public_rates::PublicPlanLimits::fallback_for(plan_key),
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "privacy.html")]
 pub(crate) struct PrivacyTemplate {

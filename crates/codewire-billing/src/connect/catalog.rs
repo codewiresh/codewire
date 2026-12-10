@@ -13,17 +13,19 @@ use codewire_admin_proto::codewire::admin::v1::{
     CreatePlanResponse, CreatePriceRequest, CreatePriceResponse, GetCatalogRequest,
     GetCatalogResponse, GetOrganizationDefaultCardRequest, GetOrganizationDefaultCardResponse,
     ListConfidentialOrganizationsRequest, ListConfidentialOrganizationsResponse,
-    ListRateCardsRequest, ListRateCardsResponse, ListSubscriptionMigrationsRequest,
-    ListSubscriptionMigrationsResponse, ListSystemdOrganizationsRequest,
-    ListSystemdOrganizationsResponse, MigrationRun as ProtoMigrationRun,
-    MigrationSample as ProtoMigrationSample, OrganizationDefaultCard, PlanSpec as ProtoPlanSpec,
+    ListPlanDefinitionsRequest, ListPlanDefinitionsResponse, ListRateCardsRequest,
+    ListRateCardsResponse, ListSubscriptionMigrationsRequest, ListSubscriptionMigrationsResponse,
+    ListSystemdOrganizationsRequest, ListSystemdOrganizationsResponse,
+    MigrationRun as ProtoMigrationRun, MigrationSample as ProtoMigrationSample,
+    OrganizationDefaultCard, PlanDefinition as ProtoPlanDefinition, PlanSpec as ProtoPlanSpec,
     PreviewSubscriptionMigrationRequest, PreviewSubscriptionMigrationResponse,
     RateCard as ProtoRateCard, RunSubscriptionMigrationRequest, RunSubscriptionMigrationResponse,
     SetOrganizationBillingExemptionRequest, SetOrganizationBillingExemptionResponse,
     SetOrganizationConfidentialEnvironmentsRequest,
     SetOrganizationConfidentialEnvironmentsResponse, SetOrganizationSystemdEnvironmentsRequest,
     SetOrganizationSystemdEnvironmentsResponse, SetPlanArchivedRequest, SetPlanArchivedResponse,
-    SetPriceArchivedRequest, SetPriceArchivedResponse, SystemdOrganization, UpdatePlanRequest,
+    SetPriceArchivedRequest, SetPriceArchivedResponse, SystemdOrganization,
+    UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse, UpdatePlanRequest,
     UpdatePlanResponse, UpdatePriceRequest, UpdatePriceResponse, UpdateRateCardRequest,
     UpdateRateCardResponse, UpdateSettingRequest, UpdateSettingResponse,
 };
@@ -606,11 +608,12 @@ impl BillingCatalogService for BillingCatalogConnectService {
             &self.state.pool,
             &actor.user_id,
             rate_card,
-            catalog_admin::RateCardRates {
+            catalog_admin::RateCardUpdate {
                 cpu_nano_eur_per_vcpu_hour: request.cpu_nano_eur_per_vcpu_hour,
                 memory_nano_eur_per_gib_hour: request.memory_nano_eur_per_gib_hour,
                 disk_nano_eur_per_gib_hour: request.disk_nano_eur_per_gib_hour,
                 parked_storage_nano_eur_per_gib_hour: request.parked_storage_nano_eur_per_gib_hour,
+                gvisor_compute_multiplier_bps: request.gvisor_compute_multiplier_bps,
             },
             expected_updated_at,
         )
@@ -618,6 +621,56 @@ impl BillingCatalogService for BillingCatalogConnectService {
         .map_err(|error| rpc_app_error(&error, &ctx))?;
         connectrpc::Response::ok(UpdateRateCardResponse {
             rate_card: proto_rate_card(updated).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn list_plan_definitions(
+        &self,
+        ctx: RequestContext,
+        _request: ServiceRequest<'_, ListPlanDefinitionsRequest>,
+    ) -> ServiceResult<ListPlanDefinitionsResponse> {
+        let plans = catalog_admin::list_plan_definitions_core(&self.state.pool)
+            .await
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(ListPlanDefinitionsResponse {
+            plans: plans.into_iter().map(proto_plan_definition).collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn update_plan_definition(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, UpdatePlanDefinitionRequest>,
+    ) -> ServiceResult<UpdatePlanDefinitionResponse> {
+        let actor = auth_user(&ctx)?.clone();
+        let request = request.to_owned_message();
+        let plan_key = request.plan_key.trim();
+        validate_required(&[(plan_key, "/plan_key")])
+            .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let expected_updated_at = date_time(
+            request.expected_updated_at.as_option(),
+            "/expected_updated_at",
+        )
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let updated = catalog_admin::update_plan_definition_core(
+            &self.state.pool,
+            &actor.user_id,
+            plan_key,
+            catalog_admin::PlanDefinitionLimits {
+                max_concurrent_sandboxes: request.max_concurrent_sandboxes,
+                max_vcpu: request.max_vcpu,
+                max_memory_gib: request.max_memory_gib,
+                max_disk_gib: request.max_disk_gib,
+                max_team_members: request.max_team_members,
+            },
+            expected_updated_at,
+        )
+        .await
+        .map_err(|error| rpc_app_error(&error, &ctx))?;
+        connectrpc::Response::ok(UpdatePlanDefinitionResponse {
+            plan: proto_plan_definition(updated).into(),
             ..Default::default()
         })
     }
@@ -816,9 +869,30 @@ fn proto_rate_card(card: catalog_admin::RateCard) -> ProtoRateCard {
         memory_nano_eur_per_gib_hour: card.rates.memory_nano_eur_per_gib_hour,
         disk_nano_eur_per_gib_hour: card.rates.disk_nano_eur_per_gib_hour,
         parked_storage_nano_eur_per_gib_hour: card.rates.parked_storage_nano_eur_per_gib_hour,
+        gvisor_compute_multiplier_bps: card.rates.gvisor_compute_multiplier_bps,
         updated_at: Some(Timestamp::from_unix(
             card.updated_at.timestamp(),
             card.updated_at.timestamp_subsec_nanos() as i32,
+        ))
+        .into(),
+        ..Default::default()
+    }
+}
+
+fn proto_plan_definition(plan: catalog_admin::AdminPlanDefinition) -> ProtoPlanDefinition {
+    ProtoPlanDefinition {
+        plan_key: plan.plan_key,
+        display_name: plan.display_name,
+        monthly_price_cents: plan.monthly_price_cents,
+        included_compute_nano_usd: plan.included_compute_nano_usd,
+        max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
+        max_vcpu: plan.max_vcpu,
+        max_memory_gib: plan.max_memory_gib,
+        max_disk_gib: plan.max_disk_gib,
+        max_team_members: plan.max_team_members,
+        updated_at: Some(Timestamp::from_unix(
+            plan.updated_at.timestamp(),
+            plan.updated_at.timestamp_subsec_nanos() as i32,
         ))
         .into(),
         ..Default::default()

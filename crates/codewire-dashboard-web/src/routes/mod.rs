@@ -339,6 +339,10 @@ fn admin_routes() -> Router<AppState> {
             "/admin/pricing/_actions/update",
             post(admin::pricing::update),
         )
+        .route(
+            "/admin/pricing/_actions/update-plan",
+            post(admin::pricing::update_plan),
+        )
         .route("/admin/billing", get(slash_redirect))
         .route("/admin/billing/", get(admin::billing))
         .route(

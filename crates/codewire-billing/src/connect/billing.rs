@@ -121,11 +121,32 @@ impl BillingService for BillingConnectService {
         let rates = crate::catalog_admin::regular_rates_core(&self.state.pool)
             .await
             .map_err(|error| rpc_app_error(&error, &ctx))?;
+        let plans = crate::catalog_admin::list_plan_definitions_core(&self.state.pool)
+            .await
+            .map_err(|error| rpc_app_error(&error, &ctx))?
+            .into_iter()
+            .map(
+                |plan| codewire_proto::codewire::console::v1::PublicPlanDefinition {
+                    plan_key: plan.plan_key,
+                    display_name: plan.display_name,
+                    monthly_price_cents: plan.monthly_price_cents,
+                    included_compute_nano_usd: plan.included_compute_nano_usd,
+                    max_concurrent_sandboxes: plan.max_concurrent_sandboxes,
+                    max_vcpu: plan.max_vcpu,
+                    max_memory_gib: plan.max_memory_gib,
+                    max_disk_gib: plan.max_disk_gib,
+                    max_team_members: plan.max_team_members,
+                    ..Default::default()
+                },
+            )
+            .collect();
         connectrpc::Response::ok(GetPublicRatesResponse {
             cpu_nano_eur_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
             memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
             disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
             parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
+            gvisor_compute_multiplier_bps: rates.gvisor_compute_multiplier_bps,
+            plans,
             ..Default::default()
         })
     }

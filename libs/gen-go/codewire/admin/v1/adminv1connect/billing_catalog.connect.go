@@ -90,6 +90,12 @@ const (
 	// BillingCatalogServiceUpdateRateCardProcedure is the fully-qualified name of the
 	// BillingCatalogService's UpdateRateCard RPC.
 	BillingCatalogServiceUpdateRateCardProcedure = "/codewire.admin.v1.BillingCatalogService/UpdateRateCard"
+	// BillingCatalogServiceListPlanDefinitionsProcedure is the fully-qualified name of the
+	// BillingCatalogService's ListPlanDefinitions RPC.
+	BillingCatalogServiceListPlanDefinitionsProcedure = "/codewire.admin.v1.BillingCatalogService/ListPlanDefinitions"
+	// BillingCatalogServiceUpdatePlanDefinitionProcedure is the fully-qualified name of the
+	// BillingCatalogService's UpdatePlanDefinition RPC.
+	BillingCatalogServiceUpdatePlanDefinitionProcedure = "/codewire.admin.v1.BillingCatalogService/UpdatePlanDefinition"
 )
 
 // BillingCatalogServiceClient is a client for the codewire.admin.v1.BillingCatalogService service.
@@ -144,12 +150,20 @@ type BillingCatalogServiceClient interface {
 	// ListRateCards returns every rate card with its rates
 	// (docs/dev/BILLING.md "Prices"). It is global-admin only.
 	ListRateCards(context.Context, *connect.Request[v1.ListRateCardsRequest]) (*connect.Response[v1.ListRateCardsResponse], error)
-	// UpdateRateCard sets one rate card's four rates; metering charges them
-	// from its next draw. It is global-admin only and audited. A card changed
-	// since expected_updated_at is refused with failed_precondition, an
-	// unknown card with not_found, and a negative rate, or any rate above 0
-	// on unlimited, with invalid_argument.
+	// UpdateRateCard sets one rate card's rates and optional gVisor compute
+	// multiplier; metering charges them from its next draw. It is global-admin
+	// only and audited. A card changed since expected_updated_at is refused with
+	// failed_precondition, an unknown card with not_found, and an invalid rate
+	// or multiplier (or any rate above 0 on unlimited) with invalid_argument.
 	UpdateRateCard(context.Context, *connect.Request[v1.UpdateRateCardRequest]) (*connect.Response[v1.UpdateRateCardResponse], error)
+	// ListPlanDefinitions returns every self-serve cloud plan definition and its
+	// resource limits. It is global-admin only.
+	ListPlanDefinitions(context.Context, *connect.Request[v1.ListPlanDefinitionsRequest]) (*connect.Response[v1.ListPlanDefinitionsResponse], error)
+	// UpdatePlanDefinition updates one self-serve cloud plan's resource and
+	// concurrency limits (keeping Stripe-backed monthly price and allowance
+	// unchanged). It is global-admin only and audited. Limits must stay within
+	// the hosted platform defaults and ceilings.
+	UpdatePlanDefinition(context.Context, *connect.Request[v1.UpdatePlanDefinitionRequest]) (*connect.Response[v1.UpdatePlanDefinitionResponse], error)
 }
 
 // NewBillingCatalogServiceClient constructs a client for the
@@ -283,6 +297,19 @@ func NewBillingCatalogServiceClient(httpClient connect.HTTPClient, baseURL strin
 			connect.WithSchema(billingCatalogServiceMethods.ByName("UpdateRateCard")),
 			connect.WithClientOptions(opts...),
 		),
+		listPlanDefinitions: connect.NewClient[v1.ListPlanDefinitionsRequest, v1.ListPlanDefinitionsResponse](
+			httpClient,
+			baseURL+BillingCatalogServiceListPlanDefinitionsProcedure,
+			connect.WithSchema(billingCatalogServiceMethods.ByName("ListPlanDefinitions")),
+			connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+			connect.WithClientOptions(opts...),
+		),
+		updatePlanDefinition: connect.NewClient[v1.UpdatePlanDefinitionRequest, v1.UpdatePlanDefinitionResponse](
+			httpClient,
+			baseURL+BillingCatalogServiceUpdatePlanDefinitionProcedure,
+			connect.WithSchema(billingCatalogServiceMethods.ByName("UpdatePlanDefinition")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -307,6 +334,8 @@ type billingCatalogServiceClient struct {
 	getOrganizationDefaultCard              *connect.Client[v1.GetOrganizationDefaultCardRequest, v1.GetOrganizationDefaultCardResponse]
 	listRateCards                           *connect.Client[v1.ListRateCardsRequest, v1.ListRateCardsResponse]
 	updateRateCard                          *connect.Client[v1.UpdateRateCardRequest, v1.UpdateRateCardResponse]
+	listPlanDefinitions                     *connect.Client[v1.ListPlanDefinitionsRequest, v1.ListPlanDefinitionsResponse]
+	updatePlanDefinition                    *connect.Client[v1.UpdatePlanDefinitionRequest, v1.UpdatePlanDefinitionResponse]
 }
 
 // GetCatalog calls codewire.admin.v1.BillingCatalogService.GetCatalog.
@@ -411,6 +440,16 @@ func (c *billingCatalogServiceClient) UpdateRateCard(ctx context.Context, req *c
 	return c.updateRateCard.CallUnary(ctx, req)
 }
 
+// ListPlanDefinitions calls codewire.admin.v1.BillingCatalogService.ListPlanDefinitions.
+func (c *billingCatalogServiceClient) ListPlanDefinitions(ctx context.Context, req *connect.Request[v1.ListPlanDefinitionsRequest]) (*connect.Response[v1.ListPlanDefinitionsResponse], error) {
+	return c.listPlanDefinitions.CallUnary(ctx, req)
+}
+
+// UpdatePlanDefinition calls codewire.admin.v1.BillingCatalogService.UpdatePlanDefinition.
+func (c *billingCatalogServiceClient) UpdatePlanDefinition(ctx context.Context, req *connect.Request[v1.UpdatePlanDefinitionRequest]) (*connect.Response[v1.UpdatePlanDefinitionResponse], error) {
+	return c.updatePlanDefinition.CallUnary(ctx, req)
+}
+
 // BillingCatalogServiceHandler is an implementation of the codewire.admin.v1.BillingCatalogService
 // service.
 type BillingCatalogServiceHandler interface {
@@ -464,12 +503,20 @@ type BillingCatalogServiceHandler interface {
 	// ListRateCards returns every rate card with its rates
 	// (docs/dev/BILLING.md "Prices"). It is global-admin only.
 	ListRateCards(context.Context, *connect.Request[v1.ListRateCardsRequest]) (*connect.Response[v1.ListRateCardsResponse], error)
-	// UpdateRateCard sets one rate card's four rates; metering charges them
-	// from its next draw. It is global-admin only and audited. A card changed
-	// since expected_updated_at is refused with failed_precondition, an
-	// unknown card with not_found, and a negative rate, or any rate above 0
-	// on unlimited, with invalid_argument.
+	// UpdateRateCard sets one rate card's rates and optional gVisor compute
+	// multiplier; metering charges them from its next draw. It is global-admin
+	// only and audited. A card changed since expected_updated_at is refused with
+	// failed_precondition, an unknown card with not_found, and an invalid rate
+	// or multiplier (or any rate above 0 on unlimited) with invalid_argument.
 	UpdateRateCard(context.Context, *connect.Request[v1.UpdateRateCardRequest]) (*connect.Response[v1.UpdateRateCardResponse], error)
+	// ListPlanDefinitions returns every self-serve cloud plan definition and its
+	// resource limits. It is global-admin only.
+	ListPlanDefinitions(context.Context, *connect.Request[v1.ListPlanDefinitionsRequest]) (*connect.Response[v1.ListPlanDefinitionsResponse], error)
+	// UpdatePlanDefinition updates one self-serve cloud plan's resource and
+	// concurrency limits (keeping Stripe-backed monthly price and allowance
+	// unchanged). It is global-admin only and audited. Limits must stay within
+	// the hosted platform defaults and ceilings.
+	UpdatePlanDefinition(context.Context, *connect.Request[v1.UpdatePlanDefinitionRequest]) (*connect.Response[v1.UpdatePlanDefinitionResponse], error)
 }
 
 // NewBillingCatalogServiceHandler builds an HTTP handler from the service implementation. It
@@ -599,6 +646,19 @@ func NewBillingCatalogServiceHandler(svc BillingCatalogServiceHandler, opts ...c
 		connect.WithSchema(billingCatalogServiceMethods.ByName("UpdateRateCard")),
 		connect.WithHandlerOptions(opts...),
 	)
+	billingCatalogServiceListPlanDefinitionsHandler := connect.NewUnaryHandler(
+		BillingCatalogServiceListPlanDefinitionsProcedure,
+		svc.ListPlanDefinitions,
+		connect.WithSchema(billingCatalogServiceMethods.ByName("ListPlanDefinitions")),
+		connect.WithIdempotency(connect.IdempotencyNoSideEffects),
+		connect.WithHandlerOptions(opts...),
+	)
+	billingCatalogServiceUpdatePlanDefinitionHandler := connect.NewUnaryHandler(
+		BillingCatalogServiceUpdatePlanDefinitionProcedure,
+		svc.UpdatePlanDefinition,
+		connect.WithSchema(billingCatalogServiceMethods.ByName("UpdatePlanDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/codewire.admin.v1.BillingCatalogService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case BillingCatalogServiceGetCatalogProcedure:
@@ -639,6 +699,10 @@ func NewBillingCatalogServiceHandler(svc BillingCatalogServiceHandler, opts ...c
 			billingCatalogServiceListRateCardsHandler.ServeHTTP(w, r)
 		case BillingCatalogServiceUpdateRateCardProcedure:
 			billingCatalogServiceUpdateRateCardHandler.ServeHTTP(w, r)
+		case BillingCatalogServiceListPlanDefinitionsProcedure:
+			billingCatalogServiceListPlanDefinitionsHandler.ServeHTTP(w, r)
+		case BillingCatalogServiceUpdatePlanDefinitionProcedure:
+			billingCatalogServiceUpdatePlanDefinitionHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -722,4 +786,12 @@ func (UnimplementedBillingCatalogServiceHandler) ListRateCards(context.Context, 
 
 func (UnimplementedBillingCatalogServiceHandler) UpdateRateCard(context.Context, *connect.Request[v1.UpdateRateCardRequest]) (*connect.Response[v1.UpdateRateCardResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.BillingCatalogService.UpdateRateCard is not implemented"))
+}
+
+func (UnimplementedBillingCatalogServiceHandler) ListPlanDefinitions(context.Context, *connect.Request[v1.ListPlanDefinitionsRequest]) (*connect.Response[v1.ListPlanDefinitionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.BillingCatalogService.ListPlanDefinitions is not implemented"))
+}
+
+func (UnimplementedBillingCatalogServiceHandler) UpdatePlanDefinition(context.Context, *connect.Request[v1.UpdatePlanDefinitionRequest]) (*connect.Response[v1.UpdatePlanDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("codewire.admin.v1.BillingCatalogService.UpdatePlanDefinition is not implemented"))
 }

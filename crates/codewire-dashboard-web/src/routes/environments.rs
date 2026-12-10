@@ -396,6 +396,8 @@ impl EnvironmentSubmission {
             form_error: String::new(),
             credit_refusal: None,
             account_locked: false,
+            plan_limits: None,
+            gvisor_discount_percent: None,
         }
     }
 
@@ -2449,6 +2451,8 @@ pub(super) fn default_create_form(token: String, expanded: bool) -> EnvironmentC
         form_error: String::new(),
         credit_refusal: None,
         account_locked: false,
+        plan_limits: None,
+        gvisor_discount_percent: None,
     }
 }
 
@@ -2464,6 +2468,8 @@ pub(super) fn hydrate_options(
     form.confidential_available = options.confidential_available;
     form.credit_refusal = options.credit_refusal;
     form.account_locked |= options.cloud_activation_pending;
+    form.plan_limits = options.plan_limits;
+    form.gvisor_discount_percent = options.gvisor_discount_percent;
     let mut sources = options.sources;
     let fresh_selection = form.sources.selection.is_none() && form.draft_restore_allowed;
     sources.retain_submission(&form.sources);
@@ -3053,6 +3059,8 @@ mod tests {
                     confidential_available: false,
                     credit_refusal: None,
                     cloud_activation_pending: false,
+                    plan_limits: None,
+                    gvisor_discount_percent: None,
                 },
             );
             let html = EnvironmentCreateFormTemplate {
@@ -4450,7 +4458,7 @@ mod tests {
         assert!(html.contains(r#"<span class="cw-badge">$0.2091 / hour</span>"#));
         // A card added while the balance is empty is charged a top-up at once
         // when credit is enforced, so the panel never claims it costs nothing.
-        assert!(html.contains("100 GB disk at that price."));
+        assert!(html.contains("120 GB disk at that price."));
         assert!(!html.contains("charges nothing"));
         assert!(html.contains(
             r#"<a class="cw-button cw-button--accent" href="/test/billing/">Add a card</a>"#
@@ -5191,6 +5199,8 @@ mod tests {
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
+            plan_limits: None,
+            gvisor_discount_percent: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -5244,6 +5254,8 @@ mod tests {
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
+            plan_limits: None,
+            gvisor_discount_percent: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -5325,6 +5337,8 @@ mod tests {
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
+            plan_limits: None,
+            gvisor_discount_percent: None,
             sources: crate::view::EnvironmentSourceFieldsView {
                 application_selection_enabled: true,
                 credential_selection_enabled: true,
@@ -5565,6 +5579,8 @@ mod tests {
             confidential_available: false,
             credit_refusal: None,
             cloud_activation_pending: false,
+            plan_limits: None,
+            gvisor_discount_percent: None,
             snapshots: vec![],
             presets: vec![crate::view::EnvironmentPresetOption {
                 id: "preset-id".to_owned(),
@@ -6572,6 +6588,91 @@ mod tests {
             "Sandbox creation started."
         );
         assert_eq!(page_message("<script>"), "");
+    }
+
+    #[test]
+    fn create_form_reflects_plan_limits_and_live_gvisor_discount() {
+        let organization = test_organization();
+        let mut payg_form = default_create_form("csrf-plan".into(), true);
+        payg_form.gvisor_available = true;
+        hydrate_options(
+            &mut payg_form,
+            EnvironmentCreateOptions {
+                network_policies: None,
+                tailscale_connections: None,
+                presets: vec![],
+                snapshots: vec![],
+                sources: Default::default(),
+                preview_base_domain: String::new(),
+                confidential_available: false,
+                credit_refusal: None,
+                cloud_activation_pending: false,
+                plan_limits: Some(crate::billing_connect::PlanResourceLimits {
+                    plan_name: "Pay as you go".into(),
+                    max_vcpu: 8,
+                    max_memory_gib: 16,
+                    max_disk_gib: 120,
+                }),
+                gvisor_discount_percent: Some(50),
+            },
+        );
+        let payg_html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &payg_form,
+        }
+        .render()
+        .unwrap();
+        assert!(payg_html.contains("data-plan-limits-help"));
+        assert!(payg_html.contains(
+            "Pay as you go allows up to 8 vCPU · 16 GiB RAM · 120 GiB disk per Sandbox."
+        ));
+        assert!(payg_html.contains("<option value=\"120\" selected>120 GiB</option>"));
+        assert!(
+            payg_html
+                .contains("<option value=\"160\" disabled>160 GiB (Requires upgrade)</option>")
+        );
+        assert!(
+            payg_html
+                .contains("<option value=\"200\" disabled>200 GiB (Requires upgrade)</option>")
+        );
+        assert!(payg_html.contains("gVisor (50% off compute)"));
+
+        // Higher plans expose extended vCPU/RAM tiers up to their cap, and 0% discount shows plain gVisor.
+        let mut max_form = default_create_form("csrf-max".into(), true);
+        max_form.gvisor_available = true;
+        hydrate_options(
+            &mut max_form,
+            EnvironmentCreateOptions {
+                network_policies: None,
+                tailscale_connections: None,
+                presets: vec![],
+                snapshots: vec![],
+                sources: Default::default(),
+                preview_base_domain: String::new(),
+                confidential_available: false,
+                credit_refusal: None,
+                cloud_activation_pending: false,
+                plan_limits: Some(crate::billing_connect::PlanResourceLimits {
+                    plan_name: "Max".into(),
+                    max_vcpu: 16,
+                    max_memory_gib: 32,
+                    max_disk_gib: 200,
+                }),
+                gvisor_discount_percent: Some(0),
+            },
+        );
+        let max_html = EnvironmentCreateFormTemplate {
+            organization: &organization,
+            form: &max_form,
+        }
+        .render()
+        .unwrap();
+        assert!(max_html.contains("<option value=\"16000\">16 vCPU</option>"));
+        assert!(max_html.contains("<option value=\"32768\">32 GiB</option>"));
+        assert!(max_html.contains("<option value=\"200\">200 GiB</option>"));
+        assert!(!max_html.contains("(Requires upgrade)"));
+        assert!(max_html.contains("<option value=\"gvisor\">gVisor</option>"));
+        assert!(!max_html.contains("off compute"));
     }
 }
 

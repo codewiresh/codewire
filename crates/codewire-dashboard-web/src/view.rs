@@ -2174,11 +2174,25 @@ pub(crate) const CPU_CHOICES: &[(u32, &str)] = &[
     (4_000, "4 vCPU"),
     (8_000, "8 vCPU"),
 ];
+const CPU_CHOICES_EXTENDED: &[(u32, &str)] = &[
+    (1_000, "1 vCPU"),
+    (2_000, "2 vCPU"),
+    (4_000, "4 vCPU"),
+    (8_000, "8 vCPU"),
+    (16_000, "16 vCPU"),
+];
 pub(crate) const MEMORY_CHOICES: &[(u32, &str)] = &[
     (2_048, "2 GiB"),
     (4_096, "4 GiB"),
     (8_192, "8 GiB"),
     (16_384, "16 GiB"),
+];
+const MEMORY_CHOICES_EXTENDED: &[(u32, &str)] = &[
+    (2_048, "2 GiB"),
+    (4_096, "4 GiB"),
+    (8_192, "8 GiB"),
+    (16_384, "16 GiB"),
+    (32_768, "32 GiB"),
 ];
 /// Disk choices run up to the hosted limit of 200 GiB (#3554); 120 GiB is the
 /// default.
@@ -2204,6 +2218,8 @@ pub(crate) struct ResourceChoice {
     pub(crate) selected: bool,
     /// The one extra option for a value outside the catalog.
     pub(crate) off_catalog: bool,
+    /// True when this catalog choice exceeds the organization's active plan.
+    pub(crate) disabled: bool,
 }
 
 fn catalog_has(catalog: &[(u32, &str)], value: &str) -> bool {
@@ -2220,21 +2236,38 @@ fn resource_choices(
     current: &str,
     off_catalog_label: impl FnOnce() -> String,
 ) -> Vec<ResourceChoice> {
+    resource_choices_with_cap(catalog, current, None, off_catalog_label)
+}
+
+fn resource_choices_with_cap(
+    catalog: &[(u32, &str)],
+    current: &str,
+    plan_cap: Option<u32>,
+    off_catalog_label: impl FnOnce() -> String,
+) -> Vec<ResourceChoice> {
     let off_catalog = (!catalog_has(catalog, current)).then(|| ResourceChoice {
         value: current.to_owned(),
         label: off_catalog_label(),
         selected: true,
         off_catalog: true,
+        disabled: false,
     });
     off_catalog
         .into_iter()
-        .chain(catalog.iter().map(|(value, label)| {
-            let value = value.to_string();
+        .chain(catalog.iter().map(|(numeric, label)| {
+            let value = numeric.to_string();
+            let selected = value == current;
+            let exceeds_plan = plan_cap.is_some_and(|cap| *numeric > cap);
             ResourceChoice {
-                selected: value == current,
+                selected,
                 value,
-                label: (*label).to_owned(),
+                label: if exceeds_plan {
+                    format!("{label} (Requires upgrade)")
+                } else {
+                    (*label).to_owned()
+                },
                 off_catalog: false,
+                disabled: exceeds_plan && !selected,
             }
         }))
         .collect()
@@ -2324,6 +2357,11 @@ pub(crate) struct EnvironmentCreateFormView {
     /// The account or organization is locked (e.g. awaiting activation), so
     /// Create Sandbox renders only the lock icon and explanation with no form.
     pub(crate) account_locked: bool,
+    /// Active plan resource limits for the organization, when metered.
+    pub(crate) plan_limits: Option<crate::billing_connect::PlanResourceLimits>,
+    /// Cached gVisor compute discount percentage (`0..=100`), defaulting to
+    /// `50%` when unset.
+    pub(crate) gvisor_discount_percent: Option<u32>,
 }
 
 /// Repository rows one Create form may submit (indexes `0..MAX`). The browser
@@ -2397,21 +2435,55 @@ impl EnvironmentCreateFormView {
     }
 
     pub(crate) fn cpu_choices(&self) -> Vec<ResourceChoice> {
-        resource_choices(CPU_CHOICES, &self.cpu, || {
+        let cap = self
+            .plan_limits
+            .as_ref()
+            .map(|limits| limits.max_vcpu.saturating_mul(1_000));
+        let catalog = if cap.is_some_and(|max| max > 8_000) {
+            CPU_CHOICES_EXTENDED
+        } else {
+            CPU_CHOICES
+        };
+        resource_choices_with_cap(catalog, &self.cpu, cap, || {
             create_off_catalog_label(&self.cpu, "millicores")
         })
     }
 
     pub(crate) fn memory_choices(&self) -> Vec<ResourceChoice> {
-        resource_choices(MEMORY_CHOICES, &self.memory, || {
+        let cap = self
+            .plan_limits
+            .as_ref()
+            .map(|limits| limits.max_memory_gib.saturating_mul(1_024));
+        let catalog = if cap.is_some_and(|max| max > 16_384) {
+            MEMORY_CHOICES_EXTENDED
+        } else {
+            MEMORY_CHOICES
+        };
+        resource_choices_with_cap(catalog, &self.memory, cap, || {
             create_off_catalog_label(&self.memory, "MiB")
         })
     }
 
     pub(crate) fn disk_choices(&self) -> Vec<ResourceChoice> {
-        resource_choices(DISK_CHOICES, &self.disk, || {
+        let cap = self.plan_limits.as_ref().map(|limits| limits.max_disk_gib);
+        resource_choices_with_cap(DISK_CHOICES, &self.disk, cap, || {
             create_off_catalog_label(&self.disk, "GiB")
         })
+    }
+
+    pub(crate) fn plan_limits_note(&self) -> Option<String> {
+        let limits = self.plan_limits.as_ref()?;
+        Some(format!(
+            "{} allows up to {} vCPU · {} GiB RAM · {} GiB disk per Sandbox.",
+            limits.plan_name, limits.max_vcpu, limits.max_memory_gib, limits.max_disk_gib
+        ))
+    }
+
+    pub(crate) fn gvisor_option_label(&self) -> String {
+        match self.gvisor_discount_percent.unwrap_or(50) {
+            0 => "gVisor".to_owned(),
+            percent => format!("gVisor ({percent}% off compute)"),
+        }
     }
 
     pub(crate) fn resources_summary(&self) -> String {
@@ -3518,6 +3590,7 @@ mod resource_choice_tests {
             label: label.into(),
             selected,
             off_catalog,
+            disabled: false,
         }
     }
 

@@ -421,7 +421,7 @@ class ListRateCardsRequest(_message.Message):
     def __init__(self) -> None: ...
 
 class RateCard(_message.Message):
-    __slots__ = ("rate_card", "display_name", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "updated_at")
+    __slots__ = ("rate_card", "display_name", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "updated_at", "gvisor_compute_multiplier_bps")
     RATE_CARD_FIELD_NUMBER: _ClassVar[int]
     DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
@@ -429,6 +429,7 @@ class RateCard(_message.Message):
     DISK_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    GVISOR_COMPUTE_MULTIPLIER_BPS_FIELD_NUMBER: _ClassVar[int]
     rate_card: str
     display_name: str
     cpu_nano_eur_per_vcpu_hour: int
@@ -436,7 +437,8 @@ class RateCard(_message.Message):
     disk_nano_eur_per_gib_hour: int
     parked_storage_nano_eur_per_gib_hour: int
     updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    gvisor_compute_multiplier_bps: int
+    def __init__(self, rate_card: _Optional[str] = ..., display_name: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
 
 class ListRateCardsResponse(_message.Message):
     __slots__ = ("rate_cards",)
@@ -445,23 +447,83 @@ class ListRateCardsResponse(_message.Message):
     def __init__(self, rate_cards: _Optional[_Iterable[_Union[RateCard, _Mapping]]] = ...) -> None: ...
 
 class UpdateRateCardRequest(_message.Message):
-    __slots__ = ("rate_card", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "expected_updated_at")
+    __slots__ = ("rate_card", "cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "expected_updated_at", "gvisor_compute_multiplier_bps")
     RATE_CARD_FIELD_NUMBER: _ClassVar[int]
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     MEMORY_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     DISK_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    GVISOR_COMPUTE_MULTIPLIER_BPS_FIELD_NUMBER: _ClassVar[int]
     rate_card: str
     cpu_nano_eur_per_vcpu_hour: int
     memory_nano_eur_per_gib_hour: int
     disk_nano_eur_per_gib_hour: int
     parked_storage_nano_eur_per_gib_hour: int
     expected_updated_at: _timestamp_pb2.Timestamp
-    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    gvisor_compute_multiplier_bps: int
+    def __init__(self, rate_card: _Optional[str] = ..., cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ...) -> None: ...
 
 class UpdateRateCardResponse(_message.Message):
     __slots__ = ("rate_card",)
     RATE_CARD_FIELD_NUMBER: _ClassVar[int]
     rate_card: RateCard
     def __init__(self, rate_card: _Optional[_Union[RateCard, _Mapping]] = ...) -> None: ...
+
+class ListPlanDefinitionsRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class PlanDefinition(_message.Message):
+    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "updated_at")
+    PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
+    DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
+    MONTHLY_PRICE_CENTS_FIELD_NUMBER: _ClassVar[int]
+    INCLUDED_COMPUTE_NANO_USD_FIELD_NUMBER: _ClassVar[int]
+    MAX_CONCURRENT_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    MAX_VCPU_FIELD_NUMBER: _ClassVar[int]
+    MAX_MEMORY_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    plan_key: str
+    display_name: str
+    monthly_price_cents: int
+    included_compute_nano_usd: int
+    max_concurrent_sandboxes: int
+    max_vcpu: int
+    max_memory_gib: int
+    max_disk_gib: int
+    max_team_members: int
+    updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class ListPlanDefinitionsResponse(_message.Message):
+    __slots__ = ("plans",)
+    PLANS_FIELD_NUMBER: _ClassVar[int]
+    plans: _containers.RepeatedCompositeFieldContainer[PlanDefinition]
+    def __init__(self, plans: _Optional[_Iterable[_Union[PlanDefinition, _Mapping]]] = ...) -> None: ...
+
+class UpdatePlanDefinitionRequest(_message.Message):
+    __slots__ = ("plan_key", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members", "expected_updated_at")
+    PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
+    MAX_CONCURRENT_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    MAX_VCPU_FIELD_NUMBER: _ClassVar[int]
+    MAX_MEMORY_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
+    plan_key: str
+    max_concurrent_sandboxes: int
+    max_vcpu: int
+    max_memory_gib: int
+    max_disk_gib: int
+    max_team_members: int
+    expected_updated_at: _timestamp_pb2.Timestamp
+    def __init__(self, plan_key: _Optional[str] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ..., expected_updated_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class UpdatePlanDefinitionResponse(_message.Message):
+    __slots__ = ("plan",)
+    PLAN_FIELD_NUMBER: _ClassVar[int]
+    plan: PlanDefinition
+    def __init__(self, plan: _Optional[_Union[PlanDefinition, _Mapping]] = ...) -> None: ...

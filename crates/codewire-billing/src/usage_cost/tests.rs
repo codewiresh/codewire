@@ -1,13 +1,14 @@
 use chrono::Duration;
 
 use super::*;
-use crate::credit::draw_organization;
+use crate::credit::{GVISOR_COMPUTE_MULTIPLIER_BPS, compute_multiplier_bps, draw_organization};
 
 const REGULAR: Rates = Rates {
     cpu_per_vcpu_hour: 50_000_000,
     memory_per_gib_hour: 16_000_000,
     disk_per_gib_hour: 100_000,
     parked_storage_per_gib_hour: 0,
+    gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
 };
 
 fn window(cpu_millicores: i32, memory_mib: i32, disk_gib: i32, seconds: i64) -> SessionWindow {
@@ -342,4 +343,90 @@ async fn db_usage_before_the_month_is_not_this_months() {
         done.running_seconds
     );
     cleanup(&pool, fixture).await;
+}
+
+#[tokio::test]
+async fn db_gvisor_multiplier_on_rate_card_controls_gvisor_metering_only() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let previous_bps: i32 = sqlx::query_scalar(
+        "SELECT gvisor_compute_multiplier_bps FROM billing_rate_cards WHERE rate_card = 'discounted'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE billing_rate_cards SET gvisor_compute_multiplier_bps = 7500 WHERE rate_card = 'discounted'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fixture = seed(&pool, "discounted").await;
+    let org = fixture.organization_id.clone();
+
+    for (name, tier) in [("std", "standard"), ("gv", "gvisor")] {
+        let env_id = format!("{org}-{name}");
+        sqlx::query(
+            "INSERT INTO environments (id, org_id, created_by, type, preset_id, project_spec, name) \
+             VALUES ($1, $2, $3, 'sandbox', $2, '{}'::jsonb, $4)",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(&fixture.user_id)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sandbox_running_sessions \
+               (id, environment_id, organization_id, runtime_uid, runtime_name, \
+                runtime_namespace, cpu_millicores, memory_mib, disk_gib, runtime_tier, \
+                started_at, last_observed_at, ended_at) \
+             VALUES ($1, $1, $2, $1, $1, 'ns', 2000, 8192, 10, $3, \
+                     now() - interval '2 hours', now() - interval '1 hour', now() - interval '1 hour')",
+        )
+        .bind(&env_id)
+        .bind(&org)
+        .bind(tier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let drawn = draw_organization(&pool, &org).await.unwrap();
+    let rates = charged_rates(&pool, &org).await.unwrap();
+    let now = Utc::now();
+    let sandboxes = sandbox_costs(&pool, &org, rates, now - Duration::days(1), now)
+        .await
+        .unwrap();
+
+    cleanup(&pool, fixture).await;
+    sqlx::query(
+        "UPDATE billing_rate_cards SET gvisor_compute_multiplier_bps = $1 WHERE rate_card = 'discounted'",
+    )
+    .bind(previous_bps)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(rates.gvisor_compute_multiplier_bps, 7_500);
+    let std_cost = sandboxes
+        .iter()
+        .find(|s| s.name == "std")
+        .unwrap()
+        .cost_nano_eur;
+    let gv_cost = sandboxes
+        .iter()
+        .find(|s| s.name == "gv")
+        .unwrap()
+        .cost_nano_eur;
+    let compute_full = 2 * rates.cpu_per_vcpu_hour + 8 * rates.memory_per_gib_hour;
+    let disk_full = 10 * rates.disk_per_gib_hour;
+    let expected_std = compute_full + disk_full;
+    let expected_gv = (compute_full * 7_500) / 10_000 + disk_full;
+    assert_eq!(std_cost, expected_std);
+    assert_eq!(gv_cost, expected_gv);
+    assert!((drawn - 1..=drawn).contains(&(std_cost + gv_cost)));
 }

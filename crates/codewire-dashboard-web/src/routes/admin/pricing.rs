@@ -14,8 +14,9 @@ use serde::Deserialize;
 use super::{admin_action_page_context_for, admin_context, admin_error, mutation_error};
 use crate::{
     admin_connect::pricing::{
-        self, CardVersion, PriceReviewView, PricingPageView, RateCardView, Rates,
-        has_large_increase, rate_nano,
+        self, CardVersion, DEFAULT_GVISOR_MULTIPLIER_BPS, MAX_GVISOR_MULTIPLIER_BPS,
+        PlanDefinitionView, PlanLimitsUpdate, PriceReviewView, PricingPageView, RateCardView,
+        Rates, has_large_increase, percent_bps, rate_nano,
     },
     response::{login_redirect, redirect, render_template},
     security::{csrf_cookie, page_csrf_token, with_csrf_cookie},
@@ -27,8 +28,13 @@ use crate::{
 const PRICING_PATH: &str = "/admin/pricing/";
 const UNAVAILABLE: &str = "Prices can't be loaded right now.";
 const STALE: &str = "These prices changed since you opened them. Review them again.";
+const PLAN_STALE: &str = "This plan changed since you opened it. Reload and try again.";
 /// The confirmation a large increase needs, as the review's checkbox sends it.
 const CONFIRMED: &str = "yes";
+
+fn default_gvisor_bps() -> i32 {
+    DEFAULT_GVISOR_MULTIPLIER_BPS
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub(in crate::routes) struct PricingQuery {
@@ -41,6 +47,9 @@ pub(in crate::routes) struct PricingQuery {
     /// After a save, the card whose prices were saved.
     #[serde(default)]
     card: String,
+    /// After a plan-limit save, the plan whose limits were saved.
+    #[serde(default)]
+    plan: String,
 }
 
 /// The edit form: the euro amounts as typed, and the card as the page showed
@@ -56,13 +65,17 @@ pub(in crate::routes) struct ReviewSubmission {
     now_memory: i64,
     now_disk: i64,
     now_storage: i64,
+    #[serde(default = "default_gvisor_bps")]
+    now_gvisor_bps: i32,
     cpu: String,
     memory: String,
     disk: String,
     storage: String,
+    #[serde(default)]
+    gvisor_percent: Option<String>,
 }
 
-/// The review's form: the new rates in nano-euros.
+/// The review's form: the new rates in nano-euros and optional gVisor multiplier in bps.
 #[derive(Debug, Deserialize)]
 pub(in crate::routes) struct UpdateSubmission {
     #[serde(rename = "_csrf")]
@@ -74,7 +87,25 @@ pub(in crate::routes) struct UpdateSubmission {
     disk_nano: i64,
     storage_nano: i64,
     #[serde(default)]
+    gvisor_bps: Option<i32>,
+    #[serde(default)]
     confirm_increase: String,
+}
+
+/// The plan-limits form for one self-serve cloud plan row.
+#[derive(Debug, Deserialize)]
+pub(in crate::routes) struct PlanUpdateSubmission {
+    #[serde(rename = "_csrf")]
+    csrf: String,
+    plan_key: String,
+    expected_updated_at: String,
+    max_vcpu: String,
+    max_memory_gib: String,
+    max_disk_gib: String,
+    #[serde(default)]
+    max_concurrent_sandboxes: String,
+    #[serde(default)]
+    max_team_members: String,
 }
 
 pub(in crate::routes) async fn page(
@@ -92,14 +123,29 @@ pub(in crate::routes) async fn page(
         csrf_token: token.clone(),
         ..Default::default()
     };
-    match pricing::rate_cards(&state, cookie).await {
+    match pricing::rate_cards(&state, cookie.clone()).await {
         Ok(cards) => page.cards = cards,
         Err(error) if error.code == ErrorCode::Unauthenticated => {
             return login_redirect(PRICING_PATH, &headers);
         }
         Err(_) => page.unavailable = true,
     }
-    page.message = message_text(&query.message, &query.card, &page.cards);
+    if !page.unavailable {
+        match pricing::plan_definitions(&state, cookie).await {
+            Ok(plans) => page.plans = plans,
+            Err(error) if error.code == ErrorCode::Unauthenticated => {
+                return login_redirect(PRICING_PATH, &headers);
+            }
+            Err(_) => page.plans_unavailable = true,
+        }
+    }
+    page.message = message_text(
+        &query.message,
+        &query.card,
+        &query.plan,
+        &page.cards,
+        &page.plans,
+    );
     page.error = if page.unavailable {
         UNAVAILABLE.to_owned()
     } else {
@@ -141,11 +187,21 @@ pub(in crate::routes) async fn review(
         &submission.storage,
     ];
     let amounts = typed.map(|text| rate_nano(text));
-    let [Some(cpu), Some(memory), Some(disk), Some(storage)] = amounts else {
+    let gvisor_multiplier_bps = match submission.gvisor_percent.as_deref() {
+        Some(text) => percent_bps(text),
+        None => Some(card.rates.gvisor_multiplier_bps),
+    };
+    let ([Some(cpu), Some(memory), Some(disk), Some(storage)], Some(gvisor_multiplier_bps)) =
+        (amounts, gvisor_multiplier_bps)
+    else {
         // The edit form again, as typed, with each refused amount marked.
         for ((field, text), amount) in card.fields.iter_mut().zip(typed).zip(amounts) {
             field.value = text.chars().take(64).collect();
             field.invalid = amount.is_none();
+        }
+        if let Some(text) = submission.gvisor_percent.as_deref() {
+            card.gvisor_value = text.chars().take(64).collect();
+            card.gvisor_invalid = gvisor_multiplier_bps.is_none();
         }
         let page = PricingPageView {
             csrf_token: submission.csrf,
@@ -159,6 +215,7 @@ pub(in crate::routes) async fn review(
         memory,
         disk,
         storage,
+        gvisor_multiplier_bps,
     };
     let Some(review) = PriceReviewView::new(&card, new) else {
         return pricing_redirect(&[("message", "unchanged")], &headers);
@@ -192,14 +249,21 @@ pub(in crate::routes) async fn update(
         Ok(context) => context,
         Err(response) => return response,
     };
-    let new = Rates {
+    let gvisor_bps_valid = submission
+        .gvisor_bps
+        .is_none_or(|bps| (0..=MAX_GVISOR_MULTIPLIER_BPS).contains(&bps));
+    let provisional = Rates {
         cpu: submission.cpu_nano,
         memory: submission.memory_nano,
         disk: submission.disk_nano,
         storage: submission.storage_nano,
+        gvisor_multiplier_bps: submission
+            .gvisor_bps
+            .unwrap_or(DEFAULT_GVISOR_MULTIPLIER_BPS),
     };
-    let version = CardVersion::parse(&submission.expected_updated_at)
-        .filter(|_| valid_rate_card(&submission.rate_card) && new.valid());
+    let version = CardVersion::parse(&submission.expected_updated_at).filter(|_| {
+        valid_rate_card(&submission.rate_card) && gvisor_bps_valid && provisional.valid()
+    });
     let Some(version) = version else {
         return pricing_redirect(&[("error", "invalid")], &headers);
     };
@@ -216,6 +280,12 @@ pub(in crate::routes) async fn update(
     if !current.charged() {
         return pricing_redirect(&[("error", "invalid")], &headers);
     }
+    let new = Rates {
+        gvisor_multiplier_bps: submission
+            .gvisor_bps
+            .unwrap_or(current.rates.gvisor_multiplier_bps),
+        ..provisional
+    };
     if has_large_increase(current.rates, new) && submission.confirm_increase != CONFIRMED {
         // Refused: the review again, against the card as it is now.
         let page = PricingPageView {
@@ -252,6 +322,142 @@ pub(in crate::routes) async fn update(
     }
 }
 
+/// Save one self-serve cloud plan's resource and concurrency limits.
+pub(in crate::routes) async fn update_plan(
+    State(state): State<AppState>,
+    Query(query): Query<PricingQuery>,
+    headers: HeaderMap,
+    Form(submission): Form<PlanUpdateSubmission>,
+) -> Response {
+    let (dashboard, cookie) = match admin_action_page_context_for(
+        &state,
+        &headers,
+        &submission.csrf,
+        &query.org,
+        PRICING_PATH,
+    )
+    .await
+    {
+        Ok(context) => context,
+        Err(response) => return response,
+    };
+    let Some(version) = CardVersion::parse(&submission.expected_updated_at)
+        .filter(|_| valid_rate_card(&submission.plan_key))
+    else {
+        return pricing_redirect(&[("error", "invalid")], &headers);
+    };
+    let parsed_limits = (
+        parse_positive_i32(&submission.max_vcpu),
+        parse_positive_i32(&submission.max_memory_gib),
+        parse_positive_i32(&submission.max_disk_gib),
+        parse_optional_positive_i32(&submission.max_concurrent_sandboxes),
+        parse_optional_positive_i32(&submission.max_team_members),
+    );
+    let (
+        Some(max_vcpu),
+        Some(max_memory_gib),
+        Some(max_disk_gib),
+        Ok(max_concurrent_sandboxes),
+        Ok(max_team_members),
+    ) = parsed_limits
+    else {
+        return render_plan_validation_error(
+            &state,
+            cookie,
+            &dashboard,
+            submission.csrf,
+            "Plan limits must be positive whole numbers (leave concurrent sandboxes or teammates blank for unlimited)."
+                .to_owned(),
+            &headers,
+        )
+        .await;
+    };
+    let limits = PlanLimitsUpdate {
+        max_vcpu,
+        max_memory_gib,
+        max_disk_gib,
+        max_concurrent_sandboxes,
+        max_team_members,
+    };
+    match pricing::update_plan_definition(
+        &state,
+        cookie.clone(),
+        submission.plan_key.clone(),
+        limits,
+        version,
+    )
+    .await
+    {
+        Ok(()) => pricing_redirect(
+            &[("message", "plan-saved"), ("plan", &submission.plan_key)],
+            &headers,
+        ),
+        Err(error) if error.code == ErrorCode::FailedPrecondition => {
+            pricing_redirect(&[("error", "plan-stale")], &headers)
+        }
+        Err(error) if error.code == ErrorCode::InvalidArgument => {
+            let message = error
+                .message
+                .filter(|message| !message.trim().is_empty())
+                .map(|message| message.chars().take(512).collect())
+                .unwrap_or_else(|| admin_error("invalid").to_owned());
+            render_plan_validation_error(
+                &state,
+                cookie,
+                &dashboard,
+                submission.csrf,
+                message,
+                &headers,
+            )
+            .await
+        }
+        Err(error) => save_error(&error, &headers),
+    }
+}
+
+async fn render_plan_validation_error(
+    state: &AppState,
+    cookie: axum::http::HeaderValue,
+    dashboard: &DashboardView,
+    csrf_token: String,
+    error: String,
+    headers: &HeaderMap,
+) -> Response {
+    let mut page = PricingPageView {
+        csrf_token,
+        error,
+        ..Default::default()
+    };
+    match pricing::rate_cards(state, cookie.clone()).await {
+        Ok(cards) => page.cards = cards,
+        Err(err) if err.code == ErrorCode::Unauthenticated => {
+            return login_redirect(PRICING_PATH, headers);
+        }
+        Err(_) => {}
+    }
+    match pricing::plan_definitions(state, cookie).await {
+        Ok(plans) => page.plans = plans,
+        Err(err) if err.code == ErrorCode::Unauthenticated => {
+            return login_redirect(PRICING_PATH, headers);
+        }
+        Err(_) => page.plans_unavailable = true,
+    }
+    render(dashboard, &page, StatusCode::UNPROCESSABLE_ENTITY)
+}
+
+fn parse_positive_i32(value: &str) -> Option<i32> {
+    let parsed = value.trim().parse::<i32>().ok()?;
+    (parsed > 0).then_some(parsed)
+}
+
+fn parse_optional_positive_i32(value: &str) -> Result<Option<i32>, ()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_positive_i32(trimmed).map(Some).ok_or(())
+}
+
 fn render(dashboard: &DashboardView, page: &PricingPageView, status: StatusCode) -> Response {
     render_template(
         status,
@@ -271,6 +477,7 @@ fn submitted_card(submission: &ReviewSubmission) -> Option<RateCardView> {
         memory: submission.now_memory,
         disk: submission.now_disk,
         storage: submission.now_storage,
+        gvisor_multiplier_bps: submission.now_gvisor_bps,
     };
     let display_name = submission.display_name.trim();
     if !valid_rate_card(&submission.rate_card)
@@ -312,15 +519,26 @@ fn pricing_redirect(pairs: &[(&str, &str)], headers: &HeaderMap) -> Response {
     redirect(format!("{PRICING_PATH}?{query}"), headers)
 }
 
-/// The message a redirect asks for. A saved card is named from the cards
-/// just read, so nothing from the URL is shown.
-fn message_text(message: &str, card: &str, cards: &[RateCardView]) -> String {
+/// The message a redirect asks for. A saved card or plan is named from the
+/// records just read, so nothing from the URL is shown.
+fn message_text(
+    message: &str,
+    card: &str,
+    plan: &str,
+    cards: &[RateCardView],
+    plans: &[PlanDefinitionView],
+) -> String {
     match message {
         "unchanged" => "Nothing changed.".to_owned(),
         "saved" => cards
             .iter()
             .find(|candidate| candidate.rate_card == card)
             .map(|card| format!("{}'s prices are saved.", card.display_name))
+            .unwrap_or_default(),
+        "plan-saved" => plans
+            .iter()
+            .find(|candidate| candidate.plan_key == plan)
+            .map(|plan| format!("{}'s plan limits are saved.", plan.display_name))
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -329,6 +547,7 @@ fn message_text(message: &str, card: &str, cards: &[RateCardView]) -> String {
 fn error_text(error: &str) -> &'static str {
     match error {
         "stale" => STALE,
+        "plan-stale" => PLAN_STALE,
         other => admin_error(other),
     }
 }

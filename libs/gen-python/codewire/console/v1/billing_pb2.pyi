@@ -150,17 +150,43 @@ class GetPublicRatesRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
 
+class PublicPlanDefinition(_message.Message):
+    __slots__ = ("plan_key", "display_name", "monthly_price_cents", "included_compute_nano_usd", "max_concurrent_sandboxes", "max_vcpu", "max_memory_gib", "max_disk_gib", "max_team_members")
+    PLAN_KEY_FIELD_NUMBER: _ClassVar[int]
+    DISPLAY_NAME_FIELD_NUMBER: _ClassVar[int]
+    MONTHLY_PRICE_CENTS_FIELD_NUMBER: _ClassVar[int]
+    INCLUDED_COMPUTE_NANO_USD_FIELD_NUMBER: _ClassVar[int]
+    MAX_CONCURRENT_SANDBOXES_FIELD_NUMBER: _ClassVar[int]
+    MAX_VCPU_FIELD_NUMBER: _ClassVar[int]
+    MAX_MEMORY_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_DISK_GIB_FIELD_NUMBER: _ClassVar[int]
+    MAX_TEAM_MEMBERS_FIELD_NUMBER: _ClassVar[int]
+    plan_key: str
+    display_name: str
+    monthly_price_cents: int
+    included_compute_nano_usd: int
+    max_concurrent_sandboxes: int
+    max_vcpu: int
+    max_memory_gib: int
+    max_disk_gib: int
+    max_team_members: int
+    def __init__(self, plan_key: _Optional[str] = ..., display_name: _Optional[str] = ..., monthly_price_cents: _Optional[int] = ..., included_compute_nano_usd: _Optional[int] = ..., max_concurrent_sandboxes: _Optional[int] = ..., max_vcpu: _Optional[int] = ..., max_memory_gib: _Optional[int] = ..., max_disk_gib: _Optional[int] = ..., max_team_members: _Optional[int] = ...) -> None: ...
+
 class GetPublicRatesResponse(_message.Message):
-    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour")
+    __slots__ = ("cpu_nano_eur_per_vcpu_hour", "memory_nano_eur_per_gib_hour", "disk_nano_eur_per_gib_hour", "parked_storage_nano_eur_per_gib_hour", "gvisor_compute_multiplier_bps", "plans")
     CPU_NANO_EUR_PER_VCPU_HOUR_FIELD_NUMBER: _ClassVar[int]
     MEMORY_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     DISK_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
     PARKED_STORAGE_NANO_EUR_PER_GIB_HOUR_FIELD_NUMBER: _ClassVar[int]
+    GVISOR_COMPUTE_MULTIPLIER_BPS_FIELD_NUMBER: _ClassVar[int]
+    PLANS_FIELD_NUMBER: _ClassVar[int]
     cpu_nano_eur_per_vcpu_hour: int
     memory_nano_eur_per_gib_hour: int
     disk_nano_eur_per_gib_hour: int
     parked_storage_nano_eur_per_gib_hour: int
-    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ...) -> None: ...
+    gvisor_compute_multiplier_bps: int
+    plans: _containers.RepeatedCompositeFieldContainer[PublicPlanDefinition]
+    def __init__(self, cpu_nano_eur_per_vcpu_hour: _Optional[int] = ..., memory_nano_eur_per_gib_hour: _Optional[int] = ..., disk_nano_eur_per_gib_hour: _Optional[int] = ..., parked_storage_nano_eur_per_gib_hour: _Optional[int] = ..., gvisor_compute_multiplier_bps: _Optional[int] = ..., plans: _Optional[_Iterable[_Union[PublicPlanDefinition, _Mapping]]] = ...) -> None: ...
 
 class GetBillingOverviewRequest(_message.Message):
     __slots__ = ("org_id",)

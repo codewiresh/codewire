@@ -89,14 +89,31 @@ pub(crate) fn signup_credit_text(nano_eur: i64) -> Option<String> {
 /// before saying nothing about credit.
 const CREDIT_FACTS_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// The organization's credit, as the billing banner and Create Sandbox read
-/// it. `None` when billing does not answer within its budget, which shows no
-/// banner and leaves Create as it is.
-pub(crate) async fn credit_facts(
+/// Active cloud plan resource caps shown on the Create Sandbox form so users
+/// see their plan's limits before submitting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanResourceLimits {
+    pub(crate) plan_name: String,
+    pub(crate) max_vcpu: u32,
+    pub(crate) max_memory_gib: u32,
+    pub(crate) max_disk_gib: u32,
+}
+
+/// Billing context loaded once for the Create Sandbox form (credit refusal +
+/// active plan limits, reusing the single `GetBillingOverview` call).
+#[derive(Debug)]
+pub(crate) struct CreateBillingContext {
+    pub(crate) credit: CreditFacts,
+    pub(crate) plan_limits: Option<PlanResourceLimits>,
+}
+
+/// The organization's credit and active plan limits, as Create Sandbox reads
+/// them. `None` when billing does not answer within its budget.
+pub(crate) async fn create_billing_context(
     state: &AppState,
     cookie: HeaderValue,
     org_id: &str,
-) -> Option<CreditFacts> {
+) -> Option<CreateBillingContext> {
     let billing = client(state, cookie);
     let request = billing.get_billing_overview(GetBillingOverviewRequest {
         org_id: org_id.to_owned(),
@@ -105,7 +122,50 @@ pub(crate) async fn credit_facts(
     let Ok(Ok(overview)) = tokio::time::timeout(CREDIT_FACTS_TIMEOUT, request).await else {
         return None;
     };
-    Some(facts_of(&overview.into_owned()))
+    let overview = overview.into_owned();
+    let plan_limits = plan_limits_of(&overview);
+    Some(CreateBillingContext {
+        credit: facts_of(&overview),
+        plan_limits,
+    })
+}
+
+fn plan_limits_of(overview: &GetBillingOverviewResponse) -> Option<PlanResourceLimits> {
+    if !overview.billing_enabled || overview.unmetered {
+        return None;
+    }
+    let max_vcpu = u32::try_from(overview.max_vcpu).ok().filter(|&v| v > 0)?;
+    let max_memory_gib = u32::try_from(overview.max_memory_gib)
+        .ok()
+        .filter(|&v| v > 0)?;
+    let max_disk_gib = u32::try_from(overview.max_disk_gib)
+        .ok()
+        .filter(|&v| v > 0)?;
+    let plan_name = if !overview.plan_display_name.trim().is_empty() {
+        overview.plan_display_name.clone()
+    } else if !overview.plan.trim().is_empty() {
+        overview.plan.clone()
+    } else {
+        "Current plan".to_owned()
+    };
+    Some(PlanResourceLimits {
+        plan_name,
+        max_vcpu,
+        max_memory_gib,
+        max_disk_gib,
+    })
+}
+
+/// The organization's credit, as the billing banner reads it. `None` when
+/// billing does not answer within its budget, which shows no banner.
+pub(crate) async fn credit_facts(
+    state: &AppState,
+    cookie: HeaderValue,
+    org_id: &str,
+) -> Option<CreditFacts> {
+    create_billing_context(state, cookie, org_id)
+        .await
+        .map(|ctx| ctx.credit)
 }
 
 /// The credit facts an overview states.
@@ -348,11 +408,13 @@ pub(crate) struct BillingPageView {
     pub(crate) error: String,
 }
 
-/// The standard cloud size the empty Sandboxes page prices, as the pricing
-/// page shows it: 2 vCPU, 8 GB of memory and 100 GB of disk.
-const START_VCPU: i64 = 2;
-const START_MEMORY_GIB: i64 = 8;
-const START_DISK_GIB: i64 = 100;
+/// The standard cloud size the empty Sandboxes page prices, matching the
+/// hosted Sandbox default (`2 vCPU · 8 GiB RAM · 120 GiB disk`).
+const START_VCPU: i64 =
+    (codewire_project::compute_defaults::CLOUD_DEFAULT_CPU_MILLICORES / 1_000) as i64;
+const START_MEMORY_GIB: i64 =
+    (codewire_project::compute_defaults::CLOUD_DEFAULT_MEMORY_MIB / 1_024) as i64;
+const START_DISK_GIB: i64 = codewire_project::compute_defaults::CLOUD_DEFAULT_DISK_GIB as i64;
 /// The empty Sandboxes page waits this long for billing, then shows its
 /// panel without a price.
 const START_TIMEOUT: Duration = Duration::from_secs(2);

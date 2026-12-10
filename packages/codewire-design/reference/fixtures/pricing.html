@@ -146,7 +146,7 @@
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>Up to 10 concurrent sandboxes</li>
-          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
+          <li>Up to 8 vCPU · 16 GB RAM · 120 GB disk</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
           <li>Instant HTTPS preview URLs</li>
@@ -174,7 +174,7 @@
         <ul class="pricing-feats">
           <li>$100/mo included compute allowance</li>
           <li>Up to 50 concurrent sandboxes</li>
-          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
+          <li>Up to 8 vCPU · 16 GB RAM · 120 GB disk</li>
           <li>Up to 5 teammates</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
@@ -348,8 +348,8 @@
           <tr>
             <th scope="row">Max machine size</th>
             <td>Host hardware</td>
-            <td>8 vCPU · 16 GB · 100 GB</td>
-            <td>8 vCPU · 16 GB · 100 GB</td>
+            <td>8 vCPU · 16 GB · 120 GB</td>
+            <td>8 vCPU · 16 GB · 120 GB</td>
             <td class="is-featured">16 vCPU · 32 GB · 200 GB</td>
             <td>16 vCPU · 32 GB · 200 GB</td>
             <td>32 vCPU · 128 GB+</td>
@@ -448,8 +448,8 @@
           </div>
           <div class="pricing-slider">
             <label for="estimate-disk">Disk</label>
-            <output for="estimate-disk" data-pricing-value="disk">100 GB</output>
-            <input id="estimate-disk" class="cw-site-range" type="range" min="10" max="200" step="10" value="100" data-pricing-input="disk">
+            <output for="estimate-disk" data-pricing-value="disk">120 GB</output>
+            <input id="estimate-disk" class="cw-site-range" type="range" min="10" max="200" step="10" value="120" data-pricing-input="disk">
           </div>
         </div>
 
@@ -465,8 +465,8 @@
           <button type="button" class="cw-site-segment" data-period="month" aria-pressed="false">Month</button>
         </div>
 
-        <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">$0.2091</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
-        <p class="pricing-shape" data-pricing-shape>2 vCPU · 8 GB memory · 100 GB disk</p>
+        <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">$0.2108</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
+        <p class="pricing-shape" data-pricing-shape>2 vCPU · 8 GB memory · 120 GB disk</p>
 
         <div class="tw">
           <table>
@@ -474,7 +474,7 @@
             <tbody>
               <tr><td>vCPU</td><td class="m">$0.0438 per vCPU-hour</td><td class="m r" data-pricing-cost="cpu">$0.0876</td></tr>
               <tr><td>Memory</td><td class="m">$0.0141 per GB-hour</td><td class="m r" data-pricing-cost="memory">$0.1128</td></tr>
-              <tr><td>Disk</td><td class="m">$0.000087 per GB-hour</td><td class="m r" data-pricing-cost="disk">$0.0087</td></tr>
+              <tr><td>Disk</td><td class="m">$0.000087 per GB-hour</td><td class="m r" data-pricing-cost="disk">$0.01044</td></tr>
             </tbody>
           </table>
         </div>

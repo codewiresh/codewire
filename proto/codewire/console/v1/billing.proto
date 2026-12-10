@@ -187,13 +187,30 @@ message GetSignupCreditResponse {
 
 message GetPublicRatesRequest {}
 
-// Regular's rates, in whole nano-euros per unit-hour.
+// PublicPlanDefinition is one self-serve cloud plan's public limits and pricing.
+message PublicPlanDefinition {
+  string plan_key = 1;
+  string display_name = 2;
+  int32 monthly_price_cents = 3;
+  int64 included_compute_nano_usd = 4;
+  optional int32 max_concurrent_sandboxes = 5;
+  int32 max_vcpu = 6;
+  int32 max_memory_gib = 7;
+  int32 max_disk_gib = 8;
+  optional int32 max_team_members = 9;
+}
+
+// Regular's rates, in whole nano-euros per unit-hour, plus public cloud plan
+// limits shown on the pricing page.
 message GetPublicRatesResponse {
   int64 cpu_nano_eur_per_vcpu_hour = 1;
   int64 memory_nano_eur_per_gib_hour = 2;
   int64 disk_nano_eur_per_gib_hour = 3;
   // Per GiB-hour of disk while a Sandbox is suspended or hibernated.
   int64 parked_storage_nano_eur_per_gib_hour = 4;
+  // gVisor compute (CPU + memory) multiplier in basis points (0..=10000).
+  int32 gvisor_compute_multiplier_bps = 5;
+  repeated PublicPlanDefinition plans = 6;
 }
 
 message GetBillingOverviewRequest {

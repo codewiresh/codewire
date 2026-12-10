@@ -398,11 +398,13 @@ pub struct RateCardRates {
     pub disk_nano_eur_per_gib_hour: i64,
     /// Per GiB-hour of disk while a Sandbox is suspended or hibernated.
     pub parked_storage_nano_eur_per_gib_hour: i64,
+    /// gVisor compute (CPU + memory) multiplier in basis points (`0..=10_000`).
+    pub gvisor_compute_multiplier_bps: i32,
 }
 
 impl RateCardRates {
-    /// Each rate by its column name, which is also its request field.
-    fn named(self) -> [(&'static str, i64); 4] {
+    /// Each unit rate by its column name, which is also its request field.
+    fn named_unit_rates(self) -> [(&'static str, i64); 4] {
         [
             (
                 "cpu_nano_eur_per_vcpu_hour",
@@ -424,6 +426,29 @@ impl RateCardRates {
     }
 }
 
+/// Update payload for [`update_rate_card_core`]. When
+/// `gvisor_compute_multiplier_bps` is `None`, the stored multiplier is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateCardUpdate {
+    pub cpu_nano_eur_per_vcpu_hour: i64,
+    pub memory_nano_eur_per_gib_hour: i64,
+    pub disk_nano_eur_per_gib_hour: i64,
+    pub parked_storage_nano_eur_per_gib_hour: i64,
+    pub gvisor_compute_multiplier_bps: Option<i32>,
+}
+
+impl From<RateCardRates> for RateCardUpdate {
+    fn from(rates: RateCardRates) -> Self {
+        Self {
+            cpu_nano_eur_per_vcpu_hour: rates.cpu_nano_eur_per_vcpu_hour,
+            memory_nano_eur_per_gib_hour: rates.memory_nano_eur_per_gib_hour,
+            disk_nano_eur_per_gib_hour: rates.disk_nano_eur_per_gib_hour,
+            parked_storage_nano_eur_per_gib_hour: rates.parked_storage_nano_eur_per_gib_hour,
+            gvisor_compute_multiplier_bps: Some(rates.gvisor_compute_multiplier_bps),
+        }
+    }
+}
+
 /// One rate card as stored.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RateCard {
@@ -439,7 +464,8 @@ pub async fn list_rate_cards_core(pool: &PgPool) -> AppResult<Vec<RateCard>> {
     sqlx::query_as(
         r#"SELECT rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
-                  parked_storage_nano_eur_per_gib_hour, updated_at
+                  parked_storage_nano_eur_per_gib_hour,
+                  gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             ORDER BY rate_card"#,
     )
@@ -456,7 +482,8 @@ pub async fn regular_rates_core<'e>(
 ) -> AppResult<RateCardRates> {
     let rates: Option<RateCardRates> = sqlx::query_as(
         r#"SELECT cpu_nano_eur_per_vcpu_hour, memory_nano_eur_per_gib_hour,
-                  disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour
+                  disk_nano_eur_per_gib_hour, parked_storage_nano_eur_per_gib_hour,
+                  gvisor_compute_multiplier_bps
              FROM billing_rate_cards
             WHERE rate_card = 'regular'"#,
     )
@@ -470,11 +497,12 @@ pub async fn regular_rates_core<'e>(
 /// (migration 0046), so a mistyped price can't reprice every organization.
 pub const MAX_RATE_NANO_EUR_PER_UNIT_HOUR: i64 = 10_000_000_000;
 
-/// A negative rate, one above [`MAX_RATE_NANO_EUR_PER_UNIT_HOUR`], and any
-/// rate above 0 on Unlimited, by request field.
+/// A negative rate, one above [`MAX_RATE_NANO_EUR_PER_UNIT_HOUR`], an
+/// out-of-range gVisor multiplier, and any rate above 0 on Unlimited, by
+/// request field.
 fn rate_card_rate_issues(rate_card: &str, rates: RateCardRates) -> Vec<ValidationIssue> {
-    rates
-        .named()
+    let mut issues: Vec<ValidationIssue> = rates
+        .named_unit_rates()
         .into_iter()
         .filter_map(|(name, value)| {
             let message = if value < 0 {
@@ -491,23 +519,39 @@ fn rate_card_rate_issues(rate_card: &str, rates: RateCardRates) -> Vec<Validatio
                 message: Cow::Borrowed(message),
             })
         })
-        .collect()
+        .collect();
+    if !(0..=crate::credit::BASIS_POINTS_FULL).contains(&rates.gvisor_compute_multiplier_bps) {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/gvisor_compute_multiplier_bps"),
+            message: Cow::Borrowed("must be between 0 and 10000 basis points"),
+        });
+    }
+    issues
 }
 
-/// Set one rate card's four rates. A card changed since the caller read it at
-/// `expected_updated_at` is refused, so a page acting on a stale read never
-/// overwrites a newer price. The change and its audit entry, naming the
-/// actor, the card and each changed rate's previous and new value, commit
-/// together; metering reads the card inside each draw, so the next draw
-/// charges the new rates. Rates equal to the stored ones change nothing.
+/// Set one rate card's rates and optional gVisor compute multiplier. A card
+/// changed since the caller read it at `expected_updated_at` is refused, so a
+/// page acting on a stale read never overwrites a newer price. The change and
+/// its audit entry commit together; metering reads the card inside each draw,
+/// so the next draw charges the new rates. Equal values change nothing.
 pub async fn update_rate_card_core(
     pool: &PgPool,
     actor_user_id: &str,
     rate_card: &str,
-    rates: RateCardRates,
+    update: impl Into<RateCardUpdate>,
     expected_updated_at: chrono::DateTime<chrono::Utc>,
 ) -> AppResult<RateCard> {
-    let errors = rate_card_rate_issues(rate_card, rates);
+    let update = update.into();
+    let probe = RateCardRates {
+        cpu_nano_eur_per_vcpu_hour: update.cpu_nano_eur_per_vcpu_hour,
+        memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
+        disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
+        parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
+        gvisor_compute_multiplier_bps: update
+            .gvisor_compute_multiplier_bps
+            .unwrap_or(crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS),
+    };
+    let errors = rate_card_rate_issues(rate_card, probe);
     if !errors.is_empty() {
         return Err(AppError::Validation { errors });
     }
@@ -516,7 +560,8 @@ pub async fn update_rate_card_core(
     let previous: Option<RateCard> = sqlx::query_as(
         r#"SELECT rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
-                  parked_storage_nano_eur_per_gib_hour, updated_at
+                  parked_storage_nano_eur_per_gib_hour,
+                  gvisor_compute_multiplier_bps, updated_at
              FROM billing_rate_cards
             WHERE rate_card = $1
               FOR UPDATE"#,
@@ -533,11 +578,20 @@ pub async fn update_rate_card_core(
             "the rate card changed since it was read; reload it and try again".into(),
         ));
     }
-    let changed: serde_json::Map<String, serde_json::Value> = previous
+    let rates = RateCardRates {
+        cpu_nano_eur_per_vcpu_hour: update.cpu_nano_eur_per_vcpu_hour,
+        memory_nano_eur_per_gib_hour: update.memory_nano_eur_per_gib_hour,
+        disk_nano_eur_per_gib_hour: update.disk_nano_eur_per_gib_hour,
+        parked_storage_nano_eur_per_gib_hour: update.parked_storage_nano_eur_per_gib_hour,
+        gvisor_compute_multiplier_bps: update
+            .gvisor_compute_multiplier_bps
+            .unwrap_or(previous.rates.gvisor_compute_multiplier_bps),
+    };
+    let mut changed: serde_json::Map<String, serde_json::Value> = previous
         .rates
-        .named()
+        .named_unit_rates()
         .into_iter()
-        .zip(rates.named())
+        .zip(rates.named_unit_rates())
         .filter(|((_, previous), (_, value))| previous != value)
         .map(|((name, previous), (_, value))| {
             (
@@ -546,6 +600,15 @@ pub async fn update_rate_card_core(
             )
         })
         .collect();
+    if previous.rates.gvisor_compute_multiplier_bps != rates.gvisor_compute_multiplier_bps {
+        changed.insert(
+            "gvisor_compute_multiplier_bps".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.rates.gvisor_compute_multiplier_bps,
+                "value": rates.gvisor_compute_multiplier_bps,
+            }),
+        );
+    }
     if changed.is_empty() {
         return Ok(previous);
     }
@@ -553,17 +616,19 @@ pub async fn update_rate_card_core(
         r#"UPDATE billing_rate_cards
               SET cpu_nano_eur_per_vcpu_hour = $2, memory_nano_eur_per_gib_hour = $3,
                   disk_nano_eur_per_gib_hour = $4, parked_storage_nano_eur_per_gib_hour = $5,
-                  updated_at = NOW()
+                  gvisor_compute_multiplier_bps = $6, updated_at = NOW()
             WHERE rate_card = $1
         RETURNING rate_card, display_name, cpu_nano_eur_per_vcpu_hour,
                   memory_nano_eur_per_gib_hour, disk_nano_eur_per_gib_hour,
-                  parked_storage_nano_eur_per_gib_hour, updated_at"#,
+                  parked_storage_nano_eur_per_gib_hour,
+                  gvisor_compute_multiplier_bps, updated_at"#,
     )
     .bind(rate_card)
     .bind(rates.cpu_nano_eur_per_vcpu_hour)
     .bind(rates.memory_nano_eur_per_gib_hour)
     .bind(rates.disk_nano_eur_per_gib_hour)
     .bind(rates.parked_storage_nano_eur_per_gib_hour)
+    .bind(rates.gvisor_compute_multiplier_bps)
     .fetch_one(&mut *transaction)
     .await
     .map_err(failed)?;
@@ -574,6 +639,245 @@ pub async fn update_rate_card_core(
     )
     .bind(actor_user_id)
     .bind(serde_json::json!({ "rate_card": rate_card, "rates": changed }))
+    .execute(&mut *transaction)
+    .await
+    .map_err(failed)?;
+    transaction.commit().await.map_err(failed)?;
+    Ok(updated)
+}
+
+// ── Self-serve cloud plan definitions ───────────────────────────────
+
+/// One row from `billing_plan_definitions` for admin management and public
+/// pricing display.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct AdminPlanDefinition {
+    pub plan_key: String,
+    pub display_name: String,
+    pub monthly_price_cents: i32,
+    pub included_compute_nano_usd: i64,
+    pub max_concurrent_sandboxes: Option<i32>,
+    pub max_vcpu: i32,
+    pub max_memory_gib: i32,
+    pub max_disk_gib: i32,
+    pub max_team_members: Option<i32>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Editable entitlement limits for [`update_plan_definition_core`].
+/// Monthly price and included allowance remain Stripe/migration-managed so
+/// displayed prices never diverge from Stripe Price objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanDefinitionLimits {
+    pub max_concurrent_sandboxes: Option<i32>,
+    pub max_vcpu: i32,
+    pub max_memory_gib: i32,
+    pub max_disk_gib: i32,
+    pub max_team_members: Option<i32>,
+}
+
+/// List every self-serve cloud plan definition ordered by display tier
+/// (`payg`, `pro`, `max`, `ultra`).
+pub async fn list_plan_definitions_core<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+) -> AppResult<Vec<AdminPlanDefinition>> {
+    sqlx::query_as(
+        r#"SELECT plan_key, display_name, monthly_price_cents,
+                  included_compute_nano_usd, max_concurrent_sandboxes,
+                  max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  updated_at
+             FROM billing_plan_definitions
+            ORDER BY CASE plan_key
+                WHEN 'payg' THEN 0
+                WHEN 'pro' THEN 1
+                WHEN 'max' THEN 2
+                WHEN 'ultra' THEN 3
+                ELSE 99
+            END, plan_key"#,
+    )
+    .fetch_all(executor)
+    .await
+    .map_err(|_| AppError::InternalMsg("failed to list plan definitions".into()))
+}
+
+/// Enforces the two-sided platform guardrail on plan limits:
+/// `CLOUD_DEFAULT <= plan_cap <= HOSTED_MAX`, so an admin can never break
+/// default Sandbox creates or advertise sizes above the hosted runtime ceiling.
+pub fn plan_definition_limit_issues(limits: PlanDefinitionLimits) -> Vec<ValidationIssue> {
+    use codewire_project::compute_defaults::{
+        CLOUD_DEFAULT_CPU_MILLICORES, CLOUD_DEFAULT_DISK_GIB, CLOUD_DEFAULT_MEMORY_MIB,
+        HOSTED_MAX_DISK_GIB, HOSTED_MAX_MEMORY_GIB, HOSTED_MAX_VCPU,
+    };
+
+    let min_vcpu = (CLOUD_DEFAULT_CPU_MILLICORES / 1_000) as i32;
+    let max_vcpu = HOSTED_MAX_VCPU as i32;
+    let min_memory_gib = (CLOUD_DEFAULT_MEMORY_MIB / 1_024) as i32;
+    let max_memory_gib = HOSTED_MAX_MEMORY_GIB as i32;
+    let min_disk_gib = CLOUD_DEFAULT_DISK_GIB as i32;
+    let max_disk_gib = HOSTED_MAX_DISK_GIB as i32;
+
+    let mut issues = Vec::new();
+    if !(min_vcpu..=max_vcpu).contains(&limits.max_vcpu) {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/max_vcpu"),
+            message: Cow::Owned(format!(
+                "must be between {min_vcpu} (default) and {max_vcpu} (hosted ceiling) vCPU"
+            )),
+        });
+    }
+    if !(min_memory_gib..=max_memory_gib).contains(&limits.max_memory_gib) {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/max_memory_gib"),
+            message: Cow::Owned(format!(
+                "must be between {min_memory_gib} (default) and {max_memory_gib} (hosted ceiling) GiB"
+            )),
+        });
+    }
+    if !(min_disk_gib..=max_disk_gib).contains(&limits.max_disk_gib) {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/max_disk_gib"),
+            message: Cow::Owned(format!(
+                "must be between {min_disk_gib} (default) and {max_disk_gib} (hosted ceiling) GiB"
+            )),
+        });
+    }
+    if let Some(sandboxes) = limits.max_concurrent_sandboxes
+        && sandboxes < 1
+    {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/max_concurrent_sandboxes"),
+            message: Cow::Borrowed("must be at least 1, or omitted for unlimited"),
+        });
+    }
+    if let Some(members) = limits.max_team_members
+        && members < 1
+    {
+        issues.push(ValidationIssue {
+            path: Cow::Borrowed("/max_team_members"),
+            message: Cow::Borrowed("must be at least 1, or omitted for unlimited"),
+        });
+    }
+    issues
+}
+
+/// Update one self-serve cloud plan's resource and concurrency limits. Refuses
+/// stale writes (`expected_updated_at`), unknown plans, and any limit outside
+/// `[default, hosted_max]`. Commits the update and its audit entry together.
+pub async fn update_plan_definition_core(
+    pool: &PgPool,
+    actor_user_id: &str,
+    plan_key: &str,
+    limits: PlanDefinitionLimits,
+    expected_updated_at: chrono::DateTime<chrono::Utc>,
+) -> AppResult<AdminPlanDefinition> {
+    let errors = plan_definition_limit_issues(limits);
+    if !errors.is_empty() {
+        return Err(AppError::Validation { errors });
+    }
+    let failed = |_| AppError::InternalMsg("failed to update the plan definition".into());
+    let mut transaction = pool.begin().await.map_err(failed)?;
+    let previous: Option<AdminPlanDefinition> = sqlx::query_as(
+        r#"SELECT plan_key, display_name, monthly_price_cents,
+                  included_compute_nano_usd, max_concurrent_sandboxes,
+                  max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  updated_at
+             FROM billing_plan_definitions
+            WHERE plan_key = $1
+              FOR UPDATE"#,
+    )
+    .bind(plan_key)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(failed)?;
+    let Some(previous) = previous else {
+        return Err(AppError::NotFound("plan definition not found".into()));
+    };
+    if previous.updated_at != expected_updated_at {
+        return Err(AppError::Precondition(
+            "the plan limits changed since they were read; reload and try again".into(),
+        ));
+    }
+
+    let mut changed = serde_json::Map::new();
+    if previous.max_concurrent_sandboxes != limits.max_concurrent_sandboxes {
+        changed.insert(
+            "max_concurrent_sandboxes".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_concurrent_sandboxes,
+                "value": limits.max_concurrent_sandboxes,
+            }),
+        );
+    }
+    if previous.max_vcpu != limits.max_vcpu {
+        changed.insert(
+            "max_vcpu".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_vcpu,
+                "value": limits.max_vcpu,
+            }),
+        );
+    }
+    if previous.max_memory_gib != limits.max_memory_gib {
+        changed.insert(
+            "max_memory_gib".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_memory_gib,
+                "value": limits.max_memory_gib,
+            }),
+        );
+    }
+    if previous.max_disk_gib != limits.max_disk_gib {
+        changed.insert(
+            "max_disk_gib".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_disk_gib,
+                "value": limits.max_disk_gib,
+            }),
+        );
+    }
+    if previous.max_team_members != limits.max_team_members {
+        changed.insert(
+            "max_team_members".to_owned(),
+            serde_json::json!({
+                "previous_value": previous.max_team_members,
+                "value": limits.max_team_members,
+            }),
+        );
+    }
+    if changed.is_empty() {
+        return Ok(previous);
+    }
+
+    let updated: AdminPlanDefinition = sqlx::query_as(
+        r#"UPDATE billing_plan_definitions
+              SET max_concurrent_sandboxes = $2,
+                  max_vcpu = $3,
+                  max_memory_gib = $4,
+                  max_disk_gib = $5,
+                  max_team_members = $6,
+                  updated_at = NOW()
+            WHERE plan_key = $1
+        RETURNING plan_key, display_name, monthly_price_cents,
+                  included_compute_nano_usd, max_concurrent_sandboxes,
+                  max_vcpu, max_memory_gib, max_disk_gib, max_team_members,
+                  updated_at"#,
+    )
+    .bind(plan_key)
+    .bind(limits.max_concurrent_sandboxes)
+    .bind(limits.max_vcpu)
+    .bind(limits.max_memory_gib)
+    .bind(limits.max_disk_gib)
+    .bind(limits.max_team_members)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(failed)?;
+    sqlx::query(
+        r#"INSERT INTO audit_logs (id, timestamp, action, user_id, metadata, severity)
+           VALUES (gen_random_uuid()::text, NOW(), 'admin.billing.plan_definition_updated', $1, $2,
+                   'warn')"#,
+    )
+    .bind(actor_user_id)
+    .bind(serde_json::json!({ "plan_key": plan_key, "limits": changed }))
     .execute(&mut *transaction)
     .await
     .map_err(failed)?;
@@ -1074,6 +1378,7 @@ mod tests {
             memory_nano_eur_per_gib_hour: 0,
             disk_nano_eur_per_gib_hour: -1,
             parked_storage_nano_eur_per_gib_hour: 0,
+            gvisor_compute_multiplier_bps: crate::credit::GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         let issues = |rate_card| {
             rate_card_rate_issues(rate_card, rates)
@@ -1278,17 +1583,20 @@ mod tests {
             memory_nano_eur_per_gib_hour: 2,
             disk_nano_eur_per_gib_hour: 3,
             parked_storage_nano_eur_per_gib_hour: 4,
+            gvisor_compute_multiplier_bps: 7_500,
         };
         sqlx::query(
             "UPDATE billing_rate_cards SET cpu_nano_eur_per_vcpu_hour = $1, \
                     memory_nano_eur_per_gib_hour = $2, disk_nano_eur_per_gib_hour = $3, \
-                    parked_storage_nano_eur_per_gib_hour = $4 \
+                    parked_storage_nano_eur_per_gib_hour = $4, \
+                    gvisor_compute_multiplier_bps = $5 \
               WHERE rate_card = 'regular'",
         )
         .bind(changed.cpu_nano_eur_per_vcpu_hour)
         .bind(changed.memory_nano_eur_per_gib_hour)
         .bind(changed.disk_nano_eur_per_gib_hour)
         .bind(changed.parked_storage_nano_eur_per_gib_hour)
+        .bind(changed.gvisor_compute_multiplier_bps)
         .execute(&mut *transaction)
         .await
         .unwrap();
@@ -1319,5 +1627,166 @@ mod tests {
         transaction.rollback().await.unwrap();
 
         assert_eq!(regular_rates_core(&pool).await.unwrap(), rates("regular"));
+    }
+
+    #[test]
+    fn plan_definition_limits_enforce_default_floor_and_hosted_ceiling() {
+        let valid = PlanDefinitionLimits {
+            max_concurrent_sandboxes: Some(10),
+            max_vcpu: 8,
+            max_memory_gib: 16,
+            max_disk_gib: 120,
+            max_team_members: Some(5),
+        };
+        assert!(plan_definition_limit_issues(valid).is_empty());
+
+        let too_small = PlanDefinitionLimits {
+            max_concurrent_sandboxes: Some(0),
+            max_vcpu: 1,
+            max_memory_gib: 4,
+            max_disk_gib: 100,
+            max_team_members: Some(0),
+        };
+        let small_paths: Vec<_> = plan_definition_limit_issues(too_small)
+            .into_iter()
+            .map(|issue| issue.path.into_owned())
+            .collect();
+        assert_eq!(
+            small_paths,
+            vec![
+                "/max_vcpu",
+                "/max_memory_gib",
+                "/max_disk_gib",
+                "/max_concurrent_sandboxes",
+                "/max_team_members",
+            ]
+        );
+
+        let too_large = PlanDefinitionLimits {
+            max_concurrent_sandboxes: None,
+            max_vcpu: 32,
+            max_memory_gib: 64,
+            max_disk_gib: 250,
+            max_team_members: None,
+        };
+        let large_paths: Vec<_> = plan_definition_limit_issues(too_large)
+            .into_iter()
+            .map(|issue| issue.path.into_owned())
+            .collect();
+        assert_eq!(
+            large_paths,
+            vec!["/max_vcpu", "/max_memory_gib", "/max_disk_gib"]
+        );
+    }
+
+    #[tokio::test]
+    async fn db_plan_definition_update_enforces_guardrails_concurrency_and_auditing() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let actor: String = sqlx::query_scalar("SELECT 'u_plan_defs_' || gen_random_uuid()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO users (id, email, name, is_admin) VALUES ($1, $1 || '@example.test', 'Admin', true)")
+            .bind(&actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = list_plan_definitions_core(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.plan_key == "pro")
+            .expect("pro plan seeded");
+        let raised = PlanDefinitionLimits {
+            max_concurrent_sandboxes: Some(60),
+            max_vcpu: before.max_vcpu,
+            max_memory_gib: before.max_memory_gib,
+            max_disk_gib: 160,
+            max_team_members: before.max_team_members,
+        };
+        let updated = update_plan_definition_core(&pool, &actor, "pro", raised, before.updated_at)
+            .await
+            .unwrap();
+        assert_eq!(updated.max_disk_gib, 160);
+        assert_eq!(updated.max_concurrent_sandboxes, Some(60));
+        assert!(updated.updated_at > before.updated_at);
+
+        // Stale read and out-of-bounds limits are refused.
+        assert!(matches!(
+            update_plan_definition_core(&pool, &actor, "pro", raised, before.updated_at).await,
+            Err(AppError::Precondition(_))
+        ));
+        assert!(matches!(
+            update_plan_definition_core(
+                &pool,
+                &actor,
+                "pro",
+                PlanDefinitionLimits {
+                    max_disk_gib: 100,
+                    ..raised
+                },
+                updated.updated_at,
+            )
+            .await,
+            Err(AppError::Validation { .. })
+        ));
+        assert!(matches!(
+            update_plan_definition_core(
+                &pool,
+                &actor,
+                "pro",
+                PlanDefinitionLimits {
+                    max_disk_gib: 250,
+                    ..raised
+                },
+                updated.updated_at,
+            )
+            .await,
+            Err(AppError::Validation { .. })
+        ));
+        assert!(matches!(
+            update_plan_definition_core(&pool, &actor, "enterprise", raised, updated.updated_at)
+                .await,
+            Err(AppError::NotFound(_))
+        ));
+
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_logs \
+              WHERE user_id = $1 AND action = 'admin.billing.plan_definition_updated'",
+        )
+        .bind(&actor)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audit_count, 1);
+
+        // Restore pro plan limits cleanly.
+        update_plan_definition_core(
+            &pool,
+            &actor,
+            "pro",
+            PlanDefinitionLimits {
+                max_concurrent_sandboxes: before.max_concurrent_sandboxes,
+                max_vcpu: before.max_vcpu,
+                max_memory_gib: before.max_memory_gib,
+                max_disk_gib: before.max_disk_gib,
+                max_team_members: before.max_team_members,
+            },
+            updated.updated_at,
+        )
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM audit_logs WHERE user_id = $1")
+            .bind(&actor)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&actor)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

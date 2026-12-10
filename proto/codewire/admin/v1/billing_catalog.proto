@@ -99,12 +99,24 @@ service BillingCatalogService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
-  // UpdateRateCard sets one rate card's four rates; metering charges them
-  // from its next draw. It is global-admin only and audited. A card changed
-  // since expected_updated_at is refused with failed_precondition, an
-  // unknown card with not_found, and a negative rate, or any rate above 0
-  // on unlimited, with invalid_argument.
+  // UpdateRateCard sets one rate card's rates and optional gVisor compute
+  // multiplier; metering charges them from its next draw. It is global-admin
+  // only and audited. A card changed since expected_updated_at is refused with
+  // failed_precondition, an unknown card with not_found, and an invalid rate
+  // or multiplier (or any rate above 0 on unlimited) with invalid_argument.
   rpc UpdateRateCard(UpdateRateCardRequest) returns (UpdateRateCardResponse);
+
+  // ListPlanDefinitions returns every self-serve cloud plan definition and its
+  // resource limits. It is global-admin only.
+  rpc ListPlanDefinitions(ListPlanDefinitionsRequest) returns (ListPlanDefinitionsResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // UpdatePlanDefinition updates one self-serve cloud plan's resource and
+  // concurrency limits (keeping Stripe-backed monthly price and allowance
+  // unchanged). It is global-admin only and audited. Limits must stay within
+  // the hosted platform defaults and ceilings.
+  rpc UpdatePlanDefinition(UpdatePlanDefinitionRequest) returns (UpdatePlanDefinitionResponse);
 }
 
 message GetCatalogRequest {}
@@ -363,6 +375,9 @@ message RateCard {
   // Per GiB-hour of disk while a Sandbox is suspended or hibernated.
   int64 parked_storage_nano_eur_per_gib_hour = 6;
   google.protobuf.Timestamp updated_at = 7;
+  // gVisor compute (CPU + memory) multiplier in basis points (0..=10000;
+  // 5000 = 50% off compute, persistent disk stays at full rate).
+  int32 gvisor_compute_multiplier_bps = 8;
 }
 
 message ListRateCardsResponse {
@@ -377,9 +392,47 @@ message UpdateRateCardRequest {
   int64 parked_storage_nano_eur_per_gib_hour = 5;
   // The card's updated_at as the caller last read it.
   google.protobuf.Timestamp expected_updated_at = 6;
+  // Optional gVisor compute multiplier in basis points (0..=10000). When
+  // omitted, the card's stored multiplier is preserved.
+  optional int32 gvisor_compute_multiplier_bps = 7;
 }
 
 message UpdateRateCardResponse {
   // The card as now stored.
   RateCard rate_card = 1;
+}
+
+message ListPlanDefinitionsRequest {}
+
+// PlanDefinition is one self-serve cloud plan row from billing_plan_definitions.
+message PlanDefinition {
+  string plan_key = 1;
+  string display_name = 2;
+  int32 monthly_price_cents = 3;
+  int64 included_compute_nano_usd = 4;
+  optional int32 max_concurrent_sandboxes = 5;
+  int32 max_vcpu = 6;
+  int32 max_memory_gib = 7;
+  int32 max_disk_gib = 8;
+  optional int32 max_team_members = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message ListPlanDefinitionsResponse {
+  repeated PlanDefinition plans = 1;
+}
+
+message UpdatePlanDefinitionRequest {
+  string plan_key = 1;
+  optional int32 max_concurrent_sandboxes = 2;
+  int32 max_vcpu = 3;
+  int32 max_memory_gib = 4;
+  int32 max_disk_gib = 5;
+  optional int32 max_team_members = 6;
+  // The plan row's updated_at as the caller last read it.
+  google.protobuf.Timestamp expected_updated_at = 7;
+}
+
+message UpdatePlanDefinitionResponse {
+  PlanDefinition plan = 1;
 }

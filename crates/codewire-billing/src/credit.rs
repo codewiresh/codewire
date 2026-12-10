@@ -34,23 +34,33 @@ pub struct Rates {
     pub disk_per_gib_hour: i64,
     /// A GiB-hour of disk while a Sandbox is suspended.
     pub parked_storage_per_gib_hour: i64,
+    /// Compute (CPU + memory) multiplier in basis points for `gvisor`
+    /// sandboxes (`0..=10_000`; `5_000` = 50% off compute).
+    pub gvisor_compute_multiplier_bps: i32,
 }
 
 /// Basis-point denominator for full-rate compute (`100%`).
 pub const BASIS_POINTS_FULL: i32 = 10_000;
-/// Compute (CPU + memory) multiplier in basis points for the discounted
+/// Default compute (CPU + memory) multiplier in basis points for the discounted
 /// `gvisor` isolation tier (`50%` off compute; persistent disk stays at the
 /// full rate, #6935).
 pub const GVISOR_COMPUTE_MULTIPLIER_BPS: i32 = 5_000;
 
 /// Compute (CPU + memory) multiplier in basis points for a sandbox session's
-/// `runtime_tier`. Persistent disk is always charged at [`BASIS_POINTS_FULL`].
-pub fn compute_multiplier_bps(runtime_tier: &str) -> i32 {
+/// `runtime_tier`, using `gvisor_compute_multiplier_bps` from the organization's
+/// rate card. Persistent disk is always charged at [`BASIS_POINTS_FULL`].
+pub fn compute_multiplier_bps_for(runtime_tier: &str, gvisor_compute_multiplier_bps: i32) -> i32 {
     if runtime_tier == "gvisor" {
-        GVISOR_COMPUTE_MULTIPLIER_BPS
+        gvisor_compute_multiplier_bps.clamp(0, BASIS_POINTS_FULL)
     } else {
         BASIS_POINTS_FULL
     }
+}
+
+/// Default compute multiplier for `runtime_tier` using
+/// [`GVISOR_COMPUTE_MULTIPLIER_BPS`].
+pub fn compute_multiplier_bps(runtime_tier: &str) -> i32 {
+    compute_multiplier_bps_for(runtime_tier, GVISOR_COMPUTE_MULTIPLIER_BPS)
 }
 
 /// One session's allocated size and the time to draw for it.
@@ -142,10 +152,11 @@ pub async fn draw_due_usage(pool: &PgPool) -> anyhow::Result<DrawSummary> {
 /// is open, its last observation, and returns the amount drawn, in nano-euros.
 pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::Result<i64> {
     let mut transaction = pool.begin().await?;
-    let card: Option<(String, i64, i64, i64, i64)> = sqlx::query_as(
+    let card: Option<(String, i64, i64, i64, i64, i32)> = sqlx::query_as(
         r#"SELECT o.rate_card, r.cpu_nano_eur_per_vcpu_hour,
                   r.memory_nano_eur_per_gib_hour, r.disk_nano_eur_per_gib_hour,
-                  r.parked_storage_nano_eur_per_gib_hour
+                  r.parked_storage_nano_eur_per_gib_hour,
+                  r.gvisor_compute_multiplier_bps
            FROM organizations o
            JOIN billing_rate_cards r ON r.rate_card = o.rate_card
            WHERE o.id = $1"#,
@@ -153,7 +164,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .bind(organization_id)
     .fetch_optional(&mut *transaction)
     .await?;
-    let Some((rate_card, cpu, memory, disk, parked_storage)) = card else {
+    let Some((rate_card, cpu, memory, disk, parked_storage, gvisor_multiplier_bps)) = card else {
         // Deleted since it was listed; its sessions went with it.
         return Ok(0);
     };
@@ -205,7 +216,10 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
                 disk_gib: *disk,
                 microseconds: (*to - *from).num_microseconds().unwrap_or(i64::MAX),
                 paused: *paused,
-                compute_multiplier_bps: compute_multiplier_bps(runtime_tier),
+                compute_multiplier_bps: compute_multiplier_bps_for(
+                    runtime_tier,
+                    gvisor_multiplier_bps,
+                ),
             },
         )
         .collect();
@@ -218,6 +232,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
                 memory_per_gib_hour: memory,
                 disk_per_gib_hour: disk,
                 parked_storage_per_gib_hour: parked_storage,
+                gvisor_compute_multiplier_bps: gvisor_multiplier_bps,
             },
             &windows,
         )
@@ -1173,6 +1188,7 @@ mod tests {
         memory_per_gib_hour: 16_000_000,
         disk_per_gib_hour: 100_000,
         parked_storage_per_gib_hour: 0,
+        gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
     };
     const HOUR: i64 = 3_600_000_000;
 
@@ -1277,6 +1293,7 @@ mod tests {
             memory_per_gib_hour: 8_000_000,
             disk_per_gib_hour: 50_000,
             parked_storage_per_gib_hour: 0,
+            gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         assert_eq!(
             usage_nano_eur(half, &[window(2_000, 8_192, 10, HOUR)]),
@@ -1287,6 +1304,7 @@ mod tests {
             memory_per_gib_hour: 0,
             disk_per_gib_hour: 0,
             parked_storage_per_gib_hour: 0,
+            gvisor_compute_multiplier_bps: GVISOR_COMPUTE_MULTIPLIER_BPS,
         };
         assert_eq!(
             usage_nano_eur(zero, &[window(16_000, 32_768, 200, HOUR)]),

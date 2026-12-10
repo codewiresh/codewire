@@ -12,7 +12,9 @@ use axum::{
 };
 use buffa::Message as _;
 use codewire_admin_proto::codewire::admin::v1::{
-    ListRateCardsResponse, RateCard, UpdateRateCardRequest, UpdateRateCardResponse,
+    ListPlanDefinitionsResponse, ListRateCardsResponse, PlanDefinition, RateCard,
+    UpdatePlanDefinitionRequest, UpdatePlanDefinitionResponse, UpdateRateCardRequest,
+    UpdateRateCardResponse,
 };
 use serde_json::json;
 
@@ -20,6 +22,7 @@ const ORIGIN: &str = "https://dashboard.synthetic.invalid";
 const CSRF: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const REVIEW: &str = "/admin/pricing/_actions/review";
 const UPDATE: &str = "/admin/pricing/_actions/update";
+const UPDATE_PLAN: &str = "/admin/pricing/_actions/update-plan";
 /// Regular's `updated_at` as the synthetic service sends it.
 const VERSION: &str = "1795392000.123456000";
 
@@ -31,19 +34,23 @@ struct Scenario {
     cards: Option<&'static [&'static str]>,
     /// UpdateRateCard's answer: "ok", "stale" or "invalid".
     update: &'static str,
+    /// UpdatePlanDefinition's answer: "ok", "stale" or "invalid".
+    plan_update: &'static str,
 }
 
 const ADMIN: Scenario = Scenario {
     admin: true,
     cards: Some(&["regular", "discounted", "unlimited"]),
     update: "ok",
+    plan_update: "ok",
 };
 
-/// The paths the service was called on, and every UpdateRateCard request.
+/// The paths the service was called on, and every UpdateRateCard / UpdatePlanDefinition request.
 #[derive(Clone, Default)]
 struct Calls {
     paths: Arc<Mutex<Vec<String>>>,
     updates: Arc<Mutex<Vec<UpdateRateCardRequest>>>,
+    plan_updates: Arc<Mutex<Vec<UpdatePlanDefinitionRequest>>>,
 }
 
 impl Calls {
@@ -109,12 +116,46 @@ fn card(key: &str) -> RateCard {
         memory_nano_eur_per_gib_hour: rates[1],
         disk_nano_eur_per_gib_hour: rates[2],
         parked_storage_nano_eur_per_gib_hour: rates[3],
+        gvisor_compute_multiplier_bps: 5_000,
         ..Default::default()
     };
     let updated_at = card.updated_at.get_or_insert_default();
     updated_at.seconds = 1_795_392_000;
     updated_at.nanos = 123_456_000;
     card
+}
+
+fn plan(key: &str) -> PlanDefinition {
+    let (display_name, cents, nano_usd, conc, vcpu, mem, disk, members) = match key {
+        "payg" => ("Pay as you go", 0, 0, Some(3), 8, 16, 120, Some(1)),
+        "pro" => ("Pro", 2_000, 20_000_000_000, Some(5), 8, 16, 120, Some(5)),
+        _ => (
+            "Max",
+            10_000,
+            100_000_000_000,
+            Some(15),
+            16,
+            32,
+            200,
+            Some(10),
+        ),
+    };
+    let mut plan = PlanDefinition {
+        plan_key: key.into(),
+        display_name: display_name.into(),
+        monthly_price_cents: cents,
+        included_compute_nano_usd: nano_usd,
+        max_concurrent_sandboxes: conc,
+        max_vcpu: vcpu,
+        max_memory_gib: mem,
+        max_disk_gib: disk,
+        max_team_members: members,
+        ..Default::default()
+    };
+    let updated_at = plan.updated_at.get_or_insert_default();
+    updated_at.seconds = 1_795_392_000;
+    updated_at.nanos = 123_456_000;
+    plan
 }
 
 fn connect_error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -174,6 +215,35 @@ async fn upstream(scenario: Scenario) -> (TestServer, Calls) {
                         "cpu_nano_eur_per_vcpu_hour must not be negative",
                     ),
                     _ => proto(UpdateRateCardResponse::default().encode_to_vec()),
+                };
+            }
+            if path.ends_with("/ListPlanDefinitions") {
+                return proto(
+                    ListPlanDefinitionsResponse {
+                        plans: ["pro", "payg", "max"].into_iter().map(plan).collect(),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                );
+            }
+            if path.ends_with("/UpdatePlanDefinition") {
+                calls
+                    .plan_updates
+                    .lock()
+                    .unwrap()
+                    .push(UpdatePlanDefinitionRequest::decode_from_slice(&body).unwrap());
+                return match scenario.plan_update {
+                    "stale" => connect_error(
+                        StatusCode::BAD_REQUEST,
+                        "failed_precondition",
+                        "the plan definition changed since it was read",
+                    ),
+                    "invalid" => connect_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_argument",
+                        "max_disk_gib must be at least 120 (the cloud default)",
+                    ),
+                    _ => proto(UpdatePlanDefinitionResponse::default().encode_to_vec()),
                 };
             }
             (StatusCode::NOT_FOUND, "unexpected").into_response()
@@ -526,4 +596,108 @@ async fn a_stale_update_asks_for_a_new_review_and_a_refused_one_says_why() {
             .contains("role=\"alert\">cpu_nano_eur_per_vcpu_hour must not be negative</div>")
     );
     assert!(invalid.body.contains("Regular</h2>"));
+}
+
+#[tokio::test]
+async fn gvisor_multiplier_and_plan_limits_can_be_reviewed_saved_and_guarded() {
+    let (_services, dashboard, calls) = start(ADMIN).await;
+    let page = get(&dashboard, "/admin/pricing/").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert!(page.body.contains("name=\"gvisor_percent\""));
+    assert!(page.body.contains("value=\"50\""));
+    assert!(page.body.contains("Cloud plan limits"));
+    assert!(page.body.contains("data-plan-limits-form=\"payg\""));
+    assert!(page.body.contains("data-plan-limits-form=\"pro\""));
+    assert!(page.body.contains("$20/mo · $20 included compute"));
+
+    // Reviewing a gVisor multiplier change shows Now -> New and carries gvisor_bps.
+    let mut gvisor_review_form = review_form(&[]);
+    gvisor_review_form.push(("now_gvisor_bps", "5000"));
+    gvisor_review_form.push(("gvisor_percent", "75"));
+    let review = post(&dashboard, REVIEW, &gvisor_review_form).await;
+    assert_eq!(review.status, StatusCode::OK, "{}", review.body);
+    assert!(
+        review
+            .body
+            .contains("<th scope=\"row\">gVisor compute rate</th><td>50%</td><td>75%</td>")
+    );
+    assert!(
+        review
+            .body
+            .contains("<input type=\"hidden\" name=\"gvisor_bps\" value=\"7500\">")
+    );
+
+    // Updating sends gvisor_compute_multiplier_bps on UpdateRateCardRequest.
+    let mut gvisor_update = update_form("43800000");
+    gvisor_update.push(("gvisor_bps", "7500"));
+    let saved_card = post(&dashboard, UPDATE, &gvisor_update).await;
+    assert_eq!(
+        saved_card.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        saved_card.body
+    );
+    let updates = calls.updates.lock().unwrap().clone();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].gvisor_compute_multiplier_bps, Some(7_500));
+
+    // Updating a plan definition sends UpdatePlanDefinitionRequest with expected limits.
+    let plan_form = [
+        ("_csrf", CSRF),
+        ("plan_key", "pro"),
+        ("expected_updated_at", VERSION),
+        ("max_vcpu", "8"),
+        ("max_memory_gib", "16"),
+        ("max_disk_gib", "250"),
+        ("max_concurrent_sandboxes", "10"),
+        ("max_team_members", ""),
+    ];
+    let saved_plan = post(&dashboard, UPDATE_PLAN, &plan_form).await;
+    assert_eq!(
+        saved_plan.status,
+        StatusCode::SEE_OTHER,
+        "{}",
+        saved_plan.body
+    );
+    assert_eq!(
+        saved_plan.location,
+        "/admin/pricing/?message=plan-saved&plan=pro"
+    );
+    let plan_updates = calls.plan_updates.lock().unwrap().clone();
+    assert_eq!(plan_updates.len(), 1);
+    assert_eq!(plan_updates[0].plan_key, "pro");
+    assert_eq!(plan_updates[0].max_disk_gib, 250);
+    assert_eq!(plan_updates[0].max_concurrent_sandboxes, Some(10));
+    assert_eq!(plan_updates[0].max_team_members, None);
+
+    let after = get(&dashboard, &saved_plan.location).await;
+    assert!(after.body.contains("Pro&#39;s plan limits are saved."));
+
+    // Guardrail InvalidArgument renders 422 with server message; stale redirects with error=plan-stale.
+    let (_services, dashboard, _) = start(Scenario {
+        plan_update: "invalid",
+        ..ADMIN
+    })
+    .await;
+    let refused = post(&dashboard, UPDATE_PLAN, &plan_form).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        refused.body
+    );
+    assert!(
+        refused
+            .body
+            .contains("max_disk_gib must be at least 120 (the cloud default)")
+    );
+
+    let (_services, dashboard, _) = start(Scenario {
+        plan_update: "stale",
+        ..ADMIN
+    })
+    .await;
+    let stale = post(&dashboard, UPDATE_PLAN, &plan_form).await;
+    assert_eq!(stale.status, StatusCode::SEE_OTHER, "{}", stale.body);
+    assert_eq!(stale.location, "/admin/pricing/?error=plan-stale");
 }

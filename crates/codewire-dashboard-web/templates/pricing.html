@@ -136,7 +136,7 @@
       </ul>
     </article>
 
-    <ul class="pricing-cloud-grid">
+    {% let payg_limits = self.plan_limits("payg") -%}{% let pro_limits = self.plan_limits("pro") -%}{% let max_limits = self.plan_limits("max") -%}{% let ultra_limits = self.plan_limits("ultra") -%}<ul class="pricing-cloud-grid">
       <li class="tile tile--light pricing-plan-card">
         <header class="pricing-plan-head">
           <h3 id="plan-payg-title">Pay as you go</h3>
@@ -145,8 +145,8 @@
         <p class="pricing-plan-copy">{% if let Some(credit) = signup_credit %}{{ credit }} of free compute when you sign up — no card required to start. Then pay{% else %}Pay{% endif %} per second, only while your sandboxes run{% if signup_credit.is_none() %}. Card required{% endif %}.</p>
         <a class="pill pill--primary" href="/signup?plan=payg" data-umami-event="cta-plan-select" data-umami-event-plan="payg">Start with PAYG<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
-          <li>Up to 10 concurrent sandboxes</li>
-          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
+          <li>{{ payg_limits.sandboxes_card_line() }}</li>
+          <li>{{ payg_limits.machine_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
           <li>Instant HTTPS preview URLs</li>
@@ -173,9 +173,9 @@
         <a class="pill pill--primary" href="/signup?plan=pro" data-umami-event="cta-plan-select" data-umami-event-plan="pro">Choose Pro<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>$100/mo included compute allowance</li>
-          <li>Up to 50 concurrent sandboxes</li>
-          <li>Up to 8 vCPU · 16 GB RAM · 100 GB disk</li>
-          <li>Up to 5 teammates</li>
+          <li>{{ pro_limits.sandboxes_card_line() }}</li>
+          <li>{{ pro_limits.machine_card_line() }}</li>
+          <li>{{ pro_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
         </ul>
@@ -203,9 +203,9 @@
         <a class="pill pill--primary" href="/signup?plan=max" data-umami-event="cta-plan-select" data-umami-event-plan="max">Choose Max<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>$250/mo included compute allowance</li>
-          <li>Unlimited concurrent sandboxes</li>
-          <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
-          <li>Unlimited teammates</li>
+          <li>{{ max_limits.sandboxes_card_line() }}</li>
+          <li>{{ max_limits.machine_card_line() }}</li>
+          <li>{{ max_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
         </ul>
@@ -230,9 +230,9 @@
         <a class="pill pill--primary" href="/signup?plan=ultra" data-umami-event="cta-plan-select" data-umami-event-plan="ultra">Choose Ultra<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M9 4.25 12.75 8 9 11.75"/></svg></a>
         <ul class="pricing-feats">
           <li>$1,250/mo included compute allowance</li>
-          <li>Unlimited concurrent sandboxes</li>
-          <li>Up to 16 vCPU · 32 GB RAM · 200 GB disk</li>
-          <li>Unlimited teammates</li>
+          <li>{{ ultra_limits.sandboxes_card_line() }}</li>
+          <li>{{ ultra_limits.machine_card_line() }}</li>
+          <li>{{ ultra_limits.teammates_card_line() }}</li>
           <li>Credentials + Secrets Proxy included</li>
           <li>Network Egress Controls included</li>
         </ul>
@@ -339,28 +339,28 @@
           <tr>
             <th scope="row">Concurrent sandboxes</th>
             <td>Unlimited</td>
-            <td>Up to 10</td>
-            <td>Up to 50</td>
-            <td class="is-featured">Unlimited</td>
-            <td>Unlimited</td>
+            <td>{{ payg_limits.sandboxes_table_cell() }}</td>
+            <td>{{ pro_limits.sandboxes_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.sandboxes_table_cell() }}</td>
+            <td>{{ ultra_limits.sandboxes_table_cell() }}</td>
             <td>Unlimited</td>
           </tr>
           <tr>
             <th scope="row">Max machine size</th>
             <td>Host hardware</td>
-            <td>8 vCPU · 16 GB · 100 GB</td>
-            <td>8 vCPU · 16 GB · 100 GB</td>
-            <td class="is-featured">16 vCPU · 32 GB · 200 GB</td>
-            <td>16 vCPU · 32 GB · 200 GB</td>
+            <td>{{ payg_limits.machine_table_cell() }}</td>
+            <td>{{ pro_limits.machine_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.machine_table_cell() }}</td>
+            <td>{{ ultra_limits.machine_table_cell() }}</td>
             <td>32 vCPU · 128 GB+</td>
           </tr>
           <tr>
             <th scope="row">Teammates</th>
             <td><span class="pricing-compare-dash" aria-hidden="true">—</span><span class="vh">Not applicable</span></td>
-            <td>1</td>
-            <td>Up to 5</td>
-            <td class="is-featured">Unlimited</td>
-            <td>Unlimited</td>
+            <td>{{ payg_limits.teammates_table_cell() }}</td>
+            <td>{{ pro_limits.teammates_table_cell() }}</td>
+            <td class="is-featured">{{ max_limits.teammates_table_cell() }}</td>
+            <td>{{ ultra_limits.teammates_table_cell() }}</td>
             <td>Unlimited</td>
           </tr>
 
@@ -449,8 +449,8 @@
           </div>
           <div class="pricing-slider">
             <label for="estimate-disk">Disk</label>
-            <output for="estimate-disk" data-pricing-value="disk">100 GB</output>
-            <input id="estimate-disk" class="cw-site-range" type="range" min="10" max="200" step="10" value="100" data-pricing-input="disk">
+            <output for="estimate-disk" data-pricing-value="disk">120 GB</output>
+            <input id="estimate-disk" class="cw-site-range" type="range" min="10" max="200" step="10" value="120" data-pricing-input="disk">
           </div>
         </div>
 
@@ -467,7 +467,7 @@
         </div>
 
         <p class="pricing-total"><output for="estimate-cpu estimate-memory estimate-disk" data-pricing-cost="total">{{ rates.total }}</output> <span class="pricing-total-unit" data-pricing-period-label>per hour</span></p>
-        <p class="pricing-shape" data-pricing-shape>2 vCPU · 8 GB memory · 100 GB disk</p>
+        <p class="pricing-shape" data-pricing-shape>2 vCPU · 8 GB memory · 120 GB disk</p>
 
         <div class="tw">
           <table>

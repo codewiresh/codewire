@@ -4,7 +4,8 @@
 
 use axum::http::HeaderValue;
 use codewire_admin_proto::codewire::admin::v1::{
-    ListRateCardsRequest, RateCard, UpdateRateCardRequest,
+    ListPlanDefinitionsRequest, ListRateCardsRequest, PlanDefinition, RateCard,
+    UpdatePlanDefinitionRequest, UpdateRateCardRequest,
 };
 use connectrpc::ConnectError;
 
@@ -17,6 +18,9 @@ use crate::{state::AppState, time_display::calendar_datetime};
 /// crate.
 pub(crate) const MAX_RATE_NANO_EUR: i64 = 10_000_000_000;
 const NANO_EUR_PER_EURO: i64 = 1_000_000_000;
+/// Basis-point range for the gVisor compute (vCPU + memory) multiplier.
+pub(crate) const DEFAULT_GVISOR_MULTIPLIER_BPS: i32 = 5_000;
+pub(crate) const MAX_GVISOR_MULTIPLIER_BPS: i32 = 10_000;
 /// The card that is never charged; the call refuses any rate above 0 on it.
 const UNLIMITED: &str = "unlimited";
 
@@ -52,13 +56,27 @@ impl Rate {
     }
 }
 
-/// A card's four rates, in nano-euros per unit-hour.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A card's four rates (in nano-euros per unit-hour) and gVisor compute
+/// multiplier (in basis points, 0..=10000).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Rates {
     pub(crate) cpu: i64,
     pub(crate) memory: i64,
     pub(crate) disk: i64,
     pub(crate) storage: i64,
+    pub(crate) gvisor_multiplier_bps: i32,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        Self {
+            cpu: 0,
+            memory: 0,
+            disk: 0,
+            storage: 0,
+            gvisor_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
+        }
+    }
 }
 
 impl Rates {
@@ -71,11 +89,12 @@ impl Rates {
         }
     }
 
-    /// Every rate is one a card may hold.
+    /// Every rate and multiplier is one a card may hold.
     pub(crate) fn valid(self) -> bool {
         Rate::ALL
             .into_iter()
             .all(|rate| (0..=MAX_RATE_NANO_EUR).contains(&self.get(rate)))
+            && (0..=MAX_GVISOR_MULTIPLIER_BPS).contains(&self.gvisor_multiplier_bps)
     }
 }
 
@@ -142,6 +161,9 @@ pub(crate) struct RateCardView {
     /// As stored: what the review compares the new rates with.
     pub(crate) rates: Rates,
     pub(crate) fields: Vec<RateFieldView>,
+    /// Editable gVisor compute multiplier as a percentage of standard (0..=100).
+    pub(crate) gvisor_value: String,
+    pub(crate) gvisor_invalid: bool,
 }
 
 impl RateCardView {
@@ -160,12 +182,15 @@ impl RateCardView {
                 invalid: false,
             })
             .collect();
+        let gvisor_value = bps_percent(rates.gvisor_multiplier_bps);
         Self {
             rate_card,
             display_name,
             version,
             rates,
             fields,
+            gvisor_value,
+            gvisor_invalid: false,
         }
     }
 
@@ -211,7 +236,7 @@ impl PriceReviewView {
     /// The review of `new` against `card`'s rates, or `None` when nothing
     /// changed.
     pub(crate) fn new(card: &RateCardView, new: Rates) -> Option<Self> {
-        let changes: Vec<_> = Rate::ALL
+        let mut changes: Vec<_> = Rate::ALL
             .into_iter()
             .filter(|rate| card.rates.get(*rate) != new.get(*rate))
             .map(|rate| PriceChangeView {
@@ -221,6 +246,17 @@ impl PriceReviewView {
                 large: large_increase(card.rates.get(rate), new.get(rate)),
             })
             .collect();
+        if card.rates.gvisor_multiplier_bps != new.gvisor_multiplier_bps {
+            changes.push(PriceChangeView {
+                label: "gVisor compute rate",
+                now: format!("{}%", bps_percent(card.rates.gvisor_multiplier_bps)),
+                new: format!("{}%", bps_percent(new.gvisor_multiplier_bps)),
+                large: large_increase(
+                    i64::from(card.rates.gvisor_multiplier_bps),
+                    i64::from(new.gvisor_multiplier_bps),
+                ),
+            });
+        }
         (!changes.is_empty()).then(|| Self {
             rate_card: card.rate_card.clone(),
             display_name: card.display_name.clone(),
@@ -252,11 +288,54 @@ pub(crate) fn large_increase(now: i64, new: i64) -> bool {
     new > now.saturating_mul(2)
 }
 
-/// Any rate of `new` that is a large increase on `now`'s.
+/// Any rate or multiplier of `new` that is a large increase on `now`'s.
 pub(crate) fn has_large_increase(now: Rates, new: Rates) -> bool {
     Rate::ALL
         .into_iter()
         .any(|rate| large_increase(now.get(rate), new.get(rate)))
+        || large_increase(
+            i64::from(now.gvisor_multiplier_bps),
+            i64::from(new.gvisor_multiplier_bps),
+        )
+}
+
+/// One self-serve cloud plan definition (`billing_plan_definitions`) as the
+/// admin Pricing page shows and edits its limits.
+#[derive(Debug)]
+pub(crate) struct PlanDefinitionView {
+    pub(crate) plan_key: String,
+    pub(crate) display_name: String,
+    pub(crate) summary: String,
+    pub(crate) version: CardVersion,
+    pub(crate) max_vcpu: String,
+    pub(crate) max_memory_gib: String,
+    pub(crate) max_disk_gib: String,
+    pub(crate) max_concurrent_sandboxes: String,
+    pub(crate) max_team_members: String,
+}
+
+impl PlanDefinitionView {
+    pub(crate) fn version_token(&self) -> String {
+        self.version.token()
+    }
+
+    pub(crate) fn updated(&self) -> String {
+        self.version.display()
+    }
+
+    pub(crate) fn updated_at(&self) -> String {
+        self.version.datetime()
+    }
+}
+
+/// Validated limit update for `UpdatePlanDefinition`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PlanLimitsUpdate {
+    pub(crate) max_vcpu: i32,
+    pub(crate) max_memory_gib: i32,
+    pub(crate) max_disk_gib: i32,
+    pub(crate) max_concurrent_sandboxes: Option<i32>,
+    pub(crate) max_team_members: Option<i32>,
 }
 
 /// What the Pricing page shows.
@@ -269,6 +348,8 @@ pub(crate) struct PricingPageView {
     pub(crate) unavailable: bool,
     pub(crate) cards: Vec<RateCardView>,
     pub(crate) review: Option<PriceReviewView>,
+    pub(crate) plans: Vec<PlanDefinitionView>,
+    pub(crate) plans_unavailable: bool,
 }
 
 /// Every rate card, Regular first and Unlimited last; the call returns them
@@ -295,7 +376,7 @@ fn card_rank(rate_card: &str) -> u8 {
     }
 }
 
-/// Save one card's rates, unless it changed since `version`.
+/// Save one card's rates and gVisor compute multiplier, unless it changed since `version`.
 pub(crate) async fn update_rate_card(
     state: &AppState,
     cookie: HeaderValue,
@@ -309,6 +390,7 @@ pub(crate) async fn update_rate_card(
         memory_nano_eur_per_gib_hour: rates.memory,
         disk_nano_eur_per_gib_hour: rates.disk,
         parked_storage_nano_eur_per_gib_hour: rates.storage,
+        gvisor_compute_multiplier_bps: Some(rates.gvisor_multiplier_bps),
         ..Default::default()
     };
     let expected = request.expected_updated_at.get_or_insert_default();
@@ -318,6 +400,114 @@ pub(crate) async fn update_rate_card(
         .update_rate_card(request)
         .await?;
     Ok(())
+}
+
+/// Every self-serve cloud plan definition, ordered payg -> pro -> max -> ultra.
+pub(crate) async fn plan_definitions(
+    state: &AppState,
+    cookie: HeaderValue,
+) -> Result<Vec<PlanDefinitionView>, ConnectError> {
+    let response = catalog_client(state, cookie)
+        .list_plan_definitions(ListPlanDefinitionsRequest::default())
+        .await?
+        .into_owned();
+    let mut plans: Vec<_> = response.plans.into_iter().map(plan_view).collect();
+    plans.sort_by_key(|plan| plan_rank(&plan.plan_key));
+    Ok(plans)
+}
+
+fn plan_rank(plan_key: &str) -> u8 {
+    match plan_key {
+        "payg" => 0,
+        "pro" => 1,
+        "max" => 2,
+        "ultra" => 3,
+        _ => 4,
+    }
+}
+
+/// Save one self-serve cloud plan's resource/concurrency limits, unless it changed since `version`.
+pub(crate) async fn update_plan_definition(
+    state: &AppState,
+    cookie: HeaderValue,
+    plan_key: String,
+    limits: PlanLimitsUpdate,
+    version: CardVersion,
+) -> Result<(), ConnectError> {
+    let mut request = UpdatePlanDefinitionRequest {
+        plan_key,
+        max_concurrent_sandboxes: limits.max_concurrent_sandboxes,
+        max_vcpu: limits.max_vcpu,
+        max_memory_gib: limits.max_memory_gib,
+        max_disk_gib: limits.max_disk_gib,
+        max_team_members: limits.max_team_members,
+        ..Default::default()
+    };
+    let expected = request.expected_updated_at.get_or_insert_default();
+    expected.seconds = version.seconds;
+    expected.nanos = version.nanos;
+    catalog_client(state, cookie)
+        .update_plan_definition(request)
+        .await?;
+    Ok(())
+}
+
+fn plan_view(plan: PlanDefinition) -> PlanDefinitionView {
+    let version = plan
+        .updated_at
+        .into_option()
+        .map(|value| CardVersion {
+            seconds: value.seconds,
+            nanos: value.nanos,
+        })
+        .unwrap_or(CardVersion {
+            seconds: 0,
+            nanos: 0,
+        });
+    let summary = if plan.monthly_price_cents <= 0 {
+        "Usage-based · no monthly fee".to_owned()
+    } else {
+        format!(
+            "{}/mo · {} included compute",
+            cents_dollars(plan.monthly_price_cents),
+            nano_dollars(plan.included_compute_nano_usd),
+        )
+    };
+    PlanDefinitionView {
+        plan_key: plan.plan_key,
+        display_name: bounded(plan.display_name, 128),
+        summary,
+        version,
+        max_vcpu: plan.max_vcpu.to_string(),
+        max_memory_gib: plan.max_memory_gib.to_string(),
+        max_disk_gib: plan.max_disk_gib.to_string(),
+        max_concurrent_sandboxes: plan
+            .max_concurrent_sandboxes
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        max_team_members: plan
+            .max_team_members
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+fn cents_dollars(cents: i32) -> String {
+    if cents % 100 == 0 {
+        format!("${}", cents / 100)
+    } else {
+        format!("${}.{:02}", cents / 100, (cents % 100).abs())
+    }
+}
+
+fn nano_dollars(nano_usd: i64) -> String {
+    let whole = nano_usd / NANO_EUR_PER_EURO;
+    let remainder = (nano_usd % NANO_EUR_PER_EURO).unsigned_abs();
+    if remainder == 0 {
+        format!("${whole}")
+    } else {
+        format!("${}", rate_euros(nano_usd))
+    }
 }
 
 fn card_view(card: RateCard) -> RateCardView {
@@ -341,8 +531,58 @@ fn card_view(card: RateCard) -> RateCardView {
             memory: card.memory_nano_eur_per_gib_hour,
             disk: card.disk_nano_eur_per_gib_hour,
             storage: card.parked_storage_nano_eur_per_gib_hour,
+            gvisor_multiplier_bps: card.gvisor_compute_multiplier_bps,
         },
     )
+}
+
+/// Format basis points (`0..=10000`) as an exact percentage without trailing
+/// zeros: `5000` -> `"50"`, `6250` -> `"62.5"`, `5025` -> `"50.25"`.
+pub(crate) fn bps_percent(bps: i32) -> String {
+    let sign = if bps < 0 { "-" } else { "" };
+    let magnitude = bps.unsigned_abs();
+    let whole = magnitude / 100;
+    let frac = magnitude % 100;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else if frac.is_multiple_of(10) {
+        format!("{sign}{whole}.{}", frac / 10)
+    } else {
+        format!("{sign}{whole}.{frac:02}")
+    }
+}
+
+/// Parse an administrator's percentage (`"50"`, `"62.5%"`, `"100"`) into basis
+/// points (`0..=10000`), accepting at most two decimal places.
+pub(crate) fn percent_bps(text: &str) -> Option<i32> {
+    let text = text.trim();
+    let text = text.strip_suffix('%').unwrap_or(text).trim_end();
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
+        Some(_) => return None,
+        None => (text, ""),
+    };
+    if whole.is_empty()
+        || whole.len() > 3
+        || fraction.len() > 2
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole_val = whole.parse::<i32>().ok()?;
+    let frac_val = match fraction.len() {
+        0 => 0,
+        1 => fraction.parse::<i32>().ok()? * 10,
+        2 => fraction.parse::<i32>().ok()?,
+        _ => return None,
+    };
+    let bps = whole_val.checked_mul(100)?.checked_add(frac_val)?;
+    (0..=MAX_GVISOR_MULTIPLIER_BPS)
+        .contains(&bps)
+        .then_some(bps)
 }
 
 /// A nano-euro rate in euros, exactly, with no trailing zeros: 43,800,000
@@ -506,6 +746,7 @@ mod tests {
                 memory: 14_100_000,
                 disk: 87_000,
                 storage: 0,
+                gvisor_multiplier_bps: DEFAULT_GVISOR_MULTIPLIER_BPS,
             },
         );
         assert!(PriceReviewView::new(&card, card.rates).is_none());
@@ -543,5 +784,46 @@ mod tests {
             ]
         );
         assert!(review.needs_confirmation());
+
+        // gVisor multiplier changes appear in review too.
+        let gvisor_review = PriceReviewView::new(
+            &card,
+            Rates {
+                gvisor_multiplier_bps: 7_500,
+                ..card.rates
+            },
+        )
+        .unwrap();
+        assert_eq!(gvisor_review.changes.len(), 1);
+        assert_eq!(gvisor_review.changes[0].label, "gVisor compute rate");
+        assert_eq!(gvisor_review.changes[0].now, "50%");
+        assert_eq!(gvisor_review.changes[0].new, "75%");
+        assert!(!gvisor_review.needs_confirmation());
+    }
+
+    #[test]
+    fn bps_percent_round_trips_and_validates_bounds() {
+        for (text, bps) in [
+            ("0", 0),
+            ("0%", 0),
+            ("50", 5_000),
+            (" 50 % ", 5_000),
+            ("62.5", 6_250),
+            ("50.25", 5_025),
+            ("100", 10_000),
+            ("100.00%", 10_000),
+        ] {
+            assert_eq!(percent_bps(text), Some(bps), "{text:?}");
+        }
+        assert_eq!(bps_percent(0), "0");
+        assert_eq!(bps_percent(5_000), "50");
+        assert_eq!(bps_percent(6_250), "62.5");
+        assert_eq!(bps_percent(5_025), "50.25");
+        assert_eq!(bps_percent(10_000), "100");
+        for refused in [
+            "", " ", "%", "-1", "100.01", "101", "50.123", "50.", ".5", "abc",
+        ] {
+            assert_eq!(percent_bps(refused), None, "{refused:?}");
+        }
     }
 }
