@@ -433,15 +433,39 @@ fn validates_profiles_standard_disks_and_warm_pool_bounds() {
 
 #[test]
 fn defaults_max_node_percent_and_allows_minimal_configs() {
-    let minimal = SandboxRuntimeConfig::parse_json(r#"{"default_profile":"commodity"}"#).unwrap();
-    assert_eq!(minimal.default_profile, "commodity");
+    let retired =
+        SandboxRuntimeConfig::parse_json(r#"{"default_profile":"commodity"}"#).unwrap_err();
+    assert!(
+        retired.to_string().contains("commodity") && retired.to_string().contains("retired"),
+        "{retired}"
+    );
+    let retired_pool = SandboxRuntimeConfig::parse_json(
+        &json!({
+            "default_profile": "gvisor",
+            "warm_pool": {
+                "pools": [
+                    { "cpu_millicores": 1000, "memory_mib": 4096, "disk_gib": 120, "members": 1, "profile": "commodity" }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        retired_pool.to_string().contains("commodity")
+            && retired_pool.to_string().contains("retired"),
+        "{retired_pool}"
+    );
+
+    let minimal = SandboxRuntimeConfig::parse_json(r#"{"default_profile":"gvisor"}"#).unwrap();
+    assert_eq!(minimal.default_profile, "gvisor");
     assert!(minimal.standard_runtime(&test_images()).unwrap().is_none());
     assert!(!minimal.has_warm_pools());
     assert!(minimal.resolved_warm_pools().is_none());
 
     let default_percent = SandboxRuntimeConfig::parse_json(
         &json!({
-            "default_profile": "commodity",
+            "default_profile": "gvisor",
             "warm_pool": {
                 "pools": [
                     { "cpu_millicores": 1000, "memory_mib": 4096, "disk_gib": 120, "members": 1 }
@@ -626,7 +650,7 @@ fn standard_runtime_returns_err_instead_of_panicking_on_mutated_config() {
 fn per_pool_profile_override_renders_distinct_pools_for_distinct_shapes() {
     let config = SandboxRuntimeConfig::parse_json(
         &json!({
-            "default_profile": "commodity",
+            "default_profile": "standard",
             "standard": {
                 "runtime_image": RUNTIME_IMAGE,
                 "workspace_disks": [{
@@ -640,7 +664,7 @@ fn per_pool_profile_override_renders_distinct_pools_for_distinct_shapes() {
                 "max_node_percent": 40,
                 "pools": [
                     { "cpu_millicores": 1000, "memory_mib": 4096, "disk_gib": 120, "members": 2 },
-                    { "cpu_millicores": 2000, "memory_mib": 8192, "disk_gib": 120, "members": 1, "profile": "standard" }
+                    { "cpu_millicores": 2000, "memory_mib": 8192, "disk_gib": 120, "members": 1, "profile": "gvisor" }
                 ]
             }
         })
@@ -672,7 +696,7 @@ fn per_pool_profile_override_renders_distinct_pools_for_distinct_shapes() {
     assert_eq!(warm.wanted.max_host_percent, 40);
     assert_eq!(warm.wanted.pools.len(), 2);
     assert_eq!(warm.wanted.pools[0].profile, None);
-    assert_eq!(warm.wanted.pools[1].profile.as_deref(), Some("standard"));
+    assert_eq!(warm.wanted.pools[1].profile.as_deref(), Some("gvisor"));
 
     let render_cfg = KubernetesRenderConfig::from(&cfg);
     let rendered =
@@ -681,11 +705,11 @@ fn per_pool_profile_override_renders_distinct_pools_for_distinct_shapes() {
     assert_eq!(rendered.pools.len(), 2);
     assert_eq!(
         rendered.pools[0].objects.template["spec"]["podTemplate"]["spec"]["runtimeClassName"],
-        "commodity"
+        "standard"
     );
     assert_eq!(
         rendered.pools[1].objects.template["spec"]["podTemplate"]["spec"]["runtimeClassName"],
-        "standard"
+        "gvisor"
     );
     assert_ne!(
         rendered.pools[0].objects.name, rendered.pools[1].objects.name,

@@ -4,7 +4,7 @@
 use super::*;
 use crate::sandbox::canonical_workspace_runtime_image;
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_RUNC,
+    CredentialRuntimeTemplateConfig, RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_RUNC,
     render_sandbox_template,
 };
 use codewire_project::{PlatformProjectionSelection, ProjectSpec};
@@ -21,7 +21,7 @@ fn dev_cfg() -> SandboxWorkerCfg {
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(SANDBOX_NAMESPACE)),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -30,6 +30,15 @@ fn dev_cfg() -> SandboxWorkerCfg {
         coordinator_url: "http://codewire-coordinator.dev.svc.cluster.local:8090".into(),
         pod_namespace: "dev".into(),
         ..Default::default()
+    }
+}
+
+/// Legacy commodity configuration retained only for golden/admission-policy
+/// fixture tests until warm-pool-authz.yaml and legacy goldens are retired.
+fn legacy_commodity_cfg() -> SandboxWorkerCfg {
+    SandboxWorkerCfg {
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
+        ..dev_cfg()
     }
 }
 
@@ -60,7 +69,7 @@ fn environment(shape: WorkspaceShape) -> EnvironmentRow {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_environments_enabled: false,
-        runtime_profile: "commodity".into(),
+        runtime_profile: "gvisor".into(),
         never_ran: false,
         external_cleanup_completed_at: None,
         cpu_millicores: i32::try_from(shape.cpu_millicores).unwrap(),
@@ -378,7 +387,11 @@ fn broker_egress() -> crate::sandbox::template::HostedEgressTemplate {
 /// policy applies this file.
 #[test]
 fn a_broker_mode_warm_pool_matches_its_golden_file() {
-    let cfg = dev_cfg();
+    let cfg = legacy_commodity_cfg();
+    assert!(
+        warm_pool_template_opts(&cfg, shapes()[0]).is_err(),
+        "retired commodity warm pools must be refused by warm_pool_template_opts"
+    );
     let mut opts = shape_template_opts(
         &cfg,
         SYNTHETIC_WORKSPACE_IMAGE,
@@ -413,7 +426,7 @@ fn the_admission_policy_names_the_broker_rendering() {
             .map(cel_names)
             .unwrap_or_else(|| panic!("the template policy names {name}"))
     };
-    let cfg = dev_cfg();
+    let cfg = legacy_commodity_cfg();
     let mut opts = shape_template_opts(
         &cfg,
         SYNTHETIC_WORKSPACE_IMAGE,
@@ -528,7 +541,7 @@ fn the_admission_policy_names_the_broker_rendering() {
 
 #[test]
 fn warm_pool_matches_golden_files() {
-    let cfg = dev_cfg();
+    let cfg = legacy_commodity_cfg();
     let opts = shape_template_opts(
         &cfg,
         SYNTHETIC_WORKSPACE_IMAGE,
@@ -642,7 +655,7 @@ fn rendered_pool_templates_pass_the_admission_volume_rule() {
 /// A pool member's Pod spec: its golden template as stored, plus the
 /// workspace claim the controller adds, and the pool rendering it came from.
 fn golden_member() -> (Value, TemplateOpts) {
-    let cfg = dev_cfg();
+    let cfg = legacy_commodity_cfg();
     let rendering = shape_template_opts(
         &cfg,
         SYNTHETIC_WORKSPACE_IMAGE,
@@ -1119,7 +1132,7 @@ fn a_members_broker_additions_follow_its_own_mode_whatever_the_switch_says() {
             enabled,
             broker: Some(broker_egress()),
         },
-        ..KubernetesRenderConfig::from(&dev_cfg())
+        ..KubernetesRenderConfig::from(&legacy_commodity_cfg())
     };
     let member_spec = |opts: &TemplateOpts| {
         let mut spec =
@@ -1130,8 +1143,22 @@ fn a_members_broker_additions_follow_its_own_mode_whatever_the_switch_says() {
         }));
         spec
     };
-    let broker_spec = member_spec(&config(true).pool(shape).unwrap());
-    let direct_spec = member_spec(&config(false).pool(shape).unwrap());
+    let legacy_cfg = legacy_commodity_cfg();
+    let mut broker_opts = shape_template_opts(
+        &legacy_cfg,
+        SYNTHETIC_WORKSPACE_IMAGE,
+        &standard_runtime_profile_spec(&legacy_cfg),
+        shape,
+    );
+    broker_opts.hosted_egress = Some(broker_egress());
+    let direct_opts = shape_template_opts(
+        &legacy_cfg,
+        SYNTHETIC_WORKSPACE_IMAGE,
+        &standard_runtime_profile_spec(&legacy_cfg),
+        shape,
+    );
+    let broker_spec = member_spec(&broker_opts);
+    let direct_spec = member_spec(&direct_opts);
     let mode = |broker| SandboxMode {
         name: "cw-pool-member".into(),
         broker,
@@ -1164,31 +1191,27 @@ fn a_members_broker_additions_follow_its_own_mode_whatever_the_switch_says() {
     }));
     for enabled in [true, false] {
         let config = config(enabled);
-        let whole = config.pool_of(shape, &mode(true)).unwrap();
-        assert_eq!(whole.hosted_egress, Some(broker_egress()), "{enabled}");
-        assert_eq!(
-            pool_member_isolated(&broker_spec, &whole),
-            Ok(()),
-            "{enabled}"
+        assert!(
+            config.pool_of(shape, &mode(true)).is_err(),
+            "{enabled}: retired commodity pool_of must be refused"
         );
-        let direct = config.pool_of(shape, &mode(false)).unwrap();
-        assert_eq!(direct.hosted_egress, None, "{enabled}");
-        assert_eq!(
-            pool_member_isolated(&direct_spec, &direct),
-            Ok(()),
-            "{enabled}"
+        assert!(
+            config.pool_of(shape, &mode(false)).is_err(),
+            "{enabled}: retired commodity pool_of must be refused"
         );
-        for (what, spec) in [
-            ("every addition", &broker_spec),
-            ("the TUN init", &with_tun),
-            ("the TUN volume", &with_devnet),
-            ("the egress token", &with_token),
-        ] {
-            assert!(
-                pool_member_isolated(spec, &direct).is_err(),
-                "{enabled}: a direct member with {what} was admitted"
-            );
-        }
+    }
+    assert_eq!(pool_member_isolated(&broker_spec, &broker_opts), Ok(()));
+    assert_eq!(pool_member_isolated(&direct_spec, &direct_opts), Ok(()));
+    for (what, spec) in [
+        ("every addition", &broker_spec),
+        ("the TUN init", &with_tun),
+        ("the TUN volume", &with_devnet),
+        ("the egress token", &with_token),
+    ] {
+        assert!(
+            pool_member_isolated(spec, &direct_opts).is_err(),
+            "a direct member with {what} was admitted"
+        );
     }
     // Without the broker settings a broker member is refused, never judged
     // direct.
@@ -1330,12 +1353,12 @@ fn runc_warm_pool_member_permits_only_non_privileged_daemon_init_root() {
         Err("/initContainers/0/securityContext".to_owned())
     );
 
-    let mut commodity_spec = spec.clone();
-    let commodity = warm_pool_template_opts(&dev_cfg(), shapes()[0]).unwrap();
-    commodity_spec["runtimeClassName"] =
-        serde_json::json!(commodity.runtime_profile_spec().runtime_class_name);
+    let mut standard_spec = spec.clone();
+    let standard = warm_pool_template_opts(&standard_cfg(), shapes()[0]).unwrap();
+    standard_spec["runtimeClassName"] =
+        serde_json::json!(standard.runtime_profile_spec().runtime_class_name);
     assert_eq!(
-        pool_member_isolated(&commodity_spec, &commodity),
+        pool_member_isolated(&standard_spec, &standard),
         Err("/initContainers/0/securityContext".to_owned())
     );
 }

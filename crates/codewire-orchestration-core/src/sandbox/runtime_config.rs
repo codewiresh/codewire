@@ -301,11 +301,17 @@ impl SandboxRuntimeConfig {
     }
 
     fn validate_with_direct_pool(&self, direct_warm_pool: bool) -> Result<(), RuntimeConfigError> {
+        if self.default_profile == RUNTIME_PROFILE_COMMODITY {
+            return Err(RuntimeConfigError::Validation(
+                "default_profile \"commodity\" is retired (#7506); supported profiles are \
+                 standard, gvisor, and confidential"
+                    .to_owned(),
+            ));
+        }
         if !is_known_profile(&self.default_profile) {
             return Err(RuntimeConfigError::Validation(format!(
-                "default_profile {:?} must be one of {RUNTIME_PROFILE_COMMODITY}, \
-                 {RUNTIME_PROFILE_STANDARD}, {RUNTIME_PROFILE_GVISOR}, \
-                 {RUNTIME_PROFILE_CONFIDENTIAL}, \
+                "default_profile {:?} must be one of {RUNTIME_PROFILE_STANDARD}, \
+                 {RUNTIME_PROFILE_GVISOR}, {RUNTIME_PROFILE_CONFIDENTIAL}, \
                  {RUNTIME_PROFILE_RUNC}, or {RUNTIME_PROFILE_NONE}",
                 self.default_profile
             )));
@@ -373,6 +379,12 @@ impl SandboxRuntimeConfig {
                     )));
                 }
                 let effective_profile = match pool.profile.as_deref() {
+                    Some(RUNTIME_PROFILE_COMMODITY) => {
+                        return Err(RuntimeConfigError::Validation(format!(
+                            "warm_pool.pools[{entry_num}].profile \"commodity\" is retired (#7506); \
+                             supported warm-pool profiles are standard and gvisor"
+                        )));
+                    }
                     Some(profile) => {
                         if !is_known_profile(profile) {
                             return Err(RuntimeConfigError::Validation(format!(
@@ -414,8 +426,7 @@ impl SandboxRuntimeConfig {
 fn is_known_profile(profile: &str) -> bool {
     matches!(
         profile,
-        RUNTIME_PROFILE_COMMODITY
-            | RUNTIME_PROFILE_CONFIDENTIAL
+        RUNTIME_PROFILE_CONFIDENTIAL
             | RUNTIME_PROFILE_STANDARD
             | RUNTIME_PROFILE_GVISOR
             | RUNTIME_PROFILE_RUNC

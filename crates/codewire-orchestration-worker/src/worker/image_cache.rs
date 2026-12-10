@@ -542,14 +542,14 @@ mod tests {
     }
 
     #[test]
-    fn standard_default_with_commodity_warm_pool_also_caches_commodity_images() {
+    fn standard_default_with_commodity_warm_pool_is_rejected() {
         let d1 = "1".repeat(64);
         let d2 = "2".repeat(64);
         let d3 = "3".repeat(64);
         let rt = format!("registry.example.invalid/codewire/pod-runtime@sha256:{d1}");
         let disk = format!("registry.example.invalid/codewire/workspace-disk@sha256:{d2}");
         let ws = format!("registry.example.invalid/codewire/workspace-systemd@sha256:{d3}");
-        let config = crate::sandbox::runtime_config::SandboxRuntimeConfig::parse_json(
+        let err = crate::sandbox::runtime_config::SandboxRuntimeConfig::parse_json(
             &serde_json::json!({
                 "default_profile": "standard",
                 "standard": {
@@ -569,25 +569,10 @@ mod tests {
             })
             .to_string(),
         )
-        .unwrap();
-        let mut cfg = sandbox_cfg();
-        cfg.apply_runtime_config(config, crate::sandbox::runtime_images::configured())
-            .unwrap();
-        let images = ImageCacheConfig::from_values(None, None, &cfg)
-            .unwrap()
-            .unwrap()
-            .desired
-            .images;
-        for expected in [
-            rt.as_str(),
-            disk.as_str(),
-            crate::sandbox::canonical_workspace_runtime_image(),
-            crate::sandbox::template::DEFAULT_DIND_IMAGE,
-        ] {
-            assert!(
-                images.iter().any(|img| img == expected),
-                "missing {expected}"
-            );
-        }
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("commodity") && err.to_string().contains("retired"),
+            "{err}"
+        );
     }
 }

@@ -579,21 +579,15 @@ fn valid_registry_host(host: &str) -> bool {
 }
 
 /// The runtime profile a per-environment Pod of `image` renders on, on a
-/// deployment of `deployment_profile`. On `standard`, images matching a
-/// configured dm-verity disk always render on `standard`; when
-/// `standard.allow_arbitrary_images` is enabled, any valid OCI image also
-/// renders on `standard` (`CODEWIRE_IMAGE_SOURCE=oci-pull`); otherwise
-/// non-disk images fall back to `commodity` (`SPEC.md` section 4).
+/// deployment of `deployment_profile`. The legacy `commodity` runtime is
+/// retired (#7506), so `standard` never falls back to `commodity`; images not
+/// booted by a configured dm-verity disk run on `standard` via `oci-pull` when
+/// `allow_arbitrary_images` is enabled, or are refused by `standard` validation.
 pub fn runtime_profile_of<'a>(
     deployment_profile: &'a str,
-    runtime: Option<&StandardRuntime>,
-    image: &str,
+    _runtime: Option<&StandardRuntime>,
+    _image: &str,
 ) -> &'a str {
-    if deployment_profile.trim() == super::RUNTIME_PROFILE_STANDARD
-        && !runtime.is_some_and(|runtime| runtime.boots(image))
-    {
-        return super::RUNTIME_PROFILE_COMMODITY;
-    }
     deployment_profile
 }
 

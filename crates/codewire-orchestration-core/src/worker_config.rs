@@ -417,7 +417,15 @@ impl SandboxWorkerCfg {
             .unwrap_or_else(|error| panic!("{error}"));
         let runtime_profile = match &runtime_config {
             Some(config) => config.default_profile.clone(),
-            None => std::env::var("SANDBOX_RUNTIME_PROFILE").unwrap_or_default(),
+            None => {
+                let raw = std::env::var("SANDBOX_RUNTIME_PROFILE").unwrap_or_default();
+                assert!(
+                    raw.trim() != crate::sandbox::template::RUNTIME_PROFILE_COMMODITY,
+                    "SANDBOX_RUNTIME_PROFILE=commodity is retired (#7506); supported profiles are \
+                     standard, gvisor, and confidential"
+                );
+                raw
+            }
         };
         let standard_runtime = match &runtime_config {
             Some(config) => config

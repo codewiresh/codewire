@@ -650,7 +650,14 @@ impl FakeKube {
 
     /// The Kubernetes driver over this fake's API.
     fn driver(&self) -> std::sync::Arc<dyn crate::runtime::RuntimeDriver> {
-        crate::runtime::kubernetes::KubernetesDriver::shared(self.client(), (&pool_cfg()).into())
+        self.driver_with(&pool_cfg())
+    }
+
+    fn driver_with(
+        &self,
+        cfg: &SandboxWorkerCfg,
+    ) -> std::sync::Arc<dyn crate::runtime::RuntimeDriver> {
+        crate::runtime::kubernetes::KubernetesDriver::shared(self.client(), cfg.into())
     }
 
     fn client(&self) -> kube::Client {
@@ -806,7 +813,7 @@ fn pool_rendering(
             env,
             &crate::egress::own_mode::SandboxMode {
                 name: String::new(),
-                broker: false,
+                broker: cfg.hosted_egress.enabled,
             },
         )?
         .0,
@@ -1908,7 +1915,7 @@ fn pool_cfg() -> SandboxWorkerCfg {
         ),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: crate::sandbox::template::RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: crate::sandbox::template::DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -2239,14 +2246,10 @@ async fn db_an_early_bind_reads_the_chain_once() -> Result<()> {
         let rendering = pool_rendering(&cfg, &env)?;
         let adopted = pool_born(ENV_A, POD_1, &rendering, true);
         let authority = ActivityAuthority::capture(&db.pool, ENV_A, GENERATION).await?;
+        let driver = adopted.driver_with(&cfg);
         let early = tokio::time::timeout(
             Duration::from_secs(5),
-            bind_before_ready(
-                adopted.driver().as_ref(),
-                Some(&cfg),
-                &authority,
-                &["creating"],
-            ),
+            bind_before_ready(driver.as_ref(), Some(&cfg), &authority, &["creating"]),
         )
         .await??
         .ok_or_else(|| anyhow::anyhow!("the early bind did not record"))?;
@@ -2349,6 +2352,76 @@ async fn db_each_call_site_makes_the_reads_it_made_before() -> Result<()> {
 /// address: reads and one fenced update, with no second bind, no access
 /// stack write and no access probe. A replaced Pod takes the full reconcile,
 /// and the confirmation itself refuses it.
+fn standard_pool_cfg() -> SandboxWorkerCfg {
+    let mut cfg = pool_cfg();
+    cfg.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into();
+    let canonical = crate::sandbox::canonical_workspace_runtime_image();
+    let (_, digest) = canonical.rsplit_once('@').unwrap();
+    cfg.standard_runtime = Some(
+        crate::sandbox::template::StandardRuntime::parse(
+            "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            &format!(
+                "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+                 3333333333333333333333333333333333333333333333333333333333333333 \
+                 44444444444444444444444444444444 \
+                 registry.example.invalid/codewire/workspace@{digest}"
+            ),
+        )
+        .unwrap()
+        .unwrap()
+        .with_arbitrary_images(true),
+    );
+    crate::egress::gateway_check::assume_verified();
+    cfg.hosted_egress =
+        crate::egress::own_mode::HostedEgress::on(crate::sandbox::template::HostedEgressTemplate {
+            stream_addr: "10.44.0.89:8089".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "2".into(),
+            gateway: crate::sandbox::template::GatewayPeer {
+                namespace: "gateway-proxies".into(),
+                gateway_name: "public".into(),
+                gateway_namespace: "gateway".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.43:443".into(),
+            derp_addr: "derp.example.test=10.44.0.84:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+        });
+    cfg
+}
+
+#[tokio::test]
+async fn standard_pool_born_fixture_passes_born_of_its_pool() {
+    let cfg = standard_pool_cfg();
+    let mut env = pool_env();
+    env.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_STANDARD.into();
+    let rendering = pool_rendering(&cfg, &env).unwrap();
+    let adopted = pool_born(ENV_A, POD_1, &rendering, true);
+    let driver = adopted.driver_with(&cfg);
+    let placement = Placement::new(NAMESPACE);
+    let observation = driver.observe(&bind_claim(ENV_A)).await.unwrap();
+    pool_born::born_of_its_pool(
+        driver.as_ref(),
+        Some(&cfg),
+        &env,
+        &placement,
+        &observation,
+        &observation.member,
+    )
+    .await
+    .unwrap();
+    crate::worker::create::environment_template_opts(
+        &cfg,
+        "registry.example.test/codewire/workspace:synthetic",
+        "workspace",
+        &env,
+        GENERATION,
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires isolated TEST_DATABASE_URL"]
 async fn db_a_fresh_warm_bind_is_confirmed_without_binding_or_applying_access_again() -> Result<()>
@@ -2359,10 +2432,10 @@ async fn db_a_fresh_warm_bind_is_confirmed_without_binding_or_applying_access_ag
     };
     let db = TestDatabase::create().await?;
     let result = async {
-        seed(&db).await?;
+        seed_with_profiles(&db, [(ENV_A, "standard"), (ENV_B, "standard")]).await?;
         set_state(&db.pool, ENV_A, "creating").await?;
         pool_shape(&db.pool, ENV_A).await?;
-        let cfg = pool_cfg();
+        let cfg = standard_pool_cfg();
         let env = load_environment(&db.pool, ENV_A).await?;
         let rendering = pool_rendering(&cfg, &env)?;
         let adopted = pool_born(ENV_A, POD_1, &rendering, true);
@@ -2371,14 +2444,10 @@ async fn db_a_fresh_warm_bind_is_confirmed_without_binding_or_applying_access_ag
         });
         let kube = adopted.client();
         let authority = ActivityAuthority::capture(&db.pool, ENV_A, GENERATION).await?;
+        let driver = adopted.driver_with(&cfg);
         let early = tokio::time::timeout(
             Duration::from_secs(5),
-            bind_before_ready(
-                adopted.driver().as_ref(),
-                Some(&cfg),
-                &authority,
-                &["creating"],
-            ),
+            bind_before_ready(driver.as_ref(), Some(&cfg), &authority, &["creating"]),
         )
         .await??
         .ok_or_else(|| anyhow::anyhow!("the early bind did not record"))?;
@@ -2413,7 +2482,7 @@ async fn db_a_fresh_warm_bind_is_confirmed_without_binding_or_applying_access_ag
         let live = live_environment_binding(&db.pool, ENV_A).await?;
         ensure!(
             workspace_bootstrap_current(
-                adopted.driver().as_ref(),
+                driver.as_ref(),
                 &Placement::new(NAMESPACE),
                 &opts,
                 observed(ENV_A, POD_1).member(),
@@ -3275,18 +3344,24 @@ async fn seed_with_profiles(db: &TestDatabase, profiles: [(&str, &str); 2]) -> R
     .execute(&db.pool)
     .await?;
     for (environment, runtime_profile) in profiles {
+        let isolation_tier = if runtime_profile == "gvisor" {
+            "gvisor"
+        } else {
+            "standard"
+        };
         sqlx::query(
             "INSERT INTO environments \
              (id,org_id,created_by,preset_id,type,state,desired_state,project_spec, \
-              environment_operation_generation,runtime_profile) \
+              environment_operation_generation,isolation_tier,runtime_profile) \
              VALUES ($1,$2,$3,$4,'sandbox','running','started', \
-             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,$5,$6)",
+             '{\"schema_version\":1,\"working_directory\":\"/workspace\"}'::jsonb,$5,$6,$7)",
         )
         .bind(environment)
         .bind(ORGANIZATION)
         .bind(CREATOR)
         .bind(PRESET)
         .bind(GENERATION)
+        .bind(isolation_tier)
         .bind(runtime_profile)
         .execute(&db.pool)
         .await?;

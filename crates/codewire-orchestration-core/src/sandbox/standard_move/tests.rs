@@ -80,17 +80,14 @@ fn standard_is_available_only_with_its_runtime_its_disk_and_hosted_egress() {
 fn a_create_records_its_profile_from_the_deployment_default_the_tier_and_the_image() {
     let canonical = crate::sandbox::canonical_workspace_runtime_image();
     let standard = cfg(RUNTIME_PROFILE_STANDARD, true, true);
-    let commodity = cfg(RUNTIME_PROFILE_COMMODITY, true, true);
     for (cfg, tier, image, expected) in [
         // When default_profile is `standard`, every organization's canonical create runs on `standard`.
         (&standard, "standard", canonical, "standard"),
-        // Any other image falls back to `commodity`: the VM boots only its disk's image.
-        (&standard, "standard", OTHER_IMAGE, "commodity"),
-        // Confidential stays confidential on a `standard` deployment.
+        // Non-disk images never fall back to retired `commodity` (#7506).
+        (&standard, "standard", OTHER_IMAGE, "standard"),
+        // Confidential and gvisor tiers keep their own profiles on a `standard` deployment.
         (&standard, "confidential", canonical, "confidential"),
-        // On a `commodity` deployment, creates use `commodity` (no per-org standard override).
-        (&commodity, "standard", canonical, "commodity"),
-        (&commodity, "confidential", canonical, "confidential"),
+        (&standard, "gvisor", canonical, "gvisor"),
     ] {
         assert_eq!(create_profile(cfg, tier, image), expected, "{tier} {image}");
     }
@@ -187,15 +184,17 @@ fn arbitrary_oci_images_route_to_standard_when_enabled_and_valid() {
         ("standard", OTHER_IMAGE, "standard"),
         // Confidential tier stays confidential.
         ("confidential", "ubuntu:24.04", "confidential"),
-        // Malformed / scheme-bearing / credential-bearing refs fail closed out of oci-pull.
-        ("standard", "", "commodity"),
-        ("standard", "http://example.invalid/app:latest", "commodity"),
+        // Malformed / scheme-bearing / credential-bearing refs still stay on
+        // `standard` (never falling back to retired `commodity`); `standard`
+        // runtime validation refuses them before rendering.
+        ("standard", "", "standard"),
+        ("standard", "http://example.invalid/app:latest", "standard"),
         (
             "standard",
             "user:pass@ghcr.io/example/app:latest",
-            "commodity",
+            "standard",
         ),
-        ("standard", "ghcr.io/example/../escape:latest", "commodity"),
+        ("standard", "ghcr.io/example/../escape:latest", "standard"),
     ] {
         assert_eq!(
             create_profile(&standard, tier, image),

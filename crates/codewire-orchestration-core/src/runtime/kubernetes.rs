@@ -2664,7 +2664,12 @@ mod tests {
             }
         });
         let client = kube::Client::new(service, "the-default-namespace");
-        (KubernetesDriver::shared(client, Default::default()), writes)
+        let render_cfg = KubernetesRenderConfig {
+            runtime_profile: "runc".into(),
+            allow_diagnostic_runtime: true,
+            ..Default::default()
+        };
+        (KubernetesDriver::shared(client, render_cfg), writes)
     }
 
     #[tokio::test]
@@ -2988,7 +2993,12 @@ mod tests {
             }
         });
         let client = kube::Client::new(service, "the-default-namespace");
-        (KubernetesDriver::shared(client, Default::default()), writes)
+        let render_cfg = KubernetesRenderConfig {
+            runtime_profile: "runc".into(),
+            allow_diagnostic_runtime: true,
+            ..Default::default()
+        };
+        (KubernetesDriver::shared(client, render_cfg), writes)
     }
 
     fn stub_volume_identity(raw_block: bool) -> VolumeIdentity {
@@ -3310,7 +3320,12 @@ mod tests {
             }
         });
         let client = kube::Client::new(service, "the-default-namespace");
-        (KubernetesDriver::shared(client, Default::default()), writes)
+        let render_cfg = KubernetesRenderConfig {
+            runtime_profile: "runc".into(),
+            allow_diagnostic_runtime: true,
+            ..Default::default()
+        };
+        (KubernetesDriver::shared(client, render_cfg), writes)
     }
 
     /// An environment `env-1` whose template is `workspace-env-1`.
@@ -3322,7 +3337,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_opted_in: false,
-            runtime_profile: "commodity".into(),
+            runtime_profile: "runc".into(),
             shape: crate::runtime::WorkspaceShape {
                 cpu_millicores: 1000,
                 memory_mib: 2048,

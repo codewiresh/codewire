@@ -16,7 +16,7 @@ use crate::runtime::kubernetes::pools::{live_pool_current, members_current};
 use crate::runtime::kubernetes::rendering::KubernetesRenderConfig;
 use crate::sandbox::template::render_sandbox_template;
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
+    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
 };
 use crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION;
 use crate::sandbox::warm_pool::WarmPoolObjects;
@@ -31,7 +31,7 @@ fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(NAMESPACE)),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -58,7 +58,7 @@ fn environment(cpu: i32, memory: i32, disk: i32) -> EnvironmentRow {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_environments_enabled: false,
-        runtime_profile: "commodity".into(),
+        runtime_profile: "gvisor".into(),
         never_ran: false,
         external_cleanup_completed_at: None,
         cpu_millicores: cpu,
@@ -953,11 +953,41 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
     use crate::sandbox::runtime_config::{
         SandboxRuntimeConfig, WarmPoolEntryConfig, WarmPoolJsonConfig,
     };
-    use crate::sandbox::template::RUNTIME_PROFILE_GVISOR;
+    use crate::sandbox::template::{RUNTIME_PROFILE_GVISOR, RUNTIME_PROFILE_STANDARD};
 
     let mut cfg = dev_cfg("");
+    cfg.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
+    let canonical = crate::sandbox::canonical_workspace_runtime_image();
+    let (_, digest) = canonical.rsplit_once('@').unwrap();
+    cfg.standard_runtime = crate::sandbox::template::StandardRuntime::parse(
+        "registry.example.invalid/codewire/pod-runtime@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        &format!(
+            "registry.example.invalid/codewire/workspace-disk@sha256:2222222222222222222222222222222222222222222222222222222222222222 \
+             3333333333333333333333333333333333333333333333333333333333333333 \
+             44444444444444444444444444444444 \
+             registry.example.invalid/codewire/workspace@{digest}"
+        ),
+    )
+    .unwrap();
+    cfg.hosted_egress =
+        crate::egress::own_mode::HostedEgress::on(crate::sandbox::template::HostedEgressTemplate {
+            stream_addr: "10.44.0.89:8089".into(),
+            binding_addr: "10.44.0.87:8087".into(),
+            fence_revision: "2".into(),
+            gateway: crate::sandbox::template::GatewayPeer {
+                namespace: "gateway-proxies".into(),
+                gateway_name: "public".into(),
+                gateway_namespace: "gateway".into(),
+                port: 10443,
+            },
+            derp_tls_port: 8443,
+            gateway_addr: "10.44.0.43:443".into(),
+            derp_addr: "derp.example.test=10.44.0.84:8443".into(),
+            cluster_dns_ip: "10.44.0.10".into(),
+            udp_relay_peers: Vec::new(),
+        });
     cfg.runtime_config = Some(SandboxRuntimeConfig {
-        default_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        default_profile: RUNTIME_PROFILE_STANDARD.into(),
         standard: None,
         confidential: None,
         warm_pool: Some(WarmPoolJsonConfig {
@@ -981,7 +1011,8 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
         }),
     });
 
-    let standard = environment(1000, 4096, 10);
+    let mut standard = environment(1000, 4096, 10);
+    standard.runtime_profile = RUNTIME_PROFILE_STANDARD.into();
     let mut gvisor = environment(1000, 4096, 10);
     gvisor.isolation_tier = "gvisor".into();
     gvisor.runtime_profile = RUNTIME_PROFILE_GVISOR.into();

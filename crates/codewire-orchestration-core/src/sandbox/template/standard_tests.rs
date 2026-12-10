@@ -396,9 +396,9 @@ fn only_the_image_its_disk_holds_renders_on_standard() {
             at_another_registry.as_str(),
             "standard",
         ),
-        ("standard", Some(&runtime), "python:3.12", "commodity"),
-        ("standard", None, WORKSPACE_IMAGE, "commodity"),
-        ("commodity", Some(&runtime), WORKSPACE_IMAGE, "commodity"),
+        ("standard", Some(&runtime), "python:3.12", "standard"),
+        ("standard", None, WORKSPACE_IMAGE, "standard"),
+        ("gvisor", Some(&runtime), WORKSPACE_IMAGE, "gvisor"),
         (
             "confidential",
             Some(&runtime),

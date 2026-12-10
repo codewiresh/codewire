@@ -12,7 +12,7 @@ use super::*;
 use crate::sandbox::client::sandbox_name_hash;
 use crate::sandbox::image_cache::{CacheState, DesiredSet, RenderConfig, merge, render_daemon_set};
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
+    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
 };
 use crate::worker_config::SandboxWorkerCfg;
 use crate::worker_config::WarmPoolConfig;
@@ -20,14 +20,14 @@ use crate::worker_config::WarmPoolConfig;
 const NAMESPACE: &str = "dev-sandboxes";
 const NOW: i64 = 1_790_000_000;
 
-/// The Dev commodity configuration with synthetic, approved digests.
+/// The Dev warm-pool configuration with synthetic, approved digests.
 fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
     SandboxWorkerCfg {
         sandbox_namespace: NAMESPACE.into(),
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(NAMESPACE)),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -856,15 +856,14 @@ fn member_reservations_count_requests_sidecars_and_runtime_overhead() {
         ("cpu".to_owned(), "250m".to_owned()),
         ("memory".to_owned(), "130Mi".to_owned()),
     ]);
-    // Workspace requests plus DinD (500m, 1Gi), the workspace-flush sidecar
-    // (5m, 8Mi) and the commodity overhead.
+    // Workspace requests plus the RuntimeClass overhead (gvisor has no DinD/flush sidecar).
     let small = member_reservation(
         &pools[0].objects.template["spec"]["podTemplate"]["spec"],
         &overhead,
     )
     .unwrap();
-    assert_eq!(small.cpu_millis, 1000 + 500 + 5 + 250);
-    assert_eq!(small.memory_bytes, (4096 + 1024 + 8 + 130) << 20);
+    assert_eq!(small.cpu_millis, 1000 + 250);
+    assert_eq!(small.memory_bytes, (4096 + 130) << 20);
 
     let spec = json!({
         "containers": [{ "resources": { "requests": { "cpu": "1", "memory": "1Gi" } } }],
@@ -990,14 +989,10 @@ fn the_image_cache_gate_needs_every_cacheable_image_held_and_rolled_out() {
         .unwrap();
     let rendered = super::super::render(&(&cfg).into(), NAMESPACE, &config.wanted).unwrap();
     let images = super::super::images(&rendered);
-    assert_eq!(
-        images.len(),
-        3,
-        "workspace, DinD and the daemon support image"
-    );
+    assert_eq!(images.len(), 2, "workspace and the daemon support image");
     assert!(image_cache_warm(Some(&cache(&images, true)), &images));
     assert!(!image_cache_warm(Some(&cache(&images, false)), &images));
-    assert!(!image_cache_warm(Some(&cache(&images[..2], true)), &images));
+    assert!(!image_cache_warm(Some(&cache(&images[..1], true)), &images));
     assert!(!image_cache_warm(None, &images));
     let mut unreadable = cache(&images, true);
     unreadable["metadata"]["annotations"] = json!({});

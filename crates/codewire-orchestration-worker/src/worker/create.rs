@@ -3509,7 +3509,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
-            runtime_profile: "commodity".into(),
+            runtime_profile: "gvisor".into(),
             never_ran: false,
             external_cleanup_completed_at: None,
             cpu_millicores: 2000,
@@ -3587,7 +3587,7 @@ mod tests {
         }
 
         let cfg = SandboxWorkerCfg {
-            runtime_profile: "commodity".into(),
+            runtime_profile: "gvisor".into(),
             pod_namespace: "dev".into(),
             api_base_url: "https://codewire-dev.sh".into(),
             codex_login_check_period_seconds: Some(30),
@@ -3614,7 +3614,7 @@ mod tests {
     #[test]
     fn environment_and_pool_templates_carry_the_configured_egress_bandwidth() {
         let cfg = SandboxWorkerCfg {
-            runtime_profile: "commodity".into(),
+            runtime_profile: "gvisor".into(),
             pod_namespace: "dev".into(),
             api_base_url: "https://codewire-dev.sh".into(),
             egress_bandwidth: "100M".into(),
@@ -3645,7 +3645,7 @@ mod tests {
     fn standard_templates_carry_the_cpu_sharing_ratio_and_confidential_ones_do_not() {
         let shared = crate::sandbox::template::CpuSharingRatio::parse(Some("2")).unwrap();
         let cfg = SandboxWorkerCfg {
-            runtime_profile: "commodity".into(),
+            runtime_profile: "gvisor".into(),
             pod_namespace: "dev".into(),
             api_base_url: "https://codewire-dev.sh".into(),
             cpu_sharing_ratio: shared,
@@ -4514,12 +4514,14 @@ mod tests {
     fn bootstrap_mismatch_recovery_still_runs_after_a_fresh_warm_bind() {
         use super::super::workspace_binding::pod_scope_capture;
         let cfg = SandboxWorkerCfg {
+            runtime_profile: "gvisor".into(),
             credential_runtime: Some(
                 crate::sandbox::template::CredentialRuntimeTemplateConfig::synthetic("ns"),
             ),
             ..Default::default()
         };
         let mut bound_env = environment("creating");
+        bound_env.runtime_profile = "gvisor".into();
         bound_env.projection_selection = Ok(Some(codewire_project::PlatformProjectionSelection {
             creator: "synthetic-creator".into(),
             organization: "org-1".into(),
@@ -5196,7 +5198,7 @@ mod tests {
             dedicated_cpu: false,
             systemd_workspace: false,
             systemd_environments_enabled: false,
-            runtime_profile: "commodity".into(),
+            runtime_profile: "gvisor".into(),
             never_ran: false,
             external_cleanup_completed_at: None,
             cpu_millicores: 1000,
@@ -5210,6 +5212,7 @@ mod tests {
             managed_credential_clients: Ok(Default::default()),
         };
         let cfg = SandboxWorkerCfg {
+            runtime_profile: "gvisor".into(),
             runtime_transport_zones_json:
                 r#"{"version":1,"zones":[{"name":"example-zone","runtime_region":"dev-eu"}]}"#
                     .into(),

@@ -61,7 +61,12 @@ pub fn validate_managed_runtime_profile(
     allow_diagnostic: bool,
 ) -> Result<(), String> {
     match spec.profile.as_str() {
-        RUNTIME_PROFILE_COMMODITY | RUNTIME_PROFILE_CONFIDENTIAL => Ok(()),
+        RUNTIME_PROFILE_COMMODITY => Err(
+            "the commodity runtime profile is retired (#7506); supported managed profiles are \
+             standard, gvisor, and confidential"
+                .to_string(),
+        ),
+        RUNTIME_PROFILE_CONFIDENTIAL => Ok(()),
         // Docker runs inside the VM; the Pod has no Docker container.
         RUNTIME_PROFILE_STANDARD if spec.docker_mode != DOCKER_MODE_NONE => Err(format!(
             "the standard runtime profile runs Docker inside its VM; Docker mode {:?} is not supported",

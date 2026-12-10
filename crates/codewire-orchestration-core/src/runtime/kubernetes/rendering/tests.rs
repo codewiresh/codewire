@@ -7,7 +7,7 @@ const ENVIRONMENT: &str = "3d6bb495-efac-419f-bf3a-91696e7c7ca4";
 /// A deployment with every setting the workspace NetworkPolicy reads.
 fn config() -> KubernetesRenderConfig {
     KubernetesRenderConfig {
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         server_namespace: "dev".into(),
         workspace_binding_url: "https://binding.dev.svc.cluster.local:8443".into(),
         ingress_namespace: "ingress".into(),
@@ -36,7 +36,7 @@ fn intent(isolation: Isolation) -> RenderingIntent {
         dedicated_cpu: true,
         systemd_workspace: false,
         systemd_opted_in: false,
-        runtime_profile: "commodity".into(),
+        runtime_profile: "gvisor".into(),
         shape: WorkspaceShape {
             cpu_millicores: 2000,
             memory_mib: 8192,
@@ -370,18 +370,25 @@ fn a_standard_deployment_runs_the_disks_workspace_image_on_standard_and_any_othe
     assert_eq!(workspace.standard_runtime, runtime);
     assert!(
         config
-            .check_runtime_profile(&intent(Isolation::Standard))
+            .check_runtime_profile(&RenderingIntent {
+                image: canonical.into(),
+                runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
+                ..intent(Isolation::Standard)
+            })
             .is_ok()
     );
 
-    // One recorded on `commodity`, as a create of any other image is.
-    let own_image = config.environment(&intent(Isolation::Standard)).unwrap();
-    assert_eq!(
-        own_image.runtime_profile_spec().profile,
-        RUNTIME_PROFILE_COMMODITY
+    // A legacy `commodity` record is refused at render/start (#7506).
+    let commodity_intent = RenderingIntent {
+        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        ..intent(Isolation::Standard)
+    };
+    let err = config.check_runtime_profile(&commodity_intent).unwrap_err();
+    assert!(
+        err.contains("commodity") && err.contains("retired"),
+        "{err}"
     );
-    assert_eq!(own_image.standard_runtime, None);
-    assert!(own_image.hosted_egress.is_some());
+    assert!(config.environment(&commodity_intent).is_err());
 
     let shape = WorkspaceShape {
         cpu_millicores: 2000,
@@ -542,7 +549,7 @@ fn a_standard_record_never_adopts_a_commodity_pool_member() {
     let member = config.pool(shape).unwrap();
     assert_eq!(
         member.runtime_profile_spec().profile,
-        RUNTIME_PROFILE_COMMODITY
+        RUNTIME_PROFILE_GVISOR
     );
     let claim = |recorded: &str| {
         config
@@ -554,18 +561,22 @@ fn a_standard_record_never_adopts_a_commodity_pool_member() {
             })
             .unwrap()
     };
-    assert_eq!(
-        revision(&claim(RUNTIME_PROFILE_COMMODITY)),
-        revision(&member)
-    );
+    assert_eq!(revision(&claim(RUNTIME_PROFILE_GVISOR)), revision(&member));
     assert_ne!(
         revision(&claim(RUNTIME_PROFILE_STANDARD)),
         revision(&member)
     );
 
+    // A commodity warm pool is refused (#7506).
+    let commodity_pool = KubernetesRenderConfig {
+        warm_pool_runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        ..config.clone()
+    };
+    assert!(commodity_pool.pool(shape).is_err());
+
     // Conversely, overriding the warm pool's runtime profile to `standard` on
-    // a `commodity` deployment makes `standard` environments adopt the pool
-    // while `commodity` environments start cold.
+    // a `gvisor` deployment makes `standard` environments adopt the pool
+    // while `gvisor` environments start cold.
     let standard_pool = KubernetesRenderConfig {
         warm_pool_runtime_profile: RUNTIME_PROFILE_STANDARD.into(),
         ..config
@@ -590,7 +601,7 @@ fn a_standard_record_never_adopts_a_commodity_pool_member() {
         revision(&standard_member)
     );
     assert_ne!(
-        revision(&standard_claim(RUNTIME_PROFILE_COMMODITY)),
+        revision(&standard_claim(RUNTIME_PROFILE_GVISOR)),
         revision(&standard_member)
     );
 

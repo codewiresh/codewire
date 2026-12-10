@@ -20,7 +20,7 @@ fn environment() -> EnvironmentRow {
         dedicated_cpu: false,
         systemd_workspace: false,
         systemd_environments_enabled: false,
-        runtime_profile: "commodity".into(),
+        runtime_profile: "gvisor".into(),
         never_ran: false,
         ttl_seconds: None,
         project_spec: ProjectSpec::default(),

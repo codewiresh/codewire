@@ -38,8 +38,8 @@ async fn seed_environment(db: &TestDatabase) -> Result<()> {
     .await?;
     sqlx::query(
         "INSERT INTO environments(id,org_id,created_by,type,preset_id,state,desired_state, \
-         environment_operation_generation,project_spec) \
-         VALUES ($1,$2,$3,'sandbox',$4,'creating','started',$5,$6)",
+         isolation_tier,runtime_profile,environment_operation_generation,project_spec) \
+         VALUES ($1,$2,$3,'sandbox',$4,'creating','started','gvisor','gvisor',$5,$6)",
     )
     .bind(ENVIRONMENT)
     .bind(ORGANIZATION)
@@ -82,6 +82,7 @@ fn app_project() -> ProjectSpec {
 
 fn template_opts(env: &EnvironmentRow) -> Result<TemplateOpts> {
     let cfg = SandboxWorkerCfg {
+        runtime_profile: "gvisor".into(),
         credential_runtime: Some(
             crate::sandbox::template::CredentialRuntimeTemplateConfig::synthetic(
                 "projection-capture",

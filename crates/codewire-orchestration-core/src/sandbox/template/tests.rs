@@ -1035,7 +1035,12 @@ mod tests {
             DOCKER_MODE_PROFILE_DEFAULT,
             false,
         );
-        assert!(validate_managed_runtime_profile(&commodity, false).is_ok());
+        let commodity_err = validate_managed_runtime_profile(&commodity, false).unwrap_err();
+        assert!(
+            commodity_err.contains("commodity") && commodity_err.contains("retired"),
+            "{commodity_err}"
+        );
+        assert!(validate_managed_runtime_profile(&commodity, true).is_err());
 
         let confidential = runtime_profile_spec(
             RUNTIME_PROFILE_CONFIDENTIAL,
@@ -1059,7 +1064,7 @@ mod tests {
         assert!(validate_managed_runtime_profile(&unknown, true).is_err());
 
         let unsupported_docker =
-            runtime_profile_spec(RUNTIME_PROFILE_COMMODITY, "unsupported", false);
+            runtime_profile_spec(RUNTIME_PROFILE_CONFIDENTIAL, "unsupported", false);
         assert!(validate_managed_runtime_profile(&unsupported_docker, false).is_err());
 
         // Docker runs inside a standard VM; the Pod has no Docker container.

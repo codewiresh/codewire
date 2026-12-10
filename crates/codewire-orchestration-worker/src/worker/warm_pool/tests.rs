@@ -4,8 +4,8 @@
 use super::*;
 use crate::runtime::kubernetes::warm_pools::{render, runtime_classes};
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
-    RUNTIME_PROFILE_CONFIDENTIAL,
+    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_CONFIDENTIAL,
+    RUNTIME_PROFILE_GVISOR,
 };
 
 const NAMESPACE: &str = "dev-sandboxes";
@@ -16,7 +16,7 @@ fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(NAMESPACE)),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -100,7 +100,7 @@ fn configured_shapes_render_through_the_identity_free_pool_renderer() {
     );
     assert_eq!(config.wanted.pools[1].configured.members, 1);
     assert_eq!(rendered.pools[1].objects.pool["spec"]["replicas"], 1);
-    assert_eq!(runtime_classes(&rendered), ["commodity"]);
+    assert_eq!(runtime_classes(&rendered), ["gvisor"]);
     // A 32 GiB pool renders its memory tier's class, listed once.
     let tiers = WarmPoolConfig::from_cfg(
         &dev_cfg("1000m/4096Mi/10Gi=1,8000m/32768Mi/10Gi=1,16000m/32768Mi/10Gi=1"),
@@ -110,7 +110,7 @@ fn configured_shapes_render_through_the_identity_free_pool_renderer() {
     .unwrap();
     assert_eq!(
         runtime_classes(&render(&(&dev_cfg("")).into(), NAMESPACE, &tiers.wanted).unwrap()),
-        ["commodity", "commodity-32g"]
+        ["gvisor"]
     );
 
     // Every renderer refusal refuses the whole configuration.

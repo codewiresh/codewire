@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::sandbox::template::{
-    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_COMMODITY,
+    CredentialRuntimeTemplateConfig, DOCKER_MODE_PROFILE_DEFAULT, RUNTIME_PROFILE_GVISOR,
 };
 use crate::worker_config::SandboxWorkerCfg;
 use crate::worker_config::WarmPoolConfig;
@@ -35,7 +35,7 @@ fn dev_cfg(shapes: &str) -> SandboxWorkerCfg {
         credential_runtime: Some(CredentialRuntimeTemplateConfig::synthetic(NAMESPACE)),
         daemon_image: "registry.example.invalid/codewire/daemon@sha256:2222222222222222222222222222222222222222222222222222222222222222".into(),
         dind_image: "docker.io/library/docker:29.7.1-dind@sha256:3333333333333333333333333333333333333333333333333333333333333333".into(),
-        runtime_profile: RUNTIME_PROFILE_COMMODITY.into(),
+        runtime_profile: RUNTIME_PROFILE_GVISOR.into(),
         docker_mode: DOCKER_MODE_PROFILE_DEFAULT.into(),
         workspace_storage_class: "linstor-local".into(),
         network_policy_management: "Managed".into(),
@@ -82,7 +82,7 @@ fn reconciled_shadow() -> Value {
 fn runtime_node() -> Value {
     json!({
         "apiVersion": "v1", "kind": "Node",
-        "metadata": { "name": "runtime-1", "labels": { "katacontainers.io/kata-runtime": "true" } },
+        "metadata": { "name": "runtime-1", "labels": { "node.codewire.sh/gvisor": "true" } },
         "spec": {},
         "status": {
             "allocatable": { "cpu": "32", "memory": "128Gi" },
@@ -98,7 +98,9 @@ fn api(cluster: Arc<Mutex<Cluster>>) -> kube::Client {
             let method = request.method().clone();
             let path = request.uri().path().to_owned();
             let query = request.uri().query().unwrap_or_default().to_owned();
-            let bytes = axum::body::to_bytes(request.into_body(), 1 << 20).await.unwrap();
+            let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
+                .await
+                .unwrap();
             let mut cluster = cluster.lock().unwrap();
             cluster
                 .requests
@@ -110,25 +112,27 @@ fn api(cluster: Arc<Mutex<Cluster>>) -> kube::Client {
                 (Method::GET, path) if path == format!("{API}/sandboxwarmpools") => {
                     (StatusCode::OK, list("SandboxWarmPool", &cluster.pools))
                 }
-                (Method::GET, "/apis/agents.x-k8s.io/v1beta1/namespaces/dev-sandboxes/sandboxes") => {
-                    (StatusCode::OK, list("Sandbox", &[]))
-                }
+                (
+                    Method::GET,
+                    "/apis/agents.x-k8s.io/v1beta1/namespaces/dev-sandboxes/sandboxes",
+                ) => (StatusCode::OK, list("Sandbox", &[])),
                 (Method::GET, "/api/v1/namespaces/dev-sandboxes/pods") => {
                     (StatusCode::OK, list("Pod", &[]))
                 }
-                (Method::GET, "/apis/apps/v1/namespaces/dev-sandboxes/daemonsets/cw-image-cache") => {
-                    match cluster.daemon_set.clone() {
-                        Some(daemon_set) => (StatusCode::OK, daemon_set),
-                        None => (StatusCode::NOT_FOUND, not_found()),
-                    }
-                }
-                (Method::GET, "/apis/node.k8s.io/v1/runtimeclasses/commodity") => (
+                (
+                    Method::GET,
+                    "/apis/apps/v1/namespaces/dev-sandboxes/daemonsets/cw-image-cache",
+                ) => match cluster.daemon_set.clone() {
+                    Some(daemon_set) => (StatusCode::OK, daemon_set),
+                    None => (StatusCode::NOT_FOUND, not_found()),
+                },
+                (Method::GET, "/apis/node.k8s.io/v1/runtimeclasses/gvisor") => (
                     StatusCode::OK,
                     json!({
                         "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
-                        "metadata": { "name": "commodity" }, "handler": "kata-clh",
+                        "metadata": { "name": "gvisor" }, "handler": "runsc",
                         "overhead": { "podFixed": { "cpu": "250m", "memory": "130Mi" } },
-                        "scheduling": { "nodeSelector": { "katacontainers.io/kata-runtime": "true" } },
+                        "scheduling": { "nodeSelector": { "node.codewire.sh/gvisor": "true" } },
                     }),
                 ),
                 (Method::GET, "/api/v1/nodes") => (StatusCode::OK, list("Node", &[runtime_node()])),
@@ -136,7 +140,9 @@ fn api(cluster: Arc<Mutex<Cluster>>) -> kube::Client {
                     let mut body: Value = serde_json::from_slice(&bytes).unwrap();
                     body["metadata"]["uid"] = json!(format!("uid-{}", cluster.writes.len()));
                     body["metadata"]["resourceVersion"] = json!("1");
-                    cluster.writes.push((method.clone(), path.to_owned(), body.clone()));
+                    cluster
+                        .writes
+                        .push((method.clone(), path.to_owned(), body.clone()));
                     if path.ends_with("/sandboxtemplates") {
                         cluster.templates.push(body.clone());
                     } else if path.ends_with("/sandboxwarmpools") {
@@ -191,7 +197,7 @@ async fn a_pass_creates_the_template_then_the_pool_under_the_node_cap() {
             "sandboxtemplates?&labelSelector=app.kubernetes.io%2Fmanaged-by%3Dcodewire%2Ccodewire.sh%2Ftype%3Dworkspace-pool",
             "sandboxes?&labelSelector=agents.x-k8s.io%2Fwarm-pool-sandbox",
             "sandboxes?&labelSelector=agents.x-k8s.io%2Flaunch-type%3Dwarm",
-            "/api/v1/nodes?&labelSelector=katacontainers.io%2Fkata-runtime%3Dtrue",
+            "/api/v1/nodes?&labelSelector=node.codewire.sh%2Fgvisor%3Dtrue",
         ] {
             assert!(
                 queries.iter().any(|query| query.ends_with(expected)),
