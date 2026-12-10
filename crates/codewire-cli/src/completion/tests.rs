@@ -388,6 +388,11 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["network", "create"], "org"),
         (&["network", "delete"], "org"),
         (&["network", "nodes"], "org"),
+        // Saved Codewire servers
+        (&[], "server"),
+        (&["server", "use"], "server_name"),
+        (&["server", "rename"], "old_name"),
+        (&["server", "rm"], "server_name"),
     ];
 
     for (path, arg_id) in must_complete {
@@ -412,6 +417,9 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["credentials", "add"], "preset"),
         (&["credentials", "rename"], "name"),
         (&["attach"], "retired_session"),
+        (&["server", "rename"], "new_name"),
+        (&["login"], "as_name"),
+        (&["setup"], "as_name"),
     ];
 
     for (path, arg_id) in must_not_complete {
@@ -440,6 +448,7 @@ fn every_visible_name_argument_in_command_tree_is_accounted_for() {
                 matches!(
                     name.as_str(),
                     "ENV"
+                        | "SERVER"
                         | "SESSION"
                         | "CREDENTIAL"
                         | "PROFILE"

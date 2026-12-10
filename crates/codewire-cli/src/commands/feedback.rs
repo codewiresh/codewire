@@ -237,18 +237,7 @@ impl Sender {
 /// The server an anonymous sender reaches: `--server`, else
 /// `CODEWIRE_SERVER_URL`, else the saved server, else Codewire's.
 fn anonymous_server_url(globals: &Globals, paths: &ResolvePaths, env: &impl config::Env) -> String {
-    globals
-        .server
-        .clone()
-        .or_else(|| config::env_server_url(env))
-        .map(|url| config::normalize_server_url(&url))
-        .filter(|url| !url.is_empty())
-        .or_else(|| {
-            config::load_platform_config(&paths.platform_config_dir)
-                .ok()
-                .map(|saved| config::normalize_server_url(&saved.server_url))
-                .filter(|url| !url.is_empty())
-        })
+    config::resolve_platform_server_url(globals.server.clone(), paths, env)
         .unwrap_or_else(|| codewire_client::DEFAULT_CODEWIRE_URL.to_owned())
 }
 

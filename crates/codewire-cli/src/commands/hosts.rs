@@ -714,7 +714,11 @@ async fn enroll(globals: &Globals, args: HostEnrollArgs) -> anyhow::Result<()> {
         key_entry: entry,
         deployment_ca: config::pin_for_host(
             &signed.platform,
-            &ResolvePaths::from_env(&OsEnv)?.platform_config_dir,
+            signed
+                .platform
+                .config_dir
+                .as_deref()
+                .unwrap_or(&ResolvePaths::from_env(&OsEnv)?.platform_config_dir),
             &dir,
         )?,
         key_store,

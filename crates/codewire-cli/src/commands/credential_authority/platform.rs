@@ -287,14 +287,21 @@ async fn authenticated_client(
 ) -> Result<CodewireClient, Status> {
     live(deadline)?;
     validate_directory(&binding.config_directory)?;
-    validate_file(&binding.config_directory.join("config.json"))?;
-    let saved = config::load_platform_config(&binding.config_directory).map_err(|_| denied())?;
+    let entry_dir = config::servers::resolve_bound_server_dir(
+        &binding.config_directory,
+        &binding.server_url,
+        &binding.selection.creator,
+    )
+    .map_err(|_| denied())?;
+    validate_directory(&entry_dir)?;
+    validate_file(&entry_dir.join("config.json"))?;
+    let saved = config::load_platform_config(&entry_dir).map_err(|_| denied())?;
     if !config::same_server_url(&saved.server_url, &binding.server_url) {
         return Err(denied());
     }
     // Never derive an origin, directory, API key or organization from ambient
     // environment/defaults. Current default_org does not retarget a pinned VM.
-    let path = config::oauth_credentials_path(&binding.config_directory);
+    let path = config::oauth_credentials_path(&entry_dir);
     validate_file(&path)?;
     live(deadline)?;
     let http = confined_http(&binding.server_url, connect_timeout)?;

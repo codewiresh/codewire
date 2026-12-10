@@ -176,6 +176,7 @@ pub(crate) fn short_env_id(id: &str) -> &str {
 /// `cw login` first (#3888). And whether it is the sandbox's, which the
 /// sign-in names before it waits, since anything in the sandbox can set it
 /// (#5100).
+#[cfg(test)]
 pub(crate) fn resolve_login_server(
     globals: &Globals,
     paths: &ResolvePaths,
@@ -201,11 +202,13 @@ pub(crate) fn resolve_login_server(
 /// What a sign-in inside a sandbox says before it waits (#5100).
 pub(crate) const SANDBOX_SIGN_IN_WARNING: &str = "Signing in here stores a key in this sandbox, which anything running in it could use. Prefer running `cw` from your own computer.";
 
+#[cfg(test)]
 pub(crate) fn normalize_login_server_url(value: Option<&str>) -> Option<String> {
     let value = value?.trim().trim_end_matches('/').to_string();
     (!value.is_empty()).then_some(value)
 }
 
+#[cfg(test)]
 pub(crate) fn saved_login_default_org(paths: &ResolvePaths, server_url: &str) -> Option<String> {
     config::load_platform_config(&paths.platform_config_dir)
         .ok()
@@ -250,6 +253,7 @@ pub(crate) fn resolve_login_org(
 /// Save a login and the account it verified. The previous account record
 /// goes first, so a failure at any later step leaves no recorded account,
 /// never another user's beside this login.
+#[cfg(test)]
 pub(crate) fn save_login(
     paths: &ResolvePaths,
     server_url: &str,
@@ -258,21 +262,44 @@ pub(crate) fn save_login(
     user: &OAuthUserInfo,
     deployment_ca: Option<&config::PinnedCa>,
 ) -> anyhow::Result<()> {
-    config::delete_account(&paths.platform_config_dir)
-        .context("remove the previous account record")?;
-    save_login_platform_config(paths, server_url, credentials, default_org, deployment_ca)?;
-    save_login_account(paths, server_url, user)
+    save_login_in(
+        &paths.platform_config_dir,
+        server_url,
+        credentials,
+        default_org,
+        user,
+        deployment_ca,
+    )
+}
+
+pub(crate) fn save_login_in(
+    config_dir: &Path,
+    server_url: &str,
+    credentials: &OAuthCredentials,
+    default_org: Option<&str>,
+    user: &OAuthUserInfo,
+    deployment_ca: Option<&config::PinnedCa>,
+) -> anyhow::Result<()> {
+    config::delete_account(config_dir).context("remove the previous account record")?;
+    save_login_platform_config_in(
+        config_dir,
+        server_url,
+        credentials,
+        default_org,
+        deployment_ca,
+    )?;
+    save_login_account_in(config_dir, server_url, user)
 }
 
 /// Keep the verified account beside the login, for local features that
 /// record it without a network call (a local disk snapshot).
-pub(crate) fn save_login_account(
-    paths: &ResolvePaths,
+pub(crate) fn save_login_account_in(
+    config_dir: &Path,
     server_url: &str,
     user: &OAuthUserInfo,
 ) -> anyhow::Result<()> {
     config::save_account(
-        &paths.platform_config_dir,
+        config_dir,
         &config::SavedAccount {
             server_url: config::normalize_server_url(server_url),
             user_id: user.sub.clone(),
@@ -281,6 +308,7 @@ pub(crate) fn save_login_account(
     .context("save the signed-in account")
 }
 
+#[cfg(test)]
 pub(crate) fn save_login_platform_config(
     paths: &ResolvePaths,
     server_url: &str,
@@ -288,11 +316,27 @@ pub(crate) fn save_login_platform_config(
     default_org: Option<&str>,
     deployment_ca: Option<&config::PinnedCa>,
 ) -> anyhow::Result<()> {
-    crate::completion::forget_cached_names(&paths.platform_config_dir);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    crate::commands::sessions::exec::mux::forget_all(&paths.platform_config_dir);
-    config::save_platform_config(
+    save_login_platform_config_in(
         &paths.platform_config_dir,
+        server_url,
+        credentials,
+        default_org,
+        deployment_ca,
+    )
+}
+
+pub(crate) fn save_login_platform_config_in(
+    config_dir: &Path,
+    server_url: &str,
+    credentials: &OAuthCredentials,
+    default_org: Option<&str>,
+    deployment_ca: Option<&config::PinnedCa>,
+) -> anyhow::Result<()> {
+    crate::completion::forget_cached_names(config_dir);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    crate::commands::sessions::exec::mux::forget_all(config_dir);
+    config::save_platform_config(
+        config_dir,
         &config::PlatformConfig {
             server_url: server_url.to_string(),
             default_org: default_org.unwrap_or_default().to_string(),
@@ -300,7 +344,7 @@ pub(crate) fn save_login_platform_config(
         },
     )
     .context("save config")?;
-    let store = codewire_client::FileCredentialStore::new(&paths.platform_config_dir);
+    let store = codewire_client::FileCredentialStore::new(config_dir);
     codewire_client::CredentialStore::save(&store, credentials).context("save OAuth credentials")
 }
 
@@ -635,12 +679,25 @@ pub(crate) async fn handle_preset_command(
     Ok(())
 }
 
-pub(crate) fn inspect_config(output: OutputFormat) -> anyhow::Result<()> {
+pub(crate) fn inspect_config(globals: &Globals, output: OutputFormat) -> anyhow::Result<()> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let platform =
-        config::resolve_platform(config::PlatformResolveOptions::default(), &paths, &env);
-    let mesh = config::resolve_mesh(config::MeshResolveOptions::default(), &paths, &env);
+    let platform = config::resolve_platform(
+        config::PlatformResolveOptions {
+            server_url: globals.server.clone(),
+            org: globals.org.clone(),
+        },
+        &paths,
+        &env,
+    );
+    let mesh = config::resolve_mesh(
+        config::MeshResolveOptions {
+            platform_server_url: globals.server.clone(),
+            ..Default::default()
+        },
+        &paths,
+        &env,
+    );
     let local_credential_store = super::configured_local_credential_store(&paths.mesh_data_dir)
         .ok()
         .map(|backend| backend.as_str().to_owned());
@@ -656,6 +713,9 @@ pub(crate) fn inspect_config(output: OutputFormat) -> anyhow::Result<()> {
             match &report.platform {
                 Some(platform) => {
                     println!("platform_server_url={}", platform.server_url);
+                    if let Some(alias) = &platform.server_alias {
+                        println!("platform_server_alias={alias}");
+                    }
                     println!(
                         "platform_token_source={}",
                         if platform.used_config_token {

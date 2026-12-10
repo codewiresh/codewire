@@ -14,6 +14,7 @@ fn saved_local() -> selection::EnvironmentSelection {
         id: "11111111-1111-1111-1111-111111111111".to_owned(),
         name: "saved-local".to_owned(),
         organization_id: None,
+        server_url: None,
     }
 }
 
@@ -23,6 +24,7 @@ fn saved_cloud() -> selection::EnvironmentSelection {
         id: "22222222-2222-2222-2222-222222222222".to_owned(),
         name: "saved-cloud".to_owned(),
         organization_id: Some("org-1".to_owned()),
+        server_url: None,
     }
 }
 

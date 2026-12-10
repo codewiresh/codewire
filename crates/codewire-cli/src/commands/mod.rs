@@ -100,8 +100,10 @@ pub(crate) use labels::{LabelArgs, handle_label};
 pub(crate) mod mesh_peer;
 mod rex;
 mod run_args;
+mod servers;
 pub(crate) use rex::{RexState, RexStatus, handle_setup_rex_command, refresh_rex_selection};
 pub(crate) use run_args::EnvironmentRunArgs;
+pub(crate) use servers::*;
 
 #[derive(Debug, Args)]
 pub(crate) struct CompletionArgs {
@@ -224,6 +226,12 @@ pub(crate) struct SetupArgs {
     pub(crate) command: Option<SetupCommand>,
     #[arg(long, value_name = "ID_OR_SLUG", help = "Default organization to save")]
     pub(crate) org: Option<String>,
+    #[arg(
+        long = "as",
+        value_name = "NEW_NAME",
+        help = "Save this server sign-in under a short alias (for `cw -s NAME` and `cw server use NAME`)"
+    )]
+    pub(crate) as_name: Option<String>,
     #[arg(
         long,
         value_name = "NAME",

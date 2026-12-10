@@ -147,6 +147,10 @@ pub(super) async fn handle_platform_env_create(
             let address = Address::platform(summary.host.as_deref());
             let interrupted = InterruptNotice::new(address, "creation", &summary.name);
             if !card_shown && !caps.is_machine() {
+                let server_label = crate::commands::servers::multi_server_target_label(
+                    platform,
+                    &paths.platform_config_dir,
+                );
                 let card = sources::cloud_create_card(
                     &summary.name,
                     summary.host.as_deref(),
@@ -155,7 +159,8 @@ pub(super) async fn handle_platform_env_create(
                     environment.source_selection.as_ref(),
                     &names,
                     summary.network.clone(),
-                );
+                )
+                .with_server(server_label);
                 eprintln!("{}", card.render(caps.stderr_style()));
             }
             let withheld = if create_already_ready(&environment) {

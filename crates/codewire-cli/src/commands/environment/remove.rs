@@ -4,6 +4,8 @@ use super::*;
 
 /// `cw rm ENV` in the cloud: the confirmation, the removal and its result.
 pub(super) async fn remove(
+    platform: &config::ResolvedPlatformConfig,
+    config_dir: &Path,
     environment_client: &EnvironmentClient,
     org_id: &str,
     args: EnvDeleteArgs,
@@ -34,7 +36,11 @@ pub(super) async fn remove(
     } else {
         shown.clone()
     };
-    let place = super::lifecycle_output::platform_location_label(asked.host.as_deref());
+    let base_place = super::lifecycle_output::platform_location_label(asked.host.as_deref());
+    let place = match crate::commands::servers::multi_server_target_label(platform, config_dir) {
+        Some(server) => format!("{base_place} on {server}"),
+        None => base_place,
+    };
     if !crate::commands::confirm_removal(&asked.name, &place, args.yes, args.output)? {
         return Ok(());
     }

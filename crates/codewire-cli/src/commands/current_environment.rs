@@ -35,8 +35,12 @@ pub(crate) async fn handle_use_command(
         Some(target) => inventory::find_direct(&inventory, target, placement)?.clone(),
         None => choose(globals, &inventory, placement, &caps).await?,
     };
-    selection::save(&paths.mesh_data_dir, &entry.selection())
-        .context("save the current environment")?;
+    let mut selected = entry.selection();
+    if entry.location == Location::Cloud {
+        selected.server_url =
+            config::resolve_platform_server_url(globals.server.clone(), &paths, &OsEnv);
+    }
+    selection::save(&paths.mesh_data_dir, &selected).context("save the current environment")?;
     // Only `cw info`'s `selected` field still reports the supervisor's own
     // flag; nothing resolves a target from it. Best effort, after the save.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -316,6 +320,13 @@ async fn lookup_cloud(
         Ok(platform) => platform,
         Err(error) => return Ok(Lookup::Unavailable(inventory::cloud_not_configured(&error))),
     };
+    if let Err(mismatch) = super::servers::check_cloud_selection_server(
+        selected,
+        &platform.server_url,
+        &paths.platform_config_dir,
+    ) {
+        return Ok(Lookup::Unavailable(mismatch));
+    }
     let organization_id = match selected.organization_id.as_deref().and_then(trimmed_str) {
         Some(organization_id) => organization_id.to_owned(),
         None => {
@@ -503,6 +514,7 @@ mod tests {
             id: VM_ID.into(),
             name: "app".into(),
             organization_id: None,
+            server_url: None,
         }
     }
 
@@ -612,6 +624,7 @@ mod tests {
             id: "env-review".into(),
             name: "review".into(),
             organization_id: Some("org-1".into()),
+            server_url: None,
         };
         let found = Lookup::Found {
             id: "env-review".into(),

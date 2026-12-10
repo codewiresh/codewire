@@ -66,15 +66,21 @@ pub(crate) fn print_platform_user(
 ) -> anyhow::Result<()> {
     match output {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(user)?),
-        OutputFormat::Text => print!(
-            "{}",
-            format_whoami_text(
-                user,
-                &platform.server_url,
-                platform.default_org.as_deref(),
-                platform.deployment_ca(),
-            )
-        ),
+        OutputFormat::Text => {
+            let server_display = match platform.server_alias.as_deref().and_then(trimmed_str) {
+                Some(alias) => format!("{} ({alias})", platform.server_url),
+                None => platform.server_url.clone(),
+            };
+            print!(
+                "{}",
+                format_whoami_text(
+                    user,
+                    &server_display,
+                    platform.default_org.as_deref(),
+                    platform.deployment_ca(),
+                )
+            );
+        }
     }
     Ok(())
 }

@@ -409,6 +409,29 @@ pub(crate) fn checkpoints(current: &OsStr) -> Vec<CompletionCandidate> {
     candidates
 }
 
+pub(crate) fn servers(current: &OsStr) -> Vec<CompletionCandidate> {
+    let Some(prefix) = current.to_str() else {
+        return Vec::new();
+    };
+    let Ok(paths) = ResolvePaths::from_env(&OsEnv) else {
+        return Vec::new();
+    };
+    let Ok(view) = crate::config::servers::list_saved_servers(&paths.platform_config_dir) else {
+        return Vec::new();
+    };
+    view.entries
+        .into_iter()
+        .filter(|entry| entry.alias.as_str().starts_with(prefix))
+        .map(|entry| {
+            let candidate = CompletionCandidate::new(entry.alias.as_str().to_owned());
+            match entry.server_url() {
+                Some(url) => candidate.help(Some(crate::config::normalize_server_url(url).into())),
+                None => candidate,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn organization_slugs(current: &OsStr) -> Vec<CompletionCandidate> {
     cloud_only_candidates(current, cloud::organization_slugs)
 }

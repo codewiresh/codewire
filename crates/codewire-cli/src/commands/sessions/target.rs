@@ -241,6 +241,12 @@ pub(super) async fn environment_session_target_from_current(
         }
         "env" => {
             let platform = resolve_platform(globals, paths, env)?;
+            super::servers::ensure_current_cloud_target_matches_server(
+                &paths.mesh_data_dir,
+                &paths.platform_config_dir,
+                &target.target_ref,
+                &platform.server_url,
+            )?;
             let client = codewire_client(&platform)?;
             let environment_id = target.target_ref.clone();
             if let Some(org_id) = direct_org_id(&platform, globals.org.as_deref())
@@ -418,6 +424,7 @@ mod tests {
                 id: "11111111-1111-1111-1111-111111111111".into(),
                 name: "dev-vm".into(),
                 organization_id: None,
+                server_url: None,
             },
         )
         .unwrap();
@@ -441,6 +448,7 @@ mod tests {
                 id: "host-1".into(),
                 name: "workstation".into(),
                 organization_id: None,
+                server_url: None,
             },
         )
         .unwrap();
@@ -464,6 +472,7 @@ mod tests {
                 id: "env-cloud-1".into(),
                 name: "prod".into(),
                 organization_id: Some("org-1".into()),
+                server_url: None,
             },
         )
         .unwrap();
@@ -574,6 +583,7 @@ mod tests {
                 id: "env-cloud-1".into(),
                 name: "prod".into(),
                 organization_id: Some("org-1".into()),
+                server_url: None,
             },
         )
         .unwrap();

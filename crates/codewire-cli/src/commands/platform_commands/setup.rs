@@ -18,15 +18,25 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
     }
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let (server_url, sandbox) = resolve_login_server(globals, &paths, &env);
+    let target = config::servers::prepare_login_target(
+        globals.server.as_deref(),
+        args.as_name.as_deref(),
+        &paths,
+        &env,
+    )?;
+    let server_url = target.server_url.clone();
+    let sandbox = target.sandbox;
     if sandbox {
         eprintln!("Server: {server_url} (this sandbox's server)");
         eprintln!("{SANDBOX_SIGN_IN_WARNING}");
     }
     if api_key_in_use(&env) {
         anyhow::ensure!(
-            args.org.is_none() && args.create_org.is_none() && args.org_slug.is_none(),
-            "with CODEWIRE_API_KEY set there is no sign-in to save an organization for, so --org, --create-org and --org-slug don't apply; set CODEWIRE_ORG instead"
+            args.org.is_none()
+                && args.as_name.is_none()
+                && args.create_org.is_none()
+                && args.org_slug.is_none(),
+            "with CODEWIRE_API_KEY set there is no sign-in to save an organization for, so --as, --org, --create-org and --org-slug don't apply; set CODEWIRE_ORG instead"
         );
         eprintln!("Welcome to Codewire.");
         if !sandbox {
@@ -50,7 +60,28 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
     let save_result = if keys.was_cancelled() {
         Err(anyhow::anyhow!(super::login::LOGIN_CANCELLED_MESSAGE))
     } else {
-        save_login(&paths, &server_url, &credentials, None, &user, None)
+        save_login_in(
+            &target.target_dir,
+            &server_url,
+            &credentials,
+            None,
+            &user,
+            None,
+        )
+        .and_then(|()| {
+            let account_label = user
+                .email
+                .as_deref()
+                .and_then(trimmed_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| oauth_user_display_name(&user));
+            config::servers::commit_login_target_with_account(
+                &paths.platform_config_dir,
+                &target,
+                Some(&account_label),
+            )
+            .context("save server index")
+        })
     };
     if let Err(error) = save_result {
         let revocation = super::login::revoke_unsaved_login(&login_client, &credentials).await;
@@ -59,17 +90,20 @@ pub(crate) async fn handle_setup_command(globals: &Globals, args: SetupArgs) -> 
     }
     drop(keys);
     eprintln!("Logged in as {}.", oauth_user_display_name(&user));
+    if let Some(alias) = &target.alias_to_activate {
+        eprintln!("Active server: {} ({server_url}).", alias);
+    }
 
     let authed_platform = config::ResolvedPlatformConfig::oauth_credentials(
         server_url.clone(),
-        config::oauth_credentials_path(&paths.platform_config_dir),
+        config::oauth_credentials_path(&target.target_dir),
         None,
     );
     let organization_client = organization_client(&authed_platform)?;
     let selected_org = setup_select_org(&organization_client, &args).await?;
 
     config::save_platform_config(
-        &paths.platform_config_dir,
+        &target.target_dir,
         &config::PlatformConfig {
             server_url: server_url.clone(),
             default_org: selected_org
@@ -129,10 +163,11 @@ pub(crate) fn validate_setup_placement(
     if placement == Some(EnvironmentPlacement::Local) {
         anyhow::ensure!(
             args.org.is_none()
+                && args.as_name.is_none()
                 && args.create_org.is_none()
                 && args.org_slug.is_none()
                 && !args.skip_ssh,
-            "--org, --create-org, --org-slug and --skip-ssh apply to sign-in, not to `cw setup --local`"
+            "--as, --org, --create-org, --org-slug and --skip-ssh apply to sign-in, not to `cw setup --local`"
         );
         return Ok(());
     }

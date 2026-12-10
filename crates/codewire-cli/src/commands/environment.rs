@@ -652,7 +652,16 @@ async fn handle_platform_env_command_with_created(
         EnvCommand::RefreshSkills(_) => {
             anyhow::bail!("refresh-skills is supported only for local environments");
         }
-        EnvCommand::Rm(args) => remove::remove(&environment_client, &org_id, args).await?,
+        EnvCommand::Rm(args) => {
+            remove::remove(
+                &platform,
+                &paths.platform_config_dir,
+                &environment_client,
+                &org_id,
+                args,
+            )
+            .await?
+        }
         EnvCommand::Prune(args) => {
             let environments = environment_client
                 .list_environments(&org_id, false)
@@ -678,9 +687,16 @@ async fn handle_platform_env_command_with_created(
                 return Ok(None);
             }
 
+            let server_suffix =
+                super::servers::multi_server_target_label(&platform, &paths.platform_config_dir)
+                    .map(|label| format!(" on {label}"))
+                    .unwrap_or_default();
             if !confirm_bulk_deletion(
                 BulkDeletion::Prune,
-                &format!("Delete {} environments?", selection.targets.len()),
+                &format!(
+                    "Delete {} environments{server_suffix}?",
+                    selection.targets.len()
+                ),
                 args.yes,
             )? {
                 println!("Aborted.");
@@ -704,8 +720,12 @@ async fn handle_platform_env_command_with_created(
                 return Ok(None);
             }
 
+            let server_suffix =
+                super::servers::multi_server_target_label(&platform, &paths.platform_config_dir)
+                    .map(|label| format!(" on {label}"))
+                    .unwrap_or_default();
             println!(
-                "This will DELETE ALL {} environments in org {:?}.",
+                "This will DELETE ALL {} environments in org {:?}{server_suffix}.",
                 selection.targets.len(),
                 org_id
             );
@@ -1712,6 +1732,16 @@ async fn resolve_unified_environment_daemon_target(
             Ok(UnifiedEnvironmentTarget::NativeLocal(environment.name))
         }
         (_, "env") if !current.target_ref.trim().is_empty() => {
+            if let Some(server_url) =
+                config::resolve_platform_server_url(globals.server.clone(), &paths, &env)
+            {
+                super::servers::ensure_current_cloud_target_matches_server(
+                    &paths.mesh_data_dir,
+                    &paths.platform_config_dir,
+                    &current.target_ref,
+                    &server_url,
+                )?;
+            }
             Ok(UnifiedEnvironmentTarget::Platform(current.target_ref))
         }
         _ => Err(unselected()),

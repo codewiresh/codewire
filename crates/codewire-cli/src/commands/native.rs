@@ -202,8 +202,14 @@ impl codewire_local_vmm::mesh_enrollment::MeshEnrollmentCredentialResolver
                     codewire_client::BearerToken::new(token).map_err(|_| ())
                 }
                 codewire_local_vmm::mesh_enrollment::MeshEnrollmentAuthSource::HostedCurrent => {
-                    let platform_config_dir =
-                        canonical_private_auth_root(self.paths.platform_config_dir.clone())?;
+                    let root = canonical_private_auth_root(self.paths.platform_config_dir.clone())?;
+                    let slot = config::servers::resolve_hosted_mesh_server_dir(
+                        &root,
+                        &attachment.mesh_url,
+                        &attachment.organization_id,
+                    )
+                    .map_err(|_| ())?;
+                    let platform_config_dir = canonical_private_auth_root(slot)?;
                     let config_path = platform_config_dir.join("config.json");
                     let credentials_path = config::oauth_credentials_path(&platform_config_dir);
                     validate_private_auth_file(&config_path)?;
@@ -334,13 +340,19 @@ fn native_local_mesh_owner(paths: &ResolvePaths, network: &str) -> anyhow::Resul
 /// owns new environments there, exactly as the hosted enrollment issuer
 /// checks them. The saved OAuth credential is only required to exist.
 fn native_cloud_mesh_owner(paths: &ResolvePaths, network: &str) -> anyhow::Result<NativeMeshOwner> {
-    let platform = config::load_platform_config(&paths.platform_config_dir).map_err(|_| {
+    let entry_dir =
+        config::servers::active_server_dir(&paths.platform_config_dir).map_err(|_| {
+            anyhow::anyhow!(
+                "Codewire Cloud Mesh needs a sign-in; run `cw login --org ORG` before attaching cloud:{network}"
+            )
+        })?;
+    let platform = config::load_platform_config(&entry_dir).map_err(|_| {
         anyhow::anyhow!(
             "Codewire Cloud Mesh needs a sign-in; run `cw login --org ORG` before attaching cloud:{network}"
         )
     })?;
     anyhow::ensure!(
-        config::oauth_credentials_path(&paths.platform_config_dir).is_file(),
+        config::oauth_credentials_path(&entry_dir).is_file(),
         "Codewire Cloud Mesh needs a sign-in; run `cw login --org ORG` before attaching cloud:{network}"
     );
     let organization_id = trimmed_str(&platform.default_org)

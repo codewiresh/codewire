@@ -387,7 +387,11 @@ pub(crate) fn platform_owner_organization(
     paths: &ResolvePaths,
     platform: &config::ResolvedPlatformConfig,
 ) -> Option<String> {
-    config::load_platform_config(&paths.platform_config_dir)
+    let entry_dir = platform
+        .config_dir
+        .as_deref()
+        .unwrap_or(&paths.platform_config_dir);
+    config::load_platform_config(entry_dir)
         .ok()
         .filter(|saved| config::same_server_url(&saved.server_url, &platform.server_url))
         .and_then(|saved| trimmed_str(&saved.default_org).map(str::to_owned))

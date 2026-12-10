@@ -944,6 +944,74 @@ so it keeps working with a 1-hour token. A client retries only on
 `BEARER_REFUSED`, so against a server from before the reason it never
 retries, and only refreshes ahead of expiry.
 
+### CLI multi-server sign-ins
+
+`cw` can stay signed in to multiple Codewire servers (or multiple accounts on
+the same server under distinct aliases) concurrently in one `CW_CONFIG_DIR`
+(#7534; journey [`docs/journeys/cli-servers.md`](../journeys/cli-servers.md)).
+The product term **`profile`** is reserved for sandbox credential profiles
+([`docs/GLOSSARY.md`](../GLOSSARY.md)); CLI server targets use **`server`**.
+
+- **Storage and token isolation.** Under `CW_CONFIG_DIR` (default
+  `~/.config/cw`, mode `0700`), `servers.json` (mode `0600`, written
+  atomically) records `version: 1`, `active`, and a `servers` map from server
+  alias (`[a-z0-9][a-z0-9._-]{0,62}`, starting and ending with `[a-z0-9]`, no
+  `..` or `/`) to `{ "dir": "." | "servers/<id>" }`:
+  - Each server directory holds its own private `config.json` (`server_url`,
+    `default_org`, `deployment_ca`), `credentials.json` +
+    `credentials.json.lock`, `account.json`, optional `deployment-ca.pem`, and
+    `completion/` cache.
+  - Each sign-in has **exactly one** `credentials.json` on disk, never copied
+    or symlinked across paths, so rotated refresh tokens cannot replay.
+  - When `servers.json` is absent, `cw` reads and writes the root directory
+    `CW_CONFIG_DIR` unchanged. When `cw login` adds a second server while a
+    root login exists, `cw` adopts the root login in place as `dir: "."` (named
+    from its normalized host, or `host-port` for a non-default port) and writes
+    additional server logins under `servers/<id>/`, so existing single-server
+    tools and local VMs bound to `CW_CONFIG_DIR` keep working.
+  - `cw server rename OLD NEW` updates only the alias key in `servers.json`,
+    leaving `dir` unchanged so paths bound by running local VMs remain valid.
+- **Selection and precedence.**
+  1. `-s` / `--server <NAME_OR_URL>`
+  2. `CODEWIRE_API_URL`, then `CODEWIRE_SERVER_URL`, then `CODEWIRE_SERVER`
+     (`<NAME_OR_URL>`)
+  3. The `active` server in `servers.json` (or legacy root `config.json` when
+     `servers.json` is absent)
+  4. Inside a sandbox with none of the above: `CODEWIRE_SANDBOX_SERVER_URL` /
+     the sandbox API socket, never paired with another server's credentials
+  5. For `cw login` and `cw setup` when nothing is saved: `https://codewire.sh`
+
+  A `<NAME_OR_URL>` value starting with `https://` or `http://` is a server
+  URL; any other valid alias names a saved server entry. When a URL is given
+  without `CODEWIRE_API_KEY`, `cw` uses the active entry if its `server_url`
+  matches, else the sole saved entry matching that `server_url`, or fails
+  closed naming the matching aliases when two or more saved entries share that
+  URL. A saved token is never sent to a different `server_url`.
+- **Login, logout, and management.**
+  - `cw login [-s <NAME_OR_URL>] [--as <NAME>]` signs in and makes that server
+    entry active without overwriting other saved server logins. With `--as
+    <NAME>`, `-s <URL>` (or an existing entry named `<NAME>`) sets or updates
+    that alias. Without `--as`, a URL reuses the active or sole matching entry
+    for that URL, or creates an entry named from its normalized host (`host` or
+    `host-port`).
+  - `cw logout` (including `cw -s <NAME_OR_URL> logout`) revokes and removes
+    only the targeted server's saved sign-in; if it was `active` and other
+    saved servers remain, `active` moves to a remaining signed-in server (or
+    clears when none remains).
+  - `cw server` / `cw server list` (alias `cw servers`), `cw server use
+    [NAME]`, `cw server current [--short] [-o json]`, `cw server rename OLD
+    NEW`, and `cw server rm NAME [--yes]` inspect and manage saved entries.
+- **Cross-server guardrails.**
+  - `cw whoami` and `cw config inspect` include the resolved server alias when
+    present.
+  - When more than one server entry is saved, cloud `cw create`, `cw ls` (at a
+    terminal), and destructive confirmations (`cw rm`, `cw nuke`, `cw prune`,
+    `cw org delete`) name the target server (`<alias> (<host>)`).
+  - Cloud `cw use` selections in `current-environment.toml` record
+    `server_url`; commands that act on the implicit current cloud environment
+    refuse when the resolved server's `server_url` differs from the selection's
+    `server_url`.
+
 ## API key permissions and expiry
 
 Decided on 2026-11-21 (#5688). The journey is
@@ -1194,9 +1262,11 @@ never confirms personal application secrets (`user_token_not_allowed`).
   repository check (`user-token-deletes`) refuses code that deletes a user's
   access tokens without their user tokens.
 
-**The CLI.** With `CODEWIRE_API_KEY` set, and `CODEWIRE_API_URL` or
-`CODEWIRE_SERVER_URL` naming the server, `cw` uses them instead of the saved
-sign-in for that command, as `CODEWIRE_API_KEY` does today.
+**The CLI.** With `CODEWIRE_API_KEY` set, and `-s` / `--server`,
+`CODEWIRE_API_URL`, `CODEWIRE_SERVER_URL` or `CODEWIRE_SERVER` naming the
+server, `cw` uses that key against the resolved server URL instead of any saved
+sign-in for that command. Without `CODEWIRE_API_KEY`, those server selectors
+resolve the matching saved server sign-in ([CLI multi-server sign-ins](#cli-multi-server-sign-ins)).
 
 **The user token.** `cw auth token [--expires DAYS|never]`, after
 `cw login`, issues one and writes it only when its output is not a terminal:

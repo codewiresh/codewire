@@ -13,6 +13,7 @@ fn removing_the_selected_local_vm_clears_the_selection_and_selects_nothing_else(
         id: "8f0c2b3e-4d5a-4b6c-9d7e-0f1a2b3c4d5e".into(),
         name: "deleted-vm".into(),
         organization_id: None,
+        server_url: None,
     };
     config::selection::save(data.path(), &selected).unwrap();
     assert!(!super::environment::clear_removed_local_selection(data.path(), "other-vm").unwrap());

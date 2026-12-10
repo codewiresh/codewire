@@ -12,17 +12,38 @@ pub(crate) use auth_token::{AuthCommand, handle_auth_command};
 pub(crate) async fn handle_logout_command(globals: &Globals) -> anyhow::Result<()> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let platform = resolve_platform(globals, &paths, &env).ok();
-    let outcome = log_out(
-        &paths.platform_config_dir,
-        platform
-            .as_ref()
-            .map(|platform| platform.server_url.as_str()),
-        platform
-            .as_ref()
-            .and_then(config::ResolvedPlatformConfig::deployment_ca),
-    )
-    .await?;
+    let view = config::servers::list_saved_servers(&paths.platform_config_dir)?;
+    let entry = config::servers::resolve_saved_entry(globals.server.clone(), &paths, &env)?;
+    let (outcome, next_active) = match entry {
+        Some(entry) => {
+            let deployment_ca = entry
+                .config
+                .as_ref()
+                .and_then(|cfg| cfg.deployment_ca.as_ref())
+                .map(|pinned| config::load_deployment_ca(&entry.dir, pinned))
+                .transpose()?;
+            let outcome = log_out(&entry.dir, entry.server_url(), deployment_ca.as_ref()).await?;
+            let next_active = if view.has_index {
+                config::servers::remove_server_entry(&paths.platform_config_dir, &entry.alias)?
+            } else {
+                None
+            };
+            (outcome, next_active)
+        }
+        None if globals.server.is_none()
+            && config::servers::env_server_override(&env).is_none() =>
+        {
+            // Legacy partial files with no `config.json` (e.g. orphaned `credentials.json` or `account.json`).
+            let outcome = log_out(&paths.platform_config_dir, None, None).await?;
+            (outcome, None)
+        }
+        None => (
+            LogoutOutcome::NoSignIn {
+                cleared_settings: false,
+            },
+            None,
+        ),
+    };
     if config::Env::var(&env, config::CODEWIRE_API_KEY_ENV)
         .is_some_and(|key| !key.trim().is_empty())
     {
@@ -30,6 +51,7 @@ pub(crate) async fn handle_logout_command(globals: &Globals) -> anyhow::Result<(
             "CODEWIRE_API_KEY is set: cw logout does not end API keys. Delete the key with `cw api-keys delete KEY_ID`."
         );
     }
+    super::servers::report_next_active_server(next_active.as_ref());
     logout_result(outcome)
 }
 

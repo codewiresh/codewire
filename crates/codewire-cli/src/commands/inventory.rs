@@ -119,6 +119,7 @@ impl InventoryEntry {
             id: self.list.id.clone(),
             name: self.list.name.clone(),
             organization_id: self.organization_id.clone(),
+            server_url: None,
         }
     }
 }
@@ -908,6 +909,7 @@ pub(crate) async fn handle_environment_inventory(
         return Ok(());
     }
     let caps = Capabilities::from_process(OutputMode::Text);
+    super::servers::maybe_print_multi_server_inventory_banner(globals, placement, &caps);
     // An unavailable location is not an empty list: with nothing listed,
     // only the failure is reported.
     if !(rows.is_empty() && !unavailable.is_empty()) {
@@ -1723,6 +1725,7 @@ mod tests {
             id: "env-app".into(),
             name: "app".into(),
             organization_id: Some("org_test".into()),
+            server_url: None,
         };
         let rows = listing.entries(Some(&selected), true);
         let summary: Vec<(&str, &str, bool, String, String)> = rows

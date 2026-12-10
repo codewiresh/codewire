@@ -90,6 +90,9 @@ fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
     let value_names = argument.get_value_names().unwrap_or_default();
     let named = |wanted: &str| value_names.iter().any(|name| name.as_str() == wanted);
 
+    if named("SERVER") || id == "server" {
+        return Some(ArgValueCompleter::new(account_names::servers));
+    }
     if named("ENV") || matches!(id, "environment" | "in_environment") {
         return Some(ArgValueCompleter::new(environments));
     }

@@ -145,6 +145,7 @@ pub(crate) struct CreateCard {
     name: String,
     location: VmLocation,
     host: Option<String>,
+    server: Option<String>,
     allocation: Allocation,
     config_source: Option<String>,
     rows: SourceRows,
@@ -162,6 +163,7 @@ impl CreateCard {
             name: terminal_text(name),
             location,
             host: None,
+            server: None,
             allocation,
             config_source: None,
             rows,
@@ -172,6 +174,13 @@ impl CreateCard {
 
     pub(crate) fn with_host(mut self, host: Option<&str>) -> Self {
         self.host = host.map(terminal_text).filter(|host| !host.is_empty());
+        self
+    }
+
+    pub(crate) fn with_server(mut self, server: Option<String>) -> Self {
+        self.server = server
+            .map(|server| terminal_text(&server))
+            .filter(|server| !server.is_empty());
         self
     }
 
@@ -200,9 +209,13 @@ impl CreateCard {
     }
 
     pub(crate) fn render(&self, style: Style) -> String {
-        let place = match &self.host {
+        let base_place = match &self.host {
             Some(host) => format!("VM on host {}", terminal_text(host)),
             None => location_text(self.location).to_owned(),
+        };
+        let place = match &self.server {
+            Some(server) => format!("{base_place}{}{server}", style.separator()),
+            None => base_place,
         };
         let mut out = format!(
             "{}{}\n",

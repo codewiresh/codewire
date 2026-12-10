@@ -45,7 +45,11 @@ impl NativeLocalIdentityClient {
     async fn authenticated_client(
         &self,
     ) -> Result<(CodewireClient, String), LocalIdentityMintError> {
-        let dir = canonical_private_auth_root(self.platform_config_dir.clone())
+        let root = canonical_private_auth_root(self.platform_config_dir.clone())
+            .map_err(|()| LocalIdentityMintError::LoginRequired)?;
+        let active_dir = config::servers::active_server_dir(&root)
+            .map_err(|_| LocalIdentityMintError::LoginRequired)?;
+        let dir = canonical_private_auth_root(active_dir)
             .map_err(|()| LocalIdentityMintError::LoginRequired)?;
         let config_path = dir.join("config.json");
         let credentials_path = config::oauth_credentials_path(&dir);

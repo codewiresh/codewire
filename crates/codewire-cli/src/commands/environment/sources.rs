@@ -381,6 +381,12 @@ pub(super) async fn prepare_create_sources(
     }
     if matches!(args.output, OutputFormat::Text) {
         let caps = super::super::lifecycle_output::capabilities(args.output);
+        let server_label = ResolvePaths::from_env(&OsEnv).ok().and_then(|paths| {
+            crate::commands::servers::multi_server_target_label(
+                platform,
+                &paths.platform_config_dir,
+            )
+        });
         let card = cloud_create_card(
             request.name.as_deref().unwrap_or("(named by the server)"),
             request.placement_host.as_deref(),
@@ -389,7 +395,8 @@ pub(super) async fn prepare_create_sources(
             Some(&selection),
             &names,
             crate::output::NetworkRef::cloud(request.network.as_deref(), None, None),
-        );
+        )
+        .with_server(server_label);
         eprint!("{}", card.render(caps.stderr_style()));
     }
     source_preview::confirm_create(args.yes, args.output)?;

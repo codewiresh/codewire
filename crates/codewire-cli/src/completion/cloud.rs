@@ -155,10 +155,14 @@ pub(super) fn names_in(
     now: SystemTime,
     fetch: impl FnOnce(&ResolvedPlatformConfig) -> Option<Vec<String>>,
 ) -> Vec<String> {
-    let config_dir = &paths.platform_config_dir;
     let Some(resolved) = read_only_platform(overrides, paths, env, now) else {
         return Vec::new();
     };
+    let config_dir = resolved
+        .platform
+        .config_dir
+        .as_deref()
+        .unwrap_or(&paths.platform_config_dir);
     let directory = cache::directory(config_dir);
     let user = saved_user_id(config_dir);
     let owner = Owner {

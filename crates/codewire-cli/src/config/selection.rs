@@ -50,6 +50,9 @@ pub struct EnvironmentSelection {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
+    /// The normalized platform server URL for a cloud selection (#7534).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -124,6 +127,7 @@ impl EnvironmentSelection {
             id: target_ref.to_owned(),
             name: name.to_owned(),
             organization_id: None,
+            server_url: None,
         })
     }
 
@@ -288,6 +292,7 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
             organization_id: None,
+            server_url: None,
         }
     }
 
@@ -297,6 +302,7 @@ mod tests {
             id: CLOUD_ID.to_owned(),
             name: "review".to_owned(),
             organization_id: Some("org-1".to_owned()),
+            server_url: None,
         }
     }
 

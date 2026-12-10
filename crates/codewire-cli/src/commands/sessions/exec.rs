@@ -201,7 +201,10 @@ fn try_direct_cloud_exec_target(
     let client = codewire_client(&platform)?;
     Ok(Some(DirectCloudTarget {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        config_dir: paths.platform_config_dir,
+        config_dir: platform
+            .config_dir
+            .clone()
+            .unwrap_or_else(|| paths.platform_config_dir.clone()),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         platform,
         org_id,
@@ -232,15 +235,12 @@ async fn exec_on_platform(
         && let Ok(paths) = ResolvePaths::from_env(&OsEnv)
         && let Ok(platform) = resolve_platform(globals, &paths, &OsEnv)
     {
-        match mux::try_exec_via_mux(
-            &paths.platform_config_dir,
-            &platform,
-            org_id,
-            environment_id,
-            args,
-            env,
-        )
-        .await?
+        let config_dir = platform
+            .config_dir
+            .as_deref()
+            .unwrap_or(&paths.platform_config_dir);
+        match mux::try_exec_via_mux(config_dir, &platform, org_id, environment_id, args, env)
+            .await?
         {
             mux::MuxOutcome::Executed(code) => return Ok(code),
             mux::MuxOutcome::ConnectFailed(failure) => {

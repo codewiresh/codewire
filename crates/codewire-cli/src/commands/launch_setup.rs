@@ -545,6 +545,7 @@ pub(crate) async fn resolve_guided_platform(
                 globals,
                 LoginArgs {
                     org: globals.org.clone(),
+                    as_name: None,
                     ca_file: None,
                 },
             )

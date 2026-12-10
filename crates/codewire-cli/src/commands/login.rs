@@ -7,6 +7,12 @@ use super::*;
 pub(crate) struct LoginArgs {
     #[arg(long, value_name = "ID_OR_SLUG", help = "Default organization to save")]
     pub(crate) org: Option<String>,
+    #[arg(
+        long = "as",
+        value_name = "NEW_NAME",
+        help = "Save this server sign-in under a short alias (for `cw -s NAME` and `cw server use NAME`)"
+    )]
+    pub(crate) as_name: Option<String>,
     /// The CA that signs this server's HTTPS certificate, for a self-hosted
     /// server with a private certificate. It is copied into cw's config and
     /// trusted for this server's host alone, never the public CAs as well.
@@ -17,17 +23,32 @@ pub(crate) struct LoginArgs {
 pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> anyhow::Result<()> {
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
-    let (server_url, sandbox) = resolve_login_server(globals, &paths, &env);
-    let configured_org = saved_login_default_org(&paths, &server_url);
+    let target = config::servers::prepare_login_target(
+        globals.server.as_deref(),
+        args.as_name.as_deref(),
+        &paths,
+        &env,
+    )?;
+    let server_url = target.server_url.clone();
+    let sandbox = target.sandbox;
+    let configured_org = target
+        .existing_config
+        .as_ref()
+        .filter(|saved| config::same_server_url(&saved.server_url, &server_url))
+        .and_then(|saved| {
+            let org = saved.default_org.trim();
+            (!org.is_empty()).then(|| org.to_owned())
+        });
     let ca = args
         .ca_file
         .as_deref()
         .map(config::read_ca_file)
         .transpose()?;
-    let previous_pin = config::load_platform_config(&paths.platform_config_dir)
-        .ok()
+    let previous_pin = target
+        .existing_config
+        .as_ref()
         .filter(|saved| config::same_server_url(&saved.server_url, &server_url))
-        .and_then(|saved| saved.deployment_ca);
+        .and_then(|saved| saved.deployment_ca.clone());
     let pinned_platform =
         config::ResolvedPlatformConfig::static_token(&server_url, "", false, None)
             .with_deployment_ca(ca.as_ref().map(|(ca, _)| ca.clone()));
@@ -90,15 +111,26 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
         |default_org| {
             let pin = ca
                 .as_ref()
-                .map(|(ca, pem)| config::save_deployment_ca(&paths.platform_config_dir, ca, pem))
+                .map(|(ca, pem)| config::save_deployment_ca(&target.target_dir, ca, pem))
                 .transpose()?;
-            save_login(
-                &paths,
+            save_login_in(
+                &target.target_dir,
                 &server_url,
                 &credentials,
                 default_org,
                 &user,
                 pin.as_ref(),
+            )?;
+            let account_label = user
+                .email
+                .as_deref()
+                .and_then(trimmed_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| oauth_user_display_name(&user));
+            config::servers::commit_login_target_with_account(
+                &paths.platform_config_dir,
+                &target,
+                Some(&account_label),
             )?;
             Ok(pin)
         },
@@ -113,9 +145,12 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
     };
     drop(keys);
     if pin.is_none() {
-        config::delete_deployment_ca(&paths.platform_config_dir)?;
+        config::delete_deployment_ca(&target.target_dir)?;
     }
     eprintln!("Logged in as {}.", oauth_user_display_name(&user));
+    if let Some(alias) = &target.alias_to_activate {
+        eprintln!("Active server: {} ({server_url}).", alias);
+    }
     report_pin(&server_url, previous_pin.as_ref(), pin.as_ref());
     let style =
         crate::output::Capabilities::from_process(crate::output::OutputMode::Text).stderr_style();

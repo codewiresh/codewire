@@ -193,7 +193,7 @@ pub(crate) async fn handle_org_command(
         }
         OrgCommand::Set(args) => set_org(&client, &platform, &paths, args).await?,
         OrgCommand::Create(args) => create_org(&client, args, guided).await?,
-        OrgCommand::Delete(args) => delete_org(&client, &platform, args).await?,
+        OrgCommand::Delete(args) => delete_org(&client, &platform, &paths, args).await?,
         OrgCommand::Invite(args) => invite(&client, &platform, args, guided).await?,
         OrgCommand::Invitations(args) => {
             let invitations = client
@@ -226,7 +226,11 @@ async fn set_org(
 ) -> anyhow::Result<()> {
     let orgs = client.list_orgs().await.context("list orgs")?;
     let selected = super::additions::org_choice(&orgs, args.id_or_slug.as_deref())?;
-    let mut saved = config::load_platform_config(&paths.platform_config_dir)?;
+    let entry_dir = platform
+        .config_dir
+        .as_deref()
+        .unwrap_or(&paths.platform_config_dir);
+    let mut saved = config::load_platform_config(entry_dir)?;
     if !config::same_server_url(&saved.server_url, &platform.server_url) {
         anyhow::bail!(
             "cannot save current org for {}; saved config is for {}",
@@ -235,7 +239,7 @@ async fn set_org(
         );
     }
     saved.default_org = selected.id.clone();
-    config::save_platform_config(&paths.platform_config_dir, &saved).context("save config")?;
+    config::save_platform_config(entry_dir, &saved).context("save config")?;
     eprintln!("Current org set to {} ({}).", selected.name, selected.slug);
     Ok(())
 }
@@ -277,6 +281,7 @@ async fn create_org(
 async fn delete_org(
     client: &OrganizationClient,
     platform: &config::ResolvedPlatformConfig,
+    paths: &ResolvePaths,
     args: OrgDeleteArgs,
 ) -> anyhow::Result<()> {
     let id_or_slug = trimmed_required(&args.id_or_slug, "organization id or slug")?;
@@ -296,7 +301,12 @@ async fn delete_org(
         eprintln!("{ORG_DELETE_IS_PERMANENT}");
     }
     if !args.yes {
-        confirm_delete("organization", org_name)?;
+        let kind =
+            match super::servers::multi_server_target_label(platform, &paths.platform_config_dir) {
+                Some(server) => format!("organization on {server}"),
+                None => "organization".to_owned(),
+            };
+        confirm_delete(&kind, org_name)?;
     }
     let OrganizationDeletionStart::Accepted(operation) =
         client.delete_org(&org_id).await.context("delete org")?;
@@ -422,12 +432,16 @@ async fn leave(
         eprintln!("Not left.");
         return Ok(());
     };
-    if let Ok(mut saved) = config::load_platform_config(&paths.platform_config_dir)
+    let entry_dir = platform
+        .config_dir
+        .as_deref()
+        .unwrap_or(&paths.platform_config_dir);
+    if let Ok(mut saved) = config::load_platform_config(entry_dir)
         && config::same_server_url(&saved.server_url, &platform.server_url)
         && saved.default_org == org.id
     {
         saved.default_org.clear();
-        config::save_platform_config(&paths.platform_config_dir, &saved).context("save config")?;
+        config::save_platform_config(entry_dir, &saved).context("save config")?;
     }
     eprintln!("Left {} ({}).", org.name, org.slug);
     Ok(())
