@@ -2759,20 +2759,24 @@ The audit log keeps those for the Sandbox's members ("Sandbox audit log").
   `egress protected-address refusals stored`, with the environment, the
   transport and the summed count for each transport. A record orchestration
   does not store, such as an unbound warm member's, is counted nowhere.
-- **What the Pod's own broker refused.** A `standard` Pod runs an egress
-  broker of its own that allows only the platform's peers. A guest
-  connection that bypasses the daemon's stream to cw-egress, such as a raw
-  socket opened by root in the VM, reaches that broker, and it refuses
-  every such connection into the runner's refusal log. Every 10 s, the pod
-  runtime writes one line to its standard error for each reason and
-  transport whose count grew:
+- **What the Pod's own broker and network worker refused.** A `standard` Pod
+  runs an egress broker of its own that allows only the platform's peers,
+  behind a confined network worker that enforces the guest's source address
+  and per-session in-flight bounds. A guest connection that bypasses the
+  daemon's stream to cw-egress, such as a raw socket opened by root in the
+  VM, is either dropped by that network worker (`spoofed_source` on `dns`,
+  `tcp` or `udp`, `dns_limit` past 32 concurrent lookups, or `dial_limit`
+  past 64 concurrent TCP dials) or refused by that broker into the runner's
+  refusal log. Every 10 s, the pod runtime writes one line to its standard
+  error for each reason and transport whose count grew:
   `standard runtime: egress-refusal {"generation":G,"reason":R,"transport":T,"count":N}`.
-  `count` is the number of refusals since the previous line. It is taken
-  from totals that never shrink, so rows dropped from the bounded log still
-  count. The line has fixed fields only, and the guest can't forge a line
-  that starts `standard runtime:` (`docs/dev/IDLE-STOP.md`). At most one
-  line per reason and transport is written each 10 s, however much the
-  guest sends.
+  `reason` is either one of the fixed broker reason codes or one of the
+  three network-worker drop codes, and `count` is the growth since the
+  previous line. It is taken from totals that never shrink, so rows dropped
+  from the bounded log still count. The line has fixed fields only, and the
+  guest can't forge a line that starts `standard runtime:`
+  (`docs/dev/IDLE-STOP.md`). At most one line per reason and transport is
+  written each 10 s, however much the guest sends.
 - **Metrics for the Pod's line come from the log pipeline**, not from a
   port on the Pod. The Pod's own network carries the guest's traffic, so it
   listens on nothing new for this.

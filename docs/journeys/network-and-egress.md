@@ -1012,6 +1012,9 @@ Issue: #7479. `SPEC.md` "Boundary signals" defines it.
   - a protected address refused at the Pod's own broker: the same dial,
     sent as root in the VM from the guest's `eth0` so it bypasses the
     daemon's stream;
+  - a raw UDP datagram sent from the guest's `eth0` (`udp_not_carried` at
+    the Pod's broker), and a packet sent out `eth0` with a spoofed source
+    address (`spoofed_source` at the Pod's network worker);
   - the same raw dial repeated many times within 10 s;
   - an unbound warm member's report, which orchestration doesn't store.
 - **Driving it:** on Dev, from a scratch Sandbox with the default policy:
@@ -1034,8 +1037,10 @@ Issue: #7479. `SPEC.md` "Boundary signals" defines it.
     second;
   - the Pod's log has one `standard runtime: egress-refusal` line with
     `"reason":"protected_address"` and `"transport":"tcp"` for the raw
-    dial, and for the loop at most one such line in each 10 s, whose counts
-    add up to 100;
+    dial, `"reason":"udp_not_carried"` and `"transport":"udp"` for the raw
+    UDP datagram, `"reason":"spoofed_source"` for the spoofed packet, and
+    for the loop at most one line per reason and transport in each 10 s,
+    whose counts add up to 100;
   - no line or label carries `169.254.169.254`, a port, a name or any text
     the workload sent;
   - nothing was written for the Sandbox that refused nothing.
