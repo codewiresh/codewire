@@ -261,7 +261,7 @@ jobs:
     name: Build or check the local runtime's Linux side
     needs: [protected-main, superseded]
     if: needs.superseded.outputs.superseded == 'false'
-    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_LIGHT || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_LIGHT' }}
+    runs-on: ${{ vars.CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM || 'unset-CODEWIRE_CI_RUNNER_TRUSTED_MEDIUM' }}
     # A wedged step must not hold this workflow's one-at-a-time queue until
     # the runner's 330-minute limit (run 13161 waited 5.5 h on a git fetch).
     # Each job's limit is about three times its recent successful runs:
