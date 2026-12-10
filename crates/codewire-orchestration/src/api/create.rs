@@ -86,6 +86,10 @@ pub struct CreateEnvironmentBody {
     /// organization. The creating user is recorded as the one who attached
     /// it; Mesh admits the node only while they are a member of the network.
     pub network: Option<String>,
+    /// Optional per-environment Mesh peer-access cap (`ports`, `managed`,
+    /// `commands`). Only valid when `network` is set; cannot widen above the
+    /// network's policy.
+    pub network_access: Option<String>,
     /// The hosted disk snapshot to start from. The caller must have created it
     /// in this organization; the workspace disk is restored from it.
     pub source_snapshot_id: Option<String>,
@@ -1227,7 +1231,29 @@ async fn insert_environment_attempt(
             if !crate::environment_mesh::valid_node_name(&name) {
                 return Err(invalid_node_name());
             }
-            crate::environment_mesh::insert_attachment(
+            if let Some(requested_access) = p.body.network_access.as_deref() {
+                let requested_rank = crate::api::mesh_peer::access_rank(requested_access);
+                if requested_rank == 0 {
+                    return Err(AppError::BadRequest(
+                        "network_access must be ports, managed, or commands".into(),
+                    ));
+                }
+                let network_policy: Option<String> = sqlx::query_scalar(
+                    "SELECT peer_access FROM mesh_network_policies \
+                     WHERE org_id = $1 AND network_id = $2",
+                )
+                .bind(p.org_id)
+                .bind(network_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+                let effective_network_policy = network_policy.as_deref().unwrap_or("managed");
+                if requested_rank > crate::api::mesh_peer::access_rank(effective_network_policy) {
+                    return Err(AppError::BadRequest(format!(
+                        "network_access '{requested_access}' cannot widen above network '{network_id}' policy '{effective_network_policy}'"
+                    ).into()));
+                }
+            }
+            crate::environment_mesh::insert_attachment_with_access(
                 &mut transaction,
                 &environment_id,
                 &crate::environment_mesh::Attachment {
@@ -1236,8 +1262,13 @@ async fn insert_environment_attempt(
                     node_name: name.clone(),
                 },
                 &p.user.user_id,
+                p.body.network_access.as_deref(),
             )
             .await?;
+        } else if p.body.network_access.is_some() {
+            return Err(AppError::BadRequest(
+                "network_access requires network to be set".into(),
+            ));
         }
         if let Some(reference) = p.body.network_policy.as_deref() {
             super::network_policies::select_in(
@@ -1344,6 +1375,7 @@ fn build_plain_inserted_environment(
         network: None,
         network_state: None,
         network_failure: None,
+        network_access: p.body.network_access.clone(),
         ports: Vec::new(),
         network_policy: Some(super::network_policies::EnvironmentPolicyView::unselected()),
         tailscale: None,

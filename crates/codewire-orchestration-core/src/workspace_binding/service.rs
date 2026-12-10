@@ -44,7 +44,7 @@ use super::self_check;
 use super::store::{
     BindDefaults, BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord,
     InterceptionNotifications, LiveBinding, MeshAttachment, MeshAttachmentReport, MeshIssueOutcome,
-    TailscaleStatusReport, WorkspaceTailscaleTarget,
+    MeshReplyTarget, TailscaleStatusReport, WorkspaceTailscaleTarget,
 };
 use super::{BINDING_REQUERY_INTERVAL, MAX_BIND_WAIT};
 use crate::environment_auth::{WorkspaceCredentialScope, issue_workspace_daemon_credential};
@@ -120,6 +120,20 @@ fn identity_error(error: PodIdentityError) -> BindError {
     }
 }
 
+/// Callback used by `DeliverMeshReply` to deliver one settled reply
+/// notification into the originating peer's `notify_sender_session` inbox
+/// (#7478), without coupling `codewire-orchestration-core` to `api`.
+#[async_trait::async_trait]
+pub trait MeshReplyNotifier: Send + Sync {
+    async fn notify_sender(
+        &self,
+        target: &MeshReplyTarget,
+        terminal_state: &str,
+        reply_text: &str,
+        error_reason: &str,
+    );
+}
+
 /// Shared state of the workspace-binding listener for one process.
 pub struct WorkspaceBindingState {
     runtime: Option<Arc<dyn RuntimeDriver>>,
@@ -151,6 +165,10 @@ pub struct WorkspaceBindingState {
     interception_notifications: Option<Arc<InterceptionNotifications>>,
     /// Enables `IssueSandboxApiToken` (#6978).
     sandbox_api_auth_enabled: bool,
+    /// Enables agent-to-agent Mesh capability minting and `DeliverMeshReply` (#7478).
+    agent_mesh_enabled: bool,
+    /// Optional sender-inbox notifier for `DeliverMeshReply` (#7478).
+    mesh_reply_notifier: Option<Arc<dyn MeshReplyNotifier>>,
 }
 
 /// A host key a daemon sent with its `BindWorkspace` (#6790), recorded in
@@ -203,12 +221,27 @@ impl WorkspaceBindingState {
             host_key_notifications: None,
             interception_notifications: None,
             sandbox_api_auth_enabled: false,
+            agent_mesh_enabled: false,
+            mesh_reply_notifier: None,
         }
     }
 
     /// Enables `IssueSandboxApiToken` on this listener (#6978).
     pub fn with_sandbox_api_auth(mut self, enabled: bool) -> Self {
         self.sandbox_api_auth_enabled = enabled;
+        self
+    }
+
+    /// Enables agent-to-agent Mesh capability minting and `DeliverMeshReply` (#7478).
+    pub fn with_agent_mesh(mut self, enabled: bool) -> Self {
+        self.agent_mesh_enabled = enabled;
+        self
+    }
+
+    /// Registers the callback that delivers settled Mesh replies back into the
+    /// sender's `notify_sender_session` inbox (#7478).
+    pub fn with_mesh_reply_notifier(mut self, notifier: Arc<dyn MeshReplyNotifier>) -> Self {
+        self.mesh_reply_notifier = Some(notifier);
         self
     }
 
@@ -1768,15 +1801,81 @@ impl WorkspaceBindingService for WorkspaceBindingConnectService {
 
     async fn deliver_mesh_reply(
         &self,
-        _ctx: RequestContext,
-        _request: ServiceRequest<
+        ctx: RequestContext,
+        request: ServiceRequest<
             '_,
             codewire_proto::codewire::internal::v1::DeliverMeshReplyRequest,
         >,
     ) -> ServiceResult<codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse> {
-        Err(ConnectError::unimplemented(
-            "DeliverMeshReply is not yet implemented",
-        ))
+        let result = self
+            .state
+            .deliver_mesh_reply(ctx.headers(), peer_of(&ctx), request.to_owned_message())
+            .await;
+        observe("deliver_mesh_reply", result)
+    }
+}
+
+const MAX_MESH_REPLY_TEXT_BYTES: usize = 64 * 1024;
+const MAX_MESH_ERROR_REASON_BYTES: usize = 2048;
+
+impl WorkspaceBindingState {
+    pub(crate) async fn deliver_mesh_reply(
+        &self,
+        headers: &HeaderMap,
+        peer: Option<IpAddr>,
+        request: codewire_proto::codewire::internal::v1::DeliverMeshReplyRequest,
+    ) -> Result<codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse, BindError> {
+        if !self.agent_mesh_enabled {
+            return Err(BindError::FailedPrecondition);
+        }
+        let message_id = uuid::Uuid::parse_str(request.message_id.trim())
+            .map_err(|_| BindError::InvalidArgument)?
+            .hyphenated()
+            .to_string();
+        let terminal_state = request.terminal_state.trim();
+        if !matches!(
+            terminal_state,
+            "completed" | "error" | "interrupted" | "unknown"
+        ) {
+            return Err(BindError::InvalidArgument);
+        }
+        if request.reply_text.len() > MAX_MESH_REPLY_TEXT_BYTES
+            || request.error_reason.len() > MAX_MESH_ERROR_REASON_BYTES
+        {
+            return Err(BindError::InvalidArgument);
+        }
+        let bound = self.bound_live(headers, peer).await?;
+        still_valid(&bound.caller.identity)?;
+
+        let target = self
+            .store
+            .settle_mesh_message(&message_id, &bound.binding.environment_id, terminal_state)
+            .await
+            .map_err(|_| BindError::Unavailable)?
+            .ok_or(BindError::PermissionDenied)?;
+
+        if !target.already_delivered
+            && target.notify_sender_session.is_some()
+            && let Some(notifier) = &self.mesh_reply_notifier
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                notifier.notify_sender(
+                    &target,
+                    terminal_state,
+                    &request.reply_text,
+                    &request.error_reason,
+                ),
+            )
+            .await;
+        }
+
+        Ok(
+            codewire_proto::codewire::internal::v1::DeliverMeshReplyResponse {
+                delivered: true,
+                ..Default::default()
+            },
+        )
     }
 }
 

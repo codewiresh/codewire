@@ -512,6 +512,7 @@ pub(crate) async fn admit_fork_environment(
         confirmed_with: input.confirmed_with,
         omit_application_previews: input.omit_application_previews,
         network: input.network.clone(),
+        network_access: None,
         source_snapshot_id: None,
         placement_host: None,
         request_id: input.request_id.clone(),

@@ -103,16 +103,36 @@ pub async fn insert_attachment(
     attachment: &Attachment,
     attached_by_user_id: &str,
 ) -> Result<(), sqlx::Error> {
+    insert_attachment_with_access(
+        transaction,
+        environment_id,
+        attachment,
+        attached_by_user_id,
+        None,
+    )
+    .await
+}
+
+/// Records the attachment of a just-inserted environment with an optional
+/// per-environment `network_access` cap (`"ports"`, `"managed"`, `"commands"`).
+pub async fn insert_attachment_with_access(
+    transaction: &mut Transaction<'_, Postgres>,
+    environment_id: &str,
+    attachment: &Attachment,
+    attached_by_user_id: &str,
+    network_access: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO environment_mesh_attachments
-               (environment_id, org_id, network_id, node_name, attached_by_user_id)
-           VALUES ($1, $2, $3, $4, $5)"#,
+               (environment_id, org_id, network_id, node_name, attached_by_user_id, network_access)
+           VALUES ($1, $2, $3, $4, $5, $6)"#,
     )
     .bind(environment_id)
     .bind(&attachment.org_id)
     .bind(&attachment.network_id)
     .bind(&attachment.node_name)
     .bind(attached_by_user_id)
+    .bind(network_access)
     .execute(&mut **transaction)
     .await?;
     Ok(())

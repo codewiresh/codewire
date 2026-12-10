@@ -28,6 +28,34 @@ const SANDBOX_METHOD_CAPABILITIES: &[(&str, SandboxCapability)] = &[
         "/codewire.v1.PortService/ListPorts",
         SandboxCapability::SelfRead,
     ),
+    (
+        "/codewire.v1.MeshPeerService/ListSelfSessions",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/ReadSelfInbox",
+        SandboxCapability::SelfRead,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/ListMeshPeers",
+        SandboxCapability::MeshMessage,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/SendMeshMessage",
+        SandboxCapability::MeshMessage,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/GetMeshMessage",
+        SandboxCapability::MeshMessage,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/ExecMeshPeerCommand",
+        SandboxCapability::MeshCommand,
+    ),
+    (
+        "/codewire.v1.MeshPeerService/LaunchMeshPeerSession",
+        SandboxCapability::MeshCommand,
+    ),
 ];
 
 /// Returns the capability required for a sandbox token to call `path`, or
@@ -51,7 +79,7 @@ pub fn require_sandbox_capability(
             required.as_str()
         ))),
         None => Err(sandbox_permission_denied(format!(
-            "a sandbox cannot call {path}; in-sandbox authentication is limited to self-read operations"
+            "a sandbox cannot call {path}; in-sandbox authentication is limited to self-read and explicitly permitted Mesh peer operations"
         ))),
     }
 }
@@ -125,6 +153,13 @@ mod tests {
             "/codewire.v1.PortService/CreatePort",
             "/codewire.v1.SecretService/ListSecrets",
             "/codewire.admin.v1.AdminService/GetOverview",
+            "/codewire.v1.MeshPeerService/GetMeshNetworkPolicy",
+            "/codewire.v1.MeshPeerService/UpdateMeshNetworkPolicy",
+            "/codewire.v1.MeshPeerService/ListMeshPeers",
+            "/codewire.v1.MeshPeerService/SendMeshMessage",
+            "/codewire.v1.MeshPeerService/GetMeshMessage",
+            "/codewire.v1.MeshPeerService/ExecMeshPeerCommand",
+            "/codewire.v1.MeshPeerService/LaunchMeshPeerSession",
         ] {
             let err = require_sandbox_capability(caps, denied)
                 .expect_err("non-self-read method must be refused for sandbox tokens");
@@ -140,5 +175,73 @@ mod tests {
                 "unexpected error for {denied}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn mesh_capabilities_gate_mesh_peer_methods_precisely() {
+        let self_only = SandboxCapabilities::self_read();
+        assert!(
+            require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/ListSelfSessions")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(self_only, "/codewire.v1.MeshPeerService/ReadSelfInbox")
+                .is_ok()
+        );
+
+        let managed = SandboxCapabilities::for_mesh_network_policy(true, Some("managed"));
+        assert!(
+            require_sandbox_capability(managed, "/codewire.v1.MeshPeerService/ListMeshPeers")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(managed, "/codewire.v1.MeshPeerService/SendMeshMessage")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(managed, "/codewire.v1.MeshPeerService/GetMeshMessage")
+                .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(managed, "/codewire.v1.MeshPeerService/ExecMeshPeerCommand")
+                .is_err()
+        );
+        assert!(
+            require_sandbox_capability(
+                managed,
+                "/codewire.v1.MeshPeerService/LaunchMeshPeerSession"
+            )
+            .is_err()
+        );
+        assert!(
+            require_sandbox_capability(
+                managed,
+                "/codewire.v1.MeshPeerService/UpdateMeshNetworkPolicy"
+            )
+            .is_err()
+        );
+
+        let commands = SandboxCapabilities::for_mesh_network_policy(true, Some("commands"));
+        assert!(
+            require_sandbox_capability(
+                commands,
+                "/codewire.v1.MeshPeerService/ExecMeshPeerCommand"
+            )
+            .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(
+                commands,
+                "/codewire.v1.MeshPeerService/LaunchMeshPeerSession"
+            )
+            .is_ok()
+        );
+        assert!(
+            require_sandbox_capability(
+                commands,
+                "/codewire.v1.MeshPeerService/GetMeshNetworkPolicy"
+            )
+            .is_err()
+        );
     }
 }

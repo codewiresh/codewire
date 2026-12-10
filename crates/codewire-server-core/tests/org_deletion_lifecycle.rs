@@ -2096,6 +2096,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // organization (0050, #4663).
             "identity_audiences:cascade",
             "identity_minting_stops:cascade",
+            // Agent-to-agent Mesh message metadata and network peer-access
+            // policies go with their organization (0108, #7478).
+            "mesh_agent_messages:cascade",
+            "mesh_network_policies:cascade",
             "org_invitations:cascade",
             "org_members:cascade",
             "org_subscriptions:cascade",
@@ -2165,6 +2169,10 @@ async fn schema_guard_enumerates_org_preset_and_environment_dependencies() {
             // #3609).
             "host_environment_ssh_host_keys:cascade",
             "identity_minting_stops:cascade",
+            // Agent-to-agent Mesh message metadata goes with its Sandbox via
+            // both from_peer_id and to_peer_id foreign keys (0108, #7478).
+            "mesh_agent_messages:cascade",
+            "mesh_agent_messages:cascade",
             // Maintenance batch membership goes with its environment (0077).
             "node_maintenance_sandboxes:cascade",
             "platform_environment_access_bindings:cascade",

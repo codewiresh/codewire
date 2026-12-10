@@ -128,6 +128,9 @@ pub struct Environment {
     /// Why joining `network` failed, with `network_state` `failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_failure: Option<String>,
+    /// Optional per-environment peer-access cap (`ports`, `managed`, `commands`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ports: Vec<EnvironmentPort>,
     /// The network policy it selects (#4000). Only the Connect API shows it,
@@ -222,6 +225,7 @@ pub(crate) const ENV_SELECT_COLS: &str = concat!(
          ELSE ma.status END AS mesh_network_state,
     CASE WHEN ma.status = 'failed' AND ma.status_pod_uid IS NOT DISTINCT FROM b.pod_uid
          THEN ma.failure END AS mesh_network_failure,
+    ma.network_access AS mesh_network_access,
     "#,
     super::network_policies::environment_policy_cols!(),
     ",\n    ",
@@ -334,6 +338,7 @@ pub(crate) fn scan_environment(row: &PgRow) -> Result<Environment, sqlx::Error> 
         network: row.try_get("mesh_network_id")?,
         network_state: row.try_get("mesh_network_state")?,
         network_failure: row.try_get("mesh_network_failure")?,
+        network_access: row.try_get("mesh_network_access")?,
         ports: Vec::new(),
         // A selection that does not decode never fails the environment read:
         // it is logged and left out, not reported as the default (#4000).
@@ -1730,6 +1735,7 @@ mod tests {
             network: None,
             network_state: None,
             network_failure: None,
+            network_access: None,
             ports: Vec::new(),
             network_policy: None,
             tailscale: None,
@@ -1748,6 +1754,7 @@ mod tests {
             "network",
             "network_state",
             "network_failure",
+            "network_access",
             "preset_name",
         ] {
             assert!(v.get(absent).is_none(), "{absent} should be omitted");

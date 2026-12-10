@@ -20,7 +20,10 @@ pub use service::{
     environment_mesh_router, internal_service_layer,
 };
 pub use store::{Attachment, AttachmentReport, IssueOutcome};
-pub use store::{attachment_for, insert_attachment, issue_enrollment, report_attachment};
+pub use store::{
+    attachment_for, insert_attachment, insert_attachment_with_access, issue_enrollment,
+    report_attachment,
+};
 
 use sha2::{Digest as _, Sha256};
 

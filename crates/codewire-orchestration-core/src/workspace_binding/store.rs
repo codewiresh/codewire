@@ -365,6 +365,18 @@ pub trait BindingStore: Send + Sync {
         Ok(None)
     }
 
+    /// Atomically settles a `mesh_agent_messages` row addressed to
+    /// `to_peer_id` and emits `pg_notify('mesh_agent_messages', message_id)`
+    /// (#7478). Returns `Ok(None)` when no row matches `(message_id, to_peer_id)`.
+    async fn settle_mesh_message(
+        &self,
+        _message_id: &str,
+        _to_peer_id: &str,
+        _terminal_state: &str,
+    ) -> Result<Option<MeshReplyTarget>, BindingStoreUnavailable> {
+        Ok(None)
+    }
+
     /// Refreshes `warm_pool_slots.daemon_parked_at` when an unclaimed direct
     /// warm-Pod daemon parks on `BindWorkspace` (#7060). Returns the recorded
     /// timestamp so disconnect clears cannot race a newer reconnect.
@@ -393,6 +405,25 @@ pub struct SandboxApiSubject {
     pub org_id: String,
     pub creator_user_id: String,
     pub operation_generation: i64,
+    /// Effective Mesh network-level peer access (`"ports"`, `"managed"`,
+    /// `"commands"`) when the Sandbox has an active Mesh attachment, or `None`
+    /// when not attached to a Mesh network (#7478).
+    pub mesh_peer_access: Option<String>,
+}
+
+/// Metadata returned when a target Pod settles a Mesh message via
+/// `DeliverMeshReply` (#7478). Never contains message or reply text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshReplyTarget {
+    pub message_id: String,
+    pub org_id: String,
+    pub from_peer_id: String,
+    pub from_peer_creator_user_id: String,
+    pub to_peer_id: String,
+    pub to_peer_name: String,
+    pub to_session_id: String,
+    pub notify_sender_session: Option<String>,
+    pub already_delivered: bool,
 }
 
 pub use crate::environment_mesh::{
@@ -939,11 +970,21 @@ impl BindingStore for PgBindingStore {
             r#"SELECT e.id AS environment_id,
                       e.org_id,
                       e.created_by AS creator_user_id,
-                      e.environment_operation_generation AS operation_generation
+                      e.environment_operation_generation AS operation_generation,
+                      CASE WHEN ma.environment_id IS NOT NULL
+                           THEN COALESCE(mp.peer_access, 'managed')
+                           ELSE NULL END AS mesh_peer_access
                  FROM environments e
                  JOIN organizations o ON o.id = e.org_id
                  JOIN users u ON u.id = e.created_by
                  JOIN org_members m ON m.org_id = e.org_id AND m.user_id = u.id
+                 LEFT JOIN environment_mesh_attachments ma
+                   ON ma.environment_id = e.id
+                  AND ma.status <> 'failed'
+                  AND ma.status <> 'revoked'
+                 LEFT JOIN mesh_network_policies mp
+                   ON mp.org_id = ma.org_id
+                  AND mp.network_id = ma.network_id
                 WHERE e.id = $1
                   AND e.state = 'running'
                   AND o.deletion_state = 'active'
@@ -961,6 +1002,100 @@ impl BindingStore for PgBindingStore {
             );
             BindingStoreUnavailable
         })
+    }
+
+    async fn settle_mesh_message(
+        &self,
+        message_id: &str,
+        to_peer_id: &str,
+        terminal_state: &str,
+    ) -> Result<Option<MeshReplyTarget>, BindingStoreUnavailable> {
+        let mut tx = self.pool.begin().await.map_err(|error| {
+            tracing::warn!(error = %error, "mesh reply settlement begin failed");
+            BindingStoreUnavailable
+        })?;
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            org_id: String,
+            from_peer_id: String,
+            from_peer_creator_user_id: String,
+            to_peer_id: String,
+            to_peer_name: String,
+            to_session_id: String,
+            notify_sender_session: String,
+            already_delivered: bool,
+        }
+        let row: Option<Row> = sqlx::query_as(
+            r#"SELECT m.org_id,
+                      m.from_peer_id,
+                      ef.created_by AS from_peer_creator_user_id,
+                      m.to_peer_id,
+                      COALESCE(NULLIF(m.to_peer_name, ''), ma_to.node_name, et.name, m.to_peer_id) AS to_peer_name,
+                      m.to_session_id,
+                      m.notify_sender_session,
+                      (m.reply_delivered_at IS NOT NULL) AS already_delivered
+                 FROM mesh_agent_messages m
+                 JOIN environments ef ON ef.id = m.from_peer_id
+                 JOIN environments et ON et.id = m.to_peer_id
+                 LEFT JOIN environment_mesh_attachments ma_to ON ma_to.environment_id = m.to_peer_id
+                WHERE m.message_id = $1
+                  AND m.to_peer_id = $2
+                FOR UPDATE OF m"#,
+        )
+        .bind(message_id)
+        .bind(to_peer_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "mesh reply settlement lookup failed");
+            BindingStoreUnavailable
+        })?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if !row.already_delivered {
+            sqlx::query(
+                r#"UPDATE mesh_agent_messages
+                      SET state = $3,
+                          settled_at = COALESCE(settled_at, NOW()),
+                          reply_delivered_at = NOW()
+                    WHERE message_id = $1
+                      AND to_peer_id = $2"#,
+            )
+            .bind(message_id)
+            .bind(to_peer_id)
+            .bind(terminal_state)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| {
+                tracing::warn!(error = %error, "mesh reply settlement update failed");
+                BindingStoreUnavailable
+            })?;
+            sqlx::query("SELECT pg_notify('mesh_agent_messages', $1)")
+                .bind(message_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = %error, "mesh reply settlement notify failed");
+                    BindingStoreUnavailable
+                })?;
+        }
+        tx.commit().await.map_err(|error| {
+            tracing::warn!(error = %error, "mesh reply settlement commit failed");
+            BindingStoreUnavailable
+        })?;
+        Ok(Some(MeshReplyTarget {
+            message_id: message_id.to_owned(),
+            org_id: row.org_id,
+            from_peer_id: row.from_peer_id,
+            from_peer_creator_user_id: row.from_peer_creator_user_id,
+            to_peer_id: row.to_peer_id,
+            to_peer_name: row.to_peer_name,
+            to_session_id: row.to_session_id,
+            notify_sender_session: (!row.notify_sender_session.is_empty())
+                .then_some(row.notify_sender_session),
+            already_delivered: row.already_delivered,
+        }))
     }
 }
 

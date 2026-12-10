@@ -812,6 +812,7 @@ mod tests {
             network: None,
             network_state: None,
             network_failure: None,
+            network_access: None,
             ports: Vec::new(),
             network_policy: Some(crate::api::network_policies::EnvironmentPolicyView::unselected()),
             tailscale: None,

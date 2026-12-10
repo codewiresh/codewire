@@ -1412,6 +1412,9 @@ fn proto_create_request(
         confirm_personal_secrets: body.confirm_personal_secrets,
         omit_application_previews: body.omit_application_previews,
         network: body.network.unwrap_or_default(),
+        network_access: proto_mesh_network_access_opt(body.network_access.as_deref())
+            .unwrap_or(proto::MeshNetworkAccess::Unspecified)
+            .into(),
         network_policy: body.network_policy.unwrap_or_default(),
         visibility: body.visibility.to_proto().into(),
         ..Default::default()
@@ -1517,6 +1520,32 @@ fn proto_network_failure(failure: Option<&str>) -> AppResult<proto::NetworkAttac
         Some("node_name_taken") => proto::NetworkAttachmentFailure::NodeNameTaken,
         Some("refused") => proto::NetworkAttachmentFailure::Refused,
         Some(unexpected) => return invalid_stored_value("network attachment failure", unexpected),
+    })
+}
+
+fn api_mesh_network_access_opt(
+    value: EnumValue<proto::MeshNetworkAccess>,
+) -> AppResult<Option<String>> {
+    match value.as_known() {
+        Some(proto::MeshNetworkAccess::Unspecified) => Ok(None),
+        Some(proto::MeshNetworkAccess::Ports) => Ok(Some("ports".to_owned())),
+        Some(proto::MeshNetworkAccess::Managed) => Ok(Some("managed".to_owned())),
+        Some(proto::MeshNetworkAccess::Commands) => Ok(Some("commands".to_owned())),
+        None => Err(AppError::BadRequest(
+            "network_access must be ports, managed, or commands".into(),
+        )),
+    }
+}
+
+pub(super) fn proto_mesh_network_access_opt(
+    access: Option<&str>,
+) -> AppResult<proto::MeshNetworkAccess> {
+    Ok(match access {
+        None => proto::MeshNetworkAccess::Unspecified,
+        Some("ports") => proto::MeshNetworkAccess::Ports,
+        Some("managed") => proto::MeshNetworkAccess::Managed,
+        Some("commands") => proto::MeshNetworkAccess::Commands,
+        Some(unexpected) => return invalid_stored_value("mesh network access", unexpected),
     })
 }
 

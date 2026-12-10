@@ -45,7 +45,10 @@ impl WorkspaceBindingState {
             .as_secs();
         let issued_at = i64::try_from(issued_at).map_err(|_| BindError::Unavailable)?;
         let expires_at = issued_at.saturating_add(SANDBOX_API_TOKEN_LIFETIME_SECS);
-        let capabilities = SandboxCapabilities::self_read();
+        let capabilities = SandboxCapabilities::for_mesh_network_policy(
+            self.agent_mesh_enabled,
+            subject.mesh_peer_access.as_deref(),
+        );
         let token = issue(
             &self.session_secret,
             &SandboxApiIssueInput {

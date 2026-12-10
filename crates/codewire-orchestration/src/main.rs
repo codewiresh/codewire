@@ -987,6 +987,7 @@ async fn main() -> anyhow::Result<()> {
         cw_runtime_staging,
         revocation,
         inline_worker: Some(ctx.clone()),
+        agent_mesh_enabled: codewire_server_core::sandbox_api_token::agent_mesh_enabled_from_env(),
     };
 
     if let Some(leadership) = leadership {
@@ -1066,7 +1067,13 @@ async fn main() -> anyhow::Result<()> {
         .with_reserved_hosts(secrets.reserved_hosts().clone())
         .with_server_url(&api_state.frontend_url)
         .with_identity(identity_minting.clone())
-        .with_sandbox_api_auth(sandbox_api_auth_enabled),
+        .with_sandbox_api_auth(sandbox_api_auth_enabled)
+        .with_agent_mesh(api_state.agent_mesh_enabled)
+        .with_mesh_reply_notifier(Arc::new(
+            codewire_orchestration::api::mesh_peer::OrchestrationMeshReplyNotifier::new(
+                api_state.clone(),
+            ),
+        )),
     );
     // There is no plaintext form: inside a cluster it serves TLS with the
     // internal identity, and outside one no workspace exists to call it, so
@@ -1222,6 +1229,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_unary_connect_routes_auth(
             codewire_orchestration::connect::environment::router(api_state.clone()),
+            connect_auth.clone(),
+        )
+        .with_unary_connect_routes_auth(
+            codewire_orchestration::connect::mesh_peer::router(api_state.clone()),
             connect_auth.clone(),
         )
         .with_connect_routes_auth(

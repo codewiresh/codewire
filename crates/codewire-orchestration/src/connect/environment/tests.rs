@@ -756,6 +756,7 @@ fn test_environment(state: &str, setup_complete: bool) -> Environment {
         network: None,
         network_state: None,
         network_failure: None,
+        network_access: None,
         ports: Vec::new(),
         network_policy: None,
         tailscale: None,

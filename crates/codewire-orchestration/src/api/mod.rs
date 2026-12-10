@@ -44,6 +44,7 @@ pub mod identity;
 pub mod live;
 pub use crate::log_notifications;
 pub mod logs;
+pub mod mesh_peer;
 pub mod network_policies;
 #[cfg(test)]
 mod org_deleting_database_tests;
@@ -156,6 +157,9 @@ pub struct ApiState {
     /// This process's revocation fence, which ends a stream when the
     /// authority that admitted it is lost (#3586).
     pub revocation: codewire_server_core::revocation::Fence,
+    /// Global kill switch (`CODEWIRE_AGENT_MESH_ENABLED`) for agent-to-agent
+    /// Mesh peer messaging and peer commands (#7478).
+    pub agent_mesh_enabled: bool,
 }
 
 /// The deliberately permanent browser-facing routes.

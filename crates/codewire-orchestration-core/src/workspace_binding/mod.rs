@@ -63,10 +63,10 @@ pub use authorize::canonical_uid;
 pub use disco_admission::{
     AdmissionUnavailable, DiscoKeyAdmission, DiscoKeySeen, HttpDiscoKeyAdmission,
 };
-pub use service::{WorkspaceBindingState, workspace_binding_router};
+pub use service::{MeshReplyNotifier, WorkspaceBindingState, workspace_binding_router};
 pub use store::{
     BindingNotifications, BindingStore, HostKeyNotifications, HostKeyRecord,
-    InterceptionNotifications, PgBindingStore, WORKSPACE_BINDINGS_CHANNEL,
+    InterceptionNotifications, MeshReplyTarget, PgBindingStore, WORKSPACE_BINDINGS_CHANNEL,
     WORKSPACE_HOST_KEYS_CHANNEL, WORKSPACE_INTERCEPTION_CHANNEL, current_host_key,
     current_host_key_with_pod, exposed_app_ports, spawn_binding_and_host_key_notification_listener,
     spawn_binding_notification_listener, spawn_workspace_binding_notification_listeners,
@@ -97,7 +97,7 @@ pub const LISTENER_LIMITS: BoundedHttp1Limits = BoundedHttp1Limits {
     max_headers: 16,
     // hyper accepts a head below twice its read buffer.
     max_header_bytes: 16 * 1024,
-    max_body_bytes: REPORT_TAILSCALE_STATUS_BODY_BYTES,
+    max_body_bytes: DELIVER_MESH_REPLY_BODY_BYTES,
     request_read_timeout: Duration::from_secs(5),
     connection_deadline: Duration::from_secs(35),
 };
@@ -139,6 +139,9 @@ pub const ISSUE_IDENTITY_TOKEN_BODY_BYTES: usize =
 /// `transport` 64) plus either an interactive `auth_url` (1024) or `error_code`
 /// (64) and `error_message` (512), with field framing.
 pub const REPORT_TAILSCALE_STATUS_BODY_BYTES: usize = 2048;
+/// Largest valid `DeliverMeshReply` request: canonical UUID, terminal state,
+/// up to 64 KiB `reply_text`, up to 2 KiB `error_reason`, and framing (#7478).
+pub const DELIVER_MESH_REPLY_BODY_BYTES: usize = 72 * 1024;
 
 const BIND_WORKSPACE_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/BindWorkspace";
 const RECORD_HOST_KEY_PATH: &str = "/codewire.internal.v1.WorkspaceBindingService/RecordHostKey";
@@ -148,6 +151,8 @@ const ISSUE_IDENTITY_TOKEN_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/IssueIdentityToken";
 const REPORT_TAILSCALE_STATUS_PATH: &str =
     "/codewire.internal.v1.WorkspaceBindingService/ReportTailscaleStatus";
+const DELIVER_MESH_REPLY_PATH: &str =
+    "/codewire.internal.v1.WorkspaceBindingService/DeliverMeshReply";
 
 /// The request body limit of the method at `path` (daemon-hosted access
 /// N5): the smallest that fits its largest valid request.
@@ -157,6 +162,7 @@ pub fn max_body_bytes(path: &str) -> usize {
         ALLOCATE_PEER_RELAY_PATH => ALLOCATE_PEER_RELAY_BODY_BYTES,
         ISSUE_IDENTITY_TOKEN_PATH => ISSUE_IDENTITY_TOKEN_BODY_BYTES,
         REPORT_TAILSCALE_STATUS_PATH => REPORT_TAILSCALE_STATUS_BODY_BYTES,
+        DELIVER_MESH_REPLY_PATH => DELIVER_MESH_REPLY_BODY_BYTES,
         _ => DEFAULT_BODY_BYTES,
     }
 }

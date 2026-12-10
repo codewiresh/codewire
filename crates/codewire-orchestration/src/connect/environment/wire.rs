@@ -79,6 +79,8 @@ pub(super) fn proto_environment(
         network_state: proto_network_state(environment.network_state.as_deref())?.into(),
         network_failure: proto_network_failure(environment.network_failure.as_deref())?.into(),
         network: environment.network.unwrap_or_default(),
+        network_access: proto_mesh_network_access_opt(environment.network_access.as_deref())?
+            .into(),
         network_policy: network_policy.into(),
         tailscale: environment
             .tailscale
@@ -203,6 +205,7 @@ mod tests {
             network_state: None,
             network_failure: None,
             network: None,
+            network_access: None,
             network_policy: None,
             tailscale: None,
             labels: Default::default(),

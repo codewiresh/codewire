@@ -24,8 +24,6 @@ use codewire_daemon::access::{
 #[cfg(any(target_os = "linux", test))]
 use codewire_daemon::identity_socket::{IdentityRefusal, IssuedIdentityToken};
 use codewire_daemon::{BindResponseFields, WorkspaceBinding, WorkspaceBindingConfig};
-#[cfg(target_os = "linux")]
-use codewire_proto::codewire::internal::v1::IssueSandboxApiTokenRequest;
 #[cfg(any(target_os = "linux", test))]
 use codewire_proto::codewire::internal::v1::{
     AllocatePeerRelayRequest, AllocatePeerRelayResponse, IssueIdentityTokenRequest,
@@ -34,6 +32,10 @@ use codewire_proto::codewire::internal::v1::{
 };
 use codewire_proto::codewire::internal::v1::{
     BindWorkspaceRequest, BindWorkspaceResponse, WorkspaceAccess, WorkspaceBindingServiceClient,
+};
+#[cfg(target_os = "linux")]
+use codewire_proto::codewire::internal::v1::{
+    DeliverMeshReplyRequest, IssueSandboxApiTokenRequest,
 };
 use codewire_tls::ConnectOriginTransport;
 use connectrpc::client::{CallOptions, ClientConfig};
@@ -622,10 +624,12 @@ impl BindingClient {
             expires_at: response.expires_at,
         })
     }
+}
 
+#[cfg(target_os = "linux")]
+impl BindingClient {
     /// A short-lived `cwsb_` sandbox API token for the host `pod-runtime` API
     /// proxy (#6978, `docs/dev/SANDBOX-API-AUTH.md`). Never logged.
-    #[cfg(target_os = "linux")]
     pub(crate) async fn issue_sandbox_api_token(
         &self,
     ) -> Result<IssuedSandboxApiToken, SandboxApiMintError> {
@@ -667,6 +671,43 @@ impl BindingClient {
             server_url: response.server_url,
             capabilities: response.capabilities,
         })
+    }
+
+    /// Reports a settled Mesh message reply to orchestration on `:8087` so
+    /// orchestration can wake `GetMeshMessage` waiters and deliver one reply
+    /// notification into the sender's inbox (#7478).
+    #[allow(dead_code)]
+    pub(crate) async fn deliver_mesh_reply(
+        &self,
+        message_id: String,
+        terminal_state: String,
+        reply_text: String,
+        error_reason: String,
+    ) -> Result<bool, SandboxApiMintError> {
+        let options = self
+            .authorized()
+            .await
+            .map_err(|_| SandboxApiMintError::Unavailable)?
+            .with_timeout(IDENTITY_CALL_TIMEOUT);
+        let response = self
+            .client
+            .deliver_mesh_reply_with_options(
+                DeliverMeshReplyRequest {
+                    message_id,
+                    terminal_state,
+                    reply_text,
+                    error_reason,
+                    ..Default::default()
+                },
+                options,
+            )
+            .await
+            .map_err(|error| match error.code {
+                ErrorCode::FailedPrecondition => SandboxApiMintError::Disabled,
+                _ => SandboxApiMintError::Unavailable,
+            })?
+            .into_owned();
+        Ok(response.delivered)
     }
 }
 

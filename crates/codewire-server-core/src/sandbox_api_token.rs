@@ -39,17 +39,28 @@ const MAX_SANDBOX_API_TOKEN_BYTES: usize = 1024;
 /// Environment variable that enables in-sandbox API token minting and
 /// verification (#6978). Defaults to off until observed on Kind and Dev.
 pub const SANDBOX_API_AUTH_ENABLED_ENV: &str = "CODEWIRE_SANDBOX_API_AUTH_ENABLED";
+/// Environment variable that enables agent-to-agent Mesh peer messaging and
+/// peer commands for in-sandbox tokens (#7478). Defaults to off until observed
+/// on Kind and Dev.
+pub const AGENT_MESH_ENABLED_ENV: &str = "CODEWIRE_AGENT_MESH_ENABLED";
+
+fn parse_env_bool(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
 
 /// Reads [`SANDBOX_API_AUTH_ENABLED_ENV`] as a boolean (defaults to `false`).
 pub fn enabled_from_env() -> bool {
-    std::env::var(SANDBOX_API_AUTH_ENABLED_ENV)
-        .ok()
-        .is_some_and(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
+    parse_env_bool(SANDBOX_API_AUTH_ENABLED_ENV)
+}
+
+/// Reads [`AGENT_MESH_ENABLED_ENV`] as a boolean (defaults to `false`).
+pub fn agent_mesh_enabled_from_env() -> bool {
+    parse_env_bool(AGENT_MESH_ENABLED_ENV)
 }
 
 /// Returns `true` when `token` carries the `cwsb_` prefix.
@@ -63,18 +74,28 @@ pub enum SandboxCapability {
     /// Read-only inspection of the Sandbox's own metadata, daemon status, and
     /// ports (`docs/dev/SANDBOX-API-AUTH.md`, Phase 1).
     SelfRead,
+    /// Agent-to-agent Mesh peer listing and managed-conversation messaging on
+    /// the Sandbox's own Mesh network (#7478).
+    MeshMessage,
+    /// Agent-to-agent Mesh peer command execution, session launch, and
+    /// terminal messaging on the Sandbox's own Mesh network (#7478).
+    MeshCommand,
 }
 
 impl SandboxCapability {
     const fn bit(self) -> u32 {
         match self {
             Self::SelfRead => 1 << 0,
+            Self::MeshMessage => 1 << 1,
+            Self::MeshCommand => 1 << 2,
         }
     }
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SelfRead => "self-read",
+            Self::MeshMessage => "mesh-message",
+            Self::MeshCommand => "mesh-command",
         }
     }
 }
@@ -84,10 +105,36 @@ impl SandboxCapability {
 pub struct SandboxCapabilities(u32);
 
 impl SandboxCapabilities {
-    const ALL_KNOWN_BITS: u32 = SandboxCapability::SelfRead.bit();
+    const ALL_KNOWN_BITS: u32 = SandboxCapability::SelfRead.bit()
+        | SandboxCapability::MeshMessage.bit()
+        | SandboxCapability::MeshCommand.bit();
 
     pub const fn self_read() -> Self {
         Self(SandboxCapability::SelfRead.bit())
+    }
+
+    pub const fn with(self, capability: SandboxCapability) -> Self {
+        Self(self.0 | capability.bit())
+    }
+
+    /// Capabilities for a Sandbox attached to a Mesh network with the given
+    /// network-level peer access policy (`"ports"`, `"managed"`, `"commands"`),
+    /// when `agent_mesh_enabled` is true.
+    pub fn for_mesh_network_policy(agent_mesh_enabled: bool, peer_access: Option<&str>) -> Self {
+        let mut caps = Self::self_read();
+        if !agent_mesh_enabled {
+            return caps;
+        }
+        match peer_access {
+            Some("managed") => caps = caps.with(SandboxCapability::MeshMessage),
+            Some("commands") => {
+                caps = caps
+                    .with(SandboxCapability::MeshMessage)
+                    .with(SandboxCapability::MeshCommand);
+            }
+            _ => {}
+        }
+        caps
     }
 
     pub const fn bits(self) -> u32 {
@@ -108,8 +155,14 @@ impl SandboxCapabilities {
 
     pub fn names(self) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.allows(SandboxCapability::SelfRead) {
-            out.push(SandboxCapability::SelfRead.as_str());
+        for capability in [
+            SandboxCapability::SelfRead,
+            SandboxCapability::MeshMessage,
+            SandboxCapability::MeshCommand,
+        ] {
+            if self.allows(capability) {
+                out.push(capability.as_str());
+            }
         }
         out
     }
@@ -471,6 +524,27 @@ mod tests {
         assert_eq!(
             SandboxCapabilities::from_bits_checked(1),
             Some(SandboxCapabilities::self_read())
+        );
+        let mesh_caps = SandboxCapabilities::for_mesh_network_policy(true, Some("commands"));
+        assert_eq!(
+            SandboxCapabilities::from_bits_checked(mesh_caps.bits()),
+            Some(mesh_caps)
+        );
+        assert_eq!(
+            mesh_caps.names(),
+            vec!["self-read", "mesh-message", "mesh-command"]
+        );
+        assert_eq!(
+            SandboxCapabilities::for_mesh_network_policy(true, Some("managed")).names(),
+            vec!["self-read", "mesh-message"]
+        );
+        assert_eq!(
+            SandboxCapabilities::for_mesh_network_policy(true, Some("ports")).names(),
+            vec!["self-read"]
+        );
+        assert_eq!(
+            SandboxCapabilities::for_mesh_network_policy(false, Some("commands")).names(),
+            vec!["self-read"]
         );
     }
 

@@ -57,6 +57,7 @@ pub(super) fn create_body(
         confirmed_with: Default::default(),
         omit_application_previews: request.omit_application_previews,
         network: (!request.network.is_empty()).then_some(request.network),
+        network_access: api_mesh_network_access_opt(request.network_access)?,
         source_snapshot_id: (!request.source_snapshot_id.is_empty())
             .then_some(request.source_snapshot_id),
         // A placement message names its one choice; an empty host is refused

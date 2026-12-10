@@ -51,5 +51,6 @@ pub(crate) async fn offline(pool: PgPool) -> ApiState {
         revocation: codewire_server_core::revocation::Fence::new(),
         inline_worker: None,
         lease_owner: crate::lease_owner::LeaseOwner::none(),
+        agent_mesh_enabled: false,
     }
 }

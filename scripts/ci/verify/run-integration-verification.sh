@@ -1224,6 +1224,12 @@ database_lane_orchestration_access() {
       'api::tailscale_connections::tests::' \
       -- --ignored --nocapture --test-threads=1
 
+  counted_suite "agent-to-agent Mesh peer policy, idempotency and reply settlement" mesh-peer \
+    TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
+    cargo test --locked -p codewire-orchestration --lib \
+      'api::mesh_peer::database_tests::' \
+      -- --ignored --nocapture --test-threads=1
+
   counted_suite "hosted egress assignments from the policy store" egress-assignments \
     TEST_DATABASE_URL="$DATABASE_URL_RUST" -- \
     cargo test --locked -p codewire-orchestration-core --lib \
