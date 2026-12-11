@@ -15,17 +15,23 @@
 //!   each fork's cloned PVC, enforcing restore-at-most-once per fork even
 //!   across multi-fork fanout (`--count N`).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use super::hibernate::{
-    self, FallbackReason, HIBERNATE_DIR_NAME, HibernateRecord, admit_record_in, clear_dir_nofollow,
-    clear_hibernate_artifacts, now_unix_ms, sync_dir, vm_checkpoints_dir, write_record_in,
+    self, FallbackReason, GENERATION_FILE_NAME, HIBERNATE_DIR_NAME, HibernateRecord,
+    RECORD_FILE_NAME, admit_record_in, clear_dir_nofollow, clear_hibernate_artifacts, now_unix_ms,
+    read_regular_nofollow, sha256_regular_file, sync_dir, vm_checkpoints_dir, write_record_in,
 };
-use super::{PodRuntimeError, PodSettings};
+use super::{POD_VM_ID, PodRuntimeError, PodSettings};
 use crate::host::path::PrivateRoot;
-use crate::state::{CHECKPOINT_IN, CHECKPOINT_SNAPSHOT, remove_checkpoint_tree};
+use crate::state::{
+    CHECKPOINT_IN, CHECKPOINT_OUT_PREFIX, CHECKPOINT_SNAPSHOT, CHECKPOINT_VMM_FILES,
+    remove_checkpoint_tree,
+};
 
 /// Host-observed Pod log marker for live snapshot checkpoint events. Guest
 /// output reaches the Pod log only escaped and prefixed with
@@ -72,8 +78,8 @@ impl RestoreKind {
     }
 }
 
-pub(super) fn format_captured_line(record: &HibernateRecord) -> String {
-    let payload = serde_json::json!({
+pub(super) fn format_captured_line(record: &HibernateRecord, verified_clean: bool) -> String {
+    let mut payload = serde_json::json!({
         "event": "captured",
         "restore_generation": record.restore_generation,
         "vmm_sha256": record.vmm_sha256,
@@ -85,6 +91,9 @@ pub(super) fn format_captured_line(record: &HibernateRecord) -> String {
         "memory_bytes": record.memory_bytes,
         "at_unix_ms": now_unix_ms(),
     });
+    if verified_clean && let Some(map) = payload.as_object_mut() {
+        map.insert("verified_clean".to_owned(), serde_json::Value::Bool(true));
+    }
     format!("{SNAPSHOT_RECORD_MARKER}{payload}")
 }
 
@@ -234,6 +243,150 @@ fn stage_snapshot_into_input(engine_root: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?;
     sync_dir(&checkpoints_path)?;
     Ok(())
+}
+
+/// Strips any stale hibernate/staging trees (`runtime/hibernate`,
+/// `checkpoints/in`, `checkpoints/out-*`) and enforces the exact
+/// `verify_live_checkpoint_standard_vm_volume` contract while the VM is paused
+/// (#7140, `docs/dev/SECRETS-AND-CREDENTIALS.md`).
+///
+/// Returning `Ok(())` authorizes host-observed `"verified_clean": true` on
+/// `vm-snapshot-record {"event":"captured"}` so orchestration can take the kept
+/// `VolumeSnapshot` directly for intercepted `standard` Sandboxes without a
+/// separate Kata clearing Pod. Any unexpected file, symlink, digest mismatch,
+/// or sync failure fails closed (`Err`) so capture falls back to the clearing
+/// Pod path.
+pub(super) fn verify_and_clean_for_direct_keep(
+    engine_root: &Path,
+    record: &HibernateRecord,
+) -> Result<(), &'static str> {
+    const MAX_RECORD_BYTES: u64 = 128 * 1024;
+    const EXPECTED_RECORD_FILES: [&str; 2] = [GENERATION_FILE_NAME, RECORD_FILE_NAME];
+
+    // Verify `state.raw` is a regular file (no symlink) and flush its parent.
+    let state_disk = crate::state::state_disk_path(engine_root, POD_VM_ID);
+    let state_file = open_regular_nofollow(&state_disk).map_err(|_| "state_disk_unverified")?;
+    drop(state_file);
+
+    // Strip any stale `runtime/hibernate` directory while leaving `checkpoints/snapshot`
+    // intact (`checkpoints/in` and `checkpoints/out-*` are removed selectively below).
+    clear_dir_nofollow(&engine_root.join(HIBERNATE_DIR_NAME), "hibernate");
+    if path_present(&engine_root.join(HIBERNATE_DIR_NAME)) {
+        return Err("hibernate_dir_remained");
+    }
+
+    let checkpoints_path = vm_checkpoints_dir(engine_root);
+    let checkpoints =
+        PrivateRoot::open(&checkpoints_path).map_err(|_| "checkpoints_dir_unverified")?;
+    let mut saw_snapshot = false;
+    let entries = fs::read_dir(checkpoints.path()).map_err(|_| "checkpoints_dir_unreadable")?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "checkpoints_entry_unreadable")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "checkpoints_non_utf8_entry")?;
+        if name == CHECKPOINT_SNAPSHOT {
+            saw_snapshot = true;
+            continue;
+        }
+        if name == CHECKPOINT_IN || name.starts_with(CHECKPOINT_OUT_PREFIX) {
+            remove_checkpoint_tree(&checkpoints, &name)
+                .map_err(|_| "checkpoints_stale_cleanup_failed")?;
+            continue;
+        }
+        return Err("checkpoints_unexpected_entry");
+    }
+    if !saw_snapshot {
+        return Err("checkpoints_snapshot_missing");
+    }
+
+    let record_dir = engine_root.join(SNAPSHOT_CHECKPOINT_DIR_NAME);
+    let record_root = PrivateRoot::open(&record_dir).map_err(|_| "record_dir_unverified")?;
+    ensure_exact_entries(record_root.path(), &EXPECTED_RECORD_FILES)?;
+    let record_bytes =
+        read_regular_nofollow(&record_root.path().join(RECORD_FILE_NAME), MAX_RECORD_BYTES)
+            .map_err(|_| "record_file_unreadable")?;
+    let stored: HibernateRecord =
+        serde_json::from_slice(&record_bytes).map_err(|_| "record_json_malformed")?;
+    if stored.schema_version != record.schema_version
+        || stored.restore_generation != record.restore_generation
+        || stored.config_sha256 != record.config_sha256
+        || stored.state_sha256 != record.state_sha256
+        || stored.memory_bytes != record.memory_bytes
+    {
+        return Err("record_mismatch");
+    }
+    let gen_bytes = read_regular_nofollow(&record_root.path().join(GENERATION_FILE_NAME), 64)
+        .map_err(|_| "generation_file_unreadable")?;
+    let generation = std::str::from_utf8(&gen_bytes)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .ok_or("generation_file_malformed")?;
+    if generation != record.restore_generation {
+        return Err("generation_mismatch");
+    }
+
+    let ckpt_dir = checkpoints.path().join(CHECKPOINT_SNAPSHOT);
+    let ckpt_root = PrivateRoot::open(&ckpt_dir).map_err(|_| "snapshot_dir_unverified")?;
+    ensure_exact_entries(ckpt_root.path(), &CHECKPOINT_VMM_FILES)?;
+    let config_sha = sha256_regular_file(&ckpt_root.path().join("config.json"))
+        .map_err(|_| "config_sha_failed")?;
+    let state_sha = sha256_regular_file(&ckpt_root.path().join("state.json"))
+        .map_err(|_| "state_sha_failed")?;
+    if config_sha != record.config_sha256 || state_sha != record.state_sha256 {
+        return Err("vmm_metadata_digest_mismatch");
+    }
+    let memory_file = open_regular_nofollow(&ckpt_root.path().join("memory-ranges"))
+        .map_err(|_| "memory_ranges_unverified")?;
+    let memory_meta = memory_file.metadata().map_err(|_| "memory_ranges_stat")?;
+    if !memory_meta.file_type().is_file() || memory_meta.len() != record.memory_bytes {
+        return Err("memory_ranges_size_mismatch");
+    }
+
+    if let Some(parent) = state_disk.parent() {
+        sync_dir(parent).map_err(|_| "state_dir_sync_failed")?;
+    }
+    sync_dir(&checkpoints_path).map_err(|_| "checkpoints_dir_sync_failed")?;
+    sync_dir(record_root.path()).map_err(|_| "record_dir_sync_failed")?;
+    sync_dir(ckpt_root.path()).map_err(|_| "snapshot_dir_sync_failed")?;
+    Ok(())
+}
+
+fn ensure_exact_entries(dir: &Path, expected: &[&str]) -> Result<(), &'static str> {
+    let expected_set: BTreeSet<&str> = expected.iter().copied().collect();
+    let mut seen = BTreeSet::new();
+    let entries = fs::read_dir(dir).map_err(|_| "dir_unreadable")?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "dir_entry_unreadable")?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "dir_non_utf8_entry")?;
+        if !expected_set.contains(name.as_str()) {
+            return Err("dir_unexpected_entry");
+        }
+        seen.insert(name);
+    }
+    if seen.len() != expected_set.len() {
+        return Err("dir_missing_expected_entry");
+    }
+    Ok(())
+}
+
+fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn path_present(path: &Path) -> bool {

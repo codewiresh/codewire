@@ -495,7 +495,23 @@ impl<V: PausableVm> Suspender<V> {
                 );
                 match snapshot_checkpoint::write_snapshot_record(&ctx.engine_root, &record) {
                     Ok(()) => {
-                        (ctx.emit_line)(&snapshot_checkpoint::format_captured_line(&record));
+                        let verified_clean =
+                            match snapshot_checkpoint::verify_and_clean_for_direct_keep(
+                                &ctx.engine_root,
+                                &record,
+                            ) {
+                                Ok(()) => true,
+                                Err(reason) => {
+                                    eprintln!(
+                                        "standard runtime: live snapshot direct-keep verification declined ({reason}); falling back to clearing Pod"
+                                    );
+                                    false
+                                }
+                            };
+                        (ctx.emit_line)(&snapshot_checkpoint::format_captured_line(
+                            &record,
+                            verified_clean,
+                        ));
                     }
                     Err(error) => {
                         eprintln!(

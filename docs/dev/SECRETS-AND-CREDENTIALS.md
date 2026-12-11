@@ -5264,6 +5264,23 @@ token, whose lifetime may differ, so the code reads each token's own `exp` rathe
 than assuming one. Neither is shortened by this path.
 Confidential environments are never snapshotted.
 
+**Intercepted `standard` live-checkpoint direct keep (#7140, #7242):** a live
+capture (snapshot, checkpoint, or ephemeral fork) of a running or VM-paused
+`standard` Sandbox whose live `workspace_bindings.interception` is `true` never
+held real provider credentials in guest memory or `state.raw`, and offline ext4
+clearing would corrupt the Cloud Hypervisor memory image. When trusted host
+`cw __pod-runtime` seals `checkpoints/snapshot` and `snapshot-checkpoint/`,
+strips any stale `runtime/hibernate`, `checkpoints/in`, and `checkpoints/out-*`
+trees while the VM is paused, verifies exact directory entries, `O_NOFOLLOW`
+regular-file identities, `config.json`/`state.json` SHA-256 digests, and
+`memory-ranges` length, fsyncs their parent directories, and emits host-observed
+`vm-snapshot-record {"event":"captured",...,"verified_clean":true}`,
+orchestration takes the kept `VolumeSnapshot` directly from the paused source
+volume without spawning a separate Kata clearing Pod or second `VolumeSnapshot`.
+Any capture that is stopped, non-intercepted, disk-only, or lacks host-observed
+`"verified_clean": true` (including older `pod-runtime` Pods during rolling
+upgrades) fails closed onto the raw-snapshot plus Kata clearing Pod path.
+
 A Block workspace volume (#3718), which the guest formats and reads block by
 block, breaks the first of those properties, so the exception does not apply to
 it. Its raw snapshot records the source's volume mode, and its restore reaches

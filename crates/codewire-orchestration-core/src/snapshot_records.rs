@@ -45,6 +45,11 @@ pub struct CapturedRecord {
     pub state_sha256: String,
     pub memory_bytes: u64,
     pub at_unix_ms: u64,
+    /// True ONLY when host `cw __pod-runtime` stripped any stale hibernate or
+    /// staging trees, verified exact checkpoint entries and digests with
+    /// `O_NOFOLLOW`, and synced parent directories while paused (#7140).
+    #[serde(default)]
+    pub verified_clean: bool,
 }
 
 impl CapturedRecord {
@@ -609,5 +614,38 @@ mod tests {
             with_ca.runtime_live_restore_status(Some(&format!("sha256:{}", "0".repeat(64)))),
             Err("runtime_image_digest_mismatch")
         );
+    }
+
+    #[test]
+    fn captured_record_defaults_verified_clean_false_and_accepts_true() {
+        let base_json = serde_json::json!({
+            "event": "captured",
+            "restore_generation": 2,
+            "vmm_sha256": "a".repeat(64),
+            "runtime_image_digest": format!("sha256:{}", "b".repeat(64)),
+            "image_disk_id": "c".repeat(64),
+            "build_id": "d".repeat(32),
+            "config_sha256": "e".repeat(64),
+            "state_sha256": "f".repeat(64),
+            "memory_bytes": 4_294_967_296_u64,
+            "at_unix_ms": 1_764_500_000_000_u64,
+        });
+        let legacy_line = format!("2026-12-11T12:00:00Z {RECORD_MARKER}{base_json}\n");
+        let parsed = read(legacy_line.as_bytes());
+        assert_eq!(parsed.refused, 0);
+        let SnapshotRecord::Captured(legacy) = &parsed.logged[0].record else {
+            panic!("expected captured");
+        };
+        assert!(!legacy.verified_clean);
+
+        let mut clean_json = base_json;
+        clean_json["verified_clean"] = serde_json::json!(true);
+        let clean_line = format!("2026-12-11T12:00:01Z {RECORD_MARKER}{clean_json}\n");
+        let parsed_clean = read(clean_line.as_bytes());
+        assert_eq!(parsed_clean.refused, 0);
+        let SnapshotRecord::Captured(clean) = &parsed_clean.logged[0].record else {
+            panic!("expected captured");
+        };
+        assert!(clean.verified_clean);
     }
 }

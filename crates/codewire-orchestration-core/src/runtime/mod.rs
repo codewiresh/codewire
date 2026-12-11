@@ -1239,6 +1239,17 @@ pub trait RuntimeSnapshots: Send + Sync {
         .await
     }
 
+    /// Take the kept snapshot directly from a paused, intercepted,
+    /// host-verified `standard` live-checkpoint source volume (`#7140`).
+    async fn keep_direct_volume_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        source: &VolumeIdentity,
+        snapshot_class: &str,
+    ) -> anyhow::Result<SnapshotCreateOutcome>;
+
     /// Wait until this snapshot for `kind` + `capture_id` is ready, and return
     /// its size.
     async fn wait_snapshot_for(

@@ -245,6 +245,67 @@ async fn capture_raw_locked(
         // Checkpoints fail closed: never degrade silently to a disk-only copy.
         return Ok(Some(FAILURE_LIVE_CHECKPOINT_UNAVAILABLE.to_owned()));
     };
+    if captured
+        .as_ref()
+        .is_some_and(|record| record.verified_clean)
+    {
+        let create_outcome = runtime
+            .keep_direct_volume_for(
+                opts.placement,
+                CaptureKind::Checkpoint,
+                opts.checkpoint_id,
+                &source,
+                opts.class,
+            )
+            .await?;
+        let restore_size = runtime
+            .wait_snapshot_for(
+                opts.placement,
+                CaptureKind::Checkpoint,
+                opts.checkpoint_id,
+                CaptureStage::Kept,
+                raw_snapshot_wait_timeout(opts.capture_timeout, capture_started.elapsed()),
+            )
+            .await?;
+        let live_json = match create_outcome {
+            SnapshotCreateOutcome::Created => live_metadata.to_metadata_json(),
+            SnapshotCreateOutcome::AlreadyExists => match existing_live_record
+                .filter(|existing| LiveCheckpointMetadata::from_metadata_json(existing).is_some())
+            {
+                Some(existing) => existing,
+                None => {
+                    tracing::warn!(
+                        checkpoint_id = opts.checkpoint_id,
+                        environment_id,
+                        "hosted checkpoint: direct-kept VolumeSnapshot already existed without prior verified live_checkpoint_record; failing closed"
+                    );
+                    return Ok(Some(FAILURE_LIVE_CHECKPOINT_UNAVAILABLE.to_owned()));
+                }
+            },
+        };
+        let sizing = SourceDiskSizingRow {
+            runtime_profile: row.runtime_profile.clone(),
+            disk_gb: row.disk_gb,
+        };
+        let size_bytes = snapshot_recorded_size_bytes(Some(&sizing), quantity_bytes(&restore_size));
+        sqlx::query(
+            "UPDATE environment_checkpoints
+                SET state = 'ready', size_bytes = $2, live_checkpoint_record = $3, updated_at = now()
+              WHERE id = $1 AND state = 'capturing'",
+        )
+        .bind(opts.checkpoint_id)
+        .bind(size_bytes)
+        .bind(live_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!(
+            checkpoint_id = opts.checkpoint_id,
+            environment_id,
+            "hosted checkpoint: direct-kept host-verified live checkpoint without clearing Pod"
+        );
+        return Ok(None);
+    }
     let create_outcome = runtime
         .snapshot_volume_for(
             opts.placement,

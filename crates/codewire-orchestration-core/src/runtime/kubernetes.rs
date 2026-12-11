@@ -1513,6 +1513,26 @@ impl RuntimeSnapshots for KubernetesDriver {
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
+    async fn keep_direct_volume_for(
+        &self,
+        placement: &Placement,
+        kind: CaptureKind,
+        capture_id: &str,
+        source: &VolumeIdentity,
+        snapshot_class: &str,
+    ) -> anyhow::Result<super::SnapshotCreateOutcome> {
+        self.sandbox_client(placement)
+            .ensure_volume_snapshot(
+                &kept_capture_name(kind, capture_id),
+                capture_id,
+                &source.pvc_name,
+                snapshot_class,
+                Some(VolumeMode::StandardVmLiveCheckpoint),
+            )
+            .await
+    }
+
+    #[tracing::instrument(level = "debug", skip_all, fields(capture_id = %capture_id, kind = ?kind))]
     async fn wait_snapshot_for(
         &self,
         placement: &Placement,

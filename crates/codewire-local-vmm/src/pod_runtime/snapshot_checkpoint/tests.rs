@@ -279,7 +279,7 @@ fn captured_record_line_carries_host_marker_and_digests() {
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
     let settings = sample_settings(Some(DIGEST_A));
     let record = write_fake_snapshot(&engine, &settings, 3, &"c".repeat(64), DIGEST_A);
-    let line = format_captured_line(&record);
+    let line = format_captured_line(&record, true);
     let json_str = line
         .strip_prefix(SNAPSHOT_RECORD_MARKER)
         .expect("host marker prefix");
@@ -289,6 +289,12 @@ fn captured_record_line_carries_host_marker_and_digests() {
     assert_eq!(parsed["config_sha256"], record.config_sha256);
     assert_eq!(parsed["state_sha256"], record.state_sha256);
     assert_eq!(parsed["memory_bytes"], record.memory_bytes);
+    assert_eq!(parsed["verified_clean"], true);
+
+    let unverified = format_captured_line(&record, false);
+    let parsed_unverified: serde_json::Value =
+        serde_json::from_str(unverified.strip_prefix(SNAPSHOT_RECORD_MARKER).unwrap()).unwrap();
+    assert!(parsed_unverified.get("verified_clean").is_none());
 }
 
 #[test]
@@ -390,4 +396,89 @@ fn admit_snapshot_restore_accepts_sparse_memory_ranges_matching_logical_length()
     let staged = fs::metadata(checkpoints.join(CHECKPOINT_IN).join("memory-ranges")).unwrap();
     assert_eq!(staged.len(), LOGICAL_BYTES);
     assert!(staged.blocks().saturating_mul(512) < LOGICAL_BYTES);
+}
+
+#[test]
+fn verify_and_clean_for_direct_keep_strips_stale_trees_and_fails_closed() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("runtime");
+    fs::create_dir(&engine).unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = sample_settings(Some(DIGEST_A));
+    let record = write_fake_snapshot(&engine, &settings, 4, &"c".repeat(64), DIGEST_A);
+
+    // Fails closed when state.raw is missing.
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record),
+        Err("state_disk_unverified")
+    );
+
+    // Create state.raw and stale hibernate / in / out-* trees.
+    let state_disk = crate::state::state_disk_path(&engine, POD_VM_ID);
+    fs::create_dir_all(state_disk.parent().unwrap()).unwrap();
+    fs::write(&state_disk, b"ext4").unwrap();
+    let hib_dir = engine.join(HIBERNATE_DIR_NAME);
+    fs::create_dir_all(&hib_dir).unwrap();
+    fs::set_permissions(&hib_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(hib_dir.join("record.json"), b"{}").unwrap();
+    let ckpts = vm_checkpoints_dir(&engine);
+    let ckpts_ino_before = fs::metadata(&ckpts).unwrap().ino();
+    let stale_in = ckpts.join(CHECKPOINT_IN);
+    fs::create_dir_all(&stale_in).unwrap();
+    fs::set_permissions(&stale_in, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(stale_in.join("config.json"), b"stale").unwrap();
+    fs::set_permissions(
+        stale_in.join("config.json"),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    let stale_out = ckpts.join(format!("{CHECKPOINT_OUT_PREFIX}{}", uuid::Uuid::new_v4()));
+    let stale_out_vmm = stale_out.join("vmm");
+    fs::create_dir_all(&stale_out_vmm).unwrap();
+    fs::set_permissions(&stale_out, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&stale_out_vmm, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(stale_out_vmm.join("config.json"), b"{}").unwrap();
+    fs::set_permissions(
+        stale_out_vmm.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    // Clean pass strips stale trees and preserves checkpoints/ inode.
+    verify_and_clean_for_direct_keep(&engine, &record).unwrap();
+    assert!(!hib_dir.exists());
+    assert!(!stale_in.exists());
+    assert!(!stale_out.exists());
+    assert_eq!(fs::metadata(&ckpts).unwrap().ino(), ckpts_ino_before);
+
+    // Fails closed on unexpected entry in checkpoints/.
+    fs::write(ckpts.join("unexpected"), b"bad").unwrap();
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record),
+        Err("checkpoints_unexpected_entry")
+    );
+    fs::remove_file(ckpts.join("unexpected")).unwrap();
+
+    // Fails closed on unexpected entry in snapshot-checkpoint/.
+    fs::write(
+        engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).join("extra"),
+        b"x",
+    )
+    .unwrap();
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record),
+        Err("dir_unexpected_entry")
+    );
+    fs::remove_file(engine.join(SNAPSHOT_CHECKPOINT_DIR_NAME).join("extra")).unwrap();
+
+    // Fails closed on VMM metadata digest mismatch.
+    let cfg_path = ckpts.join(CHECKPOINT_SNAPSHOT).join("config.json");
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&cfg_path, b"{\"tampered\":true}").unwrap();
+    assert_eq!(
+        verify_and_clean_for_direct_keep(&engine, &record),
+        Err("vmm_metadata_digest_mismatch")
+    );
 }

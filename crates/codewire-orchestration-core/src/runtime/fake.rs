@@ -1008,6 +1008,32 @@ impl RuntimeSnapshots for FakeRuntimeDriver {
         Ok(())
     }
 
+    async fn keep_direct_volume_for(
+        &self,
+        _placement: &Placement,
+        kind: CaptureKind,
+        snapshot_id: &str,
+        _source: &VolumeIdentity,
+        snapshot_class: &str,
+    ) -> anyhow::Result<super::SnapshotCreateOutcome> {
+        let prefix = match kind {
+            CaptureKind::Snapshot => "",
+            CaptureKind::Checkpoint => "ckpt:",
+            CaptureKind::EphemeralFork => "fork:",
+        };
+        self.snapshot_calls.lock().unwrap().push(format!(
+            "direct-keep {prefix}{snapshot_id} {snapshot_class}"
+        ));
+        if let Some(error) = self.raw_snapshot_error.lock().unwrap().clone() {
+            anyhow::bail!(error);
+        }
+        if *self.raw_snapshot_already_exists.lock().unwrap() {
+            Ok(super::SnapshotCreateOutcome::AlreadyExists)
+        } else {
+            Ok(super::SnapshotCreateOutcome::Created)
+        }
+    }
+
     async fn wait_snapshot_for(
         &self,
         _placement: &Placement,

@@ -599,6 +599,64 @@ async fn capture_raw_locked(
     } else {
         None
     };
+    if live_metadata.is_some()
+        && captured
+            .as_ref()
+            .is_some_and(|record| record.verified_clean)
+    {
+        let create_outcome = runtime
+            .keep_direct_volume_for(
+                opts.placement,
+                crate::runtime::CaptureKind::Snapshot,
+                opts.snapshot_id,
+                &source,
+                opts.class,
+            )
+            .await?;
+        let restore_size = runtime
+            .wait_snapshot(
+                opts.placement,
+                opts.snapshot_id,
+                CaptureStage::Kept,
+                raw_snapshot_wait_timeout(opts.capture_timeout, capture_started.elapsed()),
+            )
+            .await?;
+        let live_json = match create_outcome {
+            SnapshotCreateOutcome::Created => live_metadata
+                .as_ref()
+                .map(LiveCheckpointMetadata::to_metadata_json),
+            SnapshotCreateOutcome::AlreadyExists => {
+                tracing::warn!(
+                    snapshot_id = opts.snapshot_id,
+                    environment_id,
+                    "hosted snapshot: direct-kept VolumeSnapshot already existed on retry; clearing live_checkpoint_record to prevent metadata drift"
+                );
+                None
+            }
+        };
+        let sizing = SourceDiskSizingRow {
+            runtime_profile: row.runtime_profile.clone(),
+            disk_gb: row.disk_gb,
+        };
+        let size_bytes = snapshot_recorded_size_bytes(Some(&sizing), quantity_bytes(&restore_size));
+        sqlx::query(
+            "UPDATE hosted_snapshots
+                SET state = 'ready', size_bytes = $2, live_checkpoint_record = $3, updated_at = now()
+              WHERE id = $1 AND state = 'capturing'",
+        )
+        .bind(opts.snapshot_id)
+        .bind(size_bytes)
+        .bind(live_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!(
+            snapshot_id = opts.snapshot_id,
+            environment_id,
+            "hosted snapshot: direct-kept host-verified live checkpoint without clearing Pod"
+        );
+        return Ok(None);
+    }
     // A confidential source never reaches here (`classify_capture_source`),
     // so a Block source is a commodity one the guest formats, and a
     // standard source is a Filesystem volume holding `state.raw`.
@@ -989,8 +1047,8 @@ pub async fn keep_and_finish(ctx: &WorkerContext, snapshot_id: &str) -> anyhow::
 /// unbilled PVC hibernate / `oci-pull` headroom (#7157).
 #[derive(sqlx::FromRow)]
 pub(super) struct SourceDiskSizingRow {
-    runtime_profile: String,
-    disk_gb: i32,
+    pub(super) runtime_profile: String,
+    pub(super) disk_gb: i32,
 }
 
 /// The logical size recorded in `hosted_snapshots.size_bytes` when a capture

@@ -57,8 +57,8 @@ pub(super) const HIBERNATE_RECORD_MARKER: &str = "standard runtime: vm-hibernate
 /// touches it and `cw __snapshot-clear --standard-vm` strips it alongside
 /// `checkpoints/`.
 pub(super) const HIBERNATE_DIR_NAME: &str = "hibernate";
-const RECORD_FILE_NAME: &str = "record.json";
-const GENERATION_FILE_NAME: &str = "generation";
+pub(super) const RECORD_FILE_NAME: &str = "record.json";
+pub(super) const GENERATION_FILE_NAME: &str = "generation";
 const HIBERNATE_RECORD_SCHEMA_VERSION: u32 = 1;
 const MAX_RECORD_BYTES: u64 = 128 * 1024;
 /// Extra grace beyond `snapshot_timeout` for guest freeze (`HOOK_TIMEOUT`),
@@ -635,7 +635,7 @@ pub(super) fn admit_record_in(
     Ok(record)
 }
 
-fn read_regular_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_regular_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() {
@@ -659,7 +659,7 @@ fn read_regular_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sha256_regular_file(path: &Path) -> io::Result<String> {
+pub(super) fn sha256_regular_file(path: &Path) -> io::Result<String> {
     let bytes = read_regular_nofollow(path, 16 * 1024 * 1024)?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }

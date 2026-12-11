@@ -1157,6 +1157,7 @@ fn sample_captured_record(generation: u64, at_unix_ms: u64) -> CapturedRecord {
         state_sha256: "f".repeat(64),
         memory_bytes: 4_294_967_296,
         at_unix_ms,
+        verified_clean: false,
     }
 }
 
@@ -1532,6 +1533,7 @@ async fn quiesce_source_disables_capture_memory_and_refuses_stale_snapshot_on_ba
             state_sha256: "f".repeat(64),
             memory_bytes: 4_294_967_296,
             at_unix_ms: 1_500,
+            verified_clean: false,
         }),
     };
     let quiescer = FakeLiveQuiescer::with_log_results(
@@ -1658,6 +1660,7 @@ async fn db_live_snapshot_suspended_intercepted_standard_captures_live_checkpoin
             state_sha256: "f".repeat(64),
             memory_bytes: 4_294_967_296,
             at_unix_ms: 1_764_500_004_900,
+            verified_clean: false,
         }),
     };
     let runtime = FakeRuntimeDriver {
@@ -3128,6 +3131,7 @@ async fn db_ephemeral_fork_capture_keep_intent_finalize_and_gc() {
         state_sha256: "2".repeat(64),
         memory_bytes: 2_147_483_648,
         at_unix_ms: 1_764_249_000_000,
+        verified_clean: false,
     };
     let quiescer = FakeLiveQuiescer::with_logs(
         DaemonSuspend::Accepted,
@@ -3535,5 +3539,179 @@ async fn db_ephemeral_fork_abandon_and_stranded_sweep_error_pending_target_befor
             .await
             .unwrap();
     }
+    cleanup_source(&pool, &seeded).await;
+}
+
+/// Host-verified (`verified_clean: true`) intercepted `standard` live snapshot
+/// and ephemeral fork take their kept `VolumeSnapshot` directly while paused,
+/// mark `ready` immediately without spawning a clearing Pod, and return the
+/// fork's `target_environment_id` from `forks::keep_cleared` (#7140).
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL"]
+async fn db_verified_clean_live_snapshot_and_fork_direct_keep_skip_clearing_pod() {
+    use crate::pause_records::{PauseEvent, PauseRecord};
+    use crate::snapshot_records::{Logged as SnapshotLogged, SnapshotRecord};
+    use crate::worker::forks::{
+        RawForkOpts, capture_raw_with as fork_capture_raw_with, keep_cleared as fork_keep_cleared,
+    };
+
+    let pool = connect_test_db().await;
+    let placement = Placement::new("sandboxes");
+    let seeded = seed_source(&pool, "running", "started", "standard", "standard", None).await;
+    attach_live_binding(&pool, &seeded.env_id, Some(true)).await;
+
+    let mut clean_record = sample_captured_record(1, 1_764_500_005_000);
+    clean_record.verified_clean = true;
+    let paused_log = RuntimeLogRecords {
+        pause: vec![Record::Pause(PauseRecord {
+            event: PauseEvent::Paused,
+            generation: 1,
+            sequence: 2,
+            at_unix_ms: 1_764_500_005_100,
+        })],
+        snapshot: vec![SnapshotLogged {
+            at_unix_ms: 1_764_500_005_000,
+            record: SnapshotRecord::Captured(clean_record.clone()),
+        }],
+    };
+    let runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        kept_size: Some("120Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![RuntimeLogRecords::default(), paused_log.clone()],
+    );
+
+    // 1. Live snapshot direct-keep.
+    let outcome = capture_raw_with(
+        &pool,
+        &runtime,
+        quiescer,
+        RawCaptureOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            snapshot_id: &seeded.snapshot_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, None);
+    assert_eq!(
+        *runtime.snapshot_calls.lock().unwrap(),
+        vec![
+            format!("direct-keep {} linstor-snap", seeded.snapshot_id),
+            format!("wait {} Kept", seeded.snapshot_id),
+        ]
+    );
+    let (snap_state, snap_size, snap_live): (String, Option<i64>, Option<serde_json::Value>) =
+        sqlx::query_as(
+            "SELECT state, size_bytes, live_checkpoint_record FROM hosted_snapshots WHERE id = $1",
+        )
+        .bind(&seeded.snapshot_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(snap_state, "ready");
+    assert!(snap_size.is_some());
+    assert!(
+        snap_live
+            .as_ref()
+            .and_then(LiveCheckpointMetadata::from_metadata_json)
+            .is_some()
+    );
+    // Subsequent keep_cleared is a clean no-op with zero extra K8s calls.
+    keep_cleared(
+        &pool,
+        &runtime,
+        &placement,
+        "linstor-snap",
+        &seeded.snapshot_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(runtime.snapshot_calls.lock().unwrap().len(), 2);
+
+    // 2. Live ephemeral fork direct-keep + keep_cleared returns target_environment_id.
+    let target_env_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO environments
+           (id, org_id, created_by, name, type, state, desired_state, isolation_tier,
+            runtime_profile, cpu_millicores, memory_mb, disk_gb, project_spec,
+            environment_operation_generation)
+         VALUES ($1, $2, $3, 'fork-direct-target', 'sandbox', 'pending', 'started', 'standard',
+                 'standard', 2000, 4096, 20, '{}'::jsonb, 1)",
+    )
+    .bind(&target_env_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fork_id = format!("fork-{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO environment_fork_captures
+           (id, org_id, source_environment_id, target_environment_id, created_by, state)
+         VALUES ($1, $2, $3, $4, $5, 'capturing')",
+    )
+    .bind(&fork_id)
+    .bind(&seeded.org_id)
+    .bind(&seeded.env_id)
+    .bind(&target_env_id)
+    .bind(&seeded.user_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fork_runtime = FakeRuntimeDriver {
+        volume_identity: Some(standard_volume()).into(),
+        kept_size: Some("20Gi".to_owned()).into(),
+        ..Default::default()
+    };
+    let fork_quiescer = FakeLiveQuiescer::with_logs(
+        DaemonSuspend::Accepted,
+        vec![RuntimeLogRecords::default(), paused_log],
+    );
+    let fork_outcome = fork_capture_raw_with(
+        &pool,
+        &fork_runtime,
+        fork_quiescer,
+        RawForkOpts {
+            placement: &placement,
+            class: "linstor-snap",
+            fork_id: &fork_id,
+            capture_timeout: Duration::from_secs(5),
+            quiesce_cfg: fast_quiesce_cfg(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fork_outcome, None);
+    assert_eq!(
+        *fork_runtime.snapshot_calls.lock().unwrap(),
+        vec![
+            format!("direct-keep fork:{fork_id} linstor-snap"),
+            format!("wait fork:{fork_id} Kept"),
+        ]
+    );
+    let ready_target =
+        fork_keep_cleared(&pool, &fork_runtime, &placement, "linstor-snap", &fork_id)
+            .await
+            .unwrap();
+    assert_eq!(ready_target.as_deref(), Some(target_env_id.as_str()));
+    assert_eq!(fork_runtime.snapshot_calls.lock().unwrap().len(), 2);
+
+    sqlx::query("DELETE FROM environment_fork_captures WHERE id = $1")
+        .bind(&fork_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM environments WHERE id = $1")
+        .bind(&target_env_id)
+        .execute(&pool)
+        .await
+        .unwrap();
     cleanup_source(&pool, &seeded).await;
 }

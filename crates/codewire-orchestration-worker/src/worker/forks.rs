@@ -226,6 +226,61 @@ async fn capture_raw_locked(
     }) else {
         return Ok(Some(FAILURE_LIVE_FORK_UNAVAILABLE.to_owned()));
     };
+    if captured
+        .as_ref()
+        .is_some_and(|record| record.verified_clean)
+    {
+        let create_outcome = runtime
+            .keep_direct_volume_for(
+                opts.placement,
+                CaptureKind::EphemeralFork,
+                opts.fork_id,
+                &source,
+                opts.class,
+            )
+            .await?;
+        let _restore_size = runtime
+            .wait_snapshot_for(
+                opts.placement,
+                CaptureKind::EphemeralFork,
+                opts.fork_id,
+                CaptureStage::Kept,
+                raw_snapshot_wait_timeout(opts.capture_timeout, capture_started.elapsed()),
+            )
+            .await?;
+        let live_json = match create_outcome {
+            SnapshotCreateOutcome::Created => live_metadata.to_metadata_json(),
+            SnapshotCreateOutcome::AlreadyExists => match existing_live_record
+                .filter(|existing| LiveCheckpointMetadata::from_metadata_json(existing).is_some())
+            {
+                Some(existing) => existing,
+                None => {
+                    tracing::warn!(
+                        fork_id = opts.fork_id,
+                        source_environment_id,
+                        "hosted fork: direct-kept VolumeSnapshot already existed without prior verified live_checkpoint_record; failing closed"
+                    );
+                    return Ok(Some(FAILURE_LIVE_FORK_UNAVAILABLE.to_owned()));
+                }
+            },
+        };
+        sqlx::query(
+            "UPDATE environment_fork_captures
+                SET state = 'ready', live_checkpoint_record = $2, updated_at = now()
+              WHERE id = $1 AND state = 'capturing'",
+        )
+        .bind(opts.fork_id)
+        .bind(live_json)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        tracing::info!(
+            fork_id = opts.fork_id,
+            source_environment_id,
+            "hosted fork: direct-kept host-verified live checkpoint without clearing Pod"
+        );
+        return Ok(None);
+    }
     let create_outcome = runtime
         .snapshot_volume_for(
             opts.placement,
@@ -476,7 +531,15 @@ pub(super) async fn keep_cleared(
     fork_id: &str,
 ) -> anyhow::Result<Option<String>> {
     if capturing_source(pool, fork_id).await?.is_none() {
-        return Ok(None);
+        let ready_target: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT target_environment_id
+               FROM environment_fork_captures
+              WHERE id = $1 AND state = 'ready'",
+        )
+        .bind(fork_id)
+        .fetch_optional(pool)
+        .await?;
+        return Ok(ready_target.flatten());
     }
     runtime
         .stop_clearing_for(
