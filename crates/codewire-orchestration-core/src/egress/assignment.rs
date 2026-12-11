@@ -172,10 +172,10 @@ pub async fn environment_policy(
 
 fn selection(row: SelectionRow, store_enabled: bool) -> Result<AssignedPolicy, AssignmentError> {
     if !store_enabled {
-        return compiled(BuiltinPolicy::Open.name(), &BuiltinPolicy::Open.compile());
+        return open_builtin_policy();
     }
     match (row.policy_id, row.builtin.as_deref()) {
-        (None, None) => compiled(BuiltinPolicy::Open.name(), &BuiltinPolicy::Open.compile()),
+        (None, None) => open_builtin_policy(),
         (None, Some(name)) => {
             let builtin =
                 BuiltinPolicy::from_name(name).ok_or(AssignmentError::CorruptSelection)?;
@@ -198,6 +198,18 @@ fn selection(row: SelectionRow, store_enabled: bool) -> Result<AssignedPolicy, A
         }
         (Some(_), Some(_)) => Err(AssignmentError::CorruptSelection),
     }
+}
+
+/// Cached compiled form of [`BuiltinPolicy::Open`]: immutable across the
+/// process lifetime, avoiding repeated canonical JSON serialization and
+/// SHA-256 hashing on every plain sandbox `Admit` / `WatchAssignment`.
+pub fn open_builtin_policy() -> Result<AssignedPolicy, AssignmentError> {
+    static OPEN: std::sync::OnceLock<AssignedPolicy> = std::sync::OnceLock::new();
+    if let Some(cached) = OPEN.get() {
+        return Ok(cached.clone());
+    }
+    let built = compiled(BuiltinPolicy::Open.name(), &BuiltinPolicy::Open.compile())?;
+    Ok(OPEN.get_or_init(|| built).clone())
 }
 
 fn compiled(name: &str, policy: &CompiledPolicy) -> Result<AssignedPolicy, AssignmentError> {

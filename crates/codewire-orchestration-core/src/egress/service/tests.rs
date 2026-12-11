@@ -1424,6 +1424,9 @@ fn binding() -> LiveBinding {
         defaults: None,
         interception: None,
         bound_hosts: Vec::new(),
+        has_access_profile_binding: true,
+        has_network_policy_assignment: true,
+        has_lockdown_refusal: true,
     }
 }
 
@@ -2733,4 +2736,83 @@ async fn admit_waits_for_concurrent_first_bind_interception_decision_and_fails_c
         "wait should wake on notification, not poll/timeout"
     );
     assert!(svc.intercepts(resolved.as_ref()).unwrap());
+}
+
+#[tokio::test]
+async fn plain_binding_skips_profile_host_and_policy_queries_while_bound_runs_them() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStore {
+        registry_calls: AtomicUsize,
+        credential_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BindingStore for CountingStore {
+        async fn live_binding(
+            &self,
+            _pod_uid: &str,
+            _namespace: &str,
+            _pod_name: &str,
+        ) -> Result<Option<LiveBinding>, BindingStoreUnavailable> {
+            Ok(None)
+        }
+
+        async fn bound_registry_hosts(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Vec<String>, BindingStoreUnavailable> {
+            self.registry_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec!["ghcr.io".to_owned()])
+        }
+
+        async fn bound_credential_hosts(
+            &self,
+            _environment_id: &str,
+        ) -> Result<Vec<String>, BindingStoreUnavailable> {
+            self.credential_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec!["api.example.com".to_owned()])
+        }
+    }
+
+    let cluster = Cluster::healthy();
+    let store = Arc::new(CountingStore {
+        registry_calls: AtomicUsize::new(0),
+        credential_calls: AtomicUsize::new(0),
+    });
+    let mut svc = state(&cluster, store.clone(), None);
+    svc.network_policies = true;
+    svc.interception = true;
+
+    let mut plain = decided(Some(true));
+    plain.has_access_profile_binding = false;
+    plain.has_network_policy_assignment = false;
+    plain.has_lockdown_refusal = false;
+
+    let (assignment, hosts) = svc
+        .assignment_with_bound_hosts(Some(plain))
+        .await
+        .expect("plain binding should resolve cached open policy without hitting Postgres");
+    assert!(hosts.is_empty());
+    assert_eq!(store.registry_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.credential_calls.load(Ordering::SeqCst), 0);
+    match assignment {
+        Assignment::Bound { policy, .. } => {
+            assert_eq!(policy.name, "open");
+            assert_eq!(policy.revision, 0);
+        }
+        other => panic!("expected Bound assignment, got {other:?}"),
+    }
+
+    let mut with_profile = decided(Some(true));
+    with_profile.has_access_profile_binding = true;
+    with_profile.has_network_policy_assignment = false;
+    let (_assignment, hosts) = svc
+        .assignment_with_bound_hosts(Some(with_profile))
+        .await
+        .expect("profile-bound environment should query registry and credential hosts");
+    assert_eq!(store.registry_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.credential_calls.load(Ordering::SeqCst), 1);
+    assert!(hosts.contains(&"ghcr.io".to_owned()));
+    assert!(hosts.contains(&"api.example.com".to_owned()));
 }

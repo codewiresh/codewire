@@ -30,7 +30,7 @@ use codewire_egress_node::replacement::StartLimiter;
 use super::admission::{self, CallerUse, Reviewed};
 use super::assignment::{
     AssignedPolicy, Intercept, environment_policy, image_pull_policy, interception_bindings,
-    with_bound_hosts,
+    open_builtin_policy, with_bound_hosts,
 };
 use super::front_door_hosts;
 use super::lockdown;
@@ -471,6 +471,7 @@ impl EgressServiceState {
         )
         .err();
         if refusal.is_none()
+            && binding.has_lockdown_refusal
             && let Err(error) = reports::clear_lockdown_refusal(&self.pool, &guest.uid).await
         {
             tracing::warn!(%error, pod = %guest.name, "clearing a passed lockdown's refusal failed");
@@ -771,17 +772,28 @@ impl EgressServiceState {
             return Ok((Assignment::Unbound, Vec::new()));
         };
         let policy_fut = async {
-            environment_policy(&self.pool, &binding.environment_id, self.network_policies)
-                .await
-                .map_err(|error| unavailable("read the environment's policy", error))
+            if !self.network_policies || !binding.has_network_policy_assignment {
+                open_builtin_policy()
+                    .map_err(|error| unavailable("compile the default open policy", error))
+            } else {
+                environment_policy(&self.pool, &binding.environment_id, self.network_policies)
+                    .await
+                    .map_err(|error| unavailable("read the environment's policy", error))
+            }
         };
         let registry_fut = async {
+            if !binding.has_access_profile_binding {
+                return Ok(Vec::new());
+            }
             self.bindings
                 .bound_registry_hosts(&binding.environment_id)
                 .await
                 .map_err(|_| unavailable("read bound registry hosts", "the binding store"))
         };
         let cred_fut = async {
+            if !binding.has_access_profile_binding {
+                return Ok(Vec::new());
+            }
             self.bindings
                 .bound_credential_hosts(&binding.environment_id)
                 .await

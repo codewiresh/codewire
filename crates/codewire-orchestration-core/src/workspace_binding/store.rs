@@ -76,6 +76,19 @@ pub struct LiveBinding {
     /// sorted and each once; none before that bind or for a Pod that
     /// recorded none. Its cw-egress binds them beside its credentials'.
     pub bound_hosts: Vec<String>,
+    /// Whether the environment has a pinned row in
+    /// `platform_environment_access_bindings`. When `false`, egress assignment
+    /// skips the two profile-bound host queries (`bound_registry_hosts`,
+    /// `bound_credential_hosts`).
+    pub has_access_profile_binding: bool,
+    /// Whether the environment has a row in
+    /// `platform_environment_network_policies`. When `false`, egress assignment
+    /// uses the cached built-in `open` policy without a separate query.
+    pub has_network_policy_assignment: bool,
+    /// Whether `sandbox_egress_enforcement` currently records a non-null
+    /// `lockdown_refusal` for this Pod UID. When `false`, passing lockdown
+    /// checks skip the no-op `UPDATE` clear write.
+    pub has_lockdown_refusal: bool,
 }
 
 /// What [`LiveBinding::defaults`] carries. No `Debug`: the values are the
@@ -485,6 +498,9 @@ struct LiveBindingRow {
     email: Option<String>,
     interception: Option<bool>,
     bound_secrets: Option<String>,
+    has_access_profile_binding: bool,
+    has_network_policy_assignment: bool,
+    has_lockdown_refusal: bool,
 }
 
 #[async_trait]
@@ -515,7 +531,20 @@ impl BindingStore for PgBindingStore {
                       u.name AS account_name,
                       u.email,
                       w.interception,
-                      w.bound_secrets::text AS bound_secrets
+                      w.bound_secrets::text AS bound_secrets,
+                      EXISTS (
+                          SELECT 1 FROM platform_environment_access_bindings peab
+                           WHERE peab.environment_id = w.environment_id
+                      ) AS has_access_profile_binding,
+                      EXISTS (
+                          SELECT 1 FROM platform_environment_network_policies penp
+                           WHERE penp.environment_id = w.environment_id
+                      ) AS has_network_policy_assignment,
+                      EXISTS (
+                          SELECT 1 FROM sandbox_egress_enforcement see
+                           WHERE see.pod_uid = w.pod_uid
+                             AND see.lockdown_refusal IS NOT NULL
+                      ) AS has_lockdown_refusal
                  FROM sandbox_workspace_bindings w
                  JOIN sandbox_environment_backend b
                    ON b.environment_id = w.environment_id
@@ -1209,6 +1238,9 @@ fn live_binding_from_row(
         email,
         interception,
         bound_secrets,
+        has_access_profile_binding,
+        has_network_policy_assignment,
+        has_lockdown_refusal,
     }: LiveBindingRow,
 ) -> Result<LiveBinding, BindingStoreUnavailable> {
     // The schema constrains the scope; anything else is a broken store.
@@ -1231,6 +1263,9 @@ fn live_binding_from_row(
         defaults: bind_defaults(environment, git_name, git_email, account_name, email),
         interception,
         bound_hosts: recorded_hosts(bound_secrets.as_deref())?,
+        has_access_profile_binding,
+        has_network_policy_assignment,
+        has_lockdown_refusal,
     })
 }
 
@@ -1512,6 +1547,9 @@ mod tests {
                 email: None,
                 interception: None,
                 bound_secrets: None,
+                has_access_profile_binding: false,
+                has_network_policy_assignment: false,
+                has_lockdown_refusal: false,
             }
         };
         assert_eq!(

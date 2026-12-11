@@ -64,7 +64,7 @@ pub(super) const CLEARING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const BLOCK_CLEARING_PLANNED_BYTES_PER_SECOND: u64 = 128 * 1024 * 1024;
 /// The longest a Block clearing may wait, inside its activity's 30 minutes.
 const BLOCK_CLEARING_TIMEOUT_CAP: Duration = Duration::from_secs(25 * 60);
-pub(super) const CLEARING_POLL: Duration = Duration::from_secs(1);
+pub(super) const CLEARING_POLL: Duration = Duration::from_millis(200);
 /// How long one Kubernetes teardown or the kept snapshot may take.
 pub(super) const OBJECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A capture or delete untouched for this long may have no workflow.

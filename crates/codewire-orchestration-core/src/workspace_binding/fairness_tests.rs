@@ -232,6 +232,9 @@ impl TwoPodStore {
                 defaults: None,
                 interception: None,
                 bound_hosts: Vec::new(),
+                has_access_profile_binding: true,
+                has_network_policy_assignment: true,
+                has_lockdown_refusal: true,
             },
         );
     }
