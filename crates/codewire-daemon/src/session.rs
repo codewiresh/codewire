@@ -259,7 +259,8 @@ async fn run_pty_session<S>(
         return;
     }
     let launch =
-        match crate::launch::prepare(&bridge, &config, &start.env, &start.term, &display).await {
+        match crate::launch::prepare_pty(&bridge, &config, &start.env, &start.term, &display).await
+        {
             Ok(launch) => launch,
             Err(error) => {
                 send_pty_startup_failure(&tx, error.to_string()).await;

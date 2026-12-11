@@ -11,7 +11,7 @@ use std::io;
 
 use crate::config::Config;
 use crate::credential_bridge::CredentialBridge;
-use crate::env::{ProcessEnvironment, build_process_env};
+use crate::env::{ProcessEnvironment, build_process_env, build_pty_process_env};
 
 /// One launch's configuration and the environment built under it. The
 /// process is prepared under the same configuration.
@@ -32,6 +32,23 @@ pub(crate) async fn prepare<'a>(
 ) -> io::Result<Launch<'a>> {
     let config = bridge.launch_config(config).await;
     let mut environment = build_process_env(&config, extra, term)?;
+    display.apply(extra, &mut environment);
+    Ok(Launch {
+        config,
+        environment,
+    })
+}
+
+/// [`prepare`] for a PTY session, defaulting `TERM` when unset or empty.
+pub(crate) async fn prepare_pty<'a>(
+    bridge: &CredentialBridge,
+    config: &'a Config,
+    extra: &[String],
+    term: &str,
+    display: &crate::desktop::Display,
+) -> io::Result<Launch<'a>> {
+    let config = bridge.launch_config(config).await;
+    let mut environment = build_pty_process_env(&config, extra, term)?;
     display.apply(extra, &mut environment);
     Ok(Launch {
         config,

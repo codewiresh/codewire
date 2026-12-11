@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -15,6 +16,8 @@ use crate::config::{
 };
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Default `TERM` for PTY sessions started without a terminal type (#5306).
+pub const DEFAULT_PTY_TERM: &str = "xterm-256color";
 
 /// A managed conversation's own environment and session IDs on a trusted
 /// host, which its driver gives only to its native agent, so a lead can run
@@ -55,6 +58,62 @@ pub fn build_process_env_in(
         .base_environment(daemon_environment);
     let fallback_shell = default_shell_for(config);
     build_managed_process_env_from(config, persisted, extra, term, inherited, &fallback_shell)
+}
+
+/// [`build_process_env`] for a PTY session, defaulting `TERM` to
+/// [`DEFAULT_PTY_TERM`] when neither `term` nor `extra` supplies a non-empty
+/// terminal type.
+pub fn build_pty_process_env(
+    config: &Config,
+    extra: &[String],
+    term: &str,
+) -> io::Result<ProcessEnvironment> {
+    build_pty_process_env_in(config, extra, term, std::env::vars())
+}
+
+/// [`build_pty_process_env`] over an explicit daemon environment.
+pub fn build_pty_process_env_in(
+    config: &Config,
+    extra: &[String],
+    term: &str,
+    daemon_environment: impl IntoIterator<Item = (String, String)>,
+) -> io::Result<ProcessEnvironment> {
+    let (extra, term) = resolve_pty_term_inputs(extra, term);
+    build_process_env_in(config, &extra, term, daemon_environment)
+}
+
+/// Resolve `extra` and `term` for a PTY session so `TERM` is never unset or
+/// empty: an explicit non-empty `TERM` in `extra` wins, then a non-empty
+/// `term` argument, otherwise [`DEFAULT_PTY_TERM`].
+fn resolve_pty_term_inputs<'a>(extra: &'a [String], term: &'a str) -> (Cow<'a, [String]>, &'a str) {
+    let explicit_extra_term = extra
+        .iter()
+        .rev()
+        .find_map(|entry| entry.strip_prefix("TERM="));
+    match explicit_extra_term {
+        Some(value) if !value.trim().is_empty() => (Cow::Borrowed(extra), ""),
+        Some(_) => {
+            let filtered = extra
+                .iter()
+                .filter(|entry| !entry.starts_with("TERM="))
+                .cloned()
+                .collect();
+            let fallback = if term.trim().is_empty() {
+                DEFAULT_PTY_TERM
+            } else {
+                term
+            };
+            (Cow::Owned(filtered), fallback)
+        }
+        None => {
+            let effective = if term.trim().is_empty() {
+                DEFAULT_PTY_TERM
+            } else {
+                term
+            };
+            (Cow::Borrowed(extra), effective)
+        }
+    }
 }
 
 /// The PATH a session of this daemon gets when it names no environment of
@@ -1985,5 +2044,115 @@ mod tests {
         // Without a server from the binding, the daemon adds none.
         config.sandbox_server_url = None;
         assert_eq!(servers(&config, &[], &[]), ["https://image.invalid"]);
+    }
+
+    #[test]
+    fn pty_env_defaults_term_when_unset_or_empty_and_preserves_explicit_and_non_pty() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().to_path_buf();
+        fs::create_dir_all(home.join(".codewire")).expect("env dir");
+        fs::write(
+            home.join(".codewire/environment.json"),
+            br#"{"TERM":"persisted-term","FOO":"from-file"}"#,
+        )
+        .expect("environment file");
+        let config = test_config(home);
+        let term_entries = |entries: &[String]| {
+            entries
+                .iter()
+                .filter(|entry| entry.starts_with("TERM="))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        // PTY with no TERM anywhere gets DEFAULT_PTY_TERM and protects TERM as an override.
+        let unset = build_pty_process_env_in(&config, &[], "", Vec::new()).unwrap();
+        assert_eq!(
+            term_entries(&unset.entries),
+            [format!("TERM={DEFAULT_PTY_TERM}")]
+        );
+        assert!(unset.override_names.contains("TERM"));
+        assert_eq!(
+            env_map(&unset.entries).get("FOO").map(String::as_str),
+            Some("from-file")
+        );
+
+        // PTY with whitespace-only term or empty/inherited daemon TERM still defaults.
+        for (term, inherited) in [
+            ("   ", Vec::new()),
+            ("", vec![("TERM".into(), String::new())]),
+            ("", vec![("TERM".into(), "dumb".into())]),
+        ] {
+            let env = build_pty_process_env_in(&config, &[], term, inherited).unwrap();
+            assert_eq!(
+                term_entries(&env.entries),
+                [format!("TERM={DEFAULT_PTY_TERM}")]
+            );
+            assert!(env.override_names.contains("TERM"));
+        }
+
+        // PTY with empty TERM in extra falls back to explicit term or DEFAULT_PTY_TERM.
+        let extra_empty = build_pty_process_env_in(
+            &config,
+            &["FOO=explicit".into(), "TERM=".into()],
+            "",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            term_entries(&extra_empty.entries),
+            [format!("TERM={DEFAULT_PTY_TERM}")]
+        );
+        assert_eq!(
+            env_map(&extra_empty.entries).get("FOO").map(String::as_str),
+            Some("explicit")
+        );
+        assert!(extra_empty.override_names.contains("TERM"));
+
+        let extra_empty_with_term =
+            build_pty_process_env_in(&config, &["TERM=   ".into()], "vt100", Vec::new()).unwrap();
+        assert_eq!(term_entries(&extra_empty_with_term.entries), ["TERM=vt100"]);
+
+        // PTY preserves explicit client term and explicit non-empty extra TERM.
+        let explicit_term =
+            build_pty_process_env_in(&config, &[], "xterm-kitty", Vec::new()).unwrap();
+        assert_eq!(term_entries(&explicit_term.entries), ["TERM=xterm-kitty"]);
+        assert!(explicit_term.override_names.contains("TERM"));
+
+        let explicit_extra =
+            build_pty_process_env_in(&config, &["TERM=screen-256color".into()], "", Vec::new())
+                .unwrap();
+        assert_eq!(
+            term_entries(&explicit_extra.entries),
+            ["TERM=screen-256color"]
+        );
+        assert!(explicit_extra.override_names.contains("TERM"));
+
+        let extra_beats_term = build_pty_process_env_in(
+            &config,
+            &["TERM=screen-256color".into()],
+            "xterm-kitty",
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            term_entries(&extra_beats_term.entries),
+            ["TERM=screen-256color"]
+        );
+
+        // Non-PTY behavior is unchanged: empty term does not inject DEFAULT_PTY_TERM.
+        let non_pty_config = test_config(PathBuf::from("/nonexistent-home-for-non-pty-test"));
+        let non_pty_unset = build_process_env_in(&non_pty_config, &[], "", Vec::new()).unwrap();
+        assert!(term_entries(&non_pty_unset.entries).is_empty());
+        assert!(!non_pty_unset.override_names.contains("TERM"));
+
+        let non_pty_empty_extra =
+            build_process_env_in(&non_pty_config, &["TERM=".into()], "", Vec::new()).unwrap();
+        assert_eq!(term_entries(&non_pty_empty_extra.entries), ["TERM="]);
+
+        let non_pty_inherited =
+            build_process_env_in(&non_pty_config, &[], "", [("TERM".into(), "linux".into())])
+                .unwrap();
+        assert_eq!(term_entries(&non_pty_inherited.entries), ["TERM=linux"]);
     }
 }
