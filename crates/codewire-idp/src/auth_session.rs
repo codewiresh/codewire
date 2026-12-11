@@ -147,6 +147,9 @@ pub(crate) struct SignUpRequest {
     /// Invite-only: the organization invitation's link token.
     #[serde(default)]
     invitation_token: String,
+    /// Optional first-party Google Ads click identifier (`<kind>:<id>`).
+    #[serde(default)]
+    pub(crate) ad_click: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]

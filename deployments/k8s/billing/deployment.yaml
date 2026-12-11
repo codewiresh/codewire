@@ -91,6 +91,51 @@ spec:
                   name: codewire-billing-ses
                   key: AWS_SECRET_ACCESS_KEY
                   optional: true
+            # Optional server-side Google Ads Offline Click Conversions
+            # (docs/CONFIGURATION.md, "Web analytics"). When unset, billing
+            # sends no conversions and requires no Google Ads credentials.
+            - name: CODEWIRE_GOOGLE_ADS_CUSTOMER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CUSTOMER_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_DEVELOPER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_DEVELOPER_TOKEN
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CLIENT_ID
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_CLIENT_SECRET
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN
+                  optional: true
+            - name: CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: codewire-billing-google-ads
+                  key: CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID
+                  optional: true
             - name: BILLING_PORT
               value: "8081"
             - name: POD_NAMESPACE

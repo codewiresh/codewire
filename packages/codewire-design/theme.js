@@ -103,4 +103,19 @@
   else sync();
   // htmx can replace the sidebar or settings fragment; re-sync controls after settle
   document.addEventListener('htmx:afterSettle', sync);
+
+  // Capture first-party Google Ads click IDs (gclid/gbraid/wbraid) into a
+  // first-party cookie so server-side purchase conversions can be attributed
+  // without loading any third-party script.
+  try {
+    const params = new URLSearchParams(location.search);
+    for (const kind of ['gclid', 'gbraid', 'wbraid']) {
+      const id = (params.get(kind) || '').trim();
+      if (/^[A-Za-z0-9._-]{1,256}$/.test(id)) {
+        const secure = location.protocol === 'https:' ? '; Secure' : '';
+        document.cookie = `cw_ad_click=${kind}:${id}; Path=/; Max-Age=7776000; SameSite=Lax${secure}`;
+        break;
+      }
+    }
+  } catch (e) {}
 })();

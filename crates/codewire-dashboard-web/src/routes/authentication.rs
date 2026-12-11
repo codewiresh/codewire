@@ -96,6 +96,8 @@ struct OAuthSignupRequest<'a> {
     reason: &'a str,
     #[serde(rename = "turnstile_token")]
     turnstile_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ad_click: Option<&'a str>,
 }
 
 /// The pending provider sign-up `/signup/complete` finishes.
@@ -1638,6 +1640,7 @@ mod tests {
             reason: "Build isolated coding environments",
             turnstile_token: "challenge-marker",
             invitation_token: "",
+            ad_click: None,
         })
         .expect("serialize signup request");
 

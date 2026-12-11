@@ -268,6 +268,7 @@ impl Harness {
             frontend_origin: FrontendOrigin::parse("https://app.codewire.test").unwrap(),
             operator_email: None,
             card_setup_address_key: CardSetupAddressKey::for_test(&fixture.user_id),
+            google_ads: None,
         };
         Self {
             state,

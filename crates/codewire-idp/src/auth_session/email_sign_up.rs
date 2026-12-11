@@ -365,6 +365,26 @@ async fn create_account(
         AppError::InternalMsg("Failed to create account".into())
     })?;
 
+    if let Some(click) = req
+        .ad_click
+        .as_deref()
+        .and_then(codewire_server_core::ad_click::parse_ad_click)
+        && let Err(error) = sqlx::query(
+            r#"
+            INSERT INTO user_ad_clicks (user_id, click_kind, click_id)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO NOTHING
+            "#,
+        )
+        .bind(&user_id)
+        .bind(click.kind.as_str())
+        .bind(&click.id)
+        .execute(&state.pool)
+        .await
+    {
+        tracing::warn!(%error, user_id = %user_id, "failed to persist ad click on email sign-up");
+    }
+
     Ok(CreatedAccount {
         user: UserResponse {
             id: user_id,

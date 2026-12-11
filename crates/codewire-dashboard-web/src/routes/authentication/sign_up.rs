@@ -92,6 +92,10 @@ pub(in crate::routes) async fn signup_action(
             reason: form.reason.trim(),
             turnstile_token: form.turnstile_response.trim(),
             invitation_token: invitation_token(&form.invitation_token),
+            ad_click: cookie_value(
+                &headers,
+                codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+            ),
         },
     )
     .await
@@ -214,6 +218,10 @@ pub(in crate::routes) async fn signup_complete_action(
             invite_code: form.invite_code.trim(),
             reason: form.reason.trim(),
             turnstile_token: form.turnstile_response.trim(),
+            ad_click: cookie_value(
+                &headers,
+                codewire_server_core::ad_click::AD_CLICK_COOKIE_NAME,
+            ),
         },
     )
     .await
@@ -426,6 +434,8 @@ pub(super) struct SignUpRequest<'a> {
     #[serde(rename = "turnstile_token")]
     pub(super) turnstile_token: &'a str,
     pub(super) invitation_token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ad_click: Option<&'a str>,
 }
 
 pub(super) fn signup_view(query: AuthQuery, error: String, mode: SignupMode) -> AuthFormView {

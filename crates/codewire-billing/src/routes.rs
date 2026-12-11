@@ -28,6 +28,8 @@ pub struct BillingState {
     pub operator_email: Option<String>,
     /// Keys the client-address hashes the card-setup limit counts (#4901).
     pub card_setup_address_key: crate::cards::CardSetupAddressKey,
+    /// Optional server-side Google Ads Offline Conversions API client.
+    pub google_ads: Option<crate::google_ads::GoogleAdsClient>,
 }
 
 /// The builder of billing's API router, which `main` mounts every route on.

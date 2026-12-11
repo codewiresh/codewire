@@ -44,6 +44,8 @@ struct CompleteSignupRequest {
     reason: String,
     #[serde(default, rename = "turnstile_token")]
     turnstile_token: String,
+    #[serde(default)]
+    ad_click: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +299,26 @@ async fn complete_signup(
     )
     .await?;
     tx.commit().await?;
+
+    if let Some(click) = request
+        .ad_click
+        .as_deref()
+        .and_then(codewire_server_core::ad_click::parse_ad_click)
+        && let Err(error) = sqlx::query(
+            r#"
+            INSERT INTO user_ad_clicks (user_id, click_kind, click_id)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (user_id) DO NOTHING
+            "#,
+        )
+        .bind(&user_id)
+        .bind(click.kind.as_str())
+        .bind(&click.id)
+        .execute(&session.pool)
+        .await
+    {
+        tracing::warn!(%error, user_id = %user_id, "failed to persist ad click on OAuth sign-up");
+    }
 
     // The provider verified the address, so the account is real now.
     crate::operator_notice::notify(

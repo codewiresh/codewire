@@ -828,6 +828,19 @@ async fn handle_invoice_paid(
     .await;
 
     // Last, so a delivery that fails above, and is redelivered, notifies once.
+    if inv.amount_paid > 0 && !org_id.is_empty() && !invoice_id.is_empty() {
+        crate::google_ads::notify(
+            pool,
+            state.google_ads.as_ref(),
+            crate::google_ads::PurchaseConversion {
+                stripe_invoice_id: invoice_id.to_owned(),
+                organization_id: org_id.clone(),
+                amount_cents: inv.amount_paid,
+                currency: inv.currency.to_string(),
+                at: chrono::Utc::now(),
+            },
+        );
+    }
     if let Some(kind) = crate::operator_notice::purchase_kind(inv.metadata.as_ref())
         && !org_id.is_empty()
     {
@@ -1232,6 +1245,7 @@ mod tests {
             frontend_origin: FrontendOrigin::parse("https://app.codewire.test").unwrap(),
             operator_email: None,
             card_setup_address_key: crate::cards::CardSetupAddressKey::for_test("unused"),
+            google_ads: None,
         }
     }
 

@@ -254,44 +254,14 @@ pub(crate) fn render_updates_page(
     response
 }
 
-const GTM_SCRIPT_ORIGINS: &str = "https://www.googletagmanager.com";
-const GTM_BEACON_ORIGINS: &str = "https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com";
-
-/// Extends a Content-Security-Policy directive string for whichever analytics
-/// tags are active on the page. Umami adds only its `connect-src` origin; GTM
-/// (public pages and docs only) also admits `googletagmanager.com` scripts and
-/// Google Analytics beacon/image origins without `'unsafe-inline'`.
-pub(crate) fn extend_analytics_csp(policy: &str, umami_origin: Option<&str>, gtm: bool) -> String {
-    let mut connect = String::from("connect-src 'self'");
-    if let Some(origin) = umami_origin {
-        connect.push(' ');
-        connect.push_str(origin);
-    }
-    if gtm {
-        connect.push(' ');
-        connect.push_str(GTM_BEACON_ORIGINS);
-    }
-    let mut updated = policy.replace("connect-src 'self'", &connect);
-    if gtm {
-        updated = updated.replace(
-            "script-src 'self'",
-            &format!("script-src 'self' {GTM_SCRIPT_ORIGINS}"),
-        );
-        updated = updated.replace(
-            "img-src 'self' data:",
-            &format!("img-src 'self' data: {GTM_BEACON_ORIGINS}"),
-        );
-    }
-    updated
-}
-
-/// `response`, a page rendered with analytics tags, with its policy allowing
-/// the active tracker origins. A page whose render failed keeps its policy.
+/// `response`, a page rendered with the analytics tag (infra#2677), with its
+/// policy allowing the tracker's one connection, to `origin`. Its script is
+/// the page's own, so only connect-src changes; a page whose render failed
+/// keeps its policy.
 pub(crate) fn with_analytics_policy(
     mut response: Response,
     status: StatusCode,
-    umami_origin: Option<&str>,
-    gtm: bool,
+    origin: &str,
 ) -> Response {
     if response.status() != status {
         return response;
@@ -300,7 +270,12 @@ pub(crate) fn with_analytics_policy(
         .headers()
         .get(header::CONTENT_SECURITY_POLICY)
         .and_then(|value| value.to_str().ok())
-        .map(|policy| extend_analytics_csp(policy, umami_origin, gtm));
+        .map(|policy| {
+            policy.replace(
+                "connect-src 'self'",
+                &format!("connect-src 'self' {origin}"),
+            )
+        });
     if let Some(policy) = policy.and_then(|policy| HeaderValue::from_str(&policy).ok()) {
         response
             .headers_mut()

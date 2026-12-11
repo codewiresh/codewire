@@ -30,6 +30,7 @@
 //! re-exports the most common entry points.
 
 pub mod account_deletion;
+pub mod ad_click;
 pub mod auth;
 pub mod bounded_http1;
 pub mod browser_cdp_token;

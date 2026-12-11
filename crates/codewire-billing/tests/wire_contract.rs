@@ -546,6 +546,7 @@ async fn serve_billing(pool: PgPool) -> String {
             .expect("the test frontend origin"),
         operator_email: None,
         card_setup_address_key: CardSetupAddressKey::for_test("wire-contract"),
+        google_ads: None,
     };
     let app = codewire_billing::connect::mount(
         codewire_billing::routes::api_builder(),

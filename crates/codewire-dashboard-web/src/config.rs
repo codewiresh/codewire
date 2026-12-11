@@ -57,9 +57,8 @@ pub struct Config {
     /// and `LIMINAL_API_KEY`; both unset turns the page and its sidebar link
     /// off, so a self-hosted deployment points at no one else's CMS.
     pub(crate) updates_site: Option<crate::updates_connect::LiminalSite>,
-    /// Web analytics configuration: Umami (`CODEWIRE_ANALYTICS_ORIGIN` and
-    /// `CODEWIRE_ANALYTICS_WEBSITE_ID`) and optional public/docs Google Tag
-    /// Manager (`CODEWIRE_GTM_ID`); all unset leaves every page untagged.
+    /// The public pages' analytics tag, from `CODEWIRE_ANALYTICS_ORIGIN` and
+    /// `CODEWIRE_ANALYTICS_WEBSITE_ID`; both unset leaves every page untagged.
     pub(crate) analytics: Option<crate::analytics::Analytics>,
 }
 
@@ -131,7 +130,6 @@ impl Config {
         let analytics = crate::analytics::parse(
             optional_env("CODEWIRE_ANALYTICS_ORIGIN")?,
             optional_env("CODEWIRE_ANALYTICS_WEBSITE_ID")?,
-            optional_env("CODEWIRE_GTM_ID")?,
             &public_origin,
         )?;
 

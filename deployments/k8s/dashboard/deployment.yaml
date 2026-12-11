@@ -98,12 +98,6 @@ spec:
                   name: codewire-dashboard-public-config
                   key: CODEWIRE_ANALYTICS_WEBSITE_ID
                   optional: true
-            - name: CODEWIRE_GTM_ID
-              valueFrom:
-                configMapKeyRef:
-                  name: codewire-dashboard-public-config
-                  key: CODEWIRE_GTM_ID
-                  optional: true
           ports:
             - containerPort: 5173
               name: http

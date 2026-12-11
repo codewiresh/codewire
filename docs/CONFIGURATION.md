@@ -580,15 +580,28 @@ The dashboard can count page views and CTA clicks on every page it serves with a
 
 Every whole HTML page is tagged, signed in or not: the public pages, the docs, the console, and the sign-in, sign-up, reset, verification, invitation and device pages. The dashboard adds the tag as it sends each page, at the end of its head. An htmx fragment is not tagged, since the page it lands in already is. Neither is a page whose policy doesn't already allow its own scripts and connections, nor a page streamed as it is made, which tagging would hold back. A page that also states its policy in a meta tag, as each docs page does, has that policy gain the same one connection. A docs redirect page states no connection and stays untagged.
 
-No URL path holds a secret, so sending the path is safe. Invitation, password reset, verification and device codes travel in the query or the fragment, which the tag never sends. A test lists every path parameter the router names; each is a name or an ID. Without both Umami values, no Umami tag is added.
-
-A deployment may also configure Google Tag Manager with `CODEWIRE_GTM_ID` (format `GTM-` followed by 1 to 32 uppercase ASCII letters or digits). GTM is injected only on public marketing pages (`/`, `/pricing`, `/privacy`, `/terms`, `/updates`) and documentation pages (`/docs`, `/docs/...`), never on sign-in, sign-up, onboarding, dashboard, settings, terminal or admin pages. Those non-public pages keep `script-src 'self'`. On GTM-tagged public and docs pages, the dashboard adds `https://www.googletagmanager.com/gtm.js?id=<id>` alongside a first-party init script (`/assets/codewire/gtm-init-v1.js`) that initializes `window.dataLayer` and `gtag('js', new Date())` without inline scripts, and extends `script-src`, `connect-src` and `img-src` (in both the response header and the docs page's meta policy) to admit `https://www.googletagmanager.com` and Google Analytics beacon origins (`https://*.google-analytics.com`, `https://*.analytics.google.com`). When `CODEWIRE_GTM_ID` is unset, no page carries GTM and no policy is widened.
+No URL path holds a secret, so sending the path is safe. Invitation, password reset, verification and device codes travel in the query or the fragment, which the tag never sends. A test lists every path parameter the router names; each is a name or an ID. Without both values, no page is tagged and every page and policy is served as built.
 
 | Variable | Required | Meaning | Example |
 |---|---|---|---|
 | `CODEWIRE_ANALYTICS_ORIGIN` | No | The Umami origin the tracker sends to, `https://` with no path. Set together with `CODEWIRE_ANALYTICS_WEBSITE_ID`; one without the other stops the dashboard at startup. From the `codewire-dashboard-public-config` ConfigMap. | `https://analytics.example.com` |
 | `CODEWIRE_ANALYTICS_WEBSITE_ID` | No | The Umami website's ID, a UUID. It isn't a secret: every tagged page shows it. From the same ConfigMap. | `00000000-0000-4000-8000-000000000000` |
-| `CODEWIRE_GTM_ID` | No | Optional Google Tag Manager container ID (`GTM-...`) loaded on public marketing pages and `/docs` only; unset leaves every page without GTM. From the same ConfigMap. | `GTM-P9D3X6XG` |
+
+### Server-side Google Ads purchase conversions
+
+Codewire can report paid Stripe purchases (credit top-ups, automatic top-ups, and monthly subscriptions) to Google Ads via the Offline Click Conversions API (`ConversionUploadService.UploadClickConversions`) with zero third-party browser JavaScript. Every page keeps `script-src 'self'`.
+
+When a visitor arrives on a public or docs page with `?gclid=`, `?gbraid=`, or `?wbraid=`, first-party JS stores `<kind>:<id>` in the first-party `cw_ad_click` cookie (90-day TTL, `SameSite=Lax; Secure`). On email or OAuth sign-up, `codewire-dashboard-web` forwards that cookie value to `codewire-idp`, which persists it in `user_ad_clicks` (`ON DELETE CASCADE` on account deletion). When Stripe settles a paid `invoice.paid` webhook with `amount_paid > 0` for an organization whose owner has a recorded click ID, `codewire-billing` claims the invoice in `google_ads_conversions` (deduplicated by `stripe_invoice_id`) and uploads the conversion in a background task. When the six required `CODEWIRE_GOOGLE_ADS_*` variables below are unset, no conversions are uploaded and no Google Ads credentials are needed; a partial set refuses to start.
+
+| Variable | Required | Meaning | Example |
+|---|---|---|---|
+| `CODEWIRE_GOOGLE_ADS_CUSTOMER_ID` | No | Google Ads customer ID (digits, optional dashes). Set with the other five required variables below from the `codewire-billing-google-ads` Secret. | `1234567890` |
+| `CODEWIRE_GOOGLE_ADS_CONVERSION_ACTION_ID` | No | Numeric Google Ads conversion action ID for Purchases. | `987654321` |
+| `CODEWIRE_GOOGLE_ADS_DEVELOPER_TOKEN` | No | Google Ads API developer token. | *(secret)* |
+| `CODEWIRE_GOOGLE_ADS_CLIENT_ID` | No | Google OAuth2 client ID for Google Ads API token refresh. | *(secret)* |
+| `CODEWIRE_GOOGLE_ADS_CLIENT_SECRET` | No | Google OAuth2 client secret. | *(secret)* |
+| `CODEWIRE_GOOGLE_ADS_REFRESH_TOKEN` | No | Google OAuth2 refresh token scoped to `https://www.googleapis.com/auth/adwords`. | *(secret)* |
+| `CODEWIRE_GOOGLE_ADS_LOGIN_CUSTOMER_ID` | No | Optional MCC manager customer ID (`login-customer-id` header). | `1112223333` |
 
 ## Operator notices
 

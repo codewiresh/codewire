@@ -97,6 +97,7 @@ async fn main() -> anyhow::Result<()> {
             .ok()
             .as_deref(),
     )?;
+    let google_ads = codewire_billing::google_ads::GoogleAdsClient::from_env()?;
 
     let state = BillingState {
         pool: pool.clone(),
@@ -112,6 +113,7 @@ async fn main() -> anyhow::Result<()> {
         card_setup_address_key: codewire_billing::cards::CardSetupAddressKey::derive(
             &cfg.session_secret,
         )?,
+        google_ads,
     };
 
     // Every replica checks billing's own Stripe webhook endpoint at startup

@@ -401,6 +401,7 @@ mod tests {
             .unwrap(),
             operator_email: None,
             card_setup_address_key: crate::cards::CardSetupAddressKey::for_test("pending-plan"),
+            google_ads: None,
         };
         let owner = AuthUser {
             user_id: owner_id.clone(),
