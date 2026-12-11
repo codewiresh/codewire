@@ -8,15 +8,18 @@
 //!   the image or project set it ([`TRUST_ENVIRONMENT`]). It adds to Node's
 //!   own roots rather than replacing them, and covers Claude Code;
 //! - `ca-certificates.crt`, the image's own system bundle followed by the CA,
-//!   which `CODEX_CA_CERTIFICATE` names while the Codex client is selected
-//!   ([`CODEX_TRUST_ENVIRONMENT`]). Codex ignores the Node variable, and the
-//!   bundle serves whether Codex adds the file to its roots or replaces them
-//!   with it (#5447). Git's `http.https://github.com/.sslCAInfo` names it
-//!   too while the boot binds GitHub's hosts, which applies to
-//!   `https://github.com/` URLs alone (the projection's, #4001). Nothing
-//!   else names it: `SSL_CERT_FILE` and the like replace every tool's trust
-//!   store, so a CA the user adds after boot would silently stop being
-//!   trusted;
+//!   which `REQUESTS_CA_BUNDLE` names whenever the boot has a CA (because
+//!   Python `requests` / `certifi` ignores `SSL_CERT_DIR`; the daemon refreshes
+//!   this bundle when `update-ca-certificates` updates the system bundle after
+//!   boot, #7611), and which `CODEX_CA_CERTIFICATE` names while the Codex
+//!   client is selected ([`CODEX_TRUST_ENVIRONMENT`]). Codex ignores the Node
+//!   variable, and the bundle serves whether Codex adds the file to its roots
+//!   or replaces them with it (#5447). Git's
+//!   `http.https://github.com/.sslCAInfo` names it too while the boot binds
+//!   GitHub's hosts, which applies to `https://github.com/` URLs alone (the
+//!   projection's, #4001). `SSL_CERT_FILE` is never set: it replaces every
+//!   tool's trust store, so a CA the user adds after boot would silently stop
+//!   being trusted;
 //! - `egress-ca.d/<hash>.0`, the CA alone under its OpenSSL subject-hash
 //!   name, only while the boot binds GitHub's hosts, which is while its seed
 //!   carries GitHub's placeholder (#4001). `SSL_CERT_DIR` then names the
@@ -74,12 +77,15 @@ pub(super) const CONTAINER_EGRESS_CA_DIR: &str = "/run/codewire/container/egress
 /// `SSL_CERT_DIR` names the image's own certificate directory first, then
 /// the CA's hashed directory, so OpenSSL, `curl`, Python, Go, and `gh` add
 /// the CA without replacing roots added after boot (#4001, #4003).
-pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 2] = [
+/// `REQUESTS_CA_BUNDLE` names the merged bundle because Python `requests`
+/// defaults to `certifi.where()` and ignores `SSL_CERT_DIR` (#7611).
+pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 3] = [
     ("NODE_EXTRA_CA_CERTS", WORKSPACE_EGRESS_CA_PATH),
     (
         "SSL_CERT_DIR",
         "/etc/ssl/certs:/run/codewire-host/egress-ca.d",
     ),
+    ("REQUESTS_CA_BUNDLE", WORKSPACE_TRUST_BUNDLE_PATH),
 ];
 /// What a boot with a CA also sets while the Codex client is selected, on
 /// the same terms.
@@ -98,10 +104,10 @@ const RESOLVE_IN_IMAGE: ResolveFlags = ResolveFlags::IN_ROOT
     .union(ResolveFlags::NO_MAGICLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-/// This boot's active plan with [`TRUST_ENVIRONMENT`] (`NODE_EXTRA_CA_CERTS`
-/// and `SSL_CERT_DIR`) when it has a CA, [`CODEX_TRUST_ENVIRONMENT`] while
-/// `clients` holds Codex, and [`CARGO_GIT_CLI_ENVIRONMENT`] while `clients`
-/// holds GitHub.
+/// This boot's active plan with [`TRUST_ENVIRONMENT`] (`NODE_EXTRA_CA_CERTS`,
+/// `SSL_CERT_DIR`, and `REQUESTS_CA_BUNDLE`) when it has a CA,
+/// [`CODEX_TRUST_ENVIRONMENT`] while `clients` holds Codex, and
+/// [`CARGO_GIT_CLI_ENVIRONMENT`] while `clients` holds GitHub.
 pub(super) fn with_trust_environment(
     plan: crate::workspace_plan::WorkspacePlan,
     certificate: Option<&EgressCaCertificate>,
@@ -350,9 +356,12 @@ mod tests {
             environment_of(&plan, "SSL_CERT_DIR").as_deref(),
             Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
         );
+        assert_eq!(
+            environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some(WORKSPACE_TRUST_BUNDLE_PATH)
+        );
         for replaced_store in [
             "SSL_CERT_FILE",
-            "REQUESTS_CA_BUNDLE",
             "CURL_CA_BUNDLE",
             "GIT_SSL_CAINFO",
             "CODEX_CA_CERTIFICATE",
@@ -364,7 +373,7 @@ mod tests {
                 "{replaced_store}"
             );
         }
-        assert_eq!(plan.environment.len(), plain.environment.len() + 2);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
     }
 
     #[test]
@@ -376,7 +385,7 @@ mod tests {
             environment_of(&plan, "CARGO_NET_GIT_FETCH_WITH_CLI").as_deref(),
             Some("true")
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
 
         let without_ca = with_trust_environment(plain.clone(), None, github).unwrap();
         assert_eq!(
@@ -418,7 +427,11 @@ mod tests {
             environment_of(&plan, "SSL_CERT_DIR").as_deref(),
             Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
         );
-        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
+        assert_eq!(
+            environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some(WORKSPACE_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(plan.environment.len(), plain.environment.len() + 4);
     }
 
     /// Any intercepted boot adds the CA directory to `SSL_CERT_DIR` after the
@@ -438,7 +451,7 @@ mod tests {
             Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
         );
         assert_eq!(environment_of(&plan, "SSL_CERT_FILE"), None);
-        assert_eq!(plan.environment.len(), plain.environment.len() + 2);
+        assert_eq!(plan.environment.len(), plain.environment.len() + 3);
         let mut image = plain;
         image
             .environment
@@ -521,6 +534,9 @@ mod tests {
         image
             .environment
             .push("CODEX_CA_CERTIFICATE=/opt/corp-bundle.pem".to_owned());
+        image
+            .environment
+            .push("REQUESTS_CA_BUNDLE=/opt/corp-requests.pem".to_owned());
         let plan = with_trust_environment(image, Some(&certificate()), codex()).unwrap();
         assert_eq!(
             environment_of(&plan, "NODE_EXTRA_CA_CERTS").as_deref(),
@@ -529,6 +545,10 @@ mod tests {
         assert_eq!(
             environment_of(&plan, "CODEX_CA_CERTIFICATE").as_deref(),
             Some("/opt/corp-bundle.pem")
+        );
+        assert_eq!(
+            environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some("/opt/corp-requests.pem")
         );
     }
 

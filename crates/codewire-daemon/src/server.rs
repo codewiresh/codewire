@@ -706,6 +706,14 @@ where
         _ => Vec::new(),
     };
     #[cfg(target_os = "linux")]
+    let _trust_bundle_watcher = crate::trust_bundle::TrustBundleTarget::for_config(&hotsync_config)
+        .map(|target| {
+            AbortOnDropHandle::new(tokio::spawn(crate::trust_bundle::watch_target(
+                target,
+                shutdown_rx.clone(),
+            )))
+        });
+    #[cfg(target_os = "linux")]
     let _login_hotsync = logins.and_then(|logins| {
         let gh_config = hotsync_config
             .credential_bridge

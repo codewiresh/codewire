@@ -39,6 +39,8 @@ pub fn build_process_env(
     extra: &[String],
     term: &str,
 ) -> io::Result<ProcessEnvironment> {
+    #[cfg(target_os = "linux")]
+    crate::trust_bundle::refresh_for_config(config);
     build_process_env_in(config, extra, term, std::env::vars())
 }
 
@@ -316,14 +318,16 @@ fn bypass_proxy_for_loopback(
 /// daemon installed, `SSL_CERT_DIR` the image's own certificate directory
 /// then the CA's hashed directory (so OpenSSL, `curl`, Python, Go, and `gh`
 /// add the CA to their roots for intercepted provider hosts and host-bound
-/// application secrets alike, #4001, #4003), `CODEX_CA_CERTIFICATE` the
-/// bundle while the Codex client is selected, and
-/// `CARGO_NET_GIT_FETCH_WITH_CLI=true` while GitHub or a host-bound Git Basic
-/// host is intercepted (because Cargo's embedded `libgit2` ignores
-/// `GIT_CONFIG_*` `sslCAInfo` and credential helpers). A name the image or the
-/// project already sets is kept, and that tool then does not trust the front
-/// door; a kept `SSL_CERT_DIR`, and a `GIT_SSL_CAINFO` that overrides Git's
-/// setting, are logged, as a local guest logs them.
+/// application secrets alike, #4001, #4003), `REQUESTS_CA_BUNDLE` the merged
+/// trust bundle (because Python `requests` / `certifi` ignores `SSL_CERT_DIR`,
+/// #7611), `CODEX_CA_CERTIFICATE` the bundle while the Codex client is
+/// selected, and `CARGO_NET_GIT_FETCH_WITH_CLI=true` while GitHub or a
+/// host-bound Git Basic host is intercepted (because Cargo's embedded
+/// `libgit2` ignores `GIT_CONFIG_*` `sslCAInfo` and credential helpers). A
+/// name the image or the project already sets is kept, and that tool then does
+/// not trust the front door; a kept `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`,
+/// and a `GIT_SSL_CAINFO` that overrides Git's setting, are logged, as a local
+/// guest logs them.
 fn name_hosted_egress_ca(
     config: &Config,
     persisted: &[String],
@@ -337,6 +341,10 @@ fn name_hosted_egress_ca(
         (
             "SSL_CERT_DIR",
             format!("{IMAGE_CERTIFICATE_DIRECTORY}:{HOSTED_EGRESS_TRUST_CA_DIR}"),
+        ),
+        (
+            "REQUESTS_CA_BUNDLE",
+            HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned(),
         ),
     ];
     if config
@@ -359,7 +367,9 @@ fn name_hosted_egress_ca(
         trust.push(("CARGO_NET_GIT_FETCH_WITH_CLI", "true".to_owned()));
     }
     for (name, path) in trust {
-        if !default_env_var(name, &path, persisted, inherited) && name == "SSL_CERT_DIR" {
+        if !default_env_var(name, &path, persisted, inherited)
+            && matches!(name, "SSL_CERT_DIR" | "REQUESTS_CA_BUNDLE")
+        {
             tracing::info!(
                 name,
                 "the image or project sets this name, so it is kept and clients using it do not trust the egress front door"
@@ -721,6 +731,7 @@ mod tests {
         config.interception = Some(codewire_access::Interception::new(None));
         let not_installed = managed_entries(&config);
         assert_eq!(value(&not_installed, "NODE_EXTRA_CA_CERTS"), None);
+        assert_eq!(value(&not_installed, "REQUESTS_CA_BUNDLE"), None);
         assert_eq!(value(&not_installed, "CODEX_CA_CERTIFICATE"), None);
 
         config.interception = config
@@ -732,11 +743,23 @@ mod tests {
             Some(HOSTED_EGRESS_TRUST_CA_PATH)
         );
         assert_eq!(
+            value(&installed, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
+        );
+        assert_eq!(value(&installed, "SSL_CERT_FILE"), None);
+        assert_eq!(value(&installed, "CURL_CA_BUNDLE"), None);
+        assert_eq!(
             value(&installed, "CODEX_CA_CERTIFICATE").as_deref(),
             Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
         );
 
-        let image = vec![("NODE_EXTRA_CA_CERTS".to_owned(), "/opt/corp.pem".to_owned())];
+        let image = vec![
+            ("NODE_EXTRA_CA_CERTS".to_owned(), "/opt/corp.pem".to_owned()),
+            (
+                "REQUESTS_CA_BUNDLE".to_owned(),
+                "/opt/corp-requests.pem".to_owned(),
+            ),
+        ];
         let project = vec!["CODEX_CA_CERTIFICATE=/opt/project.crt".to_owned()];
         let own = build_managed_process_env_from(&config, project, &[], "", image, "/bin/sh")
             .unwrap()
@@ -746,8 +769,44 @@ mod tests {
             Some("/opt/corp.pem")
         );
         assert_eq!(
+            value(&own, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some("/opt/corp-requests.pem")
+        );
+        assert_eq!(
             value(&own, "CODEX_CA_CERTIFICATE").as_deref(),
             Some("/opt/project.crt")
+        );
+
+        let project_requests = vec!["REQUESTS_CA_BUNDLE=/opt/project-requests.pem".to_owned()];
+        let from_project = build_managed_process_env_from(
+            &config,
+            project_requests,
+            &[],
+            "",
+            Vec::new(),
+            "/bin/sh",
+        )
+        .unwrap()
+        .entries;
+        assert_eq!(
+            value(&from_project, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some("/opt/project-requests.pem")
+        );
+
+        let command_override = vec!["REQUESTS_CA_BUNDLE=/opt/cmd-requests.pem".to_owned()];
+        let from_command = build_managed_process_env_from(
+            &config,
+            Vec::new(),
+            &command_override,
+            "",
+            Vec::new(),
+            "/bin/sh",
+        )
+        .unwrap()
+        .entries;
+        assert_eq!(
+            value(&from_command, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some("/opt/cmd-requests.pem")
         );
 
         let mut claude_only = selected_config(
@@ -759,6 +818,10 @@ mod tests {
             Some(codewire_access::Interception::new(None).with_hosted_ca_installed());
         let claude_only = managed_entries(&claude_only);
         assert!(value(&claude_only, "NODE_EXTRA_CA_CERTS").is_some());
+        assert_eq!(
+            value(&claude_only, "REQUESTS_CA_BUNDLE").as_deref(),
+            Some(HOSTED_EGRESS_TRUST_BUNDLE_PATH)
+        );
         assert_eq!(value(&claude_only, "CODEX_CA_CERTIFICATE"), None);
     }
 

@@ -73,6 +73,8 @@ pub mod stop_evidence;
 pub mod suspend;
 #[cfg(unix)]
 pub mod tailscale;
+#[cfg(target_os = "linux")]
+pub(crate) mod trust_bundle;
 #[cfg(unix)]
 pub mod unix_forward;
 #[cfg(unix)]

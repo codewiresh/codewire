@@ -2726,11 +2726,24 @@ above.
   `CODEX_CA_CERTIFICATE` names that bundle, unless the image or project sets
   the name (kept and logged, as for Node). Codex ignores the Node variable, and the bundle serves whether
   Codex adds the file to its roots or replaces them with it. Without it, every
-  intercepted Codex request fails its handshake (#5447). Only Git's
-  GitHub-scoped setting below also names the bundle. `SSL_CERT_FILE` is never
-  set: it replaces a trust store for every tool, so a CA the user adds after
-  boot would silently stop being trusted. The `SSL_CERT_DIR` below adds to
-  the store instead.
+  intercepted Codex request fails its handshake (#5447). `REQUESTS_CA_BUNDLE`
+  also names that bundle whenever a boot or hosted Sandbox has a front-door CA
+  (#7611), unless the image, project, or command sets `REQUESTS_CA_BUNDLE`
+  (kept and logged, as for Node): Python `requests` (and libraries built on it
+  such as `boto3`, `huggingface_hub`, `pip`, and `poetry`) defaults to
+  `certifi.where()` and ignores `SSL_CERT_DIR`. To keep post-boot
+  `update-ca-certificates` working for Python `requests` as well as for tools
+  using `SSL_CERT_DIR`, the workspace daemon dynamically refreshes the published
+  bundle atomically (reading `etc/ssl/certs/ca-certificates.crt` strictly inside
+  the workload root and appending the front-door CA) whenever the system bundle
+  changes after boot — both via an inotify watch on `etc/ssl/certs` and
+  synchronously before each process launch on writable trust mounts (on
+  rootless `gvisor` Pods `/codewire/run/egress-trust` is read-only and
+  `update-ca-certificates` cannot mutate `/etc/ssl/certs`). Only Git's
+  GitHub-scoped setting below and `CODEX_CA_CERTIFICATE` also name the bundle.
+  `SSL_CERT_FILE` is never set: it replaces a trust store for every tool, so a
+  CA the user adds after boot would silently stop being trusted. The
+  `SSL_CERT_DIR` below adds to the store instead.
   Nothing is mounted over the image's trust store and its layer is never
   written. A restored boot publishes from its own seed before the workspace
   thaws.
@@ -4716,9 +4729,10 @@ a Pod, so a live Pod is always on it.
   without a CA, the first file holds a comment and the bundle is absent. A
   trust that is not a CA certificate, or a file it can't write, stops the
   daemon before it serves. Every launch (a session, `cw exec`, the SSH it
-  serves) then names the CA as `NODE_EXTRA_CA_CERTS`, and the bundle as
-  `CODEX_CA_CERTIFICATE` while the Codex client is selected, never over an
-  image's or the project's own value. No placeholder appears in a log.
+  serves) then names the CA as `NODE_EXTRA_CA_CERTS`, the bundle as
+  `REQUESTS_CA_BUNDLE` (#7611), and the bundle as `CODEX_CA_CERTIFICATE` while
+  the Codex client is selected, never over an image's or the project's own
+  value. No placeholder appears in a log.
 - **Delivery follows the front door.** A hosted epoch that serves the
   Sandbox's front door delivers Claude and Codex logins with placeholders
   only, or refuses them; it never delivers a real login beside a front door,

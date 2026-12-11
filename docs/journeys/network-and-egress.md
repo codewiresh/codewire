@@ -1178,8 +1178,9 @@ request adds.
 
   ```sh
   cw --local exec --in egress-walk -- sh -c 'printenv NODE_EXTRA_CA_CERTS'
+  cw --local exec --in egress-walk -- sh -c 'printenv REQUESTS_CA_BUNDLE'
   cw --local exec --in egress-walk -- sh -c 'env | grep -c -E "^(ANTHROPIC|OPENAI)_BASE_URL=" || true'
-  cw --local exec --in egress-walk -- sh -c 'env | grep -E "^(SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|GIT_SSL_CAINFO)=" || true'
+  cw --local exec --in egress-walk -- sh -c 'env | grep -E "^(SSL_CERT_FILE|CURL_CA_BUNDLE|GIT_SSL_CAINFO)=" || true'
   ```
 
 - **Proof:**
@@ -1192,13 +1193,17 @@ request adds.
     to `off`, the line names the file that turned it off, and the JSON says
     `{"state": "off"}`;
   - **the guest trusts the boot's certificate authority, from the seed**
-    (#4809, #4884). With the switch on, the boot's seed carries the
-    authority's certificate, the guest publishes it as a read-only file, and
-    `NODE_EXTRA_CA_CERTS` names that file. Nothing else is set: no
-    `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` or
-    `GIT_SSL_CAINFO`, and, unless GitHub's hosts are bound (`agent-github`),
-    no `SSL_CERT_DIR`. The authority belongs to this boot alone, and its key
-    exists only in the front door process's memory, never on a disk and
+    (#4809, #4884, #7611). With the switch on, the boot's seed carries the
+    authority's certificate, the guest publishes it as a read-only file,
+    `NODE_EXTRA_CA_CERTS` names that file, and `REQUESTS_CA_BUNDLE` names the
+    published trust bundle (`/run/codewire-host/ca-certificates.crt`) so Python
+    `requests` / `certifi` workloads trust the front door without setting
+    `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, or `GIT_SSL_CAINFO`. When a user adds or
+    removes a CA via `update-ca-certificates` after boot, the daemon refreshes
+    the published bundle so Python `requests` trusts both user-added CAs and
+    the front door; an explicit image, project, or command `REQUESTS_CA_BUNDLE`
+    is kept (not yet observed). The authority belongs to this boot alone, and
+    its key exists only in the front door process's memory, never on a disk and
     never in the VM;
   - an image's own `NODE_EXTRA_CA_CERTS` is kept, and the boot log says
     Codewire set none. No other certificate variable is set, and the image's
@@ -2787,11 +2792,16 @@ Synthetic API-key and token-shape checks observed on Dev `77066b9dfb`
   - a new intercepted Sandbox has its CA at
     `/codewire/run/egress-trust/ca.pem` before anything runs, with the
     same digest as the certificate its binding stores. A session, `cw exec`
-    and SSH all name it as `NODE_EXTRA_CA_CERTS`, and the bundle beside it
-    as `CODEX_CA_CERTIFICATE` while Codex is selected. Node reaches an
-    intercepted host with no extra flags, and that host's issuer is the
-    Sandbox's CA. A Sandbox that is not intercepted has a comment there and
-    names nothing. An image's own `NODE_EXTRA_CA_CERTS` is kept (#6072);
+    and SSH all name it as `NODE_EXTRA_CA_CERTS`, name the bundle beside it as
+    `REQUESTS_CA_BUNDLE` (#7611), and name that bundle as `CODEX_CA_CERTIFICATE`
+    while Codex is selected. Node and Python `requests` (`uv run --with
+    requests python3 -c "import requests; requests.get(...)"`) reach an
+    intercepted or host-bound host with no extra flags, and that host's issuer
+    is the Sandbox's CA (Python `requests` + post-boot `update-ca-certificates`
+    + explicit `REQUESTS_CA_BUNDLE` override not yet observed). A Sandbox that
+    is not intercepted has a comment there and names nothing. An image's or
+    project's own `NODE_EXTRA_CA_CERTS` or `REQUESTS_CA_BUNDLE` is kept (#6072,
+    #7611);
   - no CA key is on a node: `cw-egress` holds only certificates for the
     hosts the Sandbox's credentials bind, each valid for at most an hour;
   - with the credential service unreachable past a certificate's life,
