@@ -178,9 +178,7 @@ pub(super) async fn create_or_resume_direct_cold(
     let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
     let mut opts = render_cfg.environment(intent)?;
     let is_resume = has_resumable_direct_cold_slot(backend);
-    let has_credentials = opts.credential_runtime.is_some()
-        || !env.project_spec.secrets.is_empty()
-        || env.project_spec.credentials.is_some();
+    let has_credentials = oci_cache_blocked_by_credentials(&env.project_spec);
     let oci_cache_hit = if !is_resume
         && let Some(cached_snapshot) =
             resolve_oci_image_cache_snapshot(&ctx.pool, ns, &opts, has_credentials).await
@@ -1179,6 +1177,14 @@ where
     }
 }
 
+/// Returns true when the environment declares per-environment secrets or
+/// credential bindings, which opt out of the shared public OCI image cache.
+/// Cluster-wide `opts.credential_runtime` configuration is present on every
+/// hosted sandbox regardless of whether the sandbox itself uses credentials.
+fn oci_cache_blocked_by_credentials(spec: &codewire_project::ProjectSpec) -> bool {
+    !spec.secrets.is_empty() || spec.credentials.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,5 +1590,28 @@ mod tests {
         )));
         // Existing-volume oci-pull Pods (snapshot restore) skip Phase 1 and may still early-bind.
         assert!(pod_bindable_direct_cold(&make_oci_pod("existing", false)));
+        // OCI image cache hits skip Phase 1 and may early-bind even with CODEWIRE_VM_STATE=new.
+        assert!(pod_bindable_direct_cold_with_cache(
+            &make_oci_pod(POD_RUNTIME_VM_STATE_NEW, false),
+            true
+        ));
+    }
+
+    #[test]
+    fn oci_cache_blocked_by_credentials_ignores_cluster_runtime_and_blocks_secrets_or_creds() {
+        let plain = codewire_project::ProjectSpec::default();
+        assert!(!oci_cache_blocked_by_credentials(&plain));
+
+        let mut with_secret = codewire_project::ProjectSpec::default();
+        with_secret.secrets.project = "demo".to_owned();
+        assert!(oci_cache_blocked_by_credentials(&with_secret));
+
+        let with_creds = codewire_project::ProjectSpec {
+            credentials: Some(codewire_project::CredentialBinding {
+                profile: "platform:default".to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert!(oci_cache_blocked_by_credentials(&with_creds));
     }
 }
