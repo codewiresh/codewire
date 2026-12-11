@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_daemon_bridge::desktop::DesktopCall;
 use codewire_daemon_proto::DAEMON_CAPABILITY_DESKTOP_VNC;
 use codewire_daemon_proto::daemon::v1 as daemon;
@@ -60,8 +60,8 @@ struct BrowserSessionRow {
     headless: bool,
     viewport_width: i32,
     viewport_height: i32,
-    created_at: DateTime<Utc>,
-    shutdown_at: Option<DateTime<Utc>>,
+    created_at: Option<NaiveDateTime>,
+    shutdown_at: Option<NaiveDateTime>,
     ended_at: Option<DateTime<Utc>>,
     end_reason: Option<String>,
     labels: sqlx::types::Json<Labels>,
@@ -624,8 +624,14 @@ fn proto_browser_session(row: BrowserSessionRow) -> proto::BrowserSession {
         headless: row.headless,
         viewport_width: row.viewport_width,
         viewport_height: row.viewport_height,
-        created_at: Some(datetime_to_timestamp(row.created_at)).into(),
-        expires_at: row.shutdown_at.map(datetime_to_timestamp).into(),
+        created_at: row
+            .created_at
+            .map(|ts| datetime_to_timestamp(ts.and_utc()))
+            .into(),
+        expires_at: row
+            .shutdown_at
+            .map(|ts| datetime_to_timestamp(ts.and_utc()))
+            .into(),
         ended_at: row.ended_at.map(datetime_to_timestamp).into(),
         labels: row.labels.0.into_iter().collect(),
         ..Default::default()

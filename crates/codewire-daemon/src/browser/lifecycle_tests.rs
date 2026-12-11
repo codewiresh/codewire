@@ -374,8 +374,50 @@ async fn invalid_options_are_refused_before_launching() {
 #[test]
 fn chunked_http_ok_body_is_decoded_and_oversize_rejected() {
     let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
-    assert_eq!(parse_http_ok_body(raw, 64).unwrap(), br#"{"a":1}"#);
-    assert!(parse_http_ok_body(raw, 4).is_none());
+    assert_eq!(
+        parse_http_ok_body(raw, 64, false).unwrap().unwrap(),
+        br#"{"a":1}"#
+    );
+    assert!(parse_http_ok_body(raw, 4, true).is_err());
     let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}";
-    assert!(parse_http_ok_body(not_found, 64).is_none());
+    assert!(parse_http_ok_body(not_found, 64, false).is_err());
+}
+
+#[tokio::test]
+async fn read_http_ok_response_completes_without_eof_on_keep_alive_server() {
+    let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        let _ = server_io.read(&mut buf).await.unwrap();
+        let body = r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/test"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length:{}\r\nContent-Type:application/json; charset=UTF-8\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        server_io.write_all(response.as_bytes()).await.unwrap();
+        server_io.flush().await.unwrap();
+        // Hold the socket open like Chromium 156 ignoring Connection: close.
+        let _ = done_rx.await;
+    });
+
+    let body = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_http_ok_response(
+            &mut client_io,
+            b"GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nConnection: close\r\n\r\n",
+            4096,
+        ),
+    )
+    .await
+    .expect("keep-alive HTTP/1.1 response must not wait for TCP EOF")
+    .unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("/devtools/browser/test")
+    );
+    let _ = done_tx.send(());
+    server.await.unwrap();
 }

@@ -421,21 +421,30 @@ where
             .await
             .map_err(|_| End::DiscoveryFailed)?;
         if n == 0 {
-            break;
+            return parse_cdp_version_http_response(&raw, true)
+                .and_then(|opt| opt.ok_or(End::DiscoveryFailed));
         }
         if raw.len().saturating_add(n) > MAX_JSON_VERSION_BYTES {
             return Err(End::DiscoveryFailed);
         }
         raw.extend_from_slice(&buf[..n]);
+        // Chromium's CDP HTTP server ignores `Connection: close` on HTTP/1.1
+        // and keeps the socket open after sending `Content-Length` bytes, so
+        // stop reading as soon as a framed response is complete.
+        if let Some(ws_path) = parse_cdp_version_http_response(&raw, false)? {
+            return Ok(ws_path);
+        }
     }
-    parse_cdp_version_http_response(&raw)
 }
 
-fn parse_cdp_version_http_response(raw: &[u8]) -> Result<String, End> {
-    let header_end = raw
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .ok_or(End::DiscoveryFailed)?;
+fn parse_cdp_version_http_response(raw: &[u8], eof: bool) -> Result<Option<String>, End> {
+    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return if eof {
+            Err(End::DiscoveryFailed)
+        } else {
+            Ok(None)
+        };
+    };
     let headers_str = std::str::from_utf8(&raw[..header_end]).map_err(|_| End::DiscoveryFailed)?;
     let mut lines = headers_str.split("\r\n");
     let status_line = lines.next().ok_or(End::DiscoveryFailed)?;
@@ -444,24 +453,59 @@ fn parse_cdp_version_http_response(raw: &[u8]) -> Result<String, End> {
     if !status_ok {
         return Err(End::DiscoveryFailed);
     }
-    let chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.trim().eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.parse::<usize>().map_err(|_| End::DiscoveryFailed)?;
+            if parsed > MAX_JSON_VERSION_BYTES {
+                return Err(End::DiscoveryFailed);
+            }
+            if let Some(existing) = content_length
+                && existing != parsed
+            {
+                return Err(End::DiscoveryFailed);
+            }
+            content_length = Some(parsed);
+        }
+    }
     let body_slice = &raw[header_end + 4..];
     let decoded;
     let body = if chunked {
-        decoded = decode_chunked_body(body_slice).ok_or(End::DiscoveryFailed)?;
-        decoded.as_slice()
-    } else {
+        match decode_chunked_body(body_slice) {
+            Some(bytes) => {
+                decoded = bytes;
+                decoded.as_slice()
+            }
+            None if eof => return Err(End::DiscoveryFailed),
+            None => return Ok(None),
+        }
+    } else if let Some(expected) = content_length {
+        if body_slice.len() >= expected {
+            &body_slice[..expected]
+        } else if eof {
+            return Err(End::DiscoveryFailed);
+        } else {
+            return Ok(None);
+        }
+    } else if eof {
         body_slice
+    } else {
+        return Ok(None);
     };
     let parsed: CdpVersionResponse =
         serde_json::from_slice(body).map_err(|_| End::DiscoveryFailed)?;
     extract_cdp_browser_ws_path(&parsed.web_socket_debugger_url, BROWSER_DEBUG_PORT)
-        .map(str::to_owned)
+        .map(|path| Some(path.to_owned()))
         .ok_or(End::DiscoveryFailed)
 }
 
@@ -740,18 +784,22 @@ mod tests {
         let valid = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
             {\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/550e8400-e29b-41d4-a716-446655440000\"}";
         assert_eq!(
-            parse_cdp_version_http_response(valid).unwrap(),
+            parse_cdp_version_http_response(valid, true)
+                .unwrap()
+                .unwrap(),
             "/devtools/browser/550e8400-e29b-41d4-a716-446655440000"
         );
 
-        // Chunked encoding support.
+        // Chunked encoding support (completes even before EOF).
         let body = "{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/abc-123\"}";
         let chunked = format!(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
             body.len()
         );
         assert_eq!(
-            parse_cdp_version_http_response(chunked.as_bytes()).unwrap(),
+            parse_cdp_version_http_response(chunked.as_bytes(), false)
+                .unwrap()
+                .unwrap(),
             "/devtools/browser/abc-123"
         );
 
@@ -759,7 +807,7 @@ mod tests {
         let ssrf_host = b"HTTP/1.1 200 OK\r\n\r\n\
             {\"webSocketDebuggerUrl\":\"ws://169.254.169.254:9222/devtools/browser/abc\"}";
         assert_eq!(
-            parse_cdp_version_http_response(ssrf_host).unwrap_err(),
+            parse_cdp_version_http_response(ssrf_host, true).unwrap_err(),
             End::DiscoveryFailed
         );
 
@@ -767,7 +815,7 @@ mod tests {
         let ssrf_port = b"HTTP/1.1 200 OK\r\n\r\n\
             {\"webSocketDebuggerUrl\":\"ws://127.0.0.1:5901/devtools/browser/abc\"}";
         assert_eq!(
-            parse_cdp_version_http_response(ssrf_port).unwrap_err(),
+            parse_cdp_version_http_response(ssrf_port, true).unwrap_err(),
             End::DiscoveryFailed
         );
 
@@ -775,7 +823,7 @@ mod tests {
         let traversal = b"HTTP/1.1 200 OK\r\n\r\n\
             {\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/../page/1\"}";
         assert_eq!(
-            parse_cdp_version_http_response(traversal).unwrap_err(),
+            parse_cdp_version_http_response(traversal, true).unwrap_err(),
             End::DiscoveryFailed
         );
     }
@@ -887,5 +935,34 @@ mod tests {
         assert_eq!(end, End::BrowserEnded);
         assert!(activity_count.load(std::sync::atomic::Ordering::Relaxed) >= 4);
         guest_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn discover_cdp_ws_path_completes_without_eof_on_keep_alive_stream() {
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server_io.read(&mut req_buf).await.unwrap();
+            let body =
+                r#"{"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/keepalive-id"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length:{}\r\nContent-Type:application/json; charset=UTF-8\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            server_io.write_all(resp.as_bytes()).await.unwrap();
+            server_io.flush().await.unwrap();
+            // Intentionally hold socket open (like Chromium 156 ignoring Connection: close)
+            let _ = done_rx.await;
+        });
+
+        let path = tokio::time::timeout(Duration::from_secs(2), discover_cdp_ws_path(client_io))
+            .await
+            .expect("discovery must not wait for TCP EOF when Content-Length is satisfied")
+            .unwrap();
+        assert_eq!(path, "/devtools/browser/keepalive-id");
+        let _ = done_tx.send(());
+        server_task.await.unwrap();
     }
 }

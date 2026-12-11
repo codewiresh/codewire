@@ -490,7 +490,6 @@ impl Browser {
         let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-        let max_total = MAX_HEADER_BYTES.saturating_add(max_body);
         tokio::time::timeout(PROBE_TIMEOUT, async {
             let mut stream = self
                 .inner
@@ -498,21 +497,7 @@ impl Browser {
                 .connect(&self.inner.config, target)
                 .await
                 .map_err(|_| ())?;
-            stream.write_all(request.as_bytes()).await.map_err(|_| ())?;
-            stream.flush().await.map_err(|_| ())?;
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let read = stream.read(&mut chunk).await.map_err(|_| ())?;
-                if read == 0 {
-                    break;
-                }
-                if raw.len().saturating_add(read) > max_total {
-                    return Err(());
-                }
-                raw.extend_from_slice(&chunk[..read]);
-            }
-            parse_http_ok_body(&raw, max_body).ok_or(())
+            read_http_ok_response(&mut stream, request.as_bytes(), max_body).await
         })
         .await
         .map_err(|_| ())?
@@ -540,30 +525,104 @@ impl Browser {
     }
 }
 
-fn parse_http_ok_body(raw: &[u8], max_body: usize) -> Option<Vec<u8>> {
-    let header_end = raw.windows(4).position(|window| window == b"\r\n\r\n")?;
-    let header_text = std::str::from_utf8(&raw[..header_end]).ok()?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next()?;
-    let mut status_parts = status_line.split_whitespace();
-    let version = status_parts.next()?;
-    let code = status_parts.next()?;
-    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || code != "200" {
-        return None;
+async fn read_http_ok_response<S>(
+    stream: &mut S,
+    request: &[u8],
+    max_body: usize,
+) -> Result<Vec<u8>, ()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream.write_all(request).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())?;
+    let max_total = MAX_HEADER_BYTES.saturating_add(max_body);
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut chunk).await.map_err(|_| ())?;
+        if read == 0 {
+            return parse_http_ok_body(&raw, max_body, true).and_then(|opt| opt.ok_or(()));
+        }
+        if raw.len().saturating_add(read) > max_total {
+            return Err(());
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        // Chromium's CDP HTTP server ignores `Connection: close` on HTTP/1.1
+        // and keeps the socket open after sending `Content-Length` bytes, so
+        // return as soon as a framed response is complete.
+        if let Some(body) = parse_http_ok_body(&raw, max_body, false)? {
+            return Ok(body);
+        }
     }
-    let chunked = lines.any(|line| {
-        line.split_once(':').is_some_and(|(name, value)| {
-            name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-        })
-    });
+}
+
+fn parse_http_ok_body(raw: &[u8], max_body: usize, eof: bool) -> Result<Option<Vec<u8>>, ()> {
+    let Some(header_end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        if eof || raw.len() > MAX_HEADER_BYTES {
+            return Err(());
+        }
+        return Ok(None);
+    };
+    if header_end > MAX_HEADER_BYTES {
+        return Err(());
+    }
+    let header_text = std::str::from_utf8(&raw[..header_end]).map_err(|_| ())?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().ok_or(())?;
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next().ok_or(())?;
+    let code = status_parts.next().ok_or(())?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") || code != "200" {
+        return Err(());
+    }
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed = value.parse::<usize>().map_err(|_| ())?;
+            if parsed > max_body {
+                return Err(());
+            }
+            if let Some(existing) = content_length
+                && existing != parsed
+            {
+                return Err(());
+            }
+            content_length = Some(parsed);
+        }
+    }
     let body = &raw[header_end + 4..];
     if chunked {
-        decode_chunked_body(body, max_body)
-    } else if body.len() <= max_body {
-        Some(body.to_vec())
+        match decode_chunked_body(body, max_body) {
+            Some(decoded) => Ok(Some(decoded)),
+            None if eof => Err(()),
+            None => Ok(None),
+        }
+    } else if let Some(expected) = content_length {
+        if body.len() >= expected {
+            Ok(Some(body[..expected].to_vec()))
+        } else if eof {
+            Err(())
+        } else {
+            Ok(None)
+        }
+    } else if eof {
+        if body.len() <= max_body {
+            Ok(Some(body.to_vec()))
+        } else {
+            Err(())
+        }
     } else {
-        None
+        Ok(None)
     }
 }
 

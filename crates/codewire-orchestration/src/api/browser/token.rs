@@ -1,7 +1,7 @@
 //! Minting authenticated `cwb_` CDP WebSocket connect URLs for a running
 //! Sandbox (`docs/dev/SANDBOX-BROWSER.md`, #7566).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use codewire_server_core::auth::{AuthUser, CredentialContext, OAuthBearerAuthority};
 use codewire_server_core::browser_cdp_token::{
     BrowserCdpTokenClaims, clamped_expiry, credential_ref_from_context, mint_browser_cdp_token,
@@ -22,7 +22,7 @@ pub(crate) struct MintedConnectUrl {
 struct LiveBrowserTargetRow {
     pod_uid: String,
     environment_operation_generation: i64,
-    shutdown_at: Option<DateTime<Utc>>,
+    shutdown_at: Option<NaiveDateTime>,
 }
 
 /// Converts the configured `FRONTEND_URL` (e.g. `https://codewire.sh` or
@@ -109,7 +109,7 @@ pub(crate) async fn mint_browser_connect_url_for_environment(
     })?;
 
     let iat = unix_now_secs();
-    let exp = clamped_expiry(iat, row.shutdown_at.map(|ts| ts.timestamp()));
+    let exp = clamped_expiry(iat, row.shutdown_at.map(|ts| ts.and_utc().timestamp()));
     let claims = BrowserCdpTokenClaims {
         v: 1,
         org: org_id.to_owned(),
