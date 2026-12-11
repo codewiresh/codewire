@@ -27,7 +27,7 @@ use super::super::start_timing::{
 use super::super::warm_pool::notify_direct_pool_refill;
 use super::super::workspace_binding::{
     BindingRecord, CapturedBootstrap, WriteOutcome, fast_bind::record_bind_log_in_tx,
-    pod_scope_capture, wake_bound_standard_pod, write_binding,
+    pod_scope_capture, wake_bound_standard_pod, write_binding_with_plain_interception,
 };
 use super::{
     ACCESS_READY_STARTED_MESSAGE, CREATE_MUTATION_STATES, CreateHandover, SandboxWorkerCfg,
@@ -221,41 +221,58 @@ async fn execute_leased_direct_warm_create(
     let slot_org_id = leased.org_id.clone();
     let op_generation = authority.operation_generation();
     let already_stamped = leased.already_stamped;
-    let pre_bind_access = await_external_mutation(async {
+    let (patched_pod_broker, pre_bind_access) = await_external_mutation(async {
         let patch_fut = async {
             if already_stamped {
-                Ok(())
+                Ok(false)
             } else {
                 let patched_pod =
                     patch_direct_pod_identity(kube, &slot_ns, &slot_pod_name, &patch_body).await?;
-                match crate::runtime::kubernetes::observation::member_facts(&patched_pod) {
-                    Ok(facts) => {
-                        let expected = DirectPodAttestationExpectation {
-                            namespace: &slot_ns,
-                            pod_name: &slot_pod_name,
-                            pod_uid: &slot_pod_uid,
-                            pod_ip: &slot_pod_ip,
-                            environment_id: env_id,
-                            organization_id: &slot_org_id,
-                            operation_generation: op_generation,
-                        };
-                        runtime.observe_patched_direct_pod_attestation(&expected, &facts);
-                    }
-                    Err(_) => {
-                        runtime.invalidate_pod_name_attestation(&slot_ns, &slot_pod_name);
-                    }
-                }
-                Ok(())
+                let is_broker =
+                    match crate::runtime::kubernetes::observation::member_facts(&patched_pod) {
+                        Ok(facts) => {
+                            let is_broker = facts
+                                .labels
+                                .get(crate::egress::admission::EGRESS_MODE_LABEL)
+                                .map(String::as_str)
+                                == Some(crate::egress::admission::EGRESS_MODE_BROKER);
+                            let expected = DirectPodAttestationExpectation {
+                                namespace: &slot_ns,
+                                pod_name: &slot_pod_name,
+                                pod_uid: &slot_pod_uid,
+                                pod_ip: &slot_pod_ip,
+                                environment_id: env_id,
+                                organization_id: &slot_org_id,
+                                operation_generation: op_generation,
+                            };
+                            runtime.observe_patched_direct_pod_attestation(&expected, &facts);
+                            is_broker
+                        }
+                        Err(_) => {
+                            runtime.invalidate_pod_name_attestation(&slot_ns, &slot_pod_name);
+                            false
+                        }
+                    };
+                Ok(is_broker)
             }
         };
         let access_fut = ensure_direct_slot_access(runtime, &placement, intent, leased.resumed);
-        let ((), pre_bind_access) = tokio::try_join!(patch_fut, access_fut)?;
-        Ok(pre_bind_access)
+        let (is_broker, pre_bind_access) = tokio::try_join!(patch_fut, access_fut)?;
+        Ok((is_broker, pre_bind_access))
     })
     .await?;
 
     let (proven_pod_uid, gateway_elapsed, daemon_read, post_bind_access) =
-        commit_binding_and_prove(ctx, authority, &placement, intent, &leased, profile).await?;
+        commit_binding_and_prove(
+            ctx,
+            authority,
+            &placement,
+            intent,
+            &leased,
+            profile,
+            patched_pod_broker,
+        )
+        .await?;
 
     let handover = finalize_direct_create(
         authority,
@@ -456,6 +473,7 @@ async fn lease_or_resume_direct_slot(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_binding_and_prove(
     ctx: &WorkerContext,
     authority: &ActivityAuthority,
@@ -463,6 +481,7 @@ async fn commit_binding_and_prove(
     intent: &RenderingIntent,
     leased: &LeasedDirectSlot,
     profile: StartProfile,
+    patched_pod_broker: bool,
 ) -> anyhow::Result<(String, Duration, DirectDaemonRead, PostBindAccess)> {
     let slot = &leased.slot;
     let env_id = intent.identity.environment_id.as_str();
@@ -498,6 +517,12 @@ async fn commit_binding_and_prove(
     };
     let captured =
         pod_scope_capture(&locked_env).unwrap_or_else(|| leased.initial_bootstrap.clone());
+    let predecide_plain_interception = can_predecide_plain_warm_interception(
+        patched_pod_broker,
+        ctx.sandbox_cfg.hosted_egress.enabled,
+        &locked_env,
+        &captured,
+    );
     let record = BindingRecord {
         environment_id: env_id.to_owned(),
         organization_id: locked_env.org_id.clone(),
@@ -512,7 +537,9 @@ async fn commit_binding_and_prove(
         managed_credential_clients: captured.managed_credential_clients,
         credential_scope: WorkspaceCredentialScope::Pod,
     };
-    let outcome = write_binding(&mut tx, &record).await?;
+    let outcome =
+        write_binding_with_plain_interception(&mut tx, &record, predecide_plain_interception)
+            .await?;
     let bind_milestone = if outcome == WriteOutcome::Recorded {
         record_bind_log_in_tx(&mut tx, &locked_env, StartPath::Warm, bind_started).await?
     } else {
@@ -672,6 +699,27 @@ async fn finalize_direct_create(
         );
     }
     Ok(Some(handover))
+}
+
+/// Whether a freshly leased broker-mode direct warm-Pod create carries zero
+/// secret sources, zero credentials, and zero intercepted managed clients, so
+/// TX2 may atomically pre-populate `interception` + `bound_secrets = []` from
+/// the Pod's already-recorded warm-pool trust and front-door host rows (#7140).
+fn can_predecide_plain_warm_interception(
+    patched_pod_broker: bool,
+    hosted_egress_enabled: bool,
+    env: &EnvironmentRow,
+    captured: &CapturedBootstrap,
+) -> bool {
+    patched_pod_broker
+        && hosted_egress_enabled
+        && env.project_spec.secrets.is_empty()
+        && env.project_spec.credentials.is_none()
+        && captured.projection_selection_sha256.is_none()
+        && codewire_access::WorkspaceBindingClients::decode(&captured.managed_credential_clients)
+            .is_ok_and(|clients| {
+                clients.intercepted == codewire_access::ManagedCredentialClients::default()
+            })
 }
 
 async fn patch_direct_pod_identity(
@@ -1555,5 +1603,77 @@ mod tests {
                 (Some("shutdown_at"), "completed"),
             ]
         );
+    }
+
+    #[test]
+    fn plain_warm_interception_predecision_fails_closed_on_secrets_credentials_or_non_broker() {
+        let plain_env = direct_env("creating", true);
+        let plain_captured = CapturedBootstrap {
+            operation_generation: 1,
+            projection_selection_sha256: None,
+            managed_credential_clients: codewire_access::WorkspaceBindingClients::default()
+                .encode(),
+        };
+
+        assert!(can_predecide_plain_warm_interception(
+            true,
+            true,
+            &plain_env,
+            &plain_captured,
+        ));
+        assert!(!can_predecide_plain_warm_interception(
+            false,
+            true,
+            &plain_env,
+            &plain_captured,
+        ));
+        assert!(!can_predecide_plain_warm_interception(
+            true,
+            false,
+            &plain_env,
+            &plain_captured,
+        ));
+
+        let mut env_with_secret = plain_env.clone();
+        env_with_secret.project_spec.secrets.environment = "env-secret".into();
+        assert!(!can_predecide_plain_warm_interception(
+            true,
+            true,
+            &env_with_secret,
+            &plain_captured,
+        ));
+
+        let mut env_with_creds = plain_env.clone();
+        env_with_creds.project_spec.credentials = Some(codewire_project::CredentialBinding {
+            profile: "p".into(),
+        });
+        assert!(!can_predecide_plain_warm_interception(
+            true,
+            true,
+            &env_with_creds,
+            &plain_captured,
+        ));
+
+        let captured_with_digest = CapturedBootstrap {
+            projection_selection_sha256: Some("a".repeat(64)),
+            ..plain_captured.clone()
+        };
+        assert!(!can_predecide_plain_warm_interception(
+            true,
+            true,
+            &plain_env,
+            &captured_with_digest,
+        ));
+
+        let captured_with_client = CapturedBootstrap {
+            managed_credential_clients: "invalid-clients-encoding".into(),
+            ..plain_captured
+        };
+        assert!(!can_predecide_plain_warm_interception(
+            true,
+            true,
+            &plain_env,
+            &captured_with_client,
+        ));
     }
 }

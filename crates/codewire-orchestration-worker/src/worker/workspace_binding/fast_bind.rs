@@ -219,14 +219,37 @@ pub(super) async fn resolve_backend_facts(
 pub(super) async fn insert_fresh_binding_and_notify(
     tx: &mut sqlx::PgConnection,
     record: &super::BindingRecord,
+    predecide_plain_interception: bool,
 ) -> anyhow::Result<bool> {
     let inserted: Option<(String,)> = sqlx::query_as(
-        r#"WITH ins AS (
+        r#"WITH predecided AS (
+               SELECT t.ca_given AS interception
+                 FROM sandbox_pod_interception_trust t
+                WHERE $13::bool
+                  AND t.pod_uid = $1
+                  AND NOT EXISTS (
+                      SELECT 1 FROM platform_environment_access_bindings b
+                       WHERE b.environment_id = $2
+                  )
+                  AND (
+                      NOT t.ca_given
+                      OR EXISTS (
+                          SELECT 1 FROM sandbox_pod_front_door_hosts f
+                           WHERE f.pod_uid = $1
+                      )
+                  )
+           ),
+           ins AS (
                INSERT INTO sandbox_workspace_bindings
                    (pod_uid, environment_id, namespace, pod_name, claim_uid, sandbox_uid,
                     workspace_pvc_uid, operation_generation, projection_selection_sha256,
-                    managed_credential_clients, credential_scope)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                    managed_credential_clients, credential_scope,
+                    interception, bound_secrets)
+               VALUES (
+                   $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                   (SELECT interception FROM predecided),
+                   CASE WHEN EXISTS (SELECT 1 FROM predecided) THEN '[]'::jsonb ELSE NULL END
+               )
                ON CONFLICT (pod_uid) DO NOTHING
                RETURNING pod_uid
            ),
@@ -268,6 +291,7 @@ pub(super) async fn insert_fresh_binding_and_notify(
     .bind(&record.managed_credential_clients)
     .bind(record.credential_scope.as_str())
     .bind(crate::workspace_binding::WORKSPACE_BINDINGS_CHANNEL)
+    .bind(predecide_plain_interception)
     .fetch_optional(&mut *tx)
     .await?;
     Ok(inserted.is_some())

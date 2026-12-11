@@ -46,15 +46,37 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const DIRECT_RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 
 static DIRECT_POOL_REFILL_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static DIRECT_POOL_LAST_LEASE_EPOCH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn direct_pool_refill_notify() -> &'static tokio::sync::Notify {
     DIRECT_POOL_REFILL_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
+fn epoch_millis_now() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// Wake the local leader's direct warm-pool reconciler right after a create
-/// leases a slot so refill begins immediately.
+/// leases a slot so refill begins once any active burst quiets down.
 pub(crate) fn notify_direct_pool_refill() {
+    DIRECT_POOL_LAST_LEASE_EPOCH_MS.store(epoch_millis_now(), std::sync::atomic::Ordering::Relaxed);
     direct_pool_refill_notify().notify_one();
+}
+
+fn direct_lease_recently_active(quiet: Duration) -> bool {
+    let last = DIRECT_POOL_LAST_LEASE_EPOCH_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    let quiet_ms = u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX);
+    epoch_millis_now().saturating_sub(last) < quiet_ms
 }
 /// How long a starting replica waits for its own revision's pools before it
 /// reports ready anyway, so a release never stalls on a pool (#3572).
@@ -183,7 +205,16 @@ async fn run_direct_warm_pool_loop(
     loop {
         let mut run_legacy_drain = false;
         tokio::select! {
-            _ = ticker.tick() => {}
+            _ = ticker.tick() => {
+                if direct_lease_recently_active(DIRECT_REFILL_DEBOUNCE_QUIET) {
+                    debounce_refill_notification(
+                        refill,
+                        DIRECT_REFILL_DEBOUNCE_QUIET,
+                        DIRECT_REFILL_DEBOUNCE_MAX,
+                    )
+                    .await;
+                }
+            }
             _ = refill.notified() => {
                 debounce_refill_notification(
                     refill,

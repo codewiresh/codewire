@@ -20,27 +20,35 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const LIST_PAGE: u32 = 500;
 
 /// Records `ca_given` for `pod_uid` unless something is recorded already, and
-/// answers what is recorded. Two statements in one transaction: the insert
-/// waits for a concurrent first writer of the same Pod to commit, and the
-/// read, under a new snapshot, then sees its row.
+/// answers what is recorded.
+///
+/// Uses a single-RTT CTE for the common case (fresh insert or already-committed
+/// row) and falls back to a fresh `SELECT` under a new snapshot when a
+/// concurrent first writer commits while `ON CONFLICT DO NOTHING` is waiting.
 pub async fn record(pool: &PgPool, pod_uid: &str, ca_given: bool) -> Result<bool, sqlx::Error> {
-    let mut transaction = pool.begin().await?;
-    sqlx::query(
-        "INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given) VALUES ($1, $2) \
-         ON CONFLICT (pod_uid) DO NOTHING",
+    if let Some(recorded) = sqlx::query_scalar(
+        "WITH ins AS ( \
+             INSERT INTO sandbox_pod_interception_trust (pod_uid, ca_given) \
+             VALUES ($1, $2) \
+             ON CONFLICT (pod_uid) DO NOTHING \
+             RETURNING ca_given \
+         ) \
+         SELECT ca_given FROM ins \
+         UNION ALL \
+         SELECT ca_given FROM sandbox_pod_interception_trust WHERE pod_uid = $1 \
+         LIMIT 1",
     )
     .bind(pod_uid)
     .bind(ca_given)
-    .execute(&mut *transaction)
-    .await?;
-    let recorded = sqlx::query_scalar(
-        "SELECT ca_given FROM sandbox_pod_interception_trust WHERE pod_uid = $1",
-    )
-    .bind(pod_uid)
-    .fetch_one(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-    Ok(recorded)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(recorded);
+    }
+    sqlx::query_scalar("SELECT ca_given FROM sandbox_pod_interception_trust WHERE pod_uid = $1")
+        .bind(pod_uid)
+        .fetch_one(pool)
+        .await
 }
 
 /// Every Pod UID `pods` holds, from one complete, paged list. A failed page,

@@ -173,6 +173,19 @@ pub(crate) async fn write_binding(
     tx: &mut PgConnection,
     record: &BindingRecord,
 ) -> anyhow::Result<WriteOutcome> {
+    write_binding_with_plain_interception(tx, record, false).await
+}
+
+/// Like [`write_binding`], additionally allowing a plain direct warm-Pod
+/// create (zero secret sources, zero intercepted clients, zero access profile
+/// bindings, broker mode) to pre-populate `interception` and `bound_secrets = []`
+/// from the Pod's already-recorded warm-pool trust and front-door rows so
+/// waking `EgressService.Admit` and `BindWorkspace` never race or block (#7140).
+pub(crate) async fn write_binding_with_plain_interception(
+    tx: &mut PgConnection,
+    record: &BindingRecord,
+    predecide_plain_interception: bool,
+) -> anyhow::Result<WriteOutcome> {
     let backend: Option<LockedBackendRow> = sqlx::query_as(
         "SELECT b.namespace, b.sandbox_claim_uid, e.org_id, b.pod_uid, b.workspace_pvc_uid,
                 EXISTS(SELECT 1 FROM sandbox_workspace_bindings sb
@@ -243,7 +256,13 @@ pub(crate) async fn write_binding(
                 .execute(&mut *tx)
                 .await?;
             }
-            if !fast_bind::insert_fresh_binding_and_notify(&mut *tx, record).await? {
+            if !fast_bind::insert_fresh_binding_and_notify(
+                &mut *tx,
+                record,
+                predecide_plain_interception,
+            )
+            .await?
+            {
                 // A concurrent insert won; the caller's transaction rolls back.
                 return Err(WriteRefused::BoundElsewhere.into());
             }

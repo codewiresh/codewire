@@ -1193,16 +1193,26 @@ impl EgressService for EgressConnectService {
                 if let Some(binding_ref) = &binding {
                     tracing::Span::current()
                         .record("environment_id", binding_ref.environment_id.as_str());
-                    let (lockdown_res, assignment_res) = tokio::join!(
-                        self.state.lockdown_applied(&guest, &facts, binding_ref),
-                        self.state.assignment_with_bound_hosts(binding.clone()),
-                    );
-                    lockdown_res?;
-                    let ca_certificate_der = self
-                        .state
-                        .interception_ca(&guest, &facts, binding.as_ref())
-                        .await?;
-                    (ca_certificate_der, assignment_res?)
+                    if binding_ref.interception.is_some() {
+                        let (lockdown_res, assignment_res, ca_res) = tokio::join!(
+                            self.state.lockdown_applied(&guest, &facts, binding_ref),
+                            self.state.assignment_with_bound_hosts(binding.clone()),
+                            self.state.interception_ca(&guest, &facts, binding.as_ref()),
+                        );
+                        lockdown_res?;
+                        (ca_res?, assignment_res?)
+                    } else {
+                        let (lockdown_res, assignment_res) = tokio::join!(
+                            self.state.lockdown_applied(&guest, &facts, binding_ref),
+                            self.state.assignment_with_bound_hosts(binding.clone()),
+                        );
+                        lockdown_res?;
+                        let ca_certificate_der = self
+                            .state
+                            .interception_ca(&guest, &facts, binding.as_ref())
+                            .await?;
+                        (ca_certificate_der, assignment_res?)
+                    }
                 } else {
                     tokio::try_join!(
                         self.state.interception_ca(&guest, &facts, binding.as_ref()),
