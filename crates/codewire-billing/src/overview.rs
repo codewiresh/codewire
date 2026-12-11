@@ -380,6 +380,19 @@ async fn credit_overview(
     } else {
         balance
     };
+    let effective_exhausted_at = match exhausted_at {
+        Some(marked_at) if enforcement.is_on() && !unmetered && effective_balance <= 0 => {
+            match crate::credit::re_exhausted_at_for_org(pool, org_id, marked_at).await {
+                Ok(Some(re_exhausted)) => Some(re_exhausted),
+                Ok(None) => Some(marked_at),
+                Err(error) => {
+                    tracing::warn!(org_id, %error, "credit overview: re-exhaustion lookup failed");
+                    Some(marked_at)
+                }
+            }
+        }
+        other => other,
+    };
     Ok(CreditOverview {
         balance_nano_eur: balance,
         rates: CreditRates {
@@ -397,7 +410,7 @@ async fn credit_overview(
                 enforcement,
                 unmetered,
                 effective_balance,
-                exhausted_at,
+                effective_exhausted_at,
                 Utc::now(),
             )
             .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -410,7 +423,7 @@ async fn credit_overview(
                 effective_balance,
                 enabled,
                 has_customer,
-                exhausted_at,
+                effective_exhausted_at,
             ) {
             crate::credit::top_up_charge_cents(balance, cents)
         } else {

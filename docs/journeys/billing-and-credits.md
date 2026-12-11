@@ -423,6 +423,8 @@ Issue: #4754. Design: private-docs `designs/billing-compute-credits.md`,
   - €0 or below with no card, top-up off, or a declined charge, with and
     without Sandboxes running;
   - back above €0, and Unlimited;
+  - back above €0 and out of credit again within one billing tick (with a
+    Sandbox running);
   - each as an owner and as a member.
 - **Driving it:** with credit enforced, set the balance through the admin
   organization page's credit adjustment (`billing-admin-adjust`). Turn
@@ -439,7 +441,10 @@ Issue: #4754. Design: private-docs `designs/billing-compute-credits.md`,
     submit, and while top-up charges it offers no Add credit;
   - each change shows within a few seconds without a reload
     (`codewire:live:credit`), and a balance back above €0 clears the banner
-    and the refusal.
+    and the refusal;
+  - a balance that returns above €0 and runs out again within one billing
+    tick resets the 24-hour Sandbox stop time to the second running-out
+    rather than keeping the first (#6523; not yet observed).
 - **Gotchas:** where credit isn't enforced (`CODEWIRE_CREDIT_ENFORCEMENT`
   unset), there is no banner at all: nothing would be refused or charged.
 - **Observed:** Kind, 2026-11-25, main `867dabfdba`, as owner and member,

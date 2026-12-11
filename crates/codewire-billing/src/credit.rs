@@ -168,6 +168,7 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         // Deleted since it was listed; its sessions went with it.
         return Ok(0);
     };
+    clear_exhausted_if_funded(&mut transaction, organization_id).await?;
     let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
         .fetch_one(&mut *transaction)
         .await?;
@@ -238,62 +239,18 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
         )
     };
     if amount > 0 {
-        let mut remaining = amount;
-        // Two-bucket metering (#6659): draw from the active cycle's monthly
-        // plan allowance first, then draw any excess from prepaid credit.
-        let allowance: Option<(i64, i64, i64)> = sqlx::query_as(
-            r#"SELECT id, granted_nano_usd, drawn_nano_usd
-               FROM billing_plan_allowances
-               WHERE organization_id = $1
-                 AND period_start <= $2
-                 AND period_end > $2
-                 AND drawn_nano_usd < granted_nano_usd
-               ORDER BY period_end ASC, id ASC
-               LIMIT 1
-               FOR UPDATE"#,
+        let started = due.iter().map(|row| row.4).min().unwrap_or(now);
+        let ended = due.iter().map(|row| row.5).max().unwrap_or(now);
+        record_usage_draw(
+            &mut transaction,
+            organization_id,
+            &rate_card,
+            now,
+            started,
+            ended,
+            amount,
         )
-        .bind(organization_id)
-        .bind(now)
-        .fetch_optional(&mut *transaction)
         .await?;
-        if let Some((allowance_id, granted, drawn)) = allowance {
-            let available = (granted - drawn).max(0);
-            let from_allowance = remaining.min(available);
-            if from_allowance > 0 {
-                sqlx::query(
-                    r#"UPDATE billing_plan_allowances
-                       SET drawn_nano_usd = drawn_nano_usd + $2,
-                           updated_at = now()
-                       WHERE id = $1"#,
-                )
-                .bind(allowance_id)
-                .bind(from_allowance)
-                .execute(&mut *transaction)
-                .await?;
-                remaining -= from_allowance;
-            }
-        }
-        if remaining > 0 {
-            let started = due.iter().map(|row| row.4).min().unwrap_or(now);
-            let ended = due.iter().map(|row| row.5).max().unwrap_or(now);
-            sqlx::query(
-                r#"INSERT INTO billing_credit_ledger
-                       (organization_id, entry_kind, amount_nano_eur, idempotency_key,
-                        rate_card, usage_started_at, usage_ended_at)
-                   VALUES ($1, 'usage', $2, $3, $4, $5, $6)"#,
-            )
-            .bind(organization_id)
-            .bind(-remaining)
-            .bind(format!(
-                "usage:{}",
-                now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-            ))
-            .bind(&rate_card)
-            .bind(started)
-            .bind(ended)
-            .execute(&mut *transaction)
-            .await?;
-        }
     }
     let ids: Vec<String> = due.iter().map(|row| row.0.clone()).collect();
     let through: Vec<DateTime<Utc>> = due.iter().map(|row| row.5).collect();
@@ -309,6 +266,72 @@ pub async fn draw_organization(pool: &PgPool, organization_id: &str) -> anyhow::
     .await?;
     transaction.commit().await?;
     Ok(amount)
+}
+
+async fn record_usage_draw(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    rate_card: &str,
+    now: DateTime<Utc>,
+    started: DateTime<Utc>,
+    ended: DateTime<Utc>,
+    amount: i64,
+) -> anyhow::Result<()> {
+    let mut remaining = amount;
+    // Two-bucket metering (#6659): draw from the active cycle's monthly
+    // plan allowance first, then draw any excess from prepaid credit.
+    let allowance: Option<(i64, i64, i64)> = sqlx::query_as(
+        r#"SELECT id, granted_nano_usd, drawn_nano_usd
+           FROM billing_plan_allowances
+           WHERE organization_id = $1
+             AND period_start <= $2
+             AND period_end > $2
+             AND drawn_nano_usd < granted_nano_usd
+           ORDER BY period_end ASC, id ASC
+           LIMIT 1
+           FOR UPDATE"#,
+    )
+    .bind(organization_id)
+    .bind(now)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if let Some((allowance_id, granted, drawn)) = allowance {
+        let available = (granted - drawn).max(0);
+        let from_allowance = remaining.min(available);
+        if from_allowance > 0 {
+            sqlx::query(
+                r#"UPDATE billing_plan_allowances
+                   SET drawn_nano_usd = drawn_nano_usd + $2,
+                       updated_at = now()
+                   WHERE id = $1"#,
+            )
+            .bind(allowance_id)
+            .bind(from_allowance)
+            .execute(&mut **transaction)
+            .await?;
+            remaining -= from_allowance;
+        }
+    }
+    if remaining > 0 {
+        sqlx::query(
+            r#"INSERT INTO billing_credit_ledger
+                   (organization_id, entry_kind, amount_nano_eur, idempotency_key,
+                    rate_card, usage_started_at, usage_ended_at)
+               VALUES ($1, 'usage', $2, $3, $4, $5, $6)"#,
+        )
+        .bind(organization_id)
+        .bind(-remaining)
+        .bind(format!(
+            "usage:{}",
+            now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        ))
+        .bind(rate_card)
+        .bind(started)
+        .bind(ended)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(())
 }
 
 const NANO_EUR_PER_EURO: i64 = 1_000_000_000;
@@ -338,12 +361,155 @@ async fn clear_exhausted_if_funded(
     Ok(())
 }
 
+/// One ledger row's signed change and timestamp, in ledger `id` order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LedgerStep {
+    amount_nano_eur: i64,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct LedgerStepWithBalance {
+    amount_nano_eur: i64,
+    created_at: DateTime<Utc>,
+    current_balance: i64,
+}
+
+/// When an organization was marked exhausted at `marked_at` and its balance
+/// later rose above zero and fell back to zero or below (within one billing
+/// tick, before settlement saw the positive balance), returns the timestamp
+/// of the ledger entry that started the latest out-of-credit spell (#6523).
+///
+/// `steps_newest_first` must hold every ledger row from the earliest credit
+/// after `marked_at` through the latest row, ordered newest (`id DESC`) first,
+/// with `current_balance` equal to the balance after all of them.
+fn re_exhausted_at_since(
+    marked_at: DateTime<Utc>,
+    current_balance: i64,
+    steps_newest_first: &[LedgerStep],
+) -> Option<DateTime<Utc>> {
+    if current_balance > 0 {
+        return None;
+    }
+    let mut balance_after = i128::from(current_balance);
+    let mut spell_started_at: Option<DateTime<Utc>> = None;
+    for step in steps_newest_first {
+        if balance_after > 0 && step.created_at > marked_at {
+            // Never return a timestamp earlier than the credit that ended the
+            // prior spell (e.g. if an older concurrent transaction committed a
+            // debit right after).
+            return spell_started_at.map(|at| at.max(step.created_at));
+        }
+        if balance_after <= 0 {
+            spell_started_at = Some(step.created_at);
+        }
+        balance_after -= i128::from(step.amount_nano_eur);
+    }
+    None
+}
+
+/// Checks whether an organization marked exhausted at `marked_at` returned
+/// above zero and ran out again afterwards, returning the start of the latest
+/// out-of-credit spell (#6523).
+pub(crate) async fn re_exhausted_at_for_org(
+    pool: &PgPool,
+    organization_id: &str,
+    marked_at: DateTime<Utc>,
+) -> anyhow::Result<Option<DateTime<Utc>>> {
+    let rows: Vec<LedgerStepWithBalance> = sqlx::query_as(
+        r#"WITH latest_balance AS (
+               SELECT COALESCE(
+                   (SELECT balance_nano_eur FROM billing_credit_balances
+                    WHERE organization_id = $1),
+                   0
+               ) AS balance_nano_eur
+           ),
+           first_credit AS (
+               SELECT MIN(id) AS min_id
+               FROM billing_credit_ledger
+               WHERE organization_id = $1
+                 AND created_at > $2
+                 AND amount_nano_eur > 0
+           )
+           SELECT l.amount_nano_eur,
+                  l.created_at,
+                  lb.balance_nano_eur AS current_balance
+           FROM billing_credit_ledger l
+           CROSS JOIN latest_balance lb
+           CROSS JOIN first_credit fc
+           WHERE l.organization_id = $1
+             AND fc.min_id IS NOT NULL
+             AND l.id >= fc.min_id
+           ORDER BY l.id DESC"#,
+    )
+    .bind(organization_id)
+    .bind(marked_at)
+    .fetch_all(pool)
+    .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let current_balance = first.current_balance;
+    let steps: Vec<LedgerStep> = rows
+        .into_iter()
+        .map(|row| LedgerStep {
+            amount_nano_eur: row.amount_nano_eur,
+            created_at: row.created_at,
+        })
+        .collect();
+    Ok(re_exhausted_at_since(marked_at, current_balance, &steps))
+}
+
 async fn mark_exhausted(pool: &PgPool, organization_id: &str) -> anyhow::Result<()> {
     sqlx::query(
         "UPDATE organizations SET credit_exhausted_at = COALESCE(credit_exhausted_at, now()) \
          WHERE id = $1",
     )
     .bind(organization_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn reset_exhausted_at(
+    pool: &PgPool,
+    organization_id: &str,
+    exhausted_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"UPDATE organizations o
+           SET credit_exhausted_at = $2
+           WHERE o.id = $1
+             AND o.rate_card <> 'unlimited'
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_credit_balances b
+                 WHERE b.organization_id = o.id AND b.balance_nano_eur > 0)
+             AND NOT EXISTS (
+                 SELECT 1 FROM billing_plan_allowances a
+                 WHERE a.organization_id = o.id
+                   AND a.period_start <= now()
+                   AND a.period_end > now()
+                   AND a.drawn_nano_usd < a.granted_nano_usd)
+             AND o.credit_exhausted_at IS DISTINCT FROM $2"#,
+    )
+    .bind(organization_id)
+    .bind(exhausted_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn clear_stale_exhausted_at(
+    pool: &PgPool,
+    organization_id: &str,
+    stale_marked_at: DateTime<Utc>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE organizations SET credit_exhausted_at = NULL \
+         WHERE id = $1 AND credit_exhausted_at = $2",
+    )
+    .bind(organization_id)
+    .bind(stale_marked_at)
     .execute(pool)
     .await?;
     Ok(())
@@ -411,15 +577,37 @@ pub async fn fail_top_up(
     .fetch_optional(pool)
     .await?;
     if let Some(organization_id) = organization_id {
+        let marked_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT credit_exhausted_at FROM organizations WHERE id = $1")
+                .bind(&organization_id)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+        let stale = match marked_at {
+            Some(at) => re_exhausted_at_for_org(pool, &organization_id, at)
+                .await?
+                .is_some(),
+            None => false,
+        };
         sqlx::query(
             r#"UPDATE organizations o
-               SET credit_exhausted_at = COALESCE(o.credit_exhausted_at, now())
+               SET credit_exhausted_at = CASE
+                   WHEN $2 THEN now()
+                   ELSE COALESCE(o.credit_exhausted_at, now())
+               END
                WHERE o.id = $1 AND o.rate_card <> 'unlimited'
                  AND NOT EXISTS (
                      SELECT 1 FROM billing_credit_balances b
-                     WHERE b.organization_id = o.id AND b.balance_nano_eur > 0)"#,
+                     WHERE b.organization_id = o.id AND b.balance_nano_eur > 0)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM billing_plan_allowances a
+                     WHERE a.organization_id = o.id
+                       AND a.period_start <= now()
+                       AND a.period_end > now()
+                       AND a.drawn_nano_usd < a.granted_nano_usd)"#,
         )
         .bind(&organization_id)
+        .bind(stale)
         .execute(pool)
         .await?;
     }
@@ -618,6 +806,7 @@ struct OrganizationSettlementState {
     auto_top_up_enabled: bool,
     auto_top_up_cents: i32,
     stripe_customer_id: Option<String>,
+    credit_exhausted_at: Option<DateTime<Utc>>,
     cloud_activation_pending: bool,
     pending_plan: Option<String>,
     billing_plan: String,
@@ -663,20 +852,11 @@ fn settlement_deferred(org: &OrganizationSettlementState, after_new_card: bool) 
     false
 }
 
-/// Settles one organization: tops it up from its card when it charges, has
-/// no credit and allows it, else records it as exhausted. `after_new_card`
-/// tries again even after a recent refusal.
-pub async fn settle_organization(
+async fn load_settlement_state(
     pool: &PgPool,
-    stripe: &crate::stripe_client::StripeHandle,
-    enforcement: CreditEnforcement,
     organization_id: &str,
-    after_new_card: bool,
-) -> anyhow::Result<Settlement> {
-    if !enforcement.is_on() {
-        return Ok(Settlement::NotEnforced);
-    }
-    let Some(org): Option<OrganizationSettlementState> = sqlx::query_as(
+) -> anyhow::Result<Option<OrganizationSettlementState>> {
+    Ok(sqlx::query_as(
         r#"SELECT o.rate_card,
                   COALESCE(b.balance_nano_eur, 0) AS balance_nano_eur,
                   b.organization_id IS NOT NULL AS has_balance_row,
@@ -699,6 +879,7 @@ pub async fn settle_organization(
                   o.auto_top_up_enabled,
                   o.auto_top_up_cents,
                   o.stripe_customer_id,
+                  o.credit_exhausted_at,
                   o.cloud_activated_at IS NULL AS cloud_activation_pending,
                   o.pending_plan,
                   o.billing_plan,
@@ -711,8 +892,23 @@ pub async fn settle_organization(
     )
     .bind(organization_id)
     .fetch_optional(pool)
-    .await?
-    else {
+    .await?)
+}
+
+/// Settles one organization: tops it up from its card when it charges, has
+/// no credit and allows it, else records it as exhausted. `after_new_card`
+/// tries again even after a recent refusal.
+pub async fn settle_organization(
+    pool: &PgPool,
+    stripe: &crate::stripe_client::StripeHandle,
+    enforcement: CreditEnforcement,
+    organization_id: &str,
+    after_new_card: bool,
+) -> anyhow::Result<Settlement> {
+    if !enforcement.is_on() {
+        return Ok(Settlement::NotEnforced);
+    }
+    let Some(org) = load_settlement_state(pool, organization_id).await? else {
         return Ok(Settlement::Funded);
     };
     if org.cloud_activation_pending {
@@ -724,19 +920,26 @@ pub async fn settle_organization(
     .bind(organization_id)
     .fetch_optional(pool)
     .await?;
-    if pending.is_none()
-        && (org.rate_card == UNLIMITED_RATE_CARD
-            || org.balance_nano_eur > 0
-            || org.allowance_remaining_nano_usd > 0)
-    {
+    let funded = org.rate_card == UNLIMITED_RATE_CARD
+        || org.balance_nano_eur > 0
+        || org.allowance_remaining_nano_usd > 0;
+    if funded {
         let mut transaction = pool.begin().await?;
         clear_exhausted_if_funded(&mut transaction, organization_id).await?;
         transaction.commit().await?;
-        return Ok(Settlement::Funded);
+        if pending.is_none() {
+            return Ok(Settlement::Funded);
+        }
     }
     if pending.is_none() && settlement_deferred(&org, after_new_card) {
         return Ok(Settlement::NotEnforced);
     }
+    let re_exhausted_at = match org.credit_exhausted_at {
+        Some(marked_at) if !funded => {
+            re_exhausted_at_for_org(pool, organization_id, marked_at).await?
+        }
+        _ => None,
+    };
     let balance = org.balance_nano_eur;
     let auto_top_up = org.auto_top_up_enabled;
     let top_up_cents = org.auto_top_up_cents;
@@ -744,7 +947,12 @@ pub async fn settle_organization(
         .stripe_customer_id
         .filter(|customer| !customer.is_empty());
     let (top_up_id, amount_cents) = match pending {
-        Some(pending) => pending,
+        Some(pending) => {
+            if let (Some(marked_at), Some(_)) = (org.credit_exhausted_at, re_exhausted_at) {
+                clear_stale_exhausted_at(pool, organization_id, marked_at).await?;
+            }
+            pending
+        }
         None => {
             let recently_refused: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM billing_top_ups WHERE organization_id = $1 \
@@ -761,8 +969,14 @@ pub async fn settle_organization(
                     .org_ensure_default_payment_method(pool, organization_id)
                     .await
             {
-                mark_exhausted(pool, organization_id).await?;
+                match re_exhausted_at {
+                    Some(at) => reset_exhausted_at(pool, organization_id, at).await?,
+                    None => mark_exhausted(pool, organization_id).await?,
+                }
                 return Ok(Settlement::Exhausted);
+            }
+            if let (Some(marked_at), Some(_)) = (org.credit_exhausted_at, re_exhausted_at) {
+                clear_stale_exhausted_at(pool, organization_id, marked_at).await?;
             }
             let charge_cents = top_up_charge_cents(balance, top_up_cents);
             let created: Option<String> = sqlx::query_scalar(
@@ -947,6 +1161,44 @@ async fn organizations_due(pool: &PgPool) -> anyhow::Result<Vec<String>> {
              AND o.cloud_activated_at IS NOT NULL
              AND o.pending_plan IS NULL
              AND (o.rate_card = 'unlimited' OR COALESCE(b.balance_nano_eur, 0) > 0
+                  OR EXISTS (
+                      SELECT 1 FROM billing_plan_allowances a
+                      WHERE a.organization_id = o.id
+                        AND a.period_start <= now()
+                        AND a.period_end > now()
+                        AND a.drawn_nano_usd < a.granted_nano_usd)
+                  -- Balance returned above zero and ran out again before
+                  -- settlement cleared credit_exhausted_at (#6523).
+                  OR (COALESCE(b.balance_nano_eur, 0) <= 0
+                      AND EXISTS (
+                          SELECT 1 FROM billing_credit_ledger first
+                          WHERE first.organization_id = o.id
+                            AND first.created_at > o.credit_exhausted_at
+                            AND first.amount_nano_eur > 0)
+                      AND EXISTS (
+                          SELECT 1
+                          FROM (
+                              SELECT COALESCE(b.balance_nano_eur, 0)
+                                     - COALESCE(
+                                         SUM(l.amount_nano_eur) OVER (
+                                             ORDER BY l.id DESC
+                                             ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+                                         ),
+                                         0
+                                     ) AS balance_after,
+                                     l.created_at
+                              FROM billing_credit_ledger l
+                              WHERE l.organization_id = o.id
+                                AND l.id >= (
+                                    SELECT MIN(first.id)
+                                    FROM billing_credit_ledger first
+                                    WHERE first.organization_id = o.id
+                                      AND first.created_at > o.credit_exhausted_at
+                                      AND first.amount_nano_eur > 0
+                                )
+                          ) post
+                          WHERE post.created_at > o.credit_exhausted_at
+                            AND post.balance_after > 0))
                   -- A refused card is tried again a day later. One that was
                   -- never charged (no card) waits for a new card, which
                   -- settles at once, so nothing asks Stripe every minute.
@@ -1325,6 +1577,82 @@ mod tests {
         assert_eq!(
             amount,
             365 * 24 * (16 * 50_000_000 + 32 * 16_000_000 + 200 * 100_000)
+        );
+    }
+
+    #[test]
+    fn re_exhausted_at_tracks_return_above_zero_and_second_exhaustion_within_one_tick() {
+        let base = DateTime::parse_from_rfc3339("2026-11-25T14:21:13Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = |secs: i64| base + chrono::Duration::seconds(secs);
+        let eur = |n: i64| n * NANO_EUR_PER_EURO;
+        let step = |amount_nano_eur, secs| LedgerStep {
+            amount_nano_eur,
+            created_at: at(secs),
+        };
+
+        // Issue #6523: ran out at 14:21:13, +€4 brought balance to +€3 at
+        // 14:31:47 (+634s), then -€4 dropped it to -€1 at 14:32:34 (+681s).
+        assert_eq!(
+            re_exhausted_at_since(base, eur(-1), &[step(eur(-4), 681), step(eur(4), 634)]),
+            Some(at(681))
+        );
+
+        // Additional usage after the second exhaustion keeps the start of the
+        // second spell, not the later debit.
+        assert_eq!(
+            re_exhausted_at_since(
+                base,
+                eur(-3),
+                &[step(eur(-2), 700), step(eur(-4), 681), step(eur(4), 634)]
+            ),
+            Some(at(681))
+        );
+
+        // Returning to +€3 and dropping to exact €0 starts a new spell too.
+        assert_eq!(
+            re_exhausted_at_since(base, 0, &[step(eur(-3), 681), step(eur(4), 634)]),
+            Some(at(681))
+        );
+
+        // Multiple bounces within one tick take the latest running-out spell.
+        assert_eq!(
+            re_exhausted_at_since(
+                base,
+                eur(-1),
+                &[
+                    step(eur(-4), 681),
+                    step(eur(4), 634),
+                    step(eur(-2), 300),
+                    step(eur(2), 240),
+                ]
+            ),
+            Some(at(681))
+        );
+
+        // Partial credit that never reaches above €0 (including exact €0)
+        // keeps the first exhaustion time.
+        assert_eq!(
+            re_exhausted_at_since(base, eur(-7), &[step(eur(20), 240)]),
+            None
+        );
+        assert_eq!(
+            re_exhausted_at_since(base, eur(-1), &[step(eur(-1), 300), step(eur(1), 240)]),
+            None
+        );
+
+        // Still positive: not exhausted.
+        assert_eq!(
+            re_exhausted_at_since(base, eur(3), &[step(eur(4), 634)]),
+            None
+        );
+
+        // Out-of-order concurrent transaction timestamp is clamped to at least
+        // the credit that ended the prior spell so it is strictly after base.
+        assert_eq!(
+            re_exhausted_at_since(base, eur(-1), &[step(eur(-4), -3), step(eur(4), 634)]),
+            Some(at(634))
         );
     }
 
@@ -2547,6 +2875,171 @@ mod tests {
             "active Pro org with exhausted allowance and $0 credit must be due for spillover"
         );
 
+        cleanup(&pool, fixture).await;
+    }
+
+    #[tokio::test]
+    async fn db_balance_returning_and_running_out_within_one_tick_resets_exhausted_at() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let stripe = crate::stripe_client::StripeHandle::default();
+        let fixture = seed(&pool, "regular").await;
+        let org = fixture.organization_id.clone();
+        sqlx::query("UPDATE organizations SET auto_top_up_enabled = false WHERE id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let adjust = |key: &'static str, amount: i64| {
+            let (pool, org) = (pool.clone(), org.clone());
+            async move {
+                sqlx::query_scalar::<_, DateTime<Utc>>(
+                    "INSERT INTO billing_credit_ledger \
+                     (organization_id, entry_kind, amount_nano_eur, idempotency_key, \
+                      actor_user_id, reason) \
+                     VALUES ($1, 'adjustment', $2, $3, 'test', 'test') \
+                     RETURNING created_at",
+                )
+                .bind(&org)
+                .bind(amount)
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+        let exhausted_at = || {
+            let (pool, org) = (pool.clone(), org.clone());
+            async move {
+                sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                    "SELECT credit_exhausted_at FROM organizations WHERE id = $1",
+                )
+                .bind(&org)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            }
+        };
+
+        // 1. First running-out: balance drops to -€1 and settlement marks it.
+        adjust("first-out", -NANO_EUR_PER_EURO).await;
+        assert_eq!(
+            settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+                .await
+                .unwrap(),
+            Settlement::Exhausted
+        );
+        let first_exhausted_at = exhausted_at().await.expect("first exhaustion recorded");
+        record_notice(&pool, &org, EXHAUSTED_NOTICE).await.unwrap();
+        assert!(
+            !credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Exhausted {
+                    organization_id: org.clone(),
+                })
+        );
+
+        // 2. Within one billing tick (no settle in between), +€4 brings the
+        //    balance to +€3 and -€4 drains it back to -€1 (#6523).
+        adjust("return-positive", 4 * NANO_EUR_PER_EURO).await;
+        let second_drop_at = adjust("second-out", -4 * NANO_EUR_PER_EURO).await;
+        assert_eq!(balance(&pool, &fixture).await, -NANO_EUR_PER_EURO);
+        assert!(second_drop_at > first_exhausted_at);
+
+        // Even before the next tick settles, re-exhaustion lookup and
+        // organizations_due recognize the new spell.
+        assert_eq!(
+            re_exhausted_at_for_org(&pool, &org, first_exhausted_at)
+                .await
+                .unwrap(),
+            Some(second_drop_at)
+        );
+        assert!(
+            organizations_due(&pool).await.unwrap().contains(&org),
+            "re-exhausted org must be due on the next billing tick"
+        );
+
+        // Settling moves credit_exhausted_at to the second running-out time,
+        // stops marking the org as due, and makes a new exhausted notice due.
+        assert_eq!(
+            settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+                .await
+                .unwrap(),
+            Settlement::Exhausted
+        );
+        assert_eq!(exhausted_at().await, Some(second_drop_at));
+        assert!(
+            !organizations_due(&pool).await.unwrap().contains(&org),
+            "org must no longer be due once the new exhausted time is recorded"
+        );
+        assert_eq!(
+            settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+                .await
+                .unwrap(),
+            Settlement::Exhausted
+        );
+        assert_eq!(exhausted_at().await, Some(second_drop_at));
+        assert!(
+            credit_notices_due(&pool)
+                .await
+                .unwrap()
+                .contains(&CreditNotice::Exhausted {
+                    organization_id: org.clone(),
+                }),
+            "second running-out spell must trigger a new exhausted notice"
+        );
+
+        // 3. Partial credit that never lifts the balance above €0 keeps the
+        //    recorded running-out time unchanged.
+        adjust("deeper-deficit", -4 * NANO_EUR_PER_EURO).await;
+        adjust("partial-credit", 2 * NANO_EUR_PER_EURO).await;
+        assert_eq!(balance(&pool, &fixture).await, -3 * NANO_EUR_PER_EURO);
+        assert_eq!(
+            re_exhausted_at_for_org(&pool, &org, second_drop_at)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!organizations_due(&pool).await.unwrap().contains(&org));
+        assert_eq!(
+            settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+                .await
+                .unwrap(),
+            Settlement::Exhausted
+        );
+        assert_eq!(exhausted_at().await, Some(second_drop_at));
+
+        // 4. Credit returning above €0 right before draw_organization draws
+        //    usage back below €0 clears the stale mark before debiting, so
+        //    the next settlement records a fresh timestamp.
+        adjust("fund-before-draw", 3_100_000_000).await;
+        assert_eq!(balance(&pool, &fixture).await, 100_000_000);
+        session(&pool, &fixture, "drain", "2 hours", Some("1 hour")).await;
+        let drawn = draw_organization(&pool, &org).await.unwrap();
+        assert_eq!(drawn, 229_000_000);
+        assert!(balance(&pool, &fixture).await < 0);
+        assert_eq!(
+            exhausted_at().await,
+            None,
+            "draw_organization must clear stale credit_exhausted_at while funded before debiting"
+        );
+        assert!(organizations_due(&pool).await.unwrap().contains(&org));
+        assert_eq!(
+            settle_organization(&pool, &stripe, CreditEnforcement::On, &org, false)
+                .await
+                .unwrap(),
+            Settlement::Exhausted
+        );
+        let third_exhausted_at = exhausted_at().await.expect("third exhaustion recorded");
+        assert!(third_exhausted_at > second_drop_at);
+
+        sqlx::query("DELETE FROM billing_events WHERE org_id = $1")
+            .bind(&org)
+            .execute(&pool)
+            .await
+            .unwrap();
         cleanup(&pool, fixture).await;
     }
 }
