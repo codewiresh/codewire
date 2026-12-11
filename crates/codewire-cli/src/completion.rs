@@ -134,9 +134,6 @@ fn completer_for(path: &[&str], argument: &Arg) -> Option<ArgValueCompleter> {
     {
         return Some(ArgValueCompleter::new(account_names::checkpoints));
     }
-    if named("ORG_ID") {
-        return Some(ArgValueCompleter::new(account_names::organization_ids));
-    }
     if (id == "org" && path != ["org", "accept"])
         || (matches!(path, ["org", "set" | "delete" | "leave"])
             && matches!(id, "id_or_slug" | "org"))

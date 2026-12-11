@@ -22,7 +22,8 @@ use network_output::{
 pub(crate) use selection::{
     MeshKind, NetworkMesh, NetworkReference, NetworkSelection, load_network_selection, network_for,
     print_legacy_selection_notice, remove_network_selection, resolve_network_mesh,
-    running_local_mesh, save_network_selection,
+    resolve_network_mesh_and_org, resolve_network_org_id, running_local_mesh,
+    save_network_selection,
 };
 
 /// Runs one Mesh request with a live progress row on an interactive stderr.
@@ -86,14 +87,14 @@ pub(crate) async fn handle_network_command(
             if guided_create {
                 super::guided::require_available(
                     OutputFormat::Text,
-                    "supply the network and owner: `cw network create NAME --org ORG_ID`",
+                    "supply the network and owner: `cw network create NAME --org ID_OR_SLUG`",
                 )?;
             }
             args.name = Some(super::additions::required(
                 args.name.take(),
                 "Network name",
                 OutputFormat::Text,
-                "name the network: `cw network create NAME --org ORG_ID`",
+                "name the network: `cw network create NAME --org ID_OR_SLUG`",
             )?);
         }
         NetworkCommand::Use(args) if args.name.is_none() => {
@@ -110,8 +111,10 @@ pub(crate) async fn handle_network_command(
 
     match command {
         NetworkCommand::List(args) => {
-            let org_id = trimmed_required(&args.org, "organization ID")?;
-            let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+            let (mesh, org_id) =
+                resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, &args.org)
+                    .await?;
+            let org_id = org_id.as_str();
             let networks = with_progress(
                 args.output,
                 "Listing networks",
@@ -145,39 +148,38 @@ pub(crate) async fn handle_network_command(
                 }
             }
         }
-        NetworkCommand::Create(mut args) => {
+        NetworkCommand::Create(args) => {
             let network_id = trimmed_required(
                 args.name.as_deref().context("network name is required")?,
                 "network name",
             )?;
             let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
-            if args.org.is_none() {
-                let org_id = if mesh.kind == Some(MeshKind::Cloud) {
+            let org_id = match args.org.as_deref() {
+                Some(raw) => resolve_network_org_id(globals, &paths, &env, &mesh, raw).await?,
+                None if mesh.kind == Some(MeshKind::Cloud) => {
                     let platform = resolve_platform(globals, &paths, &env)?;
                     let orgs = organization_client(&platform)?
                         .list_orgs()
                         .await
                         .context("list organizations")?;
                     super::additions::org_choice(&orgs, None)?.id.clone()
-                } else if let Some(owner) = mesh.owner_organization.as_deref() {
-                    super::guided::choose(
-                        "Organization that will own this network",
-                        &[super::guided::Choice::new(owner, mesh.label())],
-                    )?;
-                    owner.to_owned()
-                } else {
-                    super::guided::text(
+                }
+                None => match mesh.owner_organization.as_deref() {
+                    Some(owner) => {
+                        super::guided::choose(
+                            "Organization that will own this network",
+                            &[super::guided::Choice::new(owner, mesh.label())],
+                        )?;
+                        owner.to_owned()
+                    }
+                    None => super::guided::text(
                         "Exact owner organization ID",
                         None,
                         super::guided::required,
-                    )?
-                };
-                args.org = Some(org_id);
-            }
-            let org_id = trimmed_required(
-                args.org.as_deref().context("organization ID is required")?,
-                "organization ID",
-            )?;
+                    )?,
+                },
+            };
+            let org_id = trimmed_required(&org_id, "organization ID or slug")?;
             if guided_create {
                 super::additions::review(
                     "Create Mesh network?",
@@ -274,8 +276,10 @@ pub(crate) async fn handle_network_command(
         }
         NetworkCommand::Delete(args) => {
             let network_id = trimmed_required(&args.name, "network name")?;
-            let org_id = trimmed_required(&args.org, "organization ID")?;
-            let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+            let (mesh, org_id) =
+                resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, &args.org)
+                    .await?;
+            let org_id = org_id.as_str();
             let context = MeshContext::new(&mesh, Some(org_id));
             confirm_network_delete(&context, network_id, args.yes)?;
             with_progress(
@@ -400,12 +404,10 @@ pub(crate) async fn handle_network_command(
             {
                 return Ok(());
             }
-            let org_id = trimmed_required(
-                args.org
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("--org <ORG_ID> is required"))?,
-                "organization ID",
-            )?;
+            let requested_org = args.org.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("organization ID or slug is required (--org <ID_OR_SLUG>)")
+            })?;
+            let requested_org = trimmed_required(requested_org, "organization ID or slug")?;
             if args.all
                 && args
                     .network
@@ -414,7 +416,10 @@ pub(crate) async fn handle_network_command(
             {
                 anyhow::bail!("--all and --network cannot be used together");
             }
-            let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+            let (mesh, org_id) =
+                resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, requested_org)
+                    .await?;
+            let org_id = org_id.as_str();
             let network_id = if args.all {
                 None
             } else {
@@ -445,8 +450,10 @@ pub(crate) async fn handle_network_command(
             Box::pin(super::mesh_peer::handle_network_policy(globals, args)).await?;
         }
         NetworkCommand::Invite(args) => {
-            let org_id = trimmed_required(&args.org, "organization ID")?;
-            let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+            let (mesh, org_id) =
+                resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, &args.org)
+                    .await?;
+            let org_id = org_id.as_str();
             let network_id = network_for(&mesh, &paths, &env, org_id, args.network)?;
             let ttl = trimmed_required(&args.ttl, "ttl")?;
             let invite = with_progress(
@@ -492,8 +499,10 @@ pub(crate) async fn handle_network_command(
         }
         NetworkCommand::Revoke(args) => {
             let node_name = trimmed_required(&args.node_name, "node name")?;
-            let org_id = trimmed_required(&args.org, "organization ID")?;
-            let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+            let (mesh, org_id) =
+                resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, &args.org)
+                    .await?;
+            let org_id = org_id.as_str();
             let network_id = network_for(&mesh, &paths, &env, org_id, args.network)?;
             with_progress(
                 OutputFormat::Text,
@@ -526,8 +535,10 @@ pub(crate) async fn handle_network_command(
         }
         NetworkCommand::Enroll { command } => match command {
             NetworkEnrollCommand::Create(args) => {
-                let org_id = trimmed_required(&args.org, "organization ID")?;
-                let mesh = resolve_network_mesh(globals, &paths, &env, args.mesh_url)?;
+                let (mesh, org_id) =
+                    resolve_network_mesh_and_org(globals, &paths, &env, args.mesh_url, &args.org)
+                        .await?;
+                let org_id = org_id.as_str();
                 let network_id = network_for(&mesh, &paths, &env, org_id, args.network)?;
                 let node_name = args.node_name.as_deref().map(str::trim).unwrap_or("");
                 let ttl = trimmed_required(&args.ttl, "ttl")?;

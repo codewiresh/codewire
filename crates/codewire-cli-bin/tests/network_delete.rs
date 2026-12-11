@@ -21,12 +21,48 @@ const OTHER_KEY: &str = "cw_synthetic-network-other-owner";
 /// 10 s failed all three tests at once (#4186, #4169).
 const CLI_HANG_GUARD: Duration = Duration::from_secs(60);
 
-/// A Mesh service that admits one organization's synthetic key.
+/// A Mesh service that admits one organization's synthetic key and answers
+/// `ListOrganizations` for that organization so `--cloud` slug lookups work.
 async fn mesh(organization: &str, key: &str) -> (String, tokio::task::JoinHandle<()>) {
+    mesh_with_org(organization, "Network Delete", organization, key).await
+}
+
+async fn mesh_with_org(
+    organization_id: &str,
+    organization_name: &str,
+    organization_slug: &str,
+    key: &str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use buffa::Message as _;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let mesh_url = format!("http://{address}");
-    let app = mesh_router(organization, key, address);
+    let organizations = codewire_client::ListOrganizationsResponse {
+        organizations: vec![codewire_client::OrganizationMembership {
+            organization: Some(codewire_client::Organization {
+                id: organization_id.into(),
+                name: organization_name.into(),
+                slug: organization_slug.into(),
+                ..Default::default()
+            })
+            .into(),
+            role: codewire_client::OrgRole::Owner.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let mesh = mesh_router(organization_id, key, address);
+    let app = axum::Router::new()
+        .route(
+            "/codewire.v1.OrganizationService/ListOrganizations",
+            axum::routing::post(move || {
+                let body = organizations.clone();
+                async move { ([("content-type", "application/proto")], body) }
+            }),
+        )
+        .fallback_service(mesh);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (mesh_url, server)
 }
@@ -408,5 +444,73 @@ async fn cloud_create_checks_mesh_membership_before_it_creates() {
         matches!((listed, created), (Some(listed), Some(created)) if listed < created),
         "{paths:?}"
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cloud_network_commands_accept_org_slug_and_org_list_shows_id() {
+    const ORG_ID: &str = "d1573a66-b8cb-40b8-b00e-48ab97aa7c48";
+    const ORG_SLUG: &str = "codewire-prod-smoke";
+
+    let (mesh_url, server) = mesh_with_org(ORG_ID, "Prod Smoke", ORG_SLUG, KEY).await;
+    let root = tempfile::tempdir().unwrap();
+    let run = |args| cw(root.path(), &mesh_url, &[], args);
+
+    let orgs_text = success(run(&["org", "list"]).await);
+    assert!(orgs_text.contains("ID\n"), "{orgs_text}");
+    assert!(orgs_text.contains(ORG_SLUG), "{orgs_text}");
+    assert!(orgs_text.contains(ORG_ID), "{orgs_text}");
+
+    let created = success(
+        run(&[
+            "--cloud", "network", "create", "slug-net", "--org", ORG_SLUG, "--no-use",
+        ])
+        .await,
+    );
+    assert!(created.contains("Network slug-net created"), "{created}");
+    assert!(created.contains(ORG_ID), "{created}");
+
+    let listed = success(
+        run(&[
+            "--cloud", "network", "list", "--org", ORG_SLUG, "--output", "json",
+        ])
+        .await,
+    );
+    assert!(listed.contains("slug-net"), "{listed}");
+
+    let nodes = success(
+        run(&[
+            "--cloud",
+            "network",
+            "nodes",
+            "--org",
+            ORG_SLUG,
+            "--network",
+            "slug-net",
+            "--output",
+            "json",
+        ])
+        .await,
+    );
+    assert_eq!(nodes.trim(), "[]");
+
+    let deleted = success(
+        run(&[
+            "--cloud", "network", "delete", "slug-net", "--org", ORG_SLUG, "--yes",
+        ])
+        .await,
+    );
+    assert!(deleted.contains("Network slug-net deleted"), "{deleted}");
+
+    let unknown = run(&["--cloud", "network", "list", "--org", "not-my-org"]).await;
+    assert!(!unknown.status.success());
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        stderr.contains("Organization \"not-my-org\" not found"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("cw org list"), "{stderr}");
+    assert!(!stderr.contains("forbidden"), "{stderr}");
+
     server.abort();
 }

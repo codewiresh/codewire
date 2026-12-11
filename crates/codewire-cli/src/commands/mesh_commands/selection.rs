@@ -471,6 +471,48 @@ pub(crate) fn classify_endpoint(
     (None, None)
 }
 
+/// Resolves `--org` on a network command to the exact organization ID Mesh
+/// authorizes against.
+///
+/// On Codewire Cloud Mesh, an explicit ID (`org_…`, UUID or 32-char hex) skips
+/// listing organizations, while a slug is resolved through the platform's
+/// organization list like every other `cw` command. Local Mesh and unrelated
+/// `--mesh-url` endpoints keep the trimmed value as given.
+pub(crate) async fn resolve_network_org_id(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    mesh: &NetworkMesh,
+    raw_org: &str,
+) -> anyhow::Result<String> {
+    let requested = trimmed_required(raw_org, "organization ID or slug")?;
+    if mesh.kind != Some(MeshKind::Cloud) || looks_like_org_id(requested) {
+        return Ok(requested.to_owned());
+    }
+    let platform = resolve_platform(globals, paths, env)?;
+    let orgs = organization_client(&platform)?
+        .list_orgs()
+        .await
+        .context("list organizations")?;
+    resolve_org_id(&platform, &orgs, Some(requested))
+        .map_err(|error| crate::error_report::with_next_step(error, "cw org list"))
+}
+
+/// Validates `--org`, resolves the target Mesh, and resolves an organization
+/// slug to its exact ID on Codewire Cloud Mesh.
+pub(crate) async fn resolve_network_mesh_and_org(
+    globals: &Globals,
+    paths: &ResolvePaths,
+    env: &impl config::Env,
+    mesh_url: Option<String>,
+    raw_org: &str,
+) -> anyhow::Result<(NetworkMesh, String)> {
+    let requested = trimmed_required(raw_org, "organization ID or slug")?;
+    let mesh = resolve_network_mesh(globals, paths, env, mesh_url)?;
+    let org_id = resolve_network_org_id(globals, paths, env, &mesh, requested).await?;
+    Ok((mesh, org_id))
+}
+
 /// The network a command acts on: `--network`, `CODEWIRE_MESH_NETWORK`, or
 /// the saved selection when it is for this same endpoint and organization.
 pub(crate) fn network_for(
@@ -576,5 +618,162 @@ mod tests {
         assert!(!selection.is_for("http://127.0.0.1:18090", "org-alpha"));
         assert!(!selection.is_for("https://mesh.example.test", "org-beta"));
         assert_eq!(selection.reference(), "cloud:work");
+    }
+
+    const LIST_ORGS_PATH: &str = "/codewire.v1.OrganizationService/ListOrganizations";
+    const SMOKE_ORG_ID: &str = "d1573a66-b8cb-40b8-b00e-48ab97aa7c48";
+
+    fn test_mesh(kind: Option<MeshKind>, url: &str) -> NetworkMesh {
+        NetworkMesh {
+            kind,
+            resolved: config::ResolvedMeshConfig::static_token_from(
+                url.into(),
+                "cw_synthetic",
+                config::MeshAuthSource::Explicit,
+            )
+            .unwrap(),
+            owner_organization: None,
+        }
+    }
+
+    fn test_env(server_url: &str) -> config::MapEnv {
+        config::MapEnv::new([
+            (config::CODEWIRE_SERVER_URL_ENV, server_url),
+            (config::CODEWIRE_API_KEY_ENV, "cw_synthetic_api_key"),
+        ])
+    }
+
+    fn test_globals() -> Globals {
+        Globals {
+            server: None,
+            placement: None,
+            org: None,
+        }
+    }
+
+    fn test_paths(dir: &std::path::Path) -> ResolvePaths {
+        ResolvePaths {
+            platform_config_dir: dir.join("platform"),
+            mesh_data_dir: dir.join("mesh"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_network_org_id_resolves_cloud_slug_and_refuses_unknown_slug() {
+        use buffa::Message as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let body = codewire_client::ListOrganizationsResponse {
+            organizations: vec![codewire_client::OrganizationMembership {
+                organization: Some(codewire_client::Organization {
+                    id: SMOKE_ORG_ID.into(),
+                    name: "Prod Smoke".into(),
+                    slug: "codewire-prod-smoke".into(),
+                    ..Default::default()
+                })
+                .into(),
+                role: codewire_client::OrgRole::Owner.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        Mock::given(method("POST"))
+            .and(path(LIST_ORGS_PATH))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(body),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let globals = test_globals();
+        let paths = test_paths(dir.path());
+        let env = test_env(&server.uri());
+        let cloud = test_mesh(Some(MeshKind::Cloud), &server.uri());
+
+        assert_eq!(
+            resolve_network_org_id(&globals, &paths, &env, &cloud, "codewire-prod-smoke")
+                .await
+                .unwrap(),
+            SMOKE_ORG_ID
+        );
+        assert_eq!(
+            resolve_network_org_id(&globals, &paths, &env, &cloud, " codewire-prod-smoke ")
+                .await
+                .unwrap(),
+            SMOKE_ORG_ID
+        );
+
+        let missing = resolve_network_org_id(&globals, &paths, &env, &cloud, "unknown-slug")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing.root_cause().to_string(),
+            "organization \"unknown-slug\" not found"
+        );
+        assert_eq!(
+            crate::error_report::next_step(&missing).as_deref(),
+            Some("cw org list")
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_network_org_id_skips_platform_for_concrete_ids_and_non_cloud_meshes() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(LIST_ORGS_PATH))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let globals = test_globals();
+        let paths = test_paths(dir.path());
+        let env = test_env(&server.uri());
+
+        let cloud = test_mesh(Some(MeshKind::Cloud), &server.uri());
+        for id in [
+            SMOKE_ORG_ID,
+            "d1573a66b8cb40b8b00e48ab97aa7c48",
+            "org_abc-123",
+        ] {
+            assert_eq!(
+                resolve_network_org_id(&globals, &paths, &env, &cloud, id)
+                    .await
+                    .unwrap(),
+                id
+            );
+        }
+
+        let local = test_mesh(Some(MeshKind::Local), "http://127.0.0.1:18090");
+        assert_eq!(
+            resolve_network_org_id(&globals, &paths, &env, &local, "local-org-1")
+                .await
+                .unwrap(),
+            "local-org-1"
+        );
+
+        let custom = test_mesh(None, "https://mesh.example.test");
+        assert_eq!(
+            resolve_network_org_id(&globals, &paths, &env, &custom, "custom-org")
+                .await
+                .unwrap(),
+            "custom-org"
+        );
+
+        let blank = resolve_network_org_id(&globals, &paths, &env, &cloud, "   ")
+            .await
+            .unwrap_err();
+        assert!(blank.to_string().contains("must be non-empty"), "{blank}");
     }
 }

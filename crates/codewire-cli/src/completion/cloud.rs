@@ -273,22 +273,6 @@ pub(super) fn organization_slugs(words: &[String]) -> Vec<String> {
     cached_names(Kind::Organizations, words, fetch_organization_slugs)
 }
 
-/// Organization IDs for flags that require an exact `ORG_ID` (`cw network --org`).
-/// Fetched live and never written to the names-only cache.
-pub(super) fn organization_ids(words: &[String]) -> Vec<String> {
-    live_query(words, |platform, _| {
-        run_bounded(async {
-            let orgs = crate::organization_client::OrganizationClient::new(platform)
-                .ok()?
-                .list_orgs()
-                .await
-                .ok()?;
-            Some(cache::offerable(orgs.into_iter().map(|org| org.id)))
-        })
-    })
-    .unwrap_or_default()
-}
-
 /// Cloud Mesh node names for `network` (or across visible networks if `None`).
 /// Fetched live within `REQUEST_BOUND` and never cached.
 pub(super) fn network_node_names(words: &[String], network: Option<&str>) -> Vec<String> {

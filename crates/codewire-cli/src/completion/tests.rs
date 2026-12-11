@@ -458,7 +458,7 @@ fn every_visible_name_argument_in_command_tree_is_accounted_for() {
                         | "NETWORK"
                         | "SNAPSHOT"
                         | "CHECKPOINT"
-                        | "ORG_ID"
+                        | "ID_OR_SLUG"
                 )
             });
             let id = arg.get_id().as_str();

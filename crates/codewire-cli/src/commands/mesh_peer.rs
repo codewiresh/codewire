@@ -148,6 +148,32 @@ pub(crate) async fn apply_network_policy_on_create(
     Ok(())
 }
 
+async fn resolve_policy_org_id(
+    platform: &ResolvedPlatformConfig,
+    requested: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(raw) = requested {
+        let trimmed = trimmed_required(raw, "organization ID or slug")?;
+        if super::looks_like_org_id(trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        let orgs = super::organization_client(platform)?
+            .list_orgs()
+            .await
+            .context("list organizations")?;
+        return super::resolve_org_id(platform, &orgs, Some(trimmed))
+            .map_err(|error| crate::error_report::with_next_step(error, "cw org list"));
+    }
+    if let Some(id) = super::direct_org_id(platform, None) {
+        return Ok(id);
+    }
+    let orgs = super::organization_client(platform)?
+        .list_orgs()
+        .await
+        .context("list organizations")?;
+    super::resolve_org_id(platform, &orgs, None)
+}
+
 /// Handles `cw network policy [NAME] [--org ORG] [--access ports|managed|commands]`.
 pub(crate) async fn handle_network_policy(
     globals: &Globals,
@@ -156,10 +182,7 @@ pub(crate) async fn handle_network_policy(
     let env = OsEnv;
     let paths = ResolvePaths::from_env(&env)?;
     let platform = resolve_platform(globals, &paths, &env)?;
-    let org_id = match args.org.as_deref().or(platform.default_org.as_deref()) {
-        Some(raw) => trimmed_required(raw, "organization ID")?.to_owned(),
-        None => anyhow::bail!("organization ID is required (`--org ORG_ID` or `cw org set ORG`)"),
-    };
+    let org_id = resolve_policy_org_id(&platform, args.org.as_deref()).await?;
     let network_id = match args.name.as_deref() {
         Some(raw) => trimmed_required(raw, "network name")?.to_owned(),
         None => {
@@ -736,5 +759,70 @@ mod tests {
             },
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_policy_org_id_resolves_slug_and_skips_listing_for_ids() {
+        use buffa::Message as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const ORG_UUID: &str = "d1573a66-b8cb-40b8-b00e-48ab97aa7c48";
+        let server = MockServer::start().await;
+        let body = codewire_client::ListOrganizationsResponse {
+            organizations: vec![codewire_client::OrganizationMembership {
+                organization: Some(codewire_client::Organization {
+                    id: ORG_UUID.into(),
+                    name: "Prod Smoke".into(),
+                    slug: "codewire-prod-smoke".into(),
+                    ..Default::default()
+                })
+                .into(),
+                role: codewire_client::OrgRole::Owner.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        Mock::given(method("POST"))
+            .and(path("/codewire.v1.OrganizationService/ListOrganizations"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/proto")
+                    .set_body_bytes(body),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let platform = ResolvedPlatformConfig::static_token(
+            server.uri(),
+            "synthetic-policy-token",
+            false,
+            None,
+        );
+        assert_eq!(
+            resolve_policy_org_id(&platform, Some(ORG_UUID))
+                .await
+                .unwrap(),
+            ORG_UUID
+        );
+        assert_eq!(
+            resolve_policy_org_id(&platform, Some("codewire-prod-smoke"))
+                .await
+                .unwrap(),
+            ORG_UUID
+        );
+        let missing = resolve_policy_org_id(&platform, Some("unknown-slug"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing.root_cause().to_string(),
+            "organization \"unknown-slug\" not found"
+        );
+        assert_eq!(
+            crate::error_report::next_step(&missing).as_deref(),
+            Some("cw org list")
+        );
     }
 }

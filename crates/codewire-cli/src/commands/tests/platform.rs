@@ -163,11 +163,31 @@ fn format_org_list_text_marks_current_org() {
     assert_eq!(
         format_org_list_text(&orgs, Some("org_2")),
         concat!(
-            "NAME                     SLUG                     ROLE\n",
-            "Noel Labs                noel-labs                owner\n",
-            "Codewire *               codewire                 admin\n",
+            "NAME                     SLUG                     ROLE     ID\n",
+            "Noel Labs                noel-labs                owner    org_1\n",
+            "Codewire *               codewire                 admin    org_2\n",
         )
     );
+}
+
+#[test]
+fn format_org_list_text_widens_columns_and_shows_full_uuid_id() {
+    let orgs = vec![test_org(
+        "d1573a66-b8cb-40b8-b00e-48ab97aa7c48",
+        "Personal Walk",
+        "codewire-dev-personal-walk",
+        "owner",
+    )];
+
+    let rendered = format_org_list_text(&orgs, Some("d1573a66-b8cb-40b8-b00e-48ab97aa7c48"));
+    assert_eq!(
+        rendered,
+        concat!(
+            "NAME                     SLUG                       ROLE     ID\n",
+            "Personal Walk *          codewire-dev-personal-walk owner    d1573a66-b8cb-40b8-b00e-48ab97aa7c48\n",
+        )
+    );
+    assert!(!rendered.contains('\x1b'));
 }
 
 #[test]

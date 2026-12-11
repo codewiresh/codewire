@@ -436,9 +436,5 @@ pub(crate) fn organization_slugs(current: &OsStr) -> Vec<CompletionCandidate> {
     cloud_only_candidates(current, cloud::organization_slugs)
 }
 
-pub(crate) fn organization_ids(current: &OsStr) -> Vec<CompletionCandidate> {
-    cloud_only_candidates(current, cloud::organization_ids)
-}
-
 #[cfg(test)]
 mod tests;

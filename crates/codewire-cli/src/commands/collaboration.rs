@@ -347,18 +347,47 @@ pub(crate) fn format_org_list_text(orgs: &[OrgWithRole], current_org: Option<&st
     }
 
     let current_org = current_org.and_then(trimmed_str);
-    let mut output = format!("{:<24} {:<24} ROLE\n", "NAME", "SLUG");
-    for org in orgs {
-        let marker = if current_org.is_some_and(|current| current == org.id.trim()) {
-            " *"
-        } else {
-            ""
-        };
+    let rows: Vec<(String, &str, &str, &str)> = orgs
+        .iter()
+        .map(|org| {
+            let marker = if current_org.is_some_and(|current| current == org.id.trim()) {
+                " *"
+            } else {
+                ""
+            };
+            (
+                format!("{}{marker}", org.name),
+                org.slug.as_str(),
+                org.role.as_str(),
+                org.id.as_str(),
+            )
+        })
+        .collect();
+    let name_width = rows
+        .iter()
+        .map(|(name, _, _, _)| name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(24);
+    let slug_width = rows
+        .iter()
+        .map(|(_, slug, _, _)| slug.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(24);
+    let role_width = rows
+        .iter()
+        .map(|(_, _, role, _)| role.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let mut output = format!(
+        "{:<name_width$} {:<slug_width$} {:<role_width$} ID\n",
+        "NAME", "SLUG", "ROLE"
+    );
+    for (name, slug, role, id) in rows {
         output.push_str(&format!(
-            "{:<24} {:<24} {}\n",
-            format!("{}{marker}", org.name),
-            org.slug,
-            org.role
+            "{name:<name_width$} {slug:<slug_width$} {role:<role_width$} {id}\n"
         ));
     }
     output

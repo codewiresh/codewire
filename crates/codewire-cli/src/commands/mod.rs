@@ -1482,7 +1482,11 @@ pub(crate) struct MeshDownArgs {
 pub(crate) struct NetworkListArgs {
     #[arg(long = "mesh-url", help = "Mesh base URL override")]
     mesh_url: Option<String>,
-    #[arg(long, value_name = "ORG_ID", help = "Exact organization ID to list")]
+    #[arg(
+        long,
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug to list"
+    )]
     org: String,
     #[arg(long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
     output: OutputFormat,
@@ -1496,8 +1500,8 @@ pub(crate) struct NetworkCreateArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID to own the network"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug to own the network"
     )]
     org: Option<String>,
     #[arg(long, help = "Create without selecting the network locally")]
@@ -1521,8 +1525,8 @@ pub(crate) struct NetworkPolicyArgs {
     pub(crate) name: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Organization ID that owns the network (defaults to saved default org)"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug that owns the network (defaults to saved default org)"
     )]
     pub(crate) org: Option<String>,
     #[arg(
@@ -1544,8 +1548,8 @@ pub(crate) struct NetworkDeleteArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID owning the network"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug owning the network"
     )]
     org: String,
     #[arg(long, help = "Confirm permanent deletion without prompting")]
@@ -1577,8 +1581,8 @@ pub(crate) struct NetworkNodesArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID to inspect (inferred automatically inside a Sandbox)"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug to inspect (inferred automatically inside a Sandbox)"
     )]
     org: Option<String>,
     #[arg(long, help = "Network to list")]
@@ -1595,8 +1599,8 @@ pub(crate) struct NetworkInviteArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID that owns the network"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug that owns the network"
     )]
     org: String,
     #[arg(long, help = "Network to create the invite in")]
@@ -1633,8 +1637,8 @@ pub(crate) struct NetworkRevokeArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID that owns the network"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug that owns the network"
     )]
     org: String,
     #[arg(long, help = "Network for the target node")]
@@ -1655,8 +1659,8 @@ pub(crate) struct NetworkEnrollCreateArgs {
     mesh_url: Option<String>,
     #[arg(
         long,
-        value_name = "ORG_ID",
-        help = "Exact organization ID that owns the network"
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug that owns the network"
     )]
     org: String,
     #[arg(long, help = "Network to create the enrollment in")]
