@@ -537,7 +537,17 @@ pub async fn run_with_tailnet(
                 stop.as_mut(),
             )
             .await?;
-            admit_custom_image(settings, custom)?
+            let admitted = oci_pull::admit_custom_image(settings, custom)?;
+            if settings.oci_pull_only {
+                oci_pull::sync_custom_image_disk(&engine_root)?;
+                eprintln!(
+                    "standard runtime: OCI pull-only cache build complete in {} ms (build_id={})",
+                    phase.elapsed().as_millis(),
+                    admitted.build_id_hex()
+                );
+                return Ok(());
+            }
+            admitted
         }
     };
     let image_ms = phase.elapsed().as_millis();
@@ -734,26 +744,6 @@ fn host_setup_architecture() -> SetupArchitecture {
     } else {
         SetupArchitecture::Amd64
     }
-}
-
-fn admit_custom_image(
-    settings: &PodSettings,
-    disk: crate::image_disk::AdmittedCustomImageDisk,
-) -> Result<AdmittedImage, PodRuntimeError> {
-    let build_id = build_id_bytes(&disk.record.build_id)
-        .ok_or(PodRuntimeError::Setting("CODEWIRE_IMAGE_DISK_BUILD_ID"))?;
-    let project_json = ProjectSpec {
-        image: settings.workspace_image.clone(),
-        ..ProjectSpec::default()
-    }
-    .canonical_json()
-    .map_err(|_| PodRuntimeError::Setting("CODEWIRE_WORKSPACE_IMAGE"))?;
-    Ok(AdmittedImage::Custom {
-        directory: disk.directory,
-        build_id_hex: disk.record.build_id,
-        build_id,
-        project_json,
-    })
 }
 
 /// Under `existing` the sandbox's state disk must already be on its volume:

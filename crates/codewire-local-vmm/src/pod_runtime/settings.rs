@@ -59,6 +59,12 @@ pub struct PodSettings {
     /// runtime image (`sha256:<64 hex>`), recorded beside a hibernate image
     /// and checked before restore (#6647).
     pub runtime_image_digest: Option<String>,
+    /// `CODEWIRE_OCI_PULL_ONLY`: when true, run only the isolated Phase 1
+    /// OCI pull+unpack VM to seal `image.raw` + `record.json` and exit 0
+    /// without formatting `state.raw` or starting Phase 2. Admitted only with
+    /// `CODEWIRE_IMAGE_SOURCE=oci-pull`, `CODEWIRE_VM_STATE=new`, and no
+    /// `CODEWIRE_VM_RESTORE_GENERATION`.
+    pub oci_pull_only: bool,
 }
 
 /// How the guest's workload reaches the network (#5602).
@@ -192,6 +198,39 @@ impl PodSettings {
                 }
             }
         }
+        let vm_state = match read("CODEWIRE_VM_STATE")?.as_str() {
+            "new" => VmState::New,
+            "existing" => VmState::Existing,
+            _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_STATE")),
+        };
+        let restore_generation =
+            match variable(codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV).as_deref() {
+                None | Some("") => None,
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .ok()
+                        .filter(|generation| *generation >= 1)
+                        .ok_or(PodRuntimeError::Setting(
+                            codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
+                        ))?,
+                ),
+            };
+        let oci_pull_only =
+            match variable(codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV).as_deref() {
+                None | Some("") | Some("false") => false,
+                Some("true")
+                    if matches!(image_source, PodImageSource::OciPull)
+                        && vm_state == VmState::New
+                        && restore_generation.is_none() =>
+                {
+                    true
+                }
+                Some(_) => {
+                    return Err(PodRuntimeError::Setting(
+                        codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV,
+                    ));
+                }
+            };
         let settings = Self {
             vcpus,
             memory_mib,
@@ -208,28 +247,10 @@ impl PodSettings {
                 Some(peers) => hosted::parse_udp_peers(&peers)?,
                 None => Vec::new(),
             },
-            vm_state: match read("CODEWIRE_VM_STATE")?.as_str() {
-                "new" => VmState::New,
-                "existing" => VmState::Existing,
-                _ => return Err(PodRuntimeError::Setting("CODEWIRE_VM_STATE")),
-            },
+            vm_state,
             egress_mode,
             workspace_init,
-            restore_generation: match variable(
-                codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
-            )
-            .as_deref()
-            {
-                None | Some("") => None,
-                Some(raw) => Some(
-                    raw.parse::<u64>()
-                        .ok()
-                        .filter(|generation| *generation >= 1)
-                        .ok_or(PodRuntimeError::Setting(
-                            codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
-                        ))?,
-                ),
-            },
+            restore_generation,
             runtime_image_digest: match variable(
                 codewire_daemon_proto::POD_RUNTIME_IMAGE_DIGEST_ENV,
             )
@@ -243,6 +264,7 @@ impl PodSettings {
                     ));
                 }
             },
+            oci_pull_only,
         };
         Ok(settings)
     }

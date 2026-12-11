@@ -860,6 +860,7 @@ mod tests {
             workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
             restore_generation: Some(5),
             runtime_image_digest: runtime_digest.map(str::to_owned),
+            oci_pull_only: false,
         }
     }
 

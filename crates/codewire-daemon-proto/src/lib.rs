@@ -180,6 +180,12 @@ pub const POD_RUNTIME_WORKSPACE_INIT_AUTO: &str = "auto";
 pub const POD_RUNTIME_IMAGE_SOURCE_ENV: &str = "CODEWIRE_IMAGE_SOURCE";
 pub const POD_RUNTIME_IMAGE_SOURCE_IMAGE_DISK: &str = "image-disk";
 pub const POD_RUNTIME_IMAGE_SOURCE_OCI_PULL: &str = "oci-pull";
+/// When `"true"` alongside `CODEWIRE_IMAGE_SOURCE=oci-pull` and
+/// `CODEWIRE_VM_STATE=new`, `pod-runtime` runs only the isolated Phase 1
+/// OCI pull+unpack VM to seal `image.raw` + `record.json`, flushes the
+/// volume, and exits 0 without creating `state.raw` or booting Phase 2
+/// (used by the Linstor thin-snapshot OCI image cache builder).
+pub const POD_RUNTIME_OCI_PULL_ONLY_ENV: &str = "CODEWIRE_OCI_PULL_ONLY";
 /// The workspace image the VM's project names; its published disk is at
 /// [`POD_RUNTIME_IMAGE_DISK_MOUNT_PATH`].
 pub const POD_RUNTIME_WORKSPACE_IMAGE_ENV: &str = "CODEWIRE_WORKSPACE_IMAGE";

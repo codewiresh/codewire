@@ -564,6 +564,7 @@ fn boot_request_provisions_unified_single_disk_for_new_pvc_and_preserves_legacy_
         workspace_init: codewire_vmm_guest_probe::hosted_control::HostedWorkspaceInit::Image,
         restore_generation: None,
         runtime_image_digest: None,
+        oci_pull_only: false,
     };
     assert_eq!(settings.unified_disk_bytes(), 1536 * mib);
 
@@ -681,4 +682,82 @@ fn boot_request_provisions_unified_single_disk_for_new_pvc_and_preserves_legacy_
     assert_eq!(legacy_req.root_disk_bytes, settings.root_disk_bytes);
     assert_eq!(legacy_req.docker_disk_bytes, settings.docker_disk_bytes);
     assert!(legacy_req.setup.is_none());
+}
+
+#[test]
+fn oci_pull_only_requires_oci_pull_new_state_and_no_restore_generation() {
+    let valid = PodSettings::from_environment(environment(&[
+        ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+        ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+        ("CODEWIRE_VM_STATE", "new"),
+        ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+        ("CODEWIRE_IMAGE_DISK_ID", ""),
+        ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+        ("CODEWIRE_OCI_PULL_ONLY", "true"),
+    ]))
+    .unwrap();
+    assert!(valid.oci_pull_only);
+
+    let default_false = PodSettings::from_environment(environment(&[
+        ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+        ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+        ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+        ("CODEWIRE_IMAGE_DISK_ID", ""),
+        ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+    ]))
+    .unwrap();
+    assert!(!default_false.oci_pull_only);
+
+    // Rejected on disk image source.
+    assert!(matches!(
+        PodSettings::from_environment(environment(&[("CODEWIRE_OCI_PULL_ONLY", "true")])),
+        Err(PodRuntimeError::Setting("CODEWIRE_OCI_PULL_ONLY"))
+    ));
+
+    // Rejected on existing VM state.
+    assert!(matches!(
+        PodSettings::from_environment(environment(&[
+            ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+            ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+            ("CODEWIRE_VM_STATE", "existing"),
+            ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ("CODEWIRE_IMAGE_DISK_ID", ""),
+            ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+            ("CODEWIRE_OCI_PULL_ONLY", "true"),
+        ])),
+        Err(PodRuntimeError::Setting("CODEWIRE_OCI_PULL_ONLY"))
+    ));
+
+    // Rejected with restore generation.
+    assert!(matches!(
+        PodSettings::from_environment(environment(&[
+            ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+            ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+            ("CODEWIRE_VM_STATE", "new"),
+            ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ("CODEWIRE_IMAGE_DISK_ID", ""),
+            ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+            (
+                codewire_daemon_proto::POD_RUNTIME_RESTORE_GENERATION_ENV,
+                "1"
+            ),
+            (codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV, "true"),
+        ])),
+        Err(PodRuntimeError::Setting(
+            codewire_daemon_proto::POD_RUNTIME_OCI_PULL_ONLY_ENV
+        ))
+    ));
+
+    // Rejected on invalid boolean value.
+    assert!(matches!(
+        PodSettings::from_environment(environment(&[
+            ("CODEWIRE_IMAGE_SOURCE", "oci-pull"),
+            ("CODEWIRE_VM_EGRESS_MODE", "broker"),
+            ("CODEWIRE_WORKSPACE_IMAGE", "ubuntu:24.04"),
+            ("CODEWIRE_IMAGE_DISK_ID", ""),
+            ("CODEWIRE_IMAGE_DISK_BUILD_ID", ""),
+            ("CODEWIRE_OCI_PULL_ONLY", "yes"),
+        ])),
+        Err(PodRuntimeError::Setting("CODEWIRE_OCI_PULL_ONLY"))
+    ));
 }
