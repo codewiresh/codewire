@@ -315,19 +315,20 @@ fn bypass_proxy_for_loopback(
 
 /// An intercepted hosted Sandbox's launches trust its front door (#6072), as
 /// a local guest's workload does: `NODE_EXTRA_CA_CERTS` names the CA the
-/// daemon installed, `SSL_CERT_DIR` the image's own certificate directory
-/// then the CA's hashed directory (so OpenSSL, `curl`, Python, Go, and `gh`
-/// add the CA to their roots for intercepted provider hosts and host-bound
-/// application secrets alike, #4001, #4003), `REQUESTS_CA_BUNDLE` the merged
-/// trust bundle (because Python `requests` / `certifi` ignores `SSL_CERT_DIR`,
-/// #7611), `CODEX_CA_CERTIFICATE` the bundle while the Codex client is
-/// selected, and `CARGO_NET_GIT_FETCH_WITH_CLI=true` while GitHub or a
-/// host-bound Git Basic host is intercepted (because Cargo's embedded
-/// `libgit2` ignores `GIT_CONFIG_*` `sslCAInfo` and credential helpers). A
-/// name the image or the project already sets is kept, and that tool then does
-/// not trust the front door; a kept `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`,
-/// and a `GIT_SSL_CAINFO` that overrides Git's setting, are logged, as a local
-/// guest logs them.
+/// daemon installed, `SSL_CERT_DIR` the single merged CA directory (holding
+/// `<hash>.0` alongside live symlinks to `/etc/ssl/certs`, so OpenSSL, `curl`,
+/// Python, Go (`gh`, `agy`), and Rust CLIs using `openssl-probe` /
+/// `rustls-native-certs` (`fj`) all trust the front door alongside the image's
+/// roots for intercepted provider hosts and host-bound application secrets
+/// alike, #4001, #4003, #7610), `REQUESTS_CA_BUNDLE` the merged trust bundle
+/// (because Python `requests` / `certifi` ignores `SSL_CERT_DIR`, #7611),
+/// `CODEX_CA_CERTIFICATE` the bundle while the Codex client is selected, and
+/// `CARGO_NET_GIT_FETCH_WITH_CLI=true` while GitHub or a host-bound Git Basic
+/// host is intercepted (because Cargo's embedded `libgit2` ignores
+/// `GIT_CONFIG_*` `sslCAInfo` and credential helpers). A name the image or the
+/// project already sets is kept, and that tool then does not trust the front
+/// door; a kept `SSL_CERT_DIR` or `REQUESTS_CA_BUNDLE`, and a `GIT_SSL_CAINFO`
+/// that overrides Git's setting, are logged, as a local guest logs them.
 fn name_hosted_egress_ca(
     config: &Config,
     persisted: &[String],
@@ -338,10 +339,7 @@ fn name_hosted_egress_ca(
             "NODE_EXTRA_CA_CERTS",
             HOSTED_EGRESS_TRUST_CA_PATH.to_owned(),
         ),
-        (
-            "SSL_CERT_DIR",
-            format!("{IMAGE_CERTIFICATE_DIRECTORY}:{HOSTED_EGRESS_TRUST_CA_DIR}"),
-        ),
+        ("SSL_CERT_DIR", HOSTED_EGRESS_TRUST_CA_DIR.to_owned()),
         (
             "REQUESTS_CA_BUNDLE",
             HOSTED_EGRESS_TRUST_BUNDLE_PATH.to_owned(),
@@ -411,10 +409,6 @@ fn default_env_var(
     }
     !set
 }
-
-/// The image's own certificate directory, which `SSL_CERT_DIR` names before
-/// the front door's CA, so the image's roots stay trusted.
-const IMAGE_CERTIFICATE_DIRECTORY: &str = "/etc/ssl/certs";
 
 fn environment_names(entries: &[String]) -> impl Iterator<Item = &str> {
     entries
@@ -828,10 +822,10 @@ mod tests {
     /// A hosted launch that projects GitHub's placeholder (#4001) hands Git
     /// and `gh` the placeholder and the front door's trust: Git's helper and
     /// `GH_TOKEN`, Git's `sslCAInfo` for `https://github.com/` naming the
-    /// bundle, and `SSL_CERT_DIR` the image's directory then the CA's, never
-    /// over an image's or project's own. Any launch with an installed CA gets
-    /// `SSL_CERT_DIR` (covering host-bound secrets too); without an installed
-    /// CA, no `SSL_CERT_DIR` is set.
+    /// bundle, and `SSL_CERT_DIR` naming the single merged CA directory (never
+    /// colon-separated, #7610), never over an image's or project's own. Any
+    /// launch with an installed CA gets `SSL_CERT_DIR` (covering host-bound
+    /// secrets too); without an installed CA, no `SSL_CERT_DIR` is set.
     #[test]
     fn a_hosted_launch_with_githubs_placeholder_gives_git_and_gh_the_front_doors_trust() {
         let value = |entries: &[String], name: &str| {
@@ -868,8 +862,9 @@ mod tests {
         let github = managed_entries(&config);
         assert_eq!(
             value(&github, "SSL_CERT_DIR").as_deref(),
-            Some("/etc/ssl/certs:/codewire/run/egress-trust/ca.d")
+            Some(HOSTED_EGRESS_TRUST_CA_DIR)
         );
+        assert!(!value(&github, "SSL_CERT_DIR").unwrap().contains(':'));
         assert_eq!(
             value(&github, "GH_TOKEN").as_deref(),
             Some(placeholder.as_str())
@@ -928,7 +923,7 @@ mod tests {
         let without = managed_entries(&config);
         assert_eq!(
             value(&without, "SSL_CERT_DIR").as_deref(),
-            Some("/etc/ssl/certs:/codewire/run/egress-trust/ca.d")
+            Some(HOSTED_EGRESS_TRUST_CA_DIR)
         );
         assert_eq!(value(&without, "CARGO_NET_GIT_FETCH_WITH_CLI"), None);
         assert_ne!(

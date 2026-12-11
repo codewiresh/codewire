@@ -4,13 +4,14 @@
 //!
 //! With a CA, [`HOSTED_EGRESS_TRUST_CA_PATH`] holds it,
 //! [`HOSTED_EGRESS_TRUST_BUNDLE_PATH`] the container's own system bundle
-//! followed by it, and [`HOSTED_EGRESS_TRUST_CA_DIR`] the CA alone under its
-//! subject-hash name, and the bind's interception is marked so that every
-//! launch names them (`codewire_daemon::env`). Without one, the CA path holds a
-//! comment and nothing is named. A trust that is not a CA certificate, or
-//! a file that can't be written, stops the daemon before it serves: an
-//! intercepted Sandbox whose agents can't trust their front door fails
-//! closed at once rather than at every request.
+//! followed by it, and [`HOSTED_EGRESS_TRUST_CA_DIR`] a single-path
+//! `SSL_CERT_DIR` merging the CA under its subject-hash name with live
+//! symlinks to `/etc/ssl/certs` entries, and the bind's interception is marked
+//! so that every launch names them (`codewire_daemon::env`). Without one, the
+//! CA path holds a comment and nothing is named. A trust that is not a CA
+//! certificate, or a file that can't be written, stops the daemon before it
+//! serves: an intercepted Sandbox whose agents can't trust their front door
+//! fails closed at once rather than at every request.
 //!
 //! The files are in the Sandbox's own run directory. A workload that
 //! replaces them changes only its own trust, which it can do with its own
@@ -168,16 +169,19 @@ mod tests {
         )
     }
 
-    /// The hashed directory's one file, by name and contents.
-    fn hashed(paths: &Paths) -> Vec<(String, String)> {
+    /// Regular files (non-symlinks) in the merged CA directory, by name and contents.
+    fn regular_files(paths: &Paths) -> Vec<(String, String)> {
         std::fs::read_dir(&paths.directory)
             .unwrap()
-            .map(|entry| {
+            .filter_map(|entry| {
                 let entry = entry.unwrap();
-                (
-                    entry.file_name().into_string().unwrap(),
-                    std::fs::read_to_string(entry.path()).unwrap(),
-                )
+                let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                meta.is_file().then(|| {
+                    (
+                        entry.file_name().into_string().unwrap(),
+                        std::fs::read_to_string(entry.path()).unwrap(),
+                    )
+                })
             })
             .collect()
     }
@@ -197,10 +201,15 @@ mod tests {
                 .unwrap()
                 .ends_with(&pem)
         );
-        // The CA alone under its subject hash, which `gh` looks it up by.
+        // The front-door CA is the sole regular file (under its subject hash),
+        // alongside live symlinks to `/etc/ssl/certs` (including the bundle).
         assert_eq!(
-            hashed(&paths),
+            regular_files(&paths),
             [(format!("{}.0", certificate.subject_hash().unwrap()), pem)]
+        );
+        assert_eq!(
+            std::fs::read_link(paths.directory.join("ca-certificates.crt")).unwrap(),
+            Path::new("/etc/ssl/certs/ca-certificates.crt")
         );
         assert!(
             installed(&interception),
@@ -252,7 +261,11 @@ mod tests {
                 .unwrap()
                 .is_dir()
         );
-        assert_eq!(hashed(&paths).len(), 1);
+        assert_eq!(regular_files(&paths).len(), 1);
+        assert_eq!(
+            std::fs::read_link(paths.directory.join("ca-certificates.crt")).unwrap(),
+            Path::new("/etc/ssl/certs/ca-certificates.crt")
+        );
         assert_eq!(
             std::fs::read_dir(&outside)
                 .unwrap()

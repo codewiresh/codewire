@@ -20,12 +20,15 @@
 //!   projection's, #4001). `SSL_CERT_FILE` is never set: it replaces every
 //!   tool's trust store, so a CA the user adds after boot would silently stop
 //!   being trusted;
-//! - `egress-ca.d/<hash>.0`, the CA alone under its OpenSSL subject-hash
-//!   name, only while the boot binds GitHub's hosts, which is while its seed
-//!   carries GitHub's placeholder (#4001). `SSL_CERT_DIR` then names the
-//!   image's own certificate directory and this one
-//!   ([`GITHUB_TRUST_ENVIRONMENT`]), so `gh` adds the CA to its roots and
-//!   replaces nothing, and a root the user adds after boot is still trusted.
+//! - `egress-ca.d`, a single `SSL_CERT_DIR` directory holding the CA under its
+//!   OpenSSL subject-hash name (`<hash>.0`) alongside live symlinks to the
+//!   image's `/etc/ssl/certs` entries (always including a live
+//!   `ca-certificates.crt -> /etc/ssl/certs/ca-certificates.crt` symlink)
+//!   ([`TRUST_ENVIRONMENT`], #4001, #7610). Naming one directory rather than a
+//!   colon-separated pair keeps OpenSSL, `curl`, Python, Go (`gh`, `agy`), and
+//!   Rust CLIs using `openssl-probe` / `rustls-native-certs` (`fj`) all
+//!   trusting both the image's roots and the front door while leaving
+//!   `/etc/ssl/certs` untouched for post-boot `update-ca-certificates`.
 //!
 //! Nothing is mounted over the image's own trust store and its layer is
 //! never written, so `update-ca-certificates` in the workspace keeps working
@@ -43,22 +46,34 @@
 //! before interception existed. A restored boot publishes from its own seed
 //! before the workspace thaws, and removes the files when it has no CA.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use codewire_access::{ManagedCredentialClient, ManagedCredentialClients};
-use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, ResolveFlags, openat2, statat};
 
 use crate::EgressCaCertificate;
 
 mod docker_certs;
 pub use docker_certs::publish_docker_registry_certs;
 
+/// The image's certificate directory, relative to its root.
+const IMAGE_CERT_DIR_RELATIVE: &str = "etc/ssl/certs";
+/// The same directory as workspace processes see it.
+const IMAGE_CERT_DIR_WORKSPACE: &str = "/etc/ssl/certs";
+/// The system bundle filename under [`IMAGE_CERT_DIR_WORKSPACE`].
+const IMAGE_TRUST_BUNDLE_FILENAME: &str = "ca-certificates.crt";
 /// The image's system bundle, relative to its root.
 const IMAGE_TRUST_BUNDLE_RELATIVE: &str = "etc/ssl/certs/ca-certificates.crt";
+/// Typical Linux `/etc/ssl/certs` holds ~300-400 entries; bound symlink
+/// creation against hostile images.
+const MAX_IMAGE_CERT_DIR_ENTRIES: usize = 4096;
 /// The published CA alone, in the control directory.
 pub(super) const CONTAINER_EGRESS_CA_PATH: &str = "/run/codewire/container/egress-ca.pem";
 /// The same file as the workspace sees it.
@@ -68,23 +83,25 @@ pub(super) const CONTAINER_TRUST_BUNDLE_PATH: &str = "/run/codewire/container/ca
 /// The same bundle as the workspace sees it.
 pub(crate) const WORKSPACE_TRUST_BUNDLE_PATH: &str =
     codewire_daemon_proto::LOCAL_EGRESS_TRUST_BUNDLE_PATH;
-/// The hashed directory holding the CA alone, in the control directory. The
-/// workspace sees it as `/run/codewire-host/egress-ca.d`.
+/// The merged certificate directory holding the front-door CA (`<hash>.0`) and
+/// live symlinks to `/etc/ssl/certs/*`, in the control directory. The
+/// workspace sees it as [`WORKSPACE_EGRESS_CA_DIR`].
 pub(super) const CONTAINER_EGRESS_CA_DIR: &str = "/run/codewire/container/egress-ca.d";
+/// The same directory as the workspace sees it.
+pub(crate) const WORKSPACE_EGRESS_CA_DIR: &str = "/run/codewire-host/egress-ca.d";
 /// What a boot with a CA sets for the workspace, unless the image or the
 /// project already sets the name: then that tool does not trust the front
 /// door, and its intercepted connections fail their TLS handshake.
-/// `SSL_CERT_DIR` names the image's own certificate directory first, then
-/// the CA's hashed directory, so OpenSSL, `curl`, Python, Go, and `gh` add
-/// the CA without replacing roots added after boot (#4001, #4003).
+/// `SSL_CERT_DIR` names a single merged directory (never colon-separated) so
+/// OpenSSL, `curl`, Python, Go (`gh`, `agy`), and Rust CLIs using
+/// `openssl-probe` / `rustls-native-certs` (`fj`) all trust both the image's
+/// roots and the front door without replacing roots added after boot (#4001,
+/// #4003, #7610).
 /// `REQUESTS_CA_BUNDLE` names the merged bundle because Python `requests`
 /// defaults to `certifi.where()` and ignores `SSL_CERT_DIR` (#7611).
 pub(crate) const TRUST_ENVIRONMENT: [(&str, &str); 3] = [
     ("NODE_EXTRA_CA_CERTS", WORKSPACE_EGRESS_CA_PATH),
-    (
-        "SSL_CERT_DIR",
-        "/etc/ssl/certs:/run/codewire-host/egress-ca.d",
-    ),
+    ("SSL_CERT_DIR", WORKSPACE_EGRESS_CA_DIR),
     ("REQUESTS_CA_BUNDLE", WORKSPACE_TRUST_BUNDLE_PATH),
 ];
 /// What a boot with a CA also sets while the Codex client is selected, on
@@ -156,7 +173,7 @@ pub(super) fn with_trust_environment(
 /// before the workspace starts and, on a restore, before it thaws.
 pub(super) fn publish(seed: &crate::Seed, merged_root: &Path) -> Result<()> {
     let certificate = seed.egress_ca();
-    publish_ca_directory(Path::new(CONTAINER_EGRESS_CA_DIR), certificate)?;
+    publish_ca_directory(Path::new(CONTAINER_EGRESS_CA_DIR), merged_root, certificate)?;
     let Some(certificate) = certificate else {
         for path in [CONTAINER_EGRESS_CA_PATH, CONTAINER_TRUST_BUNDLE_PATH] {
             match std::fs::remove_file(path) {
@@ -182,11 +199,16 @@ pub(super) fn publish(seed: &crate::Seed, merged_root: &Path) -> Result<()> {
     .context("publish the workspace trust bundle")
 }
 
-/// Replace `directory` with one holding `certificate` alone as
-/// `<subject-hash>.0`, or remove it without one. The directory is PID 1's
-/// own: it holds nothing else, and a symlink in its place is removed, never
-/// followed.
-fn publish_ca_directory(directory: &Path, certificate: Option<&EgressCaCertificate>) -> Result<()> {
+/// Replace `directory` with a single-path `SSL_CERT_DIR` holding `certificate`
+/// as `<subject-hash>.0` alongside live symlinks to the image's
+/// `/etc/ssl/certs` entries (always including a live `ca-certificates.crt`
+/// symlink), or remove it without a certificate. The directory is PID 1's own:
+/// a symlink in its place is removed, never followed.
+fn publish_ca_directory(
+    directory: &Path,
+    merged_root: &Path,
+    certificate: Option<&EgressCaCertificate>,
+) -> Result<()> {
     match std::fs::remove_dir_all(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -199,12 +221,124 @@ fn publish_ca_directory(directory: &Path, certificate: Option<&EgressCaCertifica
         .subject_hash()
         .context("name the egress CA by its subject hash")?;
     super::create_dir(directory, 0o755)?;
+    let ca_name = format!("{hash}.0");
     super::write_durable(
-        &directory.join(format!("{hash}.0")),
+        &directory.join(&ca_name),
         certificate.to_pem().as_bytes(),
         PUBLISHED_MODE,
     )
-    .context("publish the hashed egress CA")
+    .context("publish the hashed egress CA")?;
+    link_image_cert_dir_entries(directory, merged_root, &hash, &ca_name)
+}
+
+/// Symlink the image's `/etc/ssl/certs` file and symlink entries into
+/// `directory` using their workspace-visible `/etc/ssl/certs/<name>` paths,
+/// shifting any entry that collides with `ca_name` to the next free
+/// `<hash>.<n>` slot and always ensuring a live `ca-certificates.crt` symlink.
+fn link_image_cert_dir_entries(
+    directory: &Path,
+    merged_root: &Path,
+    hash: &str,
+    ca_name: &str,
+) -> Result<()> {
+    let image_entries = image_cert_dir_entries(merged_root);
+    let mut used = HashSet::with_capacity(image_entries.len() + 2);
+    used.insert(OsString::from(ca_name));
+    for name in &image_entries {
+        used.insert(name.clone());
+    }
+    let mut linked_bundle = false;
+    for name in &image_entries {
+        if name == IMAGE_TRUST_BUNDLE_FILENAME {
+            linked_bundle = true;
+        }
+        let link_name = if name == ca_name {
+            // Keep the front-door CA at `<hash>.0` so OpenSSL never stops at a
+            // colliding or dangling image entry, while preserving the image CA
+            // at the next free `<hash>.<n>` slot.
+            next_free_hash_slot(hash, &mut used)
+        } else {
+            name.clone()
+        };
+        let target = Path::new(IMAGE_CERT_DIR_WORKSPACE).join(name);
+        std::os::unix::fs::symlink(&target, directory.join(&link_name))
+            .with_context(|| format!("link image certificate {}", name.to_string_lossy()))?;
+    }
+    if !linked_bundle {
+        let target = Path::new(IMAGE_CERT_DIR_WORKSPACE).join(IMAGE_TRUST_BUNDLE_FILENAME);
+        std::os::unix::fs::symlink(&target, directory.join(IMAGE_TRUST_BUNDLE_FILENAME))
+            .context("link image trust bundle into CA directory")?;
+    }
+    Ok(())
+}
+
+fn next_free_hash_slot(hash: &str, used: &mut HashSet<OsString>) -> OsString {
+    let mut index: u32 = 1;
+    loop {
+        let candidate = OsString::from(format!("{hash}.{index}"));
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        index = index.saturating_add(1);
+    }
+}
+
+/// The image's `/etc/ssl/certs` file and symlink entry names, or empty when
+/// the image has none that can be read.
+fn image_cert_dir_entries(merged_root: &Path) -> Vec<OsString> {
+    match read_image_cert_dir_entries(merged_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!(
+                "codewire guest: the image's certificate directory is unusable ({error}); CA directory links only the system bundle path"
+            );
+            Vec::new()
+        }
+    }
+}
+
+fn read_image_cert_dir_entries(merged_root: &Path) -> io::Result<Vec<OsString>> {
+    let root = File::open(merged_root)?;
+    let dir = match openat2(
+        &root,
+        IMAGE_CERT_DIR_RELATIVE,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        RESOLVE_IN_IMAGE,
+    ) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut buf = Vec::with_capacity(8192);
+    let mut iter = RawDir::new(&dir, buf.spare_capacity_mut());
+    let mut entries = Vec::new();
+    while let Some(entry) = iter.next() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            FileType::Unknown => match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => FileType::from_raw_mode(stat.st_mode),
+                Err(_) => continue,
+            },
+            known => known,
+        };
+        if !matches!(file_type, FileType::RegularFile | FileType::Symlink) {
+            continue;
+        }
+        if entries.len() >= MAX_IMAGE_CERT_DIR_ENTRIES {
+            eprintln!(
+                "codewire guest: image certificate directory exceeds {MAX_IMAGE_CERT_DIR_ENTRIES} entries; truncating CA directory links"
+            );
+            break;
+        }
+        entries.push(OsString::from(std::ffi::OsStr::from_bytes(name.to_bytes())));
+    }
+    entries.sort();
+    Ok(entries)
 }
 
 /// The comment-only CA file of a hosted Sandbox without interception: a
@@ -214,12 +348,11 @@ const HOSTED_NO_CA: &[u8] = b"# This Sandbox's egress is not intercepted; it has
 /// Install a hosted daemon's trust from its first egress session (#6072),
 /// before the daemon serves: `ca_path` holds the CA alone, `bundle_path`
 /// the image's own system bundle (this container's, read under `/`)
-/// followed by the CA, and `ca_directory` the CA alone under its subject-hash
-/// name, as a local guest's `egress-ca.d` (#4001). The directory is
-/// installed with every CA, since GitHub's placeholder, which decides
-/// whether a launch names it in `SSL_CERT_DIR`, arrives later with the
-/// credential epoch. Without a CA, `ca_path` holds a comment and the bundle
-/// and directory are removed. An error means the daemon must not serve.
+/// followed by the CA, and `ca_directory` a single-path `SSL_CERT_DIR` holding
+/// the CA under its subject-hash name alongside live symlinks to
+/// `/etc/ssl/certs` entries, as a local guest's `egress-ca.d` (#4001, #7610).
+/// Without a CA, `ca_path` holds a comment and the bundle and directory are
+/// removed. An error means the daemon must not serve.
 pub fn publish_hosted(
     certificate: Option<&EgressCaCertificate>,
     ca_path: &Path,
@@ -232,7 +365,7 @@ pub fn publish_hosted(
             .with_context(|| format!("{} has no parent", path.display()))?;
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    publish_ca_directory(ca_directory, certificate)?;
+    publish_ca_directory(ca_directory, Path::new("/"), certificate)?;
     let Some(certificate) = certificate else {
         match std::fs::remove_file(bundle_path) {
             Ok(()) => {}
@@ -354,8 +487,9 @@ mod tests {
         );
         assert_eq!(
             environment_of(&plan, "SSL_CERT_DIR").as_deref(),
-            Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
+            Some(WORKSPACE_EGRESS_CA_DIR)
         );
+        assert!(!environment_of(&plan, "SSL_CERT_DIR").unwrap().contains(':'));
         assert_eq!(
             environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
             Some(WORKSPACE_TRUST_BUNDLE_PATH)
@@ -425,7 +559,7 @@ mod tests {
         );
         assert_eq!(
             environment_of(&plan, "SSL_CERT_DIR").as_deref(),
-            Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
+            Some(WORKSPACE_EGRESS_CA_DIR)
         );
         assert_eq!(
             environment_of(&plan, "REQUESTS_CA_BUNDLE").as_deref(),
@@ -434,11 +568,12 @@ mod tests {
         assert_eq!(plan.environment.len(), plain.environment.len() + 4);
     }
 
-    /// Any intercepted boot adds the CA directory to `SSL_CERT_DIR` after the
-    /// image's own directory (covering host-bound secrets as well as provider
-    /// hosts); an image or project value is kept.
+    /// Any intercepted boot points `SSL_CERT_DIR` at the single merged CA
+    /// directory (never colon-separated, covering `openssl-probe` /
+    /// `rustls-native-certs` CLIs as well as OpenSSL, Go, and host-bound
+    /// secrets); an image or project value is kept.
     #[test]
-    fn a_boot_with_a_ca_adds_the_ca_directory_after_the_images() {
+    fn a_boot_with_a_ca_points_ssl_cert_dir_at_the_single_merged_directory() {
         let plain = super::super::tests::test_workspace_plan();
         let plan = with_trust_environment(
             plain.clone(),
@@ -448,7 +583,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             environment_of(&plan, "SSL_CERT_DIR").as_deref(),
-            Some("/etc/ssl/certs:/run/codewire-host/egress-ca.d")
+            Some(WORKSPACE_EGRESS_CA_DIR)
         );
         assert_eq!(environment_of(&plan, "SSL_CERT_FILE"), None);
         assert_eq!(plan.environment.len(), plain.environment.len() + 3);
@@ -468,25 +603,52 @@ mod tests {
         );
     }
 
-    /// The directory holds the CA alone under its subject hash, replaced at
-    /// each publish and removed without a CA; a symlink in its place is
-    /// removed, never followed.
+    /// The CA directory merges the front-door CA (`<hash>.0`) with live
+    /// symlinks to the image's `/etc/ssl/certs` entries (skipping
+    /// subdirectories and FIFOs, always including `ca-certificates.crt`), is
+    /// replaced at each publish and removed without a CA, and never follows a
+    /// symlink in its place.
     #[test]
-    fn the_ca_directory_holds_the_ca_alone_under_its_subject_hash() {
+    fn the_ca_directory_merges_image_roots_with_the_front_door_ca() {
         use std::os::unix::fs::PermissionsExt as _;
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path().join("egress-ca.d");
+        let image = image_with(Some(b"system-bundle\n"));
+        let certs_dir = image.path().join(IMAGE_CERT_DIR_RELATIVE);
+        std::fs::write(certs_dir.join("Example_Root.pem"), b"root-pem\n").unwrap();
+        std::os::unix::fs::symlink("Example_Root.pem", certs_dir.join("01234567.0")).unwrap();
+        std::fs::create_dir(certs_dir.join("java")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            certs_dir.join("ignored.fifo"),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+
         let certificate = certificate();
         let name = format!("{}.0", certificate.subject_hash().unwrap());
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(directory.join("stale.0"), b"earlier boot").unwrap();
-        publish_ca_directory(&directory, Some(&certificate)).unwrap();
-        let entries: Vec<_> = std::fs::read_dir(&directory)
+        publish_ca_directory(&directory, image.path(), Some(&certificate)).unwrap();
+
+        let mut entries: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
-        assert_eq!(entries, [std::ffi::OsString::from(&name)]);
+        entries.sort();
+        let mut expected = vec![
+            OsString::from("01234567.0"),
+            OsString::from("Example_Root.pem"),
+            OsString::from("ca-certificates.crt"),
+            OsString::from(&name),
+        ];
+        expected.sort();
+        assert_eq!(entries, expected);
+
         let file = directory.join(&name);
+        assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             certificate.to_pem()
@@ -495,23 +657,143 @@ mod tests {
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             PUBLISHED_MODE
         );
+        for linked in ["01234567.0", "Example_Root.pem", "ca-certificates.crt"] {
+            assert_eq!(
+                std::fs::read_link(directory.join(linked)).unwrap(),
+                Path::new(IMAGE_CERT_DIR_WORKSPACE).join(linked)
+            );
+        }
 
-        publish_ca_directory(&directory, None).unwrap();
+        publish_ca_directory(&directory, image.path(), None).unwrap();
         assert!(std::fs::symlink_metadata(&directory).is_err());
-        publish_ca_directory(&directory, None).unwrap();
+        publish_ca_directory(&directory, image.path(), None).unwrap();
 
         let outside = temporary.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(outside.join("keep"), b"outside").unwrap();
         std::os::unix::fs::symlink(&outside, &directory).unwrap();
-        publish_ca_directory(&directory, Some(&certificate)).unwrap();
+        publish_ca_directory(&directory, image.path(), Some(&certificate)).unwrap();
         assert!(std::fs::symlink_metadata(&directory).unwrap().is_dir());
         assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"outside");
     }
 
+    /// Even when the image has no `/etc/ssl/certs` (e.g. a minimal image or
+    /// sidecar container), the CA directory still links `ca-certificates.crt`
+    /// to `/etc/ssl/certs/ca-certificates.crt` beside `<hash>.0` so the
+    /// workspace's live system bundle and post-boot `update-ca-certificates`
+    /// are trusted.
+    #[test]
+    fn a_missing_image_cert_dir_still_links_the_live_system_bundle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("egress-ca.d");
+        let image = image_with(None);
+        let certificate = certificate();
+        let ca_name = format!("{}.0", certificate.subject_hash().unwrap());
+
+        publish_ca_directory(&directory, image.path(), Some(&certificate)).unwrap();
+
+        let mut entries: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        let mut expected = vec![
+            OsString::from(&ca_name),
+            OsString::from(IMAGE_TRUST_BUNDLE_FILENAME),
+        ];
+        expected.sort();
+        assert_eq!(entries, expected);
+        assert_eq!(
+            std::fs::read_link(directory.join(IMAGE_TRUST_BUNDLE_FILENAME)).unwrap(),
+            Path::new(IMAGE_CERT_DIR_WORKSPACE).join(IMAGE_TRUST_BUNDLE_FILENAME)
+        );
+    }
+
+    /// If the image's `/etc/ssl/certs` already contains `<hash>.0` (and even
+    /// `<hash>.1`), the front-door CA stays at `<hash>.0` and the colliding
+    /// image entry is linked at the next free `<hash>.<n>` slot.
+    #[test]
+    fn a_colliding_image_hash_entry_shifts_to_the_next_free_slot() {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = temporary.path().join("egress-ca.d");
+        let image = image_with(Some(b"bundle\n"));
+        let certs_dir = image.path().join(IMAGE_CERT_DIR_RELATIVE);
+        let certificate = certificate();
+        let hash = certificate.subject_hash().unwrap();
+        let slot0 = format!("{hash}.0");
+        let slot1 = format!("{hash}.1");
+        let slot2 = format!("{hash}.2");
+        std::fs::write(certs_dir.join(&slot0), b"image-ca-0").unwrap();
+        std::fs::write(certs_dir.join(&slot1), b"image-ca-1").unwrap();
+
+        publish_ca_directory(&directory, image.path(), Some(&certificate)).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(directory.join(&slot0)).unwrap(),
+            certificate.to_pem()
+        );
+        assert_eq!(
+            std::fs::read_link(directory.join(&slot1)).unwrap(),
+            Path::new(IMAGE_CERT_DIR_WORKSPACE).join(&slot1)
+        );
+        assert_eq!(
+            std::fs::read_link(directory.join(&slot2)).unwrap(),
+            Path::new(IMAGE_CERT_DIR_WORKSPACE).join(&slot0)
+        );
+    }
+
+    /// A symlink in place of `etc/ssl/certs` resolves strictly inside the
+    /// image root, never exposing host/guest directories, and a FIFO in its
+    /// place does not block.
+    #[test]
+    fn an_escaping_or_fifo_image_cert_dir_is_confined_to_the_image() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("host-only.pem"), b"host").unwrap();
+
+        let image = image_with(None);
+        std::fs::create_dir_all(image.path().join("etc/ssl")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), image.path().join(IMAGE_CERT_DIR_RELATIVE))
+            .unwrap();
+        assert_eq!(
+            read_image_cert_dir_entries(image.path()).unwrap(),
+            Vec::<OsString>::new()
+        );
+
+        let internal = image_with(None);
+        std::fs::create_dir_all(internal.path().join("etc/pki/tls/certs")).unwrap();
+        std::fs::write(
+            internal.path().join("etc/pki/tls/certs/ca-bundle.crt"),
+            b"rhel-bundle",
+        )
+        .unwrap();
+        std::fs::create_dir_all(internal.path().join("etc/ssl")).unwrap();
+        std::os::unix::fs::symlink(
+            "/etc/pki/tls/certs",
+            internal.path().join(IMAGE_CERT_DIR_RELATIVE),
+        )
+        .unwrap();
+        assert_eq!(
+            read_image_cert_dir_entries(internal.path()).unwrap(),
+            vec![OsString::from("ca-bundle.crt")]
+        );
+
+        let fifo_image = image_with(None);
+        std::fs::create_dir_all(fifo_image.path().join("etc/ssl")).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            fifo_image.path().join(IMAGE_CERT_DIR_RELATIVE),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(read_image_cert_dir_entries(fifo_image.path()).is_err());
+    }
+
     #[test]
     fn the_workspace_paths_are_the_published_files_under_run_codewire_host() {
-        let (_, ca_dir) = TRUST_ENVIRONMENT[1].1.split_once(':').unwrap();
+        let ca_dir = TRUST_ENVIRONMENT[1].1;
+        assert!(!ca_dir.contains(':'));
         for (container, workspace) in [
             (CONTAINER_EGRESS_CA_PATH, WORKSPACE_EGRESS_CA_PATH),
             (CONTAINER_TRUST_BUNDLE_PATH, WORKSPACE_TRUST_BUNDLE_PATH),

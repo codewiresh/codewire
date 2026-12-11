@@ -1887,11 +1887,19 @@ Issue: #3999. Hosted Sandboxes follow with #4001.
 - **Gotchas:**
   - Git trusts the boot's CA through `http.https://github.com/.sslCAInfo`,
     which names the bundle made at boot from the image's roots plus the CA and
-    applies to `https://github.com/` only. `gh` trusts it through
-    `SSL_CERT_DIR`: the image's own certificate directory, then a directory
-    holding the CA alone. That adds the CA without replacing the store, so a
-    root added to the image's store after boot is still trusted. Both are set
-    only when the GitHub hosts are bound.
+    applies to `https://github.com/` only. OpenSSL, `curl`, Python, Go (`gh`,
+    `agy`), and Rust CLIs using `openssl-probe` / `rustls-native-certs`
+    (`fj`) trust it through a single-path `SSL_CERT_DIR`
+    (`/run/codewire-host/egress-ca.d` locally;
+    `/codewire/run/egress-trust/ca.d` hosted) that merges the front-door CA
+    (`<hash>.0`) with live symlinks to `/etc/ssl/certs` (including
+    `ca-certificates.crt -> /etc/ssl/certs/ca-certificates.crt`) (#7610).
+    Nothing sets `SSL_CERT_FILE` or mounts over `/etc/ssl/certs`, so a root
+    added to the image's store with `update-ca-certificates` after boot is
+    still trusted. Single-path `SSL_CERT_DIR` end-to-end verification with
+    `fj` (and `curl`/`go`/`python`/`gh`) against an intercepted host and a
+    host-bound credential endpoint on Dev/Production and a local VM is **not
+    yet observed**.
   - An `SSL_CERT_DIR` that the image or project already sets is kept. `gh`
     then fails its TLS check against GitHub until that directory includes
     the CA; the boot log names the variable. A `GIT_SSL_CAINFO` the image or

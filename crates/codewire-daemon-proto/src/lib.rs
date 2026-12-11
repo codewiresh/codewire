@@ -90,10 +90,13 @@ pub const HOSTED_EGRESS_TRUST_BUNDLE_PATH: &str = "/codewire/run/egress-trust/ca
 /// system bundle followed by the front door's CA), read-only inside the
 /// workspace container (#3999, #4001, #5043).
 pub const LOCAL_EGRESS_TRUST_BUNDLE_PATH: &str = "/run/codewire-host/ca-certificates.crt";
-/// Beside [`HOSTED_EGRESS_TRUST_CA_PATH`] while there is a CA: a directory
-/// holding the CA alone under its OpenSSL subject-hash name (`<hash>.0`),
-/// which a launch adds to `SSL_CERT_DIR` while GitHub's hosts are bound, so
-/// `gh` trusts the front door beside the image's roots (#4001).
+/// Beside [`HOSTED_EGRESS_TRUST_CA_PATH`] while there is a CA: a single
+/// `SSL_CERT_DIR` directory holding the front-door CA under its OpenSSL
+/// subject-hash name (`<hash>.0`) alongside live symlinks to the image's
+/// `/etc/ssl/certs` entries (including `ca-certificates.crt`), so OpenSSL,
+/// Go (`gh`, `agy`), and Rust CLIs using `openssl-probe` /
+/// `rustls-native-certs` (`fj`) trust both the front door and the image's
+/// roots without colon-separated paths (#4001, #7610).
 pub const HOSTED_EGRESS_TRUST_CA_DIR: &str = "/codewire/run/egress-trust/ca.d";
 /// Marker written by the pinned `egress-tunnel` native sidecar in a `gvisor`
 /// Pod once its first self-check has passed and the egress trust files are in

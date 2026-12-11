@@ -1156,15 +1156,18 @@ retirement direction above (#6280) and closing the loopback egress-policy bypass
     `gemini-cli` use `GEMINI_API_KEY`.
 - **Guest TLS trust:** `NODE_EXTRA_CA_CERTS` (already set whenever a boot has
   an egress CA) covers Node clients (`@google/gemini-cli`, `@google/genai`).
-  Both `publish_ca_directory` (`egress-ca.d/<hash>.0`) and
+  Both `publish_ca_directory` (`egress-ca.d` locally; `ca.d` hosted) and
   `with_trust_environment` in
   `crates/codewire-vmm-guest-probe/src/guest/egress_trust.rs` (locally) and
   `name_hosted_egress_ca` in `crates/codewire-daemon/src/env.rs` (hosted)
-  publish and set `SSL_CERT_DIR` (`/etc/ssl/certs:/run/codewire-host/egress-ca.d`
-  locally; `/etc/ssl/certs:/codewire/run/egress-trust/ca.d` hosted) whenever
-  interception is active and `github`, `gemini`, or `antigravity` is bound,
-  covering `agy` (Go `crypto/x509`) and OpenSSL-backed clients without replacing
-  the image's system trust store.
+  publish and set a single-directory `SSL_CERT_DIR`
+  (`/run/codewire-host/egress-ca.d` locally; `/codewire/run/egress-trust/ca.d`
+  hosted) whenever interception is active, merging live symlinks to the
+  image's `/etc/ssl/certs` entries (including `ca-certificates.crt`) with the
+  front-door CA `<hash>.0` so OpenSSL, `curl`, Python, Go (`agy`, `gh`), and
+  Rust CLIs using `openssl-probe` / `rustls-native-certs` (`fj`) all trust
+  both the image's roots and the front door without replacing the image's
+  system trust store or breaking post-boot `update-ca-certificates`.
 - **Egress policy and shape scan:** Governed by the environment's egress policy
   like every other provider (`open` and `web` allow TCP 443; `locked` denies
   `generativelanguage.googleapis.com:443` unless explicitly allowed by rule).
@@ -2749,18 +2752,28 @@ above.
   thaws.
 - **What `SSL_CERT_DIR` and Git trust.**
   - Whenever an intercepted boot or hosted Sandbox has a front-door CA, it
-    publishes the CA alone under its OpenSSL subject-hash name (`<hash>.0`) in
-    its hashed CA directory (`/run/codewire-host/egress-ca.d` locally;
-    `/codewire/run/egress-trust/ca.d` hosted) and sets `SSL_CERT_DIR` to the
-    image's own certificate directory first, then that directory,
-    colon-separated (`/etc/ssl/certs:/run/codewire-host/egress-ca.d` locally;
-    `/etc/ssl/certs:/codewire/run/egress-trust/ca.d` hosted). OpenSSL, `curl`,
-    Python, Go, `gh` and other tools that read `SSL_CERT_DIR` read the image's
-    default bundle and every certificate in those directories, so the CA is
-    added to their roots and replaces nothing; a root added to the image's
-    store after boot is still trusted. This covers host-bound application
-    secrets (#4003) as well as intercepted provider hosts without ever setting
-    `SSL_CERT_FILE`.
+    publishes a single merged CA directory (`/run/codewire-host/egress-ca.d`
+    locally; `/codewire/run/egress-trust/ca.d` hosted) holding:
+    1. the front-door CA under its OpenSSL subject-hash name (`<hash>.0`, mode
+       `0444`), and
+    2. live symlinks to the image's `/etc/ssl/certs` file and symlink entries
+       (read strictly inside the image root, shifting any entry colliding with
+       `<hash>.0` to the next free `<hash>.<n>` slot, and always including a
+       live `ca-certificates.crt -> /etc/ssl/certs/ca-certificates.crt`
+       symlink so sidecar-published directories and post-boot
+       `update-ca-certificates` see the workspace's live system bundle).
+    It sets `SSL_CERT_DIR` to that single directory path — never a
+    colon-separated list — because while OpenSSL, Go, and `uv` split
+    `SSL_CERT_DIR` on `:`, `openssl-probe` and older `rustls-native-certs`
+    (such as `fj`) treat `SSL_CERT_DIR` as a single path, hit `ENOENT`, and
+    fall back to `/etc/ssl/certs` without the front-door CA (#7610). OpenSSL,
+    `curl`, Python, Go (`gh`, `agy`), and Rust (`fj`, `rustls-native-certs`)
+    all trust both the image's roots and the front-door CA without ever
+    setting `SSL_CERT_FILE` or mounting over `/etc/ssl/certs`, so a root added
+    by `update-ca-certificates` after boot is still trusted through OpenSSL's
+    default bundle and the live `ca-certificates.crt` symlink. This covers
+    host-bound application secrets (#4003) as well as intercepted provider
+    hosts.
   - Only while GitHub's hosts are bound, Git also gets
     `http.https://github.com/.sslCAInfo` naming the bundle, in the same
     `GIT_CONFIG_*` list as its credential helper. The setting applies to
