@@ -22,6 +22,9 @@ const ORGANIZATION: &str = "codewire.sh/org-id";
 const ROLE: &str = "codewire.sh/type";
 const OPERATION_GENERATION: &str = "codewire.sh/environment-operation-generation";
 const DIRECT_WARM_POOL: &str = "codewire.sh/direct-warm-pool";
+const ISOLATION_TIER: &str = "codewire.sh/isolation-tier";
+const ISOLATION_TIER_CONFIDENTIAL: &str = "confidential";
+const DIRECT_SLOT_PREFIX: &str = "cw-dpool-";
 const DIRECT_CLAIM_PREFIX: &str = "direct-";
 const SANDBOX_API: &str = "agents.x-k8s.io/v1beta1";
 const CLAIM_API: &str = "extensions.agents.x-k8s.io/v1beta1";
@@ -372,13 +375,21 @@ pub(crate) fn direct_workspace_pod(scope: &Scope, pod: &Pod) -> Result<(String, 
     if has_controller {
         return Err(Error::Denied);
     }
-    let has_direct_label = pod
+    let has_direct_warm_label = pod
         .metadata
         .labels
         .as_ref()
         .and_then(|labels| labels.get(DIRECT_WARM_POOL))
         .is_some_and(|value| !value.is_empty());
-    if !has_direct_label {
+    let has_direct_confidential_label = scope.pod_name.starts_with(DIRECT_SLOT_PREFIX)
+        && pod
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(ISOLATION_TIER))
+            .map(String::as_str)
+            == Some(ISOLATION_TIER_CONFIDENTIAL);
+    if !has_direct_warm_label && !has_direct_confidential_label {
         return Err(Error::Denied);
     }
     association(&pod.metadata, scope, "workspace")?;
@@ -714,6 +725,24 @@ mod tests {
         scope.binding_sandbox_uid = "20000000-0000-0000-0000-000000000002".into();
         assert_eq!(
             direct_workspace_pod(&scope, &valid_pod()),
+            Err(Error::Denied)
+        );
+
+        // Direct confidential Pod (isolation-tier=confidential, no warm-pool label) is accepted
+        // on cw-dpool-* with full 4-label association, and denied on non-cw-dpool-* names.
+        let mut conf_pod = valid_pod();
+        let conf_labels = conf_pod.metadata.labels.as_mut().unwrap();
+        conf_labels.remove(DIRECT_WARM_POOL);
+        conf_labels.insert(ISOLATION_TIER.into(), ISOLATION_TIER_CONFIDENTIAL.into());
+        assert_eq!(
+            direct_workspace_pod(&base_scope(), &conf_pod),
+            Ok((uid.into(), uid.into()))
+        );
+        let mut bad_name_scope = base_scope();
+        bad_name_scope.pod_name = "other-pod".into();
+        conf_pod.metadata.name = Some("other-pod".into());
+        assert_eq!(
+            direct_workspace_pod(&bad_name_scope, &conf_pod),
             Err(Error::Denied)
         );
     }

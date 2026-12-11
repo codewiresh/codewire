@@ -385,6 +385,19 @@ fn direct_member_is_current(
     pod_ip: &str,
     member: &crate::runtime::MemberFacts,
 ) -> bool {
+    let is_direct_warm = member
+        .labels
+        .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+        .is_some_and(|v| !v.is_empty());
+    let is_direct_confidential = member
+        .name
+        .as_deref()
+        .is_some_and(|n| n.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX))
+        && member
+            .labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
     !pod_uid.is_empty()
         && !pod_ip.is_empty()
         && member.uid.as_deref() == Some(pod_uid)
@@ -393,10 +406,7 @@ fn direct_member_is_current(
         && !member.terminating
         && member.service_account.as_deref() == Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT)
         && member.controllers.is_empty()
-        && member
-            .labels
-            .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
-            .is_some_and(|v| !v.is_empty())
+        && (is_direct_warm || is_direct_confidential)
         && member
             .labels
             .get(crate::sandbox::LABEL_ENV_ID)

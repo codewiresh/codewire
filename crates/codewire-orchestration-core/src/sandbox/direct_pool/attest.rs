@@ -296,14 +296,23 @@ pub fn attest_direct_member_security(
     if credential_scope(member) != Some(WorkspaceCredentialScope::Pod) {
         return Err("credential_scope_not_pod");
     }
-    if pool_member_isolated(&member.spec_json, pool_opts).is_err() {
+    let is_confidential = is_confidential_opts(pool_opts);
+    if is_confidential {
+        if direct_confidential_isolated(&member.spec_json, pool_opts).is_err() {
+            return Err("isolation_check_failed");
+        }
+    } else if pool_member_isolated(&member.spec_json, pool_opts).is_err() {
         return Err("isolation_check_failed");
     }
     if !images_match(expected_runtime, member) {
         return Err("images_or_digests_mismatch");
     }
     if hosted_egress {
-        if !direct_pool_policy_ok {
+        // Confidential direct Pods omit `codewire.sh/direct-warm-pool` and are
+        // governed strictly by their per-environment `cw-daemon-net-<env>`
+        // NetworkPolicy (enforced by EgressService.Admit), never by
+        // `cw-direct-warm-pool`.
+        if !is_confidential && !direct_pool_policy_ok {
             return Err("direct_pool_network_policy_unverified");
         }
         if crate::egress::pre_switch::pod_made_before(
@@ -389,15 +398,227 @@ pub fn workspace_has_no_pool_revision_env(member: &MemberFacts) -> bool {
         .any(|var| var.name == POOL_REVISION_ENV)
 }
 
+/// Whether `opts` renders a per-environment `confidential` SEV-SNP Pod (never pooled).
+pub fn is_confidential_opts(opts: &TemplateOpts) -> bool {
+    opts.runtime_profile_spec().profile == crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL
+}
+
+/// Isolation checks for a direct confidential AMD SEV-SNP `pod-runtime` Pod
+/// (`#7414`). Mirrors `pool_member_isolated` for the non-pooled confidential
+/// Pod shape (single `workspace` container, zero `initContainers`,
+/// `runtimeClassName: confidential`, `codewire.sh/sev-snp: "1"`, raw Block
+/// `/dev/codewire-workspace`, downwardAPI `init-data`, 64Mi `runtime-state`,
+/// pinned `image-disk`, and broker-only hosted egress).
+pub(crate) fn direct_confidential_isolated(
+    spec: &Value,
+    opts: &TemplateOpts,
+) -> Result<(), &'static str> {
+    if opts.validate_hosted_egress().is_err() || opts.hosted_egress.is_none() {
+        return Err("hosted_egress_required");
+    }
+    if spec.get("runtimeClassName").and_then(Value::as_str)
+        != Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL)
+    {
+        return Err("runtime_class_mismatch");
+    }
+    for (key, expected) in [
+        ("automountServiceAccountToken", false),
+        ("enableServiceLinks", false),
+    ] {
+        if spec.get(key) != Some(&Value::Bool(expected)) {
+            return Err("pod_isolation_flag_mismatch");
+        }
+    }
+    for key in ["hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"] {
+        if spec
+            .get(key)
+            .is_some_and(|value| value != &Value::Bool(false))
+        {
+            return Err("host_namespace_forbidden");
+        }
+    }
+    if spec
+        .get("ephemeralContainers")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err("ephemeral_containers_forbidden");
+    }
+    if spec
+        .get("initContainers")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err("init_containers_forbidden");
+    }
+    let pod_ctx = spec
+        .get("securityContext")
+        .ok_or("security_context_missing")?;
+    for key in ["runAsUser", "runAsGroup", "fsGroup"] {
+        if pod_ctx.get(key) != Some(&Value::from(1000)) {
+            return Err("pod_uid_gid_mismatch");
+        }
+    }
+    if pod_ctx.get("runAsNonRoot") != Some(&Value::Bool(true)) {
+        return Err("pod_run_as_non_root_missing");
+    }
+    for key in ["supplementalGroups", "sysctls"] {
+        if pod_ctx
+            .get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Err("pod_extra_groups_or_sysctls_forbidden");
+        }
+    }
+    let containers = spec
+        .get("containers")
+        .and_then(Value::as_array)
+        .ok_or("containers_missing")?;
+    if containers.len() != 1
+        || containers[0].get("name").and_then(Value::as_str) != Some("workspace")
+    {
+        return Err("workspace_container_shape_mismatch");
+    }
+    let ws = &containers[0];
+    if ws.get("command").is_some() || ws.get("args").is_some() {
+        return Err("workspace_command_or_args_forbidden");
+    }
+    let ws_ctx = ws
+        .get("securityContext")
+        .ok_or("workspace_security_context_missing")?;
+    if ws_ctx.get("privileged") == Some(&Value::Bool(true))
+        || ws_ctx.get("allowPrivilegeEscalation") != Some(&Value::Bool(false))
+        || ws_ctx.get("runAsUser") == Some(&Value::from(0))
+        || ws_ctx.get("runAsGroup") == Some(&Value::from(0))
+    {
+        return Err("workspace_privilege_mismatch");
+    }
+    if ws_ctx
+        .pointer("/capabilities/add")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err("workspace_capabilities_add_forbidden");
+    }
+    let limits = ws
+        .pointer("/resources/limits")
+        .and_then(Value::as_object)
+        .ok_or("workspace_limits_missing")?;
+    if limits.get("codewire.sh/sev-snp").and_then(Value::as_str) != Some("1")
+        || limits.contains_key("codewire.sh/kvm")
+    {
+        return Err("sev_snp_device_mismatch");
+    }
+    let volume_devices = ws
+        .get("volumeDevices")
+        .and_then(Value::as_array)
+        .ok_or("volume_devices_missing")?;
+    if volume_devices.len() != 1
+        || volume_devices[0].get("name").and_then(Value::as_str) != Some("workspace")
+        || volume_devices[0].get("devicePath").and_then(Value::as_str)
+            != Some(crate::sandbox::template::KATA_CONFIDENTIAL_WORKSPACE_DEVICE_PATH)
+    {
+        return Err("volume_device_mismatch");
+    }
+    let volumes = spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .ok_or("volumes_missing")?;
+    let expected_disk = opts
+        .standard_runtime
+        .as_ref()
+        .ok_or("standard_runtime_missing")?
+        .disk_for_or_primary(&opts.image)
+        .image_disk_volume();
+    direct_confidential_volumes_isolated(volumes, &expected_disk)
+}
+
+fn direct_confidential_volumes_isolated(
+    volumes: &[Value],
+    expected_disk: &Value,
+) -> Result<(), &'static str> {
+    let mut saw_image_disk = false;
+    let mut saw_init_data = false;
+    let mut saw_runtime_state = false;
+    let mut saw_codewire_run = false;
+    let mut saw_workspace = false;
+    for v in volumes {
+        if v.get("hostPath").is_some() {
+            return Err("host_path_forbidden");
+        }
+        let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+        match name {
+            "image-disk" => {
+                if v.pointer("/image/reference") != expected_disk.pointer("/image/reference") {
+                    return Err("image_disk_reference_mismatch");
+                }
+                saw_image_disk = true;
+            }
+            "init-data" => {
+                let items = v
+                    .pointer("/downwardAPI/items")
+                    .and_then(Value::as_array)
+                    .ok_or("init_data_items_missing")?;
+                if items.len() != 1
+                    || items[0].get("path").and_then(Value::as_str) != Some("init_data.toml")
+                    || items[0]
+                        .pointer("/fieldRef/fieldPath")
+                        .and_then(Value::as_str)
+                        != Some("metadata.annotations['codewire.sh/confidential-init-data']")
+                {
+                    return Err("init_data_projection_mismatch");
+                }
+                saw_init_data = true;
+            }
+            "runtime-state" => {
+                if v.pointer("/emptyDir/medium").and_then(Value::as_str) != Some("Memory")
+                    || v.pointer("/emptyDir/sizeLimit").and_then(Value::as_str) != Some("64Mi")
+                {
+                    return Err("runtime_state_volume_mismatch");
+                }
+                saw_runtime_state = true;
+            }
+            "codewire-run" => {
+                if v.pointer("/emptyDir/medium").and_then(Value::as_str) != Some("Memory")
+                    || v.pointer("/emptyDir/sizeLimit").and_then(Value::as_str) != Some("16Mi")
+                {
+                    return Err("codewire_run_volume_mismatch");
+                }
+                saw_codewire_run = true;
+            }
+            "workspace" => {
+                if v.pointer("/persistentVolumeClaim/claimName")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err("workspace_pvc_volume_missing");
+                }
+                saw_workspace = true;
+            }
+            _ => {
+                if v.get("projected").is_none() && v.get("configMap").is_none() {
+                    return Err("unexpected_confidential_volume");
+                }
+            }
+        }
+    }
+    if !(saw_image_disk && saw_init_data && saw_runtime_state && saw_codewire_run && saw_workspace)
+    {
+        return Err("required_confidential_volume_missing");
+    }
+    Ok(())
+}
+
 /// Verify `CODEWIRE_WORKSPACE_POOL_REVISION` matches `expected_revision` on
-/// disk-backed direct Pods, or is absent on per-environment `standard`
-/// `oci-pull` Pods.
+/// disk-backed non-confidential direct Pods, or is absent on per-environment
+/// `standard` `oci-pull` and `confidential` Pods.
 pub fn workspace_pool_revision_env_matches(
     member: &MemberFacts,
     opts: &TemplateOpts,
     expected_revision: &str,
 ) -> bool {
-    if is_standard_oci_pull_opts(opts) {
+    if is_standard_oci_pull_opts(opts) || is_confidential_opts(opts) {
         workspace_has_no_pool_revision_env(member)
     } else {
         workspace_has_exact_pool_revision_env(member, expected_revision)

@@ -29,16 +29,28 @@ pub(super) fn direct_pod_runtime_member(
         return None;
     }
     let labels = pod.metadata.labels.as_ref()?;
-    let pool_name = labels
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let pool_name = if let Some(label_pool) = labels
         .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+    {
+        label_pool.clone()
+    } else if name.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX)
+        && labels
+            .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            .map(String::as_str)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+    {
+        crate::sandbox::direct_pool::pool_name_from_slot_name(&name)?
+    } else {
+        return None;
+    };
     let env_id = labels.get(LABEL_ENV_ID).filter(|s| !s.is_empty())?;
     if labels.get(crate::sandbox::LABEL_TYPE).map(String::as_str) != Some("workspace") {
         return None;
     }
     let org_id = labels.get(LABEL_ORG_ID).cloned().unwrap_or_default();
     let uid = pod.metadata.uid.clone().unwrap_or_default();
-    let name = pod.metadata.name.clone().unwrap_or_default();
     let namespace = pod.metadata.namespace.clone().unwrap_or_default();
 
     let (phase, phase_reason) = if pod.metadata.deletion_timestamp.is_some() {
@@ -79,7 +91,7 @@ pub(super) fn direct_pod_runtime_member(
         .and_then(|v| v.parse::<i32>().ok())
         .filter(|g| *g > 0)
         .or_else(|| {
-            crate::sandbox::warm_pool::warm_pool_name_shape(pool_name)
+            crate::sandbox::warm_pool::warm_pool_name_shape(&pool_name)
                 .and_then(|s| i32::try_from(s.disk_gib).ok())
         })
         .unwrap_or_default();

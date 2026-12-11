@@ -23,8 +23,8 @@ use tokio::sync::watch;
 
 use super::super::activity_authority::ActivityAuthority;
 use super::super::create::{
-    front_door_hosts, load_environment_rendering_intent, publish_backend_probe,
-    ready_timeout_for_environment, run_template_mutation,
+    authorize_confidential_runtime, front_door_hosts, load_environment_rendering_intent,
+    publish_backend_probe, ready_timeout_for_environment, run_template_mutation,
 };
 use super::super::env_data::{BackendRow, EnvironmentRow};
 use super::super::env_log::emit_authoritative_environment_log_for_states;
@@ -53,13 +53,14 @@ use crate::runtime::{
 use crate::sandbox::client::WorkspacePvc;
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
-    pod_is_ready, pod_is_started_with_images, pod_terminally_failed,
+    is_confidential_opts, pod_is_ready, pod_is_started_with_images, pod_terminally_failed,
     workspace_pool_revision_env_matches,
 };
 use crate::sandbox::direct_pool::blank_pvc::is_blank_pvc_name;
 use crate::sandbox::direct_pool::{
-    DIRECT_SLOT_PREFIX, DirectSlotObjects, StartIdentity, pod_live_identity,
-    pool_name_from_slot_name, render_direct_slot_objects, set_pod_workspace_pvc_claim,
+    DIRECT_SLOT_PREFIX, DirectSlotObjects, ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL,
+    StartIdentity, pod_live_identity, pool_name_from_slot_name, render_direct_slot_objects,
+    set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
 use crate::sandbox::template::{TemplateOpts, render_sandbox_template};
@@ -157,6 +158,23 @@ pub(super) async fn stop_direct_environment(
     };
 
     release_workspace_binding(runtime, authority, STOP_MUTATION_STATES).await?;
+
+    // With the Pod gone, a stopped confidential environment authorizes no
+    // guest; the next start authorizes exactly what it boots.
+    if env.isolation_tier == "confidential" {
+        let Some(storage) = ctx.confidential_storage.as_ref() else {
+            let error = anyhow::anyhow!("confidential storage providers are not configured");
+            record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
+            return Err(error);
+        };
+        if let Err(error) = authority
+            .run_external_mutation(STOP_MUTATION_STATES, storage.revoke_init_data(env_id))
+            .await
+        {
+            record_environment_error(svc, authority, env_id, &format!("{error:#}")).await?;
+            return Err(error);
+        }
+    }
 
     if let Err(error) = authority
         .run_external_mutation(
@@ -556,6 +574,7 @@ pub(crate) struct PreparedDirectSlot {
     pub(crate) intent: crate::runtime::RenderingIntent,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn render_and_prepare_direct_slot(
     ctx: &WorkerContext,
     kube: &kube::Client,
@@ -563,6 +582,8 @@ pub(crate) async fn render_and_prepare_direct_slot(
     env: &EnvironmentRow,
     slot: &DirectSlotAnchor<'_>,
     authority: &ActivityAuthority,
+    states: &[&str],
+    activity_ctx: Option<&ActivityContext>,
     vm_restore_generation: Option<u64>,
 ) -> anyhow::Result<PreparedDirectSlot> {
     let pvcs_api: Api<PersistentVolumeClaim> = Api::namespaced(kube.clone(), slot.ns);
@@ -575,6 +596,13 @@ pub(crate) async fn render_and_prepare_direct_slot(
             slot.pvc_name
         );
     }
+    let pvc_is_confidential = pvc
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(ISOLATION_TIER_LABEL))
+        .map(String::as_str)
+        == Some(ISOLATION_TIER_CONFIDENTIAL);
     let pool_name = if let Some(label_pool) = pvc
         .metadata
         .labels
@@ -584,10 +612,10 @@ pub(crate) async fn render_and_prepare_direct_slot(
         .cloned()
     {
         label_pool
-    } else if is_blank_pvc_name(slot.pvc_name) {
+    } else if is_blank_pvc_name(slot.pvc_name) || pvc_is_confidential {
         pool_name_from_slot_name(slot.slot_name).ok_or_else(|| {
             anyhow::anyhow!(
-                "direct slot {} cannot derive pool name for blank PVC {}",
+                "direct slot {} cannot derive pool name for retained PVC {}",
                 slot.slot_name,
                 slot.pvc_name
             )
@@ -599,12 +627,41 @@ pub(crate) async fn render_and_prepare_direct_slot(
         );
     };
 
+    let confidential_storage_manifest_uri = if env.isolation_tier == "confidential" {
+        let storage = ctx
+            .confidential_storage
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("confidential storage providers are not configured"))?;
+        await_or_cancel(
+            activity_ctx,
+            super::super::confidential_slots::acquire(ctx, slot.ns, authority, states, &env.id),
+        )
+        .await?;
+        let manifest_uri = await_or_cancel(
+            activity_ctx,
+            authority.run_external_mutation(states, storage.ensure_ready(&env.id, env.disk_gb)),
+        )
+        .await?;
+        Some(manifest_uri)
+    } else {
+        None
+    };
+
     let mut intent =
         load_environment_rendering_intent(ctx, env, authority.operation_generation()).await?;
+    intent.identity.confidential_storage_manifest_uri =
+        confidential_storage_manifest_uri.unwrap_or_default();
     intent.identity.vm_restore_generation = vm_restore_generation;
     runtime.check_rendering(&intent)?;
     if let Err(reason) = runtime.check_runtime_profile(&intent) {
         anyhow::bail!(reason);
+    }
+    if env.isolation_tier == "confidential" {
+        await_or_cancel(
+            activity_ctx,
+            authorize_confidential_runtime(ctx, intent.clone(), authority, states),
+        )
+        .await?;
     }
 
     let render_cfg = KubernetesRenderConfig::from(&ctx.sandbox_cfg);
@@ -668,13 +725,26 @@ pub(crate) async fn attest_and_bind_recreated_pod(
         .ok_or_else(|| anyhow::anyhow!("direct start Pod {slot_name} missing live UID/IP"))?;
 
     let member = member_facts(live_pod)?;
+    let is_confidential = is_confidential_opts(&prepared.opts);
     let hosted_egress = ctx.sandbox_cfg.hosted_egress.enabled;
-    let direct_pool_policy_ok = if hosted_egress {
+    let direct_pool_policy_ok = if hosted_egress && !is_confidential {
         verify_direct_policy(runtime, &placement).await?
     } else {
         true
     };
     let expected_gen = authority.operation_generation().to_string();
+    let tier_and_pool_labels_ok = if is_confidential {
+        member.labels.get(ISOLATION_TIER_LABEL).map(String::as_str)
+            == Some(ISOLATION_TIER_CONFIDENTIAL)
+            && !member.labels.contains_key(DIRECT_WARM_POOL_LABEL)
+    } else {
+        member
+            .labels
+            .get(DIRECT_WARM_POOL_LABEL)
+            .map(String::as_str)
+            == Some(prepared.pool_name.as_str())
+            && !member.labels.contains_key(ISOLATION_TIER_LABEL)
+    };
     anyhow::ensure!(
         member.controllers.is_empty()
             && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
@@ -684,11 +754,7 @@ pub(crate) async fn attest_and_bind_recreated_pod(
                 .get(LABEL_OPERATION_GENERATION)
                 .map(String::as_str)
                 == Some(expected_gen.as_str())
-            && member
-                .labels
-                .get(DIRECT_WARM_POOL_LABEL)
-                .map(String::as_str)
-                == Some(prepared.pool_name.as_str())
+            && tier_and_pool_labels_ok
             && member
                 .annotations
                 .get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION)
@@ -831,6 +897,8 @@ pub(crate) async fn recreate_direct_pod_and_bind(
         env,
         &slot,
         authority,
+        states,
+        activity_ctx,
         vm_restore_generation,
     )
     .await?;
@@ -965,6 +1033,10 @@ pub(crate) async fn recreate_direct_pod_and_bind(
             error.context("gateway stack")
         }
     })?;
+
+    if env.isolation_tier == "confidential" {
+        super::super::confidential_slots::release_after_ready(&ctx.pool, env_id).await;
+    }
 
     Ok(RecreatedDirectPod {
         slot_name: slot_name.to_owned(),

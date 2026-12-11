@@ -330,3 +330,63 @@ async fn direct_pod_attestation_rejects_controllers_missing_env_label_and_wrong_
     env_scope.credential_scope = WorkspaceCredentialScope::Environment;
     assert!(!authorize::direct_bound_pod(&member, &identity, &env_scope));
 }
+
+#[tokio::test]
+async fn direct_confidential_pod_binds_without_warm_pool_label_and_requires_slot_prefix() {
+    let slot_name = "cw-dpool-2000m-4096mi-20gi-a1b2c3d4-deadbeef";
+    let mut review = valid_review();
+    review
+        .user
+        .as_mut()
+        .unwrap()
+        .extra
+        .as_mut()
+        .unwrap()
+        .insert(
+            "authentication.kubernetes.io/pod-name".into(),
+            vec![slot_name.into()],
+        );
+    let mut pod = workspace_pod();
+    pod.metadata.name = Some(slot_name.into());
+    pod.metadata.owner_references = None;
+    let labels = pod.metadata.labels.get_or_insert_with(Default::default);
+    labels.insert(
+        crate::sandbox::direct_pool::ISOLATION_TIER_LABEL.into(),
+        crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL.into(),
+    );
+    let cluster = FakeCluster::new(review, vec![Some(pod.clone())], Vec::new());
+    let driver =
+        crate::runtime::kubernetes::KubernetesDriver::shared(cluster.client(), Default::default());
+    let identity = driver
+        .review_member_credential(&valid_bearer())
+        .await
+        .unwrap();
+    let member = member_facts(&pod).unwrap();
+
+    let mut binding = binding(WorkspaceCredentialScope::Pod);
+    binding.pod_name = slot_name.into();
+    binding.claim_uid = identity.pod_uid().into();
+    binding.sandbox_uid = identity.pod_uid().into();
+
+    assert!(!authorize::is_direct_warm_pod(&member));
+    assert!(authorize::is_direct_confidential_pod(&member));
+    assert!(authorize::direct_bindable_pod(&member, &identity));
+    assert!(authorize::direct_bound_pod(&member, &identity, &binding));
+
+    // Non-cw-dpool Pod name is refused even with isolation-tier=confidential.
+    let mut non_slot = member.clone();
+    non_slot.name = Some("other-pod".into());
+    assert!(!authorize::is_direct_confidential_pod(&non_slot));
+    assert!(!authorize::direct_bindable_pod(&non_slot, &identity));
+
+    // Any controller ownerReference disqualifies the direct confidential branch.
+    let mut controlled = member;
+    controlled.controllers.push(crate::runtime::ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".into(),
+        kind: "Sandbox".into(),
+        name: "sandbox-1".into(),
+        uid: identity.pod_uid().into(),
+    });
+    assert!(!authorize::is_direct_confidential_pod(&controlled));
+    assert!(!authorize::direct_bindable_pod(&controlled, &identity));
+}

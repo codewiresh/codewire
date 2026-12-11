@@ -51,14 +51,15 @@ use crate::runtime::{
 use crate::sandbox::client::{ContainerStartFailed, NoCapacity, SandboxClient, WorkspacePvc};
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
-    pod_is_ready, pod_terminally_failed, workspace_pool_revision_env_matches,
+    is_confidential_opts, pod_is_ready, pod_terminally_failed, workspace_pool_revision_env_matches,
 };
 use crate::sandbox::direct_pool::blank_pvc::blank_pvc_lease_key;
 use crate::sandbox::direct_pool::blank_pvc_store::{delete_blank_pvc_row, lease_ready_blank_pvc};
 use crate::sandbox::direct_pool::oci_cache::resolve_oci_image_cache_snapshot;
 use crate::sandbox::direct_pool::{
-    DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name,
-    direct_cold_create_enabled, generate_slot_name, is_direct_claim_name, pod_live_identity,
+    DIRECT_SLOT_PREFIX, ISOLATION_TIER_CONFIDENTIAL, ISOLATION_TIER_LABEL, StartIdentity,
+    cold_pool_name, direct_claim_name, direct_cold_create_enabled, generate_slot_name,
+    is_direct_claim_name, pod_live_identity, pool_name_from_slot_name,
     render_direct_cold_slot_objects, set_pod_workspace_pvc_claim,
 };
 use crate::sandbox::host_keys::RecordedHostKeys;
@@ -90,20 +91,16 @@ pub(super) struct DirectColdOutcome {
 
 /// Whether this cold create is eligible for the direct Pod + PVC path (#7414).
 ///
-/// Confidential environments keep the `SandboxClaim` path because the direct
-/// Pod admission policy forbids `runtimeClassName == 'confidential'`. On
-/// non-`standard` profiles, only digest-pinned images are admitted by the
-/// direct Pod policy; on `standard`, `pod-runtime` is always digest-pinned even
-/// when `CODEWIRE_IMAGE_SOURCE=oci-pull` boots a custom user image.
+/// On `standard` and `confidential`, `pod-runtime` is always digest-pinned
+/// (even when `standard` uses `CODEWIRE_IMAGE_SOURCE=oci-pull`); on other
+/// profiles (`commodity`, `gvisor`), only digest-pinned images are admitted by
+/// the direct Pod policy.
 pub(crate) fn can_direct_cold_create(
     cfg: &SandboxWorkerCfg,
-    env: &EnvironmentRow,
+    _env: &EnvironmentRow,
     intent: &RenderingIntent,
 ) -> bool {
     if !direct_cold_create_enabled() {
-        return false;
-    }
-    if env.isolation_tier == "confidential" {
         return false;
     }
     if intent.shape.cpu_millicores <= 0
@@ -117,13 +114,9 @@ pub(crate) fn can_direct_cold_create(
         return false;
     };
     let profile = opts.runtime_profile_spec().profile;
-    if profile == RUNTIME_PROFILE_CONFIDENTIAL {
-        return false;
-    }
-    if profile != RUNTIME_PROFILE_STANDARD && !opts.image.contains("@sha256:") {
-        return false;
-    }
-    true
+    profile == RUNTIME_PROFILE_STANDARD
+        || profile == RUNTIME_PROFILE_CONFIDENTIAL
+        || opts.image.contains("@sha256:")
 }
 
 /// Whether `backend` already records a direct cold slot (no `warm_pool_slots`
@@ -416,11 +409,24 @@ async fn resume_direct_cold_slot(
         labels.and_then(|l| l.get(LABEL_ENV_ID)).map(String::as_str) == Some(env_id),
         "direct cold Pod {slot_name} does not belong to environment {env_id}"
     );
-    let pool_name = labels
-        .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("direct cold Pod {slot_name} missing pool label"))?;
+    let pool_name = if is_confidential_opts(&opts) {
+        anyhow::ensure!(
+            labels
+                .and_then(|l| l.get(ISOLATION_TIER_LABEL))
+                .map(String::as_str)
+                == Some(ISOLATION_TIER_CONFIDENTIAL),
+            "confidential direct cold Pod {slot_name} missing isolation-tier label"
+        );
+        pool_name_from_slot_name(&slot_name).ok_or_else(|| {
+            anyhow::anyhow!("confidential direct cold Pod {slot_name} has invalid slot name")
+        })?
+    } else {
+        labels
+            .and_then(|l| l.get(DIRECT_WARM_POOL_LABEL))
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("direct cold Pod {slot_name} missing pool label"))?
+    };
     let revision = live_pod
         .metadata
         .annotations
@@ -725,13 +731,26 @@ async fn attest_and_bind_direct_cold_pod(
     }
 
     let member = member_facts(live_pod)?;
+    let is_confidential = is_confidential_opts(&active.opts);
     let hosted_egress = ctx.sandbox_cfg.hosted_egress.enabled;
-    let direct_pool_policy_ok = if hosted_egress {
+    let direct_pool_policy_ok = if hosted_egress && !is_confidential {
         verify_direct_policy(runtime, placement).await?
     } else {
         true
     };
     let expected_gen = authority.operation_generation().to_string();
+    let tier_and_pool_labels_ok = if is_confidential {
+        member.labels.get(ISOLATION_TIER_LABEL).map(String::as_str)
+            == Some(ISOLATION_TIER_CONFIDENTIAL)
+            && !member.labels.contains_key(DIRECT_WARM_POOL_LABEL)
+    } else {
+        member
+            .labels
+            .get(DIRECT_WARM_POOL_LABEL)
+            .map(String::as_str)
+            == Some(active.pool_name.as_str())
+            && !member.labels.contains_key(ISOLATION_TIER_LABEL)
+    };
     anyhow::ensure!(
         member.controllers.is_empty()
             && member.labels.get(LABEL_ENV_ID).map(String::as_str) == Some(env_id)
@@ -741,11 +760,7 @@ async fn attest_and_bind_direct_cold_pod(
                 .get(LABEL_OPERATION_GENERATION)
                 .map(String::as_str)
                 == Some(expected_gen.as_str())
-            && member
-                .labels
-                .get(DIRECT_WARM_POOL_LABEL)
-                .map(String::as_str)
-                == Some(active.pool_name.as_str())
+            && tier_and_pool_labels_ok
             && member
                 .annotations
                 .get(POOL_REVISION_ANNOTATION)
@@ -1315,7 +1330,7 @@ mod tests {
     }
 
     #[test]
-    fn eligibility_allows_standard_custom_image_and_excludes_confidential_and_unpinned_commodity() {
+    fn eligibility_allows_standard_and_confidential_and_excludes_unpinned_commodity() {
         // SAFETY: unit test reads/writes process env in a focused check.
         unsafe { std::env::set_var(crate::sandbox::direct_pool::DIRECT_COLD_CREATE_ENV, "true") };
         let cfg = sample_cfg_standard();
@@ -1329,14 +1344,35 @@ mod tests {
         );
         assert!(can_direct_cold_create(&cfg, &std_env, &custom_intent));
 
-        // Confidential is excluded.
+        // Confidential SEV-SNP pod-runtime is eligible for direct cold create (#7414)
+        // when confidential config (storage class, measured roots, binding URL,
+        // KBS, and catalog SHA) is configured.
+        let mut conf_cfg = cfg.clone();
+        conf_cfg.confidential_workspace_storage_class = "linstor-confidential".to_owned();
+        conf_cfg.confidential_binding_roots_pem =
+            "-----BEGIN CERTIFICATE-----\nTESTROOT\n-----END CERTIFICATE-----\n".to_owned();
+        conf_cfg.api_base_url = "https://api.example.invalid".to_owned();
+        conf_cfg.kata_coco_kbs_url = "https://10.96.0.45:8080".to_owned();
+        conf_cfg.kata_coco_kbs_ca_pem =
+            "-----BEGIN CERTIFICATE-----\nTESTKBSCA\n-----END CERTIFICATE-----\n".to_owned();
+        conf_cfg.kata_coco_kbs_peer = Some(
+            crate::sandbox::template::KbsPeer::parse(
+                "codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs",
+            )
+            .expect("valid kbs peer"),
+        );
+        conf_cfg.confidential_cw_runtime_catalog_sha256 = Some("2".repeat(64));
         let conf_env = sample_env("confidential", RUNTIME_PROFILE_CONFIDENTIAL);
-        let conf_intent = sample_intent(
+        let mut conf_intent = sample_intent(
             "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
             RUNTIME_PROFILE_CONFIDENTIAL,
             Isolation::Confidential,
         );
-        assert!(!can_direct_cold_create(&cfg, &conf_env, &conf_intent));
+        conf_intent.identity.confidential_storage_manifest_uri = format!(
+            "kbs:///default/codewire-storage-manifests/sha256-{}",
+            "1".repeat(64)
+        );
+        assert!(can_direct_cold_create(&conf_cfg, &conf_env, &conf_intent));
 
         // Unpinned commodity image is excluded; digest-pinned commodity is eligible.
         let comm_cfg = SandboxWorkerCfg {

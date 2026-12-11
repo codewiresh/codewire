@@ -48,6 +48,10 @@ const MANAGED_BY_CODEWIRE: &str = "codewire";
 const WORKSPACE_VOLUME_NAME: &str = "workspace";
 const EGRESS_MODE_LABEL: &str = "codewire.sh/egress";
 
+/// Label marking a confidential SEV-SNP Pod or raw Block PVC (`#7414`).
+pub const ISOLATION_TIER_LABEL: &str = "codewire.sh/isolation-tier";
+pub const ISOLATION_TIER_CONFIDENTIAL: &str = "confidential";
+
 fn env_flag_enabled(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|value| {
         let trimmed = value.trim();
@@ -263,33 +267,49 @@ fn render_direct_slot_objects_inner(
         .ok_or_else(|| anyhow::anyhow!("warm pool template missing volumeClaimTemplates[0].spec"))?
         .clone();
 
+    let mut pod_spec = template
+        .pointer("/spec/podTemplate/spec")
+        .ok_or_else(|| anyhow::anyhow!("warm pool template missing podTemplate.spec"))?
+        .clone();
+
+    let is_confidential = pod_spec.get("runtimeClassName").and_then(Value::as_str)
+        == Some(crate::sandbox::template::RUNTIME_CLASS_CONFIDENTIAL);
+    anyhow::ensure!(
+        !is_confidential || start_identity.is_some(),
+        "confidential direct Pods are never pooled"
+    );
+
+    let pvc_labels = if is_confidential {
+        json!({
+            MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+            ISOLATION_TIER_LABEL: ISOLATION_TIER_CONFIDENTIAL,
+        })
+    } else {
+        json!({
+            MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
+            DIRECT_WARM_POOL_LABEL: pool_name,
+        })
+    };
     let pvc_json = json!({
         "apiVersion": "v1",
         "kind": "PersistentVolumeClaim",
         "metadata": {
             "name": pvc_name,
             "namespace": namespace,
-            "labels": {
-                MANAGED_BY_LABEL: MANAGED_BY_CODEWIRE,
-                DIRECT_WARM_POOL_LABEL: pool_name,
-            },
+            "labels": pvc_labels,
         },
         "spec": vct_spec,
     });
     let pvc: PersistentVolumeClaim = serde_json::from_value(pvc_json)
         .map_err(|err| anyhow::anyhow!("deserialize direct warm-pool PVC {pvc_name}: {err}"))?;
 
-    let mut pod_spec = template
-        .pointer("/spec/podTemplate/spec")
-        .ok_or_else(|| anyhow::anyhow!("warm pool template missing podTemplate.spec"))?
-        .clone();
-
     attach_workspace_pvc_volume(&mut pod_spec, &pvc_name)?;
     // Kyverno's `standard-runtime-pod-shape` classifies any Pod carrying
     // `CODEWIRE_WORKSPACE_POOL_REVISION` as a warm-pool member and forbids
     // `oci-pull` on warm-pool Pods. Identity-labeled per-environment
-    // `standard` `oci-pull` Pods are never pooled, so omit that env var.
-    if start_identity.is_some() && is_standard_oci_pull_pod_spec(&pod_spec) {
+    // `standard` `oci-pull` and confidential Pods are never pooled, so omit
+    // that env var.
+    if start_identity.is_some() && (is_standard_oci_pull_pod_spec(&pod_spec) || is_confidential) {
         strip_workspace_pool_revision_env(&mut pod_spec)?;
     } else {
         ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;
@@ -301,7 +321,18 @@ fn render_direct_slot_objects_inner(
     let mut labels = BTreeMap::new();
     labels.insert(MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned());
     labels.insert(LABEL_TYPE.to_owned(), "workspace".to_owned());
-    labels.insert(DIRECT_WARM_POOL_LABEL.to_owned(), pool_name.to_owned());
+    if is_confidential {
+        // Confidential direct Pods deliberately omit `codewire.sh/direct-warm-pool`
+        // so the static warm-pool/claimed NetworkPolicies (which allow world UDP
+        // 31000 and omit Trustee KBS egress) never select them; they are governed
+        // exclusively by their per-environment `cw-daemon-net-<env>` NetworkPolicy.
+        labels.insert(
+            ISOLATION_TIER_LABEL.to_owned(),
+            ISOLATION_TIER_CONFIDENTIAL.to_owned(),
+        );
+    } else {
+        labels.insert(DIRECT_WARM_POOL_LABEL.to_owned(), pool_name.to_owned());
+    }
     if let Some(egress_mode) = template
         .pointer("/spec/podTemplate/metadata/labels")
         .and_then(|m| m.get(EGRESS_MODE_LABEL))

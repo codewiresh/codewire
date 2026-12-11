@@ -455,7 +455,8 @@ impl EgressServiceState {
                 .map_err(|error| unavailable("render the guest's template NetworkPolicy", error))?,
             None => None,
         };
-        let is_direct = facts.controllers.is_empty()
+        let is_direct = isolation != Isolation::Confidential
+            && facts.controllers.is_empty()
             && facts
                 .labels
                 .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
@@ -515,14 +516,25 @@ impl EgressServiceState {
         facts: &crate::runtime::MemberFacts,
         binding: &LiveBinding,
     ) -> Result<bool, ConnectError> {
-        // Direct warm-pool Pods (#7060) have no controlling Sandbox CR; their
-        // binding records claim_uid == sandbox_uid == pod_uid and the live Pod
-        // carries `codewire.sh/direct-warm-pool` with zero controllers.
-        if facts.controllers.is_empty()
+        // Direct workspace Pods (#7060, #7414) have no controlling Sandbox CR;
+        // their binding records claim_uid == sandbox_uid == pod_uid and the
+        // live Pod has zero controllers and carries either
+        // `codewire.sh/direct-warm-pool` (standard/commodity/gVisor) or
+        // `codewire.sh/isolation-tier=confidential` on a `cw-dpool-*` Pod.
+        let is_direct_warm = facts
+            .labels
+            .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
+            .is_some_and(|v| !v.is_empty());
+        let is_direct_confidential = guest
+            .name
+            .starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX)
             && facts
                 .labels
-                .get(crate::sandbox::DIRECT_WARM_POOL_LABEL)
-                .is_some_and(|v| !v.is_empty())
+                .get(crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+                .map(String::as_str)
+                == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL);
+        if facts.controllers.is_empty()
+            && (is_direct_warm || is_direct_confidential)
             && binding.claim_uid == binding.pod_uid
             && binding.sandbox_uid == binding.pod_uid
         {

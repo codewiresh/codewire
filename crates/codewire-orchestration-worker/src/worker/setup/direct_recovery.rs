@@ -234,6 +234,8 @@ async fn recover_direct_setup_phase(
         &ops.env,
         &slot,
         ops.authority,
+        SETUP_MUTATION_STATES,
+        ops.activity_ctx.as_ref(),
         None,
     )
     .await?;
@@ -373,6 +375,13 @@ async fn wait_and_bind_recovered_direct_pod(
                         Some(bound_rx),
                     )
                     .await?;
+                    if ops.env.isolation_tier == "confidential" {
+                        super::super::confidential_slots::release_after_ready(
+                            &ops.ctx.pool,
+                            env_id,
+                        )
+                        .await;
+                    }
                     Ok::<_, anyhow::Error>(Incarnation {
                         name: slot_name.to_owned(),
                         uid: pod_uid,

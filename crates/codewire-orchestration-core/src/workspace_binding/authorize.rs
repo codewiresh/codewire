@@ -36,11 +36,30 @@ pub(super) fn is_direct_warm_pod(member: &MemberFacts) -> bool {
         && label(member, crate::sandbox::DIRECT_WARM_POOL_LABEL).is_some_and(|v| !v.is_empty())
 }
 
-/// Direct warm-pool equivalent of [`bindable_pod`] (#7060): live, running,
-/// non-terminating Pod with the direct warm-pool label, zero controllers,
-/// sandbox service account, and workspace type label.
+/// Whether `member` is a direct confidential SEV-SNP Pod (#7414): carries
+/// `codewire.sh/isolation-tier=confidential`, `codewire.sh/environment-id`,
+/// a `cw-dpool-` Pod name, and zero controller owner references.
+pub(super) fn is_direct_confidential_pod(member: &MemberFacts) -> bool {
+    member.controllers.is_empty()
+        && member
+            .name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(crate::sandbox::direct_pool::DIRECT_SLOT_PREFIX))
+        && label(member, crate::sandbox::direct_pool::ISOLATION_TIER_LABEL)
+            == Some(crate::sandbox::direct_pool::ISOLATION_TIER_CONFIDENTIAL)
+        && label(member, LABEL_ENV_ID).is_some_and(|v| !v.is_empty())
+}
+
+/// Whether `member` is any direct Pod (no Sandbox/SandboxClaim CR).
+pub(super) fn is_direct_pod(member: &MemberFacts) -> bool {
+    is_direct_warm_pod(member) || is_direct_confidential_pod(member)
+}
+
+/// Direct Pod equivalent of [`bindable_pod`] (#7060, #7414): live, running,
+/// non-terminating direct Pod with zero controllers, sandbox service account,
+/// and workspace type label.
 pub(super) fn direct_bindable_pod(member: &MemberFacts, identity: &VerifiedPodIdentity) -> bool {
-    is_direct_warm_pod(member)
+    is_direct_pod(member)
         && member.name.as_deref() == Some(identity.pod_name())
         && member.namespace.as_deref() == Some(identity.namespace())
         && member.uid.as_deref() == Some(identity.pod_uid())

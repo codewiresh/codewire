@@ -133,10 +133,29 @@ pub fn is_blank_pvc_name(name: &str) -> bool {
 }
 
 /// Extract `(storage_class, size_gib)` from a fresh (no `dataSource`) rendered
-/// direct workspace PVC so direct cold-create can attempt a blank-pool lease.
+/// non-confidential `Filesystem`/`ReadWriteOnce` direct workspace PVC so direct
+/// cold-create can attempt a blank-pool lease.
 pub fn blank_pvc_lease_key(pvc: &PersistentVolumeClaim) -> Option<(String, i32)> {
+    if pvc
+        .metadata
+        .labels
+        .as_ref()
+        .is_some_and(|labels| labels.contains_key(super::ISOLATION_TIER_LABEL))
+    {
+        return None;
+    }
     let spec = pvc.spec.as_ref()?;
     if spec.data_source.is_some() || spec.data_source_ref.is_some() {
+        return None;
+    }
+    if spec
+        .volume_mode
+        .as_deref()
+        .is_some_and(|mode| mode != "Filesystem")
+    {
+        return None;
+    }
+    if spec.access_modes.as_deref() != Some(&["ReadWriteOnce".to_owned()]) {
         return None;
     }
     let storage_class = spec

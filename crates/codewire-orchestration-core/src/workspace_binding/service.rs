@@ -514,7 +514,7 @@ impl WorkspaceBindingState {
         recheck_live_binding: bool,
     ) -> Result<RuntimeFacts, BindError> {
         let identity = &caller.identity;
-        if authorize::is_direct_warm_pod(member) {
+        if authorize::is_direct_pod(member) {
             if !authorize::direct_bound_pod(member, identity, binding)
                 || !authorize::peer_is_pod(member, caller.peer)
             {
@@ -707,7 +707,7 @@ impl WorkspaceBindingState {
         // binding, reuse it; otherwise re-read the live Pod (and Sandbox).
         let placement = Placement::new(&binding.namespace);
         let reuse_direct_member = !waited
-            && authorize::is_direct_warm_pod(&caller.member)
+            && authorize::is_direct_pod(&caller.member)
             && authorize::direct_bound_pod(&caller.member, &caller.identity, &binding);
         let (member, prefetched) = if reuse_direct_member {
             (caller.member.clone(), None)
@@ -761,7 +761,7 @@ impl WorkspaceBindingState {
         let runtime = self.runtime()?;
         let proposed = intercepted(&member);
         let pod_uid = member.uid.as_deref().ok_or(BindError::PermissionDenied)?;
-        let is_direct = authorize::is_direct_warm_pod(&member);
+        let is_direct = authorize::is_direct_pod(&member);
         let mark_fut = async {
             if is_direct {
                 return Ok(());

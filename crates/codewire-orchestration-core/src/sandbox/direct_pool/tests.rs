@@ -933,3 +933,123 @@ fn render_direct_cold_standard_canonical_custom_oci_pull_and_snapshot_restore() 
         Ok(())
     );
 }
+
+#[test]
+fn render_and_attest_direct_confidential_sev_snp_slot_and_reject_pooling_or_tampering() {
+    let mut opts = standard_cold_opts(
+        "ghcr.io/codewiresh/workspace@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        None,
+        None,
+    );
+    opts.runtime_profile = crate::sandbox::template::RUNTIME_PROFILE_CONFIDENTIAL.to_owned();
+    opts.environment_id = "11111111-1111-4111-8111-111111111111".to_owned();
+    opts.organization_id = "org-conf".to_owned();
+    opts.confidential_storage_manifest_uri = format!(
+        "kbs:///default/codewire-storage-manifests/sha256-{}",
+        "1".repeat(64)
+    );
+    opts.confidential_cw_runtime_catalog_sha256 = Some("2".repeat(64));
+    opts.kata_coco_kbs_url = "https://10.96.0.10:8080".to_owned();
+    opts.kata_coco_kbs_peer = Some(
+        crate::sandbox::template::KbsPeer::parse(
+            "codewire-trustee:app.kubernetes.io/name=codewire-trustee-kbs",
+        )
+        .expect("valid kbs peer"),
+    );
+    opts.kata_coco_kbs_ca_pem =
+        "-----BEGIN CERTIFICATE-----\nTESTKBSCA\n-----END CERTIFICATE-----\n".to_owned();
+    opts.measured_binding_roots =
+        "-----BEGIN CERTIFICATE-----\nTESTBINDROOT\n-----END CERTIFICATE-----\n".to_owned();
+
+    let tpl = crate::sandbox::template::render_sandbox_template("dev-sandboxes", &opts);
+    let rev = crate::sandbox::warm_pool::pool_revision(&tpl["spec"]);
+    let shape = crate::sandbox::warm_pool::WorkspaceShape {
+        cpu_millicores: 2000,
+        memory_mib: 4096,
+        disk_gib: 20,
+    };
+    let pool = cold_pool_name(shape, &rev).unwrap();
+    let slot = slot_name(&pool, "cafebabe").unwrap();
+
+    // Confidential direct Pods are never pooled (start_identity: None is refused).
+    assert!(
+        render_direct_slot_objects("dev-sandboxes", &pool, &rev, &slot, &tpl, None).is_err(),
+        "confidential direct Pods must never render in pool mode"
+    );
+
+    let id = StartIdentity {
+        environment_id: "11111111-1111-4111-8111-111111111111",
+        organization_id: "org-conf",
+        operation_generation: 1,
+    };
+    let mut objs =
+        render_direct_cold_slot_objects("dev-sandboxes", &pool, &rev, &slot, &tpl, id).unwrap();
+    mark_pod_running_with_image_ids(&mut objs.pod);
+
+    // Labels: isolation-tier=confidential, NO direct-warm-pool (keeps warm-pool NetPols off confidential Pods).
+    let pod_labels = objs.pod.metadata.labels.as_ref().unwrap();
+    assert_eq!(
+        pod_labels.get(ISOLATION_TIER_LABEL).map(String::as_str),
+        Some(ISOLATION_TIER_CONFIDENTIAL)
+    );
+    assert!(!pod_labels.contains_key(DIRECT_WARM_POOL_LABEL));
+    assert_eq!(
+        pod_labels.get(LABEL_ENV_ID).map(String::as_str),
+        Some("11111111-1111-4111-8111-111111111111")
+    );
+    let pvc_labels = objs.pvc.metadata.labels.as_ref().unwrap();
+    assert_eq!(
+        pvc_labels.get(ISOLATION_TIER_LABEL).map(String::as_str),
+        Some(ISOLATION_TIER_CONFIDENTIAL)
+    );
+    assert!(!pvc_labels.contains_key(DIRECT_WARM_POOL_LABEL));
+    assert_eq!(
+        objs.pvc.spec.as_ref().unwrap().volume_mode.as_deref(),
+        Some("Block")
+    );
+    assert_eq!(
+        objs.pvc.spec.as_ref().unwrap().access_modes.as_deref(),
+        Some(&["ReadWriteOncePod".to_owned()][..])
+    );
+
+    // Confidential raw Block PVCs must NEVER lease from the Filesystem blank PVC pool.
+    assert!(blank_pvc::blank_pvc_lease_key(&objs.pvc).is_none());
+
+    // Confidential Pod omits CODEWIRE_WORKSPACE_POOL_REVISION and carries init-data annotation.
+    let member = crate::runtime::kubernetes::observation::member_facts(&objs.pod).unwrap();
+    assert!(attest::workspace_pool_revision_env_matches(
+        &member, &opts, &rev
+    ));
+    assert!(
+        member
+            .annotations
+            .get(crate::sandbox::template::CONFIDENTIAL_INIT_DATA_ANNOTATION_KEY)
+            .is_some_and(|v| v.contains("codewire_kbs_url"))
+    );
+
+    // Attestation passes even when direct_pool_policy_ok == false (confidential uses per-env NetPol).
+    let expected = attest::expected_runtime_facts_from_template(&tpl);
+    assert_eq!(
+        attest::attest_direct_member_security(&member, &expected, &opts, true, false),
+        Ok(())
+    );
+
+    // Tampering with codewire.sh/kvm or hostPath fails confidential isolation attestation.
+    let mut bad_kvm = member.clone();
+    bad_kvm.spec_json["containers"][0]["resources"]["limits"]["codewire.sh/kvm"] =
+        serde_json::json!("1");
+    assert_eq!(
+        attest::attest_direct_member_security(&bad_kvm, &expected, &opts, true, false),
+        Err("isolation_check_failed")
+    );
+
+    let mut bad_hostpath = member;
+    bad_hostpath.spec_json["volumes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"name": "escape", "hostPath": {"path": "/"}}));
+    assert_eq!(
+        attest::attest_direct_member_security(&bad_hostpath, &expected, &opts, true, false),
+        Err("isolation_check_failed")
+    );
+}
