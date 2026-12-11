@@ -86,12 +86,12 @@ spec:
     # every preview port.
     - name: orchestrationPorts
       expression: "['TCP/7777', 'TCP/2222', 'TCP/1-65535']"
-    # The world rule's mandatory exceptions: every private, loopback,
-    # link-local and carrier-grade NAT range, copied from the template policy.
+    # The world rule's mandatory exceptions: every RFC 6890 IPv4 and IPv6
+    # special-use range (#3319), copied from the template policy.
     - name: nonWorldIPv4
-      expression: "['10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16']"
+      expression: "['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4']"
     - name: nonWorldIPv6
-      expression: "['fc00::/7']"
+      expression: "['::/128', '::1/128', '64:ff9b::/96', '64:ff9b:1::/48', '100::/64', '2001::/32', '2001:db8::/32', '2002::/16', 'fc00::/7', 'fe80::/10', 'ff00::/8']"
   validations:
     # In every mode: only the environment's own two policies, by their
     # rendered names (sandbox/template/naming.rs). The default deny, a

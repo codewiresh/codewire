@@ -160,24 +160,46 @@ and "from".
 {{- end }}
 
 {{/*
-Public-internet ipBlock peers excluding every private, loopback, link-local,
-carrier-grade NAT and unique-local range. Used for egress only when hosted
-egress is off, and for direct-UDP LB tailnet ingress on UDP 31000 (#6836).
+Public-internet ipBlock peers excluding every RFC 6890 IPv4 and IPv6
+special-use, private, loopback, link-local, carrier-grade NAT, NAT64, Teredo,
+6to4, documentation, benchmarking, multicast and reserved range (#3319).
+IPv4-mapped IPv6 (::ffff:0:0/96) is omitted because Kubernetes refuses it in an
+ipBlock and IPv4-mapped sockets transmit IPv4 packets governed by the IPv4 rule.
+Used for egress only when hosted egress is off, and for direct-UDP LB tailnet
+ingress on UDP 31000 (#6836).
 */}}
 {{- define "codewire.worldPeers" -}}
 - ipBlock:
     cidr: 0.0.0.0/0
     except:
+      - 0.0.0.0/8
       - 10.0.0.0/8
       - 100.64.0.0/10
       - 127.0.0.0/8
-      - 172.16.0.0/12
-      - 192.168.0.0/16
       - 169.254.0.0/16
+      - 172.16.0.0/12
+      - 192.0.0.0/24
+      - 192.0.2.0/24
+      - 192.168.0.0/16
+      - 198.18.0.0/15
+      - 198.51.100.0/24
+      - 203.0.113.0/24
+      - 224.0.0.0/4
+      - 240.0.0.0/4
 - ipBlock:
     cidr: ::/0
     except:
+      - ::/128
+      - ::1/128
+      - 64:ff9b::/96
+      - 64:ff9b:1::/48
+      - 100::/64
+      - 2001::/32
+      - 2001:db8::/32
+      - 2002::/16
       - fc00::/7
+      - fe80::/10
+      - ff00::/8
 {{- end }}
 
 {{/*

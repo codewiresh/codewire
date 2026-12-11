@@ -3128,12 +3128,8 @@ mod tests {
                 .map(|cidr| cidr.as_str().unwrap())
                 .collect();
             match block["cidr"].as_str() {
-                Some("0.0.0.0/0") => {
-                    for cluster in ["10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"] {
-                        assert!(except.contains(&cluster), "{cluster} may send to the tailnet port");
-                    }
-                }
-                Some("::/0") => assert_eq!(except, ["fc00::/7"]),
+                Some("0.0.0.0/0") => assert_eq!(except, NON_WORLD_IPV4),
+                Some("::/0") => assert_eq!(except, NON_WORLD_IPV6),
                 other => panic!("unexpected tailnet peer {other:?}"),
             }
         }
@@ -3144,6 +3140,168 @@ mod tests {
                 .is_some_and(|targets| targets.iter().any(|target| target.get("ipBlock").is_some()))
         }));
         assert_eq!(policy["spec"]["policyTypes"][1].as_str(), Some("Egress"));
+    }
+
+    fn parse_canonical_v4_cidr(cidr: &str) -> (u32, u32) {
+        let (addr, prefix) = cidr.split_once('/').expect("IPv4 CIDR must carry /prefix");
+        let ip: std::net::Ipv4Addr = addr.parse().expect("valid IPv4 address");
+        let prefix: u32 = prefix.parse().expect("valid IPv4 prefix length");
+        assert!(
+            (1..=32).contains(&prefix),
+            "{cidr} must be a strict subset of 0.0.0.0/0"
+        );
+        let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+        let raw = u32::from(ip);
+        assert_eq!(raw & mask, raw, "{cidr} is not in canonical network form");
+        (raw, mask)
+    }
+
+    fn parse_canonical_v6_cidr(cidr: &str) -> (u128, u128) {
+        let (addr, prefix) = cidr.split_once('/').expect("IPv6 CIDR must carry /prefix");
+        let ip: std::net::Ipv6Addr = addr.parse().expect("valid IPv6 address");
+        assert!(
+            ip.to_ipv4_mapped().is_none(),
+            "{cidr} is IPv4-mapped IPv6, which Kubernetes refuses in an ipBlock"
+        );
+        let prefix: u32 = prefix.parse().expect("valid IPv6 prefix length");
+        assert!(
+            (1..=128).contains(&prefix),
+            "{cidr} must be a strict subset of ::/0"
+        );
+        let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
+        let raw = u128::from(ip);
+        assert_eq!(raw & mask, raw, "{cidr} is not in canonical network form");
+        (raw, mask)
+    }
+
+    #[test]
+    fn world_peer_exclusions_are_canonical_disjoint_and_cover_rfc_special_use_ranges() {
+        let v4_nets: Vec<(u32, u32)> = NON_WORLD_IPV4
+            .iter()
+            .map(|c| parse_canonical_v4_cidr(c))
+            .collect();
+        for pair in v4_nets.windows(2) {
+            let (a_net, a_mask) = pair[0];
+            let (b_net, _) = pair[1];
+            let a_end = a_net | !a_mask;
+            assert!(
+                a_end < b_net,
+                "NON_WORLD_IPV4 entries must be sorted and pairwise disjoint"
+            );
+        }
+
+        let v6_nets: Vec<(u128, u128)> = NON_WORLD_IPV6
+            .iter()
+            .map(|c| parse_canonical_v6_cidr(c))
+            .collect();
+        for pair in v6_nets.windows(2) {
+            let (a_net, a_mask) = pair[0];
+            let (b_net, _) = pair[1];
+            let a_end = a_net | !a_mask;
+            assert!(
+                a_end < b_net,
+                "NON_WORLD_IPV6 entries must be sorted and pairwise disjoint"
+            );
+        }
+
+        let v4_excluded = |ip: &str| {
+            let raw = u32::from(ip.parse::<std::net::Ipv4Addr>().unwrap());
+            v4_nets.iter().any(|&(net, mask)| (raw & mask) == net)
+        };
+        let v6_excluded = |ip: &str| {
+            let raw = u128::from(ip.parse::<std::net::Ipv6Addr>().unwrap());
+            v6_nets.iter().any(|&(net, mask)| (raw & mask) == net)
+        };
+
+        // Issue #3319 special-use IPv4 probes and RFC 6890 non-global ranges.
+        for blocked in [
+            "0.0.0.0",
+            "0.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "224.0.0.251",
+            "239.255.255.250",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(
+                v4_excluded(blocked),
+                "IPv4 special-use {blocked} must be excluded"
+            );
+        }
+        for public in ["1.1.1.1", "8.8.8.8", "100.128.0.1", "203.0.114.1"] {
+            assert!(
+                !v4_excluded(public),
+                "public IPv4 {public} must stay permitted"
+            );
+        }
+
+        // Issue #3319 special-use IPv6 ranges (excluding ::ffff:0:0/96 which K8s rejects).
+        for blocked in [
+            "::",
+            "::1",
+            "64:ff9b::192.0.2.1",
+            "64:ff9b:1::1",
+            "100::1",
+            "2001::1",
+            "2001:db8::1",
+            "2002:c000:0201::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(
+                v6_excluded(blocked),
+                "IPv6 special-use {blocked} must be excluded"
+            );
+        }
+        for public in ["2606:4700:4700::1111", "2001:4860::1", "2a01:4f8::1"] {
+            assert!(
+                !v6_excluded(public),
+                "public IPv6 {public} must stay permitted"
+            );
+        }
+    }
+
+    #[test]
+    fn public_egress_and_direct_udp_ingress_share_exact_world_peers() {
+        let mut opts = commodity_opts();
+        opts.environment_id = "be31063a-8ec8-46d5-aa17-75cda1729370".into();
+        opts.server_namespace = "prod".into();
+        opts.direct_udp_lb_enabled = true;
+        opts.direct_udp_lb_ip = "198.51.100.10".into();
+        opts.direct_udp_lb_port = 31000;
+
+        let expected_world = super::world_peers();
+        let daemon_policy = render_workspace_daemon_network_policy("prod-sandboxes", &opts);
+        assert_eq!(daemon_policy["spec"]["ingress"][1]["from"], expected_world);
+        assert_eq!(daemon_policy["spec"]["egress"][0]["to"], expected_world);
+
+        let claimed_policy = render_direct_warm_claimed_network_policy(&opts);
+        assert_eq!(claimed_policy["spec"]["ingress"][1]["from"], expected_world);
+        assert_eq!(claimed_policy["spec"]["egress"][0]["to"], expected_world);
+
+        let template_policy = render_template_network_policy(&opts, "hash-123");
+        assert_eq!(template_policy["spec"]["egress"][0]["to"], expected_world);
+
+        let bridge_policy = render_warm_member_bridge(
+            "prod-sandboxes",
+            &opts,
+            "11111111-2222-3333-4444-555555555555",
+        )
+        .unwrap();
+        assert_eq!(bridge_policy["spec"]["ingress"][1]["from"], expected_world);
     }
 
     #[test]

@@ -15,9 +15,50 @@ use super::{
     WORKSPACE_DAEMON_PORT,
 };
 
-/// Private, loopback, link-local and carrier-grade NAT ranges: every cluster
-/// and Pod network a Codewire cluster uses. The world is everything else.
-const NON_WORLD_IPV4: [&str; 6] = [
+/// IPv4 special-use, private, loopback, link-local, carrier-grade NAT,
+/// documentation, benchmarking, multicast and reserved ranges excluded from
+/// public-world NetworkPolicy peers (RFC 6890 / #3319).
+pub const NON_WORLD_IPV4: [&str; 14] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+/// IPv6 special-use, unspecified, loopback, NAT64, discard, Teredo,
+/// documentation, 6to4, unique-local, link-local and multicast ranges excluded
+/// from public-world NetworkPolicy peers (RFC 6890 / #3319).
+///
+/// IPv4-mapped IPv6 (`::ffff:0:0/96`) is intentionally omitted: Kubernetes
+/// rejects IPv4-mapped CIDRs in an `ipBlock`, and sockets using IPv4-mapped
+/// addresses transmit IPv4 packets already governed by `NON_WORLD_IPV4`.
+pub const NON_WORLD_IPV6: [&str; 11] = [
+    "::/128",
+    "::1/128",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "2001::/32",
+    "2001:db8::/32",
+    "2002::/16",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+/// Pre-#3319 world-peer `except` lists, retained solely for rolling-upgrade
+/// comparison tolerance in egress lockdown verification.
+pub(crate) const LEGACY_NON_WORLD_IPV4: [&str; 6] = [
     "10.0.0.0/8",
     "100.64.0.0/10",
     "127.0.0.0/8",
@@ -26,10 +67,19 @@ const NON_WORLD_IPV4: [&str; 6] = [
     "169.254.0.0/16",
 ];
 
-fn world_peers() -> Value {
+pub(crate) const LEGACY_NON_WORLD_IPV6: [&str; 1] = ["fc00::/7"];
+
+pub(crate) fn world_peers() -> Value {
     json!([
         { "ipBlock": { "cidr": "0.0.0.0/0", "except": NON_WORLD_IPV4 } },
-        { "ipBlock": { "cidr": "::/0", "except": ["fc00::/7"] } },
+        { "ipBlock": { "cidr": "::/0", "except": NON_WORLD_IPV6 } },
+    ])
+}
+
+pub(crate) fn legacy_world_peers() -> Value {
+    json!([
+        { "ipBlock": { "cidr": "0.0.0.0/0", "except": LEGACY_NON_WORLD_IPV4 } },
+        { "ipBlock": { "cidr": "::/0", "except": LEGACY_NON_WORLD_IPV6 } },
     ])
 }
 
@@ -112,12 +162,7 @@ pub(super) fn workspace_egress_rules(opts: &TemplateOpts) -> Vec<Value> {
         return broker_egress_rules(opts, egress);
     }
     let mut egress = vec![
-        json!({
-            "to": [
-                { "ipBlock": { "cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"] } },
-                { "ipBlock": { "cidr": "::/0", "except": ["fc00::/7"] } },
-            ],
-        }),
+        json!({ "to": world_peers() }),
         json!({
             "to": [
                 { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } } },
@@ -171,12 +216,7 @@ pub(super) fn identity_free_workspace_egress_rules(opts: &TemplateOpts) -> Vec<V
         return broker_egress_rules(opts, egress);
     }
     let mut egress = vec![
-        json!({
-            "to": [
-                { "ipBlock": { "cidr": "0.0.0.0/0", "except": ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"] } },
-                { "ipBlock": { "cidr": "::/0", "except": ["fc00::/7"] } },
-            ],
-        }),
+        json!({ "to": world_peers() }),
         json!({
             "to": [
                 { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } } },

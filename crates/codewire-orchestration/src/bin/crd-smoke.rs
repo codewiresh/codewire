@@ -21,9 +21,10 @@ use std::{collections::BTreeMap, time::Duration};
 use codewire_daemon_proto::{WORKSPACE_SSH_PORT, WORKSPACE_TAILNET_UDP_PORT};
 use codewire_orchestration::sandbox::client::SandboxClient;
 use codewire_orchestration::sandbox::template::{
-    CredentialRuntimeTemplateConfig, RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_RUNC, TemplateOpts,
-    render_sandbox_shadow_pool, render_sandbox_template, render_workspace_daemon_service,
-    workspace_daemon_network_policy_name, workspace_daemon_service_name,
+    CredentialRuntimeTemplateConfig, NON_WORLD_IPV4, NON_WORLD_IPV6, RUNTIME_PROFILE_COMMODITY,
+    RUNTIME_PROFILE_RUNC, TemplateOpts, render_sandbox_shadow_pool, render_sandbox_template,
+    render_workspace_daemon_service, workspace_daemon_network_policy_name,
+    workspace_daemon_service_name,
 };
 use codewire_orchestration::sandbox::{
     ClaimOpts, environment_template_name, render_sandbox_claim, shadow_warm_pool_name,
@@ -563,18 +564,12 @@ fn has_world_only_tailnet_ingress(value: &Value) -> bool {
                     && from.iter().all(|peer| {
                         peer.as_object().is_some_and(|peer| peer.len() == 1)
                             && match peer["ipBlock"]["cidr"].as_str() {
-                                Some("0.0.0.0/0") => [
-                                    "10.0.0.0/8",
-                                    "100.64.0.0/10",
-                                    "127.0.0.0/8",
-                                    "172.16.0.0/12",
-                                    "192.168.0.0/16",
-                                ]
-                                .iter()
-                                .all(|range| value_contains(&peer["ipBlock"]["except"], range)),
-                                Some("::/0") => {
-                                    value_contains(&peer["ipBlock"]["except"], "fc00::/7")
-                                }
+                                Some("0.0.0.0/0") => NON_WORLD_IPV4
+                                    .iter()
+                                    .all(|range| value_contains(&peer["ipBlock"]["except"], range)),
+                                Some("::/0") => NON_WORLD_IPV6
+                                    .iter()
+                                    .all(|range| value_contains(&peer["ipBlock"]["except"], range)),
                                 _ => false,
                             }
                     })

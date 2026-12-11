@@ -117,7 +117,13 @@ OFF_KEEPING = ON | {"CODEWIRE_HOSTED_EGRESS_ENABLED": "false"}
 # The key broker's Pods, as a deployment that names them sets kbsPeer (#4000).
 KBS_PODS = {"app": "kbs", "app.kubernetes.io/instance": "codewire-trustee", "app.kubernetes.io/name": "trustee"}
 WORLD = {"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": [
-    "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]}}]}
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4"]}}]}
+WORLD_V6_EXCEPT = [
+    "::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64",
+    "2001::/32", "2001:db8::/32", "2002::/16", "fc00::/7", "fe80::/10", "ff00::/8",
+]
 
 
 class Cluster:
@@ -1308,7 +1314,7 @@ def network_policy_cases(cluster: "Cluster") -> list[bool]:
         t.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component") == component for t in r["to"]))
     orchestration_in = lambda p: p["spec"]["ingress"][0]
     world_udp = {"from": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": WORLD["to"][0]["ipBlock"]["except"]}},
-                          {"ipBlock": {"cidr": "::/0", "except": ["fc00::/7"]}}],
+                          {"ipBlock": {"cidr": "::/0", "except": WORLD_V6_EXCEPT}}],
                  "ports": [{"protocol": "UDP", "port": 31000}]}
     pod_labels = lambda t: t["spec"]["podTemplate"]["metadata"].setdefault("labels", {})
     results = []

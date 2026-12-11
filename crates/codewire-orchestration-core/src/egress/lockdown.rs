@@ -200,7 +200,7 @@ pub fn lockdown_applied_with_policies(
     let is_direct = is_direct_warm_guest(guest);
     let own_name = policy_name(environment_id);
     let bound_name: &str = if let Some(own) = live.iter().find(|policy| policy.name == own_name) {
-        if &own.facts != rendered {
+        if !matches_rendered_or_legacy_world_peers(&own.facts, rendered) {
             return Err(LockdownRefusal::PolicyDiffers { policy: own_name });
         }
         if !selects(rendered, guest) {
@@ -213,7 +213,7 @@ pub fn lockdown_applied_with_policies(
             .iter()
             .find(|policy| policy.name == claimed_name)
             .ok_or(LockdownRefusal::PolicyMissing)?;
-        if &claimed.facts != expected_claimed {
+        if !matches_rendered_or_legacy_world_peers(&claimed.facts, expected_claimed) {
             return Err(LockdownRefusal::PolicyDiffers {
                 policy: claimed_name.to_owned(),
             });
@@ -264,14 +264,16 @@ fn is_direct_pool_policy(
 }
 
 /// Whether `policy` is the cluster-owned `cw-direct-warm-claimed` NetworkPolicy
-/// with the exact rendered broker-mode spec (#7140). Never accepted by name
-/// alone.
+/// with the exact rendered broker-mode spec (#7140), or its exact pre-#3319
+/// world-peers variant on UDP 31000 during a rolling upgrade. Never accepted by
+/// name alone.
 fn is_direct_claimed_policy(
     policy: &NamedNetworkPolicy,
     rendered: Option<&NetworkPolicyFacts>,
 ) -> bool {
     policy.name == crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY
-        && rendered == Some(&policy.facts)
+        && rendered
+            .is_some_and(|expected| matches_rendered_or_legacy_world_peers(&policy.facts, expected))
 }
 
 /// Whether `policy` is the one the sandbox controller makes from the guest's
@@ -282,7 +284,8 @@ fn is_template_policy(policy: &NamedNetworkPolicy, rendered: Option<&NetworkPoli
 }
 
 /// Whether `policy` is the bridge orchestration applies to the environment's
-/// adopted warm member: its name, and exactly the rendered content, whose
+/// adopted warm member: its name, and the rendered content (or its exact
+/// pre-#3319 world-peers variant on UDP 31000 during a rolling upgrade), whose
 /// selector names the Sandbox the binding recorded. Another environment's
 /// bridge, or one rendered from other settings, is not.
 fn is_warm_member_bridge(
@@ -290,7 +293,42 @@ fn is_warm_member_bridge(
     environment_id: &str,
     rendered: Option<&NetworkPolicyFacts>,
 ) -> bool {
-    policy.name == warm_member_daemon_bridge_name(environment_id) && rendered == Some(&policy.facts)
+    policy.name == warm_member_daemon_bridge_name(environment_id)
+        && rendered
+            .is_some_and(|expected| matches_rendered_or_legacy_world_peers(&policy.facts, expected))
+}
+
+/// Whether `live` matches `expected` exactly, or differs only by carrying the
+/// exact pre-#3319 world-peer `except` lists on the tailnet UDP 31000 ingress
+/// rule during a rolling upgrade before GitOps reconciles cluster-owned
+/// policies or startup re-apply completes.
+fn matches_rendered_or_legacy_world_peers(
+    live: &NetworkPolicyFacts,
+    expected: &NetworkPolicyFacts,
+) -> bool {
+    if live == expected {
+        return true;
+    }
+    legacy_world_udp_ingress_spec(&expected.spec).is_some_and(|legacy| live.spec == legacy)
+}
+
+fn legacy_world_udp_ingress_spec(expected: &serde_json::Value) -> Option<serde_json::Value> {
+    let current_world = crate::sandbox::template::world_peers();
+    let legacy_world = crate::sandbox::template::legacy_world_peers();
+    let tailnet_ports = serde_json::json!([{
+        "protocol": "UDP",
+        "port": i64::from(codewire_daemon_proto::WORKSPACE_TAILNET_UDP_PORT),
+    }]);
+    let mut legacy = expected.clone();
+    let ingress = legacy.get_mut("ingress")?.as_array_mut()?;
+    let mut replaced = false;
+    for rule in ingress.iter_mut() {
+        if rule.get("ports") == Some(&tailnet_ports) && rule.get("from") == Some(&current_world) {
+            rule["from"] = legacy_world.clone();
+            replaced = true;
+        }
+    }
+    replaced.then_some(legacy)
 }
 
 /// Whether `policy` has no rule in either direction, whatever its types. It

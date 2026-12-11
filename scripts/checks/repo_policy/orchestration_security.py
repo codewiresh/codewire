@@ -962,7 +962,8 @@ def assert_warm_pool(resources: list[str], target: dict[str, str], label: str, o
             "'kube-system||UDP/53', 'kube-system||TCP/53'",
             "variables.serverNamespace + '|app.kubernetes.io/component=orchestration|TCP/8087'",
             "variables.serverNamespace + '|app.kubernetes.io/component=udp-relay|UDP/41641']",
-            "'10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16'",
+            "'0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4'",
+            "'::/128', '::1/128', '64:ff9b::/96', '64:ff9b:1::/48', '100::/64', '2001::/32', '2001:db8::/32', '2002::/16', 'fc00::/7', 'fe80::/10', 'ff00::/8'",
             *HOSTED_EGRESS_FRAGMENTS,
             *ENVIRONMENT_KBS_FRAGMENTS,
             SNAPSHOT_CLEARING,
@@ -1339,8 +1340,35 @@ ORCHESTRATION_PEER_POD = {"app.kubernetes.io/name": "codewire", "app.kubernetes.
 # cluster and Pod range is excepted.
 WORKSPACE_TAILNET_UDP_PORTS = [{"port": 31000, "protocol": "UDP"}]
 WORLD_EXCEPTIONS = {
-    "0.0.0.0/0": {"10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"},
-    "::/0": {"fc00::/7"},
+    "0.0.0.0/0": {
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+    },
+    "::/0": {
+        "::/128",
+        "::1/128",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "100::/64",
+        "2001::/32",
+        "2001:db8::/32",
+        "2002::/16",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+    },
 }
 
 
@@ -2290,8 +2318,13 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "ports: - port: 7777 protocol: TCP - port: 2222 protocol: TCP - endPort: 65535 port: 1 protocol: TCP"
             )
             world_udp_ingress = (
-                " - from: - ipBlock: cidr: 0.0.0.0/0 except: - 10.0.0.0/8 - 100.64.0.0/10 - 127.0.0.0/8 - 172.16.0.0/12 - 192.168.0.0/16 - 169.254.0.0/16 "
-                "- ipBlock: cidr: ::/0 except: - fc00::/7 "
+                " - from: - ipBlock: cidr: 0.0.0.0/0 except: "
+                "- 0.0.0.0/8 - 10.0.0.0/8 - 100.64.0.0/10 - 127.0.0.0/8 - 169.254.0.0/16 "
+                "- 172.16.0.0/12 - 192.0.0.0/24 - 192.0.2.0/24 - 192.168.0.0/16 "
+                "- 198.18.0.0/15 - 198.51.100.0/24 - 203.0.113.0/24 - 224.0.0.0/4 - 240.0.0.0/4 "
+                "- ipBlock: cidr: ::/0 except: "
+                "- ::/128 - ::1/128 - 64:ff9b::/96 - 64:ff9b:1::/48 - 100::/64 "
+                "- 2001::/32 - 2001:db8::/32 - 2002::/16 - fc00::/7 - fe80::/10 - ff00::/8 "
                 "ports: - port: 31000 protocol: UDP"
             )
             expected_claimed_ingress = (
@@ -2687,7 +2720,8 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
             (WARM_POOL_TEMPLATE_POLICY, "dyn(p).all(k, k in ['port', 'protocol'])", "true"),
             (WARM_POOL_TEMPLATE_POLICY, "has(object.spec.networkPolicy.egress) &&", "true &&"),
             (WARM_POOL_TEMPLATE_POLICY, "'kube-system||UDP/53'", "'kube-system||UDP/53', 'kube-system||TCP/9153'"),
-            (WARM_POOL_TEMPLATE_POLICY, "'172.16.0.0/12', '192.168.0.0/16'", "'192.168.0.0/16'"),
+            (WARM_POOL_TEMPLATE_POLICY, "'172.16.0.0/12', '192.0.0.0/24'", "'192.0.0.0/24'"),
+            (WARM_POOL_TEMPLATE_POLICY, "'fe80::/10', 'ff00::/8'", "'ff00::/8'"),
             (WARM_POOL_MEMBER_POLICY, "o.kind == 'SandboxWarmPool'", "false"),
             (WARM_POOL_MEMBER_POLICY, "'agents.x-k8s.io/warm-pool-sandbox' in object.metadata.labels", "false"),
             (WARM_POOL_MEMBER_POLICY, "'agents.x-k8s.io/warm-pool-sandbox' in oldObject.metadata.labels", "false"),

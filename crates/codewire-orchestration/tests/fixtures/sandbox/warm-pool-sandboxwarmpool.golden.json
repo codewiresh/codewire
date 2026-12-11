@@ -3,19 +3,19 @@
   "kind": "SandboxWarmPool",
   "metadata": {
     "annotations": {
-      "codewire.sh/pool-revision": "f57f4efcae583a6b00d50c24f3a471de897b25bd6c172c76ba2a015dde783876"
+      "codewire.sh/pool-revision": "329e1b125c6a73756984882c03fa681787d274eccb8b37fe0b1bbbfddcae4071"
     },
     "labels": {
       "app.kubernetes.io/managed-by": "codewire",
       "codewire.sh/type": "workspace-pool"
     },
-    "name": "cw-pool-1000m-4096mi-10gi-b7eee4a6",
+    "name": "cw-pool-1000m-4096mi-10gi-e0f094f1",
     "namespace": "dev-sandboxes"
   },
   "spec": {
     "replicas": 2,
     "sandboxTemplateRef": {
-      "name": "cw-pool-1000m-4096mi-10gi-b7eee4a6"
+      "name": "cw-pool-1000m-4096mi-10gi-e0f094f1"
     },
     "updateStrategy": {
       "type": "Recreate"

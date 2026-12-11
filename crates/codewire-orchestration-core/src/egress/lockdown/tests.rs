@@ -660,7 +660,8 @@ fn direct_warm_claimed_policy_renders_and_isolates_unclaimed_pods() {
         render_direct_warm_claimed_network_policy,
     };
 
-    let standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    standard_opts.environment_id = ENVIRONMENT.into();
     let claimed_facts = NetworkPolicyFacts {
         spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
     };
@@ -716,7 +717,8 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
         render_direct_warm_pool_network_policy,
     };
 
-    let standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    standard_opts.environment_id = ENVIRONMENT.into();
     let claimed_facts = NetworkPolicyFacts {
         spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
     };
@@ -854,5 +856,167 @@ fn direct_warm_claimed_policy_satisfies_lockdown_only_for_exact_direct_pods() {
             ],
         ),
         Err(LockdownRefusal::PolicyMissing)
+    );
+}
+
+#[test]
+fn rolling_upgrade_tolerates_exact_legacy_world_peers_on_udp_31000_only() {
+    use crate::sandbox::template::{
+        RUNTIME_PROFILE_COMMODITY, RUNTIME_PROFILE_STANDARD, legacy_world_peers,
+        render_direct_warm_claimed_network_policy, render_direct_warm_pool_network_policy,
+        render_warm_member_bridge, render_workspace_daemon_network_policy,
+    };
+
+    let mut standard_opts = broker_template_opts(RUNTIME_PROFILE_STANDARD);
+    standard_opts.environment_id = ENVIRONMENT.into();
+    let expected_own = NetworkPolicyFacts {
+        spec: render_workspace_daemon_network_policy("dev-sandboxes", &standard_opts)["spec"]
+            .clone(),
+    };
+    let expected_claimed = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let expected_pool = NetworkPolicyFacts {
+        spec: render_direct_warm_pool_network_policy(&standard_opts)["spec"].clone(),
+    };
+    let expected_bridge = NetworkPolicyFacts {
+        spec:
+            render_warm_member_bridge("dev-sandboxes", &standard_opts, SANDBOX_UID).unwrap()["spec"]
+                .clone(),
+    };
+
+    let mut legacy_claimed = expected_claimed.clone();
+    legacy_claimed.spec["ingress"][1]["from"] = legacy_world_peers();
+    let mut legacy_own = expected_own.clone();
+    legacy_own.spec["ingress"][1]["from"] = legacy_world_peers();
+    let mut legacy_bridge = expected_bridge.clone();
+    legacy_bridge.spec["ingress"][1]["from"] = legacy_world_peers();
+
+    let mut direct_guest = bound();
+    direct_guest.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.into(),
+        "cw-pool-500m-1024mi-5gi-6b714524".into(),
+    );
+
+    let pool_name = crate::sandbox::DIRECT_WARM_POOL_NETWORK_POLICY;
+    let claimed_name = crate::sandbox::DIRECT_WARM_CLAIMED_NETWORK_POLICY;
+    let expected_direct = LockdownExpected {
+        own: Some(&expected_own),
+        template: None,
+        warm_bridge: Some(&expected_bridge),
+        direct_pool: Some(&expected_pool),
+        direct_claimed: Some(&expected_claimed),
+    };
+
+    // Legacy cw-direct-warm-claimed (exact pre-#3319 world_peers on UDP 31000) passes during rollout.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, expected_pool.clone()),
+                named(claimed_name, legacy_claimed.clone()),
+            ],
+        ),
+        Ok(())
+    );
+    // Exact new cw-daemon-net-<env> alongside legacy cw-direct-warm-claimed also passes.
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                own(expected_own.clone()),
+                named(pool_name, expected_pool.clone()),
+                named(claimed_name, legacy_claimed.clone()),
+            ],
+        ),
+        Ok(())
+    );
+    // Legacy cw-daemon-net-<env> and legacy warm-member bridge pass during rollout.
+    let mut bridged_guest = bound();
+    bridged_guest
+        .labels
+        .insert(SANDBOX_UID_LABEL.into(), SANDBOX_UID.into());
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &bridged_guest,
+            ENVIRONMENT,
+            &LockdownExpected {
+                own: Some(&expected_own),
+                template: None,
+                warm_bridge: Some(&expected_bridge),
+                direct_pool: None,
+                direct_claimed: None,
+            },
+            &[
+                own(legacy_own),
+                named(&warm_member_daemon_bridge_name(ENVIRONMENT), legacy_bridge),
+            ],
+        ),
+        Ok(())
+    );
+
+    // Tampered except list (e.g. dropping 10.0.0.0/8) MUST fail closed.
+    let mut dropped_private = legacy_claimed.clone();
+    dropped_private.spec["ingress"][1]["from"][0]["ipBlock"]["except"] = json!([
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16"
+    ]);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, expected_pool.clone()),
+                named(claimed_name, dropped_private),
+            ],
+        ),
+        differs(claimed_name)
+    );
+
+    // Legacy world_peers on any other port MUST fail closed.
+    let mut wrong_port = legacy_claimed.clone();
+    wrong_port.spec["ingress"][1]["ports"] = json!([{"protocol": "UDP", "port": 31001}]);
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &expected_direct,
+            &[
+                named(pool_name, expected_pool.clone()),
+                named(claimed_name, wrong_port),
+            ],
+        ),
+        differs(claimed_name)
+    );
+
+    // Non-standard (commodity) policy expects no UDP 31000 world ingress, so legacy world_peers is refused.
+    let commodity_opts = broker_template_opts(RUNTIME_PROFILE_COMMODITY);
+    let expected_commodity_claimed = NetworkPolicyFacts {
+        spec: render_direct_warm_claimed_network_policy(&commodity_opts)["spec"].clone(),
+    };
+    assert_eq!(
+        lockdown_applied_with_policies(
+            &direct_guest,
+            ENVIRONMENT,
+            &LockdownExpected {
+                own: Some(&expected_own),
+                template: None,
+                warm_bridge: None,
+                direct_pool: Some(&expected_pool),
+                direct_claimed: Some(&expected_commodity_claimed),
+            },
+            &[
+                named(pool_name, expected_pool.clone()),
+                named(claimed_name, legacy_claimed),
+            ],
+        ),
+        differs(claimed_name)
     );
 }
