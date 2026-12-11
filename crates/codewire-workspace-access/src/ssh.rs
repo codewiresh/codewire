@@ -3410,6 +3410,27 @@ mod tests {
             Err(Status::unimplemented("fixture unused desktop RPC"))
         }
 
+        async fn start_browser(
+            &self,
+            _request: Request<v1::StartBrowserRequest>,
+        ) -> Result<Response<v1::StartBrowserResponse>, Status> {
+            Err(Status::unimplemented("fixture unused browser RPC"))
+        }
+
+        async fn get_browser(
+            &self,
+            _request: Request<v1::GetBrowserRequest>,
+        ) -> Result<Response<v1::GetBrowserResponse>, Status> {
+            Err(Status::unimplemented("fixture unused browser RPC"))
+        }
+
+        async fn stop_browser(
+            &self,
+            _request: Request<v1::StopBrowserRequest>,
+        ) -> Result<Response<v1::StopBrowserResponse>, Status> {
+            Err(Status::unimplemented("fixture unused browser RPC"))
+        }
+
         async fn set_app_ports(
             &self,
             _request: Request<v1::SetAppPortsRequest>,

@@ -155,6 +155,10 @@ struct SessionHandle {
     /// Whether this is the desktop's session, by the name it was created
     /// with. Input reads it here for the same reason.
     desktop: bool,
+    /// Whether this is the managed browser's session, by the name it was
+    /// created with. Client input is refused so only the daemon writes its
+    /// launch options.
+    browser: bool,
     output_index: Mutex<Vec<OutputFrameIndex>>,
     /// The output end offset, published after each capture is recorded, so
     /// an attachment reads new output at once instead of on its next poll.
@@ -190,6 +194,7 @@ impl SessionHandle {
                 metadata.platform_managed_origin.is_some(),
             ),
             desktop: metadata.name == codewire_daemon_proto::DESKTOP_SESSION_NAME,
+            browser: metadata.name == codewire_daemon_proto::BROWSER_SESSION_NAME,
             output_end: watch::channel(metadata.output_end_offset).0,
             metadata: AsyncMutex::new(metadata),
             output_index: Mutex::new(output_index),
@@ -6322,6 +6327,7 @@ mod tests {
                 metadata.platform_managed_origin.is_some(),
             ),
             desktop: metadata.name == codewire_daemon_proto::DESKTOP_SESSION_NAME,
+            browser: metadata.name == codewire_daemon_proto::BROWSER_SESSION_NAME,
             output_end: watch::channel(metadata.output_end_offset).0,
             metadata: AsyncMutex::new(metadata),
             output_index: Mutex::new(index),

@@ -226,6 +226,30 @@ impl DaemonClient {
         Ok(client.stop_desktop(request).await?.into_inner().desktop)
     }
 
+    /// The browser calls return the daemon's answer and its refusal as they
+    /// came, for the control plane to vet: a refusal's message is the
+    /// workload's own text.
+    pub async fn start_browser(
+        &self,
+        request: v1::StartBrowserRequest,
+    ) -> Result<Option<v1::Browser>, tonic::Status> {
+        let mut client = self.inner.clone();
+        let request = self.authorized(request);
+        Ok(client.start_browser(request).await?.into_inner().browser)
+    }
+
+    pub async fn get_browser(&self) -> Result<Option<v1::Browser>, tonic::Status> {
+        let mut client = self.inner.clone();
+        let request = self.authorized(v1::GetBrowserRequest {});
+        Ok(client.get_browser(request).await?.into_inner().browser)
+    }
+
+    pub async fn stop_browser(&self) -> Result<Option<v1::Browser>, tonic::Status> {
+        let mut client = self.inner.clone();
+        let request = self.authorized(v1::StopBrowserRequest {});
+        Ok(client.stop_browser(request).await?.into_inner().browser)
+    }
+
     pub async fn get_health(&self) -> Result<v1::GetHealthResponse, DaemonClientError> {
         let mut client = self.inner.clone();
         Ok(client

@@ -113,6 +113,9 @@ service DaemonService {
   rpc StartDesktop(StartDesktopRequest) returns (StartDesktopResponse);
   rpc GetDesktop(GetDesktopRequest) returns (GetDesktopResponse);
   rpc StopDesktop(StopDesktopRequest) returns (StopDesktopResponse);
+  rpc StartBrowser(StartBrowserRequest) returns (StartBrowserResponse);
+  rpc GetBrowser(GetBrowserRequest) returns (GetBrowserResponse);
+  rpc StopBrowser(StopBrowserRequest) returns (StopBrowserResponse);
 
   rpc List(ListRequest) returns (ListResponse);
   rpc Stat(StatRequest) returns (StatResponse);
@@ -491,6 +494,60 @@ message StopDesktopRequest {}
 
 message StopDesktopResponse {
   Desktop desktop = 1;
+}
+
+enum BrowserState {
+  BROWSER_STATE_UNSPECIFIED = 0;
+  // This environment's image has no Chromium binary. Not a missing capability:
+  // a daemon without browser.cdp.v1 cannot start one in any image.
+  BROWSER_STATE_UNAVAILABLE = 1;
+  BROWSER_STATE_STOPPED = 2;
+  BROWSER_STATE_STARTING = 3;
+  BROWSER_STATE_RUNNING = 4;
+}
+
+message Browser {
+  BrowserState state = 1;
+  // What the image lacks, when unavailable.
+  string unavailable_reason = 2;
+  // Set while running.
+  BrowserRunning running = 3;
+}
+
+message BrowserRunning {
+  // The CDP listener's port on the workload's loopback (9222).
+  uint32 port = 1;
+  bool headless = 2;
+  uint32 viewport_width = 3;
+  uint32 viewport_height = 4;
+  google.protobuf.Timestamp started_at = 5;
+}
+
+message StartBrowserRequest {
+  // Defaults to true (headless) when omitted.
+  optional bool headless = 1;
+  // Viewport width in pixels (0 selects the default 1280; valid 320..=3840).
+  uint32 viewport_width = 2;
+  // Viewport height in pixels (0 selects the default 720; valid 240..=2160).
+  uint32 viewport_height = 3;
+  // Optional unauthenticated proxy URI (http://, https://, or socks5://).
+  string proxy_server = 4;
+}
+
+message StartBrowserResponse {
+  Browser browser = 1;
+}
+
+message GetBrowserRequest {}
+
+message GetBrowserResponse {
+  Browser browser = 1;
+}
+
+message StopBrowserRequest {}
+
+message StopBrowserResponse {
+  Browser browser = 1;
 }
 
 message HealthDiagnostic {

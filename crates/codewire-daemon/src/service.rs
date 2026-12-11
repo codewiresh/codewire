@@ -49,6 +49,9 @@ pub struct DaemonServiceImpl {
     /// The environment's desktop (`desktop.vnc.v1`), which a host daemon
     /// never serves.
     desktop: crate::desktop::Desktop,
+    /// The environment's managed Chromium browser (`browser.cdp.v1`), which a
+    /// host daemon never serves.
+    browser: crate::browser::Browser,
     /// The token every RPC must present. It starts as `config.auth_token`;
     /// only a local guest daemon rotates it (`auth_rotation`).
     auth: crate::auth_rotation::DaemonAuth,
@@ -165,6 +168,12 @@ impl DaemonServiceImpl {
                 workload_sockets.clone(),
                 crate::desktop::Layout::default(),
             ),
+            browser: crate::browser::Browser::new(
+                &config,
+                session_engine.clone(),
+                workload_sockets.clone(),
+                crate::browser::Layout::default(),
+            ),
             session_engine,
             auth: crate::auth_rotation::DaemonAuth::new(config.auth_token.clone()),
             credential_bridge,
@@ -213,8 +222,23 @@ impl DaemonServiceImpl {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_browser_layout(mut self, layout: crate::browser::Layout) -> Self {
+        self.browser = self.browser_at(layout);
+        self
+    }
+
     fn desktop_at(&self, layout: crate::desktop::Layout) -> crate::desktop::Desktop {
         crate::desktop::Desktop::new(
+            &self.config,
+            self.session_engine.clone(),
+            self.workload_sockets.clone(),
+            layout,
+        )
+    }
+
+    fn browser_at(&self, layout: crate::browser::Layout) -> crate::browser::Browser {
+        crate::browser::Browser::new(
             &self.config,
             self.session_engine.clone(),
             self.workload_sockets.clone(),
@@ -230,6 +254,13 @@ impl DaemonServiceImpl {
             .get(session_id)
             .await
             .is_ok_and(|session| crate::desktop::Desktop::owns(&session))
+    }
+
+    async fn is_browser_session(&self, session_id: &str) -> bool {
+        self.session_engine
+            .get(session_id)
+            .await
+            .is_ok_and(|session| crate::browser::Browser::owns(&session))
     }
 
     /// The same service, running `hook` before each session launch. The
@@ -261,6 +292,7 @@ impl DaemonServiceImpl {
         self.session_engine =
             SessionEngine::with_host_bounds(&self.config, self.credential_bridge.clone(), bounds);
         self.desktop = self.desktop_at(crate::desktop::Layout::default());
+        self.browser = self.browser_at(crate::browser::Layout::default());
         self
     }
 
@@ -529,6 +561,12 @@ impl DaemonService for DaemonServiceImpl {
                 codewire_daemon_proto::DESKTOP_SESSION_NAME
             )));
         }
+        if request.get_ref().name == codewire_daemon_proto::BROWSER_SESSION_NAME {
+            return Err(Status::invalid_argument(format!(
+                "the session name {} is the browser's; start the browser instead",
+                codewire_daemon_proto::BROWSER_SESSION_NAME
+            )));
+        }
         if let Some(hook) = self.before_launch.clone() {
             let _ = tokio::task::spawn_blocking(move || hook()).await;
         }
@@ -580,6 +618,8 @@ impl DaemonService for DaemonServiceImpl {
             // Stopping the desktop's session is stopping the desktop, so its
             // state and the display new processes get end with it.
             self.desktop.stop_session(&session_id).await?
+        } else if self.is_browser_session(&session_id).await {
+            self.browser.stop_session(&session_id).await?
         } else {
             self.session_engine
                 .stop(&session_id)
@@ -600,6 +640,11 @@ impl DaemonService for DaemonServiceImpl {
         if self.is_desktop_session(&request.session_id).await {
             return Err(Status::failed_precondition(
                 "the desktop's session is restarted by starting the desktop",
+            ));
+        }
+        if self.is_browser_session(&request.session_id).await {
+            return Err(Status::failed_precondition(
+                "the browser's session is restarted by starting the browser",
             ));
         }
         let session = match request.expected_launch_generation {
@@ -737,6 +782,39 @@ impl DaemonService for DaemonServiceImpl {
         self.require_guest()?;
         Ok(Response::new(v1::StopDesktopResponse {
             desktop: Some(self.desktop.stop().await?),
+        }))
+    }
+
+    async fn start_browser(
+        &self,
+        request: Request<v1::StartBrowserRequest>,
+    ) -> Result<Response<v1::StartBrowserResponse>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        Ok(Response::new(v1::StartBrowserResponse {
+            browser: Some(self.browser.start(request.into_inner()).await?),
+        }))
+    }
+
+    async fn get_browser(
+        &self,
+        request: Request<v1::GetBrowserRequest>,
+    ) -> Result<Response<v1::GetBrowserResponse>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        Ok(Response::new(v1::GetBrowserResponse {
+            browser: Some(self.browser.get().await?),
+        }))
+    }
+
+    async fn stop_browser(
+        &self,
+        request: Request<v1::StopBrowserRequest>,
+    ) -> Result<Response<v1::StopBrowserResponse>, Status> {
+        self.authorize(&request)?;
+        self.require_guest()?;
+        Ok(Response::new(v1::StopBrowserResponse {
+            browser: Some(self.browser.stop().await?),
         }))
     }
 

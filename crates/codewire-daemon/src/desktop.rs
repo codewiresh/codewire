@@ -46,6 +46,10 @@ impl Display {
         self.0.store(running, Ordering::Release);
     }
 
+    pub(crate) fn is_running(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     /// The session engine's report that the session `name` ended, however
     /// it ended.
     pub(crate) fn session_ended(&self, name: &str) {

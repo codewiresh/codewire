@@ -13,18 +13,26 @@ impl SessionEngine {
     }
 
     /// Input from a client. One write and an attachment's stream both come
-    /// through here, so the refusal holds for every path: the desktop's
-    /// launcher takes the viewer password from the first line it reads, and
-    /// a client's line before the daemon's would become the password.
+    /// through here, so the refusal holds for every path: the desktop and
+    /// browser launchers read their startup config from the first line on
+    /// stdin, and a client's line before the daemon's would hijack it.
     pub async fn input(&self, session_id: &str, data: Vec<u8>) -> Result<(), SessionError> {
         self.ensure_initialized().await?;
-        let names_the_desktop = lock(&self.inner.sessions)
+        let reserved = lock(&self.inner.sessions)
             .get(session_id)
-            .is_some_and(|session| session.desktop);
-        if names_the_desktop {
-            return Err(SessionError::FailedPrecondition(
-                "the desktop's session takes no input".into(),
-            ));
+            .map(|session| (session.desktop, session.browser));
+        match reserved {
+            Some((true, _)) => {
+                return Err(SessionError::FailedPrecondition(
+                    "the desktop's session takes no input".into(),
+                ));
+            }
+            Some((_, true)) => {
+                return Err(SessionError::FailedPrecondition(
+                    "the browser's session takes no input".into(),
+                ));
+            }
+            _ => {}
         }
         self.write_input(session_id, data).await
     }
@@ -40,6 +48,21 @@ impl SessionEngine {
             .map_err(|_| {
                 SessionError::DeadlineExceeded(
                     "the desktop's launcher did not take its input in time".into(),
+                )
+            })?
+    }
+
+    /// The managed browser's own write to its launcher.
+    pub(crate) async fn browser_input(
+        &self,
+        session_id: &str,
+        data: Vec<u8>,
+    ) -> Result<(), SessionError> {
+        tokio::time::timeout(SESSION_INPUT_TIMEOUT, self.write_input(session_id, data))
+            .await
+            .map_err(|_| {
+                SessionError::DeadlineExceeded(
+                    "the browser's launcher did not take its input in time".into(),
                 )
             })?
     }

@@ -487,6 +487,14 @@ pub const DAEMON_CAPABILITY_DESKTOP_VNC: &str = "desktop.vnc.v1";
 pub const DESKTOP_SESSION_NAME: &str = "codewire-desktop";
 /// The desktop's X display.
 pub const DESKTOP_DISPLAY: &str = ":1";
+/// `StartBrowser`, `GetBrowser` and `StopBrowser`: the environment's managed
+/// Chromium browser (`docs/dev/SANDBOX-BROWSER.md`). The daemon has it
+/// whatever image the environment runs; an image without Chromium is the
+/// `unavailable` state.
+pub const DAEMON_CAPABILITY_BROWSER_CDP: &str = "browser.cdp.v1";
+/// The durable session the managed browser runs as. No other session may take
+/// the name, and stopping this one stops the browser.
+pub const BROWSER_SESSION_NAME: &str = "codewire-browser";
 pub const SESSION_INPUT_MAX_BYTES: usize = 64 * 1024;
 pub const SESSION_INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub const DAEMON_CAPABILITY_CREDENTIAL_BRIDGE: &str = "credential_bridge.v1";
@@ -720,6 +728,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     DAEMON_CAPABILITY_FORWARD_TCP,
     DAEMON_CAPABILITY_FORWARD_UNIX,
     DAEMON_CAPABILITY_DESKTOP_VNC,
+    DAEMON_CAPABILITY_BROWSER_CDP,
 ];
 
 pub const HOST_DAEMON_CAPABILITIES: &[&str] = &[
@@ -747,6 +756,14 @@ pub mod ssh;
 /// Canonical names-only framing for fixed-role native projection composition.
 pub mod projection;
 
+mod browser;
+pub use browser::{
+    BROWSER_DEFAULT_VIEWPORT_HEIGHT, BROWSER_DEFAULT_VIEWPORT_WIDTH, BROWSER_MAX_PROXY_SERVER_LEN,
+    BROWSER_MAX_VIEWPORT_HEIGHT, BROWSER_MAX_VIEWPORT_WIDTH, BROWSER_MIN_VIEWPORT_HEIGHT,
+    BROWSER_MIN_VIEWPORT_WIDTH, BrowserOptionError, extract_cdp_browser_ws_path,
+    is_cdp_browser_ws_path, validate_browser_proxy_server, validate_browser_viewport,
+    vetted_browser,
+};
 mod desktop;
 pub use desktop::{DESKTOP_VIEWER_PASSWORD_LENGTH, is_desktop_viewer_password, vetted_desktop};
 mod env_debug;
