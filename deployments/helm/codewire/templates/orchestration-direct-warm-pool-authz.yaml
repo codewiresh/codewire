@@ -367,15 +367,19 @@ spec:
         has(e.value) && e.value.matches('^[1-9][0-9]*$'))))
       message: a direct warm-pool Pod sets only the identity-free workspace and DinD variables (plus broker, gVisor sidecar, or standard VM literals when applicable), takes no envFrom and reads only its own Pod UID
     # Immutable pool-revision and binding listener URL on workspace container.
+    # Standard oci-pull Pods are per-environment (never pooled) and must omit
+    # CODEWIRE_WORKSPACE_POOL_REVISION so Kyverno's warmPool check stays false.
     - expression: >-
         !variables.isCreate || variables.isClearing || (
         variables.pod.containers.exists_one(c, c.name == 'workspace') &&
         variables.pod.containers.all(c, c.name != 'workspace' ||
         (has(c.env) && c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_BINDING_URL') &&
-        c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') &&
+        (variables.standardOciPull ?
+        !c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') :
+        (c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') &&
         c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION' && has(e.value) &&
-        e.value == object.metadata.annotations['codewire.sh/pool-revision']))))
-      message: a direct warm-pool workspace binds through the workspace binding listener and carries its pool revision in its immutable Pod spec
+        e.value == object.metadata.annotations['codewire.sh/pool-revision']))))))
+      message: a direct warm-pool workspace binds through the workspace binding listener and carries its pool revision in its immutable Pod spec (or omits it on per-environment standard oci-pull Pods)
     # Memory-only 16Mi codewire-run volume.
     - expression: >-
         !variables.isCreate || variables.isClearing || (
@@ -813,7 +817,11 @@ spec:
         has(object.spec.dataSource.kind) && object.spec.dataSource.kind == 'VolumeSnapshot' &&
         has(object.spec.dataSource.name) &&
         object.spec.dataSource.name.matches('^cw-(snap|fork)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))))) &&
-        !has(object.spec.dataSourceRef) &&
+        (!has(object.spec.dataSourceRef) || (has(object.spec.dataSource) &&
+        has(object.spec.dataSourceRef.apiGroup) && object.spec.dataSourceRef.apiGroup == object.spec.dataSource.apiGroup &&
+        has(object.spec.dataSourceRef.kind) && object.spec.dataSourceRef.kind == object.spec.dataSource.kind &&
+        has(object.spec.dataSourceRef.name) && object.spec.dataSourceRef.name == object.spec.dataSource.name &&
+        (!has(object.spec.dataSourceRef.namespace) || object.spec.dataSourceRef.namespace == ''))) &&
         !has(object.spec.volumeName) &&
         !has(object.spec.selector) &&
         (!has(object.spec.storageClassName) || size(object.spec.storageClassName) > 0) &&

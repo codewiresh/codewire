@@ -846,6 +846,10 @@ fn render_direct_cold_standard_canonical_custom_oci_pull_and_snapshot_restore() 
         Some("new")
     );
     assert!(
+        !oci_env.contains_key("CODEWIRE_WORKSPACE_POOL_REVISION"),
+        "oci-pull direct cold Pod must omit CODEWIRE_WORKSPACE_POOL_REVISION so Kyverno warmPool stays false"
+    );
+    assert!(
         !oci_objs
             .pod
             .spec
@@ -858,11 +862,22 @@ fn render_direct_cold_standard_canonical_custom_oci_pull_and_snapshot_restore() 
             .any(|v| v.name == "image-disk")
     );
     let oci_member = crate::runtime::kubernetes::observation::member_facts(&oci_objs.pod).unwrap();
+    assert!(attest::workspace_pool_revision_env_matches(
+        &oci_member,
+        &oci_opts,
+        &oci_rev
+    ));
+    assert!(attest::workspace_pool_revision_env_matches(
+        &canonical_member,
+        &canonical_opts,
+        &canonical_rev
+    ));
     let oci_expected = attest::expected_runtime_facts_from_template(&oci_tpl);
     assert_eq!(
         attest::attest_direct_member_security(&oci_member, &oci_expected, &oci_opts, true, true),
         Ok(())
     );
+    assert!(attest::pod_is_started_with_images(&oci_objs.pod));
 
     // 3. Snapshot-restore live fork: PVC dataSource points to VolumeSnapshot cw-snap-...,
     // CODEWIRE_VM_STATE=existing, CODEWIRE_VM_RESTORE_GENERATION=7, passes security attestation.

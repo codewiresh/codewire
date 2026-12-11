@@ -53,7 +53,8 @@ use crate::runtime::{
 use crate::sandbox::client::WorkspacePvc;
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
-    pod_is_ready, pod_terminally_failed,
+    pod_is_ready, pod_is_started_with_images, pod_terminally_failed,
+    workspace_pool_revision_env_matches,
 };
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, DirectSlotObjects, StartIdentity, pod_live_identity,
@@ -630,10 +631,7 @@ pub(crate) async fn attest_and_bind_recreated_pod(
                 .get(crate::sandbox::warm_pool::POOL_REVISION_ANNOTATION)
                 .map(String::as_str)
                 == Some(prepared.revision.as_str())
-            && crate::sandbox::direct_pool::attest::workspace_has_exact_pool_revision_env(
-                &member,
-                &prepared.revision,
-            ),
+            && workspace_pool_revision_env_matches(&member, &prepared.opts, &prepared.revision),
         "recreated direct Pod {slot_name} identity labels, revision, or ownership mismatch"
     );
     if let Err(reason) = attest_direct_member_security(
@@ -1164,7 +1162,7 @@ pub(crate) async fn wait_direct_pod_ready(
             if pod_terminally_failed(&pod) {
                 anyhow::bail!("direct start Pod {pod_name} failed to start");
             }
-            if pod_is_ready(&pod)
+            if (pod_is_ready(&pod) || pod_is_started_with_images(&pod))
                 && pod
                     .status
                     .as_ref()

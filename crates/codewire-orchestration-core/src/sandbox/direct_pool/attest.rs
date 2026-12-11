@@ -75,6 +75,57 @@ pub fn pod_is_ready(pod: &Pod) -> bool {
         .any(|c| c.type_ == "Ready" && c.status == "True")
 }
 
+/// Whether `pod` is running with a live Pod IP and every spec container and
+/// init container already reports a resolved node `imageID`.
+///
+/// Used by direct cold-create and Start-from-stopped so `attest_and_bind`
+/// writes `BindingRecord` as soon as containerd starts the workspace container
+/// (~1-2s) instead of waiting for Kubelet's readinessProbe (`Ready=True`),
+/// avoiding `BindWorkspace`/`Admit` 403 backoff races while keeping every
+/// image-digest and security attestation check intact.
+pub fn pod_is_started_with_images(pod: &Pod) -> bool {
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    if status.phase.as_deref() != Some("Running") {
+        return false;
+    }
+    if !status
+        .pod_ip
+        .as_deref()
+        .is_some_and(|ip| !ip.trim().is_empty())
+    {
+        return false;
+    }
+    let Some(spec) = pod.spec.as_ref() else {
+        return false;
+    };
+    let init_statuses = status
+        .init_container_statuses
+        .as_deref()
+        .unwrap_or_default();
+    let all_inits_resolved = spec
+        .init_containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .all(|c| {
+            init_statuses
+                .iter()
+                .any(|s| s.name == c.name && !s.image_id.trim().is_empty())
+        });
+    if !all_inits_resolved {
+        return false;
+    }
+    let container_statuses = status.container_statuses.as_deref().unwrap_or_default();
+    !spec.containers.is_empty()
+        && spec.containers.iter().all(|c| {
+            container_statuses
+                .iter()
+                .any(|s| s.name == c.name && !s.image_id.trim().is_empty())
+        })
+}
+
 /// Whether `pod` has entered a terminal failure or unrecoverable image/config wait.
 pub fn pod_terminally_failed(pod: &Pod) -> bool {
     let Some(status) = pod.status.as_ref() else {
@@ -315,5 +366,40 @@ pub fn workspace_has_exact_pool_revision_env(
     match (matches.next(), matches.next()) {
         (Some(var), None) => !var.from_source && var.value.as_deref() == Some(expected_revision),
         _ => false,
+    }
+}
+
+/// Whether `opts` renders a per-environment `standard` `oci-pull` Pod (never a
+/// warm-pool member; Kyverno forbids `CODEWIRE_WORKSPACE_POOL_REVISION` there).
+pub fn is_standard_oci_pull_opts(opts: &TemplateOpts) -> bool {
+    opts.runtime_profile == crate::sandbox::template::RUNTIME_PROFILE_STANDARD
+        && opts
+            .standard_runtime
+            .as_ref()
+            .is_some_and(|s| s.uses_oci_pull(&opts.image))
+}
+
+pub fn workspace_has_no_pool_revision_env(member: &MemberFacts) -> bool {
+    let Some(workspace) = member.containers.iter().find(|c| c.name == "workspace") else {
+        return false;
+    };
+    !workspace
+        .env
+        .iter()
+        .any(|var| var.name == POOL_REVISION_ENV)
+}
+
+/// Verify `CODEWIRE_WORKSPACE_POOL_REVISION` matches `expected_revision` on
+/// disk-backed direct Pods, or is absent on per-environment `standard`
+/// `oci-pull` Pods.
+pub fn workspace_pool_revision_env_matches(
+    member: &MemberFacts,
+    opts: &TemplateOpts,
+    expected_revision: &str,
+) -> bool {
+    if is_standard_oci_pull_opts(opts) {
+        workspace_has_no_pool_revision_env(member)
+    } else {
+        workspace_has_exact_pool_revision_env(member, expected_revision)
     }
 }

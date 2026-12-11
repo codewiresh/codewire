@@ -47,7 +47,7 @@ use crate::runtime::{
 use crate::sandbox::client::{ContainerStartFailed, NoCapacity, SandboxClient, WorkspacePvc};
 use crate::sandbox::direct_pool::attest::{
     attest_bound_direct_pvc, attest_direct_member_security, expected_runtime_facts_from_template,
-    pod_is_ready, pod_terminally_failed, workspace_has_exact_pool_revision_env,
+    pod_is_ready, pod_terminally_failed, workspace_pool_revision_env_matches,
 };
 use crate::sandbox::direct_pool::{
     DIRECT_SLOT_PREFIX, StartIdentity, cold_pool_name, direct_claim_name,
@@ -655,7 +655,7 @@ async fn attest_and_bind_direct_cold_pod(
                 .get(POOL_REVISION_ANNOTATION)
                 .map(String::as_str)
                 == Some(active.revision.as_str())
-            && workspace_has_exact_pool_revision_env(&member, &active.revision),
+            && workspace_pool_revision_env_matches(&member, &active.opts, &active.revision),
         "direct cold Pod {} identity labels, revision, or ownership mismatch",
         active.slot_name
     );

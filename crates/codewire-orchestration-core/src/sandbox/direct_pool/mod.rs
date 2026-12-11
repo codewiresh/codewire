@@ -281,7 +281,15 @@ fn render_direct_slot_objects_inner(
         .clone();
 
     attach_workspace_pvc_volume(&mut pod_spec, &pvc_name)?;
-    ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;
+    // Kyverno's `standard-runtime-pod-shape` classifies any Pod carrying
+    // `CODEWIRE_WORKSPACE_POOL_REVISION` as a warm-pool member and forbids
+    // `oci-pull` on warm-pool Pods. Identity-labeled per-environment
+    // `standard` `oci-pull` Pods are never pooled, so omit that env var.
+    if start_identity.is_some() && is_standard_oci_pull_pod_spec(&pod_spec) {
+        strip_workspace_pool_revision_env(&mut pod_spec)?;
+    } else {
+        ensure_workspace_pool_revision_env(&mut pod_spec, pool_revision)?;
+    }
     if force_existing_volume {
         switch_pod_spec_to_existing_volume(&mut pod_spec);
     }
@@ -360,6 +368,46 @@ fn attach_workspace_pvc_volume(pod_spec: &mut Value, pvc_name: &str) -> anyhow::
             "claimName": pvc_name,
         },
     }));
+    Ok(())
+}
+
+fn is_standard_oci_pull_pod_spec(pod_spec: &Value) -> bool {
+    if pod_spec.get("runtimeClassName").and_then(Value::as_str)
+        != Some(crate::sandbox::template::RUNTIME_CLASS_STANDARD)
+    {
+        return false;
+    }
+    pod_spec
+        .get("containers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some("workspace"))
+        .and_then(|c| c.get("env"))
+        .and_then(Value::as_array)
+        .is_some_and(|env| {
+            env.iter().any(|e| {
+                e.get("name").and_then(Value::as_str) == Some("CODEWIRE_IMAGE_SOURCE")
+                    && e.get("value").and_then(Value::as_str) == Some("oci-pull")
+            })
+        })
+}
+
+fn strip_workspace_pool_revision_env(pod_spec: &mut Value) -> anyhow::Result<()> {
+    let containers = pod_spec
+        .get_mut("containers")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec.containers is missing"))?;
+    let workspace = containers
+        .iter_mut()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some("workspace"))
+        .ok_or_else(|| anyhow::anyhow!("podTemplate.spec missing workspace container"))?;
+    if let Some(env) = workspace.get_mut("env").and_then(Value::as_array_mut) {
+        env.retain(|e| {
+            e.get("name").and_then(Value::as_str)
+                != Some(crate::sandbox::warm_pool::POOL_REVISION_ENV)
+        });
+    }
     Ok(())
 }
 
