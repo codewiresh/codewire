@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>team-net · Mesh Networks · acme · Codewire</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/organizations.css">
+    <link rel="stylesheet" href="../../routes/hosts.css">
+    <script src="../../dashboard.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="mesh-network-detail">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+      <main class="cw-main">
+        <header class="cw-console-header">
+          <div class="cw-console-breadcrumb"><span>acme</span><span>/</span><strong>networks</strong></div>
+          <div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mesh-networks.html">All networks</a></div>
+        </header>
+        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+          <a class="cw-back-link" href="mesh-networks.html"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-chevron-left"/></svg><span>Back</span></a>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">team-net</h1>
+              <span class="cw-badge" data-tone="info">Managed agents</span>
+            </div>
+            <p class="cw-page-description">Effective access on each peer is the lower of this network's policy and any per-Sandbox cap. Downgrades take effect on the very next peer RPC.</p>
+          </header>
+          <div class="cw-stack">
+            <section class="cw-card" aria-labelledby="mesh-policy-title">
+              <div class="cw-card-header"><h2 id="mesh-policy-title" class="cw-card-title">Access policy</h2></div>
+              <form class="cw-card-content cw-stack" method="get" action="mesh-network-detail.html">
+                <div class="cw-field">
+                  <label class="cw-label" for="mesh-detail-access">Network peer access ceiling</label>
+                  <select class="cw-select" id="mesh-detail-access" name="peer_access">
+                    <option value="ports">Ports only — TCP port forwarding, no agent messaging</option>
+                    <option value="managed" selected>Managed agents — ports + message running managed agents</option>
+                    <option value="commands">Commands — managed + cw run, cw exec, terminal input</option>
+                  </select>
+                </div>
+                <div><button class="cw-button cw-button--accent" type="submit">Update policy</button></div>
+              </form>
+            </section>
+            <section class="cw-card" aria-labelledby="mesh-peers-title">
+              <div class="cw-card-header"><h2 id="mesh-peers-title" class="cw-card-title">Peers (2)</h2></div>
+              <ul class="cw-list cw-host-list" data-mesh-peer-list>
+                <li class="cw-list-row cw-host-row" data-mesh-peer-row="api-dev-box">
+                  <div class="cw-host-copy">
+                    <strong><a href="#api-dev-box">api-dev-box</a></strong>
+                    <p class="cw-host-meta">Hosted Sandbox · eu-central-1</p>
+                    <p class="cw-host-meta">Sessions: <code>codex-main</code> (Agent · running)</p>
+                  </div>
+                  <div class="cw-host-status">
+                    <span class="cw-badge" data-tone="success">Online</span>
+                    <span class="cw-badge" data-tone="info">Managed agents</span>
+                  </div>
+                </li>
+                <li class="cw-list-row cw-host-row" data-mesh-peer-row="studio-mac">
+                  <div class="cw-host-copy">
+                    <strong>studio-mac</strong>
+                    <p class="cw-host-meta">Host VM · macOS Apple silicon</p>
+                  </div>
+                  <div class="cw-host-status">
+                    <span class="cw-badge">Offline</span>
+                    <span class="cw-badge">Ports only</span>
+                  </div>
+                </li>
+              </ul>
+            </section>
+          </div>
+        </div></div>
+      </main>
+    </div>
+  </body>
+</html>

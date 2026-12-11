@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Automations · acme · Codewire</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/organizations.css">
+    <script src="../../dashboard.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="automations">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+      <main class="cw-main">
+        <header class="cw-console-header">
+          <div class="cw-console-breadcrumb"><span>acme</span><span>/</span><strong>automations</strong></div>
+          <div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="mesh-networks.html">Mesh Networks preview</a></div>
+        </header>
+        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Automations</h1>
+              <button class="cw-button" type="button" data-dialog-open="create-automation" aria-haspopup="dialog" aria-controls="create-automation">Create automation</button>
+            </div>
+            <p class="cw-page-description">Run agents and commands on a schedule in hosted Sandboxes.</p>
+          </header>
+          <div class="cw-table-shell">
+            <table class="cw-table cw-table--row-links" aria-label="Automations">
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col">Schedule</th>
+                  <th scope="col">Next run</th>
+                  <th scope="col">Last result</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">
+                    <a class="cw-row-link" href="#weekly-deps">Weekly dependency audit</a>
+                    <div class="cw-muted">Agent prompt · Codex</div>
+                  </th>
+                  <td>
+                    <span>Every Monday at 09:00</span>
+                    <div class="cw-muted">Europe/Berlin</div>
+                  </td>
+                  <td>Mon, 09:00</td>
+                  <td><span class="cw-badge" data-tone="success">Succeeded</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <dialog class="cw-dialog" data-dialog id="create-automation" aria-labelledby="create-automation-title">
+            <header class="cw-dialog-header">
+              <h2 id="create-automation-title">Create automation</h2>
+              <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+            </header>
+            <form class="cw-dialog-body cw-form" id="create-automation-form" method="dialog">
+              <div class="cw-field">
+                <label class="cw-label" for="automation-name">Name</label>
+                <input class="cw-input" id="automation-name" name="name" maxlength="100" required placeholder="e.g. Weekly dependency report">
+              </div>
+            </form>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button" type="submit" form="create-automation-form">Create automation</button>
+            </footer>
+          </dialog>
+        </div></div>
+      </main>
+    </div>
+  </body>
+</html>

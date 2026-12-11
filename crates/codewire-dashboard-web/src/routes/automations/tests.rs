@@ -262,7 +262,6 @@ fn navigation_renders_automations_link_only_when_selected_organization_is_enable
             view: &view,
             organization: &org,
             page: &page,
-            active_tab: "automations",
         }
         .render()
         .expect("render automations page")

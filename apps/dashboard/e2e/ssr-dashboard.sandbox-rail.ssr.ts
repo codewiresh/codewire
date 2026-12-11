@@ -253,6 +253,21 @@ test("the sidebar more menu works in the phone drawer and Escape closes only the
   await row.locator(".cw-rail-more").click();
   const popover = page.locator("#rail-menu-popover");
   await expect(popover).toBeVisible();
+  // In the 390px phone drawer the three-dots trigger sits near the right edge,
+  // so there is not enough room on the right and the menu flips to the left.
+  await expect(popover).toHaveAttribute("data-align", "end");
+  const mobileMetrics = await page.evaluate(async () => {
+    const btn = document.querySelector(".cw-mobile-drawer .cw-rail-item[data-rail-sandbox-name='sonica-music-platform-revolution'] .cw-rail-more")!;
+    const pop = document.querySelector("#rail-menu-popover")!;
+    await Promise.all(pop.getAnimations().map((animation) => animation.finished));
+    return {
+      btn: btn.getBoundingClientRect().toJSON(),
+      pop: pop.getBoundingClientRect().toJSON(),
+    };
+  });
+  expect(Math.abs(mobileMetrics.pop.right - mobileMetrics.btn.right)).toBeLessThanOrEqual(2);
+  expect(mobileMetrics.pop.left).toBeGreaterThanOrEqual(8);
+  expect(mobileMetrics.pop.right).toBeLessThanOrEqual(390 - 8);
   await page.keyboard.press("Escape");
   await expect(popover).toBeHidden();
   await expect(page.locator("[data-dashboard-app]")).toHaveAttribute("data-mobile-open", "true");
@@ -463,10 +478,12 @@ test("sidebar '+' new session menu and '...' more menu anchor directly to their 
   await expect(plusPopover).toBeHidden();
   await expect(plusBtn).toBeFocused();
 
-  // Verify '...' menu on the same row also anchors directly to its trigger.
+  // Verify '...' menu on the same row opens down and to the right by default.
   await coreItem.locator(".cw-rail-sandbox-head").hover();
   await moreBtn.click();
   await expect(morePopover).toBeVisible();
+  await expect(morePopover).toHaveAttribute("data-placement", "bottom");
+  await expect(morePopover).toHaveAttribute("data-align", "start");
   const moreMetrics = await page.evaluate(async () => {
     const btn = document.querySelector(".cw-sidebar-slot .cw-rail-item[data-rail-sandbox-name='codewire-core'] [data-rail-more]")!;
     const pop = document.querySelector("#rail-menu-popover")!;
@@ -477,8 +494,7 @@ test("sidebar '+' new session menu and '...' more menu anchor directly to their 
     };
   });
   expect(Math.abs(moreMetrics.pop.top - (moreMetrics.btn.bottom + 4))).toBeLessThanOrEqual(2);
-  expect(moreMetrics.pop.left).toBeLessThanOrEqual(moreMetrics.btn.right);
-  expect(moreMetrics.pop.right).toBeGreaterThanOrEqual(moreMetrics.btn.left);
+  expect(Math.abs(moreMetrics.pop.left - moreMetrics.btn.left)).toBeLessThanOrEqual(2);
   expect(moreMetrics.pop.left).toBeGreaterThanOrEqual(8);
   expect(moreMetrics.pop.right).toBeLessThanOrEqual(1440 - 8);
   await page.keyboard.press("Escape");

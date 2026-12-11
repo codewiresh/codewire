@@ -24,8 +24,14 @@
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "networks" %}{% include "console-header.html" %}
         <div class="cw-main-inner"><div class="cw-page cw-page--wide">
-          <header class="cw-page-header">
-            <div><h1 class="cw-page-title">Mesh Networks</h1><p class="cw-page-description">Private peer networks connecting Sandboxes, Host VMs, and local environments with policy-gated agent messaging and commands.</p></div>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Mesh Networks</h1>
+              {% if organization.can_admin %}
+              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network">Create network</button>
+              {% endif %}
+            </div>
+            <p class="cw-page-description">Private peer networks connecting Sandboxes, Host VMs, and local environments with policy-gated agent messaging and commands.</p>
           </header>
           <div class="cw-stack">
             {% if !notice.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>{% endif %}
@@ -34,7 +40,11 @@
             <section class="cw-card cw-empty" aria-labelledby="mesh-networks-empty-title">
               <span class="cw-empty-icon" aria-hidden="true"><svg class="cw-icon"><use href="/assets/codewire/icons-v2.svg#icon-mesh"/></svg></span>
               <h2 id="mesh-networks-empty-title" class="cw-empty-title">No Mesh networks yet</h2>
-              <p class="cw-empty-copy">Create a Mesh network with <code>cw network create team-net --access managed</code>, or configure a network policy below before attaching Sandboxes.</p>
+              <p class="cw-empty-copy">Create a Mesh network to connect Sandboxes, Host VMs, and local environments with policy-gated peer access.</p>
+              {% if organization.can_admin %}
+              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network">Create network</button>
+              {% endif %}
+              <p class="cw-empty-hint">Or run <code>cw network create team-net --access managed</code></p>
             </section>
             {% else %}
             <section class="cw-card" aria-labelledby="mesh-networks-title">
@@ -55,30 +65,34 @@
               </ul>
             </section>
             {% endif %}
-            {% if organization.can_admin %}
-            <section class="cw-card" aria-labelledby="mesh-policy-register-title">
-              <div class="cw-card-header"><h2 id="mesh-policy-register-title" class="cw-card-title">Configure Mesh network policy</h2></div>
-              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/_actions/policy">
-                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
-                <div class="cw-field-row">
-                  <div class="cw-field">
-                    <label class="cw-label" for="mesh-network-id">Network name</label>
-                    <input class="cw-input cw-mono" id="mesh-network-id" name="network_id" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63" required>
-                  </div>
-                  <div class="cw-field">
-                    <label class="cw-label" for="mesh-network-access">Peer access policy</label>
-                    <select class="cw-select" id="mesh-network-access" name="peer_access">
-                      <option value="ports">Ports only — TCP port forwarding, no agent messaging</option>
-                      <option value="managed" selected>Managed agents — ports + message running managed agents</option>
-                      <option value="commands">Commands — managed + cw run, cw exec, terminal input</option>
-                    </select>
-                  </div>
-                </div>
-                <div><button class="cw-button cw-button--accent" type="submit">Save policy</button></div>
-              </form>
-            </section>
-            {% endif %}
           </div>
+          {% if organization.can_admin %}
+          <dialog class="cw-dialog" data-dialog id="create-mesh-network" aria-labelledby="create-mesh-network-title">
+            <header class="cw-dialog-header">
+              <h2 id="create-mesh-network-title">Create network</h2>
+              <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-close"/></svg></button>
+            </header>
+            <form class="cw-dialog-body cw-form" id="create-mesh-network-form" method="post" action="/{{ organization.slug }}/networks/_actions/policy">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <div class="cw-field">
+                <label class="cw-label" for="mesh-network-id">Network name</label>
+                <input class="cw-input cw-mono" id="mesh-network-id" name="network_id" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63" required>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="mesh-network-access">Peer access policy</label>
+                <select class="cw-select" id="mesh-network-access" name="peer_access">
+                  <option value="ports">Ports only — TCP port forwarding, no agent messaging</option>
+                  <option value="managed" selected>Managed agents — ports + message running managed agents</option>
+                  <option value="commands">Commands — managed + cw run, cw exec, terminal input</option>
+                </select>
+              </div>
+            </form>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button cw-button--accent" type="submit" form="create-mesh-network-form">Create network</button>
+            </footer>
+          </dialog>
+          {% endif %}
         </div></div>
       </main>
     </div>

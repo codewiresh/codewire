@@ -212,6 +212,15 @@ simple." Don't over-tune: no optical offsets for text.
   classes, data hooks and route CSS.
 - A reusable class goes in `components.css` and is shown in
   `reference/fixtures/components.html`. Use tokens only.
+- **Settings cards, list items, and form sections:** `.cw-card` owns only
+  border, radius and background (no outer padding). Every direct child of a
+  `.cw-card` (except `.cw-card.cw-empty`) must be a padded card region:
+  `.cw-card-header`, `.cw-card-content` / `.cw-card-body` (`padding:
+  var(--space-5)`), `.cw-list` (whose `.cw-list-row` owns `padding-inline:
+  var(--space-5)`), or `.cw-table-shell` / `.cw-table`. Never place a bare
+  `<form>` directly inside `.cw-card` without `.cw-card-content` or
+  `.cw-card-body`; the `markup` rule (`card-padding`) of
+  `python3 scripts/checks/repo_checks.py design-tokens` rejects it.
 - An empty state is `.cw-empty`: a title, its copy, at most one action, then
   at most one `.cw-empty-hint` (such as the `cw` command that does the same).
   The space between them comes from the primitives and `--empty-state-gap`,
@@ -231,6 +240,14 @@ simple." Don't over-tune: no optical offsets for text.
   disclosure, and so no caret, inside a menu. An open menu's panel paints
   above every later row: `.cw-action-cell:has(> .cw-menu[open])` in
   `routes/environments.css`.
+- **Menu opening direction:** dropdown and popover menus open **down and to the
+  right** by default (`left = trigger.left`, `data-align="start"`,
+  `data-placement="bottom"`), and only flip to the left (`left = trigger.right
+  - width`, `data-align="end"`) when there is not enough viewport room on the
+  right (`spaceRight < width && spaceLeft > spaceRight`), or upward
+  (`data-placement="top"`) when there is not enough room below. Prove both
+  desktop down-right alignment and narrow/right-edge left-flip in
+  `apps/dashboard/e2e/ssr-dashboard.sandbox-rail.ssr.ts`.
 - `python3 scripts/checks/repo_checks.py design-tokens --self-test` fails on:
   - literals outside token files;
   - visual overrides of primitives in route CSS;

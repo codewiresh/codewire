@@ -355,7 +355,6 @@ async fn render_list(
         view: dashboard,
         organization,
         page: &page,
-        active_tab: "automations",
     });
     *response.status_mut() = status;
     with_csrf_cookie(response, csrf_cookie(&state.public_origin, &token))
@@ -557,7 +556,6 @@ pub(super) async fn detail_page(
             view: &dashboard,
             organization: &organization,
             page: &page,
-            active_tab: "automations",
         }),
         csrf_cookie(&state.public_origin, &token),
     )
@@ -736,6 +734,5 @@ pub(super) async fn run_detail_page(
         view: &dashboard,
         organization: &organization,
         page: &page,
-        active_tab: "automations",
     })
 }

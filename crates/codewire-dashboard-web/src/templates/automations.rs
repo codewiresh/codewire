@@ -8,7 +8,6 @@ pub(crate) struct OrganizationAutomationsTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) page: &'a crate::routes::automations::AutomationsListPageView,
-    pub(crate) active_tab: &'a str,
 }
 
 #[derive(Template)]
@@ -17,7 +16,6 @@ pub(crate) struct OrganizationAutomationDetailTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) page: &'a crate::routes::automations::AutomationDetailPageView,
-    pub(crate) active_tab: &'a str,
 }
 
 #[derive(Template)]
@@ -26,5 +24,4 @@ pub(crate) struct OrganizationAutomationRunTemplate<'a> {
     pub(crate) view: &'a DashboardView,
     pub(crate) organization: &'a OrganizationContext,
     pub(crate) page: &'a crate::routes::automations::AutomationRunPageView,
-    pub(crate) active_tab: &'a str,
 }

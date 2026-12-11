@@ -24,15 +24,13 @@
       <aside class="cw-mobile-drawer">{% include "sidebar.html" %}</aside>
       <main class="cw-main">{% let crumb_scope = organization.slug.as_str() %}{% let crumb_page = "networks" %}{% include "console-header.html" %}
         <div class="cw-main-inner"><div class="cw-page cw-page--wide">
-          <header class="cw-page-header">
-            <div>
-              <p class="cw-host-meta"><a href="/{{ organization.slug }}/networks/">← Mesh Networks</a></p>
+          <a class="cw-back-link" href="/{{ organization.slug }}/networks/"><svg class="cw-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-chevron-left"/></svg><span>Back</span></a>
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
               <h1 class="cw-page-title">{{ detail.network_id }}</h1>
-              <p class="cw-page-description">Effective access on each peer is the lower of this network's policy and any per-Sandbox cap. Downgrades take effect on the very next peer RPC.</p>
-            </div>
-            <div>
               {% if detail.access_tone.is_empty() %}<span class="cw-badge">{{ detail.access_label }}</span>{% else %}<span class="cw-badge" data-tone="{{ detail.access_tone }}">{{ detail.access_label }}</span>{% endif %}
             </div>
+            <p class="cw-page-description">Effective access on each peer is the lower of this network's policy and any per-Sandbox cap. Downgrades take effect on the very next peer RPC.</p>
           </header>
           <div class="cw-stack">
             {% if !notice.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ notice }}</div>{% endif %}
@@ -40,7 +38,7 @@
             {% if organization.can_admin %}
             <section class="cw-card" aria-labelledby="mesh-policy-title">
               <div class="cw-card-header"><h2 id="mesh-policy-title" class="cw-card-title">Access policy</h2></div>
-              <form class="cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
+              <form class="cw-card-content cw-stack" method="post" action="/{{ organization.slug }}/networks/{{ detail.network_id }}/_actions/policy">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}">
                 <div class="cw-field">
                   <label class="cw-label" for="mesh-detail-access">Network peer access ceiling</label>

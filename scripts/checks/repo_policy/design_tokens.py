@@ -878,19 +878,27 @@ class DesignMarkupParser(HTMLParser):
         self._style: list[str] | None = None
         # Elements whose own content mixes a child element with bare text.
         self.mixed: set[int] = set()
-        # Open elements: tag, index in elements, has a child element, has own text.
+        self.parent_classes: dict[int, frozenset[str]] = {}
+        # Open elements: tag, index in elements, has a child element, has own text, static classes.
         self._open: list[list[Any]] = []
 
-    def _child(self, tag: str, attrs: list[tuple[str, str | None]]) -> int:
+    def _child(self, tag: str, attrs: list[tuple[str, str | None]]) -> tuple[int, frozenset[str]]:
+        parent_classes = self._open[-1][4] if self._open else frozenset()
         if self._open:
             self._open[-1][2] = True
         self.elements.append((tag, attrs, self.get_starttag_text() or f"<{tag}>"))
-        return len(self.elements) - 1
+        index = len(self.elements) - 1
+        self.parent_classes[index] = parent_classes
+        classes: set[str] = set()
+        for name, value in attrs:
+            if name == "class":
+                classes |= design_static_classes(value or "")
+        return index, frozenset(classes)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        index = self._child(tag, attrs)
+        index, classes = self._child(tag, attrs)
         if tag not in HTML_VOID_ELEMENTS:
-            self._open.append([tag, index, False, False])
+            self._open.append([tag, index, False, False, classes])
         if tag == "style":
             self._style = []
 
@@ -904,7 +912,7 @@ class DesignMarkupParser(HTMLParser):
         depth = next((depth for depth in range(len(self._open) - 1, -1, -1) if self._open[depth][0] == tag), None)
         if depth is None:
             return
-        for _, index, has_element, has_text in self._open[depth:]:
+        for _, index, has_element, has_text, _ in self._open[depth:]:
             if has_element and has_text:
                 self.mixed.add(index)
         del self._open[depth:]
@@ -1079,6 +1087,7 @@ class DesignElement:
     style: str | None
     snippet: str
     mixed: bool
+    parent_classes: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -1252,6 +1261,7 @@ def design_scan_markup(scan: DesignScan, rel: str, text: str, *, template: bool)
                 style=css_normalize(style) if style is not None else None,
                 snippet=re.sub(r"\s+", " ", start).strip(),
                 mixed=position in parser.mixed,
+                parent_classes=parser.parent_classes.get(position, frozenset()),
             )
         )
 
@@ -1449,6 +1459,13 @@ def design_token_violations(
             emit("markup", element.file, f"<{element.tag}>", "style", element.style)
         if element.mixed and "cw-button" in element.classes:
             emit("markup", element.file, f"<{element.tag}>", "label", element.snippet)
+        if (
+            element.tag == "form"
+            and "cw-card" in element.parent_classes
+            and "cw-empty" not in element.parent_classes
+            and not (element.classes & {"cw-card-content", "cw-card-body"})
+        ):
+            emit("markup", element.file, "<form>", "card-padding", element.snippet)
 
     # R6 gallery: every core primitive appears in the component gallery.
     gallery = policy["gallery_file"]

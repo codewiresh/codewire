@@ -2228,8 +2228,11 @@ if (app) {
     const menuRect = popover.getBoundingClientRect();
     const width = menuRect.width || 192;
     const height = menuRect.height || 140;
+    const spaceRight = window.innerWidth - triggerRect.left - MARGIN;
+    const spaceLeft = triggerRect.right - MARGIN;
+    const flipLeft = spaceRight < width && spaceLeft > spaceRight;
     const maxLeft = Math.max(MARGIN, window.innerWidth - width - MARGIN);
-    const left = Math.min(Math.max(MARGIN, triggerRect.right - width), maxLeft);
+    const left = Math.min(Math.max(MARGIN, flipLeft ? triggerRect.right - width : triggerRect.left), maxLeft);
     const spaceBelow = window.innerHeight - triggerRect.bottom - GAP - MARGIN;
     const spaceAbove = triggerRect.top - GAP - MARGIN;
     const flipUp = spaceBelow < height && spaceAbove > spaceBelow;
@@ -2237,6 +2240,7 @@ if (app) {
       ? Math.max(MARGIN, triggerRect.top - height - GAP)
       : Math.max(MARGIN, Math.min(window.innerHeight - height - MARGIN, triggerRect.bottom + GAP));
     popover.dataset.placement = flipUp ? "top" : "bottom";
+    popover.dataset.align = flipLeft ? "end" : "start";
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
   };
@@ -3076,8 +3080,11 @@ if (app) {
     const menuRect = newSessionPopover.getBoundingClientRect();
     const width = menuRect.width || 192;
     const height = menuRect.height || 120;
+    const spaceRight = window.innerWidth - triggerRect.left - NEW_SESSION_MARGIN;
+    const spaceLeft = triggerRect.right - NEW_SESSION_MARGIN;
+    const flipLeft = spaceRight < width && spaceLeft > spaceRight;
     const maxLeft = Math.max(NEW_SESSION_MARGIN, window.innerWidth - width - NEW_SESSION_MARGIN);
-    const left = Math.min(Math.max(NEW_SESSION_MARGIN, triggerRect.left), maxLeft);
+    const left = Math.min(Math.max(NEW_SESSION_MARGIN, flipLeft ? triggerRect.right - width : triggerRect.left), maxLeft);
     const spaceBelow = window.innerHeight - triggerRect.bottom - NEW_SESSION_GAP - NEW_SESSION_MARGIN;
     const spaceAbove = triggerRect.top - NEW_SESSION_GAP - NEW_SESSION_MARGIN;
     const flipUp = spaceBelow < height && spaceAbove > spaceBelow;
@@ -3085,6 +3092,7 @@ if (app) {
       ? Math.max(NEW_SESSION_MARGIN, triggerRect.top - height - NEW_SESSION_GAP)
       : Math.max(NEW_SESSION_MARGIN, Math.min(window.innerHeight - height - NEW_SESSION_MARGIN, triggerRect.bottom + NEW_SESSION_GAP));
     newSessionPopover.dataset.placement = flipUp ? "top" : "bottom";
+    newSessionPopover.dataset.align = flipLeft ? "end" : "start";
     newSessionPopover.style.left = `${Math.round(left)}px`;
     newSessionPopover.style.top = `${Math.round(top)}px`;
   };

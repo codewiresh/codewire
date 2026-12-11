@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <script src="../../theme.js"></script>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Mesh Networks · acme · Codewire</title>
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../components.css">
+    <link rel="stylesheet" href="../../routes/dashboard.css">
+    <link rel="stylesheet" href="../../routes/organizations.css">
+    <link rel="stylesheet" href="../../routes/hosts.css">
+    <script src="../../dashboard.js" defer></script>
+  </head>
+  <body class="cw-body" data-route="mesh-networks">
+    <div class="cw-app" data-dashboard-app data-mobile-open="false" data-sidebar-collapsed="false">
+      <main class="cw-main">
+        <header class="cw-console-header">
+          <div class="cw-console-breadcrumb"><span>acme</span><span>/</span><strong>networks</strong></div>
+          <div class="cw-console-account"><a class="cw-button cw-button--outline cw-button--small" href="automations.html">Automations preview</a></div>
+        </header>
+        <div class="cw-main-inner"><div class="cw-page cw-page--wide">
+          <header class="cw-page-header cw-page-header--stacked">
+            <div class="cw-page-header-row">
+              <h1 class="cw-page-title">Mesh Networks</h1>
+              <button class="cw-button" type="button" data-dialog-open="create-mesh-network" aria-haspopup="dialog" aria-controls="create-mesh-network">Create network</button>
+            </div>
+            <p class="cw-page-description">Private peer networks connecting Sandboxes, Host VMs, and local environments with policy-gated agent messaging and commands.</p>
+          </header>
+          <div class="cw-stack">
+            <section class="cw-card" aria-labelledby="mesh-networks-title">
+              <div class="cw-card-header"><h2 id="mesh-networks-title" class="cw-card-title">Mesh Networks (2)</h2></div>
+              <ul class="cw-list cw-host-list" data-mesh-network-list>
+                <li class="cw-list-row cw-host-row" data-mesh-network-row="team-net">
+                  <div class="cw-host-copy">
+                    <strong><a href="mesh-network-detail.html">team-net</a></strong>
+                    <p class="cw-host-meta">3 peers</p>
+                  </div>
+                  <div class="cw-host-status">
+                    <span class="cw-badge" data-tone="info">Managed agents</span>
+                    <a class="cw-button cw-button--outline cw-button--small" href="mesh-network-detail.html">Inspect peers</a>
+                  </div>
+                </li>
+                <li class="cw-list-row cw-host-row" data-mesh-network-row="prod-ops">
+                  <div class="cw-host-copy">
+                    <strong><a href="mesh-network-detail.html">prod-ops</a></strong>
+                    <p class="cw-host-meta">1 peer</p>
+                  </div>
+                  <div class="cw-host-status">
+                    <span class="cw-badge" data-tone="warning">Commands</span>
+                    <a class="cw-button cw-button--outline cw-button--small" href="mesh-network-detail.html">Inspect peers</a>
+                  </div>
+                </li>
+              </ul>
+            </section>
+          </div>
+          <dialog class="cw-dialog" data-dialog id="create-mesh-network" aria-labelledby="create-mesh-network-title">
+            <header class="cw-dialog-header">
+              <h2 id="create-mesh-network-title">Create network</h2>
+              <button class="cw-icon-button cw-dialog-close" type="button" data-dialog-close aria-label="Close"><svg class="cw-icon" aria-hidden="true"><use href="../../assets/icons.svg#icon-close"/></svg></button>
+            </header>
+            <form class="cw-dialog-body cw-form" id="create-mesh-network-form" method="dialog">
+              <div class="cw-field">
+                <label class="cw-label" for="mesh-network-id">Network name</label>
+                <input class="cw-input cw-mono" id="mesh-network-id" name="network_id" placeholder="team-net" pattern="[a-z0-9][a-z0-9-]{0,61}[a-z0-9]|[a-z0-9]" maxlength="63" required>
+              </div>
+              <div class="cw-field">
+                <label class="cw-label" for="mesh-network-access">Peer access policy</label>
+                <select class="cw-select" id="mesh-network-access" name="peer_access">
+                  <option value="ports">Ports only — TCP port forwarding, no agent messaging</option>
+                  <option value="managed" selected>Managed agents — ports + message running managed agents</option>
+                  <option value="commands">Commands — managed + cw run, cw exec, terminal input</option>
+                </select>
+              </div>
+            </form>
+            <footer class="cw-dialog-actions">
+              <button class="cw-button cw-button--outline" type="button" data-dialog-close>Cancel</button>
+              <button class="cw-button cw-button--accent" type="submit" form="create-mesh-network-form">Create network</button>
+            </footer>
+          </dialog>
+        </div></div>
+      </main>
+    </div>
+  </body>
+</html>
