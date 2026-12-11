@@ -39,6 +39,8 @@ impl EnvironmentActivities {
     }
 }
 
+pub(super) const ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Records an empty heartbeat. The SDK encodes it before handing it to the
 /// worker, which throttles and sends it; encoding `()` cannot fail, and a
 /// heartbeat that cannot be sent is never a reason to fail the activity.
@@ -46,6 +48,69 @@ pub(super) async fn record_heartbeat(ctx: &ActivityContext) {
     if let Err(error) = ctx.record_heartbeat(()).await {
         tracing::warn!(%error, "activity heartbeat could not be encoded");
     }
+}
+
+async fn run_with_heartbeat<T, H, HFut, C, F>(
+    interval: Duration,
+    mut on_heartbeat: H,
+    cancelled: C,
+    future: F,
+) -> Result<T, ActivityError>
+where
+    H: FnMut() -> HFut,
+    HFut: std::future::Future<Output = ()>,
+    C: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = Result<T, ActivityError>>,
+{
+    on_heartbeat().await;
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cancelled = Box::pin(cancelled);
+    let mut future = Box::pin(future);
+
+    loop {
+        tokio::select! {
+            _ = &mut cancelled => return Err(ActivityError::cancelled()),
+            _ = heartbeat.tick() => on_heartbeat().await,
+            result = &mut future => return result,
+        }
+    }
+}
+
+/// Runs `future` while recording a Temporal heartbeat immediately and every
+/// [`ACTIVITY_HEARTBEAT_INTERVAL`] until completion or cancellation.
+pub(super) async fn run_heartbeating_activity<T, F>(
+    ctx: ActivityContext,
+    future: F,
+) -> Result<T, ActivityError>
+where
+    F: std::future::Future<Output = Result<T, ActivityError>>,
+{
+    let cancel_ctx = ctx.clone();
+    run_with_heartbeat(
+        ACTIVITY_HEARTBEAT_INTERVAL,
+        || record_heartbeat(&ctx),
+        cancel_ctx.cancelled(),
+        future,
+    )
+    .await
+}
+
+pub(super) async fn run_organization_deletion_activity<T, F>(
+    ctx: ActivityContext,
+    future: F,
+) -> Result<T, ActivityError>
+where
+    F: std::future::Future<Output = Result<T, codewire_server_core::AppError>>,
+{
+    run_heartbeating_activity(ctx, async move {
+        future.await.map_err(|error| {
+            ActivityError::from(anyhow::anyhow!(
+                "organization deletion activity failed: {error}"
+            ))
+        })
+    })
+    .await
 }
 
 pub(super) async fn run_environment_activity<T, F>(
@@ -59,7 +124,7 @@ where
     let cancel_ctx = ctx.clone();
     let heartbeat_ctx = ctx;
     record_heartbeat(&heartbeat_ctx).await;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    let mut heartbeat = tokio::time::interval(ACTIVITY_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut future = Box::pin(future);
 
@@ -85,18 +150,7 @@ pub(super) async fn run_claim_activity<F>(
 where
     F: std::future::Future<Output = anyhow::Result<i64>>,
 {
-    record_heartbeat(&ctx).await;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut future = Box::pin(future);
-
-    loop {
-        tokio::select! {
-            _ = ctx.cancelled() => return Err(ActivityError::cancelled()),
-            _ = heartbeat.tick() => record_heartbeat(&ctx).await,
-            result = &mut future => return result.map_err(Into::into),
-        }
-    }
+    run_heartbeating_activity(ctx, async move { future.await.map_err(Into::into) }).await
 }
 
 /// Setup cancellation must be acknowledged by the setup handler only after it
@@ -112,7 +166,7 @@ where
     F: std::future::Future<Output = anyhow::Result<T>>,
 {
     record_heartbeat(&ctx).await;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+    let mut heartbeat = tokio::time::interval(ACTIVITY_HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // On the heap: an activity's state machine is large, and this one is
     // otherwise held inside the activity future that the SDK moves.
@@ -286,10 +340,74 @@ fn described_status(
 
 #[cfg(test)]
 mod tests {
-    use super::described_status;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::{ACTIVITY_HEARTBEAT_INTERVAL, described_status, run_with_heartbeat};
+    use crate::temporal::options::ACTIVITY_HEARTBEAT_TIMEOUT;
     use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus;
     use temporalio_common::protos::temporal::api::workflow::v1::WorkflowExecutionInfo;
     use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeWorkflowExecutionResponse;
+    use temporalio_sdk::activities::ActivityError;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeating_activity_records_immediately_and_every_interval() {
+        assert!(ACTIVITY_HEARTBEAT_INTERVAL < ACTIVITY_HEARTBEAT_TIMEOUT);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let beats_for_cb = Arc::clone(&beats);
+        let cancel = CancellationToken::new();
+
+        let outcome = run_with_heartbeat(
+            ACTIVITY_HEARTBEAT_INTERVAL,
+            move || {
+                let beats = Arc::clone(&beats_for_cb);
+                async move {
+                    beats.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            cancel.cancelled(),
+            async {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                Ok::<_, ActivityError>(42_u32)
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.unwrap(), 42);
+        // Immediate beat at t=0s, then t=5s and t=10s before finishing at t=12s.
+        assert_eq!(beats.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeating_activity_stops_on_cancellation() {
+        let beats = Arc::new(AtomicUsize::new(0));
+        let beats_for_cb = Arc::clone(&beats);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            cancel_trigger.cancel();
+        });
+
+        let outcome = run_with_heartbeat(
+            ACTIVITY_HEARTBEAT_INTERVAL,
+            move || {
+                let beats = Arc::clone(&beats_for_cb);
+                async move {
+                    beats.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            cancel.cancelled(),
+            std::future::pending::<Result<(), ActivityError>>(),
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(ActivityError::Cancelled { .. })));
+        assert_eq!(beats.load(Ordering::SeqCst), 2);
+    }
 
     fn described(status: i32) -> Result<DescribeWorkflowExecutionResponse, tonic::Status> {
         Ok(DescribeWorkflowExecutionResponse {

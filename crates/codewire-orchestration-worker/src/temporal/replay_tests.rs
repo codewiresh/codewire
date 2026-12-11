@@ -34,7 +34,10 @@ use temporalio_sdk_core::init_replay_worker;
 use temporalio_sdk_core::replay::{HistoryForReplay, ReplayWorkerInput};
 
 use super::continuation::HISTORY_EVENTS;
-use super::{CLAIM_WITH_CREATE_PATCH, EnvironmentWorkflow};
+use super::{
+    AccountDeletionWorkflow, BILLING_TASK_QUEUE, CLAIM_WITH_CREATE_PATCH, EnvironmentWorkflow,
+    OrganizationDeletionWorkflow, PortDnsWorkflow,
+};
 
 const ENVIRONMENT: &str = "00000000-0000-4000-8000-000000005856";
 const QUEUE: &str = "codewire-lifecycle";
@@ -308,18 +311,24 @@ impl WorkerInterceptor for Commands {
 }
 
 async fn replay(history: History) -> (Vec<Variant>, Vec<String>) {
+    replay_workflow::<EnvironmentWorkflow>(history, format!("environment/{ENVIRONMENT}")).await
+}
+
+async fn replay_workflow<W>(history: History, workflow_id: String) -> (Vec<Variant>, Vec<String>)
+where
+    W: temporalio_sdk::workflows::WorkflowImplementation,
+    <W::Run as temporalio_common::WorkflowDefinition>::Input: Send,
+{
     let commands = Commands::default();
     let options = WorkerOptions::new(QUEUE)
-        .register_workflow::<EnvironmentWorkflow>()
+        .register_workflow::<W>()
         .unwrap()
         .worker_interceptor(commands.clone())
         .build();
     let core_options = options
         .to_core_options("default".to_owned(), String::new(), &Default::default())
         .unwrap();
-    let histories = stream::once(async move {
-        HistoryForReplay::new(history, format!("environment/{ENVIRONMENT}"))
-    });
+    let histories = stream::once(async move { HistoryForReplay::new(history, workflow_id) });
     let core = init_replay_worker(ReplayWorkerInput::new(core_options, histories)).unwrap();
     Worker::new_from_core_options(
         Arc::new(core),
@@ -332,6 +341,18 @@ async fn replay(history: History) -> (Vec<Variant>, Vec<String>) {
     .unwrap();
     let seen = commands.0.lock().unwrap();
     (seen.0.clone(), seen.1.clone())
+}
+
+fn scheduled_activities(
+    commands: &[Variant],
+) -> Vec<&temporalio_common::protos::coresdk::workflow_commands::ScheduleActivity> {
+    commands
+        .iter()
+        .filter_map(|command| match command {
+            Variant::ScheduleActivity(activity) => Some(activity),
+            _ => None,
+        })
+        .collect()
 }
 
 fn reconciles(commands: &[Variant]) -> usize {
@@ -408,4 +429,160 @@ async fn a_short_run_does_not_continue() {
         "the replay ran the recorded reconciles"
     );
     assert!(!continued(&commands));
+}
+
+fn started_workflow(workflow_type: &str, workflow_id: &str, input: serde_json::Value) -> Recorded {
+    let mut recorded = Recorded::default();
+    recorded.push(
+        EventType::WorkflowExecutionStarted,
+        Attributes::WorkflowExecutionStartedEventAttributes(
+            WorkflowExecutionStartedEventAttributes {
+                workflow_type: Some(WorkflowType {
+                    name: workflow_type.to_owned(),
+                }),
+                task_queue: queue(),
+                input: Some(json(input)),
+                attempt: 1,
+                workflow_id: workflow_id.to_owned(),
+                ..Default::default()
+            },
+        ),
+    );
+    recorded
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn port_dns_workflow_schedules_activities_with_heartbeat_timeout() {
+    for (action, expected_activity) in [
+        ("create", "PortDnsCreateActivity"),
+        ("delete", "PortDnsDeleteActivity"),
+    ] {
+        let workflow_id = format!("port-dns/{action}/port-1");
+        let mut recorded = started_workflow(
+            "PortDnsWorkflow",
+            &workflow_id,
+            serde_json::json!({
+                "Action": action,
+                "EnvironmentID": ENVIRONMENT,
+                "PortID": "port-1"
+            }),
+        );
+        recorded.task(false, false);
+
+        let (commands, failures) = replay_workflow::<PortDnsWorkflow>(
+            History {
+                events: recorded.events,
+            },
+            workflow_id,
+        )
+        .await;
+        assert!(failures.is_empty(), "replay failed: {failures:?}");
+        let scheduled = scheduled_activities(&commands);
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(scheduled[0].activity_type, expected_activity);
+        assert_eq!(scheduled[0].heartbeat_timeout.unwrap().seconds, 15);
+        assert_eq!(
+            scheduled[0].start_to_close_timeout.unwrap().seconds,
+            30 * 60
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn organization_deletion_workflow_schedules_billing_activity_with_heartbeat_timeout() {
+    let workflow_id = "organization-deletion/org-1/1".to_owned();
+    let mut recorded = started_workflow(
+        "OrganizationDeletionWorkflow",
+        &workflow_id,
+        serde_json::json!({
+            "operation_id": "op-1",
+            "organization_id": "org-1",
+            "generation": 1
+        }),
+    );
+    let completed = recorded.task(true, true);
+    recorded.activity(
+        "DestroyOrganizationEnvironmentsActivity",
+        completed,
+        serde_json::json!({"state": "environments_destroyed", "resource_count": 0}),
+    );
+    recorded.task(false, false);
+
+    let (commands, failures) = replay_workflow::<OrganizationDeletionWorkflow>(
+        History {
+            events: recorded.events,
+        },
+        workflow_id,
+    )
+    .await;
+    assert!(failures.is_empty(), "replay failed: {failures:?}");
+    let billing = scheduled_activities(&commands)
+        .into_iter()
+        .find(|activity| activity.activity_type == "FinalizeOrganizationBillingActivity")
+        .expect("FinalizeOrganizationBillingActivity scheduled");
+    assert_eq!(billing.task_queue, BILLING_TASK_QUEUE);
+    assert_eq!(billing.heartbeat_timeout.unwrap().seconds, 15);
+    assert_eq!(billing.start_to_close_timeout.unwrap().seconds, 30 * 60);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn account_deletion_workflow_schedules_every_phase_with_heartbeat_timeout() {
+    let workflow_id = "account-deletion/op-1".to_owned();
+    let mut recorded = started_workflow(
+        "AccountDeletionWorkflow",
+        &workflow_id,
+        serde_json::json!({"operation_id": "op-1"}),
+    );
+    for (i, activity_name) in [
+        "AwaitAccountOrganizationsDeletedActivity",
+        "DeleteAccountStripeCustomersActivity",
+        "FinalizeAccountDatabaseActivity",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let completed = recorded.task(true, i == 0);
+        recorded.activity(activity_name, completed, serde_json::Value::Null);
+    }
+    recorded.task(false, false);
+
+    let (commands, failures) = replay_workflow::<AccountDeletionWorkflow>(
+        History {
+            events: recorded.events,
+        },
+        workflow_id,
+    )
+    .await;
+    assert!(failures.is_empty(), "replay failed: {failures:?}");
+    let scheduled = scheduled_activities(&commands);
+    let actual: Vec<(&str, &str, i64, i64)> = scheduled
+        .iter()
+        .map(|activity| {
+            (
+                activity.activity_type.as_str(),
+                activity.task_queue.as_str(),
+                activity.heartbeat_timeout.unwrap().seconds,
+                activity.start_to_close_timeout.unwrap().seconds,
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("AwaitAccountOrganizationsDeletedActivity", QUEUE, 15, 600),
+            (
+                "DeleteAccountStripeCustomersActivity",
+                BILLING_TASK_QUEUE,
+                15,
+                600,
+            ),
+            ("FinalizeAccountDatabaseActivity", QUEUE, 15, 600),
+            (
+                "SendAccountDeletedMailActivity",
+                BILLING_TASK_QUEUE,
+                15,
+                600,
+            ),
+        ]
+    );
 }

@@ -8,7 +8,7 @@
 //!
 //! - workflow type `OrgTeardownWorkflow`, ID `org-teardown/{org_id}`
 //! - activity name `CancelOrgSubscriptionsActivity`, StartToClose 30m,
-//!   retry 2s ×2 → 30s cap, 3 attempts
+//!   HeartbeatTimeout 15s, retry 2s ×2 → 30s cap, 3 attempts
 //! - task queue `codewire-billing` (BILLING_TASK_QUEUE)
 //!
 //! The activity body mirrors `billing.CancelOrgSubscriptions`
@@ -26,7 +26,10 @@ use temporalio_common::protos::temporal::api::common::v1::RetryPolicy;
 use temporalio_macros::{activities, workflow, workflow_methods};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
-use temporalio_sdk::{ActivityOptions, Worker, WorkerOptions, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{
+    ActivityCancellationType, ActivityOptions, Worker, WorkerOptions, WorkflowContext,
+    WorkflowResult,
+};
 
 use codewire_server_core::account_deletion::{
     self, AccountDeletionPhase, AccountDeletionWorkflowInput,
@@ -40,6 +43,58 @@ use crate::email::EmailClient;
 use crate::stripe_client::StripeHandle;
 
 pub const BILLING_TASK_QUEUE: &str = "codewire-billing";
+const ACTIVITY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+const ACTIVITY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+async fn record_heartbeat(ctx: &ActivityContext) {
+    if let Err(error) = ctx.record_heartbeat(()).await {
+        tracing::warn!(%error, "billing activity heartbeat could not be encoded");
+    }
+}
+
+async fn run_with_heartbeat<T, H, HFut, C, F>(
+    interval: Duration,
+    mut on_heartbeat: H,
+    cancelled: C,
+    future: F,
+) -> Result<T, ActivityError>
+where
+    H: FnMut() -> HFut,
+    HFut: std::future::Future<Output = ()>,
+    C: std::future::Future<Output = ()>,
+    F: std::future::Future<Output = Result<T, ActivityError>>,
+{
+    on_heartbeat().await;
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut cancelled = Box::pin(cancelled);
+    let mut future = Box::pin(future);
+
+    loop {
+        tokio::select! {
+            _ = &mut cancelled => return Err(ActivityError::cancelled()),
+            _ = heartbeat.tick() => on_heartbeat().await,
+            result = &mut future => return result,
+        }
+    }
+}
+
+async fn run_heartbeating_activity<T, F>(
+    ctx: ActivityContext,
+    future: F,
+) -> Result<T, ActivityError>
+where
+    F: std::future::Future<Output = Result<T, ActivityError>>,
+{
+    let cancel_ctx = ctx.clone();
+    run_with_heartbeat(
+        ACTIVITY_HEARTBEAT_INTERVAL,
+        || record_heartbeat(&ctx),
+        cancel_ctx.cancelled(),
+        future,
+    )
+    .await
+}
 
 /// Mirrors the orchestration trigger's workflow-ID convention.
 pub fn org_teardown_workflow_id(org_id: &str) -> String {
@@ -68,16 +123,19 @@ impl OrgTeardownActivities {
     #[activity(name = "FinalizeOrganizationBillingActivity")]
     pub async fn finalize_billing(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: OrganizationBillingTeardownInput,
     ) -> Result<OrganizationBillingTeardownResult, ActivityError> {
-        finalize_organization_billing(&self.pool, &self.stripe, &input)
-            .await
-            .map_err(|error| {
-                ActivityError::from(anyhow::anyhow!(
-                    "organization billing teardown failed: {error}"
-                ))
-            })
+        run_heartbeating_activity(ctx, async move {
+            finalize_organization_billing(&self.pool, &self.stripe, &input)
+                .await
+                .map_err(|error| {
+                    ActivityError::from(anyhow::anyhow!(
+                        "organization billing teardown failed: {error}"
+                    ))
+                })
+        })
+        .await
     }
 
     /// Mirrors `billing.CancelOrgSubscriptions` (webhook.go:706): select
@@ -86,29 +144,32 @@ impl OrgTeardownActivities {
     #[activity(name = "CancelOrgSubscriptionsActivity")]
     pub async fn cancel(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: OrgTeardownInput,
     ) -> Result<(), ActivityError> {
-        let sub_id: Option<Option<String>> = sqlx::query_scalar(
-            r#"SELECT stripe_subscription_id FROM org_subscriptions
-               WHERE org_id = $1 AND stripe_subscription_id IS NOT NULL
-                 AND status IN ('active', 'trialing', 'past_due')"#,
-        )
-        .bind(&input.org_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| ActivityError::from(anyhow::anyhow!("query org subscription: {e}")))?;
-
-        let Some(Some(sub_id)) = sub_id else {
-            // No active subscription — nothing to cancel.
-            return Ok(());
-        };
-
-        self.stripe
-            .cancel_subscription(&sub_id, &format!("cw-legacy-org-teardown-{sub_id}"))
+        run_heartbeating_activity(ctx, async move {
+            let sub_id: Option<Option<String>> = sqlx::query_scalar(
+                r#"SELECT stripe_subscription_id FROM org_subscriptions
+                   WHERE org_id = $1 AND stripe_subscription_id IS NOT NULL
+                     AND status IN ('active', 'trialing', 'past_due')"#,
+            )
+            .bind(&input.org_id)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(|e| ActivityError::from(anyhow::anyhow!("cancel subscription: {e}")))?;
-        Ok(())
+            .map_err(|e| ActivityError::from(anyhow::anyhow!("query org subscription: {e}")))?;
+
+            let Some(Some(sub_id)) = sub_id else {
+                // No active subscription — nothing to cancel.
+                return Ok(());
+            };
+
+            self.stripe
+                .cancel_subscription(&sub_id, &format!("cw-legacy-org-teardown-{sub_id}"))
+                .await
+                .map_err(|e| ActivityError::from(anyhow::anyhow!("cancel subscription: {e}")))?;
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -134,12 +195,15 @@ impl AccountDeletionBillingActivities {
     #[activity(name = "DeleteAccountStripeCustomersActivity")]
     pub async fn delete_stripe_customers(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: AccountDeletionWorkflowInput,
     ) -> Result<(), ActivityError> {
-        delete_account_stripe_customers(&self.pool, &self.stripe, &input.operation_id)
-            .await
-            .map_err(account_deletion_error)
+        run_heartbeating_activity(ctx, async move {
+            delete_account_stripe_customers(&self.pool, &self.stripe, &input.operation_id)
+                .await
+                .map_err(account_deletion_error)
+        })
+        .await
     }
 
     /// Send the confirmation mail and complete the operation, which clears
@@ -148,57 +212,60 @@ impl AccountDeletionBillingActivities {
     #[activity(name = "SendAccountDeletedMailActivity")]
     pub async fn send_deleted_mail(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: AccountDeletionWorkflowInput,
     ) -> Result<(), ActivityError> {
-        let operation =
-            account_deletion::account_deletion_operation(&self.pool, &input.operation_id)
-                .await
-                .map_err(account_deletion_error)?;
-        match operation.phase().map_err(account_deletion_error)? {
-            AccountDeletionPhase::UserDeleted => {}
-            AccountDeletionPhase::Completed => return Ok(()),
-            _ => return Err(account_deletion_error("the user is not deleted yet")),
-        }
-        // No mail goes to an address nobody verified: a purged sign-up, or
-        // an admin's deletion of an unverified account (#4541).
-        match operation
-            .email
-            .as_deref()
-            .filter(|_| operation.notify_email)
-        {
-            Some(address) if self.email.is_configured() => self
+        run_heartbeating_activity(ctx, async move {
+            let operation =
+                account_deletion::account_deletion_operation(&self.pool, &input.operation_id)
+                    .await
+                    .map_err(account_deletion_error)?;
+            match operation.phase().map_err(account_deletion_error)? {
+                AccountDeletionPhase::UserDeleted => {}
+                AccountDeletionPhase::Completed => return Ok(()),
+                _ => return Err(account_deletion_error("the user is not deleted yet")),
+            }
+            // No mail goes to an address nobody verified: a purged sign-up, or
+            // an admin's deletion of an unverified account (#4541).
+            match operation
                 .email
-                .send_account_deleted(address)
+                .as_deref()
+                .filter(|_| operation.notify_email)
+            {
+                Some(address) if self.email.is_configured() => self
+                    .email
+                    .send_account_deleted(address)
+                    .await
+                    .map_err(account_deletion_error)?,
+                Some(_) => tracing::warn!(
+                    operation_id = operation.id,
+                    "account deleted without a confirmation mail: delivery is not configured"
+                ),
+                None => {}
+            }
+            account_deletion::complete_account_deletion(&self.pool, &input.operation_id)
                 .await
-                .map_err(account_deletion_error)?,
-            Some(_) => tracing::warn!(
-                operation_id = operation.id,
-                "account deleted without a confirmation mail: delivery is not configured"
-            ),
-            None => {}
-        }
-        account_deletion::complete_account_deletion(&self.pool, &input.operation_id)
-            .await
-            .map_err(account_deletion_error)
+                .map_err(account_deletion_error)
+        })
+        .await
     }
 }
 
 /// Mirrors the orchestration worker's activity options: StartToClose
-/// 30m, retry 2s initial, ×2 backoff, 30s max interval, 3 attempts.
+/// 30m, HeartbeatTimeout 15s, retry 2s initial, ×2 backoff, 30s max
+/// interval, 3 attempts.
 fn activity_opts() -> ActivityOptions {
-    let mut opts = ActivityOptions::start_to_close_timeout(Duration::from_secs(30 * 60));
-    opts.retry_policy = Some(
-        RetryPolicy {
+    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30 * 60))
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
+        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+        .retry_policy(RetryPolicy {
             initial_interval: Duration::from_secs(2).try_into().ok(),
             backoff_coefficient: 2.0,
             maximum_interval: Duration::from_secs(30).try_into().ok(),
             maximum_attempts: 3,
             ..Default::default()
-        }
-        .into(),
-    );
-    opts
+        })
+        .build()
 }
 
 /// Single-shot workflow: cancel the org's subscription, then complete.
@@ -322,6 +389,8 @@ pub async fn run_org_teardown_worker(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -335,5 +404,75 @@ mod tests {
         let input: OrgTeardownInput = serde_json::from_str(json).unwrap();
         assert_eq!(input.org_id, "org_x");
         assert_eq!(serde_json::to_string(&input).unwrap(), json);
+    }
+
+    #[test]
+    fn org_teardown_activity_sets_heartbeat_and_cancellation_completion() {
+        let opts = activity_opts();
+        assert_eq!(
+            opts.close_timeouts,
+            temporalio_sdk::ActivityCloseTimeouts::StartToClose(Duration::from_secs(30 * 60))
+        );
+        assert_eq!(opts.heartbeat_timeout, Some(ACTIVITY_HEARTBEAT_TIMEOUT));
+        assert_eq!(
+            opts.cancellation_type,
+            ActivityCancellationType::WaitCancellationCompleted
+        );
+        assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeating_activity_records_immediately_and_every_interval() {
+        assert!(ACTIVITY_HEARTBEAT_INTERVAL < ACTIVITY_HEARTBEAT_TIMEOUT);
+        let beats = Arc::new(AtomicUsize::new(0));
+        let beats_for_cb = Arc::clone(&beats);
+
+        let outcome = run_with_heartbeat(
+            ACTIVITY_HEARTBEAT_INTERVAL,
+            move || {
+                let beats = Arc::clone(&beats_for_cb);
+                async move {
+                    beats.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            std::future::pending::<()>(),
+            async {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                Ok::<_, ActivityError>(())
+            },
+        )
+        .await;
+
+        assert!(outcome.is_ok());
+        assert_eq!(beats.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeating_activity_stops_on_cancellation() {
+        let beats = Arc::new(AtomicUsize::new(0));
+        let beats_for_cb = Arc::clone(&beats);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let trigger = Arc::clone(&notify);
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            trigger.notify_one();
+        });
+
+        let outcome = run_with_heartbeat(
+            ACTIVITY_HEARTBEAT_INTERVAL,
+            move || {
+                let beats = Arc::clone(&beats_for_cb);
+                async move {
+                    beats.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+            notify.notified(),
+            std::future::pending::<Result<(), ActivityError>>(),
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(ActivityError::Cancelled { .. })));
+        assert_eq!(beats.load(Ordering::SeqCst), 2);
     }
 }

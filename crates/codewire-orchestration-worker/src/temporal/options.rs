@@ -7,6 +7,8 @@ use temporalio_sdk::{ActivityCancellationType, ActivityOptions};
 
 use super::BILLING_TASK_QUEUE;
 
+pub(super) const ACTIVITY_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub(super) fn retry_policy() -> RetryPolicy {
     RetryPolicy {
         initial_interval: Duration::from_secs(2).try_into().ok(),
@@ -19,16 +21,18 @@ pub(super) fn retry_policy() -> RetryPolicy {
 
 pub(super) fn environment_activity_opts() -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30 * 60))
-        .heartbeat_timeout(Duration::from_secs(15))
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(retry_policy())
         .build()
 }
 
 pub(super) fn short_activity_opts() -> ActivityOptions {
-    let mut opts = ActivityOptions::start_to_close_timeout(Duration::from_secs(30 * 60));
-    opts.retry_policy = Some(retry_policy().into());
-    opts
+    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30 * 60))
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
+        .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+        .retry_policy(retry_policy())
+        .build()
 }
 
 pub(super) fn organization_deletion_activity_opts() -> ActivityOptions {
@@ -42,7 +46,7 @@ pub(super) fn organization_deletion_failure_opts() -> ActivityOptions {
     // started operation behind a completed Temporal workflow.
     retry.maximum_attempts = 0;
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30 * 60))
-        .heartbeat_timeout(Duration::from_secs(15))
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(retry)
         .build()
@@ -51,6 +55,7 @@ pub(super) fn organization_deletion_failure_opts() -> ActivityOptions {
 pub(super) fn organization_billing_activity_opts() -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(30 * 60))
         .task_queue(BILLING_TASK_QUEUE)
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(retry_policy())
         .build()
@@ -71,6 +76,7 @@ pub(super) fn account_deletion_retry_policy() -> RetryPolicy {
 
 pub(super) fn account_deletion_activity_opts() -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10 * 60))
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(account_deletion_retry_policy())
         .build()
@@ -79,6 +85,7 @@ pub(super) fn account_deletion_activity_opts() -> ActivityOptions {
 pub(super) fn account_deletion_billing_activity_opts() -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(10 * 60))
         .task_queue(BILLING_TASK_QUEUE)
+        .heartbeat_timeout(ACTIVITY_HEARTBEAT_TIMEOUT)
         .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
         .retry_policy(account_deletion_retry_policy())
         .build()

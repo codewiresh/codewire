@@ -52,8 +52,9 @@ mod snapshot;
 mod worker;
 
 use activity_run::{
-    claim_authority_metadata, record_heartbeat, run_claim_activity,
-    run_cleanup_aware_environment_activity, run_environment_activity, setup_activity_identity,
+    claim_authority_metadata, run_claim_activity, run_cleanup_aware_environment_activity,
+    run_environment_activity, run_heartbeating_activity, run_organization_deletion_activity,
+    setup_activity_identity,
 };
 pub use checkpoint::{
     CheckpointAbandonment, CheckpointActivities, CheckpointCaptureWorkflow, CheckpointCommand,
@@ -943,31 +944,6 @@ pub struct OrganizationDeletionActivities {
     pub wctx: Arc<WorkerContext>,
 }
 
-async fn run_organization_deletion_activity<T, F>(
-    ctx: ActivityContext,
-    future: F,
-) -> Result<T, ActivityError>
-where
-    F: std::future::Future<Output = Result<T, codewire_server_core::AppError>>,
-{
-    record_heartbeat(&ctx).await;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    tokio::pin!(future);
-
-    loop {
-        tokio::select! {
-            _ = ctx.cancelled() => return Err(ActivityError::cancelled()),
-            _ = heartbeat.tick() => record_heartbeat(&ctx).await,
-            result = &mut future => return result.map_err(|error| {
-                ActivityError::from(anyhow::anyhow!(
-                    "organization deletion activity failed: {error}"
-                ))
-            }),
-        }
-    }
-}
-
 #[activities]
 impl OrganizationDeletionActivities {
     #[activity(name = "DestroyOrganizationEnvironmentsActivity")]
@@ -1223,34 +1199,45 @@ impl AccountDeletionActivities {
     #[activity(name = "AwaitAccountOrganizationsDeletedActivity")]
     pub async fn await_organizations(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: AccountDeletionWorkflowInput,
     ) -> Result<(), ActivityError> {
-        account_deletion::mark_account_deletion_started(&self.wctx.pool, &input.operation_id)
-            .await
-            .map_err(account_deletion_activity_error)?;
-        let done =
-            account_deletion::advance_personal_organizations(&self.wctx.pool, &input.operation_id)
+        run_heartbeating_activity(ctx, async move {
+            account_deletion::mark_account_deletion_started(&self.wctx.pool, &input.operation_id)
                 .await
                 .map_err(account_deletion_activity_error)?;
-        if !done {
-            return Err(ActivityError::from(anyhow::anyhow!(
-                "personal organizations are still being deleted"
-            )));
-        }
-        Ok(())
+            let done = account_deletion::advance_personal_organizations(
+                &self.wctx.pool,
+                &input.operation_id,
+            )
+            .await
+            .map_err(account_deletion_activity_error)?;
+            if !done {
+                return Err(ActivityError::from(anyhow::anyhow!(
+                    "personal organizations are still being deleted"
+                )));
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[activity(name = "FinalizeAccountDatabaseActivity")]
     pub async fn finalize_database(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: AccountDeletionWorkflowInput,
     ) -> Result<(), ActivityError> {
-        account_deletion::finalize_account_deletion_database(&self.wctx.pool, &input.operation_id)
+        run_heartbeating_activity(ctx, async move {
+            account_deletion::finalize_account_deletion_database(
+                &self.wctx.pool,
+                &input.operation_id,
+            )
             .await
             .map_err(account_deletion_activity_error)?;
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -1327,33 +1314,39 @@ impl PortDnsActivities {
     #[activity(name = "PortDnsCreateActivity")]
     pub async fn create(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         cmd: PortDnsCommand,
     ) -> Result<(), ActivityError> {
-        let payload = JobPayload {
-            environment_id: cmd.environment_id.clone(),
-            port_id: cmd.port_id.clone(),
-            action: "port.dns.create".to_string(),
-            ..Default::default()
-        };
-        crate::worker::port_dns::handle_port_dns_create(&self.wctx, &payload).await?;
-        Ok(())
+        run_heartbeating_activity(ctx, async move {
+            let payload = JobPayload {
+                environment_id: cmd.environment_id.clone(),
+                port_id: cmd.port_id.clone(),
+                action: "port.dns.create".to_string(),
+                ..Default::default()
+            };
+            crate::worker::port_dns::handle_port_dns_create(&self.wctx, &payload).await?;
+            Ok(())
+        })
+        .await
     }
 
     #[activity(name = "PortDnsDeleteActivity")]
     pub async fn delete(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         cmd: PortDnsCommand,
     ) -> Result<(), ActivityError> {
-        let payload = JobPayload {
-            environment_id: cmd.environment_id.clone(),
-            port_id: cmd.port_id.clone(),
-            action: "port.dns.delete".to_string(),
-            ..Default::default()
-        };
-        crate::worker::port_dns::handle_port_dns_delete(&self.wctx, &payload).await?;
-        Ok(())
+        run_heartbeating_activity(ctx, async move {
+            let payload = JobPayload {
+                environment_id: cmd.environment_id.clone(),
+                port_id: cmd.port_id.clone(),
+                action: "port.dns.delete".to_string(),
+                ..Default::default()
+            };
+            crate::worker::port_dns::handle_port_dns_delete(&self.wctx, &payload).await?;
+            Ok(())
+        })
+        .await
     }
 }
 

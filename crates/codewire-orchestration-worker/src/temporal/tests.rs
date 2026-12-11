@@ -29,17 +29,41 @@ fn organization_deletion_payload_matches_external_billing_contract() {
 }
 
 #[test]
+fn short_activity_sets_heartbeat_and_cancellation_completion() {
+    let opts = short_activity_opts();
+    assert_eq!(
+        opts.close_timeouts,
+        temporalio_sdk::ActivityCloseTimeouts::StartToClose(Duration::from_secs(30 * 60))
+    );
+    assert_eq!(opts.task_queue, None);
+    assert_eq!(opts.heartbeat_timeout, Some(ACTIVITY_HEARTBEAT_TIMEOUT));
+    assert_eq!(
+        opts.cancellation_type,
+        ActivityCancellationType::WaitCancellationCompleted
+    );
+    assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 3);
+}
+
+#[test]
 fn organization_billing_activity_uses_only_the_billing_queue() {
     let opts = organization_billing_activity_opts();
+    assert_eq!(
+        opts.close_timeouts,
+        temporalio_sdk::ActivityCloseTimeouts::StartToClose(Duration::from_secs(30 * 60))
+    );
     assert_eq!(opts.task_queue.as_deref(), Some(BILLING_TASK_QUEUE));
-    assert_eq!(opts.heartbeat_timeout, None);
+    assert_eq!(opts.heartbeat_timeout, Some(ACTIVITY_HEARTBEAT_TIMEOUT));
+    assert_eq!(
+        opts.cancellation_type,
+        ActivityCancellationType::WaitCancellationCompleted
+    );
     assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 3);
 }
 
 #[test]
 fn organization_deletion_failure_write_retries_until_durable() {
     let opts = organization_deletion_failure_opts();
-    assert_eq!(opts.heartbeat_timeout, Some(Duration::from_secs(15)));
+    assert_eq!(opts.heartbeat_timeout, Some(ACTIVITY_HEARTBEAT_TIMEOUT));
     assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 0);
 }
 
@@ -48,6 +72,15 @@ fn account_deletion_phases_retry_until_done_and_billing_runs_on_its_queue() {
     let local = account_deletion_activity_opts();
     let billing = account_deletion_billing_activity_opts();
     for opts in [&local, &billing] {
+        assert_eq!(
+            opts.close_timeouts,
+            temporalio_sdk::ActivityCloseTimeouts::StartToClose(Duration::from_secs(10 * 60))
+        );
+        assert_eq!(opts.heartbeat_timeout, Some(ACTIVITY_HEARTBEAT_TIMEOUT));
+        assert_eq!(
+            opts.cancellation_type,
+            ActivityCancellationType::WaitCancellationCompleted
+        );
         assert_eq!(opts.retry_policy.as_ref().unwrap().maximum_attempts(), 0);
     }
     assert_eq!(local.task_queue, None);
