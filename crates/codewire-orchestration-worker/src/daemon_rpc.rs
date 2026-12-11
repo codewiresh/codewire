@@ -4,6 +4,7 @@
 //! API-layer authenticated handlers live in `api::environment_daemon` and
 //! re-export these primitives.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -668,9 +669,7 @@ pub async fn require_ready_daemon(
             "environment daemon is still starting".into(),
         )),
         v1::DaemonState::Unsupported | v1::DaemonState::UpgradeRequired => {
-            Err(AppError::Precondition(
-                "environment daemon upgrade is required; run `cw daemon repair`".into(),
-            ))
+            Err(AppError::Precondition(DAEMON_UPGRADE_REQUIRED.into()))
         }
         v1::DaemonState::Unhealthy | v1::DaemonState::Unspecified => Err(AppError::Precondition(
             "environment daemon is not ready; run `cw daemon status`".into(),
@@ -783,19 +782,29 @@ pub fn daemon_run_error(error: tonic::Status) -> AppError {
     }
 }
 
+const DAEMON_UPGRADE_REQUIRED: &str =
+    "environment daemon upgrade is required; run `cw daemon repair`";
+
 /// The daemon's session store did not open, so the request ran nothing. Its
 /// reason (paths, modes, record checks) stays in `cw daemon status`.
 pub const SESSION_STORE_REFUSED: &str =
     "environment session store is refused; run `cw daemon status` for the reason";
+
+/// Fallback when a daemon session RPC refuses a request for a runtime
+/// precondition without a recognized session-state wording. Never echoes raw
+/// daemon text and never tells the caller to upgrade the daemon.
+pub const SESSION_PRECONDITION_FAILED: &str =
+    "environment session can't take this request now; it may have ended";
 
 pub fn daemon_session_error(error: tonic::Status) -> AppError {
     tracing::warn!(code = ?error.code(), message = %error.message(), "environment daemon session RPC failed");
     match error.code() {
         tonic::Code::NotFound => AppError::NotFound("environment session not found".into()),
         tonic::Code::DataLoss => AppError::Precondition(SESSION_STORE_REFUSED.into()),
-        tonic::Code::Unimplemented | tonic::Code::FailedPrecondition => AppError::Precondition(
-            "environment daemon upgrade is required; run `cw daemon repair`".into(),
-        ),
+        tonic::Code::Unimplemented => AppError::Precondition(DAEMON_UPGRADE_REQUIRED.into()),
+        tonic::Code::FailedPrecondition => {
+            AppError::Precondition(session_precondition_message(error.message()))
+        }
         tonic::Code::InvalidArgument => {
             AppError::BadRequest("environment session request is invalid".into())
         }
@@ -806,249 +815,80 @@ pub fn daemon_session_error(error: tonic::Status) -> AppError {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::ControllerFact;
-    use crate::runtime::fake::FakeRuntimeDriver;
-
-    fn current_direct_record() -> RuntimePodRecord {
-        RuntimePodRecord {
-            claim_name: format!("{DIRECT_CLAIM_PREFIX}env-123"),
-            pod_name: "cw-dpool-pod-1".to_owned(),
-            pod_ip: "10.92.2.45".to_owned(),
-            pod_uid: "uid-live-1".to_owned(),
-            binding_pod_uid: "uid-live-1".to_owned(),
-        }
+/// Translates known runtime session `FailedPrecondition` reasons from
+/// `codewire-daemon` into fixed control-plane wording (preserving only
+/// validated numeric cursors), so raw guest text never reaches public callers
+/// and healthy daemons are never misreported as needing an upgrade.
+fn session_precondition_message(message: &str) -> Cow<'static, str> {
+    if message == "session is not a PTY session"
+        || is_session_prefixed(message, " is not a PTY session")
+    {
+        return Cow::Borrowed("environment session is not a PTY session");
     }
-
-    fn current_direct_member() -> MemberFacts {
-        MemberFacts {
-            name: Some("cw-dpool-pod-1".to_owned()),
-            namespace: Some("dev-sandboxes".to_owned()),
-            uid: Some("uid-live-1".to_owned()),
-            terminating: false,
-            service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
-            controllers: Vec::new(),
-            labels: BTreeMap::from([
-                (DIRECT_WARM_POOL_LABEL.to_owned(), "pool-a".to_owned()),
-                (LABEL_ENV_ID.to_owned(), "env-123".to_owned()),
-            ]),
-            annotations: BTreeMap::new(),
-            has_spec: false,
-            volumes: Vec::new(),
-            containers: Vec::new(),
-            init_containers: Vec::new(),
-            image_ids: Vec::new(),
-            ip: "10.92.2.45".to_owned(),
-            ips: vec!["10.92.2.45".to_owned()],
-            phase: Some("Running".to_owned()),
-            node_name: None,
-            spec_json: serde_json::Value::Null,
-        }
+    if let Some(offset) = parse_history_gap_offset(message) {
+        return Cow::Owned(format!(
+            "older terminal output is unavailable; retained history starts at {offset}; opt in to history gaps or resume from that cursor"
+        ));
     }
-
-    fn current_claim_record() -> RuntimePodRecord {
-        RuntimePodRecord {
-            claim_name: "sandbox-env-123".to_owned(),
-            pod_name: "sandbox-env-123-pod".to_owned(),
-            pod_ip: "10.92.2.88".to_owned(),
-            pod_uid: "uid-claim-1".to_owned(),
-            binding_pod_uid: "uid-claim-1".to_owned(),
-        }
+    if let Some((offset, written)) = parse_input_gap_offsets(message) {
+        return Cow::Owned(format!(
+            "input at offset {offset} would skip bytes: the session has written its stream to {written}"
+        ));
     }
-
-    fn current_claim_probe() -> RuntimeProbe {
-        RuntimeProbe {
-            claim_exists: true,
-            claim_ready: true,
-            pod_exists: true,
-            pod_phase: "Running".to_owned(),
-            pod_name: "sandbox-env-123-pod".to_owned(),
-            pod_uid: "uid-claim-1".to_owned(),
-            pod_ip: "10.92.2.88".to_owned(),
-            ..RuntimeProbe::default()
-        }
+    if is_session_prefixed(message, " is not accepting input") {
+        return Cow::Borrowed("environment session is not accepting input");
     }
-
-    #[test]
-    fn runtime_daemon_endpoints_prefer_verified_pod_ip_with_cluster_service_fallback() {
-        let cluster = cluster_daemon_endpoint("dev-sandboxes", "env-123");
-        assert_eq!(
-            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("10.92.2.45")),
-            vec![
-                format!("http://10.92.2.45:{WORKSPACE_DAEMON_PORT}"),
-                cluster.clone(),
-            ]
-        );
-        assert_eq!(
-            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("fd00::7")),
-            vec![
-                format!("http://[fd00::7]:{WORKSPACE_DAEMON_PORT}"),
-                cluster.clone(),
-            ]
-        );
-        assert_eq!(
-            runtime_daemon_endpoints("dev-sandboxes", "env-123", None),
-            vec![cluster.clone()]
-        );
-        assert_eq!(
-            runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("not-an-ip")),
-            vec![cluster]
+    if is_session_prefixed(message, " stopped while accepting input") {
+        return Cow::Borrowed("environment session stopped while accepting input");
+    }
+    if message == "the desktop's session takes no input" {
+        return Cow::Borrowed("the desktop's session takes no input");
+    }
+    if message == "the browser's session takes no input" {
+        return Cow::Borrowed("the browser's session takes no input");
+    }
+    if is_session_prefixed(message, " is not accepting resize requests") {
+        return Cow::Borrowed("environment session is not accepting resize requests");
+    }
+    if is_session_prefixed(message, " stopped while resizing") {
+        return Cow::Borrowed("environment session stopped while resizing");
+    }
+    if is_session_prefixed(message, " has no controllable process") {
+        return Cow::Borrowed("environment session has no controllable process");
+    }
+    if message == "platform managed control requires its original incarnation and guardian" {
+        return Cow::Borrowed(
+            "environment session is platform-managed and cannot take this request",
         );
     }
-
-    #[tokio::test]
-    async fn verify_live_pod_ip_accepts_verified_direct_member_and_rejects_unverified_or_mismatched()
-     {
-        let record = current_direct_record();
-
-        // Without a runtime driver, never trust a DB pod_ip unverified.
-        assert_eq!(
-            verify_live_pod_ip(None, "dev-sandboxes", "env-123", &record).await,
-            None
-        );
-
-        let valid = FakeRuntimeDriver {
-            member_facts: std::sync::Mutex::new(Some(current_direct_member())),
-            ..FakeRuntimeDriver::default()
-        };
-        assert_eq!(
-            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
-            Some("10.92.2.45".to_owned())
-        );
-
-        // Missing or mismatched live workspace binding refuses direct Pod IP.
-        let mut stale_binding = record.clone();
-        stale_binding.binding_pod_uid = "uid-other".to_owned();
-        assert_eq!(
-            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
-            None
-        );
-        stale_binding.binding_pod_uid.clear();
-        assert_eq!(
-            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
-            None
-        );
-
-        // Recycled IP on another tenant's Pod (wrong UID, wrong env label, wrong IP, terminating,
-        // wrong SA, unexpected controller, or missing pool label) must never be dialed directly.
-        let mut wrong_uid = current_direct_member();
-        wrong_uid.uid = Some("uid-recycled".to_owned());
-        let mut wrong_ip = current_direct_member();
-        wrong_ip.ip = "10.92.2.99".to_owned();
-        let mut terminating = current_direct_member();
-        terminating.terminating = true;
-        let mut wrong_sa = current_direct_member();
-        wrong_sa.service_account = Some("other-sa".to_owned());
-        let mut owned = current_direct_member();
-        owned.controllers.push(ControllerFact {
-            api_version: "agents.x-k8s.io/v1beta1".to_owned(),
-            kind: "Sandbox".to_owned(),
-            name: "sb-1".to_owned(),
-            uid: "uid-live-1".to_owned(),
-        });
-        let mut no_pool_label = current_direct_member();
-        no_pool_label.labels.remove(DIRECT_WARM_POOL_LABEL);
-        let mut wrong_env = current_direct_member();
-        wrong_env
-            .labels
-            .insert(LABEL_ENV_ID.to_owned(), "env-other-tenant".to_owned());
-
-        for bad_member in [
-            wrong_uid,
-            wrong_ip,
-            terminating,
-            wrong_sa,
-            owned,
-            no_pool_label,
-            wrong_env,
-        ] {
-            let driver = FakeRuntimeDriver {
-                member_facts: std::sync::Mutex::new(Some(bad_member)),
-                ..FakeRuntimeDriver::default()
-            };
-            assert_eq!(
-                verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
-                None
-            );
-        }
-
-        // Kubernetes observe_member failure falls back to cluster Service (None).
-        let failing = FakeRuntimeDriver::default();
-        assert_eq!(
-            verify_live_pod_ip(Some(&failing), "dev-sandboxes", "env-123", &record).await,
-            None
-        );
-    }
-
-    #[tokio::test]
-    async fn verify_live_pod_ip_accepts_verified_claim_probe_and_rejects_mismatched() {
-        let record = current_claim_record();
-        let valid = FakeRuntimeDriver {
-            probe: current_claim_probe(),
-            ..FakeRuntimeDriver::default()
-        };
-        assert_eq!(
-            verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
-            Some("10.92.2.88".to_owned())
-        );
-
-        let mut wrong_uid = current_claim_probe();
-        wrong_uid.pod_uid = "uid-recycled".to_owned();
-        let mut wrong_ip = current_claim_probe();
-        wrong_ip.pod_ip = "10.92.2.99".to_owned();
-        let mut wrong_name = current_claim_probe();
-        wrong_name.pod_name = "sandbox-other".to_owned();
-        let mut not_ready = current_claim_probe();
-        not_ready.claim_ready = false;
-        let mut not_running = current_claim_probe();
-        not_running.pod_phase = "Pending".to_owned();
-
-        for bad_probe in [wrong_uid, wrong_ip, wrong_name, not_ready, not_running] {
-            let driver = FakeRuntimeDriver {
-                probe: bad_probe,
-                ..FakeRuntimeDriver::default()
-            };
-            assert_eq!(
-                verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
-                None
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn verify_live_pod_ip_for_uid_requires_exact_expected_pod_uid() {
-        let record = current_direct_record();
-        let valid = FakeRuntimeDriver {
-            member_facts: std::sync::Mutex::new(Some(current_direct_member())),
-            ..FakeRuntimeDriver::default()
-        };
-        assert_eq!(
-            verify_live_pod_ip_for_uid(
-                Some(&valid),
-                "dev-sandboxes",
-                "env-123",
-                "uid-live-1",
-                &record,
-            )
-            .await,
-            Some("10.92.2.45".to_owned())
-        );
-        assert_eq!(
-            verify_live_pod_ip_for_uid(
-                Some(&valid),
-                "dev-sandboxes",
-                "env-123",
-                "uid-older-relay",
-                &record,
-            )
-            .await,
-            None
-        );
-        assert_eq!(
-            verify_live_pod_ip_for_uid(Some(&valid), "dev-sandboxes", "env-123", "", &record).await,
-            None
-        );
-    }
+    Cow::Borrowed(SESSION_PRECONDITION_FAILED)
 }
+
+fn is_session_prefixed(message: &str, suffix: &str) -> bool {
+    message
+        .strip_prefix("session ")
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|session_id| {
+            !session_id.is_empty()
+                && session_id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
+fn parse_history_gap_offset(message: &str) -> Option<u64> {
+    let rest = message
+        .strip_prefix("older terminal output is unavailable; retained history starts at ")?;
+    let offset = rest.strip_suffix("; opt in to history gaps or resume from that cursor")?;
+    offset.parse::<u64>().ok()
+}
+
+fn parse_input_gap_offsets(message: &str) -> Option<(u64, u64)> {
+    let rest = message.strip_prefix("input at offset ")?;
+    let (offset, written) =
+        rest.split_once(" would skip bytes: the session has written its stream to ")?;
+    Some((offset.parse::<u64>().ok()?, written.parse::<u64>().ok()?))
+}
+
+#[cfg(test)]
+mod tests;

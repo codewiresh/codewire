@@ -1,0 +1,590 @@
+use super::*;
+use crate::runtime::ControllerFact;
+use crate::runtime::fake::FakeRuntimeDriver;
+
+fn current_direct_record() -> RuntimePodRecord {
+    RuntimePodRecord {
+        claim_name: format!("{DIRECT_CLAIM_PREFIX}env-123"),
+        pod_name: "cw-dpool-pod-1".to_owned(),
+        pod_ip: "10.92.2.45".to_owned(),
+        pod_uid: "uid-live-1".to_owned(),
+        binding_pod_uid: "uid-live-1".to_owned(),
+    }
+}
+
+fn current_direct_member() -> MemberFacts {
+    MemberFacts {
+        name: Some("cw-dpool-pod-1".to_owned()),
+        namespace: Some("dev-sandboxes".to_owned()),
+        uid: Some("uid-live-1".to_owned()),
+        terminating: false,
+        service_account: Some(codewire_daemon_proto::SANDBOX_SERVICE_ACCOUNT.to_owned()),
+        controllers: Vec::new(),
+        labels: BTreeMap::from([
+            (DIRECT_WARM_POOL_LABEL.to_owned(), "pool-a".to_owned()),
+            (LABEL_ENV_ID.to_owned(), "env-123".to_owned()),
+        ]),
+        annotations: BTreeMap::new(),
+        has_spec: false,
+        volumes: Vec::new(),
+        containers: Vec::new(),
+        init_containers: Vec::new(),
+        image_ids: Vec::new(),
+        ip: "10.92.2.45".to_owned(),
+        ips: vec!["10.92.2.45".to_owned()],
+        phase: Some("Running".to_owned()),
+        node_name: None,
+        spec_json: serde_json::Value::Null,
+    }
+}
+
+fn current_claim_record() -> RuntimePodRecord {
+    RuntimePodRecord {
+        claim_name: "sandbox-env-123".to_owned(),
+        pod_name: "sandbox-env-123-pod".to_owned(),
+        pod_ip: "10.92.2.88".to_owned(),
+        pod_uid: "uid-claim-1".to_owned(),
+        binding_pod_uid: "uid-claim-1".to_owned(),
+    }
+}
+
+fn current_claim_probe() -> RuntimeProbe {
+    RuntimeProbe {
+        claim_exists: true,
+        claim_ready: true,
+        pod_exists: true,
+        pod_phase: "Running".to_owned(),
+        pod_name: "sandbox-env-123-pod".to_owned(),
+        pod_uid: "uid-claim-1".to_owned(),
+        pod_ip: "10.92.2.88".to_owned(),
+        ..RuntimeProbe::default()
+    }
+}
+
+#[test]
+fn runtime_daemon_endpoints_prefer_verified_pod_ip_with_cluster_service_fallback() {
+    let cluster = cluster_daemon_endpoint("dev-sandboxes", "env-123");
+    assert_eq!(
+        runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("10.92.2.45")),
+        vec![
+            format!("http://10.92.2.45:{WORKSPACE_DAEMON_PORT}"),
+            cluster.clone(),
+        ]
+    );
+    assert_eq!(
+        runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("fd00::7")),
+        vec![
+            format!("http://[fd00::7]:{WORKSPACE_DAEMON_PORT}"),
+            cluster.clone(),
+        ]
+    );
+    assert_eq!(
+        runtime_daemon_endpoints("dev-sandboxes", "env-123", None),
+        vec![cluster.clone()]
+    );
+    assert_eq!(
+        runtime_daemon_endpoints("dev-sandboxes", "env-123", Some("not-an-ip")),
+        vec![cluster]
+    );
+}
+
+#[tokio::test]
+async fn verify_live_pod_ip_accepts_verified_direct_member_and_rejects_unverified_or_mismatched() {
+    let record = current_direct_record();
+
+    // Without a runtime driver, never trust a DB pod_ip unverified.
+    assert_eq!(
+        verify_live_pod_ip(None, "dev-sandboxes", "env-123", &record).await,
+        None
+    );
+
+    let valid = FakeRuntimeDriver {
+        member_facts: std::sync::Mutex::new(Some(current_direct_member())),
+        ..FakeRuntimeDriver::default()
+    };
+    assert_eq!(
+        verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
+        Some("10.92.2.45".to_owned())
+    );
+
+    // Missing or mismatched live workspace binding refuses direct Pod IP.
+    let mut stale_binding = record.clone();
+    stale_binding.binding_pod_uid = "uid-other".to_owned();
+    assert_eq!(
+        verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
+        None
+    );
+    stale_binding.binding_pod_uid.clear();
+    assert_eq!(
+        verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &stale_binding).await,
+        None
+    );
+
+    // Recycled IP on another tenant's Pod (wrong UID, wrong env label, wrong IP, terminating,
+    // wrong SA, unexpected controller, or missing pool label) must never be dialed directly.
+    let mut wrong_uid = current_direct_member();
+    wrong_uid.uid = Some("uid-recycled".to_owned());
+    let mut wrong_ip = current_direct_member();
+    wrong_ip.ip = "10.92.2.99".to_owned();
+    let mut terminating = current_direct_member();
+    terminating.terminating = true;
+    let mut wrong_sa = current_direct_member();
+    wrong_sa.service_account = Some("other-sa".to_owned());
+    let mut owned = current_direct_member();
+    owned.controllers.push(ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".to_owned(),
+        kind: "Sandbox".to_owned(),
+        name: "sb-1".to_owned(),
+        uid: "uid-live-1".to_owned(),
+    });
+    let mut no_pool_label = current_direct_member();
+    no_pool_label.labels.remove(DIRECT_WARM_POOL_LABEL);
+    let mut wrong_env = current_direct_member();
+    wrong_env
+        .labels
+        .insert(LABEL_ENV_ID.to_owned(), "env-other-tenant".to_owned());
+
+    for bad_member in [
+        wrong_uid,
+        wrong_ip,
+        terminating,
+        wrong_sa,
+        owned,
+        no_pool_label,
+        wrong_env,
+    ] {
+        let driver = FakeRuntimeDriver {
+            member_facts: std::sync::Mutex::new(Some(bad_member)),
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
+            None
+        );
+    }
+
+    // Kubernetes observe_member failure falls back to cluster Service (None).
+    let failing = FakeRuntimeDriver::default();
+    assert_eq!(
+        verify_live_pod_ip(Some(&failing), "dev-sandboxes", "env-123", &record).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn verify_live_pod_ip_accepts_verified_claim_probe_and_rejects_mismatched() {
+    let record = current_claim_record();
+    let valid = FakeRuntimeDriver {
+        probe: current_claim_probe(),
+        ..FakeRuntimeDriver::default()
+    };
+    assert_eq!(
+        verify_live_pod_ip(Some(&valid), "dev-sandboxes", "env-123", &record).await,
+        Some("10.92.2.88".to_owned())
+    );
+
+    let mut wrong_uid = current_claim_probe();
+    wrong_uid.pod_uid = "uid-recycled".to_owned();
+    let mut wrong_ip = current_claim_probe();
+    wrong_ip.pod_ip = "10.92.2.99".to_owned();
+    let mut wrong_name = current_claim_probe();
+    wrong_name.pod_name = "sandbox-other".to_owned();
+    let mut not_ready = current_claim_probe();
+    not_ready.claim_ready = false;
+    let mut not_running = current_claim_probe();
+    not_running.pod_phase = "Pending".to_owned();
+
+    for bad_probe in [wrong_uid, wrong_ip, wrong_name, not_ready, not_running] {
+        let driver = FakeRuntimeDriver {
+            probe: bad_probe,
+            ..FakeRuntimeDriver::default()
+        };
+        assert_eq!(
+            verify_live_pod_ip(Some(&driver), "dev-sandboxes", "env-123", &record).await,
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn verify_live_pod_ip_for_uid_requires_exact_expected_pod_uid() {
+    let record = current_direct_record();
+    let valid = FakeRuntimeDriver {
+        member_facts: std::sync::Mutex::new(Some(current_direct_member())),
+        ..FakeRuntimeDriver::default()
+    };
+    assert_eq!(
+        verify_live_pod_ip_for_uid(
+            Some(&valid),
+            "dev-sandboxes",
+            "env-123",
+            "uid-live-1",
+            &record,
+        )
+        .await,
+        Some("10.92.2.45".to_owned())
+    );
+    assert_eq!(
+        verify_live_pod_ip_for_uid(
+            Some(&valid),
+            "dev-sandboxes",
+            "env-123",
+            "uid-older-relay",
+            &record,
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        verify_live_pod_ip_for_uid(Some(&valid), "dev-sandboxes", "env-123", "", &record).await,
+        None
+    );
+}
+
+#[test]
+fn daemon_session_error_preserves_runtime_failed_precondition_without_upgrade_hint() {
+    let cases = [
+        (
+            "session session-0193f12a-0000-7000-8000-000000000001 is not a PTY session",
+            "environment session is not a PTY session",
+        ),
+        (
+            "session is not a PTY session",
+            "environment session is not a PTY session",
+        ),
+        (
+            "older terminal output is unavailable; retained history starts at 4096; opt in to history gaps or resume from that cursor",
+            "older terminal output is unavailable; retained history starts at 4096; opt in to history gaps or resume from that cursor",
+        ),
+        (
+            "input at offset 128 would skip bytes: the session has written its stream to 64",
+            "input at offset 128 would skip bytes: the session has written its stream to 64",
+        ),
+        (
+            "session session-1 is not accepting input",
+            "environment session is not accepting input",
+        ),
+        (
+            "session session-1 stopped while accepting input",
+            "environment session stopped while accepting input",
+        ),
+        (
+            "the desktop's session takes no input",
+            "the desktop's session takes no input",
+        ),
+        (
+            "the browser's session takes no input",
+            "the browser's session takes no input",
+        ),
+        (
+            "session session-1 is not accepting resize requests",
+            "environment session is not accepting resize requests",
+        ),
+        (
+            "session session-1 stopped while resizing",
+            "environment session stopped while resizing",
+        ),
+        (
+            "session session-1 has no controllable process",
+            "environment session has no controllable process",
+        ),
+        (
+            "platform managed control requires its original incarnation and guardian",
+            "environment session is platform-managed and cannot take this request",
+        ),
+    ];
+
+    for (raw, expected) in cases {
+        let error = daemon_session_error(tonic::Status::failed_precondition(raw));
+        match error {
+            AppError::Precondition(message) => {
+                assert_eq!(message.as_ref(), expected, "raw status: {raw}");
+                assert!(
+                    !message.contains("cw daemon repair") && !message.contains("upgrade"),
+                    "runtime precondition must not ask for daemon repair: {message}"
+                );
+            }
+            other => panic!("expected Precondition for {raw:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn daemon_session_error_redacts_unrecognized_failed_precondition_and_keeps_unimplemented_upgrade() {
+    let private_cases = [
+        "/home/codewire/.codewire is a directory with mode 0775",
+        "workload-chosen-text-not-for-callers",
+        "older terminal output is unavailable; retained history starts at /etc/passwd; opt in to history gaps or resume from that cursor",
+        "input at offset /etc/passwd would skip bytes: the session has written its stream to 64",
+        "session /etc/passwd is not a PTY session",
+    ];
+    for raw in private_cases {
+        let error = daemon_session_error(tonic::Status::failed_precondition(raw));
+        match &error {
+            AppError::Precondition(message) => {
+                assert_eq!(message.as_ref(), SESSION_PRECONDITION_FAILED, "raw: {raw}");
+                assert!(!message.contains("cw daemon repair"));
+                assert!(!message.contains("upgrade"));
+            }
+            other => panic!("expected fallback Precondition for {raw:?}, got {other:?}"),
+        }
+        assert!(
+            !format!("{error:?}").contains(raw),
+            "raw daemon text leaked: {raw}"
+        );
+    }
+
+    let unimplemented = daemon_session_error(tonic::Status::unimplemented("private-method-name"));
+    assert!(matches!(
+        &unimplemented,
+        AppError::Precondition(message) if message.as_ref() == DAEMON_UPGRADE_REQUIRED
+    ));
+    assert!(!format!("{unimplemented:?}").contains("private-method-name"));
+
+    let refused_store = daemon_session_error(tonic::Status::data_loss("private-store-path"));
+    assert!(matches!(
+        &refused_store,
+        AppError::Precondition(message) if message.as_ref() == SESSION_STORE_REFUSED
+    ));
+    assert!(!format!("{refused_store:?}").contains("private-store-path"));
+}
+
+const TEST_DAEMON_TOKEN: &str = "synthetic-daemon-precondition-token";
+
+struct LiveDaemonHarness {
+    channel: Channel,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+    _temp: tempfile::TempDir,
+}
+
+impl LiveDaemonHarness {
+    async fn spawn(runtime_state: codewire_daemon::service::DaemonRuntimeState) -> Self {
+        use codewire_daemon::{Config, DaemonAuthToken, server};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_stream::wrappers::TcpListenerStream;
+
+        let temp = tempfile::tempdir().expect("daemon tempdir");
+        let workspace_root = temp.path().join("workspace");
+        let home_root = temp.path().join("home");
+        std::fs::create_dir_all(&workspace_root).expect("workspace root");
+        std::fs::create_dir_all(&home_root).expect("home root");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("daemon listener");
+        let address = listener.local_addr().expect("daemon address");
+        let config = Config {
+            interception: None,
+            listen_addr: address.to_string(),
+            workspace_root,
+            home_root,
+            mount_roots: Vec::new(),
+            file_roots: Vec::new(),
+            auth_token: DaemonAuthToken::new(TEST_DAEMON_TOKEN).expect("test token"),
+            process_execution: codewire_daemon::execution::ProcessExecution::Native,
+            credential_bridge: None,
+            managed_credential_clients: Default::default(),
+            host: None,
+            launch_projection: None,
+            session_working_dir: None,
+            sandbox_server_url: None,
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            server::serve_grpc_with_incoming_and_runtime_state(
+                config,
+                runtime_state,
+                TcpListenerStream::new(listener),
+                async {
+                    // Closing the sender also triggers graceful shutdown.
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .expect("serve test daemon");
+        });
+        let channel = Endpoint::from_shared(format!("http://{address}"))
+            .expect("daemon endpoint")
+            .connect()
+            .await
+            .expect("connect test daemon");
+        Self {
+            channel,
+            shutdown: Some(shutdown_tx),
+            task,
+            _temp: temp,
+        }
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            // Receiver may already be gone if the server exited on drop.
+            let _ = shutdown.send(());
+        }
+        self.task.await.expect("join test daemon");
+    }
+}
+
+#[tokio::test]
+async fn non_pty_resize_against_live_daemon_maps_to_session_precondition() {
+    use codewire_daemon::service::DaemonRuntimeState;
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let harness = LiveDaemonHarness::spawn(DaemonRuntimeState::ready()).await;
+    let mut client = v1::daemon_service_client::DaemonServiceClient::new(harness.channel.clone());
+    require_ready_daemon(
+        &mut client,
+        TEST_DAEMON_TOKEN,
+        &[DAEMON_CAPABILITY_SESSIONS, DAEMON_CAPABILITY_ATTACH],
+    )
+    .await
+    .expect("healthy daemon is ready");
+
+    let launched = client
+        .launch_session(
+            authorize(
+                v1::LaunchSessionRequest {
+                    command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+                    pty: false,
+                    ..Default::default()
+                },
+                TEST_DAEMON_TOKEN,
+            )
+            .expect("authorize launch"),
+        )
+        .await
+        .expect("launch non-PTY session")
+        .into_inner()
+        .session
+        .expect("launched session");
+
+    let (input_tx, input_rx) = mpsc::channel(8);
+    input_tx
+        .send(v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Attach(
+                v1::AttachSessionRequest {
+                    session_id: launched.session_id.clone(),
+                    output_offset: 0,
+                    ..Default::default()
+                },
+            )),
+        })
+        .await
+        .expect("queue attach");
+    let mut stream = client
+        .attach_session(
+            authorize(ReceiverStream::new(input_rx), TEST_DAEMON_TOKEN).expect("authorize"),
+        )
+        .await
+        .expect("open attach stream")
+        .into_inner();
+    let _initial = tokio::time::timeout(Duration::from_secs(5), stream.message())
+        .await
+        .expect("initial status deadline")
+        .expect("initial status frame");
+
+    input_tx
+        .send(v1::SessionAttachMessage {
+            payload: Some(v1::session_attach_message::Payload::Resize(
+                v1::ResizeRequest {
+                    width: 80,
+                    height: 24,
+                },
+            )),
+        })
+        .await
+        .expect("queue non-PTY resize");
+
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.message().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("stream closed without non-PTY resize error"),
+                Err(status) => return status,
+            }
+        }
+    })
+    .await
+    .expect("resize refusal deadline");
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+
+    let mapped = daemon_session_error(status);
+    assert!(
+        matches!(
+            &mapped,
+            AppError::Precondition(message)
+                if message.as_ref() == "environment session is not a PTY session"
+        ),
+        "expected non-PTY precondition, got {mapped:?}"
+    );
+
+    client
+        .stop_session(
+            authorize(
+                v1::StopSessionRequest {
+                    session_id: launched.session_id,
+                },
+                TEST_DAEMON_TOKEN,
+            )
+            .expect("authorize stop"),
+        )
+        .await
+        .expect("stop non-PTY session");
+
+    drop(input_tx);
+    drop(stream);
+    drop(client);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn require_ready_daemon_maps_unsupported_and_upgrade_required_to_daemon_upgrade() {
+    use codewire_daemon::service::DaemonRuntimeState;
+
+    let ready_harness = LiveDaemonHarness::spawn(DaemonRuntimeState::ready()).await;
+    let mut ready_client =
+        v1::daemon_service_client::DaemonServiceClient::new(ready_harness.channel.clone());
+    let unsupported = require_ready_daemon(
+        &mut ready_client,
+        TEST_DAEMON_TOKEN,
+        &["unsupported.capability.v99"],
+    )
+    .await
+    .expect_err("missing capability must fail");
+    assert!(
+        matches!(
+            &unsupported,
+            AppError::Precondition(message) if message.as_ref() == DAEMON_UPGRADE_REQUIRED
+        ),
+        "expected upgrade required for Unsupported, got {unsupported:?}"
+    );
+    drop(ready_client);
+    ready_harness.shutdown().await;
+
+    let upgrade_harness = LiveDaemonHarness::spawn(DaemonRuntimeState::new(
+        v1::DaemonState::UpgradeRequired,
+        "daemon upgrade required",
+        Vec::new(),
+    ))
+    .await;
+    let mut upgrade_client =
+        v1::daemon_service_client::DaemonServiceClient::new(upgrade_harness.channel.clone());
+    let upgrade_err = require_ready_daemon(
+        &mut upgrade_client,
+        TEST_DAEMON_TOKEN,
+        &[DAEMON_CAPABILITY_SESSIONS],
+    )
+    .await
+    .expect_err("UpgradeRequired must fail");
+    assert!(
+        matches!(
+            &upgrade_err,
+            AppError::Precondition(message) if message.as_ref() == DAEMON_UPGRADE_REQUIRED
+        ),
+        "expected upgrade required for UpgradeRequired, got {upgrade_err:?}"
+    );
+    drop(upgrade_client);
+    upgrade_harness.shutdown().await;
+}

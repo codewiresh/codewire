@@ -30,7 +30,7 @@ use super::proxy::{
     huma_error, resolve_running_sandbox_target, resolve_running_sandbox_target_for_repair,
 };
 #[cfg(test)]
-use crate::daemon_rpc::{DAEMON_CONNECT_TIMEOUT, send_app_ports};
+use crate::daemon_rpc::{DAEMON_CONNECT_TIMEOUT, SESSION_PRECONDITION_FAILED, send_app_ports};
 pub(crate) use crate::daemon_rpc::{
     DAEMON_CONTROL_TIMEOUT, DaemonRequestBudget, DaemonSuspend, SESSION_STORE_REFUSED, authorize,
     daemon_channel_for_endpoint, daemon_connect_failure, daemon_session_error,
@@ -981,12 +981,21 @@ mod tests {
             AppError::Precondition(message) if message.as_ref() == SESSION_STORE_REFUSED
         ));
         assert!(!format!("{error:?}").contains(private));
-        // An upgrade-required refusal and an unknown failure keep their meaning.
+        // An upgrade-required refusal, a runtime precondition refusal, and an
+        // unknown failure keep their meaning without leaking private text.
+        let unimplemented = daemon_session_error(tonic::Status::unimplemented(private));
         assert!(matches!(
-            daemon_session_error(tonic::Status::failed_precondition(private)),
+            &unimplemented,
             AppError::Precondition(message) if message.as_ref()
                 == "environment daemon upgrade is required; run `cw daemon repair`"
         ));
+        assert!(!format!("{unimplemented:?}").contains(private));
+        let precondition = daemon_session_error(tonic::Status::failed_precondition(private));
+        assert!(matches!(
+            &precondition,
+            AppError::Precondition(message) if message.as_ref() == SESSION_PRECONDITION_FAILED
+        ));
+        assert!(!format!("{precondition:?}").contains(private));
         assert!(matches!(
             daemon_session_error(tonic::Status::internal(private)),
             AppError::InternalMsg(message) if message.as_ref() == "environment session request failed"
