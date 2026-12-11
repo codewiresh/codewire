@@ -94,7 +94,11 @@ mod platform_credentials;
 mod platform_profiles;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod provider_login;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod proxy;
 pub(crate) use credential_input::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use proxy::{ProxyArgs, handle_proxy_command};
 mod labels;
 pub(crate) use labels::{LabelArgs, handle_label};
 pub(crate) mod mesh_peer;

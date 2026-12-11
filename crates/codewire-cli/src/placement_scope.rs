@@ -101,6 +101,8 @@ pub(crate) fn validate_placement_scope(
             command,
             Command::Interrupt(_) | Command::Steer(_) | Command::Msg(_) | Command::Inbox(_)
         );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let reads = reads || matches!(command, Command::Proxy(_));
     anyhow::ensure!(reads, "the {flag} flag does not apply to `cw {name}`");
     Ok(())
 }

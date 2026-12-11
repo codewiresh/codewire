@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 mod ca;
+pub mod connect;
 mod hello;
 mod serve;
 mod signed;

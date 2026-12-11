@@ -15,37 +15,37 @@ const SOURCE_METADATA_PAGE_SIZE: i32 = 100;
 const MAX_SOURCE_METADATA_PAGES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct ResolvedProfile {
-    pub(super) id: String,
-    pub(super) reference: String,
-    pub(super) revision: u64,
-    pub(super) profile_slots: BTreeSet<String>,
+pub(in crate::commands) struct ResolvedProfile {
+    pub(in crate::commands) id: String,
+    pub(in crate::commands) reference: String,
+    pub(in crate::commands) revision: u64,
+    pub(in crate::commands) profile_slots: BTreeSet<String>,
     /// The platform profile revision's Anthropic credential kind:
     /// "subscription_token", "sign_in", or empty for an API key or no
     /// Anthropic slot.
     #[serde(skip_serializing_if = "String::is_empty")]
-    pub(super) anthropic_form: String,
+    pub(in crate::commands) anthropic_form: String,
 }
 
 #[derive(Default)]
-pub(super) struct ResolvedSources {
-    pub(super) profile: Option<ResolvedProfile>,
-    pub(super) platform: Option<v1::PlatformSourceAuthority>,
+pub(in crate::commands) struct ResolvedSources {
+    pub(in crate::commands) profile: Option<ResolvedProfile>,
+    pub(in crate::commands) platform: Option<v1::PlatformSourceAuthority>,
     /// The selected secret project's name, for display only; the request
     /// carries the canonical reference.
-    pub(super) project_name: Option<String>,
-    pub(super) project_environment_name: Option<String>,
+    pub(in crate::commands) project_name: Option<String>,
+    pub(in crate::commands) project_environment_name: Option<String>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct SourceChanges {
+pub(in crate::commands) struct SourceChanges {
     project: bool,
     profile: bool,
     platform_scopes: bool,
 }
 
 impl SourceChanges {
-    pub(super) fn all() -> Self {
+    pub(in crate::commands) fn all() -> Self {
         Self {
             project: true,
             profile: true,
@@ -168,7 +168,7 @@ pub(super) async fn apply_create_sources(
 /// already in `spec`), then the store's default; `--no-profile` selects
 /// none, as a cloud create's `select_default_profile`. A failure to read the
 /// default fails the create; it never becomes "no profile".
-pub(super) async fn select_local_default_profile(
+pub(in crate::commands) async fn select_local_default_profile(
     spec: &mut ProjectSpec,
     no_profile: bool,
     output: OutputFormat,
@@ -659,7 +659,7 @@ fn canonical_reference(candidate: &Candidate) -> String {
 
 /// Resolve only explicitly changed fields. Retained references and immutable
 /// revisions are not refreshed by an unrelated source edit.
-pub(super) async fn resolve_requested_sources(
+pub(in crate::commands) async fn resolve_requested_sources(
     globals: &Globals,
     paths: &ResolvePaths,
     env: &impl config::Env,

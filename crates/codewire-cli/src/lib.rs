@@ -483,6 +483,12 @@ enum Command {
         long_about = "Manage network policies: which destinations an environment may reach.\n\nA network policy is named and reusable, and every edit makes a new revision. `open` (every public destination on any TCP port, the default), `web` (every public destination on TCP 22, 80 and 443) and `locked` (nothing) are built in. This is not `cw network`, which manages Mesh networks."
     )]
     Policy(PolicyArgs),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(
+        about = "Run host processes, shells, or containers behind Codewire's credential proxy",
+        long_about = "Run any command, shell, or container on this host behind Codewire's credential proxy.\n\nProvider credentials and host-bound secrets stay outside the child process behind a name-constrained TLS front door; the child receives per-session placeholders that die when the session ends."
+    )]
+    Proxy(ProxyArgs),
     #[command(
         about = "Show a cloud Sandbox's audit log: access, lifecycle, policy, refusals and credential use",
         long_about = "Show what happened to a cloud Sandbox and through it, newest first, grouped by day: who opened a terminal, SSH, exec, desktop or preview session and from where; created, started, stopped and resized it; changed its network policy; what its network policy refused; and which credentials it used. The last 7 days unless --since says otherwise; events are kept 90 days.\n\n  cw audit app\n  cw audit app --kind refused\n  cw audit app --since 24h --output json\n\nOwners and admins read every Sandbox's log; a member reads the logs of Sandboxes they can open. A local VM has no audit log; its refusals are in `cw --local policy log ENV`."
@@ -1110,6 +1116,8 @@ where
         Command::Credentials(args) => handle_credentials_command(&globals, args).await,
         Command::Identity(args) => handle_identity_command(&globals, args).await,
         Command::Policy(args) => handle_policy_command(&globals, args).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Command::Proxy(args) => handle_proxy_command(&globals, args).await,
         Command::Audit(args) => commands::audit::handle(&globals, args).await,
         Command::Fork(args) => handle_fork_command(&globals, args).await,
         Command::Snapshot(args) => handle_snapshot_command(&globals, args).await,

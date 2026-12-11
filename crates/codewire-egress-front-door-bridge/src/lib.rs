@@ -255,7 +255,7 @@ impl RouteTable {
 
     /// No route at all: a front door whose every bound host lost its route
     /// still starts, and refuses each by name (#6421).
-    pub(crate) fn unrouted() -> Self {
+    pub fn unrouted() -> Self {
         Self {
             routes: Vec::new(),
             suffixes: Vec::new(),

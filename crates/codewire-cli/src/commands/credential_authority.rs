@@ -192,7 +192,7 @@ pub(crate) async fn admit_existing_local_credential_authority() -> anyhow::Resul
 /// Reuse or start the authority for `store`. An authority still running on
 /// another backend was started under an earlier `local_credential_store`;
 /// it is stopped so the next start moves the stored values.
-async fn connect_configured_authority(
+pub(crate) async fn connect_configured_authority(
     config: &AuthorityRuntimeConfig,
     store: &AuthorityProtectedStore,
 ) -> anyhow::Result<LocalCredentialClient> {
@@ -467,7 +467,7 @@ fn resolve_local_credential_store(value: Option<&str>) -> anyhow::Result<Protect
 
 /// Clients reach the authority at its root's short socket directory (#2745);
 /// the authority itself prepares that directory before it binds.
-fn authority_config(root: PathBuf) -> anyhow::Result<AuthorityRuntimeConfig> {
+pub(crate) fn authority_config(root: PathBuf) -> anyhow::Result<AuthorityRuntimeConfig> {
     Ok(AuthorityRuntimeConfig {
         socket_dir: codewire_local_vmm::socket_dir::predicted(&root),
         root,

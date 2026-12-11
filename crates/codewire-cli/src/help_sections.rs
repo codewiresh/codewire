@@ -46,6 +46,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             "credentials",
             "secrets",
             "policy",
+            "proxy",
         ],
     ),
     HelpSection::everyday(

@@ -1859,6 +1859,46 @@ and credential cleanup. This remains synthetic hosted proof, not live GitHub or
 OpenBao acceptance. Git's fixture-only server helpers come from the existing
 pinned build image and are absent from production services images.
 
+### Host credential proxy (`cw proxy`)
+
+`cw proxy` runs any host process, interactive shell, container, or stdio MCP
+server behind the same name-constrained TLS front door, confined credential
+broker, and placeholder swap as a local VM or hosted Sandbox, without starting
+a VM:
+
+```sh
+cw proxy run   [--local|--cloud] [--profile PROFILE|--no-profile] [--secrets PROJECT[/ENV]] [--dry-run] [--trace] -- COMMAND...
+cw proxy shell [--local|--cloud] [--profile PROFILE|--no-profile] [--secrets PROJECT[/ENV]] [--dry-run] [--trace]
+cw proxy serve [--local|--cloud] [--profile PROFILE|--no-profile] [--secrets PROJECT[/ENV]] [--bind local|container] [--output json]
+```
+
+- **Selection and secret model:** identical to `cw create`. Storing a value or
+  credential never attaches it; plain application secrets arrive plain, and
+  host-bound secrets and provider credentials arrive as per-session `cwp1_`
+  placeholders swapped only at the front door.
+- **Local and cloud parity:** `--local`, `--cloud`, and mixed selections all
+  work through the existing local credential authority and owner-local platform
+  delegation (`OwnerLocalRuntimeAuthority` / `CredentialDelegationOpen`),
+  reusing the 600-second overlapping broker rotation.
+- **Transport and CA trust:** an explicit `HTTP CONNECT` listener gated by a
+  per-session `Proxy-Authorization` nonce routes bound hosts on port 443 to
+  `FrontDoor::accept_named` and raw-TCP-splices all other hosts untouched. Each
+  session writes `ca.pem` (for runtimes that append to system roots, such as
+  `NODE_EXTRA_CA_CERTS` and `DENO_CERT`) and `ca-bundle.pem` (system roots plus
+  `ca.pem`, for runtimes that replace system roots, such as `SSL_CERT_FILE`,
+  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, and
+  `AWS_CA_BUNDLE`).
+- **Host isolation:** agent logins (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+  Antigravity token file) and Git/SSH wiring (`SSH_AUTH_SOCK`,
+  `GIT_CONFIG_COUNT`) live in an ephemeral `0700` session directory that is
+  deleted on exit and never modifies `~/.claude`, `~/.codex`, or
+  `~/.gitconfig`.
+- **Trust boundary:** `cw proxy` keeps provider credentials and host-bound
+  secrets out of child environments, files, and logs, but does not isolate a
+  malicious same-UID process from the host. Use a Codewire VM or Sandbox for
+  OS and network confinement. The acceptance journey is
+  [`docs/journeys/host-proxy.md`](../journeys/host-proxy.md).
+
 ## Environment configuration and lifecycle
 
 Both placement adapters consume the same file, with explicit flags overriding

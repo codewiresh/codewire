@@ -51,7 +51,7 @@ pub(crate) mod setup_logs;
 mod snapshot_create;
 use snapshot_create::create_from_snapshot;
 mod snapshot_restore;
-mod sources;
+pub(in crate::commands) mod sources;
 mod unsupported_options;
 pub(crate) use profile::require_native_agent_profile;
 
