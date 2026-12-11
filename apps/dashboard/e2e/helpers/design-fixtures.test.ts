@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
+import "@playwright/test";
+import type playwrightConfig from "../../playwright.config";
 import {
   designFixtureSpecPattern,
   designFixtureSpecs,
@@ -57,6 +61,34 @@ test("fixture specs stay stateless so design-fixtures projects can run fullyPara
       source(name),
       /\btest\.(?:describe\.serial|beforeAll|afterAll)\b/,
       `${name} shares state across tests and cannot run fullyParallel`,
+    );
+  }
+});
+
+test("Playwright discovery stays inside apps/dashboard/e2e and never walks target/ (#6573)", async () => {
+  const e2eDir = path.resolve(fileURLToPath(e2e));
+  const repoTargetDir = path.resolve(e2eDir, "../../../target");
+  const previousOrigin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  process.env.CODEWIRE_DESIGN_ORIGIN = "http://127.0.0.1:4174";
+  let config: typeof playwrightConfig;
+  try {
+    const configUrl = new URL("../../playwright.config.ts", import.meta.url).href;
+    const loaded = await import(configUrl) as { default: typeof playwrightConfig };
+    config = loaded.default;
+  } finally {
+    if (previousOrigin === undefined) delete process.env.CODEWIRE_DESIGN_ORIGIN;
+    else process.env.CODEWIRE_DESIGN_ORIGIN = previousOrigin;
+  }
+  assert.equal(path.resolve(config.testDir ?? ""), e2eDir);
+  const projectNames = (config.projects ?? []).map((project) => project.name);
+  assert.ok(projectNames.includes("design-fixtures-desktop"));
+  assert.ok(projectNames.includes("design-fixtures-mobile"));
+  for (const project of config.projects ?? []) {
+    const projectTestDir = path.resolve(project.testDir ?? config.testDir ?? "");
+    assert.equal(projectTestDir, e2eDir, `project ${project.name} walks outside apps/dashboard/e2e`);
+    assert.ok(
+      path.relative(projectTestDir, repoTargetDir).startsWith(".."),
+      `project ${project.name} testDir encompasses target/`,
     );
   }
 });

@@ -6,6 +6,7 @@ import { designFixtureMobileTag, designFixtureSpecPattern } from "./e2e/helpers/
 import { mobileLayoutSpecPattern } from "./e2e/helpers/mobile-layout";
 
 const dashboardDir = path.dirname(fileURLToPath(import.meta.url));
+const e2eDir = path.join(dashboardDir, "e2e");
 const repoRoot = path.resolve(dashboardDir, "../..");
 const dashboardUrl = (process.env.PLAYWRIGHT_BASE_URL || "http://127.0.0.1:5173").replace(/\/$/, "");
 const designOrigin = (process.env.CODEWIRE_DESIGN_ORIGIN || "http://127.0.0.1:4174").replace(/\/$/, "");
@@ -93,7 +94,11 @@ export default defineConfig({
   // every pull request that ran the web and the docs lanes together (#4835,
   // #4818, 2026-11-15). Nothing here reads that record.
   captureGitInfo: { commit: false, diff: false },
-  testDir: repoRoot,
+  // Keep discovery inside apps/dashboard/e2e so Playwright never walks build
+  // output (target/, .tmp/) while a concurrent cargo build removes temp
+  // directories (#6573). Playwright applies testIgnore only after walking
+  // testDir, so narrowing testDir is what prunes the walk.
+  testDir: e2eDir,
   globalSetup: skipSharedSetup ? undefined : path.join(dashboardDir, "e2e/global-setup.ts"),
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
