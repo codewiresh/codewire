@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::Args;
 use codewire_local_vmm::oci::streaming_pull::{
-    OciPullAuth, StreamingPullLimits, pull_and_unpack_image_disk_with_auth,
+    OciPullAuth, StreamingPullLimits, pull_and_unpack_image_disk_with_options,
 };
 use codewire_vmm_guest_probe::image_disk::parse_build_id_hex;
 use uuid::Uuid;
@@ -44,6 +44,10 @@ pub(crate) struct GuestOciPullArgs {
     /// Cluster DNS IPv4 address for the lockdown self-check.
     #[arg(long)]
     cluster_dns_ip: Option<Ipv4Addr>,
+    /// Optional literal IPv4:port of the in-cluster pull-through OCI mirror
+    /// used strictly for unauthenticated allowlisted public registries.
+    #[arg(long)]
+    oci_mirror_addr: Option<SocketAddrV4>,
     /// Optional non-secret username for a bound private registry credential (#5967).
     #[arg(long)]
     registry_username: Option<String>,
@@ -94,13 +98,14 @@ pub(crate) async fn run(args: GuestOciPullArgs) -> Result<()> {
     .await
     .context("establish image-pull egress tunnel")?;
 
-    let result = pull_and_unpack_image_disk_with_auth(
+    let result = pull_and_unpack_image_disk_with_options(
         &args.image,
         &args.image_dir,
         &args.scratch_file,
         build_id,
         StreamingPullLimits::HOSTED_DEFAULT,
         pull_auth,
+        args.oci_mirror_addr,
     )
     .await;
 

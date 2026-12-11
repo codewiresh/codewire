@@ -29,6 +29,17 @@ impl CompiledPolicy {
         Self::compile_document(document)
     }
 
+    /// Clones this compiled policy and adds one validated in-cluster OCI
+    /// pull-through mirror endpoint as a TCP-only platform peer. Used strictly
+    /// by `cw-egress` on Phase 1 `Assignment::ImagePull` streams; never on
+    /// unbound or bound workload policies.
+    pub fn with_image_pull_mirror(&self, mirror: SocketAddrV4) -> Result<Self, PolicyError> {
+        let validated = parse(&mirror.to_string())?;
+        let mut document = self.document.clone();
+        document.platform_peers.push(validated.to_string());
+        Self::compile_document(document)
+    }
+
     /// A broker's own bootstrap: the document its runner wrote, which may
     /// name platform peers. No workload's policy reaches this.
     pub fn compile_bootstrap(document: PolicyDocument) -> Result<Self, PolicyError> {
@@ -171,5 +182,43 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(forward.digest(), backward.digest());
+    }
+
+    #[test]
+    fn image_pull_mirror_allows_exact_tcp_mirror_while_blocking_other_private_targets() {
+        let base = CompiledPolicy::image_pull_https();
+        let mirror: SocketAddrV4 = "10.44.0.50:5000".parse().unwrap();
+        let with_mirror = base.with_image_pull_mirror(mirror).unwrap();
+        assert_ne!(with_mirror.digest(), base.digest());
+
+        let allowed = with_mirror.evaluate(&tcp("10.44.0.50", 5000));
+        assert!(allowed.is_allowed());
+        assert_eq!(allowed.rule_id.as_deref(), Some(PLATFORM_PEER_RULE_ID));
+
+        // Public HTTPS fallback stays allowed.
+        assert!(with_mirror.evaluate(&tcp("1.1.1.1", 443)).is_allowed());
+
+        // Different port, different private IP, metadata IP, or public non-443 stay denied.
+        for (address, port) in [
+            ("10.44.0.50", 5001),
+            ("10.44.0.50", 80),
+            ("10.44.0.51", 5000),
+            ("169.254.169.254", 80),
+            ("1.1.1.1", 80),
+        ] {
+            assert!(
+                !with_mirror.evaluate(&tcp(address, port)).is_allowed(),
+                "{address}:{port} must stay refused"
+            );
+        }
+
+        // Loopback, link-local, and port 0 mirrors are refused.
+        for refused in ["127.0.0.1:5000", "169.254.169.254:5000", "10.44.0.50:0"] {
+            assert!(
+                base.with_image_pull_mirror(refused.parse().unwrap())
+                    .is_err(),
+                "{refused}"
+            );
+        }
     }
 }

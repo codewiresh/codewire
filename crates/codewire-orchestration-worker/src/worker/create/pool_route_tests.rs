@@ -985,6 +985,7 @@ fn standard_and_gvisor_pools_route_independently_for_the_same_shape() {
             derp_addr: "derp.example.test=10.44.0.84:8443".into(),
             cluster_dns_ip: "10.44.0.10".into(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
         });
     cfg.runtime_config = Some(SandboxRuntimeConfig {
         default_profile: RUNTIME_PROFILE_STANDARD.into(),

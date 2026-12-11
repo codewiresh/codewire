@@ -46,6 +46,7 @@ fn test_hosted_egress() -> HostedEgressTemplate {
         derp_addr: "derp.example.invalid=10.44.0.30:8443".into(),
         cluster_dns_ip: "10.44.0.10".into(),
         udp_relay_peers: vec!["10.44.0.40:41641".into()],
+        oci_mirror_addr: None,
     }
 }
 

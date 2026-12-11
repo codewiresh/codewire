@@ -31,3 +31,6 @@ data:
   # codewire#5602: the `standard` workspace disk the template policies admit,
   # by exact reference; empty admits no standard template.
   CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE: ""
+  # codewire#7140: optional in-cluster pull-through OCI mirror IPv4:port
+  # admitted strictly on OciPull standard Pods; empty admits none.
+  CODEWIRE_OCI_MIRROR_ADDR: ""

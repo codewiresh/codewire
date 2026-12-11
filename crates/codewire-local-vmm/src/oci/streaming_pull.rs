@@ -12,6 +12,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::net::SocketAddrV4;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::Duration;
@@ -49,6 +50,17 @@ const OCI_LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 const OCI_LAYER_GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const OCI_LAYER_ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 const DOCKER_LAYER_GZIP: &str = "application/vnd.docker.image.rootfs.diff.tar.gzip";
+
+/// Public OCI registries mirrored by the optional in-cluster pull-through
+/// cache (`codewire-oci-mirror`). Private or unallowlisted registries always
+/// dial upstream directly over HTTPS.
+pub const MIRRORED_PUBLIC_REGISTRIES: [&str; 5] = [
+    "docker.io",
+    "ghcr.io",
+    "quay.io",
+    "gcr.io",
+    "registry.k8s.io",
+];
 
 /// Default hosted arbitrary-OCI bounds (`docs/dev/STANDARD-ARBITRARY-OCI-IMAGES.md`).
 pub const HOSTED_MAX_LAYERS: usize = 128;
@@ -188,8 +200,26 @@ impl RegistryAuthHeader {
     }
 }
 
+struct PullEndpoint {
+    base: Url,
+    repository: String,
+    via_mirror: bool,
+}
+
+struct ResolvedPullPlan {
+    endpoint: PullEndpoint,
+    auth_header: Option<RegistryAuthHeader>,
+    manifest_digest: Sha256Digest,
+    layers: Vec<ResolvedDescriptor>,
+    diff_ids: Vec<Sha256Digest>,
+    config_bytes: Vec<u8>,
+    total_compressed: u64,
+}
+
 struct PullClient {
     client: Client,
+    mirror_client: Option<Client>,
+    oci_mirror_addr: Option<SocketAddrV4>,
     architecture: OciArchitecture,
     limits: StreamingPullLimits,
     base_override: Option<Url>,
@@ -201,10 +231,24 @@ impl PullClient {
     fn new(
         limits: StreamingPullLimits,
         auth: Option<OciPullAuth>,
+        oci_mirror_addr: Option<SocketAddrV4>,
     ) -> Result<Self, StreamingPullError> {
         let ca_der = auth.as_ref().and_then(|a| a.extra_ca_der.as_deref());
+        // Private authenticated pulls never consult the shared public mirror.
+        let validated_mirror = if auth.is_none() {
+            oci_mirror_addr
+                .and_then(|addr| codewire_egress_policy::platform_peer(&addr.to_string()).ok())
+        } else {
+            None
+        };
+        let mirror_client = match validated_mirror {
+            Some(_) => Some(registry_client_with_ca(false, limits.read_timeout, None)?),
+            None => None,
+        };
         Ok(Self {
             client: registry_client_with_ca(true, limits.read_timeout, ca_der)?,
+            mirror_client,
+            oci_mirror_addr: validated_mirror,
             architecture: OciArchitecture::native()?,
             limits,
             base_override: None,
@@ -229,14 +273,64 @@ impl PullClient {
         limits: StreamingPullLimits,
         auth: Option<OciPullAuth>,
     ) -> Result<Self, StreamingPullError> {
+        Self::for_test_with_mirror(base, architecture, limits, auth, None)
+    }
+
+    #[cfg(test)]
+    fn for_test_with_mirror(
+        base: Url,
+        architecture: OciArchitecture,
+        limits: StreamingPullLimits,
+        auth: Option<OciPullAuth>,
+        oci_mirror_addr: Option<SocketAddrV4>,
+    ) -> Result<Self, StreamingPullError> {
+        let mirror = if auth.is_none() {
+            oci_mirror_addr
+        } else {
+            None
+        };
+        let mirror_client = match mirror {
+            Some(_) => Some(registry_client_with_ca(false, limits.read_timeout, None)?),
+            None => None,
+        };
         Ok(Self {
             client: registry_client_with_ca(false, limits.read_timeout, None)?,
+            mirror_client,
+            oci_mirror_addr: mirror,
             architecture,
             limits,
             base_override: Some(base),
             allow_plain_http: true,
             auth,
         })
+    }
+
+    fn http_client(&self, via_mirror: bool) -> &Client {
+        if via_mirror {
+            self.mirror_client.as_ref().unwrap_or(&self.client)
+        } else {
+            &self.client
+        }
+    }
+
+    fn mirror_endpoint(
+        &self,
+        parsed: &RegistryReference,
+    ) -> Result<Option<PullEndpoint>, RegistryResolverError> {
+        let Some(mirror) = self.oci_mirror_addr else {
+            return Ok(None);
+        };
+        if self.auth.is_some() || !MIRRORED_PUBLIC_REGISTRIES.contains(&parsed.registry()) {
+            return Ok(None);
+        }
+        let base = Url::parse(&format!("http://{mirror}/"))
+            .map_err(|_| RegistryResolverError::UnsafeUrl)?;
+        validate_mirror_base_url(&base, mirror)?;
+        Ok(Some(PullEndpoint {
+            base,
+            repository: format!("{}/{}", parsed.registry(), parsed.repository()),
+            via_mirror: true,
+        }))
     }
 
     async fn pull_and_unpack(
@@ -247,25 +341,76 @@ impl PullClient {
         build_id: BuildId,
     ) -> Result<StreamingPullOutcome, StreamingPullError> {
         let parsed = RegistryReference::parse_normalized(image_ref)?;
+        let upstream = self.upstream_endpoint(&parsed)?;
+        let plan = if let Some(mirror) = self.mirror_endpoint(&parsed)? {
+            match self.resolve_plan(&parsed, mirror).await {
+                Ok(plan) => plan,
+                Err(error) if is_mirror_fallback_error(&error) => {
+                    eprintln!(
+                        "guest-oci-pull: OCI mirror unavailable for {} ({error}); falling back to direct HTTPS pull",
+                        parsed.canonical()
+                    );
+                    self.resolve_plan(&parsed, self.upstream_endpoint(&parsed)?)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            self.resolve_plan(&parsed, self.upstream_endpoint(&parsed)?)
+                .await?
+        };
+        self.unpack_plan(
+            &parsed,
+            plan,
+            &upstream,
+            image_dir,
+            scratch_file_path,
+            build_id,
+        )
+        .await
+    }
+
+    fn upstream_endpoint(
+        &self,
+        parsed: &RegistryReference,
+    ) -> Result<PullEndpoint, RegistryResolverError> {
         let base = match &self.base_override {
             Some(base) => base.clone(),
             None => parsed.distribution_base_url()?,
         };
         validate_transport_url(&base, self.allow_plain_http, true)?;
+        Ok(PullEndpoint {
+            base,
+            repository: parsed.repository().to_owned(),
+            via_mirror: false,
+        })
+    }
 
+    async fn resolve_plan(
+        &self,
+        parsed: &RegistryReference,
+        endpoint: PullEndpoint,
+    ) -> Result<ResolvedPullPlan, StreamingPullError> {
         let manifest_url = distribution_url(
-            &base,
-            parsed.repository(),
+            &endpoint.base,
+            &endpoint.repository,
             "manifests",
             parsed.manifest_reference(),
         )?;
-        let first = self.send_manifest(&manifest_url, None).await?;
+        let first = self
+            .send_manifest(&manifest_url, None, endpoint.via_mirror)
+            .await?;
         let (response, auth_header) = if first.status() == StatusCode::UNAUTHORIZED {
+            // The in-cluster public mirror serves unauthenticated pulls; never
+            // exchange credentials or follow plain-HTTP auth challenges for it.
+            if endpoint.via_mirror {
+                return Err(RegistryResolverError::AuthenticationFailed.into());
+            }
             let auth_header = self
-                .resolve_unauthorized_auth(first.headers(), parsed.repository())
+                .resolve_unauthorized_auth(first.headers(), &endpoint.repository)
                 .await?;
             let response = self
-                .send_manifest(&manifest_url, Some(&auth_header))
+                .send_manifest(&manifest_url, Some(&auth_header), false)
                 .await?;
             (response, Some(auth_header))
         } else {
@@ -280,13 +425,13 @@ impl PullClient {
             validate_index(&index)?;
             let selected = select_platform_manifest(&index, self.architecture)?;
             let selected_url = distribution_url(
-                &base,
-                parsed.repository(),
+                &endpoint.base,
+                &endpoint.repository,
                 "manifests",
                 selected.digest.as_str(),
             )?;
             let response = self
-                .send_manifest(&selected_url, auth_header.as_ref())
+                .send_manifest(&selected_url, auth_header.as_ref(), endpoint.via_mirror)
                 .await?;
             document = self
                 .admit_manifest_response(response, Some(&selected.digest), Some(&selected))
@@ -298,6 +443,29 @@ impl PullClient {
         let manifest = ImageManifest::from_reader(document.bytes.as_slice())
             .map_err(|_| RegistryResolverError::InvalidManifest)?;
         let (config_desc, layers) = validate_manifest(&manifest, &document.descriptor.media_type)?;
+        let total_compressed = self.validate_layer_limits(&layers)?;
+        let config_bytes = self
+            .fetch_small_blob(&endpoint, &config_desc, auth_header.as_ref())
+            .await?;
+        let diff_ids = validate_image_configuration(&config_bytes, self.architecture)?;
+        if diff_ids.len() != layers.len() {
+            return Err(RegistryResolverError::InvalidConfiguration.into());
+        }
+        Ok(ResolvedPullPlan {
+            endpoint,
+            auth_header,
+            manifest_digest: document.descriptor.digest,
+            layers,
+            diff_ids,
+            config_bytes,
+            total_compressed,
+        })
+    }
+
+    fn validate_layer_limits(
+        &self,
+        layers: &[ResolvedDescriptor],
+    ) -> Result<u64, StreamingPullError> {
         if layers.len() > self.limits.max_layers {
             return Err(StreamingPullError::TooManyLayers {
                 count: layers.len(),
@@ -305,7 +473,7 @@ impl PullClient {
             });
         }
         let mut total_compressed = 0_u64;
-        for layer in &layers {
+        for layer in layers {
             if layer.size > self.limits.max_compressed_layer_bytes {
                 return Err(StreamingPullError::CompressedLayerTooLarge {
                     bytes: layer.size,
@@ -325,31 +493,31 @@ impl PullClient {
                 });
             }
         }
+        Ok(total_compressed)
+    }
 
-        let config_bytes = self
-            .fetch_small_blob(
-                &base,
-                parsed.repository(),
-                &config_desc,
-                auth_header.as_ref(),
-            )
-            .await?;
-        let diff_ids = validate_image_configuration(&config_bytes, self.architecture)?;
-        if diff_ids.len() != layers.len() {
-            return Err(RegistryResolverError::InvalidConfiguration.into());
-        }
-
+    async fn unpack_plan(
+        &self,
+        parsed: &RegistryReference,
+        plan: ResolvedPullPlan,
+        upstream: &PullEndpoint,
+        image_dir: &Path,
+        scratch_file_path: &Path,
+        build_id: BuildId,
+    ) -> Result<StreamingPullOutcome, StreamingPullError> {
         let mut unpacker = StreamingImageDiskUnpacker::begin(image_dir, self.limits.unpack_limits)?;
         let mut scratch = open_scratch_file(scratch_file_path)?;
         let mut cleanup = ScratchCleanup(scratch_file_path.to_owned());
+        let mut upstream_auth: Option<RegistryAuthHeader> = None;
 
-        for (layer, diff_id) in layers.iter().zip(&diff_ids) {
+        for (layer, diff_id) in plan.layers.iter().zip(&plan.diff_ids) {
             let encoding = layer_encoding(&layer.media_type)?;
-            self.download_blob_to_file(
-                &base,
-                parsed.repository(),
+            self.download_layer_with_fallback(
+                &plan.endpoint,
+                plan.auth_header.as_ref(),
+                upstream,
+                &mut upstream_auth,
                 layer,
-                auth_header.as_ref(),
                 &mut scratch,
             )
             .await?;
@@ -379,31 +547,82 @@ impl PullClient {
         drop(scratch);
         cleanup.remove_now();
 
-        let manifest_sha256 = sha256_value(&document.descriptor.digest)?;
+        let manifest_sha256 = sha256_value(&plan.manifest_digest)?;
         let setup_arch = match self.architecture {
             OciArchitecture::Amd64 => SetupArchitecture::Amd64,
             OciArchitecture::Arm64 => SetupArchitecture::Arm64,
         };
         let total_uncompressed_bytes = unpacker.total_uncompressed_bytes();
         let image_disk_id =
-            unpacker.finish(&config_bytes, manifest_sha256, setup_arch, build_id)?;
+            unpacker.finish(&plan.config_bytes, manifest_sha256, setup_arch, build_id)?;
         Ok(StreamingPullOutcome {
             canonical_reference: parsed.canonical(),
             manifest_sha256,
             image_disk_id,
-            layer_count: layers.len(),
-            total_compressed_bytes: total_compressed,
+            layer_count: plan.layers.len(),
+            total_compressed_bytes: plan.total_compressed,
             total_uncompressed_bytes,
         })
+    }
+
+    async fn download_layer_with_fallback(
+        &self,
+        endpoint: &PullEndpoint,
+        auth: Option<&RegistryAuthHeader>,
+        upstream: &PullEndpoint,
+        upstream_auth: &mut Option<RegistryAuthHeader>,
+        descriptor: &ResolvedDescriptor,
+        scratch: &mut File,
+    ) -> Result<(), StreamingPullError> {
+        if !endpoint.via_mirror {
+            return self
+                .download_blob_to_file(endpoint, descriptor, auth, scratch)
+                .await;
+        }
+        scratch.set_len(0)?;
+        scratch.seek(SeekFrom::Start(0))?;
+        match self
+            .download_blob_once(endpoint, descriptor, None, scratch)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_mirror_fallback_error(&error) => {
+                eprintln!(
+                    "guest-oci-pull: OCI mirror blob {} failed ({error}); falling back to direct HTTPS pull",
+                    descriptor.digest
+                );
+                if upstream_auth.is_none() {
+                    let blob_url = distribution_url(
+                        &upstream.base,
+                        &upstream.repository,
+                        "blobs",
+                        descriptor.digest.as_str(),
+                    )?;
+                    let probe = self
+                        .send_blob(&blob_url, None, self.limits.document_timeout, false)
+                        .await?;
+                    if probe.status() == StatusCode::UNAUTHORIZED {
+                        *upstream_auth = Some(
+                            self.resolve_unauthorized_auth(probe.headers(), &upstream.repository)
+                                .await?,
+                        );
+                    }
+                }
+                self.download_blob_to_file(upstream, descriptor, upstream_auth.as_ref(), scratch)
+                    .await
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn send_manifest(
         &self,
         url: &Url,
         auth: Option<&RegistryAuthHeader>,
+        via_mirror: bool,
     ) -> Result<Response, RegistryResolverError> {
         let mut request = self
-            .client
+            .http_client(via_mirror)
             .get(url.clone())
             .header(ACCEPT, MANIFEST_ACCEPT)
             .timeout(self.limits.document_timeout);
@@ -584,19 +803,12 @@ impl PullClient {
 
     async fn fetch_small_blob(
         &self,
-        base: &Url,
-        repository: &str,
+        endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
     ) -> Result<Vec<u8>, RegistryResolverError> {
         let response = self
-            .open_blob_response(
-                base,
-                repository,
-                descriptor,
-                auth,
-                self.limits.document_timeout,
-            )
+            .open_blob_response(endpoint, descriptor, auth, self.limits.document_timeout)
             .await?;
         let bytes = bounded_response_body(response, MAXIMUM_DOCUMENT_BYTES).await?;
         if bytes.len() as u64 != descriptor.size {
@@ -611,8 +823,7 @@ impl PullClient {
 
     async fn download_blob_to_file(
         &self,
-        base: &Url,
-        repository: &str,
+        endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
         scratch: &mut File,
@@ -622,7 +833,7 @@ impl PullClient {
             scratch.set_len(0)?;
             scratch.seek(SeekFrom::Start(0))?;
             match self
-                .download_blob_once(base, repository, descriptor, auth, scratch)
+                .download_blob_once(endpoint, descriptor, auth, scratch)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -638,14 +849,13 @@ impl PullClient {
 
     async fn download_blob_once(
         &self,
-        base: &Url,
-        repository: &str,
+        endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
         scratch: &mut File,
     ) -> Result<(), StreamingPullError> {
         let response = self
-            .open_blob_response(base, repository, descriptor, auth, self.limits.pull_timeout)
+            .open_blob_response(endpoint, descriptor, auth, self.limits.pull_timeout)
             .await?;
         let mut stream = response.bytes_stream();
         let mut written = 0_u64;
@@ -675,14 +885,20 @@ impl PullClient {
 
     async fn open_blob_response(
         &self,
-        base: &Url,
-        repository: &str,
+        endpoint: &PullEndpoint,
         descriptor: &ResolvedDescriptor,
         auth: Option<&RegistryAuthHeader>,
         timeout: Duration,
     ) -> Result<Response, RegistryResolverError> {
-        let mut url = distribution_url(base, repository, "blobs", descriptor.digest.as_str())?;
-        let mut response = self.send_blob(&url, auth, timeout).await?;
+        let mut url = distribution_url(
+            &endpoint.base,
+            &endpoint.repository,
+            "blobs",
+            descriptor.digest.as_str(),
+        )?;
+        let mut response = self
+            .send_blob(&url, auth, timeout, endpoint.via_mirror)
+            .await?;
         for _ in 0..MAXIMUM_REDIRECTS {
             if response.status().is_redirection() {
                 let location = response
@@ -694,8 +910,8 @@ impl PullClient {
                     .join(location)
                     .map_err(|_| RegistryResolverError::UnsafeRedirect)?;
                 validate_transport_url(&url, self.allow_plain_http, false)?;
-                // Never forward Authorization headers to CDN redirect targets.
-                response = self.send_blob(&url, None, timeout).await?;
+                // Never forward Authorization headers or mirror plain-HTTP allowance to redirect targets.
+                response = self.send_blob(&url, None, timeout, false).await?;
                 continue;
             }
             break;
@@ -723,8 +939,12 @@ impl PullClient {
         url: &Url,
         auth: Option<&RegistryAuthHeader>,
         timeout: Duration,
+        via_mirror: bool,
     ) -> Result<Response, RegistryResolverError> {
-        let mut request = self.client.get(url.clone()).timeout(timeout);
+        let mut request = self
+            .http_client(via_mirror)
+            .get(url.clone())
+            .timeout(timeout);
         if let Some(auth) = auth {
             request = request.header(AUTHORIZATION, auth.header_value()?);
         }
@@ -789,7 +1009,31 @@ pub async fn pull_and_unpack_image_disk_with_auth(
     limits: StreamingPullLimits,
     auth: Option<OciPullAuth>,
 ) -> Result<StreamingPullOutcome, StreamingPullError> {
-    let client = PullClient::new(limits, auth)?;
+    pull_and_unpack_image_disk_with_options(
+        image_ref,
+        image_dir,
+        scratch_file_path,
+        build_id,
+        limits,
+        auth,
+        None,
+    )
+    .await
+}
+
+/// [`pull_and_unpack_image_disk_with_auth`] with an optional in-cluster
+/// pull-through OCI mirror address used strictly for unauthenticated pulls
+/// from [`MIRRORED_PUBLIC_REGISTRIES`], with automatic fallback to upstream HTTPS.
+pub async fn pull_and_unpack_image_disk_with_options(
+    image_ref: &str,
+    image_dir: &Path,
+    scratch_file_path: &Path,
+    build_id: BuildId,
+    limits: StreamingPullLimits,
+    auth: Option<OciPullAuth>,
+    oci_mirror_addr: Option<SocketAddrV4>,
+) -> Result<StreamingPullOutcome, StreamingPullError> {
+    let client = PullClient::new(limits, auth, oci_mirror_addr)?;
     tokio::time::timeout(
         limits.pull_timeout,
         client.pull_and_unpack(image_ref, image_dir, scratch_file_path, build_id),
@@ -806,13 +1050,35 @@ pub async fn verify_private_manifest_head(
     auth: OciPullAuth,
     limits: StreamingPullLimits,
 ) -> Result<(), StreamingPullError> {
-    let client = PullClient::new(limits, Some(auth))?;
+    let client = PullClient::new(limits, Some(auth), None)?;
     tokio::time::timeout(
         limits.document_timeout,
         client.verify_manifest_head(image_ref),
     )
     .await
     .map_err(|_| StreamingPullError::Timeout)?
+}
+
+fn validate_mirror_base_url(
+    url: &Url,
+    pinned_mirror: SocketAddrV4,
+) -> Result<(), RegistryResolverError> {
+    let expected_host = pinned_mirror.ip().to_string();
+    if url.scheme() != "http"
+        || url.host_str() != Some(expected_host.as_str())
+        || url.port() != Some(pinned_mirror.port())
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(RegistryResolverError::UnsafeUrl);
+    }
+    Ok(())
+}
+
+fn is_mirror_fallback_error(error: &StreamingPullError) -> bool {
+    matches!(error, StreamingPullError::Registry(_))
 }
 
 fn open_scratch_file(path: &Path) -> io::Result<File> {
@@ -1074,5 +1340,180 @@ mod tests {
             err,
             StreamingPullError::CompressedLayerTooLarge { .. }
         ));
+    }
+
+    async fn mount_single_layer_image(server: &MockServer, repo_path: &str, tag: &str) {
+        let layer_tar = tar_file("etc/mirror-marker", b"ok\n");
+        let layer_gz = gzip(&layer_tar);
+        let layer_digest = sha256_str(&layer_gz);
+        let layer_diff = sha256_str(&layer_tar);
+        let config = serde_json::to_vec(&json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "rootfs": { "type": "layers", "diff_ids": [layer_diff] }
+        }))
+        .unwrap();
+        let config_digest = sha256_str(&config);
+        let manifest = serde_json::to_vec(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_MANIFEST,
+            "config": {
+                "mediaType": OCI_CONFIG,
+                "digest": config_digest,
+                "size": config.len()
+            },
+            "layers": [{
+                "mediaType": OCI_LAYER_GZIP,
+                "digest": layer_digest,
+                "size": layer_gz.len()
+            }]
+        }))
+        .unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/v2/{repo_path}/manifests/{tag}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_MANIFEST)
+                    .insert_header("docker-content-digest", sha256_str(&manifest))
+                    .set_body_bytes(manifest),
+            )
+            .mount(server)
+            .await;
+        for (digest, body) in [(&config_digest, config), (&layer_digest, layer_gz)] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{repo_path}/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn public_pull_uses_mirror_prefix_and_falls_back_on_mirror_failure() {
+        let upstream = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        let mirror_addr: SocketAddrV4 = match mirror.address() {
+            std::net::SocketAddr::V4(v4) => *v4,
+            other => panic!("expected IPv4 mock server, got {other}"),
+        };
+        let upstream_base = Url::parse(&format!("{}/", upstream.uri())).unwrap();
+
+        mount_single_layer_image(&mirror, "docker.io/library/alpine", "3.21").await;
+        let client = PullClient::for_test_with_mirror(
+            upstream_base.clone(),
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+            None,
+            Some(mirror_addr),
+        )
+        .unwrap();
+        let image_dir = tempfile::tempdir().unwrap();
+        let scratch_dir = tempfile::tempdir().unwrap();
+        let outcome = client
+            .pull_and_unpack(
+                "alpine:3.21",
+                image_dir.path(),
+                &scratch_dir.path().join("layer.scratch"),
+                [0x22; 16],
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.canonical_reference, "docker.io/library/alpine:3.21");
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+        assert!(!mirror.received_requests().await.unwrap().is_empty());
+
+        // When mirror returns 502, pull transparently falls back to upstream.
+        let broken_mirror = MockServer::start().await;
+        let broken_addr: SocketAddrV4 = match broken_mirror.address() {
+            std::net::SocketAddr::V4(v4) => *v4,
+            other => panic!("expected IPv4 mock server, got {other}"),
+        };
+        Mock::given(method("GET"))
+            .and(path("/v2/docker.io/library/alpine/manifests/3.21"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&broken_mirror)
+            .await;
+        mount_single_layer_image(&upstream, "library/alpine", "3.21").await;
+        let fallback_client = PullClient::for_test_with_mirror(
+            upstream_base,
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+            None,
+            Some(broken_addr),
+        )
+        .unwrap();
+        let fallback_dir = tempfile::tempdir().unwrap();
+        let fallback_outcome = fallback_client
+            .pull_and_unpack(
+                "alpine:3.21",
+                fallback_dir.path(),
+                &scratch_dir.path().join("fallback.scratch"),
+                [0x33; 16],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_outcome.canonical_reference,
+            "docker.io/library/alpine:3.21"
+        );
+        assert!(!upstream.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_auth_and_non_allowlisted_registries_never_use_mirror() {
+        let upstream = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        let mirror_addr: SocketAddrV4 = match mirror.address() {
+            std::net::SocketAddr::V4(v4) => *v4,
+            other => panic!("expected IPv4 mock server, got {other}"),
+        };
+        let upstream_base = Url::parse(&format!("{}/", upstream.uri())).unwrap();
+
+        mount_single_layer_image(&upstream, "library/alpine", "3.21").await;
+        let auth_client = PullClient::for_test_with_mirror(
+            upstream_base.clone(),
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+            Some(OciPullAuth {
+                username: "user".to_owned(),
+                secret: Zeroizing::new("cwp1_0000000000000001".to_owned()),
+                extra_ca_der: None,
+            }),
+            Some(mirror_addr),
+        )
+        .unwrap();
+        let dir1 = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        auth_client
+            .pull_and_unpack(
+                "alpine:3.21",
+                dir1.path(),
+                &scratch.path().join("auth.scratch"),
+                [0x44; 16],
+            )
+            .await
+            .unwrap();
+        assert!(mirror.received_requests().await.unwrap().is_empty());
+
+        mount_single_layer_image(&upstream, "team/custom", "1.0").await;
+        let custom_client = PullClient::for_test_with_mirror(
+            upstream_base,
+            OciArchitecture::Amd64,
+            StreamingPullLimits::HOSTED_DEFAULT,
+            None,
+            Some(mirror_addr),
+        )
+        .unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        custom_client
+            .pull_and_unpack(
+                "registry.example.com/team/custom:1.0",
+                dir2.path(),
+                &scratch.path().join("custom.scratch"),
+                [0x55; 16],
+            )
+            .await
+            .unwrap();
+        assert!(mirror.received_requests().await.unwrap().is_empty());
     }
 }

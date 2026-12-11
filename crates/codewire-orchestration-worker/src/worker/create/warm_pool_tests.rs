@@ -379,6 +379,7 @@ fn broker_egress() -> crate::sandbox::template::HostedEgressTemplate {
         derp_addr: "derp.codewire-dev.sh=10.44.0.84:8443".into(),
         cluster_dns_ip: "10.44.0.10".into(),
         udp_relay_peers: vec!["198.51.100.35:41641".into()],
+        oci_mirror_addr: None,
     }
 }
 

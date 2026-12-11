@@ -1265,6 +1265,7 @@ mod tests {
                     cluster_dns_ip: "10.96.0.10".to_owned(),
                     fence_revision: "rev-1".to_owned(),
                     udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
                     gateway: crate::sandbox::template::GatewayPeer {
                         namespace: "envoy-gateway-system".to_owned(),
                         gateway_name: "codewire-public".to_owned(),

@@ -738,6 +738,7 @@ async fn ensure_pre_bind_access_for_create_defers_direct_udp_in_broker_standard_
                     derp_addr: "derp.example.invalid=10.0.0.3:443".into(),
                     cluster_dns_ip: "10.96.0.10".into(),
                     udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
                 })
             } else {
                 HostedEgress::default()

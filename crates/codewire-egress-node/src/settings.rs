@@ -1,7 +1,7 @@
 //! cw-egress's node settings (#4000), read once at start. A value that is
 //! missing or does not parse stops cw-egress before it serves anything.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,6 +24,10 @@ pub const NODE_TOKEN_PATH: &str = "CODEWIRE_EGRESS_NODE_TOKEN_PATH";
 /// deployment; empty refuses none beyond the fixed ranges. A prefix is at most
 /// a /24 or a /48, with no bits past its length.
 pub const REFUSED_ADDRESSES: &str = "CODEWIRE_EGRESS_REFUSED_ADDRESSES";
+/// Optional literal IPv4:port of the in-cluster pull-through OCI mirror
+/// (e.g. `10.44.0.50:5000`), allowed strictly on Phase 1 `Assignment::ImagePull`
+/// streams and never on unbound or bound workload streams.
+pub const OCI_MIRROR_ADDR: &str = "CODEWIRE_EGRESS_OCI_MIRROR_ADDR";
 
 #[derive(Debug)]
 pub struct NodeSettings {
@@ -33,6 +37,7 @@ pub struct NodeSettings {
     pub node_token_path: PathBuf,
     pub drain: Duration,
     pub refused: HostAddressSet,
+    pub oci_mirror_addr: Option<SocketAddrV4>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -51,6 +56,8 @@ pub enum SettingsError {
     RefusedAddress { entry: String, reason: PrefixError },
     #[error("{REFUSED_ADDRESSES}: {0}")]
     TooManyRefused(HostAddressError),
+    #[error("{OCI_MIRROR_ADDR} must be a literal non-loopback IPv4:port: {0}")]
+    OciMirrorAddress(String),
 }
 
 impl NodeSettings {
@@ -90,6 +97,14 @@ impl NodeSettings {
                 url: url_port,
             });
         }
+        let oci_mirror_addr = value(OCI_MIRROR_ADDR)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| {
+                codewire_egress_policy::platform_peer(&raw)
+                    .map_err(|_| SettingsError::OciMirrorAddress(raw))
+            })
+            .transpose()?;
         Ok(Self {
             orchestration_url,
             orchestration_address,
@@ -98,6 +113,7 @@ impl NodeSettings {
             drain: drain_deadline(value(DRAIN_SECONDS).as_deref())?,
             refused: HostAddressSet::with_prefixes([], refused)
                 .map_err(SettingsError::TooManyRefused)?,
+            oci_mirror_addr,
         })
     }
 }
@@ -289,5 +305,36 @@ mod tests {
             settings(&over).unwrap_err().to_string(),
             "CODEWIRE_EGRESS_REFUSED_ADDRESSES: 65 network public entries, over the cap of 64"
         );
+    }
+
+    #[test]
+    fn oci_mirror_addr_is_optional_and_refuses_invalid_targets() {
+        assert_eq!(settings(&BASE).unwrap().oci_mirror_addr, None);
+        assert_eq!(
+            settings(&with(OCI_MIRROR_ADDR, "   "))
+                .unwrap()
+                .oci_mirror_addr,
+            None
+        );
+        assert_eq!(
+            settings(&with(OCI_MIRROR_ADDR, "10.44.0.50:5000"))
+                .unwrap()
+                .oci_mirror_addr,
+            Some("10.44.0.50:5000".parse().unwrap())
+        );
+        for bad in [
+            "127.0.0.1:5000",
+            "169.254.169.254:5000",
+            "0.0.0.0:5000",
+            "10.44.0.50:0",
+            "zot.dev.svc:5000",
+            "[fd00::50]:5000",
+        ] {
+            assert_eq!(
+                settings(&with(OCI_MIRROR_ADDR, bad)).unwrap_err(),
+                SettingsError::OciMirrorAddress(bad.to_owned()),
+                "{bad}"
+            );
+        }
     }
 }

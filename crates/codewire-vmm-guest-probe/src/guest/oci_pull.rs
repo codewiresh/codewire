@@ -273,6 +273,9 @@ fn run_pull_helper(cw_binary: &Path, pull: &HostedOciPull) -> Result<std::proces
     if let Some(dns) = pull.cluster_dns_ip.as_deref() {
         cmd.arg("--cluster-dns-ip").arg(dns);
     }
+    if let Some(mirror) = pull.oci_mirror_addr.as_deref() {
+        cmd.arg("--oci-mirror-addr").arg(mirror);
+    }
     cmd.env_clear()
         .current_dir("/")
         .stdin(Stdio::null())

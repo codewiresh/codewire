@@ -33,6 +33,7 @@ fn base_pool_opts(profile: &str) -> TemplateOpts {
             cluster_dns_ip: "10.96.0.10".to_owned(),
             fence_revision: "rev-1".to_owned(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
             gateway: GatewayPeer {
                 namespace: "envoy-gateway-system".to_owned(),
                 gateway_name: "codewire-public".to_owned(),
@@ -691,6 +692,7 @@ fn standard_cold_opts(
             cluster_dns_ip: "10.96.0.10".to_owned(),
             fence_revision: "rev-1".to_owned(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
             gateway: GatewayPeer {
                 namespace: "envoy-gateway-system".to_owned(),
                 gateway_name: "codewire-public".to_owned(),

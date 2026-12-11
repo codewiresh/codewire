@@ -43,6 +43,7 @@ fn egress() -> HostedEgressTemplate {
         derp_addr: "derp.codewire-dev.sh=10.44.0.84:8443".into(),
         cluster_dns_ip: "10.44.0.10".into(),
         udp_relay_peers: vec!["198.51.100.35:41641".into()],
+        oci_mirror_addr: None,
     }
 }
 
@@ -1138,4 +1139,28 @@ fn snapshot_restore_min_gib_floors_pvc_without_inflating_billed_or_guest_disks()
         rendered_larger.pointer("/spec/volumeClaimTemplates/0/spec/resources/requests/storage"),
         Some(&json!("77Gi"))
     );
+}
+
+#[test]
+fn oci_mirror_addr_renders_only_on_oci_pull_standard_pods() {
+    let mut mirror_egress = egress();
+    mirror_egress.oci_mirror_addr = Some("10.44.0.50:5000".into());
+
+    let disk_opts = TemplateOpts {
+        hosted_egress: Some(mirror_egress.clone()),
+        ..opts()
+    };
+    let disk_vars = env(&render_sandbox_template(NAMESPACE, &disk_opts));
+    assert!(!disk_vars.contains_key("CODEWIRE_OCI_MIRROR_ADDR"));
+
+    let oci_runtime = runtime().with_arbitrary_images(true);
+    let oci_opts = TemplateOpts {
+        image: "ubuntu:24.04".into(),
+        standard_runtime: Some(oci_runtime),
+        hosted_egress: Some(mirror_egress),
+        ..opts()
+    };
+    let oci_vars = env(&render_sandbox_template(NAMESPACE, &oci_opts));
+    assert_eq!(oci_vars["CODEWIRE_IMAGE_SOURCE"], "oci-pull");
+    assert_eq!(oci_vars["CODEWIRE_OCI_MIRROR_ADDR"], "10.44.0.50:5000");
 }

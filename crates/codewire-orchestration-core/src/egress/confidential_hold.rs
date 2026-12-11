@@ -103,6 +103,7 @@ pub fn test_cfg(hosted_egress: bool) -> SandboxWorkerCfg {
         derp_addr: "derp.example.test=10.44.0.84:8443".into(),
         cluster_dns_ip: "10.44.0.10".into(),
         udp_relay_peers: Vec::new(),
+        oci_mirror_addr: None,
     };
     SandboxWorkerCfg {
         // Off keeps the broker settings, as a deployment that serves the

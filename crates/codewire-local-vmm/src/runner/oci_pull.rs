@@ -104,6 +104,7 @@ pub struct OciPullRequest {
     pub pod_uid: Uuid,
     pub egress_stream_addr: SocketAddrV4,
     pub cluster_dns_ip: Option<Ipv4Addr>,
+    pub oci_mirror_addr: Option<SocketAddrV4>,
     pub egress_token: Zeroizing<String>,
     pub cw_runtime_catalog_generation: String,
     pub vcpus: u8,
@@ -312,6 +313,7 @@ async fn run_pull_session(
         egress_stream_addr: request.egress_stream_addr.to_string(),
         cluster_dns_ip: request.cluster_dns_ip.map(|ip| ip.to_string()),
         egress_token: request.egress_token.as_str().to_owned(),
+        oci_mirror_addr: request.oci_mirror_addr.map(|addr| addr.to_string()),
     });
     deliver_oci_pull_message(
         child,

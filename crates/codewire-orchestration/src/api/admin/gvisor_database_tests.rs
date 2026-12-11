@@ -39,6 +39,7 @@ fn sandbox_cfg(hosted_egress_enabled: bool) -> SandboxWorkerCfg {
                 derp_addr: "derp.codewire.sh=10.96.4.10:8443".into(),
                 cluster_dns_ip: "10.96.0.10".into(),
                 udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
             }),
         };
     }

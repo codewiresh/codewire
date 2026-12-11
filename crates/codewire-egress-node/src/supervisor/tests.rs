@@ -324,16 +324,21 @@ impl Harness {
     /// Sockets are made before time is paused: a paused clock runs ahead
     /// while a task waits on real I/O.
     async fn new() -> Self {
+        Self::with_oci_mirror(None).await
+    }
+
+    async fn with_oci_mirror(oci_mirror_addr: Option<std::net::SocketAddrV4>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         tokio::time::pause();
         let fake = Fake::default();
         let (admit, admitted) = mpsc::channel(8);
         let signals = Signals::default();
-        let supervisor = tokio::spawn(supervisor(
+        let supervisor = tokio::spawn(supervisor_with_oci_mirror(
             admitted,
             signals.clone(),
             fake.clone(),
             Arc::new(fake.clone()),
+            oci_mirror_addr,
         ));
         Self {
             fake,
@@ -1131,4 +1136,35 @@ async fn an_unbound_members_refusals_are_not_reported_and_a_bound_ones_are() {
         records[0].destination,
         Destination::Name("b.example.com".into())
     );
+}
+
+#[tokio::test]
+async fn oci_mirror_peer_is_added_only_to_image_pull_streams() {
+    let mirror: std::net::SocketAddrV4 = "10.44.0.50:5000".parse().unwrap();
+    let harness = Harness::with_oci_mirror(Some(mirror)).await;
+
+    let base_pull = CompiledPolicy::image_pull_https();
+    let expected_pull = base_pull.with_image_pull_mirror(mirror).unwrap();
+    let pull_assignment = Assignment::ImagePull {
+        policy: Box::new(AssignedPolicy {
+            reference: codewire_egress_policy::IMAGE_PULL_POLICY_REFERENCE.to_owned(),
+            revision: 0,
+            policy: base_pull,
+        }),
+        platform: Vec::new(),
+    };
+    let mut pull_pod = harness.admit(POD, pull_assignment).await;
+    settle().await;
+    harness.fake.tell(POD, PairStatus::SelfCheckPassed);
+    assert_eq!(pull_pod.next().await, enforced(0, &expected_pull));
+
+    // Unbound and bound workload streams never receive the OCI mirror peer.
+    let other_pod = Uuid::from_u128(0x2222);
+    let mut workload_pod = harness.enforcing(other_pod, unbound()).await;
+    let open_policy = open();
+    workload_pod
+        .changes
+        .send(Ok(bound("env-mirror-test", 1, open_policy.clone())))
+        .unwrap();
+    assert_eq!(workload_pod.next().await, enforced(1, &open_policy));
 }

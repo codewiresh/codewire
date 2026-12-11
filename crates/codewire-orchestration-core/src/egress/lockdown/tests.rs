@@ -647,6 +647,7 @@ fn broker_template_opts(profile: &str) -> crate::sandbox::template::TemplateOpts
             derp_addr: "derp.example=10.0.0.5:8443".into(),
             cluster_dns_ip: "10.96.0.10".into(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
         }),
         ..Default::default()
     }

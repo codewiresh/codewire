@@ -435,6 +435,10 @@ pub struct HostedEgressTemplate {
     /// (`CODEWIRE_POD_UDP_PEERS`, #6637). Empty leaves the host UDP `:31000`
     /// bridge off on `standard` Pods.
     pub udp_relay_peers: Vec<String>,
+    /// Optional literal `IPv4:port` of the in-cluster pull-through OCI mirror
+    /// (`CODEWIRE_OCI_MIRROR_ADDR`), rendered strictly on `OciPull` `standard`
+    /// Pods (never on pre-built image-disk or confidential Pods).
+    pub oci_mirror_addr: Option<String>,
 }
 
 /// The public gateway's proxy Pods: selected by the gateway that owns them,

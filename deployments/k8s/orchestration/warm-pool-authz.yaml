@@ -487,6 +487,11 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    - name: ociMirrorAddr
+      expression: >-
+        has(params.data) && 'CODEWIRE_OCI_MIRROR_ADDR' in params.data &&
+        params.data['CODEWIRE_OCI_MIRROR_ADDR'].matches('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:[1-9][0-9]{0,4}$') ?
+        string(params.data['CODEWIRE_OCI_MIRROR_ADDR']) : ''
     # codewire#6893: a per-environment `standard` Pod using Phase 1 isolated
     # in-Pod OCI pull carries zero image volumes, sets literal
     # CODEWIRE_IMAGE_SOURCE=oci-pull, CODEWIRE_WORKSPACE_INIT=auto,
@@ -753,6 +758,11 @@ spec:
         c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
         variables.standardOciPull && e.value == 'oci-pull'))
       message: CODEWIRE_IMAGE_SOURCE is set only on a per-environment oci-pull standard Pod's workspace container, as literal oci-pull
+    - expression: >-
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_OCI_MIRROR_ADDR' ||
+        c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
+        variables.standardOciPull && size(variables.ociMirrorAddr) > 0 && e.value == variables.ociMirrorAddr))
+      message: CODEWIRE_OCI_MIRROR_ADDR is set only on a per-environment oci-pull standard Pod's workspace container, matching the configured mirror address
     - expression: >-
         variables.environmentTemplate ||
         (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
@@ -1372,6 +1382,11 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    - name: ociMirrorAddr
+      expression: >-
+        has(params.data) && 'CODEWIRE_OCI_MIRROR_ADDR' in params.data &&
+        params.data['CODEWIRE_OCI_MIRROR_ADDR'].matches('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:[1-9][0-9]{0,4}$') ?
+        string(params.data['CODEWIRE_OCI_MIRROR_ADDR']) : ''
     # codewire#6893: a per-environment `standard` Pod using Phase 1 isolated
     # in-Pod OCI pull carries zero image volumes, sets literal
     # CODEWIRE_IMAGE_SOURCE=oci-pull, CODEWIRE_WORKSPACE_INIT=auto,
@@ -1786,6 +1801,11 @@ spec:
         c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
         variables.standardOciPull && e.value == 'oci-pull'))
       message: CODEWIRE_IMAGE_SOURCE is set only on a per-environment oci-pull standard Pod's workspace container, as literal oci-pull
+    - expression: >-
+        variables.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'CODEWIRE_OCI_MIRROR_ADDR' ||
+        c.name == 'workspace' && !has(e.valueFrom) && has(e.value) &&
+        variables.standardOciPull && size(variables.ociMirrorAddr) > 0 && e.value == variables.ociMirrorAddr))
+      message: CODEWIRE_OCI_MIRROR_ADDR is set only on a per-environment oci-pull standard Pod's workspace container, matching the configured mirror address
     # The tier label is the Pod's real tier (#5002, cw-security): infra's
     # trustee deny reads codewire.sh/isolation-tier from the Pod, so a Pod
     # carries it, always as confidential, exactly when it runs under the

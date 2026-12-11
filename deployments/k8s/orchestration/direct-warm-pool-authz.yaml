@@ -263,6 +263,11 @@ spec:
         has(params.data) && 'CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE' in params.data &&
         params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE'].matches('^[^@ ]+@sha256:[0-9a-f]{64}$') ?
         string(params.data['CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE']) : ''
+    - name: ociMirrorAddr
+      expression: >-
+        has(params.data) && 'CODEWIRE_OCI_MIRROR_ADDR' in params.data &&
+        params.data['CODEWIRE_OCI_MIRROR_ADDR'].matches('^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:[1-9][0-9]{0,4}$') ?
+        string(params.data['CODEWIRE_OCI_MIRROR_ADDR']) : ''
     - name: isOciCacheBuild
       expression: >-
         variables.isCreate &&
@@ -371,6 +376,9 @@ spec:
         (variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_IMAGE_SOURCE' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == 'oci-pull' ||
+        variables.standardOciPull && c.name == 'workspace' &&
+        e.name == 'CODEWIRE_OCI_MIRROR_ADDR' && dyn(e).all(k, k in ['name', 'value']) &&
+        has(e.value) && size(variables.ociMirrorAddr) > 0 && e.value == variables.ociMirrorAddr ||
         variables.isOciCacheBuild && variables.standardPod && c.name == 'workspace' &&
         e.name == 'CODEWIRE_OCI_PULL_ONLY' && dyn(e).all(k, k in ['name', 'value']) &&
         has(e.value) && e.value == 'true' ||

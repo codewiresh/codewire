@@ -224,6 +224,12 @@ spec:
                   name: codewire-hosted-egress
                   key: CODEWIRE_CLUSTER_DNS_IP
                   optional: true
+            - name: CODEWIRE_OCI_MIRROR_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: codewire-hosted-egress
+                  key: CODEWIRE_OCI_MIRROR_ADDR
+                  optional: true
             # What a `standard` workspace runs (#5602); optional, so a
             # ConfigMap without them starts with no standard workspace.
             - name: SANDBOX_STANDARD_RUNTIME_IMAGE

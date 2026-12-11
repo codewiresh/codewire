@@ -2388,6 +2388,7 @@ fn standard_pool_cfg() -> SandboxWorkerCfg {
             derp_addr: "derp.example.test=10.44.0.84:8443".into(),
             cluster_dns_ip: "10.44.0.10".into(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
         });
     cfg
 }
@@ -3019,6 +3020,7 @@ fn pool_cfg_egress(enabled: bool) -> SandboxWorkerCfg {
                 derp_addr: "derp.example.test=10.44.0.84:8443".into(),
                 cluster_dns_ip: "10.44.0.10".into(),
                 udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
             }),
         },
         ..pool_cfg()

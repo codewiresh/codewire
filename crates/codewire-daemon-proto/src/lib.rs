@@ -186,6 +186,11 @@ pub const POD_RUNTIME_IMAGE_SOURCE_OCI_PULL: &str = "oci-pull";
 /// volume, and exits 0 without creating `state.raw` or booting Phase 2
 /// (used by the Linstor thin-snapshot OCI image cache builder).
 pub const POD_RUNTIME_OCI_PULL_ONLY_ENV: &str = "CODEWIRE_OCI_PULL_ONLY";
+/// Optional literal `IPv4:port` of the in-cluster pull-through OCI mirror
+/// (e.g. `10.44.0.50:5000`), passed only to `CODEWIRE_IMAGE_SOURCE=oci-pull`
+/// `standard` Pods and used strictly for unauthenticated pulls from allowlisted
+/// public registries over `cw-egress` (`StreamPurpose::ImagePull`).
+pub const POD_RUNTIME_OCI_MIRROR_ADDR_ENV: &str = "CODEWIRE_OCI_MIRROR_ADDR";
 /// The workspace image the VM's project names; its published disk is at
 /// [`POD_RUNTIME_IMAGE_DISK_MOUNT_PATH`].
 pub const POD_RUNTIME_WORKSPACE_IMAGE_ENV: &str = "CODEWIRE_WORKSPACE_IMAGE";

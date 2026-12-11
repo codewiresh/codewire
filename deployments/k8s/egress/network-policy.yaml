@@ -82,3 +82,13 @@ spec:
               - fc00::/7
               - fe80::/10
               - ff00::/8
+    # Optional in-cluster pull-through OCI mirror (codewire#7140): cw-egress
+    # admits TCP 5000 to this peer strictly on Phase 1 image-pull streams when
+    # CODEWIRE_EGRESS_OCI_MIRROR_ADDR is configured, never on workload streams.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: codewire-oci-mirror
+      ports:
+        - protocol: TCP
+          port: 5000

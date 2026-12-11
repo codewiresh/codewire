@@ -30,6 +30,9 @@ pub const GATEWAY_SERVICE: &str = "CODEWIRE_HOSTED_EGRESS_GATEWAY_SERVICE";
 pub const FENCE_REVISION: &str = "CODEWIRE_HOSTED_EGRESS_FENCE_REVISION";
 /// The cluster DNS Service's IPv4 address, for the self-check's DNS probe.
 pub const CLUSTER_DNS_IP: &str = "CODEWIRE_CLUSTER_DNS_IP";
+/// Optional literal `IPv4:port` of the in-cluster pull-through OCI mirror
+/// (e.g. `10.44.0.50:5000`), passed only to `OciPull` `standard` Pods.
+pub const OCI_MIRROR_ADDR: &str = "CODEWIRE_OCI_MIRROR_ADDR";
 /// Every `codewire-hosted-egress` key whose absence stops orchestration's
 /// startup while hosted egress is on, and no other. A deployment's policy can
 /// read this list from the source it delivers and refuse a switch-on whose
@@ -216,6 +219,7 @@ fn template_from(
     };
     let derp = link(DERP_LINK)?;
     let udp_relay_peers = udp_relay_peers_from(&get)?;
+    let oci_mirror_addr = oci_mirror_addr_from(&get)?;
     Ok(Some(HostedEgressTemplate {
         stream_addr: addr(link(STREAM_LINK)?),
         binding_addr: addr(link(BINDING_LINK)?),
@@ -228,7 +232,18 @@ fn template_from(
             .unwrap_or_default(),
         cluster_dns_ip: ipv4(CLUSTER_DNS_IP)?.to_string(),
         udp_relay_peers,
+        oci_mirror_addr,
     }))
+}
+
+fn oci_mirror_addr_from(get: &impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<String>> {
+    let Some(raw) = set(get, OCI_MIRROR_ADDR) else {
+        return Ok(None);
+    };
+    let parsed = codewire_egress_policy::platform_peer(&raw).map_err(|_| {
+        anyhow::anyhow!("{OCI_MIRROR_ADDR} must be a literal non-loopback IPv4:port, not {raw:?}")
+    })?;
+    Ok(Some(parsed.to_string()))
 }
 
 /// Optional literal `IPv4:port` tailnet UDP relay endpoints for `standard`
@@ -439,6 +454,7 @@ mod tests {
                 derp_addr: "derp.codewire-dev.sh=10.44.0.84:8443".into(),
                 cluster_dns_ip: "10.44.0.10".into(),
                 udp_relay_peers: Vec::new(),
+                oci_mirror_addr: None,
             })
         );
     }
@@ -627,5 +643,28 @@ mod tests {
             EgressSettings::from_values(Some("false"), Some("control.example.com:443")).unwrap(),
             EgressSettings::default()
         );
+    }
+
+    #[test]
+    fn oci_mirror_addr_is_optional_and_validated() {
+        let mut values = on();
+        assert_eq!(read(&values).unwrap().unwrap().oci_mirror_addr, None);
+
+        values.insert(OCI_MIRROR_ADDR, "10.44.0.50:5000");
+        assert_eq!(
+            read(&values).unwrap().unwrap().oci_mirror_addr.as_deref(),
+            Some("10.44.0.50:5000")
+        );
+
+        for bad in [
+            "127.0.0.1:5000",
+            "169.254.169.254:5000",
+            "zot.dev.svc:5000",
+            "10.44.0.50:0",
+        ] {
+            let mut invalid = on();
+            invalid.insert(OCI_MIRROR_ADDR, bad);
+            assert!(read(&invalid).is_err(), "{bad}");
+        }
     }
 }

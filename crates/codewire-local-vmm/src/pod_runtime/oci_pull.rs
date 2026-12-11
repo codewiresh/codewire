@@ -105,6 +105,16 @@ pub(super) fn build_pull_request(
     }
     let cluster_dns_ip: Option<Ipv4Addr> =
         variable(codewire_daemon_proto::CLUSTER_DNS_IP_ENV).and_then(|raw| raw.trim().parse().ok());
+    let oci_mirror_addr: Option<SocketAddrV4> =
+        variable(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| {
+                codewire_egress_policy::platform_peer(&raw).map_err(|_| {
+                    PodRuntimeError::Setting(codewire_daemon_proto::POD_RUNTIME_OCI_MIRROR_ADDR_ENV)
+                })
+            })
+            .transpose()?;
     let token_bytes = read_bounded(&paths.hosted.egress_token, MAX_EGRESS_TOKEN_BYTES)
         .map_err(|_| PodRuntimeError::Setting("the egress token"))?;
     let egress_token = Zeroizing::new(
@@ -121,6 +131,7 @@ pub(super) fn build_pull_request(
         pod_uid,
         egress_stream_addr,
         cluster_dns_ip,
+        oci_mirror_addr,
         egress_token,
         cw_runtime_catalog_generation: cw_runtime_catalog_generation.to_owned(),
         vcpus: settings.vcpus,

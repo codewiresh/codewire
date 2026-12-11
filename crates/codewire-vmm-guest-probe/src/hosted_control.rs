@@ -646,6 +646,8 @@ pub struct HostedOciPull {
     #[serde(default)]
     pub cluster_dns_ip: Option<String>,
     pub egress_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_mirror_addr: Option<String>,
 }
 
 impl Drop for HostedOciPull {
@@ -683,6 +685,20 @@ impl HostedOciPull {
             && dns.parse::<std::net::Ipv4Addr>().is_err()
         {
             return Err(bad());
+        }
+        if let Some(mirror) = self.oci_mirror_addr.as_deref() {
+            let parsed: std::net::SocketAddrV4 = mirror.parse().map_err(|_| bad())?;
+            let ip = *parsed.ip();
+            if parsed.to_string() != mirror
+                || parsed.port() == 0
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+            {
+                return Err(bad());
+            }
         }
         if self.egress_token.is_empty()
             || self.egress_token.len() > MAX_TOKEN_BYTES
@@ -1225,12 +1241,28 @@ mod tests {
             egress_stream_addr: "10.96.0.10:8089".to_owned(),
             cluster_dns_ip: Some("10.96.0.10".to_owned()),
             egress_token: "eyJhbGciOiJSUzI1NiJ9.payload.sig".to_owned(),
+            oci_mirror_addr: Some("10.44.0.50:5000".to_owned()),
         };
         let frame = HostedMessage::OciPull(pull.clone())
             .encode(&key(1), &challenge)
             .unwrap();
         let decoded = HostedMessage::decode(&frame, &key(1), &challenge).unwrap();
         assert_eq!(decoded, HostedMessage::OciPull(pull.clone()));
+
+        for bad_mirror in [
+            "127.0.0.1:5000",
+            "169.254.169.254:5000",
+            "10.44.0.50:0",
+            "zot.dev.svc:5000",
+        ] {
+            let mut bad = pull.clone();
+            bad.oci_mirror_addr = Some(bad_mirror.to_owned());
+            assert_eq!(
+                HostedMessage::OciPull(bad).encode(&key(1), &challenge),
+                Err(HostedControlError::InvalidContent),
+                "{bad_mirror}"
+            );
+        }
 
         let mut bad_build = pull.clone();
         bad_build.build_id = "not-hex".to_owned();

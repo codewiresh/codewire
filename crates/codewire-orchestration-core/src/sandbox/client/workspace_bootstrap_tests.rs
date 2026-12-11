@@ -3313,6 +3313,7 @@ async fn a_broker_sandbox_is_never_refreshed_with_a_direct_rendering() {
             derp_addr: "derp.example.test=10.44.0.84:8443".into(),
             cluster_dns_ip: "10.44.0.10".into(),
             udp_relay_peers: Vec::new(),
+            oci_mirror_addr: None,
         }),
         ..binding_opts()
     };

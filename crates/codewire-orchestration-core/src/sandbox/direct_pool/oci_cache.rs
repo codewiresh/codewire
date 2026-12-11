@@ -715,6 +715,7 @@ mod tests {
                     derp_addr: "derp.example.com=10.96.0.13:8443".to_owned(),
                     cluster_dns_ip: "10.96.0.10".to_owned(),
                     udp_relay_peers: Vec::new(),
+                    oci_mirror_addr: None,
                 },
             ),
             standard_runtime: Some(

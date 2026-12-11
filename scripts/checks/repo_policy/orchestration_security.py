@@ -301,6 +301,8 @@ HOSTED_EGRESS_KEYS = (
     "CODEWIRE_HOSTED_EGRESS_FENCE_REVISION", "CODEWIRE_CLUSTER_DNS_IP",
     # codewire#5602: the one `standard` workspace disk the template policies admit.
     "CODEWIRE_STANDARD_IMAGE_DISK_REFERENCE",
+    # codewire#7140: optional in-cluster pull-through OCI mirror IPv4:port.
+    "CODEWIRE_OCI_MIRROR_ADDR",
 )
 HOSTED_EGRESS_BROKER_ENVIRONMENT = ("CODEWIRE_EGRESS_STREAM_ADDR", "CODEWIRE_WORKSPACE_BINDING_ADDR",
     "CODEWIRE_API_ADDR", "CODEWIRE_MESH_ADDR", "CODEWIRE_DERP_ADDR", "CODEWIRE_CLUSTER_DNS_IP",
@@ -2171,6 +2173,7 @@ def check_orchestration_authz(args: argparse.Namespace) -> int:
                 "variables.hostedEgress && v.name == 'workspace-egress-identity'",
                 "e.name != 'CODEWIRE_IMAGE_SOURCE' || ((variables.isStartMode || variables.isOciCacheBuild) && variables.standardPod && c.name == 'workspace' && !has(e.valueFrom) && has(e.value) && e.value == 'oci-pull')",
                 "e.name == 'CODEWIRE_OCI_PULL_ONLY'",
+                "e.name == 'CODEWIRE_OCI_MIRROR_ADDR' && dyn(e).all(k, k in ['name', 'value']) && has(e.value) && size(variables.ociMirrorAddr) > 0 && e.value == variables.ociMirrorAddr",
                 "variables.standardOciPull ? !c.env.exists(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION') : (c.env.exists_one(e, e.name == 'CODEWIRE_WORKSPACE_POOL_REVISION')",
                 "e.name == 'CODEWIRE_VM_RESTORE_GENERATION'",
                 "v.emptyDir.medium == 'Memory'",

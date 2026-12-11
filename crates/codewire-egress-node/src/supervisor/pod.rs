@@ -1,5 +1,6 @@
 //! One admitted stream's pair, from its start to its reaping.
 
+use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use codewire_egress_broker::refusals::RefusalBatch;
@@ -19,6 +20,9 @@ use crate::orchestration::{Assignment, AssignmentError, CallError};
 pub(super) struct Pod<L, S> {
     pub(super) launch: Arc<L>,
     pub(super) signer: Arc<S>,
+    /// Optional in-cluster pull-through OCI mirror allowed strictly on
+    /// `Assignment::ImagePull` streams.
+    pub(super) oci_mirror_addr: Option<SocketAddrV4>,
     /// The Pod's stream was replaced, or admission is gone.
     pub(super) stop: CancellationToken,
     pub(super) signals: Signals,
@@ -54,7 +58,11 @@ impl Enforcing {
     /// What `assignment` has a pair enforce, or, for interception no broker
     /// set can refuse, why the Pod gets no pair: its agent hosts' requests
     /// carry placeholders and must never be dialled (#5159).
-    fn of(assignment: Assignment, pod_uid: Uuid) -> Result<Self, InterceptionRefusal> {
+    fn of(
+        assignment: Assignment,
+        pod_uid: Uuid,
+        oci_mirror_addr: Option<SocketAddrV4>,
+    ) -> Result<Self, InterceptionRefusal> {
         match assignment {
             Assignment::Unbound { .. } => Ok(Self {
                 environment: None,
@@ -64,14 +72,31 @@ impl Enforcing {
                 intercepts: PairIntercepts::Off,
                 image_pull: false,
             }),
-            Assignment::ImagePull { policy, .. } => Ok(Self {
-                environment: None,
-                reference: Some(policy.reference),
-                policy: policy.policy,
-                revision: policy.revision,
-                intercepts: PairIntercepts::Off,
-                image_pull: true,
-            }),
+            Assignment::ImagePull { policy, .. } => {
+                let effective_policy = match oci_mirror_addr {
+                    Some(mirror) => match policy.policy.with_image_pull_mirror(mirror) {
+                        Ok(augmented) => augmented,
+                        Err(error) => {
+                            tracing::warn!(
+                                %pod_uid,
+                                %mirror,
+                                %error,
+                                "ignoring invalid OCI mirror peer for image-pull stream"
+                            );
+                            policy.policy
+                        }
+                    },
+                    None => policy.policy,
+                };
+                Ok(Self {
+                    environment: None,
+                    reference: Some(policy.reference),
+                    policy: effective_policy,
+                    revision: policy.revision,
+                    intercepts: PairIntercepts::Off,
+                    image_pull: true,
+                })
+            }
             Assignment::Bound {
                 environment_id,
                 policy,
@@ -174,6 +199,7 @@ enum End {
 
 struct Session<'a, P, S> {
     pod_uid: Uuid,
+    oci_mirror_addr: Option<SocketAddrV4>,
     /// The front door's leaves, for a pair with one. They end with it.
     leaves: Option<Renewal<S>>,
     pair: &'a mut P,
@@ -224,7 +250,7 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
             events,
             trace_context,
         } = admitted;
-        let started = match Enforcing::of(assignment, pod_uid) {
+        let started = match Enforcing::of(assignment, pod_uid, self.oci_mirror_addr) {
             // Logged where it was decided; no process is started.
             Err(_) => Err(End::Lost),
             Ok(enforcing) => {
@@ -275,6 +301,7 @@ impl<L: Launch, S: LeafSigner> Pod<L, S> {
                 });
                 let end = Session {
                     pod_uid,
+                    oci_mirror_addr: self.oci_mirror_addr,
                     leaves,
                     pair: &mut pair,
                     enforcing,
@@ -507,7 +534,8 @@ impl<P: Pair, S: LeafSigner> Session<'_, P, S> {
         let latest = self.changes.borrow_and_update().clone();
         let next = match latest {
             // Logged where it was decided.
-            Ok(assignment) => Enforcing::of(assignment, self.pod_uid).map_err(|_| End::Lost)?,
+            Ok(assignment) => Enforcing::of(assignment, self.pod_uid, self.oci_mirror_addr)
+                .map_err(|_| End::Lost)?,
             Err(_) => return Err(End::Failed(FailureCode::PolicyDigestMismatch)),
         };
         let change = self.enforcing.change_to(&next);
