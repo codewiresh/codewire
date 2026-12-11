@@ -423,7 +423,7 @@ spec:
         dyn(v.persistentVolumeClaim).all(k, k in ['claimName', 'readOnly']) &&
         (!has(v.persistentVolumeClaim.readOnly) || !v.persistentVolumeClaim.readOnly) &&
         has(v.persistentVolumeClaim.claimName) &&
-        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (variables.isStartMode && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$')))))))
+        (variables.isClearing ? (v.persistentVolumeClaim.claimName == 'workspace-' + request.name) : (v.persistentVolumeClaim.claimName == request.name + '-workspace' || (variables.isStartMode && v.persistentVolumeClaim.claimName.matches('^cw-bpool-[1-9][0-9]{0,9}gi-[0-9a-f]{8}-workspace$'))))))))
       message: a direct Pod mounts only allowed volumes and its workspace PVC (<pod>-workspace, cw-bpool-<gib>gi-<hex>-workspace in start mode, or workspace-<pod> for clearing)
     # Dedicated tokenless codewire-sandbox ServiceAccount.
     - expression: >-
