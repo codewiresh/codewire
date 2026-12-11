@@ -31,7 +31,11 @@
 button.cw-visibility-pill { cursor: pointer; }
 button.cw-visibility-pill:hover { border-color: var(--border-hover); background: var(--bg-surface-hover); color: var(--fg-primary); }
 button.cw-visibility-pill:focus-visible { outline: var(--focus-ring-width) solid var(--focus-ring); outline-offset: var(--focus-ring-offset); }
+.cw-workspace-specs { display: inline-flex; flex: none; align-items: center; gap: var(--space-1-5); white-space: nowrap; }
 .cw-workspace-resources { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); line-height: var(--leading-tight); white-space: nowrap; }
+.cw-workspace-latency { flex: none; color: var(--fg-tertiary); font-family: var(--font-mono); font-size: var(--text-small); font-variant-numeric: tabular-nums; line-height: var(--leading-tight); white-space: nowrap; }
+.cw-workspace-latency[data-tone="warning"] { color: var(--warning); }
+.cw-workspace-latency[data-tone="danger"] { color: var(--destructive); }
 .cw-terminal-back { display: inline-grid; width: var(--icon-button-size); height: var(--icon-button-size); flex: none; place-items: center; border-radius: var(--radius-md); color: var(--fg-secondary); text-decoration: none; }
 .cw-terminal-back:hover { background: var(--bg-surface-hover); color: var(--fg-primary); }
 .cw-workspace-actions { display: flex; flex: none; align-items: center; gap: var(--space-2); }
@@ -414,7 +418,7 @@ dialog[data-sandbox-resize] > .cw-dialog-body > p:first-child { margin-top: 0; }
   .cw-workspace { --cw-workspace-gutter: var(--space-3); }
   .cw-workspace-header { flex-wrap: wrap; row-gap: var(--space-2); }
   .cw-workspace-title { flex: 1 1 100%; gap: var(--space-2); }
-  .cw-workspace-resources { display: none; }
+  .cw-workspace-specs, .cw-workspace-resources { display: none; }
   /* The actions row, not the More actions button, anchors its menu, so the
      panel's end meets the row's end and stays on screen. */
   .cw-workspace-actions { position: relative; flex: 1 1 100%; flex-wrap: wrap; }

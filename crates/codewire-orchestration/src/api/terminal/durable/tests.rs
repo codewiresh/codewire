@@ -1432,3 +1432,57 @@ async fn live_daemon_pty_osc7501_emits_status_and_triggers_browser_relay_notific
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn ping_frame_receives_pong_without_forwarding_to_daemon() {
+    let (browser_tx, browser_rx) = mpsc::channel::<Result<Message, Infallible>>(8);
+    let (daemon_in_tx, mut daemon_in_rx) = mpsc::channel(8);
+    let (_daemon_out_tx, daemon_out_rx) =
+        mpsc::channel::<Result<v1::SessionAttachMessage, tonic::Status>>(8);
+    let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
+    let relay_task = tokio::spawn(async move {
+        relay(
+            &mut TestSink {
+                sent: sent_tx,
+                block_flush: false,
+            },
+            &mut ReceiverStream::new(browser_rx),
+            daemon_in_tx,
+            ReceiverStream::new(daemon_out_rx),
+            RelayOptions {
+                coordinates: Coordinates {
+                    account_id: "synthetic-account".into(),
+                    session_id: SESSION.into(),
+                    output_offset: 0,
+                },
+                io_timeout: Duration::from_secs(5),
+                status_changed: None,
+            },
+            &std::sync::Mutex::new(RelayStats::default()),
+        )
+        .await
+    });
+
+    browser_tx
+        .send(Ok(Message::Text(r#"{"type":"ping","id":42}"#.into())))
+        .await
+        .unwrap();
+    let Some(Message::Text(reply)) = timeout(Duration::from_secs(5), sent_rx.recv())
+        .await
+        .expect("pong arrived")
+    else {
+        panic!("expected text pong frame");
+    };
+    let parsed: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed, json!({"type": "pong", "id": 42}));
+    assert!(daemon_in_rx.try_recv().is_err());
+
+    drop(browser_tx);
+    assert_eq!(
+        timeout(Duration::from_secs(5), relay_task)
+            .await
+            .unwrap()
+            .unwrap(),
+        End::PeerClosed
+    );
+}

@@ -36,6 +36,8 @@
       if (![frame.columns, frame.rows].every((size) => Number.isInteger(size) && size >= 1 && size <= 65535)) return reject();
     } else if (frame?.type === "ack" && closed(frame, ["type", "offset"])) {
       offset(frame.offset);
+    } else if (frame?.type === "ping" && closed(frame, ["type", "id"])) {
+      if (!Number.isSafeInteger(frame.id) || frame.id < 0) return reject();
     } else return reject();
     const encoded = JSON.stringify(frame);
     if (bytes(encoded) > limits.frameBytes) return reject();
@@ -56,6 +58,10 @@
       const retained = offset(frame.retainedStartOffset);
       if (retained <= requested) return reject();
       return { type: "historyGap", requestedOffset: requested, retainedStartOffset: retained };
+    }
+    if (frame?.type === "pong" && closed(frame, ["type", "id"])) {
+      if (!Number.isSafeInteger(frame.id) || frame.id < 0) return reject();
+      return { type: "pong", id: frame.id };
     }
     if (frame?.type !== "output" || !closed(frame, ["type", "offset", "nextOffset", "data"])) return reject();
     const start = offset(frame.offset);

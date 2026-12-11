@@ -25,6 +25,12 @@
       "pattern": "setInterval",
       "count": 1,
       "client_only": "Plays the design fixture's journey animation; fetches nothing."
+    },
+    {
+      "path": "packages/codewire-design/durable-terminal.js",
+      "pattern": "setTimeout-loop",
+      "count": 1,
+      "client_only": "Sends periodic ping frames over the already-open terminal WebSocket to measure browser-to-sandbox RTT; fetches no HTTP state."
     }
   ]
 }

@@ -787,6 +787,7 @@
           panels.hidden = true;
           updateControls();
           store();
+          syncLatency();
         }
         return;
       }
@@ -809,6 +810,7 @@
       if (desktopPanel) desktopPanel.hidden = !sessionsVisible || !showingDesktop;
       updateControls();
       store();
+      syncLatency();
       const activeTab = tabs.get(id);
       if (activeTab) {
         const sessionId = activeTab.kind === "agent"
@@ -885,6 +887,76 @@
       if (tab.revoked) connectionText(tab, accessRevoked, "warning");
       else if (tab.ended) connectionText(tab, tab.ended, "warning");
       else connectionText(tab, text, tone);
+      stopLatency(tab);
+    }
+    const latencyNodes = Array.from(document.querySelectorAll("[data-sandbox-latency]"));
+    const latencyPingIntervalMs = 3000;
+    const latencyPingTimeoutMs = 5000;
+    function renderLatency(ms) {
+      for (const node of latencyNodes) {
+        if (typeof ms !== "number" || !Number.isFinite(ms)) {
+          node.hidden = true;
+          node.textContent = "";
+          delete node.dataset.tone;
+          node.removeAttribute("title");
+          node.removeAttribute("aria-label");
+          continue;
+        }
+        const rounded = Math.max(0, Math.round(ms));
+        const tone = rounded >= 250 ? "danger" : rounded >= 100 ? "warning" : "good";
+        node.textContent = `· ${rounded} ms`;
+        node.dataset.tone = tone;
+        node.title = `Terminal round-trip latency: ${rounded} ms`;
+        node.setAttribute("aria-label", `Latency ${rounded} milliseconds`);
+        node.hidden = false;
+      }
+    }
+    function syncLatency() {
+      if (!latencyNodes.length) return;
+      if (suspended || document.hidden || !authorized) {
+        renderLatency(null);
+        return;
+      }
+      const activeTab = active ? tabs.get(active) : null;
+      if (activeTab && activeTab.socket && activeTab.socket.readyState === WebSocket.OPEN && typeof activeTab.latencyMs === "number") {
+        renderLatency(activeTab.latencyMs);
+        return;
+      }
+      for (const tab of tabs.values()) {
+        if (tab.socket && tab.socket.readyState === WebSocket.OPEN && typeof tab.latencyMs === "number") {
+          renderLatency(tab.latencyMs);
+          return;
+        }
+      }
+      renderLatency(null);
+    }
+    function stopLatency(tab) {
+      clearTimeout(tab.pingTimer);
+      tab.pingTimer = null;
+      tab.pendingPing = null;
+      tab.latencyMs = null;
+      syncLatency();
+    }
+    function startLatency(tab, socket) {
+      clearTimeout(tab.pingTimer);
+      tab.pingTimer = null;
+      tab.pendingPing = null;
+      const probe = () => {
+        if (tab.socket !== socket || socket.readyState !== WebSocket.OPEN || suspended || document.hidden || !authorized) return;
+        const now = performance.now();
+        if (tab.pendingPing && now - tab.pendingPing.sentAt >= latencyPingTimeoutMs) {
+          tab.latencyMs = null;
+          tab.pendingPing = null;
+          syncLatency();
+        }
+        if (!tab.pendingPing) {
+          tab.pingSeq = (tab.pingSeq || 0) + 1;
+          tab.pendingPing = { id: tab.pingSeq, sentAt: now };
+          send(tab, socket, { type: "ping", id: tab.pingSeq });
+        }
+        tab.pingTimer = setTimeout(probe, latencyPingIntervalMs);
+      };
+      probe();
     }
     // Transport loss is not a decision to stop. Re-attach the same wanted
     // session automatically; a final status, unverifiable output, render
@@ -1109,11 +1181,20 @@
         }, stableMs);
         updateControls();
         tab.presentation.fitAndResize();
+        startLatency(tab, socket);
       });
       socket.addEventListener("message", (event) => {
         if (tab.socket !== socket || !authorized || suspended) return;
         try {
           const frame = P.decodeServer(event.data);
+          if (frame.type === "pong") {
+            if (tab.pendingPing && frame.id === tab.pendingPing.id) {
+              tab.latencyMs = Math.max(0, performance.now() - tab.pendingPing.sentAt);
+              tab.pendingPing = null;
+              syncLatency();
+            }
+            return;
+          }
           if (finalStatus) throw new Error("Output after final terminal state");
           if (frame.type === "status") {
             finalStatus = !["starting", "running", "stopping"].includes(frame.state);
@@ -1122,6 +1203,7 @@
             // A live session on an open socket reads Connected, as on open.
             const text = live(frame.state) ? "Connected" : stateLabel(frame.state, frame.exitCode);
             if (finalStatus) {
+              stopLatency(tab);
               finalText = text;
               finalTone = stateTone(frame.state);
               finalAfterRender(tab, text, finalTone);
@@ -4295,12 +4377,34 @@
       }
       showInventory();
     }
+    function syncVisibilityLatency() {
+      if (document.hidden) {
+        for (const tab of tabs.values()) {
+          clearTimeout(tab.pingTimer);
+          tab.pingTimer = null;
+          tab.pendingPing = null;
+        }
+        syncLatency();
+        return;
+      }
+      if (!suspended && authorized) {
+        for (const tab of tabs.values()) {
+          if (tab.socket && tab.socket.readyState === WebSocket.OPEN && !tab.pingTimer) {
+            startLatency(tab, tab.socket);
+          }
+        }
+      }
+      syncLatency();
+    }
     function foreground() {
       if (suspended || runtimeSuspended || document.hidden) return;
       if (pending) { foregroundCheck = true; return; }
       void checkAccount();
     }
-    document.addEventListener("visibilitychange", foreground);
+    document.addEventListener("visibilitychange", () => {
+      syncVisibilityLatency();
+      foreground();
+    });
     window.addEventListener("focus", foreground);
     document.addEventListener("codewire:sandbox-resumed", (event) => {
       if (event.detail?.environmentId !== environment || runtimeSuspended) return;

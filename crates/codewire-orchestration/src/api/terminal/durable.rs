@@ -429,6 +429,7 @@ enum ClientFrame {
     Input { data: String },
     Resize { columns: u16, rows: u16 },
     Ack { offset: String },
+    Ping { id: u64 },
 }
 
 #[derive(Serialize, Debug, PartialEq, Eq)]
@@ -451,6 +452,9 @@ enum ServerFrame {
         state: &'static str,
         #[serde(rename = "exitCode", skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
+    },
+    Pong {
+        id: u64,
     },
 }
 
@@ -705,6 +709,7 @@ where
     } = options;
     let mut window = Window::new(coordinates.output_offset);
     let mut pending_frame: Option<(Message, Instant)> = None;
+    let mut pending_pong: Option<(Message, Instant)> = None;
     let mut pending_input: VecDeque<PendingInput> = VecDeque::new();
     let mut input_bytes = 0;
     let mut terminal_seen = false;
@@ -714,6 +719,11 @@ where
     let mut backlog: VecDeque<Option<v1::SessionAttachMessage>> = VecDeque::new();
     let mut backlog_bytes = 0;
     loop {
+        if pending_frame.is_none()
+            && let Some(pong) = pending_pong.take()
+        {
+            pending_frame = Some(pong);
+        }
         while pending_frame.is_none() && window.has_capacity() {
             let Some(message) = backlog.pop_front() else {
                 break;
@@ -772,6 +782,16 @@ where
                         if window.acknowledge(&offset).is_err() {
                             return End::Invalid;
                         }
+                        continue;
+                    }
+                    ClientFrame::Ping { id } => {
+                        let Ok(encoded) = serde_json::to_string(&ServerFrame::Pong { id }) else {
+                            return End::Invalid;
+                        };
+                        if encoded.len() > FRAME_BYTES {
+                            return End::Invalid;
+                        }
+                        pending_pong = Some((Message::Text(encoded.into()), Instant::now() + io_timeout));
                         continue;
                     }
                     ClientFrame::Input { data } if !data.is_empty() && data.len() <= INPUT_BYTES => {
