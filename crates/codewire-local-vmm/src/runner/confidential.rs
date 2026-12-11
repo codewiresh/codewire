@@ -75,8 +75,8 @@ pub struct ConfidentialRunningVm {
 
 impl CloudHypervisorRunner {
     /// Stages `CWINITD1` and `CWSEED1`, validates the SEV-SNP command
-    /// allowlist, spawns Cloud Hypervisor `v55.0` with `--platform
-    /// vm_type=sev_snp`, and waits for the VMM API and vsock socket.
+    /// allowlist, spawns Cloud Hypervisor `v55.0` with `--platform sev_snp=on`,
+    /// and waits for the VMM API and vsock socket.
     pub async fn start_confidential_snp(
         &self,
         request: ConfidentialSnpLaunchRequest,

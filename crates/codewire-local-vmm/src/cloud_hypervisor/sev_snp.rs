@@ -7,7 +7,7 @@
 //!
 //! Security invariants enforced by [`ConfidentialSnpVmConfig::validate`] and
 //! [`validate_allowlist`]:
-//! - `--platform vm_type=sev_snp`, `--igvm <bare-path>`, `--fw-cfg-config`
+//! - `--platform sev_snp=on`, `--igvm <bare-path>`, `--fw-cfg-config`
 //!   (singular `acpi_table=on`), and 64-lowercase-hex `--host-data` are all
 //!   required.
 //! - `--memory` mandates `shared=off,mergeable=off` (`guest_memfd` requirement)
@@ -41,7 +41,7 @@ use super::{
 pub const CONFIDENTIAL_KERNEL_PARAMETER: &str = "codewire.confidential=1";
 
 /// Exact Cloud Hypervisor `v55.0` `--platform` value for KVM AMD SEV-SNP.
-pub const SEV_SNP_PLATFORM_VALUE: &str = "vm_type=sev_snp";
+pub const SEV_SNP_PLATFORM_VALUE: &str = "sev_snp=on";
 
 /// Exact Cloud Hypervisor `v55.0` `--fw-cfg-config` value for IGVM + Linux
 /// direct boot (note singular `acpi_table=on` per CH `v55.0` `vmm/src/config.rs`).
@@ -455,7 +455,7 @@ mod tests {
     fn confidential_command_emits_exact_ch_v55_sev_snp_flags() {
         let command = config().command().unwrap();
         let args = command.arguments();
-        assert_eq!(values(args, "--platform"), vec!["vm_type=sev_snp"]);
+        assert_eq!(values(args, "--platform"), vec!["sev_snp=on"]);
         assert_eq!(
             values(args, "--igvm"),
             vec!["/opt/codewire/runtime/artifacts/stage0.igvm"]
