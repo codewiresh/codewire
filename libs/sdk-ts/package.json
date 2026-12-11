@@ -1,6 +1,6 @@
 {
   "name": "@codewire/sdk",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Codewire SDK — cloud sandboxes and environments for agents and developers",
   "type": "module",
   "main": "./dist/cjs/index.js",

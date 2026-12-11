@@ -2,6 +2,7 @@ import {
   createClient,
   type Client,
   type Interceptor,
+  type Transport,
 } from "@connectrpc/connect";
 import {
   Http2SessionManager,
@@ -112,6 +113,191 @@ function boundedResponseFetch(fetcher: typeof globalThis.fetch, maximum: number,
   };
 }
 
+const SHARED_H2_MAX_STREAMS_PER_SESSION = 128;
+const SHARED_H2_MAX_SESSIONS_PER_ORIGIN = 8;
+const SHARED_H2_IDLE_TIMEOUT_MS = 15_000;
+const SHARED_H2_PING_INTERVAL_MS = 30_000;
+
+interface SharedHttp2Slot {
+  readonly manager: Http2SessionManager;
+  readonly jsonTransport: Transport;
+  readonly binaryTransport: Transport;
+  inFlight: number;
+}
+
+export interface SharedHttp2PoolConfig {
+  maxStreamsPerSession?: number;
+  maxSessionsPerOrigin?: number;
+  createSlot?: (baseUrl: string) => SharedHttp2Slot;
+}
+
+/**
+ * Per-baseUrl HTTP/2 session pool shared across `Codewire` instances in the
+ * same Node.js process so concurrent fan-outs (e.g. burst sandbox creates)
+ * multiplex over a single TLS 1.3 / HTTP/2 connection instead of opening one
+ * HTTP/1.1 TCP+TLS handshake per concurrent request, scaling lazily to extra
+ * sessions only above `maxStreamsPerSession` in-flight calls.
+ */
+export class SharedHttp2Pool {
+  private readonly pools = new Map<string, SharedHttp2Slot[]>();
+  private readonly maxStreamsPerSession: number;
+  private readonly maxSessionsPerOrigin: number;
+  private readonly createSlot: (baseUrl: string) => SharedHttp2Slot;
+
+  constructor(config: SharedHttp2PoolConfig = {}) {
+    this.maxStreamsPerSession = config.maxStreamsPerSession ?? SHARED_H2_MAX_STREAMS_PER_SESSION;
+    this.maxSessionsPerOrigin = config.maxSessionsPerOrigin ?? SHARED_H2_MAX_SESSIONS_PER_ORIGIN;
+    this.createSlot = config.createSlot ?? defaultCreateSharedHttp2Slot;
+  }
+
+  acquire(baseUrl: string): SharedHttp2Slot {
+    const key = normalizeBaseUrl(baseUrl);
+    let slots = this.pools.get(key);
+    if (!slots) {
+      slots = [];
+      this.pools.set(key, slots);
+    }
+    if (slots.length > 1) {
+      for (let i = slots.length - 1; i >= 0 && slots.length > 1; i--) {
+        if (slots[i].inFlight === 0 && slots[i].manager.state() === "closed") {
+          slots.splice(i, 1);
+        }
+      }
+    }
+    let chosen: SharedHttp2Slot | undefined;
+    for (const slot of slots) {
+      if (!chosen || slot.inFlight < chosen.inFlight) {
+        chosen = slot;
+      }
+    }
+    if (
+      !chosen ||
+      (chosen.inFlight >= this.maxStreamsPerSession && slots.length < this.maxSessionsPerOrigin)
+    ) {
+      chosen = this.createSlot(key);
+      slots.push(chosen);
+    }
+    chosen.inFlight += 1;
+    return chosen;
+  }
+
+  release(slot: SharedHttp2Slot): void {
+    slot.inFlight = Math.max(0, slot.inFlight - 1);
+  }
+
+  slotCount(baseUrl: string): number {
+    return this.pools.get(normalizeBaseUrl(baseUrl))?.length ?? 0;
+  }
+
+  transportFor(
+    baseUrl: string,
+    bearer: string,
+    defaultTimeoutMs: number,
+    useBinaryFormat: boolean,
+  ): Transport {
+    const pool = this;
+    return {
+      async unary(method, signal, timeoutMs, header, input, contextValues) {
+        const slot = pool.acquire(baseUrl);
+        try {
+          const inner = useBinaryFormat ? slot.binaryTransport : slot.jsonTransport;
+          return await inner.unary(
+            method,
+            signal,
+            timeoutMs ?? defaultTimeoutMs,
+            withBearerHeader(header, bearer),
+            input,
+            contextValues,
+          );
+        } finally {
+          pool.release(slot);
+        }
+      },
+      async stream(method, signal, timeoutMs, header, input, contextValues) {
+        const slot = pool.acquire(baseUrl);
+        let released = false;
+        const releaseOnce = () => {
+          if (!released) {
+            released = true;
+            pool.release(slot);
+          }
+        };
+        try {
+          const inner = useBinaryFormat ? slot.binaryTransport : slot.jsonTransport;
+          const response = await inner.stream(
+            method,
+            signal,
+            timeoutMs ?? defaultTimeoutMs,
+            withBearerHeader(header, bearer),
+            input,
+            contextValues,
+          );
+          const wrappedMessage = (async function* () {
+            try {
+              for await (const chunk of response.message) {
+                yield chunk;
+              }
+            } finally {
+              releaseOnce();
+            }
+          })();
+          return {
+            ...response,
+            message: wrappedMessage,
+          };
+        } catch (error) {
+          releaseOnce();
+          throw error;
+        }
+      },
+    };
+  }
+}
+
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.replace(/\/+$/, "");
+}
+
+function withBearerHeader(header: HeadersInit | undefined, bearer: string): Headers {
+  const headers = new Headers(header);
+  headers.set("Authorization", `Bearer ${bearer}`);
+  return headers;
+}
+
+function defaultCreateSharedHttp2Slot(baseUrl: string): SharedHttp2Slot {
+  const manager = new Http2SessionManager(baseUrl, {
+    idleConnectionTimeoutMs: SHARED_H2_IDLE_TIMEOUT_MS,
+    pingIntervalMs: SHARED_H2_PING_INTERVAL_MS,
+  });
+  return {
+    manager,
+    jsonTransport: createNodeConnectTransport({
+      baseUrl,
+      httpVersion: "2",
+      sessionManager: manager,
+      useBinaryFormat: false,
+    }),
+    binaryTransport: createNodeConnectTransport({
+      baseUrl,
+      httpVersion: "2",
+      sessionManager: manager,
+      useBinaryFormat: true,
+    }),
+    inFlight: 0,
+  };
+}
+
+export function shouldUseSharedHttp2(options: Pick<ConnectClientOptions, "baseUrl" | "fetch">): boolean {
+  return (
+    options.fetch === undefined &&
+    typeof process !== "undefined" &&
+    Boolean(process.versions?.node) &&
+    /^https:\/\//i.test(options.baseUrl)
+  );
+}
+
+const defaultSharedHttp2Pool = new SharedHttp2Pool();
+
 export function createCodewireClients(
   options: ConnectClientOptions,
 ): CodewireClients {
@@ -119,24 +305,30 @@ export function createCodewireClients(
     request.header.set("Authorization", `Bearer ${options.bearer}`);
     return next(request);
   };
+  const defaultTimeoutMs = options.timeout ?? 30_000;
+  const useSharedHttp2 = shouldUseSharedHttp2(options);
 
-  const fetchTransport = createWebConnectTransport({
-    baseUrl: options.baseUrl,
-    defaultTimeoutMs: options.timeout ?? 30_000,
-    fetch: options.fetch,
-    interceptors: [bearerInterceptor],
-    useBinaryFormat: false,
-  });
+  const fetchTransport: Transport = useSharedHttp2
+    ? defaultSharedHttp2Pool.transportFor(options.baseUrl, options.bearer, defaultTimeoutMs, false)
+    : createWebConnectTransport({
+        baseUrl: options.baseUrl,
+        defaultTimeoutMs,
+        fetch: options.fetch,
+        interceptors: [bearerInterceptor],
+        useBinaryFormat: false,
+      });
 
   // FileService transfers raw file bytes; binary protobuf framing avoids
   // base64 expansion and JSON serialization on every download/write chunk.
-  const fileTransport = createWebConnectTransport({
-    baseUrl: options.baseUrl,
-    defaultTimeoutMs: options.timeout ?? 30_000,
-    fetch: options.fetch,
-    interceptors: [bearerInterceptor],
-    useBinaryFormat: true,
-  });
+  const fileTransport: Transport = useSharedHttp2
+    ? defaultSharedHttp2Pool.transportFor(options.baseUrl, options.bearer, defaultTimeoutMs, true)
+    : createWebConnectTransport({
+        baseUrl: options.baseUrl,
+        defaultTimeoutMs,
+        fetch: options.fetch,
+        interceptors: [bearerInterceptor],
+        useBinaryFormat: true,
+      });
 
   // Fetch cannot express Connect client-streaming requests. Keep the public
   // fetch override on every fetch-capable call and use the official Node

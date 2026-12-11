@@ -43,6 +43,7 @@ import { runCredentialTests } from "./credentials.test.js";
 import { runLabelTests } from "./labels.test.js";
 import { runProfileBindingTests } from "./profile-binding.test.js";
 import { runSettingsTests } from "./settings.test.js";
+import { runTransportTests } from "./transport.test.js";
 import { runSandboxTests } from "./sandbox.test.js";
 import { runCodeInterpreterTests } from "./code-interpreter.test.js";
 import {
@@ -2120,6 +2121,7 @@ async function runTests() {
   await runLabelTests();
   await runProfileBindingTests();
   await runSettingsTests();
+  await runTransportTests();
   await runSandboxTests();
   await runCodeInterpreterTests();
 }

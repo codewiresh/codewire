@@ -2,6 +2,14 @@
 
 All notable changes to `@codewire/sdk` are documented here.
 
+## 0.2.1
+
+### Added
+- Shared per-origin HTTP/2 session pooling on Node.js for HTTPS endpoints (`EnvironmentService`, `ExecService`, `FileService`, `SnapshotService`, etc.), multiplexing concurrent calls across `Codewire` instances onto a single TLS 1.3 / HTTP/2 session and scaling lazily above 128 in-flight streams while preserving custom `fetch` overrides and `http://` compatibility.
+
+### Fixed
+- Automatically route long-timeout (>60s) `exec` calls through `StreamExec` with periodic keepalives so reverse proxies do not terminate silent long-running commands with 524 timeouts (#7551).
+
 ## 0.2.0
 
 ### Added
