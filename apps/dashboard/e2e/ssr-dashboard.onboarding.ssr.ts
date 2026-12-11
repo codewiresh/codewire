@@ -314,3 +314,79 @@ test("onboarding Connect GitHub dialog submits both authorize and app-install ac
     { path: "/example-org/onboarding/code/_actions/github/install", body: "_csrf=synthetic-fixture-csrf" },
   ]);
 });
+
+test("onboarding and modal notices stay box-free with balanced spacing and uniform dialog chrome", { tag: "@mobile" }, async ({ page }) => {
+  const origin = process.env.CODEWIRE_DESIGN_ORIGIN;
+  test.skip(!origin, "Run make design-system with CODEWIRE_DESIGN_ORIGIN");
+
+  await page.goto(`${origin}/reference/fixtures/onboarding-ai.html`);
+  const notice = page.locator(".cw-onboarding-notice");
+  const trust = page.locator(".cw-onboarding-trust");
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveText("GitHub connected through the GitHub App.");
+
+  const noticeMetrics = await page.evaluate(() => {
+    const n = document.querySelector(".cw-onboarding-notice")!;
+    const t = document.querySelector(".cw-onboarding-trust")!;
+    const ns = getComputedStyle(n);
+    const nb = n.getBoundingClientRect();
+    const tb = t.getBoundingClientRect();
+    return {
+      borderTopWidth: ns.borderTopWidth,
+      backgroundColor: ns.backgroundColor,
+      gapToTrust: tb.top - nb.bottom,
+    };
+  });
+  expect(noticeMetrics.borderTopWidth).toBe("0px");
+  expect(noticeMetrics.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  expect(noticeMetrics.gapToTrust).toBeGreaterThanOrEqual(15);
+
+  // Open Connect Codex dialog: close glyph aligns with right content inset,
+  // and device-enrollment connected state renders box-free with no empty footer.
+  await page.route("**/settings/credentials/_actions/credentials/oauth/enroll*", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: 'event: failed\ndata: {"message":"The authorization code expired before approval.","uncertain":false}\n\n',
+    });
+  });
+
+  await page.getByRole("button", { name: "Connect Codex", exact: true }).click();
+  const codex = page.getByRole("dialog", { name: "Connect Codex", exact: true });
+  await expect(codex).toBeVisible();
+
+  const headerAlignment = await codex.evaluate((dlg) => {
+    const header = dlg.querySelector(".cw-dialog-header")!;
+    const close = dlg.querySelector(".cw-dialog-close")!;
+    const closeIcon = close.querySelector(".cw-icon")!;
+    const body = dlg.querySelector(".cw-dialog-body")!;
+    const bodyPadRight = parseFloat(getComputedStyle(body).paddingRight);
+    const dlgRect = dlg.getBoundingClientRect();
+    const closeRect = close.getBoundingClientRect();
+    const iconRect = closeIcon.getBoundingClientRect();
+    const headerRect = header.getBoundingClientRect();
+    return {
+      closeInsideHeader: closeRect.right <= headerRect.right + 1,
+      iconToContentEdgeDiff: Math.abs((dlgRect.right - bodyPadRight) - iconRect.right),
+    };
+  });
+  expect(headerAlignment.closeInsideHeader).toBe(true);
+  expect(headerAlignment.iconToContentEdgeDiff).toBeLessThanOrEqual(2);
+
+  await codex.getByLabel("Credential name", { exact: true }).fill("Work Codex");
+  await codex.getByRole("button", { name: "Connect Codex", exact: true }).click();
+
+  const dialogAlert = codex.locator(".cw-device-enrollment .cw-alert--error");
+  await expect(dialogAlert).toBeVisible();
+  await expect(codex.locator(".cw-dialog-actions")).toBeHidden();
+
+  const dialogAlertStyle = await dialogAlert.evaluate((el) => {
+    const s = getComputedStyle(el);
+    return {
+      borderTopWidth: s.borderTopWidth,
+      backgroundColor: s.backgroundColor,
+    };
+  });
+  expect(dialogAlertStyle.borderTopWidth).toBe("0px");
+  expect(dialogAlertStyle.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+});

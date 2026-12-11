@@ -169,7 +169,8 @@
 
 /* Device authorization in a credential dialog replaces the form with its steps. */
 [data-dashboard-app] .cw-credential-dialog[data-enrollment-state] .cw-dialog-body > :not(.cw-device-enrollment),
-[data-dashboard-app] .cw-credential-dialog[data-enrollment-state] .cw-dialog-actions [type="submit"] { display: none; }
+[data-dashboard-app] .cw-credential-dialog[data-enrollment-state] .cw-dialog-actions [type="submit"],
+[data-dashboard-app] .cw-credential-dialog[data-enrollment-state] .cw-dialog-actions:not(:has(> :not([type="submit"]))) { display: none; }
 [data-dashboard-app] .cw-device-enrollment { display: grid; gap: var(--space-4); justify-items: start; }
 [data-dashboard-app] .cw-device-enrollment > p { margin: 0; }
 [data-dashboard-app] .cw-device-footer { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-2) var(--space-4); width: 100%; }

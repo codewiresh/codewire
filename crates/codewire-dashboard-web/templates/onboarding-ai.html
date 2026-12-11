@@ -21,11 +21,11 @@
           <p class="cw-onboarding-subtitle">Connect Claude, Codex, or Antigravity to run agents on the plan you already pay for. Connected accounts are added to your default profile.</p>
         </header>
 
-        {% if !message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ message }}</div>{% endif %}
-        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
+        {% if !message.is_empty() %}<p class="cw-onboarding-notice" data-tone="success" role="status">{{ message }}</p>{% endif %}
+        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ page.error }}</p>{% endif %}
 
         <p class="cw-onboarding-trust">
-          <span class="cw-onboarding-trust-dot" aria-hidden="true"></span>
+          <svg class="cw-icon cw-onboarding-trust-icon" aria-hidden="true"><use href="/assets/codewire/icons-v2.svg#icon-shield"/></svg>
           <span>Protected by Codewire’s credential proxy. Sandboxes never see your keys.</span>
         </p>
 

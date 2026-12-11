@@ -177,6 +177,68 @@
   line-height: var(--leading-body);
 }
 
+.cw-onboarding-header:has(+ .cw-onboarding-notice:not([hidden])) {
+  margin-bottom: var(--space-3);
+}
+
+.cw-onboarding-notice {
+  display: block;
+  max-width: var(--prose-narrow);
+  margin: 0 auto var(--space-5);
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-ui);
+  text-align: center;
+}
+
+.cw-onboarding-notice:has(+ .cw-onboarding-trust) {
+  margin-bottom: var(--space-4);
+}
+
+.cw-onboarding-notice::before {
+  display: inline-block;
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  margin-inline-end: var(--space-2);
+  margin-bottom: var(--space-0-5);
+  border-radius: var(--radius-pill);
+  background: var(--fg-tertiary);
+  vertical-align: middle;
+  content: "";
+}
+
+.cw-onboarding-notice[data-tone="success"] {
+  color: var(--fg-primary);
+}
+
+.cw-onboarding-notice[data-tone="success"]::before {
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+  border-radius: 0;
+  background: var(--success);
+  mask: var(--icon-check) center / contain no-repeat;
+}
+
+.cw-onboarding-notice[data-tone="info"]::before {
+  background: var(--info);
+}
+
+.cw-onboarding-notice[data-tone="warning"] {
+  color: var(--warning);
+}
+
+.cw-onboarding-notice[data-tone="warning"]::before {
+  background: var(--warning);
+}
+
+.cw-onboarding-notice[data-tone="error"] {
+  color: var(--destructive);
+}
+
+.cw-onboarding-notice[data-tone="error"]::before {
+  background: var(--destructive);
+}
+
 .cw-onboarding-form {
   display: grid;
   gap: var(--space-4);
@@ -480,12 +542,11 @@ a.cw-onboarding-step-dot:hover {
   white-space: nowrap;
 }
 
-.cw-onboarding-trust-dot {
+.cw-onboarding-trust-icon {
   flex-shrink: 0;
-  width: var(--onboarding-trust-dot);
-  height: var(--onboarding-trust-dot);
-  border-radius: var(--radius-pill);
-  background: var(--success);
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+  color: var(--fg-tertiary);
 }
 
 .cw-onboarding-providers {
@@ -623,12 +684,6 @@ a.cw-onboarding-step-dot:hover {
   text-align: center;
 }
 
-.cw-onboarding-cli-status {
-  display: flex;
-  justify-content: center;
-  margin-bottom: var(--space-4);
-}
-
 .cw-onboarding-modal-skip {
   margin-right: auto;
 }
@@ -665,8 +720,14 @@ a.cw-onboarding-step-dot:hover {
     justify-items: center;
   }
   .cw-onboarding-trust {
+    display: block;
     white-space: normal;
     text-align: center;
+  }
+  .cw-onboarding-trust-icon {
+    display: inline-block;
+    margin-inline-end: var(--space-1-5);
+    vertical-align: middle;
   }
   .cw-onboarding-footer {
     position: static;

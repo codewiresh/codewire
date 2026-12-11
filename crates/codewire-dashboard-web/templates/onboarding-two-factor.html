@@ -18,7 +18,7 @@
           <h1 id="onboarding-2fa-title">Secure your account</h1>
           <p class="cw-onboarding-subtitle">Add an authenticator app to protect your sandboxes and credentials.</p>
         </header>
-        {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
+        {% if !error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ error }}</p>{% endif %}
         {% if two_factor_enabled %}
         <div class="cw-onboarding-providers">
           <div class="cw-onboarding-provider-row">

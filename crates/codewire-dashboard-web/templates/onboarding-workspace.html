@@ -18,7 +18,7 @@
           <h1 id="onboarding-workspace-title">Name your organization</h1>
           <p class="cw-onboarding-subtitle">This is your team’s home for cloud sandboxes, shared secrets, and billing.</p>
         </header>
-        {% if !form.form_error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ form.form_error }}</div>{% endif %}
+        {% if !form.form_error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ form.form_error }}</p>{% endif %}
         <form class="cw-onboarding-form" method="post" action="/onboarding/workspace/_actions/create">
           <input type="hidden" name="_csrf" value="{{ chrome.csrf_token }}">
           <div class="cw-field">

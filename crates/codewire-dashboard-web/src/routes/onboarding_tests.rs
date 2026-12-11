@@ -926,7 +926,7 @@ async fn first_run_sign_in_starts_at_workspace_and_2fa_enforced_routes_reopen_on
     let bad_html = bad_code.text().await.unwrap();
     assert!(bad_html.contains(r#"data-route="onboarding-2fa""#));
     assert!(bad_html.contains("data-totp-secret-display"));
-    assert!(bad_html.contains("cw-alert--error"));
+    assert!(bad_html.contains(r#"class="cw-onboarding-notice" data-tone="error" role="alert""#));
     assert!(!bad_html.contains(r#"data-route="setup-two-factor""#));
 
     // 5. Already-onboarded user with no org hitting /setup-2fa renders the onboarding 2FA design directly.

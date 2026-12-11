@@ -20,8 +20,8 @@
           <h1 id="onboarding-code-title">Connect GitHub, Git, and SSH</h1>
           <p class="cw-onboarding-subtitle">Give sandboxes access to clone private repositories and push pull requests.</p>
         </header>
-        {% if !message.is_empty() %}<div class="cw-alert cw-alert--success" role="status">{{ message }}</div>{% endif %}
-        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ page.error }}</div>{% endif %}
+        {% if !message.is_empty() %}<p class="cw-onboarding-notice" data-tone="success" role="status">{{ message }}</p>{% endif %}
+        {% if page.active_dialog.is_empty() && !page.error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ page.error }}</p>{% endif %}
         <div class="cw-onboarding-providers">
           <div class="cw-onboarding-provider-row">
             <div class="cw-onboarding-provider-left">

@@ -25,7 +25,7 @@
           <p class="cw-onboarding-subtitle">{% if let Some(credit) = credit_balance %}You have {{ credit }} of free cloud compute ready to use. Add a card or choose a plan now, or skip for now. Local VMs stay free forever.{% else %}Every plan includes monthly cloud compute. Local VMs stay free forever.{% endif %}</p>
           {% endif %}
         </header>
-        {% if !error.is_empty() %}<div class="cw-alert cw-alert--error" role="alert">{{ error }}</div>{% endif %}
+        {% if !error.is_empty() %}<p class="cw-onboarding-notice" data-tone="error" role="alert">{{ error }}</p>{% endif %}
         <div class="cw-onboarding-plans">
           <article class="cw-onboarding-plan{% if selected_plan == "pro" %} cw-onboarding-plan--selected{% endif %}">
             <div class="cw-onboarding-plan-body">

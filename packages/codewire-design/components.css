@@ -212,9 +212,12 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 .cw-dialog-body {
   display: grid;
   gap: var(--space-4);
+  margin: 0;
+  padding: var(--space-5);
 }
 
-.cw-dialog-body > p {
+p.cw-dialog-body:not(.cw-alert),
+.cw-dialog-body > p:not(.cw-alert) {
   margin: 0;
   color: var(--fg-secondary);
   font-size: var(--text-secondary);
@@ -231,6 +234,16 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
   border-bottom: var(--border-width) solid var(--border-subtle);
   background: var(--bg-secondary);
 }
+.cw-dialog-header:has(> p) {
+  gap: var(--space-1-5) var(--space-4);
+}
+.cw-dialog-header > p {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: var(--text-secondary);
+  line-height: var(--leading-body);
+}
 .cw-dialog-header:has(> [data-workspace-back]:not([hidden])) {
   grid-template-columns: auto minmax(0, 1fr) auto;
   column-gap: var(--space-2);
@@ -241,17 +254,21 @@ dialog.cw-discard-dialog .cw-dialog-actions { flex-wrap: wrap; }
 .cw-dialog-header:has(.cw-dialog-back) h2 {
   grid-column: 1 / -1;
 }
+/* Close aligns its visible glyph with the header's right content inset,
+   mirroring .cw-dialog-back on the left. */
 .cw-dialog-close {
   justify-self: end;
+  margin-inline-end: calc((var(--icon-button-size) - var(--icon-size)) / -2);
 }
-.cw-dialog-body { padding: var(--space-4) var(--space-5) var(--space-5); }
-.cw-dialog-actions { padding: var(--space-4) var(--space-5); }
-
 .cw-dialog-actions {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
-  border-top: 1px solid var(--border-subtle);
+  padding: var(--space-4) var(--space-5);
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+.cw-dialog-actions:empty {
+  display: none;
 }
 
 /* Drawer: a side sheet over the page for a create or edit form. The header and

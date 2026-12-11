@@ -400,7 +400,6 @@
   --onboarding-wordmark-height: 1.75rem;
   --onboarding-backdrop-sidebar: 14.375rem;
   --onboarding-plan-col: 9.5rem;
-  --onboarding-trust-dot: 0.375rem;
   --onboarding-corner-mark: 0.625rem;
   --meter-height: 0.5rem;
   --meter-inline-width: 1.75rem;
@@ -1594,40 +1593,94 @@ fieldset.cw-field > legend {
 
 .cw-field-error { color: var(--destructive); }
 
-/* Alerts: one pattern for every tone; text and icon carry the meaning. */
+/* Alerts: box-free inline notices by default (no box-in-box); a leading
+   indicator beside clean text in its tone colour. */
 .cw-alert {
+  position: relative;
+  display: block;
   margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
-  color: var(--fg-primary);
+  padding: 0 0 0 calc(var(--icon-size-sm) + var(--space-2));
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fg-secondary);
   font-size: var(--text-secondary);
   line-height: var(--leading-body);
 }
 
+.cw-alert:empty {
+  display: none;
+}
+
+.cw-alert > p {
+  margin: 0;
+}
+
+.cw-alert > p + p {
+  margin-top: var(--space-2);
+}
+
+.cw-alert::before {
+  position: absolute;
+  top: calc((var(--space-1-5) + var(--space-1)) / 2);
+  inset-inline-start: var(--space-0-5);
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  border-radius: var(--radius-pill);
+  background: var(--fg-tertiary);
+  content: "";
+}
+
 .cw-alert--error {
-  border-color: var(--destructive-border);
-  background: var(--destructive-muted);
   color: var(--destructive);
 }
 
+.cw-alert--error::before {
+  background: var(--destructive);
+}
+
 .cw-alert--warning {
-  border-color: var(--warning-border);
-  background: var(--warning-muted);
   color: var(--warning);
 }
 
+.cw-alert--warning::before {
+  background: var(--warning);
+}
+
 .cw-alert--success {
-  border-color: var(--success-border);
-  background: var(--success-muted);
-  color: var(--success);
+  color: var(--fg-primary);
+}
+
+.cw-alert--success::before {
+  top: calc((var(--space-1) + var(--space-0-5)) / 2);
+  inset-inline-start: 0;
+  width: var(--icon-size-sm);
+  height: var(--icon-size-sm);
+  border-radius: 0;
+  background: var(--success);
+  mask: var(--icon-check) center / contain no-repeat;
 }
 
 .cw-alert--info {
-  border-color: var(--info-border);
-  background: var(--info-muted);
-  color: var(--info);
+  color: var(--fg-secondary);
+}
+
+.cw-alert--info::before {
+  background: var(--info);
+}
+
+/* Dialog-body load errors use .cw-dialog-body's outer inset; keep their
+   indicator inside that padding box. */
+.cw-alert[data-dialog-load-error] {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.cw-alert[data-dialog-load-error]::before {
+  position: static;
+  flex: none;
+  margin-top: calc((var(--space-1-5) + var(--space-1)) / 2);
 }
 
 /* Flush full-width banner: square corners, no border box, tinted by tone. */
@@ -1643,9 +1696,13 @@ fieldset.cw-field > legend {
   background: var(--info-muted);
 }
 
+.cw-alert--banner::before {
+  display: none;
+}
+
 .cw-alert--banner.cw-alert--error { background: var(--destructive-muted); }
 .cw-alert--banner.cw-alert--warning { background: var(--warning-muted); }
-.cw-alert--banner.cw-alert--success { background: var(--success-muted); }
+.cw-alert--banner.cw-alert--success { background: var(--success-muted); color: var(--success); }
 
 @media (max-width: 64rem) {
   .cw-alert--banner { padding-inline: var(--space-3); }
