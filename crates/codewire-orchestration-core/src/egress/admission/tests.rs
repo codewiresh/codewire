@@ -301,3 +301,73 @@ fn admit_image_pull_accepts_only_fresh_standard_oci_pull_environment_pods() {
         Err(GuestRefusal::NotImagePullPod)
     );
 }
+
+fn direct_cold_image_pull_guest() -> MemberFacts {
+    let mut pod = image_pull_guest();
+    pod.controllers.clear();
+    pod.labels
+        .insert(MANAGED_BY_LABEL.to_owned(), MANAGED_BY_CODEWIRE.to_owned());
+    pod.labels.insert(
+        crate::sandbox::DIRECT_WARM_POOL_LABEL.to_owned(),
+        "cw-pool-2000m-8192mi-120gi-48975d9c".to_owned(),
+    );
+    pod.labels.insert(
+        crate::sandbox::LABEL_ENV_ID.to_owned(),
+        "2148aff7-277e-45b2-b780-20d71a0cfde0".to_owned(),
+    );
+    pod.labels
+        .insert(crate::sandbox::LABEL_ORG_ID.to_owned(), "org-1".to_owned());
+    pod.labels.insert(
+        crate::sandbox::LABEL_OPERATION_GENERATION.to_owned(),
+        "1".to_owned(),
+    );
+    pod
+}
+
+#[test]
+fn admit_image_pull_accepts_direct_cold_oci_pull_pods_and_refuses_warm_pool_pods() {
+    assert_eq!(admit_image_pull(&direct_cold_image_pull_guest()), Ok(()));
+
+    // Unlabeled direct warm-pool Pods never carry environment identity labels.
+    for missing in [
+        crate::sandbox::LABEL_ENV_ID,
+        crate::sandbox::LABEL_ORG_ID,
+        crate::sandbox::LABEL_OPERATION_GENERATION,
+        "app.kubernetes.io/managed-by",
+    ] {
+        let mut incomplete = direct_cold_image_pull_guest();
+        incomplete.labels.remove(missing);
+        assert_eq!(
+            admit_image_pull(&incomplete),
+            Err(GuestRefusal::NotImagePullPod),
+            "missing label {missing} must be refused"
+        );
+    }
+
+    // Any Pod carrying CODEWIRE_WORKSPACE_POOL_REVISION is a warm-pool member and must be refused.
+    let mut with_pool_rev = direct_cold_image_pull_guest();
+    with_pool_rev.containers[0]
+        .env
+        .push(crate::runtime::EnvFact {
+            name: crate::sandbox::warm_pool::POOL_REVISION_ENV.to_owned(),
+            value: Some("rev-1".to_owned()),
+            from_source: false,
+        });
+    assert_eq!(
+        admit_image_pull(&with_pool_rev),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+
+    // Hybrid direct-label + Sandbox controller is invalid and must be refused.
+    let mut hybrid = direct_cold_image_pull_guest();
+    hybrid.controllers.push(crate::runtime::ControllerFact {
+        api_version: "agents.x-k8s.io/v1beta1".to_owned(),
+        kind: "Sandbox".to_owned(),
+        name: "sbx-1".to_owned(),
+        uid: "sbx-uid-1".to_owned(),
+    });
+    assert_eq!(
+        admit_image_pull(&hybrid),
+        Err(GuestRefusal::NotImagePullPod)
+    );
+}

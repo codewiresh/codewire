@@ -15,11 +15,16 @@ use codewire_daemon_proto::{
 };
 use codewire_server_core::pod_identity::VerifiedPodIdentity;
 
-use crate::runtime::MemberFacts;
-use crate::sandbox::LABEL_TYPE;
+use crate::runtime::{ContainerFact, MemberFacts};
 use crate::sandbox::template::{HOSTED_EGRESS_FENCE_REVISION_ANNOTATION, RUNTIME_CLASS_STANDARD};
-use crate::sandbox::warm_pool::MEMBER_POOL_LABEL;
+use crate::sandbox::warm_pool::{MEMBER_POOL_LABEL, POOL_REVISION_ENV};
+use crate::sandbox::{
+    DIRECT_WARM_POOL_LABEL, LABEL_ENV_ID, LABEL_OPERATION_GENERATION, LABEL_ORG_ID, LABEL_TYPE,
+};
 use crate::workspace_binding::authorize::peer_is_pod;
+
+const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+const MANAGED_BY_CODEWIRE: &str = "codewire";
 
 /// The Pod label orchestration renders on every broker-mode sandbox at
 /// creation. Only orchestration sets it.
@@ -164,7 +169,9 @@ pub fn admit_guest(
 /// Checks whether an already-admitted broker-mode Pod is eligible for a Phase 1
 /// arbitrary-OCI image-pull stream before workspace bind:
 /// - `runtimeClassName == "standard"` with the egress fence annotation
-/// - owned by an environment `Sandbox` (never a warm-pool member)
+/// - either owned by an environment `Sandbox` or a direct cold per-environment
+///   Pod carrying all three immutable identity labels and no warm-pool revision
+///   env (never an unlabeled or pooled warm-pool member)
 /// - `workspace` container carries literal `CODEWIRE_VM_STATE=new` and
 ///   `CODEWIRE_IMAGE_SOURCE=oci-pull`.
 pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
@@ -186,10 +193,6 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
     }
     if guest.labels.contains_key(MEMBER_POOL_LABEL)
         || guest
-            .labels
-            .contains_key(crate::sandbox::DIRECT_WARM_POOL_LABEL)
-        || !guest.controllers.iter().any(|c| c.kind == "Sandbox")
-        || guest
             .controllers
             .iter()
             .any(|c| c.kind == "SandboxWarmPool")
@@ -203,6 +206,11 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
     else {
         return Err(GuestRefusal::NotImagePullPod);
     };
+    let is_sandbox_environment_pod = !guest.labels.contains_key(DIRECT_WARM_POOL_LABEL)
+        && guest.controllers.iter().any(|c| c.kind == "Sandbox");
+    if !is_sandbox_environment_pod && !is_direct_cold_oci_pull_pod(guest, workspace) {
+        return Err(GuestRefusal::NotImagePullPod);
+    }
     let literal_env = |name: &str| -> Option<&str> {
         workspace
             .env
@@ -216,6 +224,24 @@ pub fn admit_image_pull(guest: &MemberFacts) -> Result<(), GuestRefusal> {
         return Err(GuestRefusal::NotImagePullPod);
     }
     Ok(())
+}
+
+/// Direct cold per-environment `oci-pull` Pods have zero controllers, carry
+/// `codewire.sh/direct-warm-pool` plus all three immutable environment identity
+/// labels stamped at creation, and omit `CODEWIRE_WORKSPACE_POOL_REVISION`
+/// (which Kyverno and direct-warm-pool VAP reserve for pooled warm members).
+fn is_direct_cold_oci_pull_pod(guest: &MemberFacts, workspace: &ContainerFact) -> bool {
+    guest.controllers.is_empty()
+        && label(guest, DIRECT_WARM_POOL_LABEL).is_some_and(|v| !v.is_empty())
+        && label(guest, MANAGED_BY_LABEL) == Some(MANAGED_BY_CODEWIRE)
+        && label(guest, LABEL_TYPE) == Some("workspace")
+        && label(guest, LABEL_ENV_ID).is_some_and(|v| !v.is_empty())
+        && label(guest, LABEL_ORG_ID).is_some_and(|v| !v.is_empty())
+        && label(guest, LABEL_OPERATION_GENERATION).is_some_and(|v| !v.is_empty())
+        && !workspace
+            .env
+            .iter()
+            .any(|env| env.name == POOL_REVISION_ENV)
 }
 
 fn label<'a>(member: &'a MemberFacts, key: &str) -> Option<&'a str> {

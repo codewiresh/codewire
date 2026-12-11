@@ -15,6 +15,10 @@
 
 use std::time::Duration;
 
+use codewire_daemon_proto::{
+    POD_RUNTIME_IMAGE_SOURCE_ENV, POD_RUNTIME_IMAGE_SOURCE_OCI_PULL, POD_RUNTIME_VM_STATE_ENV,
+    POD_RUNTIME_VM_STATE_NEW,
+};
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use kube::api::{Api, DeleteParams, PostParams, Preconditions, WatchEvent, WatchParams};
@@ -806,10 +810,34 @@ impl ColdPodStageTracker {
     }
 }
 
+/// Fresh `CODEWIRE_IMAGE_SOURCE=oci-pull` Pods (`CODEWIRE_VM_STATE=new`) run
+/// an isolated Phase 1 OCI pull VM before booting the workspace VM.
+/// `EgressService::Admit(image_pull=true)` refuses any Pod that already has a
+/// live workspace binding (#6893/#6896), so orchestration must wait for
+/// Kubernetes `Ready == "True"` (set only after Phase 1 seals the image disk
+/// and boots the workspace VM) rather than early-binding on container start.
+fn pod_awaits_oci_pull(pod: &Pod) -> bool {
+    let Some(spec) = pod.spec.as_ref() else {
+        return false;
+    };
+    let Some(workspace) = spec.containers.iter().find(|c| c.name == "workspace") else {
+        return false;
+    };
+    let env = workspace.env.as_deref().unwrap_or_default();
+    let literal_env = |name: &str| {
+        env.iter()
+            .find(|e| e.name == name && e.value_from.is_none())
+            .and_then(|e| e.value.as_deref())
+    };
+    literal_env(POD_RUNTIME_IMAGE_SOURCE_ENV) == Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL)
+        && literal_env(POD_RUNTIME_VM_STATE_ENV) == Some(POD_RUNTIME_VM_STATE_NEW)
+}
+
 /// Whether a direct cold Pod has reached a bindable state: live `pod_ip` plus
-/// either Kubernetes `Ready == "True"` or `phase == "Running"` with every
-/// declared container running from a resolved `imageID` (and every init
-/// container completed with exit 0 or started as a sidecar).
+/// either Kubernetes `Ready == "True"` or (except for fresh `oci-pull` Pods
+/// still in Phase 1) `phase == "Running"` with every declared container
+/// running from a resolved `imageID` (and every init container completed with
+/// exit 0 or started as a sidecar).
 ///
 /// Binding as soon as the container is running with resolved digests lets
 /// `attest_and_bind_direct_cold_pod` and `prove_access_fast` overlap with VM
@@ -828,6 +856,9 @@ fn pod_bindable_direct_cold(pod: &Pod) -> bool {
     }
     if pod_is_ready(pod) {
         return true;
+    }
+    if pod_awaits_oci_pull(pod) {
+        return false;
     }
     if status.phase.as_deref() != Some("Running") {
         return false;
@@ -1388,5 +1419,70 @@ mod tests {
             ..Default::default()
         }]);
         assert!(pod_bindable_direct_cold(&with_init));
+    }
+
+    #[test]
+    fn pod_bindable_direct_cold_waits_for_ready_on_fresh_oci_pull_pods() {
+        use k8s_openapi::api::core::v1::{
+            Container, ContainerState, ContainerStateRunning, ContainerStatus, EnvVar,
+            PodCondition, PodSpec, PodStatus,
+        };
+
+        let make_oci_pod = |vm_state: &str, ready: bool| Pod {
+            spec: Some(PodSpec {
+                containers: vec![Container {
+                    name: "workspace".to_owned(),
+                    env: Some(vec![
+                        EnvVar {
+                            name: POD_RUNTIME_IMAGE_SOURCE_ENV.to_owned(),
+                            value: Some(POD_RUNTIME_IMAGE_SOURCE_OCI_PULL.to_owned()),
+                            value_from: None,
+                        },
+                        EnvVar {
+                            name: POD_RUNTIME_VM_STATE_ENV.to_owned(),
+                            value: Some(vm_state.to_owned()),
+                            value_from: None,
+                        },
+                    ]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            status: Some(PodStatus {
+                phase: Some("Running".to_owned()),
+                pod_ip: Some("10.0.0.5".to_owned()),
+                conditions: ready.then(|| {
+                    vec![PodCondition {
+                        type_: "Ready".to_owned(),
+                        status: "True".to_owned(),
+                        ..Default::default()
+                    }]
+                }),
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "workspace".to_owned(),
+                    image_id: "registry.example/pod-runtime@sha256:abc".to_owned(),
+                    state: Some(ContainerState {
+                        running: Some(ContainerStateRunning::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // Fresh oci-pull Pod must NOT bind before Ready=True so Phase 1 image-pull egress is admitted.
+        assert!(!pod_bindable_direct_cold(&make_oci_pod(
+            POD_RUNTIME_VM_STATE_NEW,
+            false
+        )));
+        // Once Phase 1 seals the disk and Phase 2 VM passes readiness probe, it becomes bindable.
+        assert!(pod_bindable_direct_cold(&make_oci_pod(
+            POD_RUNTIME_VM_STATE_NEW,
+            true
+        )));
+        // Existing-volume oci-pull Pods (snapshot restore) skip Phase 1 and may still early-bind.
+        assert!(pod_bindable_direct_cold(&make_oci_pod("existing", false)));
     }
 }
