@@ -1,7 +1,8 @@
 //! Shared metadata prompts. Protected values keep their own no-echo reader.
 
 use crate::output::{
-    Capabilities, OutputMode, Picker, PickerOutcome, PickerRow, run_picker, run_text_input,
+    Capabilities, OutputMode, Picker, PickerOutcome, PickerRow, TerminalFacts, run_picker,
+    run_text_input,
 };
 
 use super::OutputFormat;
@@ -21,13 +22,25 @@ impl Choice {
     }
 }
 
-pub(crate) fn available(output: OutputFormat) -> bool {
-    let caps = Capabilities::from_process(if matches!(output, OutputFormat::Json) {
-        OutputMode::Machine
-    } else {
-        OutputMode::Text
-    });
+pub(crate) fn available_for(
+    output: OutputFormat,
+    facts: &TerminalFacts,
+    env: &impl crate::config::Env,
+) -> bool {
+    let caps = Capabilities::detect(
+        if matches!(output, OutputFormat::Json) {
+            OutputMode::Machine
+        } else {
+            OutputMode::Text
+        },
+        facts,
+        env,
+    );
     cfg!(unix) && caps.interactive && caps.live
+}
+
+pub(crate) fn available(output: OutputFormat) -> bool {
+    available_for(output, &TerminalFacts::probe(), &crate::config::OsEnv)
 }
 
 pub(crate) fn require_available(output: OutputFormat, repair: &str) -> anyhow::Result<()> {

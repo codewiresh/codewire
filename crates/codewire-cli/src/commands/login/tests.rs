@@ -603,3 +603,157 @@ async fn ctrl_c_before_save_aborts_and_revokes_issued_tokens() {
     assert_eq!(revocation, UnsavedLoginRevocation::Revoked);
     assert!(!save_called, "cancelled login must never save credentials");
 }
+
+#[tokio::test]
+async fn multi_org_login_saves_without_revoking_when_picker_cannot_prompt() {
+    let cases = [
+        (
+            "pty stdin with piped stdout and stderr",
+            crate::output::TerminalFacts {
+                stdin_tty: true,
+                stdout_tty: false,
+                stderr_tty: false,
+                columns: None,
+                rows: None,
+            },
+            vec![("TERM", "xterm-256color")],
+        ),
+        (
+            "pty stdin and stdout with piped stderr",
+            crate::output::TerminalFacts {
+                stdin_tty: true,
+                stdout_tty: true,
+                stderr_tty: false,
+                columns: None,
+                rows: None,
+            },
+            vec![("TERM", "xterm-256color")],
+        ),
+        (
+            "dumb terminal cannot draw live picker",
+            crate::output::TerminalFacts {
+                stdin_tty: true,
+                stdout_tty: true,
+                stderr_tty: true,
+                columns: Some(80),
+                rows: Some(24),
+            },
+            vec![("TERM", "dumb")],
+        ),
+    ];
+
+    for (label, facts, env_vars) in cases {
+        let server = wiremock::MockServer::start().await;
+        mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 0).await;
+        mock_revocation(&server, "access_token", "access-token-6365", 200, 0).await;
+        let client = OAuthClient::for_server_url(server.uri()).unwrap();
+        let credentials = issued_credentials(&server.uri());
+        let orgs = vec![
+            test_org("org_1", "Noel Labs", "noel-labs", "owner"),
+            test_org("org_2", "Codewire", "codewire", "admin"),
+        ];
+        let env = config::MapEnv::new(env_vars);
+        let keys = super::super::login_screen::KeyWatch::new();
+        let mut picker_called = false;
+        let mut save_called = false;
+        let mut saved_org = Some("unexpected".to_owned());
+
+        let finished = finish_login_with(
+            &client,
+            &credentials,
+            &keys,
+            LoginOrgChoice::for_terminal(None, None, &facts, &env),
+            |_bearer| async move { Ok(orgs) },
+            |orgs| {
+                picker_called = true;
+                // Mirrors org_choice's non-interactive fallback, which bails on
+                // multiple orgs and would trigger token revocation if called.
+                Ok(select_org(orgs, None)?.clone())
+            },
+            |default_org| {
+                save_called = true;
+                saved_org = default_org.map(str::to_owned);
+                Ok(None)
+            },
+        )
+        .await
+        .unwrap_or_else(|(error, revocation)| {
+            panic!(
+                "{label}: expected sign-in to save without revoking, got {error:#} ({revocation:?})"
+            )
+        });
+
+        assert!(!picker_called, "{label}: picker must not be invoked");
+        assert!(save_called, "{label}: sign-in must be saved");
+        assert_eq!(saved_org, None, "{label}: no default org should be saved");
+        assert!(
+            matches!(
+                finished.org_resolution,
+                LoginOrgResolution::SelectionRequired
+            ),
+            "{label}: expected SelectionRequired, got {:?}",
+            finished.org_resolution
+        );
+        let outcome = login_outcome(
+            &finished.org_resolution,
+            &finished.orgs,
+            crate::output::Style::new(false, crate::output::Charset::Ascii),
+        );
+        assert_eq!(
+            outcome,
+            "You're in 2 organizations and none is your default yet.\n-> cw org set noel-labs",
+            "{label}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn multi_org_login_prompts_when_stdin_and_stderr_are_live_terminals() {
+    let server = wiremock::MockServer::start().await;
+    mock_revocation(&server, "refresh_token", "refresh-token-6365", 200, 0).await;
+    mock_revocation(&server, "access_token", "access-token-6365", 200, 0).await;
+    let client = OAuthClient::for_server_url(server.uri()).unwrap();
+    let credentials = issued_credentials(&server.uri());
+    let orgs = vec![
+        test_org("org_1", "Noel Labs", "noel-labs", "owner"),
+        test_org("org_2", "Codewire", "codewire", "admin"),
+    ];
+    let facts = crate::output::TerminalFacts {
+        stdin_tty: true,
+        stdout_tty: false,
+        stderr_tty: true,
+        columns: Some(80),
+        rows: Some(24),
+    };
+    let env = config::MapEnv::new([("TERM", "xterm-256color")]);
+    let keys = super::super::login_screen::KeyWatch::new();
+    let mut picker_called = false;
+    let mut saved_org = None;
+
+    let finished = finish_login_with(
+        &client,
+        &credentials,
+        &keys,
+        LoginOrgChoice::for_terminal(None, None, &facts, &env),
+        |_bearer| async move { Ok(orgs) },
+        |orgs| {
+            picker_called = true;
+            Ok(orgs[1].clone())
+        },
+        |default_org| {
+            saved_org = default_org.map(str::to_owned);
+            Ok(None)
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(picker_called, "interactive terminal should prompt for org");
+    assert_eq!(saved_org.as_deref(), Some("org_2"));
+    assert!(
+        matches!(&finished.org_resolution, LoginOrgResolution::Selected(org) if org.id == "org_2"),
+        "expected Selected(org_2), got {:?}",
+        finished.org_resolution
+    );
+}

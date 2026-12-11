@@ -91,11 +91,12 @@ pub(crate) async fn handle_login_command(globals: &Globals, args: LoginArgs) -> 
         &client,
         &credentials,
         &keys,
-        LoginOrgChoice {
-            configured_org: configured_org.as_deref(),
-            requested_org: args.org.as_deref(),
-            interactive: stdin_is_interactive(),
-        },
+        LoginOrgChoice::for_terminal(
+            configured_org.as_deref(),
+            args.org.as_deref(),
+            &crate::output::TerminalFacts::probe(),
+            &env,
+        ),
         |bearer| {
             let server_url = server_url.clone();
             let deployment_ca = pinned_platform.deployment_ca().cloned();
@@ -358,6 +359,25 @@ struct LoginOrgChoice<'a> {
     configured_org: Option<&'a str>,
     requested_org: Option<&'a str>,
     interactive: bool,
+}
+
+impl<'a> LoginOrgChoice<'a> {
+    /// Use the same interactivity predicate as `additions::org_choice` so
+    /// multi-org login falls through to `SelectionRequired` instead of bailing
+    /// and revoking issued tokens when stdin is a TTY but stderr cannot draw
+    /// the picker.
+    fn for_terminal(
+        configured_org: Option<&'a str>,
+        requested_org: Option<&'a str>,
+        facts: &crate::output::TerminalFacts,
+        env: &impl config::Env,
+    ) -> Self {
+        Self {
+            configured_org,
+            requested_org,
+            interactive: super::guided::available_for(OutputFormat::Text, facts, env),
+        }
+    }
 }
 
 struct FinishedLogin {
