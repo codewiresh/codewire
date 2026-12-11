@@ -425,6 +425,49 @@ done
 if grep -rqsF 'debian.org' "$apt_root"; then
   desktop_fail 'the Debian archive is still a package source'
 fi
+
+# Build stages install from dated Ubuntu snapshots for reproducibility, but the
+# final runtime image must restore Ubuntu's standard signed Noble archives so
+# live `apt-get update` is not throttled by snapshot.ubuntu.com.
+apt_fail() {
+  printf 'workspace image verification: apt: %s\n' "$1" >&2
+  exit 1
+}
+if grep -rIqsF 'snapshot.ubuntu.com' "$apt_root"; then
+  apt_fail 'snapshot.ubuntu.com is still configured as a package source'
+fi
+if [ -e "$apt_root/sources.list" ]; then
+  apt_fail 'legacy sources.list is still present'
+fi
+ubuntu_sources="$apt_root/sources.list.d/ubuntu.sources"
+if [ ! -f "$ubuntu_sources" ] || [ -L "$ubuntu_sources" ] || [ ! -r "$ubuntu_sources" ]; then
+  apt_fail 'missing readable ubuntu.sources'
+fi
+if grep -rIqsE 'trusted=|AllowInsecureRepositories|AllowUnauthenticated|AllowDowngradeToInsecureRepositories|allow-(insecure|unauthenticated)|Signed-By:[[:space:]]*$' "$apt_root"; then
+  apt_fail 'repository signature verification is weakened'
+fi
+ubuntu_stanzas="$(grep -cxF 'Types: deb' "$ubuntu_sources" || true)"
+ubuntu_signed_by="$(grep -cxF 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$ubuntu_sources" || true)"
+if [ "$ubuntu_stanzas" -le 0 ] || [ "$ubuntu_stanzas" != "$ubuntu_signed_by" ]; then
+  apt_fail 'ubuntu.sources does not pin every stanza to the Ubuntu archive keyring'
+fi
+case "$(uname -m)" in
+  x86_64)
+    grep -qxF 'URIs: http://archive.ubuntu.com/ubuntu/' "$ubuntu_sources" &&
+      grep -qxF 'Suites: noble noble-updates noble-backports' "$ubuntu_sources" &&
+      grep -qxF 'URIs: http://security.ubuntu.com/ubuntu/' "$ubuntu_sources" &&
+      grep -qxF 'Suites: noble-security' "$ubuntu_sources" ||
+      apt_fail 'x86_64 ubuntu.sources does not configure standard Noble archives'
+    ;;
+  aarch64)
+    grep -qxF 'URIs: http://ports.ubuntu.com/ubuntu-ports/' "$ubuntu_sources" &&
+      grep -qxF 'Suites: noble noble-updates noble-backports noble-security' "$ubuntu_sources" ||
+      apt_fail 'aarch64 ubuntu.sources does not configure standard Noble ports archive'
+    ;;
+  *)
+    apt_fail "unsupported architecture for ubuntu.sources: $(uname -m)"
+    ;;
+esac
 endpoints_before="$(desktop_endpoints)"
 case $'\n'"$endpoints_before"$'\n' in
   *:170D$'\n'*|*$'\n'"unix $x11_socket_root/X1"$'\n'*) desktop_fail 'something listens before any start' ;;

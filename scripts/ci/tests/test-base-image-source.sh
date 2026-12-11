@@ -190,9 +190,68 @@ grep -qxF 'COPY --chown=0:0 --chmod=0644 images/workspace/systemd/codewire-daemo
   "$workspace_dockerfile" || fail 'workspace image does not install codewire-daemon.service'
 grep -qxF 'USER codewire' "$workspace_dockerfile" ||
   fail 'workspace image must still finish as USER codewire for non-systemd runtimes'
-grep -qF 'URIs: http://archive.ubuntu.com/ubuntu/' "$workspace_dockerfile" &&
-  grep -qF 'URIs: http://security.ubuntu.com/ubuntu/' "$workspace_dockerfile" &&
-  grep -qF 'URIs: http://ports.ubuntu.com/ubuntu-ports/' "$workspace_dockerfile" ||
+python3 - "$workspace_dockerfile" <<'PY' ||
+import sys
+
+path = sys.argv[1]
+instructions, current = [], ""
+for line in open(path, encoding="utf-8").read().splitlines():
+    if line.lstrip().startswith("#"):
+        continue
+    if not current and not line.strip():
+        continue
+    if line.rstrip().endswith("\\"):
+        current += line.rstrip()[:-1] + " "
+        continue
+    instructions.append(current + line.strip())
+    current = ""
+
+stages = []
+for instruction in instructions:
+    words = instruction.split()
+    if words and words[0].upper() == "FROM":
+        stages.append([instruction])
+    elif stages:
+        stages[-1].append(instruction)
+
+if not stages or not stages[-1][0].endswith(" AS workspace"):
+    raise SystemExit("final Dockerfile stage is not AS workspace")
+
+final_stage = stages[-1]
+switch_index = None
+required_snippets = (
+    "URIs: http://archive.ubuntu.com/ubuntu/",
+    "Suites: noble noble-updates noble-backports",
+    "URIs: http://security.ubuntu.com/ubuntu/",
+    "Suites: noble-security",
+    "URIs: http://ports.ubuntu.com/ubuntu-ports/",
+    "Suites: noble noble-updates noble-backports noble-security",
+    "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg",
+    "/etc/apt/sources.list.d/ubuntu.sources",
+    "chmod 0644 /etc/apt/sources.list.d/ubuntu.sources",
+    "rm -rf /var/lib/apt/lists/*",
+)
+for index, instruction in enumerate(final_stage):
+    if not instruction.split()[0].upper() == "RUN":
+        continue
+    if "/etc/apt/sources.list.d/ubuntu.sources" in instruction:
+        switch_index = index
+        missing = [snippet for snippet in required_snippets if snippet not in instruction]
+        if missing:
+            raise SystemExit(f"final workspace APT switch is missing: {missing}")
+        if instruction.count("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg") < 3:
+            raise SystemExit("final workspace APT switch does not sign every archive stanza")
+        if "snapshot.ubuntu.com" in instruction:
+            raise SystemExit("final workspace APT switch still references snapshot.ubuntu.com")
+        break
+
+if switch_index is None:
+    raise SystemExit("final workspace stage does not switch runtime APT sources")
+
+for later in final_stage[switch_index + 1:]:
+    if any(token in later for token in ("apt-get", "snapshot.ubuntu.com", "ubuntu.sources")):
+        raise SystemExit(f"final workspace stage mutates APT after runtime switch: {later}")
+PY
   fail 'final workspace image does not switch runtime APT sources to standard signed Ubuntu Noble archives'
 # The cache host is CI configuration; no image input may name it.
 if git -C "$ROOT" grep -nIE 'apt-snapshot-cache|forgejo-runner-control|svc\.cluster\.local' -- \

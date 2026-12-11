@@ -244,7 +244,36 @@ touch "$work/desktop/share/wallpaper.svg" "$work/desktop/share/codewire.svg" \
   "$work/themes/Codewire/gtk-3.0/gtk.css" "$work/chromium-lib/chromium"
 readonly CHROMIUM_DEFAULTS="$ROOT/images/workspace/chromium/flags"
 cp "$CHROMIUM_DEFAULTS" "$work/chromium-flags"
-printf 'URIs: https://snapshot.ubuntu.com/ubuntu/\n' >"$work/apt/sources.list.d/ubuntu.sources"
+write_ubuntu_sources() {
+  case "$(uname -m)" in
+    x86_64)
+      printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://archive.ubuntu.com/ubuntu/' \
+        'Suites: noble noble-updates noble-backports' \
+        'Components: main restricted universe multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        '' \
+        'Types: deb' \
+        'URIs: http://security.ubuntu.com/ubuntu/' \
+        'Suites: noble-security' \
+        'Components: main restricted universe multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        >"$work/apt/sources.list.d/ubuntu.sources"
+      ;;
+    aarch64)
+      printf '%s\n' \
+        'Types: deb' \
+        'URIs: http://ports.ubuntu.com/ubuntu-ports/' \
+        'Suites: noble noble-updates noble-backports noble-security' \
+        'Components: main restricted universe multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        >"$work/apt/sources.list.d/ubuntu.sources"
+      ;;
+    *) fail "unsupported test architecture: $(uname -m)" ;;
+  esac
+}
+write_ubuntu_sources
 # As the packaged launcher does, the fake runs the defaults file as shell
 # before anything else, so the image's own refusals are what is tested.
 cat >"$work/bin/chromium" <<'EOF'
@@ -427,6 +456,52 @@ for bin_failure in wrong-uid wrong-gid group-write other-write symlink stat-erro
     mv "$work/bin.real" "$work/bin"
   fi
   chmod go-w "$work/bin"
+done
+
+for apt_failure in snapshot-in-ubuntu-sources snapshot-in-extra-file legacy-sources-list \
+  missing-ubuntu-sources symlink-ubuntu-sources unsigned-stanza weakened-signature wrong-archive-uri; do
+  reset_desktop
+  (
+    case "$apt_failure" in
+      snapshot-in-ubuntu-sources)
+        printf 'URIs: https://snapshot.ubuntu.com/ubuntu/20261210T000000Z/\n' >"$work/apt/sources.list.d/ubuntu.sources" ;;
+      snapshot-in-extra-file)
+        printf 'URIs: https://snapshot.ubuntu.com/ubuntu/20261210T000000Z/\n' >"$work/apt/sources.list.d/snapshot.sources" ;;
+      legacy-sources-list)
+        printf 'deb http://archive.ubuntu.com/ubuntu/ noble main\n' >"$work/apt/sources.list" ;;
+      missing-ubuntu-sources)
+        rm -f "$work/apt/sources.list.d/ubuntu.sources" ;;
+      symlink-ubuntu-sources)
+        mv "$work/apt/sources.list.d/ubuntu.sources" "$work/ubuntu.sources.target"
+        ln -s "$work/ubuntu.sources.target" "$work/apt/sources.list.d/ubuntu.sources" ;;
+      unsigned-stanza)
+        printf '\nTypes: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n' \
+          >>"$work/apt/sources.list.d/ubuntu.sources" ;;
+      weakened-signature)
+        printf 'deb [trusted=yes] http://archive.ubuntu.com/ubuntu/ noble main\n' \
+          >"$work/apt/sources.list.d/extra.list" ;;
+      wrong-archive-uri)
+        printf '%s\n' \
+          'Types: deb' \
+          'URIs: http://example.invalid/ubuntu/' \
+          'Suites: noble noble-updates noble-backports noble-security' \
+          'Components: main restricted universe multiverse' \
+          'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+          >"$work/apt/sources.list.d/ubuntu.sources" ;;
+    esac
+    if run_contract >"$work/apt-failure.out" 2>"$work/apt-failure.err"; then
+      fail "a broken runtime APT configuration was accepted: $apt_failure"
+    fi
+    grep -Fxq 'bwrap test-version' "$work/apt-failure.out" ||
+      fail "APT failure $apt_failure came from an earlier check"
+    grep -Eq '^workspace image verification: apt: ' "$work/apt-failure.err" ||
+      fail "APT failure $apt_failure was not reported"
+  )
+  assert_no_launcher "$apt_failure"
+  rm -f "$work/apt/sources.list" "$work/apt/sources.list.d/snapshot.sources" \
+    "$work/apt/sources.list.d/extra.list" "$work/apt/sources.list.d/ubuntu.sources" \
+    "$work/ubuntu.sources.target"
+  write_ubuntu_sources
 done
 
 grep -Fxq 'workspace image verification: desktop contract passed' "$work/success.out" ||
