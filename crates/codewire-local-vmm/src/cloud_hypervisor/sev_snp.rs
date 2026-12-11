@@ -40,6 +40,15 @@ use super::{
 /// `codewire-vmm-guest-probe`.
 pub const CONFIDENTIAL_KERNEL_PARAMETER: &str = "codewire.confidential=1";
 
+/// Kernel command-line parameter blacklisting the `vmgenid` platform driver
+/// initcall on AMD SEV-SNP guests. Under Cloud Hypervisor `v55.0` SEV-SNP,
+/// `vmgenid_add` reads an unvalidated ACPI page and stalls PID 1 during early
+/// boot; confidential SEV-SNP VMs never snapshot or fork, so `vmgenid` is
+/// unused. Both upstream spellings (`plaform` typo in Linux 6.18 and fixed
+/// `platform`) are listed.
+pub const CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER: &str =
+    "initcall_blacklist=vmgenid_plaform_driver_init,vmgenid_platform_driver_init";
+
 /// Exact Cloud Hypervisor `v55.0` `--platform` value for KVM AMD SEV-SNP.
 pub const SEV_SNP_PLATFORM_VALUE: &str = "sev_snp=on";
 
@@ -260,7 +269,7 @@ impl ConfidentialSnpVmConfig {
 
     fn cmdline(&self) -> String {
         let mut cmdline = format!(
-            "{GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER}"
+            "{GUEST_KERNEL_CMDLINE} {HOSTED_BROKER_PARAMETER} {CONFIDENTIAL_KERNEL_PARAMETER} {CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER}"
         );
         if let Some(init) = self.hosted_workspace_init {
             cmdline.push(' ');
@@ -403,6 +412,7 @@ fn validate_flag_value(flag: &'static str, value: &str) -> Result<(), CloudHyper
             let tokens: Vec<&str> = value.split_whitespace().collect();
             if !tokens.contains(&CONFIDENTIAL_KERNEL_PARAMETER)
                 || !tokens.contains(&HOSTED_BROKER_PARAMETER)
+                || !tokens.contains(&CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER)
             {
                 return Err(CloudHypervisorConfigError::InvalidFlagValue { flag });
             }
@@ -478,6 +488,7 @@ mod tests {
         let cmdline = values(args, "--cmdline")[0];
         assert!(cmdline.contains("codewire.hosted_broker=1"));
         assert!(cmdline.contains("codewire.confidential=1"));
+        assert!(cmdline.contains(CONFIDENTIAL_VMGENID_BLACKLIST_PARAMETER));
         assert!(cmdline.contains("codewire.workspace_init=image"));
 
         let disks = values(args, "--disk");
