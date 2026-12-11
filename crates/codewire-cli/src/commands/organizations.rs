@@ -33,6 +33,53 @@ pub(crate) enum OrgCommand {
         #[command(subcommand)]
         command: OrgMemberCommand,
     },
+    #[command(about = "Manage an organization's pending invitations")]
+    Invitation {
+        #[command(subcommand)]
+        command: OrgInvitationCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OrgInvitationCommand {
+    #[command(
+        visible_alias = "ls",
+        about = "List an organization's pending invitations"
+    )]
+    List(OrgInvitationListArgs),
+    #[command(about = "Revoke a pending invitation")]
+    Revoke(OrgInvitationRevokeArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OrgInvitationListArgs {
+    #[arg(
+        long,
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug (default: the current organization)"
+    )]
+    pub(super) org: Option<String>,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format")]
+    pub(super) output: OutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OrgInvitationRevokeArgs {
+    #[arg(
+        value_name = "EMAIL_OR_ID",
+        help = "The pending invitation's email address or ID, as `cw org invitation list` shows it"
+    )]
+    pub(super) target: String,
+    #[arg(
+        long,
+        value_name = "ID_OR_SLUG",
+        help = "Organization ID or slug (default: the current organization)"
+    )]
+    pub(super) org: Option<String>,
+    #[arg(long, help = "Skip confirmation prompt")]
+    pub(super) yes: bool,
+    #[arg(short = 'o', long, value_enum, default_value_t = OutputFormat::Text, help = "Output format; json needs --yes")]
+    pub(super) output: OutputFormat,
 }
 
 #[derive(Debug, Subcommand)]
@@ -213,6 +260,20 @@ pub(crate) async fn handle_org_command(
         OrgCommand::Member {
             command: OrgMemberCommand::Rm(args),
         } => remove(&client, &platform, args).await?,
+        OrgCommand::Invitation { command } => match command {
+            OrgInvitationCommand::List(args) => {
+                let orgs = client.list_orgs().await.context("list orgs")?;
+                let org_id = resolve_org_id(&platform, &orgs, args.org.as_deref())?;
+                let invitations = client
+                    .list_pending_invitations(&org_id)
+                    .await
+                    .context("list invitations")?;
+                print_org_invitations(&invitations, args.output)?;
+            }
+            OrgInvitationCommand::Revoke(args) => {
+                revoke_invitation(&client, &platform, args).await?;
+            }
+        },
     }
 
     Ok(())
@@ -492,6 +553,148 @@ async fn remove(
     Ok(())
 }
 
+/// `cw org invitation revoke`: confirms, then revokes a pending invitation.
+async fn revoke_invitation(
+    client: &OrganizationClient,
+    platform: &config::ResolvedPlatformConfig,
+    args: OrgInvitationRevokeArgs,
+) -> anyhow::Result<()> {
+    let target = trimmed_required(&args.target, "invitation email or ID")?;
+    let orgs = client.list_orgs().await.context("list orgs")?;
+    let org_id = resolve_org_id(platform, &orgs, args.org.as_deref())?;
+    let org_name = orgs
+        .iter()
+        .find(|org| org.id == org_id)
+        .map_or(org_id.as_str(), |org| org.name.as_str());
+    let json = matches!(args.output, OutputFormat::Json);
+    let confirm = |invitation: &OrgInvitation| {
+        let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        confirm_invitation_revoke(
+            invitation,
+            org_name,
+            args.yes,
+            json,
+            terminal,
+            prompt_confirm_default_no,
+        )
+    };
+    let Some(revoked) = revoke_org_invitation(client, &org_id, target, confirm).await? else {
+        eprintln!("Not revoked.");
+        return Ok(());
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "id": revoked.id,
+                "org_id": org_id,
+                "email": revoked.email,
+                "role": revoked.role,
+                "status": "revoked",
+            }))?
+        );
+    } else {
+        eprintln!(
+            "Revoked invitation for {} ({}) in {} ({}).",
+            progress::terminal_text(&revoked.email),
+            progress::terminal_text(&revoked.role),
+            progress::terminal_text(org_name),
+            progress::terminal_text(&revoked.id),
+        );
+    }
+    Ok(())
+}
+
+fn confirm_invitation_revoke(
+    invitation: &OrgInvitation,
+    org_name: &str,
+    yes: bool,
+    json: bool,
+    terminal: bool,
+    ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    match removal_confirmation(yes, json, terminal) {
+        RemovalConfirmation::Proceed => Ok(true),
+        RemovalConfirmation::Refuse => {
+            let why = if json {
+                "`cw org invitation revoke --output json` never asks"
+            } else {
+                "`cw org invitation revoke` asks first, and there is no terminal to ask at"
+            };
+            anyhow::bail!(
+                "invitation for {} was not revoked: {why}; add `--yes` to revoke it",
+                invitation.email
+            );
+        }
+        RemovalConfirmation::Ask => ask(&format!(
+            "Revoke pending invitation for {} ({}) in {}?",
+            progress::terminal_text(&invitation.email),
+            progress::terminal_text(&invitation.role),
+            progress::terminal_text(org_name),
+        )),
+    }
+}
+
+/// Revokes the pending invitation `target` names (an invitation ID or an
+/// email address ignoring case) once `confirm` agrees, and returns it; `None`
+/// when declined.
+async fn revoke_org_invitation(
+    client: &OrganizationClient,
+    org_id: &str,
+    target: &str,
+    confirm: impl FnOnce(&OrgInvitation) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<OrgInvitation>> {
+    let target = target.trim();
+    let invitations = client
+        .list_pending_invitations(org_id)
+        .await
+        .context("list invitations")?;
+    let invitation = select_org_invitation(&invitations, target)?.clone();
+    if !confirm(&invitation)? {
+        return Ok(None);
+    }
+    client
+        .revoke_invitation(org_id, &invitation.id)
+        .await
+        .context("revoke invitation")?;
+    Ok(Some(invitation))
+}
+
+/// The one pending organization invitation `target` names: by ID exactly, or
+/// by email ignoring case.
+fn select_org_invitation<'a>(
+    invitations: &'a [OrgInvitation],
+    target: &str,
+) -> anyhow::Result<&'a OrgInvitation> {
+    let target = target.trim();
+    let exact: Vec<_> = invitations
+        .iter()
+        .filter(|invitation| invitation.id == target)
+        .collect();
+    let matches = if exact.is_empty() {
+        invitations
+            .iter()
+            .filter(|invitation| invitation.email.eq_ignore_ascii_case(target))
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [invitation] => Ok(invitation),
+        [] => anyhow::bail!(
+            "nothing to revoke: no pending invitation for {target:?} in this organization; `cw org invitation list` lists them"
+        ),
+        several => anyhow::bail!(
+            "multiple pending invitations match {target:?}; name one by ID: {}",
+            several
+                .iter()
+                .map(|invitation| invitation.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Accepts the caller's pending invitation to `org` (a slug, name or ID) by
 /// its id, and says what happened.
 async fn accept(client: &OrganizationClient, org: &str) -> anyhow::Result<String> {
@@ -579,6 +782,79 @@ fn format_pending_invitations_text(invitations: &[PendingInvitation]) -> String 
         output.push_str(&format!(
             "{:<24} {:<24} {:<8} {}\n",
             invitation.org_name, invitation.org_slug, invitation.role, invitation.expires_at
+        ));
+    }
+    output
+}
+
+fn print_org_invitations(
+    invitations: &[OrgInvitation],
+    output: OutputFormat,
+) -> anyhow::Result<()> {
+    match output {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(invitations)?),
+        OutputFormat::Text => print!("{}", format_org_invitations_text(invitations)),
+    }
+    Ok(())
+}
+
+fn format_org_invitations_text(invitations: &[OrgInvitation]) -> String {
+    if invitations.is_empty() {
+        return "No pending invitations. Invite someone with `cw org invite EMAIL`.\n".to_owned();
+    }
+    let rows: Vec<[String; 5]> = invitations
+        .iter()
+        .map(|invitation| {
+            let inviter = invitation
+                .inviter_name
+                .as_deref()
+                .map(progress::terminal_text)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "-".to_owned());
+            let expires = if invitation.expires_at.is_empty() {
+                "-".to_owned()
+            } else {
+                progress::terminal_text(&invitation.expires_at)
+            };
+            [
+                progress::terminal_text(&invitation.email),
+                progress::terminal_text(&invitation.role),
+                inviter,
+                expires,
+                progress::terminal_text(&invitation.id),
+            ]
+        })
+        .collect();
+    let headers = ["EMAIL", "ROLE", "INVITER", "EXPIRES", "ID"];
+    let widths: [usize; 4] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .fold(headers[column].len(), usize::max)
+    });
+    let mut output = format!(
+        "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}\n",
+        headers[0],
+        headers[1],
+        headers[2],
+        headers[3],
+        headers[4],
+        w0 = widths[0],
+        w1 = widths[1],
+        w2 = widths[2],
+        w3 = widths[3],
+    );
+    for row in rows {
+        output.push_str(&format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}\n",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
         ));
     }
     output

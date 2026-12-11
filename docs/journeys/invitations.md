@@ -27,6 +27,7 @@ unverified-inviter refusal are observed on Kind (source 35bacfcbb).
 | `invite-email` | observed 2026-11-13 on 6c3651dcf (#3847) | sent 2026-11-14 on a9dd8b270, arrival not observed (#3847) |
 | `invite-accept` | observed 2026-11-13 on 6c3651dcf (#3840); from the invitation page in a browser 2026-11-22 on bb84688d14 (#5911) | not yet observed |
 | `invite-remove` | observed 2026-11-13 on 6c3651dcf (#3840) | not yet observed |
+| `invite-revoke` | not yet observed (#4508) | not yet observed |
 | `org-leave` | the CLI observed 2026-11-15 on 20f2f4b0a (#4519); the account page observed on Kind 2026-11-22, main's dashboard 253add63cd | not yet observed |
 | `invite-limits` | the account's hourly limit observed 2026-11-14 on 09c05f268; the organization's limit and the dashboard refusal observed 2026-11-15 on e8e593b86 (#4457); the pending cap observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | the account's hourly limit observed 2026-11-14 on 92672c5c4 (#4457); the rest not yet observed |
 | `invite-unverified` | observed on Kind only, 2026-11-15 on 35bacfcbb (#4457) | not yet observed |
@@ -89,10 +90,8 @@ unverified-inviter refusal are observed on Kind (source 35bacfcbb).
 - **Proof:** the invitation is listed as pending on the Members page, and
   the invitee's `cw org invitations` lists the organization's slug.
 - **Gotchas:** the link is printed once and is valid for 7 days. Revoke what
-  the walk created (**Revoke** on the Members page) unless the next step
-  uses it. `cw` cannot revoke yet (no command yet; #4508), so a walk
-  without a dashboard session calls `OrganizationService.RevokeInvitation`
-  with the same credential.
+  the walk created (`cw org invitation revoke INVITEE_EMAIL --org SLUG --yes`,
+  or **Revoke** on the Members page) unless the next step uses it (#4508).
 - **Observed:** Dev, 2026-11-13, source 6c3651dcf, `cw` built from 27707e6c2:
   the invitation, "Invitation email sent", and the duplicate refused, by
   `invitations-journey.sh` (#3840); the existing member refused, by hand
@@ -305,6 +304,35 @@ Issues: #4121 (an invitation link admits a sign-up on every server) and #3840
     email's arrival (Dev has no test mailbox), and so verification, sign-in
     and Accept. The owner checks the email's arrival in the launch journey.
 
+## `invite-revoke`: an owner or admin lists and revokes pending invitations
+
+- **Entry points:** `cw org invitation list`, `cw org invitation revoke`;
+  **Revoke** on the organization's Members page in the dashboard (#4508).
+- **States to exercise:**
+  - listing pending invitations as owner or admin (`--output text` and
+    `--output json`), showing email, role, inviter, expiry and ID;
+  - revoking by email (ignoring case) and by ID, after the prompt and with
+    `--yes`;
+  - answering no to the prompt: "Not revoked.";
+  - an unknown email or ID: refused with "nothing to revoke";
+  - a caller who is only a `member`: refused with the server's message on
+    both `list` and `revoke`;
+  - after revocation, the link is refused as invalid and the slot is freed
+    under the 200-pending cap.
+- **Driving it:** as the inviter:
+
+  ```sh
+  cw org invitation list --org SLUG
+  cw org invitation revoke INVITEE_EMAIL --org SLUG --yes
+  ```
+
+- **Proof:** `cw org invitation list --org SLUG` no longer lists the revoked
+  invitation, the invitee's `cw org invitations` no longer shows it, and the
+  revoked one-time link is refused.
+- **Gotchas:** without a terminal or with `--output json`, `revoke` refuses
+  unless `--yes` is passed.
+- **Observed:** not yet observed on Dev or Production (#4508).
+
 ## `invite-remove`: an owner or admin removes the member
 
 - **Entry points:** `cw org member rm`; **Remove** on the Members page.
@@ -453,6 +481,9 @@ invitations.
   - A synthetic identity that signs in with an organization-bound API key
     cannot make an organization for the walk. It walks in its own, and the
     walk's invitations count toward that organization's hour too.
+  - Clean up the pending invitations created by the walk with
+    `cw org invitation list --org SLUG --output json` and
+    `cw org invitation revoke ID --org SLUG --yes` (#4508).
 - **Observed:**
   - Dev, 2026-11-14, Dev running source `09c05f268`, `cw` v0.4.17, as the
     Dev smoke identity in its own organization (#4457): invitations 1 to

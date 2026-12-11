@@ -110,8 +110,8 @@ use environment_client::{CreateEnvironmentPortRequest, EnvironmentClient, Enviro
 use mesh::{MeshClient, Node, RedeemedNodeEnrollment};
 use organization_client::{
     Acceptance, CreateInvitationRequest, CreateOrgRequest, CreatePresetRequest, CreatedInvitation,
-    InvitationEmail, Member, OrgWithRole, OrganizationClient, OrganizationDeletionOutcome,
-    OrganizationDeletionStart, PendingInvitation, Preset,
+    InvitationEmail, Member, OrgInvitation, OrgWithRole, OrganizationClient,
+    OrganizationDeletionOutcome, OrganizationDeletionStart, PendingInvitation, Preset,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use presentation::EnvironmentDaemonRepair;

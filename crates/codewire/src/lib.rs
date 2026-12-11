@@ -81,7 +81,7 @@ pub use codewire_proto::codewire::v1::{
     AcceptInvitationRequest, AcceptInvitationResponse, InvitationEmailStatus,
     ListInvitationsRequest, ListInvitationsResponse, ListMembersRequest, ListMembersResponse,
     ListMyInvitationsRequest, ListMyInvitationsResponse, OrgMember, RemoveMemberRequest,
-    RemoveMemberResponse,
+    RemoveMemberResponse, RevokeInvitationRequest, RevokeInvitationResponse,
 };
 pub use codewire_proto::codewire::v1::{
     AccessGrant, AccessPermission, ApiKey, ApiKeyPermissionList, ApplicationPort,
@@ -586,6 +586,17 @@ impl CodewireClient {
     ) -> Result<ListInvitationsResponse, ClientError> {
         self.organizations
             .list_invitations_with_options(request, self.auth_options().await?)
+            .await
+            .map(|response| response.into_owned())
+            .map_err(ClientError::from)
+    }
+
+    pub async fn revoke_invitation(
+        &self,
+        request: RevokeInvitationRequest,
+    ) -> Result<RevokeInvitationResponse, ClientError> {
+        self.organizations
+            .revoke_invitation_with_options(request, self.auth_options().await?)
             .await
             .map(|response| response.into_owned())
             .map_err(ClientError::from)

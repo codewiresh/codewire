@@ -384,6 +384,8 @@ fn every_slice3_name_argument_has_a_completer_and_new_names_do_not() {
         (&["org", "members"], "org"),
         (&["org", "invite"], "org"),
         (&["org", "member", "rm"], "org"),
+        (&["org", "invitation", "list"], "org"),
+        (&["org", "invitation", "revoke"], "org"),
         (&["network", "list"], "org"),
         (&["network", "create"], "org"),
         (&["network", "delete"], "org"),

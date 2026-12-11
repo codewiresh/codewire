@@ -18,6 +18,7 @@ const LIST_MEMBERS: &str = "/codewire.v1.OrganizationService/ListMembers";
 const REMOVE: &str = "/codewire.v1.OrganizationService/RemoveMember";
 const LIST_INVITATIONS: &str = "/codewire.v1.OrganizationService/ListInvitations";
 const CREATE_INVITATION: &str = "/codewire.v1.OrganizationService/CreateInvitation";
+const REVOKE_INVITATION: &str = "/codewire.v1.OrganizationService/RevokeInvitation";
 
 fn client(server: &MockServer) -> OrganizationClient {
     OrganizationClient::new(&config::ResolvedPlatformConfig::static_token(
@@ -613,6 +614,51 @@ fn the_membership_commands_parse() {
             } if user == "ada@example.test"
         ));
     }
+    for verb in ["list", "ls"] {
+        assert!(matches!(
+            parse(&["cw", "org", "invitation", verb, "--org", "acme", "-o", "json"]),
+            OrgCommand::Invitation {
+                command: OrgInvitationCommand::List(OrgInvitationListArgs {
+                    org: Some(org),
+                    output: OutputFormat::Json,
+                })
+            } if org == "acme"
+        ));
+    }
+    assert!(matches!(
+        parse(&[
+            "cw",
+            "org",
+            "invitation",
+            "revoke",
+            "ada@example.test",
+            "--org",
+            "acme",
+            "--yes",
+            "-o",
+            "json",
+        ]),
+        OrgCommand::Invitation {
+            command: OrgInvitationCommand::Revoke(OrgInvitationRevokeArgs {
+                target,
+                org: Some(org),
+                yes: true,
+                output: OutputFormat::Json,
+            })
+        } if target == "ada@example.test" && org == "acme"
+    ));
+    assert!(matches!(
+        parse(&["cw", "org", "invitation", "revoke", "inv_123"]),
+        OrgCommand::Invitation {
+            command: OrgInvitationCommand::Revoke(OrgInvitationRevokeArgs {
+                target,
+                org: None,
+                yes: false,
+                output: OutputFormat::Text,
+            })
+        } if target == "inv_123"
+    ));
+    assert!(crate::Cli::try_parse_from(["cw", "org", "invitation", "revoke"]).is_err());
     assert!(crate::Cli::try_parse_from(["cw", "org", "accept"]).is_err());
 }
 
@@ -700,5 +746,400 @@ async fn the_last_owners_refusal_to_leave_is_shown() {
         format!("{error:#}")
             .contains("make someone else an owner first, or delete the organization"),
         "{error:#}"
+    );
+}
+
+fn org_invitation(
+    id: &str,
+    email: &str,
+    role: rpc::OrgRole,
+    status: rpc::InvitationStatus,
+    inviter_name: Option<&str>,
+) -> rpc::OrgInvitation {
+    rpc::OrgInvitation {
+        id: id.into(),
+        org_id: "org_acme".into(),
+        org_name: "Acme Labs".into(),
+        org_slug: "acme".into(),
+        email: email.into(),
+        role: role.into(),
+        inviter_name: inviter_name.map(str::to_owned),
+        status: status.into(),
+        expires_at: Some(rpc::Timestamp {
+            seconds: 1_795_000_000,
+            ..Default::default()
+        })
+        .into(),
+        created_at: Some(rpc::Timestamp {
+            seconds: 1_794_395_200,
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+fn list_invitations_request(org_id: &str) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&rpc::ListInvitationsRequest {
+        org_id: org_id.into(),
+        ..Default::default()
+    })
+}
+
+fn revoke_invitation_request(org_id: &str, invitation_id: &str) -> Vec<u8> {
+    buffa::Message::encode_to_vec(&rpc::RevokeInvitationRequest {
+        org_id: org_id.into(),
+        invitation_id: invitation_id.into(),
+        ..Default::default()
+    })
+}
+
+/// `cw org invitation list` keeps only pending invitations and formats email,
+/// role, inviter, expiry and ID as a plain table and as JSON.
+#[tokio::test]
+async fn listing_organization_invitations_keeps_only_pending_and_shows_fields() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIST_INVITATIONS))
+        .and(body_bytes(list_invitations_request("org_acme")))
+        .respond_with(proto(rpc::ListInvitationsResponse {
+            invitations: vec![
+                org_invitation(
+                    "inv_ada",
+                    "ada@example.test",
+                    rpc::OrgRole::Admin,
+                    rpc::InvitationStatus::Pending,
+                    Some("Grace Hopper"),
+                ),
+                org_invitation(
+                    "inv_lin",
+                    "lin@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Pending,
+                    None,
+                ),
+                org_invitation(
+                    "inv_accepted",
+                    "joined@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Accepted,
+                    Some("Grace Hopper"),
+                ),
+                org_invitation(
+                    "inv_revoked",
+                    "revoked@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Revoked,
+                    Some("Grace Hopper"),
+                ),
+                org_invitation(
+                    "inv_expired",
+                    "expired@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Expired,
+                    Some("Grace Hopper"),
+                ),
+            ],
+            ..Default::default()
+        }))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let listed = client(&server)
+        .list_pending_invitations("org_acme")
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, "inv_ada");
+    assert_eq!(listed[1].id, "inv_lin");
+
+    let text = format_org_invitations_text(&listed);
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[0].contains("EMAIL")
+            && lines[0].contains("ROLE")
+            && lines[0].contains("INVITER")
+            && lines[0].contains("EXPIRES")
+            && lines[0].contains("ID"),
+        "{text}"
+    );
+    assert!(
+        lines[1].contains("ada@example.test")
+            && lines[1].contains("admin")
+            && lines[1].contains("Grace Hopper")
+            && lines[1].contains("2026-11-18T11:06:40Z")
+            && lines[1].contains("inv_ada"),
+        "{text}"
+    );
+    assert!(
+        lines[2].contains("lin@example.test")
+            && lines[2].contains("member")
+            && lines[2].contains(" - ")
+            && lines[2].contains("inv_lin"),
+        "{text}"
+    );
+    assert!(!text.contains('\x1b'), "piped text must contain no escapes");
+
+    assert_eq!(
+        format_org_invitations_text(&[]),
+        "No pending invitations. Invite someone with `cw org invite EMAIL`.\n"
+    );
+
+    let json = serde_json::to_value(&listed).unwrap();
+    assert_eq!(json[0]["id"], "inv_ada");
+    assert_eq!(json[0]["email"], "ada@example.test");
+    assert_eq!(json[0]["role"], "admin");
+    assert_eq!(json[0]["inviter_name"], "Grace Hopper");
+    assert_eq!(json[0]["expires_at"], "2026-11-18T11:06:40Z");
+    assert_eq!(json[0]["status"], "pending");
+    assert!(json[1].get("inviter_name").is_none());
+}
+
+/// `cw org invitation revoke` resolves by email (ignoring case) or by ID,
+/// confirms first, revokes nothing when declined, and sends the resolved ID.
+#[tokio::test]
+async fn revoking_resolves_by_email_or_id_and_asks_first() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIST_INVITATIONS))
+        .and(body_bytes(list_invitations_request("org_acme")))
+        .respond_with(proto(rpc::ListInvitationsResponse {
+            invitations: vec![
+                org_invitation(
+                    "inv_ada",
+                    "Ada@Example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Pending,
+                    Some("Grace"),
+                ),
+                org_invitation(
+                    "inv_old",
+                    "old@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Revoked,
+                    Some("Grace"),
+                ),
+            ],
+            ..Default::default()
+        }))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(REVOKE_INVITATION))
+        .and(body_bytes(revoke_invitation_request("org_acme", "inv_ada")))
+        .respond_with(proto(rpc::RevokeInvitationResponse::default()))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let client = client(&server);
+
+    let mut asked = Vec::new();
+    let declined = revoke_org_invitation(&client, "org_acme", "ada@example.test", |invitation| {
+        asked.push((invitation.email.clone(), invitation.role.clone()));
+        Ok(false)
+    })
+    .await
+    .unwrap();
+    assert_eq!(declined, None);
+    assert_eq!(
+        asked,
+        [("Ada@Example.test".to_owned(), "member".to_owned())]
+    );
+
+    for target in ["ADA@example.test", "inv_ada"] {
+        let revoked = revoke_org_invitation(&client, "org_acme", target, |_| Ok(true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revoked.id, "inv_ada");
+        assert_eq!(revoked.email, "Ada@Example.test");
+    }
+}
+
+/// An unknown email or ID, or one that is no longer pending, says there was
+/// nothing to revoke and never calls RevokeInvitation.
+#[tokio::test]
+async fn revoking_an_unknown_or_non_pending_target_says_nothing_to_revoke() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIST_INVITATIONS))
+        .respond_with(proto(rpc::ListInvitationsResponse {
+            invitations: vec![
+                org_invitation(
+                    "inv_ada",
+                    "ada@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Pending,
+                    None,
+                ),
+                org_invitation(
+                    "inv_revoked",
+                    "revoked@example.test",
+                    rpc::OrgRole::Member,
+                    rpc::InvitationStatus::Revoked,
+                    None,
+                ),
+            ],
+            ..Default::default()
+        }))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(REVOKE_INVITATION))
+        .respond_with(proto(rpc::RevokeInvitationResponse::default()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client = client(&server);
+
+    for target in [
+        "nobody@example.test",
+        "inv_missing",
+        "inv_revoked",
+        "revoked@example.test",
+    ] {
+        let error = revoke_org_invitation(&client, "org_acme", target, |_| {
+            panic!("nothing to confirm for {target}")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "nothing to revoke: no pending invitation for {target:?} in this organization; `cw org invitation list` lists them"
+            ),
+            "{target}"
+        );
+    }
+}
+
+/// A member who is not an owner or admin sees the server's refusal on both
+/// listing and revoking.
+#[tokio::test]
+async fn a_member_is_refused_with_the_servers_message_for_listing_and_revoking() {
+    let list_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIST_INVITATIONS))
+        .respond_with(refusal(
+            "permission_denied",
+            "only owner or admin can view invitations",
+        ))
+        .expect(2)
+        .mount(&list_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(REVOKE_INVITATION))
+        .respond_with(proto(rpc::RevokeInvitationResponse::default()))
+        .expect(0)
+        .mount(&list_server)
+        .await;
+
+    let list_error = client(&list_server)
+        .list_pending_invitations("org_acme")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{list_error:#}"),
+        "only owner or admin can view invitations"
+    );
+
+    let revoke_list_error = revoke_org_invitation(
+        &client(&list_server),
+        "org_acme",
+        "ada@example.test",
+        |_| panic!("should fail before confirmation"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        format!("{revoke_list_error:#}"),
+        "list invitations: only owner or admin can view invitations"
+    );
+
+    let revoke_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(LIST_INVITATIONS))
+        .respond_with(proto(rpc::ListInvitationsResponse {
+            invitations: vec![org_invitation(
+                "inv_ada",
+                "ada@example.test",
+                rpc::OrgRole::Member,
+                rpc::InvitationStatus::Pending,
+                None,
+            )],
+            ..Default::default()
+        }))
+        .mount(&revoke_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(REVOKE_INVITATION))
+        .respond_with(refusal(
+            "permission_denied",
+            "only owner or admin can revoke invitations",
+        ))
+        .expect(1)
+        .mount(&revoke_server)
+        .await;
+
+    let revoke_error =
+        revoke_org_invitation(&client(&revoke_server), "org_acme", "inv_ada", |_| Ok(true))
+            .await
+            .unwrap_err();
+    assert_eq!(
+        format!("{revoke_error:#}"),
+        "revoke invitation: only owner or admin can revoke invitations"
+    );
+}
+
+#[test]
+fn revoking_confirmation_requires_yes_without_a_terminal_or_in_json_mode() {
+    let invitation = OrgInvitation {
+        id: "inv_ada".into(),
+        email: "ada@example.test".into(),
+        role: "member".into(),
+        ..Default::default()
+    };
+
+    assert!(
+        confirm_invitation_revoke(&invitation, "Acme Labs", true, true, false, |_| {
+            panic!("--yes must not ask")
+        })
+        .unwrap()
+    );
+
+    let json_error = confirm_invitation_revoke(&invitation, "Acme Labs", false, true, true, |_| {
+        panic!("--output json must not ask")
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        json_error.contains("--output json") && json_error.contains("--yes"),
+        "{json_error}"
+    );
+
+    let non_tty_error =
+        confirm_invitation_revoke(&invitation, "Acme Labs", false, false, false, |_| {
+            panic!("non-terminal must not ask")
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        non_tty_error.contains("no terminal") && non_tty_error.contains("--yes"),
+        "{non_tty_error}"
+    );
+
+    let mut prompt = String::new();
+    let confirmed =
+        confirm_invitation_revoke(&invitation, "Acme Labs", false, false, true, |question| {
+            prompt = question.to_owned();
+            Ok(true)
+        })
+        .unwrap();
+    assert!(confirmed);
+    assert_eq!(
+        prompt,
+        "Revoke pending invitation for ada@example.test (member) in Acme Labs?"
     );
 }

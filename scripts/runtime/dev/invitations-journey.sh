@@ -98,16 +98,6 @@ inviter() {
     "$SERVER" "$@" 2> >(grep -v '^\[runtime-smoke-auth\]' >&2) | redact
 }
 
-# One OrganizationService call as the inviter (no `cw` command revokes, #4508).
-inviter_api() {
-  # shellcheck disable=SC2016 # The child shell expands the key the wrapper loaded.
-  "$SMOKE_AUTH" -- env METHOD="$1" BODY="$2" SERVER="$SERVER" bash -c '
-    curl -sS --max-time 30 -X POST -H "Content-Type: application/json" \
-      -H @<(printf "Authorization: Bearer %s\n" "$CODEWIRE_DEV_SMOKE_API_KEY") \
-      --data "$BODY" "$SERVER/codewire.v1.OrganizationService/$METHOD"' \
-    2> >(grep -v '^\[runtime-smoke-auth\]' >&2)
-}
-
 # One command as the invitee, with its own HOME and no local VM state.
 invitee() {
   printf '\n$ cw %s   # invitee\n' "$*"
@@ -116,13 +106,12 @@ invitee() {
 }
 
 revoke_walk_invitations() {
-  local org_id ids id
-  org_id="$(inviter org list --output json | sed -n '/^\[/,$p' |
-    jq -r --arg slug "$ORG_SLUG" '.[] | select(.slug == $slug) | .id')" || return 1
-  ids="$(inviter_api ListInvitations "{\"orgId\":\"$org_id\"}" | jq -r --arg email "$INVITEE_EMAIL" \
-    '.invitations // [] | .[] | select(.email == $email and .status == "INVITATION_STATUS_PENDING") | .id')"
+  local ids id
+  ids="$(inviter org invitation list --org "$ORG_SLUG" --output json | sed -n '/^\[/,$p' |
+    jq -r --arg email "$INVITEE_EMAIL" \
+      '.[] | select((.email | ascii_downcase) == ($email | ascii_downcase)) | .id')" || return 1
   for id in $ids; do
-    inviter_api RevokeInvitation "{\"orgId\":\"$org_id\",\"invitationId\":\"$id\"}" >/dev/null
+    inviter org invitation revoke "$id" --org "$ORG_SLUG" --yes >/dev/null
     log "revoked pending invitation $id"
   done
 }

@@ -7,7 +7,9 @@ use std::time::Duration;
 use codewire_client::{self as rpc, ErrorCode};
 use serde::Serialize;
 
-use super::{OrganizationClient, legacy_org_role, timestamp_to_rfc3339};
+use super::{
+    OrgInvitation, OrganizationClient, legacy_invitation, legacy_org_role, timestamp_to_rfc3339,
+};
 use crate::environment_client::display_client_error;
 
 const INVITATION_EMAIL_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -151,6 +153,42 @@ impl OrganizationClient {
             .remove_member(rpc::RemoveMemberRequest {
                 org_id: org_id.to_owned(),
                 user_id: user_id.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(())
+    }
+
+    /// Pending invitations for an organization, ordered as the server returns them.
+    pub async fn list_pending_invitations(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Vec<OrgInvitation>> {
+        let response = self
+            .inner
+            .list_invitations(rpc::ListInvitationsRequest {
+                org_id: org_id.to_owned(),
+                ..Default::default()
+            })
+            .await
+            .map_err(display_client_error)?;
+        Ok(response
+            .invitations
+            .into_iter()
+            .filter(|invitation| {
+                invitation.status.as_known() == Some(rpc::InvitationStatus::Pending)
+            })
+            .map(legacy_invitation)
+            .collect())
+    }
+
+    /// Revokes one pending invitation in `org_id` by its invitation ID.
+    pub async fn revoke_invitation(&self, org_id: &str, invitation_id: &str) -> anyhow::Result<()> {
+        self.inner
+            .revoke_invitation(rpc::RevokeInvitationRequest {
+                org_id: org_id.to_owned(),
+                invitation_id: invitation_id.to_owned(),
                 ..Default::default()
             })
             .await

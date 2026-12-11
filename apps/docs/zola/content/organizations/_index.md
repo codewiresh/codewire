@@ -11,6 +11,8 @@ Local VMs need no account. Cloud sandboxes, team members, shared secrets, preset
 ```sh
 cw org create "Acme" --slug acme                  # or: cw setup --create-org Acme
 cw org invite ana@example.com --role member --org acme
+cw org invitation list --org acme                 # owner/admin lists pending org invites
+cw org invitation revoke ana@example.com --org acme
 cw org invitations                                # invitee lists pending invites
 cw org accept acme                                # invitee accepts
 cw org members --org acme

@@ -1,7 +1,7 @@
 ---
 title: Organizations
 description: setup, login, logout, whoami, auth token, org, api-keys and cost.
-updated: 2026-12-06
+updated: 2026-12-11
 weight: 7
 aliases: ["/cli/account"]
 ---
@@ -81,6 +81,8 @@ cw org current
 cw org set [ID_OR_SLUG]                # also: cw org, with one organization
 cw org create [NAME] [--slug SLUG]
 cw org invite [EMAIL] [--role owner|admin|member] [--org ID_OR_SLUG]   # emails the invitee; prints the link once
+cw org invitation list [--org ID_OR_SLUG] [--output json]              # alias: ls; org's pending invitations
+cw org invitation revoke EMAIL_OR_ID [--org ID_OR_SLUG] [--yes] [--output json]
 cw org invitations [--output json]     # your pending invitations
 cw org accept ORG                      # ORG: the slug, name or ID that invitations lists
 cw org members [--org ID_OR_SLUG] [--output json]
@@ -96,6 +98,13 @@ when the email does not arrive; it is not shown again. Inviting needs a verified
 email address and is limited to 30 invitations an hour per account, 60 an
 hour per organization and 200 pending per organization; past a limit,
 `invite` fails with the time to try again.
+
+`invitation list` lists the current organization's pending invitations (or
+those of `--org`): email, role, inviter, expiry and ID. `invitation revoke`
+confirms, then revokes a pending invitation named by email or ID; `--yes` skips
+the confirmation (required without a terminal or with `--output json`). Revoking
+invalidates the one-time link and frees a slot under the 200-pending cap. Only
+an owner or admin can run either command.
 
 `invitations` lists the pending invitations addressed to your email address,
 and only once that address is verified. `accept` joins the organization you
