@@ -24,8 +24,6 @@ REVIEWED_CLIENTS = {
         "the OAuth constructors' default for a caller with no pinned CA; the CLI passes its own",
     "crates/codewire-cli/src/mesh.rs":
         "the Mesh origin, which a pin does not name until stage 4 adds it as an exact host",
-    "crates/codewire-cli/src/commands/member_control/transport.rs":
-        "a trusted host member's origin, not a Codewire deployment",
     "crates/codewire-cli/src/public_fetch/http.rs":
         "public URLs only, never a deployment",
 }

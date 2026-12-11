@@ -40,21 +40,6 @@ path = "junit.xml"
 # run ends near the longest test's own time, not that time after everything
 # else (main run 26920: the 32 s, 16 s and 15 s tests started 85-104 s in,
 # and the run took 120 s for 43 s of work per thread; #3602).
-#
-# The real two-endpoint journeys (two cw hosts, over direct UDP and over TLS
-# DERP) once ran as one test for about a minute. Beside about 45 other tests
-# in one nextest run it timed out (codewire runs 21593 and 21646, on a heavy
-# guest that sized nothing from its CPU share), so it reserved 16 threads.
-# Split per transport (#5311), each half reserves 8: together they keep that
-# 16-thread envelope, and on any run with 16 threads or more they run side by
-# side, so the pair takes about as long as the direct journey alone.
-[[profile.ci.overrides]]
-filter = 'binary_id(codewire-cli-bin::host_member_control) & (test(=host_members_two_real_endpoints_direct) | test(=host_members_two_real_endpoints_tls_derp))'
-priority = 100
-threads-required = 8
-# Its report names any wait for a member request to settle (#3774), so a slow
-# run shows a number and not just a pass.
-success-output = "final"
 
 # Each took 15-32 s in main runs 26814 and 26920.
 [[profile.ci.overrides]]

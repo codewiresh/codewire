@@ -67,7 +67,6 @@ async fn explicit_init_inputs_and_yes_skip_the_interview() {
             !prepare_init(
                 &Globals {
                     server: None,
-                    member: None,
                     placement: None,
                     org: None
                 },

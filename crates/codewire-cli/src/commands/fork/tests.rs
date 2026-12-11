@@ -58,7 +58,7 @@ fn parses_fork_command_with_all_flags_and_placement() {
         assert_eq!(args.count, 1);
         assert!(!args.no_wait);
         assert_eq!(args.output, OutputFormat::Text);
-        crate::validate_placement_scope(&cli.command, "fork", cli.placement().unwrap(), false)
+        crate::validate_placement_scope(&cli.command, "fork", cli.placement().unwrap())
             .unwrap_or_else(|err| panic!("placement rejected for {argv:?}: {err}"));
     }
 
@@ -261,7 +261,6 @@ async fn local_placement_refuses_before_any_network_call() {
     let (_, args) = parse_fork(&["cw", "--local", "fork", "local-app"]);
     let globals = Globals {
         server: None,
-        member: None,
         placement: Some(EnvironmentPlacement::Local),
         org: None,
     };

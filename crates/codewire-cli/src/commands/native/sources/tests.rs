@@ -745,7 +745,6 @@ async fn resolve_platform_metadata(slots: &[&str]) {
     let resolved = resolve_requested_sources(
         &Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         },
@@ -803,7 +802,6 @@ async fn platform_api_keys_fail_before_identity_or_source_requests_without_ambie
     let error = platform_metadata(
         &Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         },
@@ -843,7 +841,6 @@ async fn local_only_empty_resolution_never_reads_platform_configuration_or_authe
     let resolved = resolve_requested_sources(
         &Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         },

@@ -378,7 +378,6 @@ fn cloud_and_local_placement_flags_are_accepted_before_or_after_audit() {
             &cli.command,
             matches.subcommand_name().unwrap(),
             placement,
-            false,
         )
         .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
     }
@@ -388,7 +387,6 @@ fn cloud_and_local_placement_flags_are_accepted_before_or_after_audit() {
 async fn local_placement_refuses_cw_audit_with_policy_log_next_step() {
     let globals = Globals {
         server: None,
-        member: None,
         placement: Some(crate::EnvironmentPlacement::Local),
         org: None,
     };

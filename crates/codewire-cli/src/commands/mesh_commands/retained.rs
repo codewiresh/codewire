@@ -342,10 +342,5 @@ impl Drop for ControlLock {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod member;
-#[cfg(target_os = "linux")]
-pub(crate) use member::*;
-
 #[cfg(test)]
 mod tests;

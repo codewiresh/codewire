@@ -840,13 +840,8 @@ credentials: {profile: "local:id:7c0e2a4b-3f1d-4e5a-9b8c-0d1e2f3a4b5c"}
             ["cw", "export", "app", "--cloud"],
         ] {
             let (cli, _) = parse(&placement).unwrap();
-            crate::validate_placement_scope(
-                &cli.command,
-                "export",
-                cli.placement().unwrap(),
-                false,
-            )
-            .unwrap();
+            crate::validate_placement_scope(&cli.command, "export", cli.placement().unwrap())
+                .unwrap();
         }
         for refused in [
             &["cw", "export", "app", "--stdout", "--file", "x.yaml"][..],

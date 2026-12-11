@@ -803,7 +803,6 @@ async fn cloud_create_from_checkpoint_is_refused_pointing_to_fork_and_snapshot()
     };
     let globals = crate::Globals {
         server: None,
-        member: None,
         placement,
         org: None,
     };

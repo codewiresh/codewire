@@ -239,13 +239,6 @@ struct Cli {
         help = "Codewire server name or URL override"
     )]
     server: Option<String>,
-    #[arg(
-        long,
-        global = true,
-        conflicts_with = "server",
-        help = "Pinned trusted host member"
-    )]
-    member: Option<String>,
     /// The one placement source every command reads (`Globals::placement`).
     /// Accepted before or after the command; never declared again by a
     /// subcommand, so no second `--local` exists to collide with it.
@@ -284,7 +277,6 @@ impl Cli {
 #[derive(Clone, Debug)]
 struct Globals {
     server: Option<String>,
-    member: Option<String>,
     /// `--local` or `--cloud`, read by every command that accepts one.
     placement: Option<EnvironmentPlacement>,
     /// `--org` of a session command: the organization for this invocation.
@@ -518,18 +510,6 @@ enum Command {
         #[command(subcommand)]
         command: MeshCommand,
     },
-    #[cfg(target_os = "linux")]
-    #[command(about = "Manage trusted Mesh access to a local host (Linux only)")]
-    Control(HostControlArgs),
-    #[cfg(target_os = "linux")]
-    #[command(about = "Manage pinned trusted host members (Linux only)")]
-    Member(MemberArgs),
-    #[cfg(not(target_os = "linux"))]
-    #[command(about = "Manage trusted Mesh access to a local host (Linux only)")]
-    Control(UnavailableMemberControlArgs),
-    #[cfg(not(target_os = "linux"))]
-    #[command(about = "Manage pinned trusted host members (Linux only)")]
-    Member(UnavailableMemberControlArgs),
     #[command(name = "__hosted-daemon", hide = true)]
     HostedDaemon,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -777,16 +757,11 @@ where
     let Command::EnvironmentLaunch(args) = cli.command else {
         return Err(invalid());
     };
-    if cli.server.is_some() || cli.member.is_some() || cli.local || cli.cloud {
+    if cli.server.is_some() || cli.local || cli.cloud {
         return Err(invalid());
     }
     codewire_daemon::execution::run_environment_launcher(&args.projection_socket, &args.command)
         .map_err(|_| invalid())
-}
-
-#[cfg(target_os = "linux")]
-pub async fn run_host_member_helper_from(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<()> {
-    commands::run_host_member_helper(arguments).await
 }
 
 /// Fixed platform record helper. The binary dispatches it before ordinary
@@ -912,85 +887,10 @@ fn require_local_broker_smoke_executable() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Delegated member control keeps custody of every process a member session
-/// starts, including descendants whose parent has exited. Linux tracks that
-/// family with pidfds and a subreaper. On macOS only a private libproc
-/// record (the original parent's unique ID) survives reparenting to launchd,
-/// and Codewire uses no private API, so a Mac host cannot be a member.
-#[cfg(not(target_os = "linux"))]
-const MEMBER_CONTROL_REQUIRES_LINUX: &str = "delegated member control (cw control, cw member, --member) requires Linux: macOS offers no public way to find a session's processes after their parent exits, which member control needs to stop them all; on a Mac, run sessions in a local VM (cw create --local) instead";
-
-/// `cw control` and `cw member` are refused before their arguments are read.
-#[cfg(not(target_os = "linux"))]
-#[derive(Debug, clap::Args)]
-pub(crate) struct UnavailableMemberControlArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-    _arguments: Vec<std::ffi::OsString>,
-}
-
 /// The one container of a `standard` sandbox Pod (#5602).
 #[cfg(target_os = "linux")]
 async fn run_pod_runtime() -> anyhow::Result<()> {
     pod_tailnet::run_pod_runtime().await
-}
-
-/// `--member` runs only the commands a trusted host member serves, and only
-/// on Linux.
-fn validate_member_command(cli: &Cli) -> anyhow::Result<()> {
-    if cli.member.is_some() {
-        #[cfg(target_os = "linux")]
-        anyhow::ensure!(
-            matches!(
-                &cli.command,
-                Command::Run(_)
-                    | Command::Ls(_)
-                    | Command::Send(_)
-                    | Command::Logs(_)
-                    | Command::Wait(_)
-                    | Command::Stop(_)
-                    | Command::Restart(_)
-                    | Command::Msg(_)
-                    | Command::Steer(_)
-                    | Command::Interrupt(_)
-                    | Command::Inbox(_)
-                    | Command::Member(_)
-            ),
-            "--member supports run, ls, send, logs, wait, stop, restart, msg, steer, interrupt, inbox and member commands"
-        );
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!(MEMBER_CONTROL_REQUIRES_LINUX);
-    }
-    Ok(())
-}
-
-fn validate_member_mutation_flags(cli: &Cli) -> anyhow::Result<()> {
-    if cli.member.is_none() {
-        match &cli.command {
-            Command::Stop(StopArgs { scope: args, .. }) | Command::Restart(args) => {
-                anyhow::ensure!(
-                    args.request_id.is_none() && args.expected_launch_generation.is_none(),
-                    "member mutation flags require --member"
-                )
-            }
-            #[cfg(unix)]
-            Command::Interrupt(args) => anyhow::ensure!(
-                args.request_id.is_none() && args.expected_launch_generation.is_none(),
-                "member mutation flags require --member"
-            ),
-            #[cfg(unix)]
-            Command::Inbox(args) => anyhow::ensure!(
-                args.expected_launch_generation.is_none(),
-                "member mutation flags require --member"
-            ),
-            #[cfg(unix)]
-            Command::Msg(args) | Command::Steer(args) => anyhow::ensure!(
-                args.request_id.is_none() && args.expected_launch_generation.is_none(),
-                "member mutation flags require --member"
-            ),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 pub async fn run_from<I, T>(args: I) -> anyhow::Result<()>
@@ -1010,20 +910,16 @@ where
         &cli.command,
         matches.subcommand_name().unwrap_or_default(),
         placement,
-        cli.member.is_some(),
     )?;
     #[cfg(windows)]
     if wsl_delegate::should_delegate(&cli, placement) {
         return wsl_delegate::delegate(&args);
     }
-    validate_member_mutation_flags(&cli)?;
-    validate_member_command(&cli)?;
     // Validate an explicitly selected Mesh state root before any ordinary
     // command effects, including routes that otherwise need only platform state.
     ResolvePaths::from_env(&OsEnv)?;
     let globals = Globals {
         server: cli.server.clone(),
-        member: cli.member.clone(),
         placement,
         org: None,
     };
@@ -1124,12 +1020,6 @@ where
         Command::Checkpoint(args) => handle_checkpoint_command(&globals, args).await,
         Command::Network { command } => handle_network_command(&globals, command).await,
         Command::Mesh { command } => handle_mesh_command(&globals, command).await,
-        #[cfg(target_os = "linux")]
-        Command::Control(args) => handle_host_control_command(&globals, args).await,
-        #[cfg(target_os = "linux")]
-        Command::Member(args) => handle_member_command(&globals, args).await,
-        #[cfg(not(target_os = "linux"))]
-        Command::Control(_) | Command::Member(_) => anyhow::bail!(MEMBER_CONTROL_REQUIRES_LINUX),
         Command::HostedDaemon => run_hosted_daemon().await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::ExecMux => commands::sessions::exec::mux::run_worker().await,

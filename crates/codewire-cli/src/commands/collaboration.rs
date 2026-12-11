@@ -7,28 +7,6 @@ pub(crate) use env_entries::{parse_env_overrides, parse_env_settings};
 /// environments pull anonymously and the platform resolves to Harbor.
 pub(crate) const CANONICAL_WORKSPACE_IMAGE: &str = codewire_workspace_image::PUBLIC_IMAGE;
 
-/// The Mesh a member control connects through; the member controls are
-/// Linux-only, so this is too.
-#[cfg(target_os = "linux")]
-pub(crate) fn resolve_mesh(
-    globals: &Globals,
-    paths: &ResolvePaths,
-    env: &impl config::Env,
-    mesh_url: Option<String>,
-    network_id: Option<String>,
-) -> anyhow::Result<config::ResolvedMeshConfig> {
-    Ok(config::resolve_mesh(
-        config::MeshResolveOptions {
-            mesh_url,
-            auth_token: None,
-            network_id,
-            platform_server_url: globals.server.clone(),
-        },
-        paths,
-        env,
-    )?)
-}
-
 pub(crate) fn resolve_platform(
     globals: &Globals,
     paths: &ResolvePaths,

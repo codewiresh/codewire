@@ -12,82 +12,6 @@ fn private_mesh_data_fixture() -> tempfile::TempDir {
 }
 
 #[test]
-fn member_mutation_flags_require_member_on_shared_session_commands() {
-    for command in ["stop", "restart", "interrupt"] {
-        let ordinary = Cli::try_parse_from(["cw", command, "session"]).unwrap();
-        crate::validate_member_mutation_flags(&ordinary).unwrap();
-        for (flag, value) in [
-            ("--request-id", "00000000-0000-4000-8000-000000000001"),
-            ("--expected-launch-generation", "1"),
-        ] {
-            let cli = Cli::try_parse_from(["cw", command, "session", flag, value]).unwrap();
-            assert!(
-                crate::validate_member_mutation_flags(&cli)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("member mutation flags require --member")
-            );
-        }
-    }
-    let member = Cli::try_parse_from([
-        "cw",
-        "stop",
-        "--member",
-        "build-linux",
-        "session",
-        "--request-id",
-        "00000000-0000-4000-8000-000000000001",
-        "--expected-launch-generation",
-        "1",
-    ])
-    .unwrap();
-    crate::validate_member_mutation_flags(&member).unwrap();
-
-    // A member inbox is read-only: only the launch generation applies.
-    let ordinary = Cli::try_parse_from(["cw", "inbox", "--session", "session"]).unwrap();
-    crate::validate_member_mutation_flags(&ordinary).unwrap();
-    let cli = Cli::try_parse_from([
-        "cw",
-        "inbox",
-        "--session",
-        "session",
-        "--expected-launch-generation",
-        "1",
-    ])
-    .unwrap();
-    assert!(
-        crate::validate_member_mutation_flags(&cli)
-            .unwrap_err()
-            .to_string()
-            .contains("member mutation flags require --member")
-    );
-    assert!(
-        Cli::try_parse_from([
-            "cw",
-            "inbox",
-            "--session",
-            "session",
-            "--request-id",
-            "00000000-0000-4000-8000-000000000001",
-        ])
-        .is_err()
-    );
-    for (flag, value) in [
-        ("--request-id", "00000000-0000-4000-8000-000000000001"),
-        ("--expected-launch-generation", "1"),
-    ] {
-        let cli = Cli::try_parse_from(["cw", "msg", "--session", "session", "text", flag, value])
-            .unwrap();
-        assert!(
-            crate::validate_member_mutation_flags(&cli)
-                .unwrap_err()
-                .to_string()
-                .contains("member mutation flags require --member")
-        );
-    }
-}
-
-#[test]
 fn accepted_organization_deletion_is_not_reported_as_deleted() {
     let started = organization_deletion_started_message("op_test");
     let stopped = organization_deletion_polling_stopped_message("op_test");
@@ -1548,7 +1472,7 @@ fn setup_ssh_replaces_config_ssh_and_takes_no_placement() {
     assert!(Cli::try_parse_from(["cw", "setup", "ssh", "-n", "remove"]).is_err());
     let cli = Cli::try_parse_from(["cw", "--cloud", "setup", "ssh", "remove"]).unwrap();
     let error =
-        crate::validate_placement_scope(&cli.command, "setup", cli.placement().unwrap(), false)
+        crate::validate_placement_scope(&cli.command, "setup", cli.placement().unwrap())
             .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -1565,8 +1489,7 @@ fn setup_ssh_replaces_config_ssh_and_takes_no_placement() {
     let error = crate::validate_placement_scope(
         &cli.command,
         "setup",
-        cli.placement().unwrap(),
-        false,
+        cli.placement().unwrap()
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "the --local flag does not apply to `cw setup ssh`");
@@ -1595,7 +1518,7 @@ fn setup_rex_installs_or_removes_and_takes_no_placement() {
     assert!(Cli::try_parse_from(["cw", "setup", "rex", "--org", "codewire"]).is_err());
     let cli = Cli::try_parse_from(["cw", "--cloud", "setup", "rex"]).unwrap();
     let error =
-        crate::validate_placement_scope(&cli.command, "setup", cli.placement().unwrap(), false)
+        crate::validate_placement_scope(&cli.command, "setup", cli.placement().unwrap())
             .unwrap_err();
     assert_eq!(error.to_string(), "the --cloud flag does not apply to `cw setup rex`");
 }
@@ -1664,7 +1587,6 @@ fn resolve_login_server_url_in_a_fresh_config_is_the_hosted_default() {
     let paths = ResolvePaths::from_home_and_env(home.path().to_path_buf(), &env).unwrap();
     let globals = Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     };
@@ -1686,7 +1608,6 @@ fn login_inside_a_sandbox_offers_its_server_and_says_so() {
     let paths = ResolvePaths::from_home_and_env(home.path().to_path_buf(), &env).unwrap();
     let globals = Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     };
@@ -1717,7 +1638,6 @@ fn resolve_login_server_url_prefers_global_server() {
     let paths = ResolvePaths::from_home_and_env(home.path().to_path_buf(), &env).unwrap();
     let globals = Globals {
         server: Some(" https://flag.codewire.sh/ ".to_string()),
-        member: None,
         placement: None,
         org: None,
     };
@@ -2256,7 +2176,6 @@ fn top_level_help_groups_every_visible_command_once() {
 #[test]
 fn help_names_availability_limits_and_the_help_command_renders_from_the_parser() {
     let full = crate::cli_command_with(true).render_help().to_string();
-    assert!(full.contains("(Linux only)"), "{full}");
     let restart = full
         .lines()
         .find(|line| line.trim_start().starts_with("restart "))
@@ -2480,7 +2399,7 @@ fn every_way_of_asking_names_the_version() {
     assert!(matches!(cli.command, Command::Version));
     let error = Cli::try_parse_from(["cw", "--cloud", "version"])
         .map(|cli| {
-            crate::validate_placement_scope(&cli.command, "version", cli.placement().unwrap(), false)
+            crate::validate_placement_scope(&cli.command, "version", cli.placement().unwrap())
         })
         .unwrap()
         .unwrap_err();

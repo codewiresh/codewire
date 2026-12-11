@@ -1,12 +1,9 @@
 //! Service roles in the same immutable executable as their controller: the
-//! local Mesh owner and its DERP child on Linux and macOS (#3797), and the
-//! Linux host member.
+//! local Mesh owner and its DERP child on Linux and macOS (#3797).
 use std::ffi::OsStr;
 
 pub(super) fn is_role(role: &OsStr) -> bool {
-    role == "__local-mesh"
-        || role == "__local-derp"
-        || cfg!(target_os = "linux") && role == "__host-member"
+    role == "__local-mesh" || role == "__local-derp"
 }
 
 pub(super) fn run(role: &OsStr) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -31,14 +28,6 @@ pub(super) fn run(role: &OsStr) -> Result<(), Box<dyn std::error::Error + Send +
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        #[cfg(target_os = "linux")]
-        if role == "__host-member" {
-            return codewire_cli::run_host_member_helper_from(
-                std::env::args_os().skip(2).collect(),
-            )
-            .await
-            .map_err(Into::into);
-        }
         if role == "__local-derp" {
             if std::env::args_os().nth(2).is_some() {
                 return Err(

@@ -53,18 +53,15 @@ fn ctrl_b_then_a_lowercase_d_detaches_and_an_uppercase_d_reaches_the_program() {
 fn saved_message_location_selects_its_own_placement() {
     let globals = Globals {
         server: Some("https://codewire.test".to_owned()),
-        member: Some("trusted-host".to_owned()),
         placement: None,
         org: None,
     };
     let cloud = globals_for_message_placement(&globals, EnvironmentPlacement::Platform);
     assert_eq!(cloud.server, globals.server);
-    assert_eq!(cloud.member, globals.member);
     assert_eq!(cloud.placement, Some(EnvironmentPlacement::Platform));
 
     let local = globals_for_message_placement(&cloud, EnvironmentPlacement::Local);
     assert_eq!(local.server, globals.server);
-    assert_eq!(local.member, globals.member);
     assert_eq!(local.placement, Some(EnvironmentPlacement::Local));
 }
 
@@ -376,7 +373,6 @@ fn session_grammar_uses_environment_as_first_positional() {
 fn no_placement() -> Globals {
     Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     }
@@ -388,7 +384,6 @@ async fn selector_error(argv: &[&str]) -> String {
     let cli = Cli::try_parse_from(argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
     let globals = Globals {
         server: None,
-        member: cli.member.clone(),
         placement: cli.placement().unwrap(),
         org: None,
     };
@@ -566,7 +561,6 @@ async fn scope_error(argv: &[&str]) -> String {
     let cli = Cli::try_parse_from(argv).unwrap();
     let globals = Globals {
         server: None,
-        member: cli.member.clone(),
         placement: cli.placement().unwrap(),
         org: None,
     };
@@ -642,24 +636,6 @@ async fn stop_restart_and_logs_refuse_unscoped_or_retired_selectors_before_effec
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
-async fn a_member_never_controls_a_whole_environment() {
-    for argv in [
-        vec!["cw", "--member", "build", "stop", "app"],
-        vec!["cw", "--member", "build", "restart", "app"],
-    ] {
-        let message = scope_error(&argv).await;
-        assert!(
-            message.contains("a member never controls a whole environment"),
-            "{argv:?}: {message}"
-        );
-    }
-    assert_eq!(
-        scope_error(&["cw", "--member", "build", "logs", "app", "--setup"]).await,
-        "--setup is not available with --member; name the --session"
-    );
-}
-
 #[test]
 fn update_takes_environment_names_that_once_were_updater_subcommands() {
     for name in ["status", "rollback"] {
@@ -691,8 +667,7 @@ fn placement_is_refused_by_commands_that_do_not_read_it() {
         let error = crate::validate_placement_scope(
             &cli.command,
             matches.subcommand_name().unwrap(),
-            cli.placement().unwrap(),
-            false,
+            cli.placement().unwrap()
         )
         .unwrap_err();
         let flag = if argv.contains(&"--local") { "--local" } else { "--cloud" };
@@ -725,8 +700,7 @@ fn placement_is_refused_by_commands_that_do_not_read_it() {
         crate::validate_placement_scope(
             &cli.command,
             matches.subcommand_name().unwrap(),
-            cli.placement().unwrap(),
-            false,
+            cli.placement().unwrap()
         )
         .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
     }
@@ -741,19 +715,10 @@ fn placement_is_refused_by_commands_that_do_not_read_it() {
         crate::validate_placement_scope(
             &cli.command,
             matches.subcommand_name().unwrap(),
-            cli.placement().unwrap(),
-            false,
+            cli.placement().unwrap()
         )
         .unwrap_or_else(|error| panic!("{argv:?}: {error}"));
     }
-    let matches = crate::cli_command()
-        .try_get_matches_from(["cw", "--member", "build", "--local", "ls"])
-        .unwrap();
-    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
-    assert!(
-        crate::validate_placement_scope(&cli.command, "ls", cli.placement().unwrap(), true)
-            .is_err()
-    );
 }
 
 #[test]
@@ -878,38 +843,6 @@ async fn wait_for_a_message_explains_that_its_id_names_the_session() {
 }
 
 /// A Mac host cannot be a member: Codewire has no public macOS API to keep
-/// custody of a session's whole process family. Every member-control entry
-/// point says so and why, before reading its arguments.
-#[cfg(not(target_os = "linux"))]
-#[test]
-fn member_control_is_refused_off_linux_with_its_reason() {
-    // The complete command future needs more than a test thread's stack.
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            for arguments in [
-                &["cw", "member", "up", "--json"][..],
-                &["cw", "control", "status"][..],
-                &["cw", "--member", "studio", "list"][..],
-            ] {
-                let error = runtime
-                    .block_on(crate::run_from(arguments.iter().copied()))
-                    .unwrap_err()
-                    .to_string();
-                assert!(error.contains("requires Linux"), "{error}");
-                assert!(error.contains("process"), "{error}");
-                assert!(error.contains("cw create --local"), "{error}");
-            }
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
 #[cfg(unix)]
 #[test]
 fn host_creation_is_explicit_and_rejects_vm_or_provider_projection_options() {

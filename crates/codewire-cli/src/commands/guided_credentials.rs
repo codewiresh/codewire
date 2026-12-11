@@ -903,7 +903,6 @@ mod tests {
     async fn basic_only_custom_registry_completes_without_prompting() {
         let globals = Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         };
@@ -940,7 +939,6 @@ mod tests {
     async fn non_interactive_bound_credential_completes_without_prompting() {
         let globals = Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         };

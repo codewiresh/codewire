@@ -30,9 +30,6 @@ mod native;
 mod native_host;
 mod noel;
 mod pause;
-/// Used by the Linux-only member controls.
-#[cfg(target_os = "linux")]
-pub(crate) use dispatch::terminal_message_bytes;
 pub(crate) use dispatch::{handle_inbox_command, handle_message_command};
 #[cfg(target_os = "linux")]
 mod platform_control;
@@ -1675,15 +1672,6 @@ pub(crate) async fn handle_agent_interrupt_command(
     args: SessionSelectorArgs,
 ) -> anyhow::Result<()> {
     let args = selector_target("interrupt", args)?;
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::super::member_control::managed::action(
-            globals,
-            args,
-            codewire_daemon_proto::daemon::v1::HostManagedAction::Interrupt,
-        )
-        .await;
-    }
     let (environment, session) = split_session_target(&args.target)?;
     let target = resolve_environment_session_target(globals, environment).await?;
     dispatch::refuse_terminal_interrupt(&target, session).await?;

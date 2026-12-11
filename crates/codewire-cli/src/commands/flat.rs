@@ -104,14 +104,10 @@ fn missing_environment(command: &str) -> anyhow::Error {
 
 /// Session-only flags never widen to a whole environment.
 fn ensure_whole_environment(
-    globals: &Globals,
-    command: &str,
+    _globals: &Globals,
+    _command: &str,
     scope: &SessionScopeArgs,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        globals.member.is_none(),
-        "with --member, `cw {command}` needs --session SESSION; a member never controls a whole environment"
-    );
     anyhow::ensure!(
         scope.request_id.is_none()
             && scope.expected_launch_generation.is_none()
@@ -226,10 +222,6 @@ pub(crate) async fn handle_logs(globals: &Globals, args: LogsArgs) -> anyhow::Re
         };
     }
     anyhow::ensure!(
-        globals.member.is_none(),
-        "--setup is not available with --member; name the --session"
-    );
-    anyhow::ensure!(
         tail.is_none() && !raw,
         "--tail and --raw apply to session output, not to --setup logs"
     );
@@ -286,10 +278,6 @@ fn current_setup_environment(placement: Option<EnvironmentPlacement>) -> Option<
 
 /// `cw ls` lists environments; `cw ls ENV` lists that environment's sessions.
 pub(crate) async fn handle_ls(globals: &Globals, args: ListArgs) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::member_control::terminal::list(globals, args).await;
-    }
     let Some(environment) = args.environment else {
         return inventory::handle_environment_inventory(
             globals,

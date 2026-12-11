@@ -101,11 +101,9 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 [files]
 "crates/codewire-cli-bin/examples/dev_mesh_probe.rs" = { group = "linux-tests", count = 4 }
 "crates/codewire-cli-bin/examples/hosted_guest.rs" = { group = "hosted", count = 3 }
-"crates/codewire-cli-bin/src/local_mesh_helper.rs" = { group = "member", count = 2 }
 "crates/codewire-cli-bin/src/main.rs" = { group = "dispatch", count = 15 }
 "crates/codewire-cli-bin/tests/broker_confinement.rs" = { group = "credentials", count = 2 }
 "crates/codewire-cli-bin/tests/guided_credentials.rs" = { group = "terminal-tests", count = 2 }
-"crates/codewire-cli-bin/tests/host_member_control.rs" = { group = "member", count = 1 }
 "crates/codewire-cli-bin/tests/init_remote_redaction.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli-bin/tests/local_credential_authority.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli-bin/tests/local_git_credential_helper.rs" = { group = "credentials", count = 7 }
@@ -122,7 +120,6 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli-bin/tests/support/cw_fixture.rs" = { group = "linux-tests", count = 10 }
 "crates/codewire-cli/src/build_record.rs" = { group = "executable", count = 1 }
 "crates/codewire-cli/src/commands/checkpoint.rs" = { group = "filevault", count = 2 }
-"crates/codewire-cli/src/commands/collaboration.rs" = { group = "member", count = 1 }
 "crates/codewire-cli/src/commands/credential_authority.rs" = { group = "credentials", count = 41 }
 "crates/codewire-cli/src/commands/credential_authority/ssh.rs" = { group = "credentials", count = 17 }
 "crates/codewire-cli/src/commands/credential_broker.rs" = { group = "credentials", count = 14 }
@@ -138,16 +135,14 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/credentials/store_wait.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/commands/credentials/store_wait/tests.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/environment.rs" = { group = "vm-backend", count = 2 }
-"crates/codewire-cli/src/commands/flat.rs" = { group = "member", count = 1 }
-"crates/codewire-cli/src/commands/host.rs" = { group = "member", count = 8 }
+"crates/codewire-cli/src/commands/host.rs" = { group = "member", count = 6 }
 "crates/codewire-cli/src/commands/hosts/key.rs" = { group = "host-key", count = 4 }
 "crates/codewire-cli/src/commands/hosts/peers.rs" = { group = "hosted", count = 2 }
 "crates/codewire-cli/src/commands/hosts/peers/plane.rs" = { group = "hosted", count = 2 }
 "crates/codewire-cli/src/commands/hosts/service.rs" = { group = "host-service", count = 13 }
 "crates/codewire-cli/src/commands/login_screen.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/commands/mesh_commands/owner.rs" = { group = "mesh", count = 1 }
-"crates/codewire-cli/src/commands/mesh_commands/retained.rs" = { group = "member", count = 2 }
-"crates/codewire-cli/src/commands/mod.rs" = { group = "dispatch", count = 13 }
+"crates/codewire-cli/src/commands/mod.rs" = { group = "dispatch", count = 9 }
 "crates/codewire-cli/src/commands/native.rs" = { group = "vm-backend", count = 12 }
 "crates/codewire-cli/src/commands/native/host_support.rs" = { group = "vm-backend", count = 8 }
 "crates/codewire-cli/src/commands/native/local_https.rs" = { group = "local-https", count = 10 }
@@ -155,9 +150,8 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/native/sources.rs" = { group = "vm-backend", count = 1 }
 "crates/codewire-cli/src/commands/platform_commands.rs" = { group = "browser", count = 1 }
 "crates/codewire-cli/src/commands/platform_commands/doctor_checks.rs" = { group = "dispatch", count = 3 }
-"crates/codewire-cli/src/commands/sessions.rs" = { group = "member", count = 7 }
-"crates/codewire-cli/src/commands/sessions/agents.rs" = { group = "hosted", count = 55 }
-"crates/codewire-cli/src/commands/sessions/agents/dispatch.rs" = { group = "member", count = 2 }
+"crates/codewire-cli/src/commands/sessions.rs" = { group = "member", count = 1 }
+"crates/codewire-cli/src/commands/sessions/agents.rs" = { group = "hosted", count = 53 }
 "crates/codewire-cli/src/commands/sessions/agents/host_control/tests.rs" = { group = "member", count = 1 }
 "crates/codewire-cli/src/commands/sessions/agents/native_host/verified_runtime.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/sessions/agents/noel.rs" = { group = "member", count = 6 }
@@ -167,11 +161,11 @@ and journeys listed in docs/dev/MACOS-CLI.md."""
 "crates/codewire-cli/src/commands/storage_placement.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/commands/tests/core.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/commands/tests/environment.rs" = { group = "linux-tests", count = 5 }
-"crates/codewire-cli/src/commands/tests/sessions.rs" = { group = "linux-tests", count = 5 }
+"crates/codewire-cli/src/commands/tests/sessions.rs" = { group = "linux-tests", count = 4 }
 "crates/codewire-cli/src/hosted_binding.rs" = { group = "hosted", count = 31 }
 "crates/codewire-cli/src/hosted_binding/tests.rs" = { group = "hosted", count = 3 }
 "crates/codewire-cli/src/hosted_daemon.rs" = { group = "hosted", count = 65 }
-"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 66 }
+"crates/codewire-cli/src/lib.rs" = { group = "dispatch", count = 54 }
 "crates/codewire-cli/src/process.rs" = { group = "credentials", count = 1 }
 "crates/codewire-cli/src/public_fetch.rs" = { group = "linux-tests", count = 1 }
 "crates/codewire-cli/src/public_fetch/http.rs" = { group = "linux-tests", count = 1 }

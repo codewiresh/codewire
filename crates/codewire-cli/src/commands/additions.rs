@@ -422,7 +422,6 @@ mod tests {
     async fn json_additions_refuse_missing_targets_before_client_setup() {
         let globals = Globals {
             server: None,
-            member: None,
             placement: None,
             org: None,
         };

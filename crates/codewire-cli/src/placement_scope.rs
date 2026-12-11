@@ -9,7 +9,6 @@ pub(crate) fn validate_placement_scope(
     command: &Command,
     name: &str,
     placement: Option<EnvironmentPlacement>,
-    member: bool,
 ) -> anyhow::Result<()> {
     let Some(placement) = placement else {
         return Ok(());
@@ -18,10 +17,6 @@ pub(crate) fn validate_placement_scope(
         EnvironmentPlacement::Local => "--local",
         EnvironmentPlacement::Platform => "--cloud",
     };
-    anyhow::ensure!(
-        !member,
-        "can't combine {flag} with --member, which names its pinned host target"
-    );
     if let Command::Setup(SetupArgs {
         command: Some(setup),
         ..

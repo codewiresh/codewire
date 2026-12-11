@@ -863,14 +863,6 @@ fn managed_session(session: &EnvironmentSessionView) -> bool {
 }
 
 pub(crate) async fn handle_send_command(globals: &Globals, args: SendArgs) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::member_control::terminal::send(globals, args).await;
-    }
-    anyhow::ensure!(
-        args.request_id.is_none() && args.expected_launch_generation.is_none(),
-        "member mutation flags require --member"
-    );
     let SendRequest { selection, data } = send_request(&args)?;
     let (target, session) = resolve_selected_session(globals, &selection.values()).await?;
     if managed_session(&session) {
@@ -897,15 +889,6 @@ pub(crate) async fn handle_stop_command(
     args: SessionTargetArgs,
     all: bool,
 ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        anyhow::ensure!(!all, "--all is not supported with --member");
-        anyhow::ensure!(
-            args.cleanup_request_id.is_none(),
-            "--cleanup-request-id requires a managed platform Stop"
-        );
-        return super::member_control::managed::stop(globals, args).await;
-    }
     let (target, session) = resolve_selected_session(globals, &args.target).await?;
     let platform_managed =
         matches!(target, EnvironmentSessionTarget::Platform { .. }) && managed_session(&session);
@@ -914,7 +897,7 @@ pub(crate) async fn handle_stop_command(
             || (args.request_id.is_none()
                 && args.expected_launch_generation.is_none()
                 && args.cleanup_request_id.is_none()),
-        "request and generation flags require --member or a managed platform session"
+        "request and generation flags require a managed platform session"
     );
     let (parent, confirmed) = stop_one(&target, &session, Some(&args)).await?;
     let mut stopped = vec![parent];
@@ -1069,15 +1052,6 @@ pub(crate) async fn handle_restart_command(
         args.cleanup_request_id.is_none(),
         "--cleanup-request-id requires Stop"
     );
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::member_control::managed::action(
-            globals,
-            args,
-            codewire_daemon_proto::daemon::v1::HostManagedAction::Restart,
-        )
-        .await;
-    }
     let (target, session) = resolve_selected_session(globals, &args.target).await?;
     #[cfg(unix)]
     if matches!(target, EnvironmentSessionTarget::Platform { .. }) && managed_session(&session) {
@@ -1093,10 +1067,8 @@ pub(crate) async fn handle_restart_command(
         return print_environment_sessions(std::slice::from_ref(&restarted), args.output);
     }
     anyhow::ensure!(
-        globals.member.is_none()
-            && args.request_id.is_none()
-            && args.expected_launch_generation.is_none(),
-        "request and generation flags require --member or a managed platform session"
+        args.request_id.is_none() && args.expected_launch_generation.is_none(),
+        "request and generation flags require a managed platform session"
     );
     if session.cleanup_unknown {
         anyhow::bail!(
@@ -1121,13 +1093,6 @@ pub(crate) async fn handle_wait_command(globals: &Globals, args: WaitArgs) -> an
         anyhow::bail!(
             "a message ID already names its session and environment; run `cw wait --message {message}` without --local or --cloud"
         );
-    }
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        if args.message.is_some() {
-            return super::member_control::managed::wait(globals, args).await;
-        }
-        return super::member_control::terminal::wait(globals, args).await;
     }
     let timeout = tailnet_ssh::parse_duration(&args.timeout)
         .map_err(|e| anyhow::anyhow!("invalid wait timeout: {e}"))?;
@@ -1488,18 +1453,6 @@ async fn launch_run(
     mut args: EnvironmentRunArgs,
     name_base: Option<&str>,
 ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        anyhow::ensure!(
-            args.native_agent.is_none(),
-            "member run starts commands only; claude and codex open a terminal UI, which member control does not admit"
-        );
-        if args.agent.is_some() {
-            return super::member_control::managed::run(globals, args).await;
-        }
-        return super::member_control::terminal::run(globals, args).await;
-    }
-    anyhow::ensure!(args.request_id.is_none(), "--request-id requires --member");
     let env_overrides = parse_env_overrides(&args.env, &OsEnv)?;
     let caps = super::lifecycle_output::capabilities(args.output);
     let can_ask = run_can_ask(&args, &caps);
@@ -2752,10 +2705,6 @@ pub(crate) async fn handle_logs_command(
     globals: &Globals,
     args: SessionLogs,
 ) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::member_control::terminal::logs(globals, args).await;
-    }
     let target = resolve_environment_session_target(globals, args.environment.as_deref()).await?;
     let session = match args.session.as_deref() {
         Some(requested) => match select_environment_session(&target, Some(requested)).await? {

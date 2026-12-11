@@ -23,16 +23,6 @@ mod host;
 #[cfg(unix)]
 pub(crate) use host::*;
 
-#[cfg(target_os = "linux")]
-mod host_control;
-#[cfg(target_os = "linux")]
-pub(crate) use host_control::*;
-
-#[cfg(target_os = "linux")]
-mod member_control;
-#[cfg(target_os = "linux")]
-pub(crate) use member_control::*;
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_https_command;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

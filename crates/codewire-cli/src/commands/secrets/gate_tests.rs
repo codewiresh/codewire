@@ -20,7 +20,6 @@ fn secrets(argv: &[&str]) -> SecretsArgs {
 fn globals() -> crate::Globals {
     crate::Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     }

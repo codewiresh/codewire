@@ -82,10 +82,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
     ),
     HelpSection::full("Reusable setup", &["preset"]),
     HelpSection::full("Environment runtime", &["runtime", "daemon", "agent"]),
-    HelpSection::full(
-        "Mesh and host delegation",
-        &["network", "mesh", "control", "member"],
-    ),
+    HelpSection::full("Mesh networks", &["network", "mesh"]),
     HelpSection::full("Hosts that provide VMs", &["host", "hosts"]),
     HelpSection::full("CLI administration", &["install", "config", "completion"]),
 ];

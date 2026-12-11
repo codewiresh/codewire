@@ -433,7 +433,7 @@
     fn known_hosts_takes_a_placement() {
         let cli =
             Cli::try_parse_from(["cw", "--local", "ssh", "known-hosts", "cw-local-app"]).unwrap();
-        crate::validate_placement_scope(&cli.command, "ssh", cli.placement().unwrap(), false)
+        crate::validate_placement_scope(&cli.command, "ssh", cli.placement().unwrap())
             .unwrap();
     }
 
@@ -441,7 +441,7 @@
     fn known_hosts_takes_a_cloud_placement() {
         let cli =
             Cli::try_parse_from(["cw", "--cloud", "ssh", "known-hosts", "cw-cloud-app"]).unwrap();
-        crate::validate_placement_scope(&cli.command, "ssh", cli.placement().unwrap(), false)
+        crate::validate_placement_scope(&cli.command, "ssh", cli.placement().unwrap())
             .unwrap();
     }
 

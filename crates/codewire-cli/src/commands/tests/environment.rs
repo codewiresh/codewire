@@ -1207,7 +1207,6 @@ async fn init_command_writes_codewire_yaml_from_direct_flags() {
 
     let globals = Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     };
@@ -1248,7 +1247,6 @@ async fn init_command_refuses_existing_file_without_force() {
 
     let globals = Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     };
@@ -2395,7 +2393,6 @@ async fn env_share_rejects_local_before_platform_resolution() {
     let (_, _, operation) = env_operation(cli);
     let globals = Globals {
         server: None,
-        member: None,
         placement,
         org: None,
     };
@@ -2519,7 +2516,6 @@ fn ports_parser_lists_publishes_and_unpublishes_one_port() {
 async fn ports_refuses_combinations_and_ignored_options_before_any_lookup() {
     let globals = Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     };

@@ -9,7 +9,6 @@ const ISSUED: &str = "synthetic-user-token-5688";
 fn globals() -> Globals {
     Globals {
         server: None,
-        member: None,
         placement: None,
         org: None,
     }

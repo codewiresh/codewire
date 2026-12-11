@@ -384,7 +384,6 @@ mod tests {
     fn cloud_globals() -> Globals {
         Globals {
             server: None,
-            member: None,
             placement: Some(EnvironmentPlacement::Platform),
             org: None,
         }
@@ -393,7 +392,6 @@ mod tests {
     fn local_globals() -> Globals {
         Globals {
             server: None,
-            member: None,
             placement: Some(EnvironmentPlacement::Local),
             org: None,
         }
@@ -561,7 +559,6 @@ mod tests {
             local_globals(),
             Globals {
                 server: None,
-                member: None,
                 placement: None,
                 org: None,
             },

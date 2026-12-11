@@ -192,10 +192,6 @@ async fn message_command(
     steer: bool,
 ) -> anyhow::Result<()> {
     let command = if steer { "steer" } else { "msg" };
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::super::member_control::managed::send_message(globals, args, steer).await;
-    }
     if !steer && args.turn_id.is_some() {
         anyhow::bail!("--turn-id applies only to `cw steer`");
     }
@@ -513,10 +509,6 @@ pub(super) fn format_managed_message(id: &str, state: Option<&str>, label: &str)
 }
 
 pub(crate) async fn handle_inbox_command(globals: &Globals, args: InboxArgs) -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    if globals.member.is_some() {
-        return super::super::member_control::managed::inbox(globals, args).await;
-    }
     let selection = select_session(
         "inbox",
         args.environment.clone(),
