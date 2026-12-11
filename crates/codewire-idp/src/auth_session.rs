@@ -41,7 +41,8 @@ use axum::{Json, Router};
 use chrono::{Duration, NaiveDateTime, Utc};
 use codewire_email::EmailClient;
 use codewire_server_core::auth::{
-    api_key_prefix, hash_api_key, hash_session_token, touch_api_key_last_used_best_effort,
+    SESSION_DURATION, api_key_prefix, hash_api_key, hash_session_token,
+    resolve_idp_browser_session, touch_api_key_last_used_best_effort,
 };
 use codewire_server_core::{AppError, ValidatedJson};
 use rand::RngCore;
@@ -80,7 +81,7 @@ pub use sign_up_invitation::{INVITATION_REFUSAL, INVITE_ONLY_REFUSAL};
 use signup_policy::SignInRefusal;
 pub use signup_policy::{SignupInvitePolicy, SignupMode};
 
-pub(crate) const SESSION_DURATION_SECS: i64 = 8 * 60 * 60;
+pub(crate) const SESSION_DURATION_SECS: i64 = SESSION_DURATION.num_seconds();
 /// Account lockout window after 5 failed sign-ins: 15 minutes.
 pub(crate) const LOCKOUT_DURATION_SECS: i64 = 15 * 60;
 /// 2FA challenge-token lifetime: 10 minutes.
@@ -1208,13 +1209,13 @@ async fn sign_out(State(state): State<SessionAuthState>, headers: HeaderMap) -> 
 /// `AuthResponse`, or JSON `null` (200, not 401) when unauthenticated.
 ///
 /// Go's optional-auth middleware resolves the user+session via
-/// `AuthenticateRequest`; the cookie path bumps the session's sliding
-/// expiry (`GetSessionByToken`) and the handler returns `null` when
-/// `user==nil || (session==nil && apiKey==nil)`. We resolve manually:
-/// the session cookie (preferred) bumps + returns the session row, then
-/// loads the user. A bearer that is a Codewire API key returns the user, with
-/// admin and second factor false, and an empty session object; a raw session
-/// token bearer is handled like a cookie. Anything else yields `null`.
+/// `AuthenticateRequest`; the cookie path slides the session expiry once it
+/// passes the throttle window (`resolve_idp_browser_session`) and the handler
+/// returns `null` when `user==nil || (session==nil && apiKey==nil)`. We
+/// resolve manually: the session cookie (preferred) resolves the session row,
+/// then loads the user. A bearer that is a Codewire API key returns the user,
+/// with admin and second factor false, and an empty session object; a raw
+/// session token bearer is handled like a cookie. Anything else yields `null`.
 async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) -> Response {
     // Prefer the cookie, then a raw bearer token (CLI / proxy), matching
     // the Go authenticator precedence.
@@ -1293,37 +1294,24 @@ async fn get_session(State(state): State<SessionAuthState>, headers: HeaderMap) 
         .into_response();
     }
 
-    // Sliding-expiry bump + fetch (mirrors auth.GetSessionByToken).
     let token_hash = hash_session_token(&token);
-    let row: Option<(String, String, NaiveDateTime, bool)> = match sqlx::query_as(
-        r#"
-        UPDATE sessions AS session
-           SET expires_at = GREATEST(session.expires_at, NOW() + ($2::bigint * interval '1 second')),
-               updated_at = NOW()
-          FROM users AS user_account
-         WHERE session.token_hash = $1
-           AND session.expires_at > NOW()
-           AND session.user_id = user_account.id
-           AND user_account.enabled
-        RETURNING session.id, session.user_id, session.expires_at,
-                  session.two_factor_setup_skipped_at IS NOT NULL
-        "#,
-    )
-    .bind(&token_hash)
-    .bind(SESSION_DURATION_SECS)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(row) => row,
+    let session = match resolve_idp_browser_session(&state.pool, &token_hash).await {
+        Ok(session) => session,
         Err(error) => {
             tracing::error!(error = %error, "failed to resolve optional browser session");
             return AppError::InternalMsg("Failed to resolve session".into()).into_response();
         }
     };
 
-    let Some((session_id, user_id, expires_at, setup_skipped)) = row else {
+    let Some(session) = session else {
         return Json(serde_json::Value::Null).into_response();
     };
+    let (session_id, user_id, expires_at, setup_skipped) = (
+        session.session_id,
+        session.user_id,
+        session.expires_at,
+        session.two_factor_setup_skipped,
+    );
 
     let user: Option<UserAuthRow> = match sqlx::query_as(
         r#"

@@ -12,6 +12,9 @@
 // A test reports failure by panicking, so it may unwrap.
 #![allow(clippy::unwrap_used)]
 
+#[path = "db_flow/session_expiry_throttle.rs"]
+mod session_expiry_throttle;
+
 use base64::Engine;
 use codewire_idp::{
     IdpConfig, PgAuthorizationStore, PgDeviceAuthorizationStore, PgTokenStore, SigningKekKeyring,

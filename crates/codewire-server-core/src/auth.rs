@@ -4,9 +4,9 @@
 //! database lookup (`docs/dev/AUTH-POLICY.md`):
 //!
 //! 1. **Session cookie** (`codewire.session_token`) — the dominant flow for
-//!    browser callers (dashboard). Validated against the `sessions` table
-//!    with a sliding-expiry `UPDATE … RETURNING`, then the `users` row is
-//!    loaded to populate `is_admin`.
+//!    browser callers (dashboard). Validated with an indexed read of
+//!    `sessions` joined to `users`, extending `expires_at` only once the
+//!    session moves past [`SESSION_EXPIRY_SLIDE_THROTTLE`].
 //! 2. **`cw_`-prefixed API keys** — SHA-256 hashed and looked up in
 //!    `api_keys`.
 //! 3. **OIDC-issued opaque access tokens** — minted by `codewire-idp`,
@@ -48,6 +48,12 @@ pub use api_key_permissions::{ApiKeyPermission, ApiKeyPermissions, UnknownApiKey
 mod last_used_debounce;
 mod oauth_authority;
 pub use oauth_authority::{OAuthBearerAuthority, OAuthBearerAuthorityError};
+mod session_expiry;
+pub use session_expiry::{
+    ResolvedBrowserSession, ResolvedIdpBrowserSession, SESSION_EXPIRY_REFRESH_CUTOFF_SECS,
+    SESSION_EXPIRY_SLIDE_THROTTLE, resolve_browser_session, resolve_idp_browser_session,
+    should_slide_session_expiry,
+};
 mod session_mutation_authority;
 pub use session_mutation_authority::{
     CredentialMutationAuthority, CredentialMutationAuthorityError,
@@ -61,7 +67,6 @@ pub const SESSION_COOKIE_NAME: &str = "codewire.session_token";
 /// endpoints but confer no product authority.
 pub const PRODUCT_API_SCOPE: &str = "codewire.api";
 
-/// Sliding-expiry window applied on every session-cookie validation.
 /// Sliding browser-session duration.
 pub const SESSION_DURATION: chrono::Duration = chrono::Duration::hours(8);
 
@@ -735,29 +740,13 @@ async fn authenticate_session_cookie(
     pool: &PgPool,
     token: &str,
 ) -> Result<(AuthUser, String), AppError> {
-    // Sliding expiry: mirrors `auth.GetSessionByToken` exactly for an enabled
-    // account. Disabled users do not refresh their session expiry and cannot
-    // reach a product or identity operation through an existing cookie.
+    // Disabled users do not refresh their session expiry and cannot reach a
+    // product or identity operation through an existing cookie.
     let token_hash = hash_session_token(token);
-    let session: SessionAuthRow = sqlx::query_as(
-        r#"
-        UPDATE sessions AS session
-           SET expires_at = GREATEST(session.expires_at, NOW() + $2::interval),
-               updated_at = NOW()
-          FROM users AS user_account
-         WHERE session.token_hash = $1
-           AND session.expires_at > NOW()
-           AND session.user_id = user_account.id
-           AND user_account.enabled
-         RETURNING session.id, session.user_id, user_account.is_admin
-        "#,
-    )
-    .bind(&token_hash)
-    .bind(format!("{} seconds", SESSION_DURATION.num_seconds()))
-    .fetch_optional(pool)
-    .await
-    .map_err(AppError::from)?
-    .ok_or(AppError::Unauthorized)?;
+    let session = resolve_browser_session(pool, &token_hash)
+        .await
+        .map_err(AppError::from)?
+        .ok_or(AppError::Unauthorized)?;
 
     Ok((
         AuthUser {
@@ -766,15 +755,8 @@ async fn authenticate_session_cookie(
             is_admin: session.is_admin,
             via_api_key: false,
         },
-        session.id,
+        session.session_id,
     ))
-}
-
-#[derive(sqlx::FromRow)]
-struct SessionAuthRow {
-    id: String,
-    user_id: String,
-    is_admin: bool,
 }
 
 #[derive(sqlx::FromRow)]
